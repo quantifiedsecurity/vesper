@@ -2605,9 +2605,9 @@ fn vesper_struct_field_reads_and_writes_match() {
         if let Err(e) = build(&checked.world, "main", true) {
             panic!("the struct fields program does not build: {e}");
         }
-        let before = EMITTED.load(Ordering::Relaxed);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
         let total = both("struct_fields", &checked.world, true);
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "struct fields: {}; {emitted} functions emitted from Vesper",
             total.summary()
@@ -2770,9 +2770,9 @@ fn vesper_struct_local_fields_match() {
         if let Err(e) = build(&checked.world, "main", true) {
             panic!("the struct local fields program does not build: {e}");
         }
-        let before = EMITTED.load(Ordering::Relaxed);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
         let total = both("struct_local_fields", &checked.world, true);
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "struct local fields: {}; {emitted} functions emitted from Vesper",
             total.summary()
