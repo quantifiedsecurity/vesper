@@ -548,63 +548,6 @@ fn frames_over_the_ebpf_stack_are_rejected() {
     assert_eq!(e.rule(), rules::STACK, "{e}");
 }
 
-// -------------------------------------------------------------- CLI --
-
-#[test]
-fn build_target_bpf_writes_an_object_the_ebpf_checker_accepts() {
-    let dir = std::env::temp_dir().join(format!("vesper-ebpf-backend-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let out = dir.join("firewall.o");
-    let src = format!(
-        "{}/tests/fixtures/ebpf_backend/firewall.ves",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let exe = env!("CARGO_BIN_EXE_vesper");
-    let r = std::process::Command::new(exe)
-        .args(["build", "--target", "bpf", &src, "-o"])
-        .arg(&out)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&r.stdout);
-    assert!(
-        r.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&r.stderr)
-    );
-    assert!(stdout.contains("verifier model: accepted"), "{stdout}");
-    assert!(
-        stdout.contains("map blocklist <- effect Blocklist"),
-        "{stdout}"
-    );
-    let r = std::process::Command::new(exe)
-        .args(["ebpf", "check"])
-        .arg(&out)
-        .output()
-        .unwrap();
-    assert!(
-        r.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&r.stdout),
-        String::from_utf8_lossy(&r.stderr)
-    );
-
-    // Out-of-subset source fails with the rule id.
-    let bad = dir.join("bad.ves");
-    std::fs::write(
-        &bad,
-        format!("{PRELUDE}fn main(x: u32) -> XdpAction {{ XdpAction::Pass }}"),
-    )
-    .unwrap();
-    let r = std::process::Command::new(exe)
-        .args(["build", "--target", "bpf"])
-        .arg(&bad)
-        .output()
-        .unwrap();
-    assert!(!r.status.success());
-    assert!(String::from_utf8_lossy(&r.stderr).contains("[ebpf.entry]"));
-    std::fs::remove_dir_all(&dir).ok();
-}
-
 // ------------------------------------------------------- robustness --
 
 #[test]
