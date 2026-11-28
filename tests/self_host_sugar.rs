@@ -143,6 +143,7 @@ const SUGAR_FILES: &[&str] = &[
     "src/forge_frontend/sugar.rs",
     "src/packages/sugar.rs",
     "tests/forge_cli.rs",
+    "crates/vesper-cli-tests/tests/forge_cli.rs",
     "tests/package_paths.rs",
     "tests/self_host_front_v2.rs",
 ];

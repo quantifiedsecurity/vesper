@@ -932,12 +932,13 @@ fn directive_sources(text: &str) -> Vec<String> {
 }
 
 /// The Rust test files whose string literals hold `.vsys` sources.
-const VSYS_TESTS: [&str; 16] = [
+const VSYS_TESTS: [&str; 17] = [
     "tests/borrowed_box_match.rs",
     "tests/ffi_affine_drops.rs",
     "tests/ffi_handles.rs",
     "tests/ffi_lowering.rs",
     "tests/package_submodule_exports.rs",
+    "crates/vesper-cli-tests/tests/package_submodule_exports.rs",
     "crates/vesper-cli-tests/tests/test_runner_cli.rs",
     "tests/tree_abi.rs",
     "tests/vsys_packages.rs",
