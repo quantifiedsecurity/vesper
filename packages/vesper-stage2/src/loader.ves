@@ -4,7 +4,7 @@
 
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
-use @vesper/preludes::{option_source, strings_source};
+use @vesper/preludes::{option_source, strings_source, telemetrable_source, trace_source};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_traits_wanted};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
@@ -2046,7 +2046,7 @@ fn needs_string_prelude(in src: Slice[u8]) -> bool {
             continue;
         }
         pos = wrapping_add(pos, 1);
-        if b == 32 || b == 9 || b == 10 || b == 13 {
+        if is_space_byte(b) {
             continue;
         }
         if b == colon_byte() {
@@ -2074,6 +2074,141 @@ fn append_string_prelude(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
             },
             Option::None => {},
         }
+    }
+}
+
+// The Beacon prelude names (src/trace_effects.rs `PRELUDE_NAMES`); the
+// last is `Telemetrable`, which also brings in its own prelude.
+const BEACON_NAME_COUNT: u64 = 5;
+const TRACE_SLOT: u64 = 0;
+const ACTIVE_SPAN_SLOT: u64 = 1;
+const SPAN_CONTEXT_SLOT: u64 = 2;
+const TELEMETRY_ATTR_SLOT: u64 = 3;
+const TELEMETRABLE_SLOT: u64 = 4;
+const BEACON_NONE: u64 = 999;
+// The `"` that opens a string literal.
+const QUOTE_BYTE: u8 = 34;
+
+fn beacon_slot(in tok: Slice[u8]) -> u64 {
+    if eq_bytes(in tok, in "Trace".as_bytes()) {
+        TRACE_SLOT
+    } else if eq_bytes(in tok, in "ActiveSpan".as_bytes()) {
+        ACTIVE_SPAN_SLOT
+    } else if eq_bytes(in tok, in "SpanContext".as_bytes()) {
+        SPAN_CONTEXT_SLOT
+    } else if eq_bytes(in tok, in "TelemetryAttr".as_bytes()) {
+        TELEMETRY_ATTR_SLOT
+    } else if eq_bytes(in tok, in "Telemetrable".as_bytes()) {
+        TELEMETRABLE_SLOT
+    } else {
+        BEACON_NONE
+    }
+}
+
+// Whether a keyword declares the name after it (`Item::Adt`, `Effect`,
+// `Trait`).
+fn declares_item(in tok: Slice[u8]) -> bool {
+    eq_bytes(in tok, in "struct".as_bytes())
+        || eq_bytes(in tok, in "enum".as_bytes())
+        || eq_bytes(in tok, in "effect".as_bytes())
+        || eq_bytes(in tok, in "trait".as_bytes())
+}
+
+// `trace_effects::Uses` over the code of `src` (not its comments or string
+// literals): a Beacon name as a path's first segment counts as a use (the
+// `Telemetrable` slot apart), and one a declaration keyword precedes as a
+// declaration.
+fn scan_beacon_names(in src: Slice[u8], inout uses: ChunkSeq[bool], inout declares: bool) {
+    let n = src.len();
+    let mut pos: u64 = 0;
+    let mut after_decl = false;
+    let mut after_path = false;
+    let mut colons: u64 = 0;
+    loop {
+        if pos >= n {
+            break;
+        }
+        let (next_p, skipped) = next_code_byte(in src, pos);
+        if skipped != 0 {
+            // A string literal ends a declaration or path; a line comment is
+            // trivia between tokens, like whitespace.
+            if byte_at(in src, pos) == QUOTE_BYTE {
+                after_decl = false;
+                after_path = false;
+                colons = 0;
+            }
+            pos = next_p;
+            continue;
+        }
+        let b = byte_at(in src, pos);
+        if is_ident_byte(b) {
+            let start = pos;
+            loop {
+                if pos >= n || !is_ident_byte(byte_at(in src, pos)) {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            let tok = src[start..pos];
+            let slot = beacon_slot(in tok);
+            if slot != BEACON_NONE {
+                if after_decl {
+                    declares = true;
+                } else if !after_path {
+                    let _u = uses.try_set(slot, true);
+                }
+            }
+            after_decl = declares_item(in tok);
+            after_path = false;
+            colons = 0;
+            continue;
+        }
+        pos = wrapping_add(pos, 1);
+        if is_space_byte(b) {
+            continue;
+        }
+        if b == colon_byte() {
+            colons = wrapping_add(colons, 1);
+            after_path = colons >= 2;
+        } else {
+            colons = 0;
+            after_path = false;
+        }
+        after_decl = false;
+    }
+}
+
+// `trace_effects::with_prelude`: the Beacon prelude when a module names a
+// Beacon declaration that no module declares, and the `Telemetrable`
+// prelude with it when one names `Telemetrable`.
+fn append_beacon_prelude(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
+    let mut uses = ChunkSeq::new[bool]();
+    for _k in 0..BEACON_NAME_COUNT {
+        uses.push(false);
+    }
+    let mut declares = false;
+    for mi in 0..mods.len() {
+        match mods.try_get(mi) {
+            Option::Some(m) => scan_beacon_names(in m.text.as_slice(), inout uses, inout declares),
+            Option::None => {},
+        }
+    }
+    if declares {
+        return;
+    }
+    let mut beacon = false;
+    for k in 0..TELEMETRABLE_SLOT {
+        if uses.try_get(k).unwrap_or(false) {
+            beacon = true;
+        }
+    }
+    let telemetrable = uses.try_get(TELEMETRABLE_SLOT).unwrap_or(false);
+    if !beacon && !telemetrable {
+        return;
+    }
+    out.extend(in trace_source().as_bytes());
+    if telemetrable {
+        out.extend(in telemetrable_source().as_bytes());
     }
 }
 
@@ -2510,6 +2645,7 @@ pub fn load_package_graph_bytes_full(
     append_extra_intrinsics(in mods, inout sp_src);
     append_string_prelude(in mods, inout sp_src);
     append_option_methods(in mods, inout sp_src);
+    append_beacon_prelude(in mods, inout sp_src);
     if with_builtins {
         append_builtin_prelude(inout sp_src);
     }
