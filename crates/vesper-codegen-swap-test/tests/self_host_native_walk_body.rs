@@ -81,6 +81,9 @@ struct Plan {
 
 thread_local! {
     static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    /// The functions emitted from Vesper on this thread: unlike
+    /// `EMITTED`, tests running beside it do not add to it.
+    static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Functions emitted from Vesper, and functions the Rust walk kept
@@ -209,6 +212,7 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
     match answer {
         HANDLED => {
             EMITTED.fetch_add(1, Ordering::Relaxed);
+            EMITTED_HERE.with(|n| n.set(n.get() + 1));
             if instance.is_some() {
                 INSTANCES.fetch_add(1, Ordering::Relaxed);
             }
@@ -3388,6 +3392,93 @@ fn vesper_chunk_seq_bodies_match() {
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
 const MIN_CHUNK_SEQ_EMITTED: u64 = 54;
+
+/// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
+/// when bound again and at each return, left empty when moved out.
+const SEQ_DROPS: &str = "
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s.push(wrapping_add(n, 1));
+    s
+}
+fn sized(n: u64) -> u64 {
+    let s = fresh(n);
+    s.len()
+}
+fn first_of(n: u64) -> u64 eff [Fail[RuntimeError]] {
+    let s = fresh(n);
+    s[0]
+}
+fn longer(n: u64, k: u64) -> u64 {
+    let a = fresh(n);
+    let b = fresh(k);
+    if n < k {
+        wrapping_add(a.len(), b.len())
+    } else {
+        a.len()
+    }
+}
+fn handed(n: u64) -> ChunkSeq[u64] {
+    let s = fresh(n);
+    let t = s;
+    t
+}
+fn rebound(n: u64) -> u64 {
+    let mut s = fresh(n);
+    let first = s.len();
+    s = fresh(wrapping_add(n, 2));
+    wrapping_add(first, s.len())
+}
+fn unused(n: u64) -> u64 {
+    let s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wrapping_mul(n, 3)
+}
+fn main() -> i64 {
+    let h = handed(4);
+    let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len();
+    handle Fail[RuntimeError] in {
+        wrapping_i64(total ^ first_of(11))
+    } with {
+        return value => value,
+        raise(error, resume) => 4242,
+    }
+}
+";
+
+#[test]
+fn vesper_seq_drop_slots_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQ_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("seq_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "seq_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SEQ_DROPS_EMITTED / 2
+        } else {
+            MIN_SEQ_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} drop slot functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host. Most drop fixtures
+/// pass or return sequences, which plain calls take only from #2786.
+const MIN_SEQ_DROPS_EMITTED: u64 = 4;
 
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
