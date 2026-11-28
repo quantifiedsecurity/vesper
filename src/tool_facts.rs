@@ -24,6 +24,9 @@
 //! - `fuzz-serve --source <file> --fuel <steps>`: not one answer but a
 //!   request loop over the standard streams for a whole `vesper fuzz` or
 //!   `vesper verify --refute` campaign (src/tool_facts_fuzz.rs).
+//! - `lint`: `--source` names a list of `.ves` files, one per line; the
+//!   checked facts `vesper lint` analyzes for each, or why it has none
+//!   (src/tool_facts_lint.rs).
 //! - `chroma`: Chroma's Tier 1 semantic facts (`vesper highlight`), or why
 //!   the snippet falls back to Tier 0.
 //! - `shot [--doctest <file>] [--span <start>..<end> ...]`: what
@@ -150,6 +153,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             steps,
             asm,
         ),
+        crate::tool_facts_lint::KIND => crate::tool_facts_lint::lint(&source),
         CHROMA => Ok(chroma_facts(&source)),
         SHOT => shot(&source, doctest_path.as_deref(), &spans),
         _ => return Err(format!("unknown tool-facts kind '{kind}'")),

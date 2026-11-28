@@ -510,6 +510,23 @@ fn surface_expansion(module: &ast::Module) -> Result<(), String> {
     Ok(())
 }
 
+/// The checked facts of `source` as `vesper lint` builds them, but without
+/// lint's own input budgets (`preflight`, `surface_expansion`), or why it
+/// has none: what `vesper tool-facts lint` answers for the corpus
+/// differential of crates/vesper-lint (#2838), which feeds every source
+/// that checks to both the port and the seed.
+pub fn checked_facts(source: &str) -> Result<CheckedProgram, String> {
+    let parsed = parser::parse(source);
+    if !parsed.diagnostics.is_empty() {
+        return Err(format!("syntax errors: {:?}", parsed.diagnostics));
+    }
+    let checked = check::check(&parsed.module);
+    if !checked.diagnostics.is_empty() {
+        return Err(format!("check errors: {:?}", checked.diagnostics));
+    }
+    Ok(program_facts(&checked))
+}
+
 fn checked_source(source: &str) -> Result<SourceFacts, String> {
     let tokens = preflight(source)?;
     let parsed = parser::parse(source);
@@ -521,7 +538,17 @@ fn checked_source(source: &str) -> Result<SourceFacts, String> {
     if !checked.diagnostics.is_empty() {
         return Err(format!("check errors: {:?}", checked.diagnostics));
     }
-    let program = ir::lower(&checked);
+    let facts = program_facts(&checked);
+    Ok(SourceFacts {
+        checked,
+        facts,
+        tokens,
+    })
+}
+
+/// The facts lint reads from a checked module.
+fn program_facts(checked: &check::Checked) -> CheckedProgram {
+    let program = ir::lower(checked);
     let world = &checked.world;
     let mut facts = CheckedProgram {
         functions: BTreeMap::new(),
@@ -692,11 +719,7 @@ fn checked_source(source: &str) -> Result<SourceFacts, String> {
             },
         );
     }
-    Ok(SourceFacts {
-        checked,
-        facts,
-        tokens,
-    })
+    facts
 }
 fn row_tokens<'a>(f: &ast::Function, tokens: &'a [Token]) -> Result<Vec<&'a Token>, String> {
     let end = f.body.as_ref().map_or(f.span.end, |body| body.span.start);
