@@ -410,6 +410,87 @@ impl L {
         NONE64
     }
 
+    // Before returning a scalar (or `()`) from a reclaiming function: reset
+    // the heap to the entry mark, since a scalar result holds no pointer to
+    // a block allocated since (Rust's `rewind_before_return`). A body that
+    // moves the heap itself (`stage2_heap_reset`/`stage2_heap_swap`) keeps
+    // the heap it leaves.
+    pub fn emit_scalar_return_rewind(inout self) eff [Fail[WErr]] {
+        if self.cur_fn.heap_mark == NONE32 || self.cur_fn.heap_moves {
+            return;
+        }
+        if self.returns_copy_size() != 0 {
+            return;
+        }
+        self.cur_fn.code.get(self.cur_fn.heap_mark);
+        self.cur_fn.code.global_set(self.heap);
+    }
+
+    // Mark the current function when its body calls a function that moves
+    // the heap pointer, itself or through its callees (see
+    // `emit_scalar_return_rewind`).
+    pub fn scan_heap_moves(inout self, fn_index: u64) {
+        let name = self.ctx.ir.program.function(fn_index).name;
+        self.cur_fn.heap_moves = self.heap_movers.try_get(w(name)).unwrap_or(1) != 0;
+    }
+
+    // `heap_movers[name]` is 1 when the function calls a heap intrinsic that
+    // moves the heap pointer, directly or through a chain of direct calls.
+    // Computed once before the define loop, to a fixed point over the
+    // program's functions, so the table sits below the loop's rewinds.
+    pub fn find_heap_movers(inout self) {
+        let name_count = self.ctx.names.len();
+        self.heap_movers.reserve(name_count);
+        for _ in 0..name_count {
+            self.heap_movers.push(0);
+        }
+        let mut changed = true;
+        loop {
+            if !changed {
+                break;
+            }
+            changed = false;
+            for fn_index in 0..self.ctx.ir.program.fn_count() {
+                let name = self.ctx.ir.program.function(fn_index).name;
+                if self.heap_movers.try_get(w(name)).unwrap_or(1) != 0 {
+                    continue;
+                }
+                if self.calls_heap_mover(fn_index) {
+                    let ok = self.heap_movers.try_set(w(name), 1);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Whether function `fn_index` directly calls a function in `heap_movers`.
+    fn calls_heap_mover(in self, fn_index: u64) -> bool {
+        let row = self.ctx.ir.program.function(fn_index);
+        for block_index in 0..row.bc {
+            let blk = self.ctx.ir.program.block(add(row.b0, block_index));
+            for ii in 0..blk.ic {
+                let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
+                if instr.op == Op::Call {
+                    let callee = n32(self.ctx.ir.word(instr.a));
+                    if self.moves_heap(callee)
+                        || self.heap_movers.try_get(w(callee)).unwrap_or(0) != 0
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Whether `callee` is a heap intrinsic that moves the heap pointer.
+    pub fn moves_heap(in self, callee: u32) -> bool {
+        sym_ends_with(in self.ctx.names, callee, in "stage2_1heap_1reset".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_reset".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "stage2_1heap_1swap".as_bytes())
+            || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_swap".as_bytes())
+    }
+
     pub fn emit_return_rewind(inout self, ret_val: u32) eff [Fail[WErr]] {
         if self.cur_fn.heap_mark == 4294967295 {
             return;
@@ -842,6 +923,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         arity,
         instructions,
         max_instructions,
+        heap_movers,
         cur_fn,
     } = old_lowerer;
     let Builder {
@@ -928,6 +1010,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         arity: arity,
         instructions: instructions,
         max_instructions: max_instructions,
+        heap_movers: heap_movers,
         cur_fn: cur_fn,
     };
     let next_perm = stage2_heap_swap(scratch_at_rebuild);

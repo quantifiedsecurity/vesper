@@ -254,6 +254,9 @@ pub struct Em {
     generics: ChunkSeq[u32],
     vars: Vars,
     heap_mark: u32,
+    // The body calls `stage2_heap_reset` or `stage2_heap_swap`, so the heap
+    // at a return is not this function's own to rewind.
+    heap_moves: bool,
     // The label targets of the open `block`/`loop` frames, innermost last,
     // when the body is structured (a cyclic block graph, `structured_body`).
     frames: ChunkSeq[u64],
@@ -305,6 +308,7 @@ fn em_new(inst: Inst, info: FnInfo) -> Em {
         generics: ChunkSeq::new[u32](),
         vars: vars_new(),
         heap_mark: NONE32,
+        heap_moves: false,
         frames: ChunkSeq::new[u64](),
         structured: false,
         elems: ChunkSeq::new[u64](),
@@ -381,6 +385,8 @@ pub struct L {
     arity: u64,
     instructions: u64,
     max_instructions: u64,
+    // symbol -> moves the heap pointer (`scan_heap_moves`)
+    heap_movers: ChunkSeq[u8],
     cur_fn: Em,
 }
 
@@ -543,6 +549,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         arity: arity,
         instructions: 0,
         max_instructions: max_instructions,
+        heap_movers: ChunkSeq::new[u8](),
         cur_fn: em_new(plan_inst0(), info0()),
     }
 }
@@ -1862,6 +1869,7 @@ impl L {
                 }
             }
         }
+        self.scan_heap_moves(fn_index);
         let (order, acyclic) = topological(in self, fn_index);
         if loops || !acyclic {
             for block_index in 0..row.bc {
@@ -2026,6 +2034,7 @@ impl L {
         let term_args = blk.ta;
         if blk.term == Term::Return {
             let val = self.value(self.ctx.ir.word(term_args));
+            self.emit_scalar_return_rewind();
             self.cur_fn.code.get(val);
             self.cur_fn.code.op(OP_RETURN);
         } else if blk.term == Term::Jump {
@@ -2577,6 +2586,7 @@ impl L {
                 Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 151));
             }
             let ret_val = self.value(self.ctx.ir.word(operands));
+            self.emit_scalar_return_rewind();
             self.cur_fn.code.get(ret_val);
             self.cur_fn.code.op(OP_RETURN);
         } else if op == Op::Unit {
