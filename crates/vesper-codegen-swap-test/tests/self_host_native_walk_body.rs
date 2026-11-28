@@ -3013,6 +3013,8 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_errno(x: i32) -> ForeignVal[i32] errno;
     fn probe_errno_word(x: u64) -> ForeignVal[i64] errno;
     fn probe_open(nocapture in name: CStr, x: i32) -> ForeignVal[i32] errno;
+    fn probe_vary(a: u32, ..., b: u64) -> ForeignVal[u32];
+    fn probe_control(fd: i32, cmd: i32, ..., arg: i64) -> ForeignVal[i32] errno;
 }
 "#;
 
@@ -3103,7 +3105,16 @@ fn opens(in s: Str, x: i32) -> u32 eff [Ffi[Probe]] {
         Result::Err(_) => 7,
     }
 }
+fn varied(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_vary(a, b)
+}
+fn controlled(fd: i32, arg: i64) -> i32 eff [Ffi[Probe]] {
+    let (r, e) = Probe::probe_control(fd, 4, arg);
+    if e == 4 { -1 } else { r }
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _va = varied(1, 2);
+    let _ct = controlled(3, 4);
     let _er = status(3);
     let _mv = moved(4);
     let _op = opens(in \"f\", 5);
@@ -3313,9 +3324,9 @@ const MIN_FNPTRS_BODIES: u64 = 10;
 /// `opened` (a nullable handle result), `stepped` (a call through a C
 /// function pointer) and `named` and `find_step` (C string arguments, a
 /// refusable call's `Result`) and `status`, `moved` and `opens` (`errno`
-/// imports' `(value, code)` pairs, one refusable), at both optimizer
-/// settings.
-const MIN_FOREIGN_BODIES: u64 = 40;
+/// imports' `(value, code)` pairs, one refusable) and `varied` and
+/// `controlled` (variadic calls), at both optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 44;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
