@@ -218,7 +218,7 @@ impl Default for LexLimits {
     fn default() -> Self {
         Self {
             max_source_bytes: 1024 * 1024,
-            max_tokens: 65_536,
+            max_tokens: HARD_TOKENS,
             max_diagnostics: 128,
         }
     }
