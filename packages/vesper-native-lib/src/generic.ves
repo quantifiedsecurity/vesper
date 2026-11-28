@@ -13,7 +13,9 @@
 // value or a `dyn` argument is planned here too, but the plain gate
 // (`frame_plan`) keeps it from the body hook.
 
-use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, Vars, display, vars_new};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
@@ -38,6 +40,10 @@ const NO_FOREIGN_FACTS: Str = "";
 // planning allocated (Stage 2's heap frees nothing by itself, and
 // hybrid_parse's instances outgrew the 4 GiB memory).
 const INSTANCE_WORDS_RESERVE: u64 = 1048576;
+// The hole `main_plans` reserves for the plans it keeps: this many bytes
+// per byte of the walk's program, and the room left beyond the copies.
+const MAIN_HOLE_INPUT_FACTOR: u64 = 2;
+const MAIN_HOLE_SLACK_BYTES: u64 = 16777216;
 // The bytes of one input word.
 const WORD_BYTES: u64 = 8;
 // A body plan entry's function and word count, before its words.
@@ -598,6 +604,17 @@ fn main_plans(
         rows.len(),
         in vars_new()
     );
+    // Everything from here to the copy of the plans is scratch (about 2 GiB
+    // for hybrid_parse): the plans are copied into a hole reserved before
+    // it, and the heap is reset past the hole.
+    let size = add(wrapping_mul(prefix.len(), MAIN_HOLE_INPUT_FACTOR), MAIN_HOLE_SLACK_BYTES);
+    let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let hole_end = if stage2_heap_mark() != 0 {
+        hole.reserve(size);
+        stage2_heap_mark()
+    } else {
+        0
+    };
     let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
     input.extend(in prefix);
     let base = input.len();
@@ -628,7 +645,25 @@ fn main_plans(
         j = add(start, n);
     }
     let homes = result_home_words(in input.as_slice());
-    (out, why, homes)
+    let bytes = wrapping_mul(add(add(out.len(), why.len()), homes.len()), WORD_BYTES);
+    if hole_end == 0 || add(bytes, MAIN_HOLE_SLACK_BYTES) > size {
+        return (out, why, homes);
+    }
+    let outside = stage2_heap_swap(wrapping_sub(hole_end, size));
+    let mut kept_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](out.len());
+    kept_out.extend(in out.as_slice());
+    let mut kept_why: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](why.len());
+    kept_why.extend(in why.as_slice());
+    let mut kept_homes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](homes.len());
+    kept_homes.extend(in homes.as_slice());
+    let kept_end = stage2_heap_mark();
+    let _ = stage2_heap_swap(outside);
+    if kept_end > hole_end {
+        // The copies ran past the hole: keep the scratch.
+        return (out, why, homes);
+    }
+    stage2_heap_reset(hole_end);
+    (kept_out, kept_why, kept_homes)
 }
 
 // `put_program_section`'s pool and path tables.
