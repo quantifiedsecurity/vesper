@@ -255,6 +255,10 @@ pub(crate) use sugar::driver_expansion;
 /// lowering swap's input.
 pub(crate) use place_ir::driver_ir_lower_input;
 
+/// The Vesper driver's native executable code (#1894) takes the walk
+/// swap's calls input.
+pub(crate) use codegen_walk::driver_exe_request;
+
 /// The Vesper driver's `run` (#2053) evaluates through the run swap.
 pub(crate) use run::driver_run;
 
