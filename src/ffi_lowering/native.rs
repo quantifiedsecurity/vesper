@@ -111,7 +111,7 @@ fn abi_param(t: AbiType, pointer: ir::Type) -> AbiParam {
 }
 /// Structs whose source layout already is their C layout: only 64-bit
 /// native-endian integers, in order, without padding or nesting.
-fn identical_struct(w: &WireLayout, little: bool) -> bool {
+pub(crate) fn identical_struct(w: &WireLayout, little: bool) -> bool {
     w.fields().iter().enumerate().all(|(i, f)| match f.kind() {
         FieldKind::Integer(int) => {
             int.bits == 64

@@ -2962,6 +2962,9 @@ pub const BODY_PARAM_SLICE: u64 = 3;
 // A NUL-terminated `malloc` copy of a byte slice; a NUL byte in it
 // refuses the call.
 pub const BODY_PARAM_CSTR: u64 = 4;
+// A pointer to a struct already in its C layout, lent in place; its word
+// is the struct's bytes.
+pub const BODY_PARAM_POINTER: u64 = 5;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
@@ -2992,6 +2995,8 @@ const BITS_8: u64 = 8;
 const BITS_16: u64 = 16;
 const BITS_32: u64 = 32;
 const BITS_64: u64 = 64;
+// A 64-bit word's bytes.
+const WORD_BYTES: u64 = 8;
 
 // `os_error_symbol` of target `target` (a triple, or an OS name) as a
 // body word: BODY_ERRNO_UNSUPPORTED for a target without one.
@@ -3079,6 +3084,32 @@ fn element_bytes(in state: S, lib: u64, p: Par) -> u64 {
         if ws.name == p.type_name {
             return ws.size;
         }
+    }
+    0
+}
+
+// The bytes of wire struct `name` of library `lib` when its source layout
+// already is its C layout (`identical_struct`: only 64-bit integers of
+// the target's byte order, in order, without padding or nesting), else 0.
+// Every target is little-endian.
+fn identical_struct(in state: S, lib: u64, name: u32) -> u64 {
+    let lib_row = state.lib(lib);
+    for i in 0..lib_row.wire_count {
+        let ws = state.ws(add(lib_row.wire_start, i));
+        if ws.name != name {
+            continue;
+        }
+        for j in 0..ws.field_count {
+            let f = state.wf(add(ws.field_start, j));
+            if f.kind != F_INT
+                || f.bits != BITS_64
+                || f.endian == E_BIG
+                || f.offset != wrapping_mul(j, WORD_BYTES)
+            {
+                return 0;
+            }
+        }
+        return ws.size;
     }
     0
 }
@@ -3176,6 +3207,14 @@ pub fn body_call(
         } else if p.tag == P_CSTR {
             words.push(BODY_PARAM_CSTR);
             words.push(0);
+        } else if p.tag == P_POINTER
+            && !p.nullable
+            && p.elem_is_struct
+            && identical_struct(in state, lib, p.type_name) != 0
+        {
+            // A struct already in its C layout is lent in place.
+            words.push(BODY_PARAM_POINTER);
+            words.push(identical_struct(in state, lib, p.type_name));
         } else {
             plain = false;
         }

@@ -83,6 +83,9 @@ pub const PARAM_SLICE: u64 = 3;
 // A C string (`ParameterType::CStr`): a NUL-terminated `malloc` copy of a
 // byte slice, freed after the call.
 pub const PARAM_CSTR: u64 = 4;
+// A pointer to a struct already in its C layout (`identical_struct`),
+// lent in place: its word is the struct's bytes.
+pub const PARAM_POINTER: u64 = 5;
 const RESULT_UNIT: u64 = 0;
 const RESULT_SCALAR: u64 = 1;
 // A nullable handle (`ValueType::Handle { nullable: true }`): an
@@ -114,6 +117,11 @@ pub const SOURCE_SLICE_TEMP: u64 = 6;
 // at the call; a handle field, copied from its address first.
 pub const SOURCE_FIELD: u64 = 7;
 pub const SOURCE_HANDLE_FIELD: u64 = 8;
+// A struct lent to a C pointer (its local and bytes), copied first as
+// `expr` copies an aggregate: the call passes the copy's address (`in`)
+// or the local's own storage (`inout`, `address`).
+pub const SOURCE_STRUCT_IN: u64 = 9;
+pub const SOURCE_STRUCT_INOUT: u64 = 10;
 
 // A call's argument words: pass, value, place root (+1, 0 for none),
 // place path (place-ir `Op::Call`).
@@ -248,6 +256,31 @@ impl Gen {
                 if !self.body_foreign_handle(in h, at, pass, root, inout ops, inout extra) {
                     return false;
                 }
+            } else if form == PARAM_POINTER {
+                let size = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
+                if (pass != PASS_IN && pass != PASS_INOUT)
+                    || root == 0
+                    || self.program.path(self.program.op(add(at, ARG_PATH))).n != 0
+                {
+                    return false;
+                }
+                let l = self.body_local(in h, wrapping_sub(root, 1));
+                if l == NONE64 {
+                    return false;
+                }
+                let ty = self.body_local_type(in h, l);
+                if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != size {
+                    return false;
+                }
+                extra.push(
+                    if pass == PASS_IN {
+                        SOURCE_STRUCT_IN
+                    } else {
+                        SOURCE_STRUCT_INOUT
+                    }
+                );
+                extra.push(l);
+                extra.push(size);
             } else if form == PARAM_SLICE || form == PARAM_CSTR {
                 // A C string is copied from a byte slice's view.
                 if !self.body_foreign_slice(in h, at, pass, root, inout ops, inout extra) {
