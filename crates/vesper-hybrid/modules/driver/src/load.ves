@@ -14,9 +14,9 @@
 // link mode @vesper/vsys's (`parse_library`, #2760). A graph with a
 // manifest error, an I/O error or anything else this reader does not
 // cover (an absolute dependency path, a UNC path, a name that is not
-// UTF-8, a source over the parser's byte budget) goes back to the Rust
-// loader, which loads it and reports its errors exactly as before:
-// `read_graph` then returns `false`.
+// UTF-8, a source over the parser's byte budget, an `include_str` call the
+// loader rejects) goes back to the Rust loader, which loads it and reports
+// its errors exactly as before: `read_graph` then returns `false`.
 //
 // Paths follow `std::path` on the host: `display` is the loader's
 // `display(&normalize(..))` (components joined by `/`, the root directory
@@ -34,6 +34,8 @@ use @vesper/driver-commands::{join};
 use @vesper/driver::triple::{driver_target_os, is_wasi_target, vsys_target_abi};
 use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
+// `include_str` calls, expanded as the loader reads a module.
+use self::includes::{IncludeText, expand_includes};
 use @vesper/loom-calculus::loader::{
     LoadedManifest, DEP_WORDS, DEP_NAME_START, DEP_NAME_END, DEP_REQ_START, DEP_REQ_END,
     DEP_OPTIONAL, DEP_HAS_PATH, DEP_PATH_START, DEP_PATH_END, parse_manifest, version_matches
@@ -190,9 +192,6 @@ const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 // `.ves`, the extension a module file's last name drops.
 const VES_EXT_LEN: u64 = 4;
-// The name of the compile-time builtin `Loader::package` expands
-// (`packages::INCLUDE_STR`).
-const INCLUDE_STR: Str = "include_str";
 
 fn w(in s: Slice[u64], i: u64) -> u64 {
     match s.try_get(i) {
@@ -998,14 +997,22 @@ fn package(
             roots = wrapping_add(roots, 1);
         }
         let path_seq = copy(in paths.as_slice(), ps, pe);
-        let text = read_text(inout l, in path_seq.as_slice());
+        let read = read_text(inout l, in path_seq.as_slice());
         if l.failed {
             return 0;
         }
-        // `include_str` calls are expanded by the Rust loader
-        // (`packages::expand_includes`) until the driver expands them
-        // itself: a source that names it goes back to Rust.
-        if contains(in text.as_slice(), in INCLUDE_STR.as_bytes()) || text.len() > l.max_src {
+        // The loader expands a module's `include_str` calls as it reads it
+        // (`packages::expand_includes`); a call it rejects goes back to Rust,
+        // which reports it.
+        let text = match expand_includes(in dir, in read.as_slice(), l.windows) {
+            IncludeText::NoIncludes => read,
+            IncludeText::IncludesExpanded(t) => t,
+            IncludeText::IncludeRejected => {
+                l.failed = true;
+                return 0;
+            },
+        };
+        if text.len() > l.max_src {
             l.failed = true;
             return 0;
         }
