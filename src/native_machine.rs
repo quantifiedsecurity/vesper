@@ -3871,6 +3871,39 @@ pub(super) fn encode_windows_function(
     emit(primary).or_else(|| fallback.and_then(emit))
 }
 
+/// A program's words and its linear fallback's words.
+pub type ProgramWords = (Vec<u64>, Option<Vec<u64>>);
+
+/// A hosted program's words for the Vesper port's differential (SH7 slice
+/// 6, #2216): the primary words and the linear fallback, with no module
+/// declarations. `x86_isa` is the x86-64 target when `aarch64` is false.
+pub fn hosted_program_words(
+    function: &Function,
+    x86_isa: Option<&dyn TargetIsa>,
+    aarch64: bool,
+    allow_hardware_faults: bool,
+    canonicalize_nans: bool,
+) -> Option<ProgramWords> {
+    let call_conv = function.signature.call_conv;
+    let (primary, fallback) = if aarch64 {
+        aarch64_program(function, None, allow_hardware_faults, canonicalize_nans)?
+    } else {
+        if !matches!(call_conv, CallConv::SystemV | CallConv::Tail) {
+            return None;
+        }
+        integer_program(
+            function,
+            allow_hardware_faults,
+            canonicalize_nans,
+            None,
+            call_conv,
+            false,
+            x86_isa,
+        )?
+    };
+    Some((primary.words, fallback.map(|program| program.words)))
+}
+
 /// Packs an AAPCS64 function with ordinary scalar parameters.
 pub fn aarch64_leaf_words(function: &Function) -> Option<Vec<u64>> {
     let (program, _) = aarch64_program(function, None, false, false)?;

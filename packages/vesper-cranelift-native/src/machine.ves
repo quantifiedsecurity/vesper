@@ -1,0 +1,967 @@
+// The machine request of src/native_machine.rs over `Func`: the words
+// @vesper/hybrid-native-backend encodes into machine code (SH7 slice 6,
+// #2216). The same records in the same order as `IntegerBlocks`, so a
+// function's words match the Rust lowering's word for word.
+//
+// This file holds the state, the record writer and the ABI helpers;
+// machine_ops.ves lowers instructions and machine_cfg.ves walks blocks.
+
+use self::func::{AbiParam, Cat, Func, NONE, ValKind, n32, w};
+use self::types::{TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, is_vector, lane_bits};
+
+// The record opcodes (`IntegerOp`).
+pub const OP_CONSTANT: u64 = 0;
+pub const OP_ADD: u64 = 1;
+pub const OP_SUB: u64 = 2;
+pub const OP_MUL: u64 = 3;
+pub const OP_AND: u64 = 4;
+pub const OP_OR: u64 = 5;
+pub const OP_XOR: u64 = 6;
+pub const OP_NEG: u64 = 7;
+pub const OP_NOT: u64 = 8;
+pub const OP_SHIFT_LEFT: u64 = 9;
+pub const OP_SHIFT_RIGHT_LOGICAL: u64 = 10;
+pub const OP_SHIFT_RIGHT_ARITHMETIC: u64 = 11;
+pub const OP_COMPARE: u64 = 12;
+pub const OP_COMPARE_BYTE: u64 = 13;
+pub const OP_SELECT: u64 = 14;
+pub const OP_TRUNCATE: u64 = 15;
+pub const OP_ZERO_EXTEND: u64 = 16;
+pub const OP_SIGN_EXTEND: u64 = 17;
+pub const OP_COMPARE_WORD: u64 = 18;
+pub const OP_COMPARE_DWORD: u64 = 19;
+pub const OP_SHIFT_LEFT_REGISTER: u64 = 20;
+pub const OP_SHIFT_RIGHT_LOGICAL_REGISTER: u64 = 21;
+pub const OP_SHIFT_RIGHT_ARITHMETIC_REGISTER: u64 = 22;
+pub const OP_LOAD: u64 = 23;
+pub const OP_STORE_BYTE: u64 = 24;
+pub const OP_STORE_WORD: u64 = 25;
+pub const OP_STORE_DWORD: u64 = 26;
+pub const OP_STORE_QWORD: u64 = 27;
+pub const OP_BRANCH_ZERO: u64 = 28;
+pub const OP_EARLY_RETURN: u64 = 29;
+pub const OP_STACK_SLOT: u64 = 30;
+pub const OP_STACK_ADDRESS: u64 = 31;
+pub const OP_STACK_LOAD: u64 = 32;
+pub const OP_STACK_STORE_BYTE: u64 = 33;
+pub const OP_STACK_STORE_WORD: u64 = 34;
+pub const OP_STACK_STORE_DWORD: u64 = 35;
+pub const OP_STACK_STORE_QWORD: u64 = 36;
+pub const OP_RETURN_PAIR: u64 = 37;
+pub const OP_CALL: u64 = 38;
+pub const OP_CALL_ARGUMENT: u64 = 39;
+pub const OP_CALL_VOID: u64 = 40;
+pub const OP_CALL_PAIR: u64 = 41;
+pub const OP_CALL_HIGH: u64 = 42;
+pub const OP_SYMBOL_RELATIVE: u64 = 43;
+pub const OP_SYMBOL_GOT: u64 = 44;
+pub const OP_TRAP: u64 = 45;
+pub const OP_SIGNED_DIV: u64 = 46;
+pub const OP_UNSIGNED_DIV: u64 = 47;
+pub const OP_SIGNED_REM: u64 = 48;
+pub const OP_UNSIGNED_REM: u64 = 49;
+pub const OP_SIGNED_MUL_HIGH: u64 = 50;
+pub const OP_UNSIGNED_MUL_HIGH: u64 = 51;
+pub const OP_ADD_IMMEDIATE: u64 = 52;
+pub const OP_SUB_IMMEDIATE: u64 = 53;
+pub const OP_MUL_IMMEDIATE: u64 = 54;
+pub const OP_AND_IMMEDIATE: u64 = 55;
+pub const OP_OR_IMMEDIATE: u64 = 56;
+pub const OP_XOR_IMMEDIATE: u64 = 57;
+pub const OP_COMPARE_IMMEDIATE: u64 = 58;
+pub const OP_COMPARE_BYTE_IMMEDIATE: u64 = 59;
+pub const OP_COMPARE_WORD_IMMEDIATE: u64 = 60;
+pub const OP_COMPARE_DWORD_IMMEDIATE: u64 = 61;
+pub const OP_BLOCK_LABEL: u64 = 62;
+pub const OP_EDGE_LABEL: u64 = 63;
+pub const OP_JUMP_LABEL: u64 = 64;
+pub const OP_BRANCH_LABEL: u64 = 65;
+pub const OP_BLOCK_RETURN: u64 = 66;
+pub const OP_BRANCH_BLOCK: u64 = 67;
+pub const OP_UNSIGNED_ADD_OVERFLOW: u64 = 68;
+pub const OP_SIGNED_ADD_OVERFLOW: u64 = 69;
+pub const OP_UNSIGNED_SUB_OVERFLOW: u64 = 70;
+pub const OP_SIGNED_SUB_OVERFLOW: u64 = 71;
+pub const OP_UNSIGNED_MUL_OVERFLOW: u64 = 72;
+pub const OP_SIGNED_MUL_OVERFLOW: u64 = 73;
+pub const OP_OVERFLOW_FLAG: u64 = 74;
+pub const OP_BRANCH_TABLE: u64 = 75;
+pub const OP_BRANCH_TABLE_TARGET: u64 = 76;
+pub const OP_ADD_CARRY: u64 = 77;
+pub const OP_SUB_BORROW: u64 = 78;
+pub const OP_FLOAT_ARGUMENT: u64 = 79;
+pub const OP_FLOAT_CONSTANT: u64 = 80;
+pub const OP_FLOAT_ADD: u64 = 81;
+pub const OP_FLOAT_SUB: u64 = 82;
+pub const OP_FLOAT_MUL: u64 = 83;
+pub const OP_FLOAT_DIV: u64 = 84;
+pub const OP_FLOAT_SQRT: u64 = 85;
+pub const OP_FLOAT_NEG: u64 = 86;
+pub const OP_FLOAT_ABS: u64 = 87;
+pub const OP_FLOAT_COMPARE_32: u64 = 88;
+pub const OP_FLOAT_COMPARE_64: u64 = 89;
+pub const OP_FLOAT_LOAD: u64 = 90;
+pub const OP_FLOAT_STORE_32: u64 = 91;
+pub const OP_FLOAT_STORE_64: u64 = 92;
+pub const OP_BITS_TO_FLOAT: u64 = 93;
+pub const OP_FLOAT_TO_BITS: u64 = 94;
+pub const OP_FLOAT_SELECT: u64 = 95;
+pub const OP_FLOAT_RETURN: u64 = 96;
+pub const OP_CALL_FLOAT: u64 = 97;
+pub const OP_FLOAT_STACK_LOAD: u64 = 98;
+pub const OP_FLOAT_STACK_STORE_32: u64 = 99;
+pub const OP_FLOAT_STACK_STORE_64: u64 = 100;
+pub const OP_FLOAT_COPY_SIGN: u64 = 101;
+pub const OP_ATOMIC_ADD: u64 = 102;
+pub const OP_ATOMIC_SUB: u64 = 103;
+pub const OP_ATOMIC_EXCHANGE: u64 = 104;
+pub const OP_BYTE_SWAP: u64 = 106;
+pub const OP_LEADING_ZEROS: u64 = 107;
+pub const OP_TRAILING_ZEROS: u64 = 108;
+pub const OP_POPULATION_COUNT: u64 = 109;
+pub const OP_REVERSE_BITS: u64 = 110;
+pub const OP_LEADING_SIGN_BITS: u64 = 111;
+pub const OP_ROTATE_RIGHT: u64 = 112;
+pub const OP_ROTATE_RIGHT_REGISTER: u64 = 113;
+pub const OP_ROTATE_LEFT_REGISTER: u64 = 114;
+pub const OP_FUNNEL_RIGHT: u64 = 115;
+pub const OP_AND_NOT: u64 = 116;
+pub const OP_OR_NOT: u64 = 117;
+pub const OP_XOR_NOT: u64 = 118;
+pub const OP_ABS: u64 = 119;
+pub const OP_ATOMIC_LOAD: u64 = 120;
+pub const OP_ATOMIC_STORE: u64 = 121;
+pub const OP_ATOMIC_CAS_BYTE: u64 = 122;
+pub const OP_ATOMIC_CAS_WORD: u64 = 123;
+pub const OP_ATOMIC_CAS_DWORD: u64 = 124;
+pub const OP_ATOMIC_CAS_QWORD: u64 = 125;
+pub const OP_ATOMIC_AND: u64 = 126;
+pub const OP_ATOMIC_NAND: u64 = 127;
+pub const OP_ATOMIC_OR: u64 = 128;
+pub const OP_ATOMIC_XOR: u64 = 129;
+pub const OP_ATOMIC_UNSIGNED_MIN: u64 = 130;
+pub const OP_ATOMIC_UNSIGNED_MAX: u64 = 131;
+pub const OP_ATOMIC_SIGNED_MIN: u64 = 132;
+pub const OP_ATOMIC_SIGNED_MAX: u64 = 133;
+pub const OP_CALL_FLOAT_32: u64 = 134;
+pub const OP_FLOAT_PROMOTE: u64 = 135;
+pub const OP_FLOAT_DEMOTE: u64 = 136;
+pub const OP_SIGNED_TO_FLOAT: u64 = 137;
+pub const OP_UNSIGNED_TO_FLOAT: u64 = 138;
+pub const OP_FLOAT_TO_SIGNED_SAT: u64 = 139;
+pub const OP_FLOAT_TO_UNSIGNED_SAT: u64 = 140;
+pub const OP_FLOAT_CEIL: u64 = 141;
+pub const OP_FLOAT_FLOOR: u64 = 142;
+pub const OP_FLOAT_TRUNC: u64 = 143;
+pub const OP_FLOAT_NEAREST: u64 = 144;
+pub const OP_FLOAT_MIN: u64 = 145;
+pub const OP_FLOAT_MAX: u64 = 146;
+pub const OP_FLOAT_FMA_32: u64 = 147;
+pub const OP_FLOAT_FMA_64: u64 = 148;
+pub const OP_STACK_ARGUMENT: u64 = 149;
+pub const OP_FLOAT_STACK_ARGUMENT: u64 = 150;
+pub const OP_CALL_STACK_ARGUMENT: u64 = 151;
+pub const OP_FUNCTION_GOT: u64 = 152;
+pub const OP_TRAP_IF_ZERO: u64 = 153;
+pub const OP_TRAP_IF_NONZERO: u64 = 154;
+pub const OP_STACK_POINTER: u64 = 155;
+pub const OP_SPECTRE_BARRIER: u64 = 156;
+pub const OP_FLOAT_TO_INTEGER_TRUNC: u64 = 157;
+pub const OP_VECTOR_CONSTANT: u64 = 158;
+pub const OP_VECTOR_SPLAT: u64 = 159;
+pub const OP_VECTOR_LOAD: u64 = 160;
+pub const OP_VECTOR_STORE: u64 = 161;
+pub const OP_VECTOR_AND: u64 = 162;
+pub const OP_VECTOR_OR: u64 = 163;
+pub const OP_VECTOR_XOR: u64 = 164;
+pub const OP_VECTOR_ADD: u64 = 165;
+pub const OP_VECTOR_SUB: u64 = 166;
+pub const OP_VECTOR_SIGNED_SAT_ADD: u64 = 167;
+pub const OP_VECTOR_UNSIGNED_SAT_ADD: u64 = 168;
+pub const OP_VECTOR_SIGNED_SAT_SUB: u64 = 169;
+pub const OP_VECTOR_UNSIGNED_SAT_SUB: u64 = 170;
+pub const OP_VECTOR_ROUNDED_AVERAGE: u64 = 171;
+pub const OP_VECTOR_PROMOTE_LOW: u64 = 172;
+pub const OP_VECTOR_DEMOTE: u64 = 173;
+pub const OP_VECTOR_PAIRWISE_ADD: u64 = 174;
+pub const OP_VECTOR_SWIZZLE: u64 = 175;
+pub const OP_VECTOR_INSERT: u64 = 176;
+pub const OP_VECTOR_EXTRACT: u64 = 177;
+pub const OP_VECTOR_ANY_TRUE: u64 = 178;
+pub const OP_VECTOR_ALL_TRUE: u64 = 179;
+pub const OP_VECTOR_HIGH_BITS: u64 = 180;
+pub const OP_TAIL_CALL: u64 = 181;
+pub const OP_VECTOR_INTEGER_COMPARE: u64 = 182;
+pub const OP_VECTOR_FLOAT_ADD: u64 = 185;
+pub const OP_VECTOR_FLOAT_SUB: u64 = 186;
+pub const OP_VECTOR_FLOAT_MUL: u64 = 187;
+pub const OP_VECTOR_FLOAT_DIV: u64 = 188;
+pub const OP_VECTOR_FLOAT_SQRT: u64 = 189;
+pub const OP_VECTOR_FLOAT_COMPARE: u64 = 190;
+pub const OP_VECTOR_FLOAT_NEG: u64 = 191;
+pub const OP_VECTOR_FLOAT_ABS: u64 = 192;
+pub const OP_VECTOR_FLOAT_COPY_SIGN: u64 = 193;
+pub const OP_VECTOR_FLOAT_FMA_32: u64 = 194;
+pub const OP_VECTOR_FLOAT_FMA_64: u64 = 195;
+pub const OP_VECTOR_FLOAT_CEIL: u64 = 196;
+pub const OP_VECTOR_FLOAT_FLOOR: u64 = 197;
+pub const OP_VECTOR_FLOAT_TRUNC: u64 = 198;
+pub const OP_VECTOR_FLOAT_NEAREST: u64 = 199;
+pub const OP_VECTOR_FLOAT_MIN: u64 = 200;
+pub const OP_VECTOR_FLOAT_MAX: u64 = 201;
+pub const OP_VECTOR_MUL: u64 = 202;
+pub const OP_VECTOR_SHIFT_LEFT: u64 = 203;
+pub const OP_VECTOR_SHIFT_RIGHT_LOGICAL: u64 = 204;
+pub const OP_VECTOR_SHIFT_RIGHT_ARITHMETIC: u64 = 205;
+pub const OP_VECTOR_INTEGER_MIN_MAX: u64 = 206;
+
+// The request's layout.
+pub const ARGUMENT_COUNT: u64 = 0;
+pub const RETURN_VALUE: u64 = 1;
+pub const HEADER_WORDS: u64 = 2;
+pub const INSTRUCTION_WORDS: u64 = 4;
+pub const NO_VALUE: u64 = 18446744073709551615;
+pub const TRAP_VALUE: u64 = 18446744073709551614;
+// Absent from a value map (`Option::None`).
+pub const ABSENT: u64 = 18446744073709551615;
+
+// ABI limits.
+pub const GP_REGISTER_ARGUMENTS: u64 = 6;
+pub const AARCH64_GP_ARGUMENTS: u64 = 8;
+pub const AARCH64_TAIL_RESERVED_GP: u64 = 2;
+pub const XMM_REGISTER_ARGUMENTS: u64 = 8;
+pub const AARCH64_FP_ARGUMENTS: u64 = 8;
+pub const AARCH64_CALL_FLOAT_BITS: u32 = 4;
+pub const INDIRECT_CALL: u64 = 9223372036854775808;
+pub const WINDOWS_ABI: u64 = 9223372036854775808;
+pub const WIN64_REFERENCE_CALL: u64 = 1;
+pub const WINDOWS_REGISTER_ARGUMENTS: u64 = 4;
+pub const STACK_PROBE_INTERVAL: u64 = 4096;
+pub const WORD_BYTES: u64 = 8;
+pub const CFG_HOME_BYTES: u64 = 8;
+// GP_REGISTER_ARGUMENTS + STACK_PROBE_INTERVAL / WORD_BYTES - 1.
+pub const MAX_GP_ARGUMENTS: u64 = 517;
+pub const GP_RESULTS: u64 = 2;
+pub const FLOAT_RETURN_LAYOUT: u64 = 3;
+pub const WIDE_INTEGER_CELLS: u64 = 2;
+pub const INTEGER_CELL_BITS: u64 = 64;
+pub const SIMD_BYTES: u64 = 16;
+pub const SIMD_LANE_INDEX_SHIFT: u32 = 8;
+pub const SIMD_CONDITION_SHIFT: u32 = 8;
+pub const X86_VECTOR_MUL_SSE41: u64 = 256;
+pub const VECTOR_SHIFT_IMMEDIATE: u64 = 256;
+pub const VECTOR_MINMAX_SIGNED: u64 = 256;
+pub const VECTOR_MINMAX_MINIMUM: u64 = 512;
+pub const X86_HARDWARE_POPCOUNT: u64 = 1;
+pub const X86_SWIZZLE_ZERO_HIGH: u64 = 1;
+pub const X86_SWIZZLE_ZERO_INDEX: u64 = 128;
+pub const MAX_LINEARIZED_BRANCHES: u64 = 32;
+pub const MIN_DUPLICATED_INSTRUCTIONS_FOR_CFG: u64 = 32;
+pub const LIBCALL_TARGET_BASE: u64 = 4294967296;
+pub const MEMMOVE_LIBCALL: u64 = 0;
+pub const FUNCTION_NAMESPACE: u32 = 0;
+pub const DATA_NAMESPACE: u32 = 1;
+pub const U32_MAX: u64 = 4294967295;
+pub const LOW_32: u64 = 4294967295;
+pub const SIGN_32: u64 = 2147483648;
+pub const I32_MAX: u64 = 2147483647;
+pub const U64_MAX: u64 = 18446744073709551615;
+
+// The shim's calling convention codes (trace.rs `call_conv_code`).
+pub const CC_SYSTEM_V: u32 = 1;
+pub const CC_WINDOWS: u32 = 2;
+pub const CC_APPLE_AARCH64: u32 = 3;
+pub const CC_TAIL: u32 = 4;
+
+// `IntCC` codes (the shim's and the request's are the same).
+pub const CC_EQ: u64 = 0;
+pub const CC_SLT: u64 = 2;
+pub const CC_SGE: u64 = 3;
+pub const CC_SGT: u64 = 4;
+pub const CC_SLE: u64 = 5;
+pub const CC_ULT: u64 = 6;
+pub const CC_UGE: u64 = 7;
+pub const CC_UGT: u64 = 8;
+pub const CC_ULE: u64 = 9;
+pub const CC_NE: u64 = 1;
+// `FloatCC` codes used by the lowering.
+pub const FCC_UNORDERED: u64 = 1;
+pub const FCC_LESS_THAN: u64 = 6;
+pub const FCC_GREATER_THAN: u64 = 8;
+pub const FCC_GREATER_THAN_OR_EQUAL: u64 = 9;
+
+// Memory flag bits (codes.rs `MEMFLAG`).
+pub const MEM_NOTRAP: u32 = 1;
+pub const MEM_BIG_ENDIAN: u32 = 8;
+
+// Where an AArch64 argument lives: the kind in the high word.
+pub const ARG_GP: u64 = 0;
+pub const ARG_FLOAT: u64 = 1;
+pub const ARG_STACK: u64 = 2;
+pub const ARG_STACK_PAIR: u64 = 3;
+pub const ARG_KIND_SHIFT: u32 = 32;
+
+// What the target allows (the Rust lowering reads these off the ISA).
+pub copy struct Target {
+    aarch64: bool,
+    // Ordinary objects use CPU memory faults directly.
+    hardware_faults: bool,
+    canonicalize_nans: bool,
+    x86: bool,
+    pshufb: bool,
+    sse41: bool,
+    fma: bool,
+    popcnt: bool,
+    round: bool,
+}
+
+// The module's declarations, when the request has them.
+pub struct Decls {
+    present: bool,
+    functions: u64,
+    // Per data object: 1 when its linkage is Local or Hidden.
+    data_local: ChunkSeq[u8],
+}
+
+// An AArch64 argument layout (`Aarch64Arguments`).
+pub struct Layout {
+    ok: bool,
+    locs: ChunkSeq[u64],
+    gp: u64,
+    fp: u64,
+}
+
+// The machine ids of each value: its low cell, and its high cell for an
+// i128 (`Values`).
+pub struct Values {
+    low: ChunkSeq[u64],
+    high: ChunkSeq[u64],
+}
+
+pub struct Machine {
+    t: Target,
+    arity: u64,
+    return_cells: u64,
+    float_return: bool,
+    words: ChunkSeq[u64],
+    relocations: bool,
+    branches: u64,
+    emitted: ChunkSeq[u8],
+    duplicated: u64,
+    needs_cfg: bool,
+    has_entry: bool,
+    entry: Layout,
+    decls: Decls,
+    // The instruction the lowering declined at, or NONE.
+    failed: u32,
+}
+
+pub fn loc(kind: u64, n: u64) -> u64 {
+    wrapping_shl_u64(kind, ARG_KIND_SHIFT) | n
+}
+
+pub fn loc_kind(l: u64) -> u64 {
+    wrapping_shr_u64(l, ARG_KIND_SHIFT)
+}
+
+pub fn loc_n(l: u64) -> u64 {
+    l & LOW_32
+}
+
+pub fn no_layout() -> Layout {
+    Layout { ok: false, locs: ChunkSeq::new[u64](), gp: 0, fp: 0 }
+}
+
+pub fn new_values(n: u64) -> Values {
+    let mut low = ChunkSeq::new[u64]();
+    let mut high = ChunkSeq::new[u64]();
+    for k in 0..n {
+        low.push(ABSENT);
+        high.push(ABSENT);
+    }
+    Values { low: low, high: high }
+}
+
+pub fn copy_u64s(in s: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    for k in 0..s.len() {
+        out.push(s.try_get(k).unwrap_or(0));
+    }
+    out
+}
+
+pub fn copy_u8s(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    for k in 0..s.len() {
+        out.push(s.try_get(k).unwrap_or(0));
+    }
+    out
+}
+
+pub fn copy_values(in v: Values) -> Values {
+    Values { low: copy_u64s(in v.low), high: copy_u64s(in v.high) }
+}
+
+impl Values {
+    pub fn lo(in self, v: u32) -> u64 {
+        self.low.try_get(w(v)).unwrap_or(ABSENT)
+    }
+
+    pub fn hi(in self, v: u32) -> u64 {
+        self.high.try_get(w(v)).unwrap_or(ABSENT)
+    }
+
+    pub fn set_lo(inout self, v: u32, id: u64) {
+        let ok = self.low.try_set(w(v), id);
+    }
+
+    pub fn set_hi(inout self, v: u32, id: u64) {
+        let ok = self.high.try_set(w(v), id);
+    }
+}
+
+// ----- types ------------------------------------------------------------
+
+// `integer_width`: the bits of i8..i64, or 0.
+pub fn integer_width(ty: u32) -> u64 {
+    if ty == TY_I8 || ty == TY_I16 || ty == TY_I32 || ty == TY_I64 {
+        lane_bits(ty)
+    } else {
+        0
+    }
+}
+
+// `float_width`: the bits of f32 or f64, or 0.
+pub fn float_width(ty: u32) -> u64 {
+    if ty == TY_F32 || ty == TY_F64 {
+        lane_bits(ty)
+    } else {
+        0
+    }
+}
+
+pub fn ty_bytes(ty: u32) -> u64 {
+    self::types::bytes(ty)
+}
+
+pub fn vector_type(ty: u32) -> bool {
+    is_vector(ty) && ty_bytes(ty) == SIMD_BYTES
+}
+
+pub fn lane_count(ty: u32) -> u64 {
+    wrapping_shl_u64(1, self::types::lanes_log2(ty))
+}
+
+// `AbiParam::new(ty)`: no extension.
+pub fn plain(p: AbiParam) -> bool {
+    p.ext == 0
+}
+
+// ----- bits -------------------------------------------------------------
+
+pub fn is_power_of_two(x: u64) -> bool {
+    x != 0 && (x & wrapping_sub(x, 1)) == 0
+}
+
+pub fn trailing_zeros(x: u64) -> u64 {
+    if x == 0 {
+        return INTEGER_CELL_BITS;
+    }
+    let mut n: u64 = 0;
+    let mut v = x;
+    loop {
+        if (v & 1) != 0 {
+            break;
+        }
+        v = wrapping_shr_u64(v, 1);
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+// The low `bits` bits of `x` (`integer_bits`).
+pub fn integer_bits(x: u64, ty: u32) -> u64 {
+    let width = integer_width(ty);
+    if width == 0 || width >= INTEGER_CELL_BITS {
+        return x;
+    }
+    x & wrapping_sub(wrapping_shl_u64(1, n32(width)), 1)
+}
+
+// Sign-extends the low `bits` bits of `x` to 64.
+pub fn sign_extend(x: u64, bits: u64) -> u64 {
+    if bits >= INTEGER_CELL_BITS || bits == 0 {
+        return x;
+    }
+    let mask = wrapping_sub(wrapping_shl_u64(1, n32(bits)), 1);
+    let low = x & mask;
+    let sign = wrapping_shl_u64(1, n32(wrapping_sub(bits, 1)));
+    if (low & sign) != 0 {
+        low | (mask ^ U64_MAX)
+    } else {
+        low
+    }
+}
+
+// `sign_extended_immediate`: the literal as an i32's 32 bits, or ABSENT
+// when it does not fit.
+pub fn sign_extended_immediate(bits: u64, ty: u32) -> u64 {
+    let width = integer_width(ty);
+    if width == 0 {
+        return ABSENT;
+    }
+    if width < INTEGER_CELL_BITS {
+        return sign_extend(bits, width) & LOW_32;
+    }
+    let low = sign_extend(bits, 32);
+    if low != bits {
+        return ABSENT;
+    }
+    bits & LOW_32
+}
+
+// An `Offset32`'s value as 32 bits.
+pub fn offset32(bits: u64) -> u64 {
+    bits & LOW_32
+}
+
+// ----- the record writer -----------------------------------------------
+
+impl Machine {
+    pub fn append(inout self, op: u64, a: u64, b: u64, c: u64) -> u64 {
+        let value = wrapping_add(
+            self.arity,
+            wrapping_sub(self.words.len(), HEADER_WORDS) / INSTRUCTION_WORDS
+        );
+        self.words.push(op);
+        self.words.push(a);
+        self.words.push(b);
+        self.words.push(c);
+        value
+    }
+
+    pub fn has_x86_shuffle(in self) -> bool {
+        self.t.x86 && self.t.pshufb
+    }
+
+    pub fn has_x86_sse41(in self) -> bool {
+        self.t.x86 && self.t.sse41
+    }
+
+    pub fn has_x86_fma(in self) -> bool {
+        self.t.x86 && self.t.fma
+    }
+
+    pub fn has_round(in self) -> bool {
+        self.t.aarch64 || (self.t.x86 && self.t.round)
+    }
+
+    // `normalize_abi_integer`.
+    pub fn normalize(inout self, cell: u64, ty: u32) -> u64 {
+        let width = integer_width(ty);
+        if width != 0 && width < INTEGER_CELL_BITS {
+            return self.append(OP_TRUNCATE, cell, INTEGER_CELL_BITS, width);
+        }
+        cell
+    }
+
+    pub fn supports_memory_access(in self, flags: u32) -> bool {
+        (flags & MEM_NOTRAP) != 0 || self.t.hardware_faults
+    }
+
+    pub fn supports_atomic_access(in self, flags: u32) -> bool {
+        supports_memory_format(flags) && self.supports_memory_access(flags)
+    }
+
+    pub fn supports_division(in self, ty: u32) -> bool {
+        self.t.aarch64 || (self.t.hardware_faults && (ty == TY_I32 || ty == TY_I64))
+    }
+
+    pub fn emits_trap(in self, in f: Func, inst: u32) -> bool {
+        (self.t.hardware_faults || self.t.aarch64) && f.inst(inst).cat == Cat::Trap
+    }
+
+    pub fn mark_emitted(inout self, b: u32) -> bool {
+        let was = self.emitted.try_get(w(b)).unwrap_or(0) != 0;
+        let ok = self.emitted.try_set(w(b), 1);
+        was
+    }
+
+    pub fn decl_function_ok(in self, index: u64) -> bool {
+        !self.decls.present || index < self.decls.functions
+    }
+}
+
+// `supports_memory_format`: not big-endian (no flags are `checked`).
+pub fn supports_memory_format(flags: u32) -> bool {
+    (flags & MEM_BIG_ENDIAN) == 0
+}
+
+// ----- ABI ---------------------------------------------------------------
+
+// `aarch64_arguments` over `n` parameters read by `param(k)`.
+pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
+    let n = param_count(in f, sig);
+    let mut args = Layout {
+        ok: true,
+        locs: ChunkSeq::new[u64](),
+        gp: if convention == CC_TAIL {
+            AARCH64_TAIL_RESERVED_GP
+        } else {
+            0
+        },
+        fp: 0
+    };
+    let mut stack: u64 = 0;
+    let mut wide_on_stack = false;
+    for k in 0..n {
+        let p = param_of(in f, sig, n32(k));
+        let ty = p.ty;
+        let wide = ty == TY_I128;
+        let float = float_width(ty) != 0;
+        if !plain(p) || (!wide && !float && integer_width(ty) == 0) {
+            return no_layout();
+        }
+        let mut register = ABSENT;
+        if wide {
+            let first = if convention != CC_APPLE_AARCH64 {
+                wrapping_add(args.gp, args.gp % WIDE_INTEGER_CELLS)
+            } else {
+                args.gp
+            };
+            let end = wrapping_add(first, WIDE_INTEGER_CELLS);
+            if end <= AARCH64_GP_ARGUMENTS {
+                args.gp = end;
+                register = loc(ARG_GP, first);
+            } else {
+                wide_on_stack = true;
+            }
+        } else if float {
+            if args.fp < AARCH64_FP_ARGUMENTS {
+                register = loc(ARG_FLOAT, args.fp);
+                args.fp = wrapping_add(args.fp, 1);
+            }
+        } else if args.gp < AARCH64_GP_ARGUMENTS {
+            if wide_on_stack {
+                return no_layout();
+            }
+            register = loc(ARG_GP, args.gp);
+            args.gp = wrapping_add(args.gp, 1);
+        }
+        if register != ABSENT {
+            args.locs.push(register);
+        } else {
+            let bytes = ty_bytes(ty);
+            let slot = if convention == CC_APPLE_AARCH64 {
+                bytes
+            } else if bytes > WORD_BYTES {
+                bytes
+            } else {
+                WORD_BYTES
+            };
+            let rem = stack & wrapping_sub(slot, 1);
+            let offset = if rem == 0 {
+                stack
+            } else {
+                wrapping_add(stack, wrapping_sub(slot, rem))
+            };
+            stack = wrapping_add(offset, slot);
+            if stack > STACK_PROBE_INTERVAL {
+                return no_layout();
+            }
+            args.locs.push(
+                if wide {
+                    loc(ARG_STACK_PAIR, offset)
+                } else {
+                    loc(ARG_STACK, offset)
+                }
+            );
+        }
+    }
+    args
+}
+
+pub fn layout_has_stack(in l: Layout) -> bool {
+    for k in 0..l.locs.len() {
+        let kind = loc_kind(l.locs.try_get(k).unwrap_or(0));
+        if kind == ARG_STACK || kind == ARG_STACK_PAIR {
+            return true;
+        }
+    }
+    false
+}
+
+// A signature's parameters: `sig` NONE is the function's own.
+pub fn param_count(in f: Func, sig: u32) -> u64 {
+    if sig == NONE {
+        w(f.sig.pn)
+    } else {
+        w(f.sig_data(sig).pn)
+    }
+}
+
+pub fn param_of(in f: Func, sig: u32, k: u32) -> AbiParam {
+    if sig == NONE {
+        f.param_abi(k)
+    } else {
+        f.sig_param_abi(sig, k)
+    }
+}
+
+pub fn return_count(in f: Func, sig: u32) -> u64 {
+    if sig == NONE {
+        w(f.sig.rn)
+    } else {
+        w(f.sig_data(sig).rn)
+    }
+}
+
+pub fn return_of(in f: Func, sig: u32, k: u32) -> AbiParam {
+    if sig == NONE {
+        f.abi.try_get(wrapping_add(w(f.sig.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+    } else {
+        f.sig_return_abi(sig, k)
+    }
+}
+
+pub fn call_conv_of(in f: Func, sig: u32) -> u32 {
+    if sig == NONE {
+        f.sig.cc
+    } else {
+        f.sig_data(sig).cc
+    }
+}
+
+// `x86_argument_cells`: (cells, floats), or (ABSENT, 0).
+pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
+    let mut cells: u64 = 0;
+    let mut floats: u64 = 0;
+    for k in 0..param_count(in f, sig) {
+        let p = param_of(in f, sig, n32(k));
+        if integer_width(p.ty) != 0 && plain(p) {
+            cells = wrapping_add(cells, 1);
+        } else if p.ty == TY_I128 && plain(p) {
+            cells = wrapping_add(cells, WIDE_INTEGER_CELLS);
+            if cells > GP_REGISTER_ARGUMENTS {
+                return (ABSENT, 0);
+            }
+        } else if float_width(p.ty) != 0 && plain(p) {
+            floats = wrapping_add(floats, 1);
+        } else {
+            return (ABSENT, 0);
+        }
+    }
+    if cells <= MAX_GP_ARGUMENTS && floats <= XMM_REGISTER_ARGUMENTS {
+        (cells, floats)
+    } else {
+        (ABSENT, 0)
+    }
+}
+
+// `integer_return_cells`, or ABSENT.
+pub fn integer_return_cells(in f: Func, sig: u32) -> u64 {
+    let n = return_count(in f, sig);
+    if n == 1 {
+        let r = return_of(in f, sig, 0);
+        if r.ty == TY_I128 && plain(r) {
+            return WIDE_INTEGER_CELLS;
+        }
+    }
+    if n > GP_RESULTS {
+        return ABSENT;
+    }
+    for k in 0..n {
+        let r = return_of(in f, sig, n32(k));
+        if integer_width(r.ty) == 0 || !plain(r) {
+            return ABSENT;
+        }
+    }
+    n
+}
+
+pub fn returns_float(in f: Func, sig: u32) -> bool {
+    if return_count(in f, sig) != 1 {
+        return false;
+    }
+    let r = return_of(in f, sig, 0);
+    float_width(r.ty) != 0 && plain(r)
+}
+
+pub fn windows_scalar(p: AbiParam) -> bool {
+    (integer_width(p.ty) != 0 || float_width(p.ty) != 0) && plain(p)
+}
+
+pub fn windows_signature(in f: Func, sig: u32) -> bool {
+    let n = param_count(in f, sig);
+    if n > MAX_GP_ARGUMENTS || return_count(in f, sig) > 1 {
+        return false;
+    }
+    for k in 0..n {
+        if !windows_scalar(param_of(in f, sig, n32(k))) {
+            return false;
+        }
+    }
+    for k in 0..return_count(in f, sig) {
+        if !windows_scalar(return_of(in f, sig, n32(k))) {
+            return false;
+        }
+    }
+    true
+}
+
+// ----- entry -------------------------------------------------------------
+
+// `entry_values`: binds the entry block's parameters; false when the
+// lowering declines.
+pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Values) -> bool {
+    let n = w(f.nparams(block));
+    if n != w(f.sig.pn) {
+        return false;
+    }
+    let windows = f.sig.cc == CC_WINDOWS;
+    let mut xmm: u64 = 0;
+    for index in 0..n {
+        let value = f.param(block, n32(index));
+        let ty = f.value_type(value);
+        let p = f.param_abi(n32(index));
+        if ty != p.ty {
+            return false;
+        }
+        if m.has_entry {
+            let l = m.entry.locs.try_get(index).unwrap_or(0);
+            let kind = loc_kind(l);
+            let at = loc_n(l);
+            if kind == ARG_GP {
+                continue;
+            }
+            if kind == ARG_FLOAT {
+                let width = float_width(ty);
+                if width == 0 {
+                    return false;
+                }
+                values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, at, 0, width));
+            } else if kind == ARG_STACK {
+                let fw = float_width(ty);
+                if fw != 0 {
+                    values.set_lo(value, m.append(OP_FLOAT_STACK_ARGUMENT, at, 0, fw));
+                } else {
+                    let iw = integer_width(ty);
+                    if iw == 0 {
+                        return false;
+                    }
+                    values.set_lo(value, m.append(OP_STACK_ARGUMENT, at, 0, iw));
+                }
+            } else {
+                values.set_lo(value, m.append(OP_STACK_ARGUMENT, at, 0, INTEGER_CELL_BITS));
+                values.set_hi(
+                    value,
+                    m.append(OP_STACK_ARGUMENT, wrapping_add(at, WORD_BYTES), 0, INTEGER_CELL_BITS)
+                );
+            }
+        } else {
+            let width = float_width(ty);
+            if width != 0 {
+                if windows {
+                    if index < WINDOWS_REGISTER_ARGUMENTS {
+                        values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, index, 0, width));
+                    }
+                } else {
+                    values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, xmm, 0, width));
+                    xmm = wrapping_add(xmm, 1);
+                }
+            }
+        }
+    }
+    let mut next: u64 = 0;
+    for index in 0..n {
+        let value = f.param(block, n32(index));
+        let ty = f.value_type(value);
+        if m.has_entry {
+            let l = m.entry.locs.try_get(index).unwrap_or(0);
+            if loc_kind(l) != ARG_GP {
+                continue;
+            }
+            next = loc_n(l);
+        } else if windows {
+            let width = float_width(ty);
+            if width != 0 {
+                if index >= WINDOWS_REGISTER_ARGUMENTS {
+                    values.set_lo(value, m.append(OP_FLOAT_STACK_ARGUMENT, index, 0, width));
+                }
+            } else {
+                values.set_lo(value, m.normalize(index, ty));
+            }
+            continue;
+        } else if float_width(ty) != 0 {
+            continue;
+        }
+        values.set_lo(value, m.normalize(next, ty));
+        next = wrapping_add(next, 1);
+        if ty == TY_I128 {
+            values.set_hi(value, next);
+            next = wrapping_add(next, 1);
+        }
+    }
+    true
+}
+
+// ----- value facts -------------------------------------------------------
+
+// `constant_bits`: (true, the iconst's bits) or (false, 0).
+pub fn constant_bits(in f: Func, v: u32) -> (bool, u64) {
+    let r = f.resolve(v);
+    let x = f.val(r);
+    if x.kind != ValKind::Result {
+        return (false, 0);
+    }
+    let row = f.inst(x.a);
+    if row.cat == Cat::Iconst {
+        (true, row.imm)
+    } else {
+        (false, 0)
+    }
+}
+
+// A value's type after aliases (`value_type(resolve_aliases(v))`).
+pub fn vty(in f: Func, v: u32) -> u32 {
+    f.value_type(f.resolve(v))
+}
+
+// `stack_location`: (slot, offset), or (ABSENT, 0).
+pub fn stack_location(in f: Func, slot: u32, offset_bits: u64, access: u64) -> (u64, u64) {
+    let off = offset32(offset_bits);
+    if (off & SIGN_32) != 0 {
+        return (ABSENT, 0);
+    }
+    if w(slot) >= f.slots.len() {
+        return (ABSENT, 0);
+    }
+    let size = w(
+        f.slots.try_get(w(slot)).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 }).size
+    );
+    let end = wrapping_add(off, access);
+    if end > U32_MAX || end > size {
+        return (ABSENT, 0);
+    }
+    (w(slot), off)
+}
+
+// `stack_operand`: an address that is a `stack_addr` plus `offset`.
+pub fn stack_operand(in f: Func, base: u32, offset_bits: u64, access: u64) -> (u64, u64) {
+    let x = f.val(f.resolve(base));
+    if x.kind != ValKind::Result {
+        return (ABSENT, 0);
+    }
+    let row = f.inst(x.a);
+    if row.cat != Cat::StackAddr {
+        return (ABSENT, 0);
+    }
+    let a = sign_extend(offset32(row.offset), 32);
+    let b = sign_extend(offset32(offset_bits), 32);
+    let sum = wrapping_add(a, b);
+    // An i32 sum that overflows is no operand.
+    if sign_extend(sum & LOW_32, 32) != sum {
+        return (ABSENT, 0);
+    }
+    stack_location(in f, row.ent, sum, access)
+}

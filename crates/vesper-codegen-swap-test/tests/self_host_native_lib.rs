@@ -730,3 +730,178 @@ fn cranelift_native_builds_the_same_functions() {
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+/// The target bits of @vesper/cranelift-native's machine differential
+/// (packages/vesper-cranelift-native/src/machine_cfg.ves).
+mod machine_target {
+    pub const AARCH64: u64 = 1;
+    pub const HARDWARE_FAULTS: u64 = 2;
+    pub const CANONICALIZE_NANS: u64 = 4;
+    pub const X86: u64 = 8;
+    pub const PSHUFB: u64 = 16;
+    pub const SSE41: u64 = 32;
+    pub const FMA: u64 = 64;
+    pub const POPCNT: u64 = 128;
+    pub const ROUND: u64 = 256;
+}
+
+/// The x86-64 target the machine differential lowers for: Cranelift's
+/// baseline, or with `features` enabled.
+fn x86_isa(
+    features: &[&str],
+) -> std::sync::Arc<dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa> {
+    use vesper_cranelift_sys::cranelift_codegen::isa;
+    use vesper_cranelift_sys::cranelift_codegen::settings::{self, Configurable};
+    let mut builder = isa::lookup_by_name(X86_64_LINUX).expect("an x86-64 backend");
+    for feature in features {
+        builder.enable(feature).expect("a known x86-64 feature");
+    }
+    builder
+        .finish(settings::Flags::new(settings::builder()))
+        .expect("an x86-64 target")
+}
+
+const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
+
+/// The target bits of an x86-64 ISA, as the Rust lowering reads them.
+fn x86_bits(isa: &dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa) -> u64 {
+    let flag = |name: &str| {
+        isa.isa_flags()
+            .iter()
+            .any(|f| f.name == name && f.as_bool() == Some(true))
+    };
+    let mut bits = machine_target::X86;
+    if isa.has_x86_pshufb_lowering() {
+        bits |= machine_target::PSHUFB;
+    }
+    if flag("has_sse41") {
+        bits |= machine_target::SSE41;
+    }
+    if isa.has_native_fma() && flag("has_avx") {
+        bits |= machine_target::FMA;
+    }
+    if flag("has_popcnt") {
+        bits |= machine_target::POPCNT;
+    }
+    if isa.has_round() {
+        bits |= machine_target::ROUND;
+    }
+    bits
+}
+
+use vesper::native::machine::ProgramWords;
+
+/// A machine differential target: (name, x86-64 target, AArch64, hardware
+/// faults, canonical NaNs).
+type MachineTarget<'a> = (
+    &'a str,
+    Option<&'a dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa>,
+    bool,
+    bool,
+    bool,
+);
+
+/// A machine answer's program: words and the fallback's words, or `None`
+/// when the Vesper lowering declined.
+fn machine_program(words: &[u64]) -> Result<Option<ProgramWords>, String> {
+    let mut at = words.iter().copied();
+    let mut next = || at.next().ok_or("a short machine answer");
+    if next()? != cranelift_native::REPLAYED {
+        return Err(format!("the replay answered {words:?}"));
+    }
+    if next()? == 0 {
+        return Ok(None);
+    }
+    let list = |next: &mut dyn FnMut() -> Result<u64, &'static str>| -> Result<Vec<u64>, String> {
+        let _relocations = next()?;
+        let n = next()?;
+        (0..n).map(|_| next().map_err(String::from)).collect()
+    };
+    let primary = list(&mut next)?;
+    let has_fallback = next()? != 0;
+    let fallback = list(&mut next)?;
+    Ok(Some((primary, has_fallback.then_some(fallback))))
+}
+
+/// Every function the driver built through the shim, lowered to the
+/// Vesper backend's machine words by @vesper/cranelift-native
+/// (src/native_machine.rs in Vesper, SH7 slice 6 step 2, #2216) for
+/// several targets: the same words, fallback and declines as the Rust
+/// lowering.
+#[test]
+fn cranelift_native_lowers_the_same_machine_words() {
+    let package = check_harness::Package::load(CRANELIFT_NATIVE);
+    let replay = package.entry("replay_trace", true);
+    let machine = package.entry("machine_trace", true);
+    let baseline = x86_isa(&[]);
+    let featured = x86_isa(&["has_sse41", "has_avx", "has_fma", "has_popcnt", "has_ssse3"]);
+    let targets: [MachineTarget; 5] = [
+        ("x86-64 hosted", Some(&*baseline), false, true, false),
+        ("x86-64 featured", Some(&*featured), false, false, true),
+        ("no target", None, false, false, false),
+        ("aarch64 hosted", None, true, true, false),
+        ("aarch64 canonical", None, true, false, true),
+    ];
+    let mut compared = 0;
+    let mut lowered = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let Ok(func) = replay
+                .words(&bytes)
+                .get(1..)
+                .ok_or_else(String::new)
+                .and_then(cranelift_native::rebuild)
+            else {
+                failures.push(format!("{library} function {n}: cannot rebuild"));
+                continue;
+            };
+            for &(name, isa, aarch64, faults, nans) in &targets {
+                compared += 1;
+                let mut bits = isa.map_or(0, x86_bits);
+                if aarch64 {
+                    bits |= machine_target::AARCH64;
+                }
+                if faults {
+                    bits |= machine_target::HARDWARE_FAULTS;
+                }
+                if nans {
+                    bits |= machine_target::CANONICALIZE_NANS;
+                }
+                let rust = vesper::native::machine::hosted_program_words(
+                    &func, isa, aarch64, faults, nans,
+                );
+                let mut input = bytes.clone();
+                input.extend_from_slice(&bits.to_le_bytes());
+                let fail = |why: String| format!("{library} function {n} ({name}): {why}");
+                let answer = machine.words(&input);
+                match machine_program(&answer) {
+                    Ok(vesper) if vesper == rust => {
+                        if rust.is_some() {
+                            lowered += 1;
+                        }
+                    }
+                    Ok(vesper) => failures.push(fail(format!(
+                        "Rust {rust:?}\nVesper {vesper:?}\nanswer {answer:?}\n{}",
+                        t.clif
+                    ))),
+                    Err(why) => failures.push(fail(why)),
+                }
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native machine: {} of {compared} lowerings the same ({lowered} lowered)",
+        compared - failures.len()
+    );
+    assert!(lowered > 0, "no function lowered to machine words");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
