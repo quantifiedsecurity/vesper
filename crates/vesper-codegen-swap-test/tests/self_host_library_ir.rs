@@ -7,8 +7,10 @@
 //! `export_plans` hook sees), and returns the program as `put_program`
 //! words. At every stage, the program read back must be `Debug`-equal to
 //! Rust's after `library_program` through that stage, and a Rust error must
-//! be a refusal; only closure bodies whose `sink` parameters hold a `Box`
-//! (lent captures the input does not name) are not ported yet. For an optimized build, the inliner
+//! be a refusal; only a closure body whose `sink` parameters hold a `Box`
+//! and whose call does not say whether it is lent (a method or effect
+//! operation, a generic function parameter) is not ported yet. For an
+//! optimized build, the inliner
 //! input the package writes for the optimized program must also be
 //! tests/common/inline_words.rs `inline_input`'s bytes for Rust's.
 //!
@@ -65,7 +67,7 @@ const MORE_ROOTS_TASK: u64 = 8;
 const MIN_CHANGED: usize = 8;
 /// The compared fixture programs with elaborated `Box` drops (the `Box`
 /// fixtures and the pilot libraries, optimized and not).
-const MIN_DROPPED: usize = 8;
+const MIN_DROPPED: usize = 12;
 /// The compared fixture programs with `@fip` reuse (box_fip, optimized and
 /// not).
 const MIN_REUSED: usize = 2;
@@ -264,6 +266,86 @@ pub fn looped(n: u64) -> u64 {
 }",
     ),
     (
+        "box_lent",
+        "pub enum Tree {
+    Leaf(u64),
+    Node(Box[Tree], Box[Tree]),
+}
+fn depth(in t: Tree) -> u64 {
+    match t {
+        Tree::Leaf(x) => x,
+        Tree::Node(l, r) => 2,
+    }
+}
+fn take(sink b: Box[u64]) -> u64 {
+    match b {
+        Box(x) => x,
+    }
+}
+fn apply(f: fn(u64) -> u64) -> u64 {
+    wrapping_add(f(1), f(2))
+}
+fn once(sink f: fn@linear() -> u64) -> u64 {
+    f()
+}
+pub fn lent(n: u64) -> u64 {
+    let t = Tree::Node(Box::new(Tree::Leaf(n)), Box::new(Tree::Leaf(2)));
+    let r = apply(|x: u64| wrapping_add(x, depth(in t)));
+    wrapping_add(r, depth(in t))
+}
+pub fn owned(n: u64) -> u64 {
+    let b = Box::new(n);
+    once(|| take(b))
+}",
+    ),
+    (
+        "box_moves",
+        "fn take(sink b: Box[u64]) -> u64 {
+    match b {
+        Box(x) => x,
+    }
+}
+pub fn gate(c: bool, n: u64) -> u64 {
+    let b = Box::new(n);
+    if c {
+        return take(b);
+    }
+    3
+}
+pub fn sel(k: u64, n: u64) -> u64 {
+    let b = Box::new(n);
+    let mut r: u64 = 1;
+    match k {
+        0 => {
+            r = take(b);
+        },
+        _ => {},
+    }
+    r
+}
+pub fn skip(c: bool, n: u64) -> u64 {
+    let b = Box::new(n);
+    let mut r: u64 = 2;
+    if c {
+        r = take(b);
+    } else {}
+    r
+}
+pub fn drain(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    loop {
+        let b = Box::new(i);
+        if i == n {
+            break;
+        }
+        acc = wrapping_add(acc, take(b));
+        i = wrapping_add(i, 1);
+    }
+    acc
+}",
+    ),
+    (
         "bits",
         "pub fn bits(x: u32, n: u32) -> u32 {
     let mut y: u32 = x;
@@ -333,7 +415,7 @@ pub fn bumped(n: u64) -> u64 {
 const STATUS_OK: u64 = 0;
 const STATUS_FIP_ACTIVE: u64 = 16;
 /// A closure body's `sink` parameter holds a `Box` (src/drops.ves
-/// `DropStatus::LentClosure`): the input does not say whether it is lent.
+/// `DropStatus::LentClosure`): its call does not show whether it is lent.
 const STATUS_LENT_CLOSURE: u64 = 18;
 
 /// The stages, in order, with their words (`Stage` of src/lib.ves).
