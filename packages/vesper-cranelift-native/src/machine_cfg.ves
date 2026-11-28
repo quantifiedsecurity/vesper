@@ -1,0 +1,1349 @@
+// The block walk of src/native_machine.rs (SH7 slice 6, #2216): the
+// linear path walk, the labeled CFG with frame homes, and
+// `integer_program`'s choice between them.
+
+use self::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
+use self::machine::{
+    ABSENT, Decls, CC_APPLE_AARCH64, CC_SYSTEM_V, CC_TAIL, CC_WINDOWS, CFG_HOME_BYTES,
+    FLOAT_RETURN_LAYOUT, GP_REGISTER_ARGUMENTS, GP_RESULTS, HEADER_WORDS, INSTRUCTION_WORDS,
+    INTEGER_CELL_BITS, Machine, MAX_LINEARIZED_BRANCHES, MIN_DUPLICATED_INSTRUCTIONS_FOR_CFG,
+    NO_VALUE, OP_BLOCK_LABEL, OP_BLOCK_RETURN, OP_BRANCH_BLOCK, OP_BRANCH_LABEL, OP_BRANCH_TABLE,
+    OP_BRANCH_TABLE_TARGET, OP_BRANCH_ZERO, OP_EARLY_RETURN, OP_EDGE_LABEL, OP_FLOAT_RETURN,
+    OP_FLOAT_STACK_LOAD, OP_JUMP_LABEL, OP_RETURN_PAIR, OP_STACK_LOAD, OP_STACK_SLOT,
+    OP_STACK_STORE_QWORD, OP_TRAP, RETURN_VALUE, ARGUMENT_COUNT, STACK_PROBE_INTERVAL, TRAP_VALUE,
+    Target, U32_MAX, Values, WIDE_INTEGER_CELLS, WINDOWS_ABI, aarch64_arguments, copy_u64s,
+    copy_u8s, copy_values, entry_values, float_width, integer_return_cells, integer_width,
+    layout_has_stack, new_values, no_layout, return_of, returns_float, vty, windows_signature,
+    x86_argument_cells
+};
+use self::machine_ops::{direct_call, emit_block, stack_store_op};
+use self::types::{TY_I128, TY_I32};
+
+// How a linear path ends (`PathExit`).
+const EXIT_NONE: u64 = 0;
+const EXIT_RETURN: u64 = 1;
+const EXIT_TRAP: u64 = 2;
+
+const WORD_BITS: u64 = 64;
+const ALIGN_SHIFT_LIMIT: u32 = 64;
+// Fibonacci hashing for the (group, value) set.
+const HASH_MULTIPLIER: u64 = 11400714819323198485;
+const HASH_FOLD_SHIFT: u32 = 32;
+const GROUP_KEY_SHIFT: u32 = 32;
+
+// A lowered program (`IntegerProgram`) and the linear fallback that
+// `integer_program` keeps when it prefers the labeled form.
+pub struct Program {
+    ok: bool,
+    words: ChunkSeq[u64],
+    relocations: bool,
+    has_fallback: bool,
+    fallback: ChunkSeq[u64],
+    fallback_relocations: bool,
+    // Where a declined lowering stopped: the instruction, or NONE.
+    failed: u32,
+}
+
+pub fn no_program() -> Program {
+    Program {
+        ok: false,
+        words: ChunkSeq::new[u64](),
+        relocations: false,
+        has_fallback: false,
+        fallback: ChunkSeq::new[u64](),
+        fallback_relocations: false,
+        failed: NONE
+    }
+}
+
+fn declined(in m: Machine) -> Program {
+    let mut p = no_program();
+    p.failed = m.failed;
+    p
+}
+
+fn one_program(in words: ChunkSeq[u64], relocations: bool) -> Program {
+    Program {
+        ok: true,
+        words: copy_u64s(in words),
+        relocations: relocations,
+        has_fallback: false,
+        fallback: ChunkSeq::new[u64](),
+        fallback_relocations: false,
+        failed: NONE
+    }
+}
+
+// ----- small tables ------------------------------------------------------
+
+fn u64_at(in s: ChunkSeq[u64], k: u64) -> u64 {
+    s.try_get(k).unwrap_or(ABSENT)
+}
+
+fn set_u64(inout s: ChunkSeq[u64], k: u64, x: u64) {
+    let ok = s.try_set(k, x);
+}
+
+fn set_u32(inout s: ChunkSeq[u32], k: u64, x: u32) {
+    let ok = s.try_set(k, x);
+}
+
+fn filled_u64(n: u64, x: u64) -> ChunkSeq[u64] {
+    let mut s = ChunkSeq::with_capacity[u64](n);
+    s.resize(n, x);
+    s
+}
+
+fn filled_u32(n: u64, x: u32) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::with_capacity[u32](n);
+    s.resize(n, x);
+    s
+}
+
+fn filled_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
+
+fn bit_get(in s: ChunkSeq[u64], base: u64, k: u64) -> bool {
+    let word = s.try_get(wrapping_add(base, k / WORD_BITS)).unwrap_or(0);
+    (wrapping_shr_u64(word, wrapping_u32(k % WORD_BITS)) & 1) != 0
+}
+
+fn bit_set(inout s: ChunkSeq[u64], base: u64, k: u64) {
+    let at = wrapping_add(base, k / WORD_BITS);
+    let word = s.try_get(at).unwrap_or(0);
+    let ok = s.try_set(at, word | wrapping_shl_u64(1, wrapping_u32(k % WORD_BITS)));
+}
+
+// Rows grouped by key: items[start[k]..start[k+1]] hold key k's values
+// in insertion order.
+struct Csr {
+    start: ChunkSeq[u64],
+    items: ChunkSeq[u32],
+}
+
+fn csr(n: u64, in keys: ChunkSeq[u32], in vals: ChunkSeq[u32]) -> Csr {
+    let mut start = filled_u64(wrapping_add(n, 1), 0);
+    for k in 0..keys.len() {
+        let key = w(u32_at(in keys, k));
+        let at = wrapping_add(key, 1);
+        set_u64(inout start, at, wrapping_add(u64_at(in start, at), 1));
+    }
+    for k in 0..n {
+        let next = wrapping_add(k, 1);
+        set_u64(inout start, next, wrapping_add(u64_at(in start, next), u64_at(in start, k)));
+    }
+    let mut fill = copy_u64s(in start);
+    let mut items = filled_u32(keys.len(), 0);
+    for k in 0..keys.len() {
+        let key = w(u32_at(in keys, k));
+        let at = u64_at(in fill, key);
+        set_u32(inout items, at, u32_at(in vals, k));
+        set_u64(inout fill, key, wrapping_add(at, 1));
+    }
+    Csr { start: start, items: items }
+}
+
+impl Csr {
+    fn count(in self, key: u32) -> u64 {
+        wrapping_sub(u64_at(in self.start, wrapping_add(w(key), 1)), u64_at(in self.start, w(key)))
+    }
+
+    fn item(in self, key: u32, k: u64) -> u32 {
+        u32_at(in self.items, wrapping_add(u64_at(in self.start, w(key)), k))
+    }
+}
+
+// An open-addressed set of (group, value) keys; a stored word is key + 1.
+struct KeySet {
+    slots: ChunkSeq[u64],
+    mask: u64,
+}
+
+fn new_keyset(capacity: u64) -> KeySet {
+    let mut size: u64 = 2;
+    loop {
+        if size > wrapping_mul(capacity, 2) {
+            break;
+        }
+        size = wrapping_mul(size, 2);
+    }
+    KeySet { slots: filled_u64(size, 0), mask: wrapping_sub(size, 1) }
+}
+
+impl KeySet {
+    // Adds `key`; true when it was new.
+    fn insert(inout self, key: u64) -> bool {
+        let stored = wrapping_add(key, 1);
+        let h = wrapping_mul(key, HASH_MULTIPLIER);
+        let mut at = (h ^ wrapping_shr_u64(h, HASH_FOLD_SHIFT)) & self.mask;
+        loop {
+            let x = self.slots.try_get(at).unwrap_or(0);
+            if x == stored {
+                return false;
+            }
+            if x == 0 {
+                let ok = self.slots.try_set(at, stored);
+                return true;
+            }
+            at = wrapping_add(at, 1) & self.mask;
+        }
+        false
+    }
+}
+
+fn sort_u32(inout s: ChunkSeq[u32]) {
+    for k in 1..s.len() {
+        let x = u32_at(in s, k);
+        let mut j = k;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let y = u32_at(in s, wrapping_sub(j, 1));
+            if y <= x {
+                break;
+            }
+            set_u32(inout s, j, y);
+            j = wrapping_sub(j, 1);
+        }
+        set_u32(inout s, j, x);
+    }
+}
+
+// ----- edges -------------------------------------------------------------
+
+// `edge`: binds the destination's parameters to the edge's arguments and
+// gives its block, or NONE.
+fn edge(in f: Func, d: u32, inout values: Values) -> u32 {
+    let dest = f.dest(d);
+    let target = dest.block;
+    let n = w(f.nparams(target));
+    if n != w(dest.an) {
+        return NONE;
+    }
+    let mut lows = ChunkSeq::new[u64]();
+    let mut highs = ChunkSeq::new[u64]();
+    for k in 0..n {
+        let param = f.param(target, n32(k));
+        let raw = u32_at(in f.args, wrapping_add(w(dest.a0), k));
+        let ty = vty(in f, raw);
+        if (ty != TY_I128 && integer_width(ty) == 0 && float_width(ty) == 0)
+            || vty(in f, param) != ty
+        {
+            return NONE;
+        }
+        let arg = f.resolve(raw);
+        let mut high = ABSENT;
+        if ty == TY_I128 {
+            high = values.hi(arg);
+            if high == ABSENT {
+                return NONE;
+            }
+        }
+        let low = values.lo(arg);
+        if low == ABSENT {
+            return NONE;
+        }
+        lows.push(low);
+        highs.push(high);
+    }
+    for k in 0..n {
+        let param = f.param(target, n32(k));
+        values.set_lo(param, u64_at(in lows, k));
+        let high = u64_at(in highs, k);
+        if high != ABSENT {
+            values.set_hi(param, high);
+        }
+    }
+    target
+}
+
+// `follow_jumps`: emits the blocks of a jump chain and gives the chain's
+// final terminator, or NONE.
+fn follow_jumps(
+    inout m: Machine,
+    in f: Func,
+    first: u32,
+    inout values: Values,
+    inout visited: ChunkSeq[u8]
+) -> u32 {
+    let mut block = first;
+    loop {
+        if visited.try_get(w(block)).unwrap_or(0) != 0 {
+            m.needs_cfg = true;
+            return NONE;
+        }
+        if !f.is_inserted(block) {
+            return NONE;
+        }
+        let ok = visited.try_set(w(block), 1);
+        let start = m.words.len();
+        let terminator = emit_block(inout m, in f, block, inout values);
+        if terminator == NONE {
+            return NONE;
+        }
+        if m.mark_emitted(block) {
+            m.duplicated = wrapping_add(
+                m.duplicated,
+                wrapping_sub(m.words.len(), start) / INSTRUCTION_WORDS
+            );
+        }
+        if f.inst(terminator).cat != Cat::Jump {
+            return terminator;
+        }
+        block = edge(in f, f.dest_id(terminator, 0), inout values);
+        if block == NONE {
+            return NONE;
+        }
+    }
+    NONE
+}
+
+// `returned`: (true, low, high or ABSENT) for a matching `return`.
+fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (bool, u64, u64) {
+    let row = f.inst(terminator);
+    if row.cat != Cat::Return {
+        return (false, 0, 0);
+    }
+    let n = w(row.an);
+    if n != w(f.sig.rn) {
+        return (false, 0, 0);
+    }
+    for k in 0..n {
+        if vty(in f, f.arg(terminator, n32(k))) != return_of(in f, NONE, n32(k)).ty {
+            return (false, 0, 0);
+        }
+    }
+    if n == 0 {
+        return (true, NO_VALUE, ABSENT);
+    }
+    let first = f.resolve(f.arg(terminator, 0));
+    let low = values.lo(first);
+    if low == ABSENT {
+        return (false, 0, 0);
+    }
+    if n == 1 {
+        if m.return_cells == GP_RESULTS {
+            let high = values.hi(first);
+            if high == ABSENT {
+                return (false, 0, 0);
+            }
+            return (true, low, high);
+        }
+        return (true, low, ABSENT);
+    }
+    if n == 2 {
+        let high = values.lo(f.resolve(f.arg(terminator, 1)));
+        if high == ABSENT {
+            return (false, 0, 0);
+        }
+        return (true, low, high);
+    }
+    (false, 0, 0)
+}
+
+// `path_exit`: (EXIT_*, low, high or ABSENT). Each arm follows its path to
+// a return or trap; a rejoined suffix is emitted again for each arm.
+fn path_exit(
+    inout m: Machine,
+    in f: Func,
+    entry: u32,
+    inout values: Values,
+    inout visited: ChunkSeq[u8]
+) -> (u64, u64, u64) {
+    let terminator = follow_jumps(inout m, in f, entry, inout values, inout visited);
+    if terminator == NONE {
+        return (EXIT_NONE, 0, 0);
+    }
+    let row = f.inst(terminator);
+    if row.cat == Cat::BrTable {
+        m.needs_cfg = true;
+        return (EXIT_NONE, 0, 0);
+    }
+    if row.cat != Cat::Brif {
+        if m.emits_trap(in f, terminator) {
+            return (EXIT_TRAP, 0, 0);
+        }
+        let (ok, low, high) = returned(in m, in f, terminator, in values);
+        if ok {
+            return (EXIT_RETURN, low, high);
+        }
+        return (EXIT_NONE, 0, 0);
+    }
+    if m.branches == MAX_LINEARIZED_BRANCHES {
+        m.needs_cfg = true;
+        return (EXIT_NONE, 0, 0);
+    }
+    m.branches = wrapping_add(m.branches, 1);
+    let raw = f.arg(terminator, 0);
+    if integer_width(vty(in f, raw)) == 0 {
+        return (EXIT_NONE, 0, 0);
+    }
+    let condition = values.lo(f.resolve(raw));
+    if condition == ABSENT {
+        return (EXIT_NONE, 0, 0);
+    }
+    let branch = m.append(OP_BRANCH_ZERO, condition, 0, 0);
+    let mut yes_values = copy_values(in values);
+    let yes_block = edge(in f, f.dest_id(terminator, 0), inout yes_values);
+    if yes_block == NONE {
+        return (EXIT_NONE, 0, 0);
+    }
+    let mut yes_visited = copy_u8s(in visited);
+    let (kind, low, high) = path_exit(
+        inout m,
+        in f,
+        yes_block,
+        inout yes_values,
+        inout yes_visited
+    );
+    let mut yes_low = TRAP_VALUE;
+    let mut yes_high: u64 = 0;
+    if kind == EXIT_RETURN {
+        yes_low = low;
+        if high != ABSENT {
+            yes_high = high;
+        }
+    } else if kind != EXIT_TRAP {
+        return (EXIT_NONE, 0, 0);
+    }
+    let early = m.append(OP_EARLY_RETURN, yes_low, yes_high, branch);
+    let no_block = edge(in f, f.dest_id(terminator, 1), inout values);
+    if no_block == NONE {
+        return (EXIT_NONE, 0, 0);
+    }
+    path_exit(inout m, in f, no_block, inout values, inout visited)
+}
+
+// ----- the labeled CFG ---------------------------------------------------
+
+fn store_cfg_value(
+    inout m: Machine,
+    ty: u32,
+    value: u32,
+    in values: Values,
+    slot: u64,
+    offset: u64
+) -> bool {
+    let low = values.lo(value);
+    if low == ABSENT {
+        return false;
+    }
+    if ty == TY_I128 {
+        let high = values.hi(value);
+        let first = m.append(OP_STACK_STORE_QWORD, low, slot, offset);
+        if high == ABSENT {
+            return false;
+        }
+        let second = m.append(
+            OP_STACK_STORE_QWORD,
+            high,
+            slot,
+            wrapping_add(offset, CFG_HOME_BYTES)
+        );
+        return true;
+    }
+    let op = stack_store_op(ty);
+    if op == ABSENT {
+        return false;
+    }
+    let stored = m.append(op, low, slot, offset);
+    true
+}
+
+// `cfg_edge`: stores the edge's arguments into the target's parameter
+// homes and jumps to its label.
+fn cfg_edge(
+    inout m: Machine,
+    in f: Func,
+    d: u32,
+    in labels: ChunkSeq[u64],
+    in homes: ChunkSeq[u64],
+    slot: u64,
+    in values: Values
+) -> bool {
+    let dest = f.dest(d);
+    let target = dest.block;
+    let n = w(f.nparams(target));
+    if n != w(dest.an) {
+        return false;
+    }
+    // Source ids are SSA snapshots, so a store cannot overwrite another
+    // source even when the destinations swap two block parameters.
+    for k in 0..n {
+        let param = f.param(target, n32(k));
+        let arg = f.resolve(u32_at(in f.args, wrapping_add(w(dest.a0), k)));
+        let ty = f.value_type(param);
+        if ty != f.value_type(arg) {
+            return false;
+        }
+        let destination = u64_at(in homes, w(param));
+        if destination == ABSENT {
+            return false;
+        }
+        if u64_at(in homes, w(arg)) == destination {
+            continue;
+        }
+        if !store_cfg_value(inout m, ty, arg, in values, slot, destination) {
+            return false;
+        }
+    }
+    let label = u64_at(in labels, w(target));
+    if label == ABSENT {
+        return false;
+    }
+    let jumped = m.append(OP_JUMP_LABEL, label, 0, 0);
+    true
+}
+
+// The block that defines `v` (`owner`), or NONE.
+fn owner(in f: Func, v: u32) -> u32 {
+    let x = f.val(v);
+    if x.kind == ValKind::Result {
+        let i = x.a;
+        if w(i) >= f.ninsts() {
+            return NONE;
+        }
+        return f.inst_block(i);
+    }
+    if x.kind == ValKind::Param {
+        return x.a;
+    }
+    NONE
+}
+
+fn is_terminator(cat: u32) -> bool {
+    cat == Cat::Jump
+        || cat == Cat::Brif
+        || cat == Cat::BrTable
+        || cat == Cat::Return
+        || cat == Cat::Trap
+}
+
+// The block walk's tables (`labeled_cfg`'s locals).
+struct Cfg {
+    order: ChunkSeq[u32],
+    labels: ChunkSeq[u64],
+    preds: Csr,
+    groups: ChunkSeq[u32],
+    continuation: ChunkSeq[u32],
+    label_count: u64,
+    home_values: ChunkSeq[u32],
+    // (group, value) for each value a group reloads, in first-use order.
+    in_group: ChunkSeq[u32],
+    in_value: ChunkSeq[u32],
+    homes: ChunkSeq[u64],
+    home_bytes: u64,
+}
+
+// The breadth-first order, labels and predecessors; false when the
+// lowering declines.
+fn cfg_order(in f: Func, entry: u32, inout c: Cfg) -> bool {
+    let mut targets = ChunkSeq::new[u32]();
+    let mut sources = ChunkSeq::new[u32]();
+    c.order.push(entry);
+    set_u64(inout c.labels, w(entry), 0);
+    let mut index: u64 = 0;
+    loop {
+        if index >= c.order.len() {
+            break;
+        }
+        let block = u32_at(in c.order, index);
+        let end = f.last_inst(block);
+        if end == NONE || !is_terminator(f.inst(end).cat) {
+            return false;
+        }
+        for k in 0..w(f.ndests(end)) {
+            let target = f.dest(f.dest_id(end, n32(k))).block;
+            if target == entry || !f.is_inserted(target) {
+                return false;
+            }
+            targets.push(target);
+            sources.push(block);
+            if u64_at(in c.labels, w(target)) == ABSENT {
+                set_u64(inout c.labels, w(target), c.order.len());
+                c.order.push(target);
+            }
+        }
+        index = wrapping_add(index, 1);
+    }
+    c.preds = csr(f.nblocks(), in targets, in sources);
+    true
+}
+
+// A jump into a block with one predecessor keeps its SSA values in the
+// same machine block; conditional edges and joins start a new one.
+fn cfg_groups(in f: Func, inout c: Cfg) {
+    for k in 0..c.order.len() {
+        let block = u32_at(in c.order, k);
+        let mut joined = false;
+        if c.preds.count(block) == 1 {
+            let predecessor = c.preds.item(block, 0);
+            if f.inst(f.last_inst(predecessor)).cat == Cat::Jump {
+                joined = true;
+                set_u32(inout c.groups, w(block), u32_at(in c.groups, w(predecessor)));
+                set_u64(inout c.labels, w(block), ABSENT);
+                set_u32(inout c.continuation, w(predecessor), block);
+            }
+        }
+        if !joined {
+            set_u32(inout c.groups, w(block), block);
+            set_u64(inout c.labels, w(block), c.label_count);
+            c.label_count = wrapping_add(c.label_count, 1);
+        }
+    }
+}
+
+fn mark_home(inout c: Cfg, inout needs: ChunkSeq[u8], value: u32) {
+    if needs.try_get(w(value)).unwrap_or(0) == 0 {
+        let ok = needs.try_set(w(value), 1);
+        c.home_values.push(value);
+    }
+}
+
+// One operand of an instruction in `block`: it needs a home when another
+// group defines it, or when it is a parameter of a non-entry group head.
+fn cfg_operand(
+    in f: Func,
+    entry: u32,
+    group: u32,
+    raw: u32,
+    inout c: Cfg,
+    inout needs: ChunkSeq[u8],
+    inout seen: KeySet
+) -> bool {
+    let arg = f.resolve(raw);
+    let def = owner(in f, arg);
+    if def == NONE {
+        return false;
+    }
+    let def_group = u32_at(in c.groups, w(def));
+    if def_group == NONE {
+        return false;
+    }
+    let parameter = f.val(arg).kind == ValKind::Param;
+    if def_group != group || (parameter && def == group && group != entry) {
+        let key = wrapping_shl_u64(w(group), GROUP_KEY_SHIFT) | w(arg);
+        if seen.insert(key) {
+            mark_home(inout c, inout needs, arg);
+            c.in_group.push(group);
+            c.in_value.push(arg);
+        }
+    }
+    true
+}
+
+fn cfg_incoming(in f: Func, entry: u32, inout c: Cfg) -> bool {
+    let mut needs = filled_u8(f.nvalues());
+    let mut seen = new_keyset(wrapping_add(f.args.len(), 1));
+    for k in 0..c.order.len() {
+        let block = u32_at(in c.order, k);
+        let group = u32_at(in c.groups, w(block));
+        if group == NONE {
+            return false;
+        }
+        if block == group && block != entry {
+            for p in 0..w(f.nparams(block)) {
+                mark_home(inout c, inout needs, f.param(block, n32(p)));
+            }
+        }
+        let mut i = f.first_inst(block);
+        loop {
+            if i == NONE {
+                break;
+            }
+            let row = f.inst(i);
+            for a in 0..w(row.an) {
+                if !cfg_operand(
+                    in f,
+                    entry,
+                    group,
+                    f.arg(i, n32(a)),
+                    inout c,
+                    inout needs,
+                    inout seen
+                ) {
+                    return false;
+                }
+            }
+            for d in 0..w(f.ndests(i)) {
+                let dest = f.dest(f.dest_id(i, n32(d)));
+                for a in 0..w(dest.an) {
+                    let raw = u32_at(in f.args, wrapping_add(w(dest.a0), a));
+                    if !cfg_operand(in f, entry, group, raw, inout c, inout needs, inout seen) {
+                        return false;
+                    }
+                }
+            }
+            i = f.next_inst(i);
+        }
+    }
+    true
+}
+
+// Gives each home value a run of frame cells that no other value with an
+// overlapping lifetime holds.
+fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
+    let nblocks = f.nblocks();
+    let stride = wrapping_add(nblocks, wrapping_sub(WORD_BITS, 1)) / WORD_BITS;
+    let max_cells = STACK_PROBE_INTERVAL / CFG_HOME_BYTES;
+    let uses = csr(f.nvalues(), in c.in_value, in c.in_group);
+    let mut classes = ChunkSeq::new[u32]();
+    let mut occupied = ChunkSeq::new[u64]();
+    let mut live = filled_u64(stride, 0);
+    let mut members = ChunkSeq::new[u32]();
+    let mut pending = ChunkSeq::new[u32]();
+    for h in 0..c.home_values.len() {
+        let value = u32_at(in c.home_values, h);
+        let ty = f.value_type(value);
+        let mut width: u64 = 1;
+        if ty == TY_I128 {
+            width = WIDE_INTEGER_CELLS;
+        } else if integer_width(ty) == 0 && float_width(ty) == 0 {
+            return false;
+        }
+        // Walk back from the loads to the definition. A parameter's
+        // lifetime starts at its block, which each incoming edge writes.
+        for k in 0..members.len() {
+            let b = w(u32_at(in members, k));
+            let ok = live.try_set(b / WORD_BITS, 0);
+        }
+        members.clear();
+        pending.clear();
+        let def = owner(in f, value);
+        if def == NONE {
+            return false;
+        }
+        let home_group = u32_at(in c.groups, w(def));
+        if home_group == NONE {
+            return false;
+        }
+        bit_set(inout live, 0, w(home_group));
+        members.push(home_group);
+        for k in 0..uses.count(value) {
+            pending.push(uses.item(value, k));
+        }
+        loop {
+            let b = match pending.pop() {
+                Option::Some(b) => b,
+                Option::None => break,
+            };
+            if !bit_get(in live, 0, w(b)) {
+                bit_set(inout live, 0, w(b));
+                members.push(b);
+                for k in 0..c.preds.count(b) {
+                    let g = u32_at(in c.groups, w(c.preds.item(b, k)));
+                    if g == NONE {
+                        return false;
+                    }
+                    pending.push(g);
+                }
+            }
+        }
+        let ncells = classes.len();
+        let mut start = ncells;
+        if ncells >= width {
+            for s in 0..wrapping_add(wrapping_sub(ncells, width), 1) {
+                let mut fits = true;
+                for j in 0..width {
+                    let cell = wrapping_add(s, j);
+                    if u32_at(in classes, cell) != ty {
+                        fits = false;
+                        break;
+                    }
+                    let base = wrapping_mul(cell, stride);
+                    for k in 0..members.len() {
+                        if bit_get(in occupied, base, w(u32_at(in members, k))) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if !fits {
+                        break;
+                    }
+                }
+                if fits {
+                    start = s;
+                    break;
+                }
+            }
+        }
+        if start == ncells {
+            if wrapping_add(start, width) > max_cells {
+                return false;
+            }
+            for j in 0..width {
+                classes.push(ty);
+                for k in 0..stride {
+                    occupied.push(0);
+                }
+            }
+        }
+        for j in 0..width {
+            let base = wrapping_mul(wrapping_add(start, j), stride);
+            for k in 0..members.len() {
+                bit_set(inout occupied, base, w(u32_at(in members, k)));
+            }
+        }
+        set_u64(inout c.homes, w(value), wrapping_mul(start, CFG_HOME_BYTES));
+    }
+    c.home_bytes = wrapping_mul(classes.len(), CFG_HOME_BYTES);
+    true
+}
+
+// Reloads a group's incoming values from their homes, in value order.
+fn cfg_reload(
+    inout m: Machine,
+    in f: Func,
+    in c: Cfg,
+    in incoming: Csr,
+    block: u32,
+    slot: u64,
+    inout values: Values
+) -> bool {
+    let mut sorted = ChunkSeq::new[u32]();
+    for k in 0..incoming.count(block) {
+        sorted.push(incoming.item(block, k));
+    }
+    sort_u32(inout sorted);
+    for k in 0..sorted.len() {
+        let value = u32_at(in sorted, k);
+        let ty = f.value_type(value);
+        let offset = u64_at(in c.homes, w(value));
+        if offset == ABSENT {
+            return false;
+        }
+        let mut width = INTEGER_CELL_BITS;
+        if ty != TY_I128 {
+            width = integer_width(ty);
+            if width == 0 {
+                width = float_width(ty);
+            }
+            if width == 0 {
+                return false;
+            }
+        }
+        let op = if float_width(ty) != 0 {
+            OP_FLOAT_STACK_LOAD
+        } else {
+            OP_STACK_LOAD
+        };
+        values.set_lo(value, m.append(op, slot, offset, width));
+        if ty == TY_I128 {
+            values.set_hi(
+                value,
+                m.append(OP_STACK_LOAD, slot, wrapping_add(offset, CFG_HOME_BYTES), width)
+            );
+        }
+    }
+    true
+}
+
+// Saves a block's homed definitions after emitting it.
+fn cfg_save(
+    inout m: Machine,
+    in f: Func,
+    in c: Cfg,
+    current: u32,
+    params: bool,
+    slot: u64,
+    in values: Values
+) -> bool {
+    if params {
+        for k in 0..w(f.nparams(current)) {
+            let value = f.param(current, n32(k));
+            let offset = u64_at(in c.homes, w(value));
+            if offset != ABSENT
+                && !store_cfg_value(inout m, f.value_type(value), value, in values, slot, offset)
+            {
+                return false;
+            }
+        }
+    }
+    let mut i = f.first_inst(current);
+    loop {
+        if i == NONE {
+            break;
+        }
+        for k in 0..w(f.nresults(i)) {
+            let value = f.result(i, n32(k));
+            let offset = u64_at(in c.homes, w(value));
+            if offset != ABSENT
+                && !store_cfg_value(inout m, f.value_type(value), value, in values, slot, offset)
+            {
+                return false;
+            }
+        }
+        i = f.next_inst(i);
+    }
+    true
+}
+
+// A `br_table` target: a whole block with no arguments, by label.
+fn table_target(in f: Func, in c: Cfg, d: u32) -> u64 {
+    let dest = f.dest(d);
+    if dest.an != 0 || f.nparams(dest.block) != 0 {
+        return ABSENT;
+    }
+    u64_at(in c.labels, w(dest.block))
+}
+
+// Emits a group's terminator; `next_edge` numbers the edge labels.
+fn cfg_terminator(
+    inout m: Machine,
+    in f: Func,
+    in c: Cfg,
+    end: u32,
+    slot: u64,
+    in values: Values,
+    inout next_edge: u64
+) -> bool {
+    let row = f.inst(end);
+    if row.cat == Cat::Jump {
+        return cfg_edge(inout m, in f, f.dest_id(end, 0), in c.labels, in c.homes, slot, in values);
+    }
+    if row.cat == Cat::Brif {
+        let raw = f.arg(end, 0);
+        if integer_width(vty(in f, raw)) == 0 {
+            return false;
+        }
+        let condition = values.lo(f.resolve(raw));
+        if condition == ABSENT {
+            return false;
+        }
+        let yes = f.dest_id(end, 0);
+        let no = f.dest_id(end, 1);
+        if f.dest(yes).an == 0 && f.dest(no).an == 0 {
+            let target = u64_at(in c.labels, w(f.dest(no).block));
+            if target == ABSENT {
+                return false;
+            }
+            let branch = m.append(OP_BRANCH_BLOCK, condition, target, 0);
+            return cfg_edge(inout m, in f, yes, in c.labels, in c.homes, slot, in values);
+        }
+        let branch = m.append(OP_BRANCH_LABEL, condition, next_edge, 0);
+        if !cfg_edge(inout m, in f, yes, in c.labels, in c.homes, slot, in values) {
+            return false;
+        }
+        let label = m.append(OP_EDGE_LABEL, next_edge, 0, 0);
+        if !cfg_edge(inout m, in f, no, in c.labels, in c.homes, slot, in values) {
+            return false;
+        }
+        next_edge = wrapping_add(next_edge, 1);
+        return true;
+    }
+    if row.cat == Cat::BrTable {
+        let raw = f.arg(end, 0);
+        if vty(in f, raw) != TY_I32 {
+            return false;
+        }
+        let default = table_target(in f, in c, f.dest_id(end, 0));
+        if default == ABSENT {
+            return false;
+        }
+        let cases = wrapping_sub(w(f.ndests(end)), 1);
+        if cases == 0 {
+            let jumped = m.append(OP_JUMP_LABEL, default, 0, 0);
+            return true;
+        }
+        if cases > U32_MAX {
+            return false;
+        }
+        let index = values.lo(f.resolve(raw));
+        if index == ABSENT {
+            return false;
+        }
+        let table = m.append(OP_BRANCH_TABLE, index, cases, default);
+        for k in 0..cases {
+            let target = table_target(in f, in c, f.dest_id(end, n32(wrapping_add(k, 1))));
+            if target == ABSENT {
+                return false;
+            }
+            let entry = m.append(OP_BRANCH_TABLE_TARGET, target, 0, 0);
+        }
+        return true;
+    }
+    let mut low = TRAP_VALUE;
+    let mut high: u64 = 0;
+    if !m.emits_trap(in f, end) {
+        let (ok, l, h) = returned(in m, in f, end, in values);
+        if !ok {
+            return false;
+        }
+        low = l;
+        if h != ABSENT {
+            high = h;
+        }
+    }
+    let returned_word = m.append(OP_BLOCK_RETURN, low, high, 0);
+    true
+}
+
+// Emits one group: its label, reloads, blocks and terminator.
+fn cfg_group(
+    inout m: Machine,
+    in f: Func,
+    in c: Cfg,
+    in incoming: Csr,
+    entry: u32,
+    block: u32,
+    slot: u64,
+    results: u64,
+    inout next_edge: u64
+) -> bool {
+    let home_slot = if block == entry && c.home_bytes != 0 {
+        wrapping_add(slot, 1)
+    } else {
+        0
+    };
+    let label = u64_at(in c.labels, w(block));
+    if label == ABSENT {
+        return false;
+    }
+    let labeled = m.append(OP_BLOCK_LABEL, label, home_slot, results);
+    let mut values = new_values(f.nvalues());
+    if block == entry && !entry_values(inout m, in f, block, inout values) {
+        return false;
+    }
+    if !cfg_reload(inout m, in f, in c, in incoming, block, slot, inout values) {
+        return false;
+    }
+    let mut current = block;
+    let mut end = NONE;
+    loop {
+        end = emit_block(inout m, in f, current, inout values);
+        if end == NONE {
+            return false;
+        }
+        let params = current != block || block == entry;
+        if !cfg_save(inout m, in f, in c, current, params, slot, in values) {
+            return false;
+        }
+        let next = u32_at(in c.continuation, w(current));
+        if next == NONE {
+            break;
+        }
+        if f.inst(end).cat != Cat::Jump {
+            return false;
+        }
+        current = edge(in f, f.dest_id(end, 0), inout values);
+        if current == NONE {
+            return false;
+        }
+    }
+    cfg_terminator(inout m, in f, in c, end, slot, in values, inout next_edge)
+}
+
+// `labeled_cfg`: the whole function as labeled blocks whose cross-block
+// operands live in frame homes.
+fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
+    let nblocks = f.nblocks();
+    let mut c = Cfg {
+        order: ChunkSeq::new[u32](),
+        labels: filled_u64(nblocks, ABSENT),
+        preds: Csr { start: ChunkSeq::new[u64](), items: ChunkSeq::new[u32]() },
+        groups: filled_u32(nblocks, NONE),
+        continuation: filled_u32(nblocks, NONE),
+        label_count: 0,
+        home_values: ChunkSeq::new[u32](),
+        in_group: ChunkSeq::new[u32](),
+        in_value: ChunkSeq::new[u32](),
+        homes: filled_u64(f.nvalues(), ABSENT),
+        home_bytes: 0
+    };
+    if !cfg_order(in f, entry, inout c) {
+        return false;
+    }
+    cfg_groups(in f, inout c);
+    if !cfg_incoming(in f, entry, inout c) {
+        return false;
+    }
+    if !cfg_homes(in f, inout c) {
+        return false;
+    }
+    let incoming = csr(nblocks, in c.in_group, in c.in_value);
+    let slot = f.slots.len();
+    if c.home_bytes != 0 {
+        let declared = m.append(OP_STACK_SLOT, c.home_bytes, CFG_HOME_BYTES, 0);
+    }
+    let results = if m.float_return {
+        FLOAT_RETURN_LAYOUT
+    } else {
+        m.return_cells
+    };
+    let mut next_edge = c.label_count;
+    for k in 0..c.order.len() {
+        let block = u32_at(in c.order, k);
+        if u32_at(in c.groups, w(block)) != block {
+            continue;
+        }
+        if !cfg_group(
+            inout m,
+            in f,
+            in c,
+            in incoming,
+            entry,
+            block,
+            slot,
+            results,
+            inout next_edge
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// ----- integer_program ---------------------------------------------------
+
+fn prefix_of(in words: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    for k in 0..n {
+        out.push(u64_at(in words, k));
+    }
+    out
+}
+
+// `integer_program`: the function's machine words for `convention`, or a
+// program with `ok` false when the lowering declines.
+pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) -> Program {
+    if f.sig.cc != convention {
+        return no_program();
+    }
+    let tail = convention == CC_TAIL;
+    let mut entry = no_layout();
+    let mut has_entry = false;
+    if t.aarch64 {
+        entry = aarch64_arguments(in f, NONE, convention);
+        if !entry.ok || (tail && layout_has_stack(in entry)) {
+            return no_program();
+        }
+        has_entry = true;
+    }
+    let mut arity: u64 = 0;
+    if has_entry {
+        arity = entry.gp;
+    } else if convention == CC_WINDOWS {
+        arity = w(f.sig.pn);
+    } else {
+        let (cells, floats) = x86_argument_cells(in f, NONE);
+        if cells == ABSENT {
+            return no_program();
+        }
+        arity = cells;
+    }
+    let float_return = returns_float(in f, NONE);
+    let mut return_cells: u64 = 1;
+    if !float_return {
+        return_cells = integer_return_cells(in f, NONE);
+        if return_cells == ABSENT {
+            return no_program();
+        }
+    }
+    let block = f.first_block();
+    if block == NONE {
+        return no_program();
+    }
+    if tail && ((!t.aarch64 && arity > GP_REGISTER_ARGUMENTS) || f.next_block(block) != NONE) {
+        return no_program();
+    }
+    let mut m = Machine {
+        t: t,
+        arity: arity,
+        return_cells: return_cells,
+        float_return: float_return,
+        words: filled_u64(HEADER_WORDS, 0),
+        relocations: false,
+        branches: 0,
+        emitted: filled_u8(f.nblocks()),
+        duplicated: 0,
+        needs_cfg: false,
+        has_entry: has_entry,
+        entry: entry,
+        decls: Decls {
+            present: decls.present,
+            functions: decls.functions,
+            data_local: copy_u8s(in decls.data_local)
+        },
+        failed: NONE
+    };
+    for k in 0..f.slots.len() {
+        let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
+        if s.align_shift >= ALIGN_SHIFT_LIMIT {
+            return declined(in m);
+        }
+        let declared = m.append(OP_STACK_SLOT, w(s.size), wrapping_shl_u64(1, s.align_shift), 0);
+    }
+    set_u64(inout m.words, ARGUMENT_COUNT, arity);
+    let prefix = m.words.len();
+    let mut values = new_values(f.nvalues());
+    if !entry_values(inout m, in f, block, inout values) {
+        return declined(in m);
+    }
+    if tail {
+        let terminator = emit_block(inout m, in f, block, inout values);
+        if terminator == NONE {
+            return declined(in m);
+        }
+        let row = f.inst(terminator);
+        if row.cat != Cat::ReturnCall
+            || !direct_call(inout m, in f, terminator, row.ent, inout values)
+        {
+            return declined(in m);
+        }
+        set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
+        return one_program(in m.words, true);
+    }
+    let mut visited = filled_u8(f.nblocks());
+    let (kind, low, high) = path_exit(inout m, in f, block, inout values, inout visited);
+    if kind == EXIT_RETURN {
+        set_u64(inout m.words, RETURN_VALUE, low);
+        if high != ABSENT {
+            let pair = m.append(OP_RETURN_PAIR, high, 0, 0);
+        } else if float_return {
+            let fr = m.append(OP_FLOAT_RETURN, 0, 0, 0);
+        }
+    } else if kind == EXIT_TRAP {
+        if float_return {
+            return declined(in m);
+        }
+        set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
+        let trapped = m.append(OP_TRAP, return_cells, 0, 0);
+    } else if m.needs_cfg {
+        m.words.truncate(prefix);
+        set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
+        m.relocations = false;
+        if !labeled_cfg(inout m, in f, block) {
+            return declined(in m);
+        }
+        return one_program(in m.words, m.relocations);
+    } else {
+        return declined(in m);
+    }
+    let linear = copy_u64s(in m.words);
+    let linear_relocations = m.relocations;
+    if m.duplicated >= MIN_DUPLICATED_INSTRUCTIONS_FOR_CFG {
+        m.words = prefix_of(in linear, prefix);
+        set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
+        m.relocations = false;
+        // CFG homes raise frame pressure, so the linear form stays as the
+        // fallback when the encoder cannot allocate the new frame.
+        if labeled_cfg(inout m, in f, block) && m.words.len() < linear.len() {
+            return Program {
+                ok: true,
+                words: copy_u64s(in m.words),
+                relocations: m.relocations,
+                has_fallback: true,
+                fallback: linear,
+                fallback_relocations: linear_relocations,
+                failed: NONE
+            };
+        }
+    }
+    one_program(in linear, linear_relocations)
+}
+
+// `windows_program`: Win64's program, with WINDOWS_ABI on word 0. The
+// caller has checked the target's frame-pointer and pinned-register flags.
+pub fn windows_program(in f: Func, t: Target, in decls: Decls) -> Program {
+    if !windows_signature(in f, NONE) {
+        return no_program();
+    }
+    let mut p = integer_program(in f, t, in decls, CC_WINDOWS);
+    if !p.ok {
+        return p;
+    }
+    set_u64(inout p.words, ARGUMENT_COUNT, u64_at(in p.words, ARGUMENT_COUNT) | WINDOWS_ABI);
+    if p.has_fallback {
+        set_u64(
+            inout p.fallback,
+            ARGUMENT_COUNT,
+            u64_at(in p.fallback, ARGUMENT_COUNT) | WINDOWS_ABI
+        );
+    }
+    p
+}
+
+// The hosted program for the target: AArch64 (SystemV, AppleAarch64 or
+// Tail), Win64, or x86-64 (SystemV or Tail).
+pub fn hosted_program(in f: Func, t: Target, in decls: Decls) -> Program {
+    let cc = f.sig.cc;
+    if t.aarch64 {
+        if cc != CC_SYSTEM_V && cc != CC_APPLE_AARCH64 && cc != CC_TAIL {
+            return no_program();
+        }
+        return integer_program(in f, t, in decls, cc);
+    }
+    if cc == CC_WINDOWS {
+        return windows_program(in f, t, in decls);
+    }
+    if cc != CC_SYSTEM_V && cc != CC_TAIL {
+        return no_program();
+    }
+    integer_program(in f, t, in decls, cc)
+}
+
+// ----- the differential --------------------------------------------------
+
+// The target bits of `machine_answer`.
+pub const TARGET_AARCH64: u64 = 1;
+pub const TARGET_HARDWARE_FAULTS: u64 = 2;
+pub const TARGET_CANONICALIZE_NANS: u64 = 4;
+pub const TARGET_X86: u64 = 8;
+pub const TARGET_PSHUFB: u64 = 16;
+pub const TARGET_SSE41: u64 = 32;
+pub const TARGET_FMA: u64 = 64;
+pub const TARGET_POPCNT: u64 = 128;
+pub const TARGET_ROUND: u64 = 256;
+
+fn has(bits: u64, flag: u64) -> bool {
+    (bits & flag) != 0
+}
+
+fn push_words(inout out: ChunkSeq[u64], in words: ChunkSeq[u64]) {
+    out.push(words.len());
+    for k in 0..words.len() {
+        out.push(u64_at(in words, k));
+    }
+}
+
+// The hosted program with no declarations: [0] when the lowering
+// declines, else [1, relocations, n, words..., has fallback,
+// relocations, n, words...].
+pub fn machine_answer(in f: Func, bits: u64) -> ChunkSeq[u64] {
+    let t = Target {
+        aarch64: has(bits, TARGET_AARCH64),
+        hardware_faults: has(bits, TARGET_HARDWARE_FAULTS),
+        canonicalize_nans: has(bits, TARGET_CANONICALIZE_NANS),
+        x86: has(bits, TARGET_X86),
+        pshufb: has(bits, TARGET_PSHUFB),
+        sse41: has(bits, TARGET_SSE41),
+        fma: has(bits, TARGET_FMA),
+        popcnt: has(bits, TARGET_POPCNT),
+        round: has(bits, TARGET_ROUND)
+    };
+    let decls = Decls { present: false, functions: 0, data_local: ChunkSeq::new[u8]() };
+    let p = hosted_program(in f, t, in decls);
+    let mut out = ChunkSeq::new[u64]();
+    if !p.ok {
+        out.push(0);
+        out.push(w(p.failed));
+        if p.failed != NONE {
+            let row = f.inst(p.failed);
+            out.push(w(row.cat));
+            out.push(w(row.op));
+            out.push(w(row.ty));
+        }
+        return out;
+    }
+    out.push(1);
+    out.push(if p.relocations { 1 } else { 0 });
+    push_words(inout out, in p.words);
+    out.push(if p.has_fallback { 1 } else { 0 });
+    out.push(if p.fallback_relocations { 1 } else { 0 });
+    push_words(inout out, in p.fallback);
+    out
+}

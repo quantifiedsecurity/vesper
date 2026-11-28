@@ -1,0 +1,3361 @@
+// Instruction lowering for the machine request (src/native_machine.rs
+// `IntegerBlocks`): calls, scalar, wide, float and vector instructions,
+// and `emit_block`. Each lowering returns false (or ABSENT) where the Rust
+// lowering returns `None`, which declines the whole function.
+
+use self::func::{AbiParam, Cat, Func, InstData, LibCall, NONE, NameKind, ValKind, n32, w};
+use self::machine::{
+    ABSENT, AARCH64_CALL_FLOAT_BITS, AARCH64_FP_ARGUMENTS, AARCH64_GP_ARGUMENTS, ARG_FLOAT, ARG_GP,
+    ARG_STACK, ARG_STACK_PAIR, CC_EQ, CC_NE, CC_SGE, CC_SGT, CC_SLE, CC_SLT, CC_TAIL, CC_UGE,
+    CC_UGT, CC_ULE, CC_ULT, CC_WINDOWS, DATA_NAMESPACE, FCC_GREATER_THAN, FCC_GREATER_THAN_OR_EQUAL,
+    FCC_LESS_THAN, FCC_UNORDERED, FUNCTION_NAMESPACE, GP_REGISTER_ARGUMENTS, GP_RESULTS, I32_MAX,
+    INDIRECT_CALL, INTEGER_CELL_BITS, LIBCALL_TARGET_BASE, Layout, MAX_GP_ARGUMENTS,
+    MEMMOVE_LIBCALL, Machine, NO_VALUE, OP_ABS, OP_ADD, OP_ADD_CARRY, OP_ADD_IMMEDIATE, OP_AND,
+    OP_AND_IMMEDIATE, OP_AND_NOT, OP_ATOMIC_ADD, OP_ATOMIC_AND, OP_ATOMIC_CAS_BYTE,
+    OP_ATOMIC_CAS_DWORD, OP_ATOMIC_CAS_QWORD, OP_ATOMIC_CAS_WORD, OP_ATOMIC_EXCHANGE,
+    OP_ATOMIC_LOAD, OP_ATOMIC_NAND, OP_ATOMIC_OR, OP_ATOMIC_SIGNED_MAX, OP_ATOMIC_SIGNED_MIN,
+    OP_ATOMIC_STORE, OP_ATOMIC_SUB, OP_ATOMIC_UNSIGNED_MAX, OP_ATOMIC_UNSIGNED_MIN, OP_ATOMIC_XOR,
+    OP_BITS_TO_FLOAT, OP_BYTE_SWAP, OP_CALL, OP_CALL_ARGUMENT, OP_CALL_FLOAT, OP_CALL_FLOAT_32,
+    OP_CALL_HIGH, OP_CALL_PAIR, OP_CALL_STACK_ARGUMENT, OP_CALL_VOID, OP_COMPARE, OP_COMPARE_BYTE,
+    OP_COMPARE_BYTE_IMMEDIATE, OP_COMPARE_DWORD, OP_COMPARE_DWORD_IMMEDIATE, OP_COMPARE_IMMEDIATE,
+    OP_COMPARE_WORD, OP_COMPARE_WORD_IMMEDIATE, OP_CONSTANT, OP_FLOAT_ABS, OP_FLOAT_ADD,
+    OP_FLOAT_CEIL, OP_FLOAT_COMPARE_32, OP_FLOAT_COMPARE_64, OP_FLOAT_CONSTANT, OP_FLOAT_COPY_SIGN,
+    OP_FLOAT_DEMOTE, OP_FLOAT_DIV, OP_FLOAT_FLOOR, OP_FLOAT_FMA_32, OP_FLOAT_FMA_64, OP_FLOAT_LOAD,
+    OP_FLOAT_MAX, OP_FLOAT_MIN, OP_FLOAT_MUL, OP_FLOAT_NEAREST, OP_FLOAT_NEG, OP_FLOAT_PROMOTE,
+    OP_FLOAT_SELECT, OP_FLOAT_SQRT, OP_FLOAT_STACK_LOAD, OP_FLOAT_STACK_STORE_32,
+    OP_FLOAT_STACK_STORE_64, OP_FLOAT_STORE_32, OP_FLOAT_STORE_64, OP_FLOAT_SUB, OP_FLOAT_TO_BITS,
+    OP_FLOAT_TO_INTEGER_TRUNC, OP_FLOAT_TO_SIGNED_SAT, OP_FLOAT_TO_UNSIGNED_SAT, OP_FLOAT_TRUNC,
+    OP_FUNCTION_GOT, OP_FUNNEL_RIGHT, OP_LEADING_SIGN_BITS, OP_LEADING_ZEROS, OP_LOAD, OP_MUL,
+    OP_MUL_IMMEDIATE, OP_NEG, OP_NOT, OP_OR, OP_OR_IMMEDIATE, OP_OR_NOT, OP_OVERFLOW_FLAG,
+    OP_POPULATION_COUNT, OP_REVERSE_BITS, OP_ROTATE_LEFT_REGISTER, OP_ROTATE_RIGHT,
+    OP_ROTATE_RIGHT_REGISTER, OP_SELECT, OP_SHIFT_LEFT, OP_SHIFT_LEFT_REGISTER,
+    OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_ARITHMETIC_REGISTER, OP_SHIFT_RIGHT_LOGICAL,
+    OP_SHIFT_RIGHT_LOGICAL_REGISTER, OP_SIGNED_ADD_OVERFLOW, OP_SIGNED_DIV, OP_SIGNED_MUL_HIGH,
+    OP_SIGNED_MUL_OVERFLOW, OP_SIGNED_REM, OP_SIGNED_SUB_OVERFLOW, OP_SIGNED_TO_FLOAT,
+    OP_SIGN_EXTEND, OP_SPECTRE_BARRIER, OP_STACK_ADDRESS, OP_STACK_LOAD, OP_STACK_POINTER,
+    OP_STACK_STORE_BYTE, OP_STACK_STORE_DWORD, OP_STACK_STORE_QWORD, OP_STACK_STORE_WORD,
+    OP_STORE_BYTE, OP_STORE_DWORD, OP_STORE_QWORD, OP_STORE_WORD, OP_SUB, OP_SUB_BORROW,
+    OP_SUB_IMMEDIATE, OP_SYMBOL_GOT, OP_SYMBOL_RELATIVE, OP_TAIL_CALL, OP_TRAILING_ZEROS,
+    OP_TRAP_IF_NONZERO, OP_TRAP_IF_ZERO, OP_TRUNCATE, OP_VECTOR_ADD, OP_ZERO_EXTEND,
+    OP_UNSIGNED_ADD_OVERFLOW, OP_UNSIGNED_DIV, OP_UNSIGNED_MUL_HIGH, OP_UNSIGNED_MUL_OVERFLOW,
+    OP_UNSIGNED_REM, OP_UNSIGNED_SUB_OVERFLOW, OP_UNSIGNED_TO_FLOAT, OP_VECTOR_ALL_TRUE,
+    OP_VECTOR_AND, OP_VECTOR_ANY_TRUE, OP_VECTOR_CONSTANT, OP_VECTOR_DEMOTE, OP_VECTOR_EXTRACT,
+    OP_VECTOR_FLOAT_ABS, OP_VECTOR_FLOAT_ADD, OP_VECTOR_FLOAT_CEIL, OP_VECTOR_FLOAT_COMPARE,
+    OP_VECTOR_FLOAT_COPY_SIGN, OP_VECTOR_FLOAT_DIV, OP_VECTOR_FLOAT_FLOOR, OP_VECTOR_FLOAT_FMA_32,
+    OP_VECTOR_FLOAT_FMA_64, OP_VECTOR_FLOAT_MAX, OP_VECTOR_FLOAT_MIN, OP_VECTOR_FLOAT_MUL,
+    OP_VECTOR_FLOAT_NEAREST, OP_VECTOR_FLOAT_NEG, OP_VECTOR_FLOAT_SQRT, OP_VECTOR_FLOAT_SUB,
+    OP_VECTOR_FLOAT_TRUNC, OP_VECTOR_HIGH_BITS, OP_VECTOR_INSERT, OP_VECTOR_INTEGER_COMPARE,
+    OP_VECTOR_INTEGER_MIN_MAX, OP_VECTOR_LOAD, OP_VECTOR_MUL, OP_VECTOR_OR, OP_VECTOR_PAIRWISE_ADD,
+    OP_VECTOR_PROMOTE_LOW, OP_VECTOR_ROUNDED_AVERAGE, OP_VECTOR_SHIFT_LEFT,
+    OP_VECTOR_SHIFT_RIGHT_ARITHMETIC, OP_VECTOR_SHIFT_RIGHT_LOGICAL, OP_VECTOR_SIGNED_SAT_ADD,
+    OP_VECTOR_SIGNED_SAT_SUB, OP_VECTOR_SPLAT, OP_VECTOR_STORE, OP_VECTOR_SUB, OP_VECTOR_SWIZZLE,
+    OP_VECTOR_UNSIGNED_SAT_ADD, OP_VECTOR_UNSIGNED_SAT_SUB, OP_VECTOR_XOR, OP_XOR, OP_XOR_IMMEDIATE,
+    OP_XOR_NOT, SIMD_BYTES, SIMD_CONDITION_SHIFT, SIMD_LANE_INDEX_SHIFT, U32_MAX, U64_MAX,
+    VECTOR_MINMAX_MINIMUM, VECTOR_MINMAX_SIGNED, VECTOR_SHIFT_IMMEDIATE, Values, WIDE_INTEGER_CELLS,
+    WIN64_REFERENCE_CALL, WORD_BYTES, X86_HARDWARE_POPCOUNT, X86_SWIZZLE_ZERO_HIGH,
+    X86_SWIZZLE_ZERO_INDEX, X86_VECTOR_MUL_SSE41, aarch64_arguments, call_conv_of, constant_bits,
+    float_width, integer_bits, integer_return_cells, integer_width, is_power_of_two, lane_count,
+    layout_has_stack, loc_kind, loc_n, offset32, param_count, param_of, plain, return_count,
+    return_of, returns_float, sign_extend, sign_extended_immediate, stack_location, stack_operand,
+    supports_memory_format, trailing_zeros, ty_bytes, vector_type, vty, windows_signature,
+    x86_argument_cells
+};
+use self::types::{
+    TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, int_lane, lane, lane_bits, lanes_log2,
+    vector
+};
+
+// The shim's opcode codes (crates/vesper-cranelift-sys/src/codes.rs).
+// A record whose `a` is already the finished value. It is apart from
+// ABSENT (a decline) and from every opcode.
+const FINISHED: u64 = 18446744073709551613;
+
+const BIN_IADD: u32 = 1;
+const BIN_ISUB: u32 = 2;
+const BIN_IMUL: u32 = 3;
+const BIN_UDIV: u32 = 4;
+const BIN_SDIV: u32 = 5;
+const BIN_UREM: u32 = 6;
+const BIN_SREM: u32 = 7;
+const BIN_UMULHI: u32 = 8;
+const BIN_SMULHI: u32 = 9;
+const BIN_BAND: u32 = 10;
+const BIN_BOR: u32 = 11;
+const BIN_BXOR: u32 = 12;
+const BIN_BAND_NOT: u32 = 13;
+const BIN_BOR_NOT: u32 = 14;
+const BIN_BXOR_NOT: u32 = 15;
+const BIN_ISHL: u32 = 16;
+const BIN_USHR: u32 = 17;
+const BIN_SSHR: u32 = 18;
+const BIN_ROTL: u32 = 19;
+const BIN_ROTR: u32 = 20;
+const BIN_UMIN: u32 = 21;
+const BIN_UMAX: u32 = 22;
+const BIN_SMIN: u32 = 23;
+const BIN_SMAX: u32 = 24;
+const BIN_FADD: u32 = 25;
+const BIN_FSUB: u32 = 26;
+const BIN_FMUL: u32 = 27;
+const BIN_FDIV: u32 = 28;
+const BIN_FMIN: u32 = 29;
+const BIN_FMAX: u32 = 30;
+const BIN_FCOPYSIGN: u32 = 31;
+const BIN_SWIZZLE: u32 = 32;
+const BIN_IADD_PAIRWISE: u32 = 33;
+const BIN_AVG_ROUND: u32 = 34;
+const BIN_UADD_SAT: u32 = 35;
+const BIN_SADD_SAT: u32 = 36;
+const BIN_USUB_SAT: u32 = 37;
+const BIN_SSUB_SAT: u32 = 38;
+const IMM_IADD: u32 = 1;
+const IMM_IMUL: u32 = 2;
+const IMM_UDIV: u32 = 3;
+const IMM_SDIV: u32 = 4;
+const IMM_UREM: u32 = 5;
+const IMM_SREM: u32 = 6;
+const IMM_IRSUB: u32 = 7;
+const IMM_BAND: u32 = 10;
+const IMM_BOR: u32 = 11;
+const IMM_BXOR: u32 = 12;
+const IMM_ISHL: u32 = 16;
+const IMM_USHR: u32 = 17;
+const IMM_SSHR: u32 = 18;
+const IMM_ROTL: u32 = 19;
+const IMM_ROTR: u32 = 20;
+const UN_INEG: u32 = 1;
+const UN_BNOT: u32 = 2;
+const UN_CLZ: u32 = 3;
+const UN_CTZ: u32 = 4;
+const UN_POPCNT: u32 = 5;
+const UN_BSWAP: u32 = 6;
+const UN_BITREV: u32 = 7;
+const UN_CLS: u32 = 8;
+const UN_IABS: u32 = 9;
+const UN_FNEG: u32 = 10;
+const UN_FABS: u32 = 11;
+const UN_SQRT: u32 = 12;
+const UN_CEIL: u32 = 13;
+const UN_FLOOR: u32 = 14;
+const UN_TRUNC: u32 = 15;
+const UN_NEAREST: u32 = 16;
+const UN_VANY_TRUE: u32 = 18;
+const UN_VALL_TRUE: u32 = 19;
+const UN_FVPROMOTE_LOW: u32 = 20;
+const UN_FVDEMOTE: u32 = 21;
+const CV_UEXTEND: u32 = 1;
+const CV_SEXTEND: u32 = 2;
+const CV_IREDUCE: u32 = 3;
+const CV_BITCAST: u32 = 4;
+const CV_FPROMOTE: u32 = 5;
+const CV_FDEMOTE: u32 = 6;
+const CV_FCVT_TO_UINT: u32 = 7;
+const CV_FCVT_TO_SINT: u32 = 8;
+const CV_FCVT_TO_UINT_SAT: u32 = 9;
+const CV_FCVT_TO_SINT_SAT: u32 = 10;
+const CV_FCVT_FROM_UINT: u32 = 11;
+const CV_FCVT_FROM_SINT: u32 = 12;
+const CV_SPLAT: u32 = 13;
+const CV_VHIGH_BITS: u32 = 14;
+const CV_BITCAST_LE: u32 = 15;
+const OV_UADD: u32 = 1;
+const OV_SADD: u32 = 2;
+const OV_USUB: u32 = 3;
+const OV_SSUB: u32 = 4;
+const OV_UMUL: u32 = 5;
+const OV_SMUL: u32 = 6;
+const LD_LOAD: u32 = 1;
+const LD_ULOAD8: u32 = 2;
+const LD_SLOAD8: u32 = 3;
+const LD_ULOAD16: u32 = 4;
+const LD_SLOAD16: u32 = 5;
+const LD_ULOAD32: u32 = 6;
+const LD_SLOAD32: u32 = 7;
+const ST_STORE: u32 = 1;
+const ST_ISTORE8: u32 = 2;
+const ST_ISTORE16: u32 = 3;
+const ST_ISTORE32: u32 = 4;
+const TE_SELECT: u32 = 1;
+const TE_BITSELECT: u32 = 2;
+const TE_FMA: u32 = 3;
+const TE_SELECT_SPECTRE_GUARD: u32 = 4;
+const RMW_ADD: u32 = 1;
+const RMW_SUB: u32 = 2;
+const RMW_AND: u32 = 3;
+const RMW_NAND: u32 = 4;
+const RMW_OR: u32 = 5;
+const RMW_XOR: u32 = 6;
+const RMW_XCHG: u32 = 7;
+const RMW_UMIN: u32 = 8;
+const RMW_UMAX: u32 = 9;
+const RMW_SMIN: u32 = 10;
+const RMW_SMAX: u32 = 11;
+
+// Float bit patterns for `checked_float_to_integer`.
+const F64_EXPONENT_BIAS: u64 = 1023;
+const F64_FRACTION_BITS: u64 = 52;
+const F64_SIGN: u64 = 9223372036854775808;
+const F64_PRECISION: u64 = 53;
+const F32_EXPONENT_BIAS: u64 = 127;
+const F32_FRACTION_BITS: u64 = 23;
+const F32_SIGN: u64 = 2147483648;
+const F32_PRECISION: u64 = 24;
+const F64_MINUS_ONE: u64 = 13830554455654793216;
+const F32_MINUS_ONE: u64 = 3212836864;
+// `Ieee32::NAN` and `Ieee64::NAN`.
+const F32_CANONICAL_NAN: u64 = 2143289344;
+const F64_CANONICAL_NAN: u64 = 9221120237041090560;
+const LANE_I8X16_LOG2: u32 = 4;
+const LANE_PAIR_LOG2: u32 = 1;
+const LANE_QUAD_LOG2: u32 = 2;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+// ----- shapes ------------------------------------------------------------
+
+// Cranelift's `InstructionData::Unary`: the shim's unary and convert ops,
+// but a bitcast (`LoadNoOffset`), and `isplit`.
+fn is_unary(row: InstData) -> bool {
+    row.cat == Cat::Unary
+        || row.cat == Cat::Isplit
+        || (row.cat == Cat::Convert && row.op != CV_BITCAST && row.op != CV_BITCAST_LE)
+}
+
+fn is_bitcast(row: InstData) -> bool {
+    row.cat == Cat::Convert && (row.op == CV_BITCAST || row.op == CV_BITCAST_LE)
+}
+
+// Cranelift's `InstructionData::Binary`: the shim's binary ops, iconcat
+// and the overflow ops.
+fn is_binary(row: InstData) -> bool {
+    row.cat == Cat::Binary || row.cat == Cat::Iconcat || row.cat == Cat::Overflow
+}
+
+fn is_bin(row: InstData, op: u32) -> bool {
+    row.cat == Cat::Binary && row.op == op
+}
+
+fn is_imm(row: InstData, op: u32) -> bool {
+    row.cat == Cat::BinaryImm && row.op == op
+}
+
+fn is_un(row: InstData, op: u32) -> bool {
+    row.cat == Cat::Unary && row.op == op
+}
+
+fn is_cv(row: InstData, op: u32) -> bool {
+    row.cat == Cat::Convert && row.op == op
+}
+
+fn is_te(row: InstData, op: u32) -> bool {
+    row.cat == Cat::Ternary && row.op == op
+}
+
+fn binary_op(row: InstData) -> u64 {
+    if is_bin(row, BIN_IADD) || is_imm(row, IMM_IADD) {
+        OP_ADD
+    } else if is_bin(row, BIN_ISUB) {
+        OP_SUB
+    } else if is_bin(row, BIN_IMUL) || is_imm(row, IMM_IMUL) {
+        OP_MUL
+    } else if is_bin(row, BIN_BAND) || is_imm(row, IMM_BAND) {
+        OP_AND
+    } else if is_bin(row, BIN_BOR) || is_imm(row, IMM_BOR) {
+        OP_OR
+    } else if is_bin(row, BIN_BXOR) || is_imm(row, IMM_BXOR) {
+        OP_XOR
+    } else {
+        ABSENT
+    }
+}
+
+fn immediate_op(op: u64) -> u64 {
+    if op == OP_ADD {
+        OP_ADD_IMMEDIATE
+    } else if op == OP_SUB {
+        OP_SUB_IMMEDIATE
+    } else if op == OP_MUL {
+        OP_MUL_IMMEDIATE
+    } else if op == OP_AND {
+        OP_AND_IMMEDIATE
+    } else if op == OP_OR {
+        OP_OR_IMMEDIATE
+    } else {
+        OP_XOR_IMMEDIATE
+    }
+}
+
+// `minmax_condition`, or ABSENT.
+fn minmax_condition(row: InstData) -> u64 {
+    if is_bin(row, BIN_SMIN) {
+        CC_SLT
+    } else if is_bin(row, BIN_SMAX) {
+        CC_SGT
+    } else if is_bin(row, BIN_UMIN) {
+        CC_ULT
+    } else if is_bin(row, BIN_UMAX) {
+        CC_UGT
+    } else {
+        ABSENT
+    }
+}
+
+fn is_minmax(row: InstData) -> bool {
+    minmax_condition(row) != ABSENT
+}
+
+fn division_op(row: InstData) -> u64 {
+    if is_bin(row, BIN_SDIV) || is_imm(row, IMM_SDIV) {
+        OP_SIGNED_DIV
+    } else if is_bin(row, BIN_UDIV) || is_imm(row, IMM_UDIV) {
+        OP_UNSIGNED_DIV
+    } else if is_bin(row, BIN_SREM) || is_imm(row, IMM_SREM) {
+        OP_SIGNED_REM
+    } else if is_bin(row, BIN_UREM) || is_imm(row, IMM_UREM) {
+        OP_UNSIGNED_REM
+    } else {
+        ABSENT
+    }
+}
+
+fn checked_binary_op(row: InstData) -> u64 {
+    if row.cat != Cat::Overflow {
+        return ABSENT;
+    }
+    if row.op == OV_UADD {
+        OP_UNSIGNED_ADD_OVERFLOW
+    } else if row.op == OV_SADD {
+        OP_SIGNED_ADD_OVERFLOW
+    } else if row.op == OV_USUB {
+        OP_UNSIGNED_SUB_OVERFLOW
+    } else if row.op == OV_SSUB {
+        OP_SIGNED_SUB_OVERFLOW
+    } else if row.op == OV_UMUL {
+        OP_UNSIGNED_MUL_OVERFLOW
+    } else if row.op == OV_SMUL {
+        OP_SIGNED_MUL_OVERFLOW
+    } else {
+        ABSENT
+    }
+}
+
+// `integer_bit_op` of clz, ctz, popcnt, bitrev and cls.
+fn integer_bit_op(row: InstData) -> u64 {
+    if is_un(row, UN_CLZ) {
+        OP_LEADING_ZEROS
+    } else if is_un(row, UN_CTZ) {
+        OP_TRAILING_ZEROS
+    } else if is_un(row, UN_POPCNT) {
+        OP_POPULATION_COUNT
+    } else if is_un(row, UN_BITREV) {
+        OP_REVERSE_BITS
+    } else if is_un(row, UN_CLS) {
+        OP_LEADING_SIGN_BITS
+    } else {
+        ABSENT
+    }
+}
+
+fn is_rotate(row: InstData) -> bool {
+    is_bin(row, BIN_ROTL) || is_bin(row, BIN_ROTR)
+}
+
+// `right_rotation_count`.
+fn right_rotation_count(left: bool, count: u64) -> u64 {
+    if left { wrapping_sub(0, count) } else { count }
+}
+
+// `rotate_register_op`.
+fn rotate_register_op(row: InstData) -> u64 {
+    if is_bin(row, BIN_ROTL) {
+        OP_ROTATE_LEFT_REGISTER
+    } else {
+        OP_ROTATE_RIGHT_REGISTER
+    }
+}
+
+fn compare_op(ty: u32, immediate: bool) -> u64 {
+    if ty == TY_I8 {
+        if immediate {
+            OP_COMPARE_BYTE_IMMEDIATE
+        } else {
+            OP_COMPARE_BYTE
+        }
+    } else if ty == TY_I16 {
+        if immediate {
+            OP_COMPARE_WORD_IMMEDIATE
+        } else {
+            OP_COMPARE_WORD
+        }
+    } else if ty == TY_I32 {
+        if immediate {
+            OP_COMPARE_DWORD_IMMEDIATE
+        } else {
+            OP_COMPARE_DWORD
+        }
+    } else if ty == TY_I64 {
+        if immediate {
+            OP_COMPARE_IMMEDIATE
+        } else {
+            OP_COMPARE
+        }
+    } else {
+        ABSENT
+    }
+}
+
+fn store_op(row: InstData, ty: u32) -> u64 {
+    let wide = ty == TY_I16 || ty == TY_I32 || ty == TY_I64;
+    if (row.op == ST_STORE && ty == TY_I8) || (row.op == ST_ISTORE8 && wide) {
+        OP_STORE_BYTE
+    } else if (row.op == ST_STORE && ty == TY_I16)
+        || (row.op == ST_ISTORE16 && (ty == TY_I32 || ty == TY_I64))
+    {
+        OP_STORE_WORD
+    } else if (row.op == ST_STORE && ty == TY_I32) || (row.op == ST_ISTORE32 && ty == TY_I64) {
+        OP_STORE_DWORD
+    } else if row.op == ST_STORE && ty == TY_I64 {
+        OP_STORE_QWORD
+    } else {
+        ABSENT
+    }
+}
+
+pub fn stack_store_op(ty: u32) -> u64 {
+    if ty == TY_I8 {
+        OP_STACK_STORE_BYTE
+    } else if ty == TY_I16 {
+        OP_STACK_STORE_WORD
+    } else if ty == TY_I32 {
+        OP_STACK_STORE_DWORD
+    } else if ty == TY_I64 {
+        OP_STACK_STORE_QWORD
+    } else if ty == TY_F32 {
+        OP_FLOAT_STACK_STORE_32
+    } else if ty == TY_F64 {
+        OP_FLOAT_STACK_STORE_64
+    } else {
+        ABSENT
+    }
+}
+
+fn float_store_op(ty: u32) -> u64 {
+    if ty == TY_F32 {
+        OP_FLOAT_STORE_32
+    } else if ty == TY_F64 {
+        OP_FLOAT_STORE_64
+    } else {
+        ABSENT
+    }
+}
+
+fn vector_shift_op(row: InstData) -> u64 {
+    if is_bin(row, BIN_ISHL) || is_imm(row, IMM_ISHL) {
+        OP_VECTOR_SHIFT_LEFT
+    } else if is_bin(row, BIN_USHR) || is_imm(row, IMM_USHR) {
+        OP_VECTOR_SHIFT_RIGHT_LOGICAL
+    } else if is_bin(row, BIN_SSHR) || is_imm(row, IMM_SSHR) {
+        OP_VECTOR_SHIFT_RIGHT_ARITHMETIC
+    } else {
+        ABSENT
+    }
+}
+
+// The integer vector type of the lanes of `ty` (`as_int`).
+fn as_int(ty: u32) -> u32 {
+    vector(int_lane(lane_bits(lane(ty))), lanes_log2(ty))
+}
+
+// ----- inputs ------------------------------------------------------------
+
+fn input(in f: Func, in values: Values, v: u32) -> u64 {
+    values.lo(f.resolve(v))
+}
+
+fn input_high(in f: Func, in values: Values, v: u32) -> u64 {
+    values.hi(f.resolve(v))
+}
+
+// `pair`: the two cells of an i128, or (ABSENT, ABSENT).
+fn pair(in f: Func, in values: Values, v: u32) -> (u64, u64) {
+    if vty(in f, v) != TY_I128 {
+        return (ABSENT, ABSENT);
+    }
+    let lo = input(in f, in values, v);
+    let hi = input_high(in f, in values, v);
+    if lo == ABSENT || hi == ABSENT {
+        return (ABSENT, ABSENT);
+    }
+    (lo, hi)
+}
+
+// The `bnot` source of `v`, or NONE.
+fn complement(in f: Func, v: u32) -> u32 {
+    let x = f.val(f.resolve(v));
+    if x.kind != ValKind::Result {
+        return NONE;
+    }
+    let row = f.inst(x.a);
+    if is_un(row, UN_BNOT) {
+        f.arg(x.a, 0)
+    } else {
+        NONE
+    }
+}
+
+// `complemented_bitwise_operands`: (op, left, right), or op ABSENT.
+fn complemented(in f: Func, row: InstData, left: u32, right: u32) -> (u64, u32, u32) {
+    let mut op = ABSENT;
+    if is_bin(row, BIN_BAND_NOT) || is_bin(row, BIN_BAND) {
+        op = OP_AND_NOT;
+    } else if is_bin(row, BIN_BOR_NOT) || is_bin(row, BIN_BOR) {
+        op = OP_OR_NOT;
+    } else if is_bin(row, BIN_BXOR_NOT) || is_bin(row, BIN_BXOR) {
+        op = OP_XOR_NOT;
+    }
+    if op == ABSENT {
+        return (ABSENT, NONE, NONE);
+    }
+    if is_bin(row, BIN_BAND_NOT) || is_bin(row, BIN_BOR_NOT) || is_bin(row, BIN_BXOR_NOT) {
+        return (op, left, right);
+    }
+    let mut l = left;
+    let mut source = complement(in f, right);
+    if source == NONE {
+        l = right;
+        source = complement(in f, left);
+        if source == NONE {
+            return (ABSENT, NONE, NONE);
+        }
+    }
+    let (lc, lb) = constant_bits(in f, l);
+    let (sc, sb) = constant_bits(in f, source);
+    if lc || sc {
+        return (ABSENT, NONE, NONE);
+    }
+    (op, l, source)
+}
+
+// ----- calls -------------------------------------------------------------
+
+// `x86_call_arguments`: (records, floats), or (ABSENT, 0).
+fn x86_call_arguments(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    first: u32,
+    sig: u32,
+    in values: Values,
+    gp_limit: u64
+) -> (u64, u64) {
+    let (gp, floats) = x86_argument_cells(in f, sig);
+    if gp == ABSENT || gp > gp_limit {
+        return (ABSENT, 0);
+    }
+    let mut xmm = ChunkSeq::new[u64]();
+    let n = param_count(in f, sig);
+    for k in 0..n {
+        let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
+        let ty = f.value_type(arg);
+        if ty != param_of(in f, sig, n32(k)).ty {
+            return (ABSENT, 0);
+        }
+        let low = values.lo(arg);
+        if low == ABSENT {
+            return (ABSENT, 0);
+        }
+        if float_width(ty) != 0 {
+            xmm.push(low);
+        } else {
+            m.append(OP_CALL_ARGUMENT, low, 0, 0);
+            if ty == TY_I128 {
+                let high = values.hi(arg);
+                if high == ABSENT {
+                    return (ABSENT, 0);
+                }
+                m.append(OP_CALL_ARGUMENT, high, 0, 0);
+            }
+        }
+    }
+    for k in 0..floats {
+        m.append(OP_CALL_ARGUMENT, xmm.try_get(k).unwrap_or(0), 0, 0);
+    }
+    (wrapping_add(gp, floats), floats)
+}
+
+// `aarch64_call_arguments`: (records, layout word), or (ABSENT, 0).
+fn aarch64_call_arguments(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    first: u32,
+    sig: u32,
+    in values: Values,
+    in layout: Layout
+) -> (u64, u64) {
+    let mut gp = ChunkSeq::new[u64]();
+    for k in 0..AARCH64_GP_ARGUMENTS {
+        gp.push(NO_VALUE);
+    }
+    let mut fp = ChunkSeq::new[u64]();
+    for k in 0..AARCH64_FP_ARGUMENTS {
+        fp.push(NO_VALUE);
+    }
+    let mut stack: u64 = 0;
+    let n = param_count(in f, sig);
+    for k in 0..n {
+        let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
+        let ty = f.value_type(arg);
+        if ty != param_of(in f, sig, n32(k)).ty {
+            return (ABSENT, 0);
+        }
+        let low = values.lo(arg);
+        if low == ABSENT {
+            return (ABSENT, 0);
+        }
+        let l = layout.locs.try_get(k).unwrap_or(0);
+        let kind = loc_kind(l);
+        let at = loc_n(l);
+        if kind == ARG_GP {
+            let ok = gp.try_set(at, low);
+            if ty == TY_I128 {
+                let high = values.hi(arg);
+                if high == ABSENT {
+                    return (ABSENT, 0);
+                }
+                let ok2 = gp.try_set(wrapping_add(at, 1), high);
+            }
+        } else if kind == ARG_FLOAT {
+            let ok = fp.try_set(at, low);
+        } else if kind == ARG_STACK {
+            let mut width = integer_width(ty);
+            if width == 0 {
+                width = float_width(ty);
+            }
+            if width == 0 {
+                return (ABSENT, 0);
+            }
+            m.append(OP_CALL_STACK_ARGUMENT, low, at, width);
+            stack = wrapping_add(stack, 1);
+        } else {
+            m.append(OP_CALL_STACK_ARGUMENT, low, at, INTEGER_CELL_BITS);
+            let high = values.hi(arg);
+            if high == ABSENT {
+                return (ABSENT, 0);
+            }
+            m.append(OP_CALL_STACK_ARGUMENT, high, wrapping_add(at, WORD_BYTES), INTEGER_CELL_BITS);
+            stack = wrapping_add(stack, WIDE_INTEGER_CELLS);
+        }
+    }
+    for k in 0..layout.gp {
+        m.append(OP_CALL_ARGUMENT, gp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
+    }
+    for k in 0..layout.fp {
+        m.append(OP_CALL_ARGUMENT, fp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
+    }
+    (
+        wrapping_add(wrapping_add(stack, layout.gp), layout.fp),
+        wrapping_shl_u64(stack, AARCH64_CALL_FLOAT_BITS) | layout.fp
+    )
+}
+
+// The call targets of `call`.
+const TARGET_DIRECT: u64 = 0;
+const TARGET_REFERENCE: u64 = 1;
+const TARGET_INDIRECT: u64 = 2;
+
+// `call`: the arguments of `inst` start at `first` (1 for call_indirect).
+fn call(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    first: u32,
+    sig: u32,
+    kind: u64,
+    target: u64,
+    inout values: Values
+) -> bool {
+    let cc = call_conv_of(in f, sig);
+    let n_args = wrapping_sub(w(f.inst(inst).an), w(first));
+    if cc != f.sig.cc || cc == CC_TAIL || param_count(in f, sig) != n_args {
+        return false;
+    }
+    let float_return = returns_float(in f, sig);
+    let return_cells = if float_return {
+        1
+    } else {
+        integer_return_cells(in f, sig)
+    };
+    if return_cells == ABSENT {
+        return false;
+    }
+    let nr = w(f.nresults(inst));
+    if return_count(in f, sig) != nr {
+        return false;
+    }
+    for k in 0..nr {
+        if return_of(in f, sig, n32(k)).ty != f.value_type(f.result(inst, n32(k))) {
+            return false;
+        }
+    }
+    let mut op = ABSENT;
+    if return_cells == 0 {
+        op = OP_CALL_VOID;
+    } else if return_cells == 1 {
+        if m.t.aarch64 && float_return && return_of(in f, sig, 0).ty == TY_F32 {
+            op = OP_CALL_FLOAT_32;
+        } else if float_return {
+            op = OP_CALL_FLOAT;
+        } else {
+            op = OP_CALL;
+        }
+    } else if return_cells == GP_RESULTS {
+        op = OP_CALL_PAIR;
+    } else {
+        return false;
+    }
+    let mut records: u64 = 0;
+    let mut float_and_stack: u64 = 0;
+    if cc == CC_WINDOWS {
+        if !windows_signature(in f, sig) {
+            return false;
+        }
+        for k in 0..n_args {
+            let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
+            let p = param_of(in f, sig, n32(k));
+            if f.value_type(arg) != p.ty {
+                return false;
+            }
+            let low = values.lo(arg);
+            if low == ABSENT {
+                return false;
+            }
+            m.append(OP_CALL_ARGUMENT, low, 0, float_width(p.ty));
+        }
+        records = n_args;
+    } else if m.t.aarch64 {
+        let layout = aarch64_arguments(in f, sig, cc);
+        if !layout.ok {
+            return false;
+        }
+        let (r, l) = aarch64_call_arguments(inout m, in f, inst, first, sig, in values, in layout);
+        if r == ABSENT {
+            return false;
+        }
+        records = r;
+        float_and_stack = l;
+    } else {
+        let (r, l) = x86_call_arguments(
+            inout m,
+            in f,
+            inst,
+            first,
+            sig,
+            in values,
+            MAX_GP_ARGUMENTS
+        );
+        if r == ABSENT {
+            return false;
+        }
+        records = r;
+        float_and_stack = l;
+    }
+    let mut word = float_and_stack;
+    if kind == TARGET_DIRECT {
+        m.relocations = true;
+    } else if kind == TARGET_REFERENCE {
+        m.relocations = true;
+        word = WIN64_REFERENCE_CALL;
+    } else {
+        word = float_and_stack | INDIRECT_CALL;
+    }
+    let id = m.append(op, target, records, word);
+    let mut high = ABSENT;
+    if return_cells == GP_RESULTS {
+        high = m.append(OP_CALL_HIGH, 0, 0, 0);
+    }
+    if nr >= 1 {
+        let r0 = f.result(inst, 0);
+        values.set_lo(r0, m.normalize(id, f.value_type(r0)));
+    }
+    if high != ABSENT {
+        if nr == 1 {
+            values.set_hi(f.result(inst, 0), high);
+        } else if nr == 2 {
+            let r1 = f.result(inst, 1);
+            values.set_lo(r1, m.normalize(high, f.value_type(r1)));
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// Two signatures' returns are the same (`signature.returns == ...`).
+fn same_returns(in f: Func, a: u32, b: u32) -> bool {
+    let n = return_count(in f, a);
+    if n != return_count(in f, b) {
+        return false;
+    }
+    for k in 0..n {
+        let x = return_of(in f, a, n32(k));
+        let y = return_of(in f, b, n32(k));
+        if x.ty != y.ty || x.ext != y.ext {
+            return false;
+        }
+    }
+    true
+}
+
+// The memmove libcall's signature (`LibCall::Memmove.signature(cc, I64)`).
+fn memmove_signature(in f: Func, sig: u32) -> bool {
+    if param_count(in f, sig) != 3 || return_count(in f, sig) != 1 {
+        return false;
+    }
+    for k in 0..3 {
+        let p = param_of(in f, sig, n32(k));
+        if p.ty != TY_I64 || !plain(p) {
+            return false;
+        }
+    }
+    let r = return_of(in f, sig, 0);
+    r.ty == TY_I64 && plain(r)
+}
+
+// The user name `ns:index` of an import, or ABSENT when it is not in `ns`.
+fn user_index(ns: u32, index: u32, want: u32) -> u64 {
+    if ns != want { ABSENT } else { w(index) }
+}
+
+// `direct_call` of `inst` (a call or a return_call) to import `fref`.
+pub fn direct_call(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    fref: u32,
+    inout values: Values
+) -> bool {
+    let callee = f.ext_func(fref);
+    let sig = callee.sig;
+    let mut target = ABSENT;
+    if callee.kind == NameKind::User {
+        target = user_index(callee.ns, callee.index, FUNCTION_NAMESPACE);
+        if target == ABSENT {
+            return false;
+        }
+    } else if callee.index == LibCall::Memmove {
+        if !memmove_signature(in f, sig) {
+            return false;
+        }
+        target = wrapping_add(LIBCALL_TARGET_BASE, MEMMOVE_LIBCALL);
+    } else {
+        return false;
+    }
+    let row = f.inst(inst);
+    if row.cat == Cat::ReturnCall {
+        if call_conv_of(in f, sig) != CC_TAIL
+            || !same_returns(in f, sig, NONE)
+            || param_count(in f, sig) != w(row.an)
+            || target > U32_MAX
+        {
+            return false;
+        }
+        let mut count: u64 = 0;
+        let mut floats: u64 = 0;
+        if m.t.aarch64 {
+            let layout = aarch64_arguments(in f, sig, CC_TAIL);
+            if !layout.ok || layout_has_stack(in layout) {
+                return false;
+            }
+            let (c, l) = aarch64_call_arguments(inout m, in f, inst, 0, sig, in values, in layout);
+            count = c;
+            floats = l;
+        } else {
+            let (c, l) = x86_call_arguments(
+                inout m,
+                in f,
+                inst,
+                0,
+                sig,
+                in values,
+                GP_REGISTER_ARGUMENTS
+            );
+            count = c;
+            floats = l;
+        }
+        if count == ABSENT {
+            return false;
+        }
+        m.relocations = true;
+        m.append(OP_TAIL_CALL, target, count, floats);
+        return true;
+    }
+    let mut kind = TARGET_DIRECT;
+    if call_conv_of(in f, sig) == CC_WINDOWS {
+        if target > U32_MAX || !m.decl_function_ok(target) {
+            return false;
+        }
+        if !callee.colocated {
+            kind = TARGET_REFERENCE;
+        }
+    }
+    call(inout m, in f, inst, 0, sig, kind, target, inout values)
+}
+
+// `symbol_address` of global value `gv`, or ABSENT.
+fn symbol_address(inout m: Machine, in f: Func, gv: u32, width: u64) -> u64 {
+    if w(gv) >= f.globals.len() {
+        return ABSENT;
+    }
+    let g = f.global(gv);
+    if g.tls {
+        return ABSENT;
+    }
+    let index = user_index(g.ns, g.index, DATA_NAMESPACE);
+    if index == ABSENT {
+        return ABSENT;
+    }
+    let mut local = false;
+    if m.decls.present {
+        if index >= m.decls.data_local.len() {
+            return ABSENT;
+        }
+        local = m.decls.data_local.try_get(index).unwrap_or(0) != 0;
+    }
+    let op = if g.colocated && local {
+        OP_SYMBOL_RELATIVE
+    } else {
+        OP_SYMBOL_GOT
+    };
+    m.relocations = true;
+    let address = m.append(op, index, 0, 0);
+    if g.offset == 0 {
+        return address;
+    }
+    let offset = m.append(OP_CONSTANT, g.offset, 0, 0);
+    m.append(OP_ADD, address, offset, width)
+}
+
+// ----- arithmetic helpers -----------------------------------------------
+
+// `division_immediate`: (op, a, b, c) of the final record.
+fn division_immediate(
+    inout m: Machine,
+    op: u64,
+    numerator: u64,
+    divisor: u64,
+    width: u64
+) -> (u64, u64, u64, u64) {
+    let all_bits = wrapping_shr_u64(U64_MAX, n32(wrapping_sub(INTEGER_CELL_BITS, width)));
+    if op == OP_UNSIGNED_DIV && is_power_of_two(divisor) {
+        return (OP_SHIFT_RIGHT_LOGICAL, numerator, trailing_zeros(divisor), width);
+    }
+    if op == OP_UNSIGNED_REM && divisor == 1 {
+        return (OP_CONSTANT, 0, 0, 0);
+    }
+    if op == OP_UNSIGNED_REM && is_power_of_two(divisor) {
+        let mask = wrapping_sub(divisor, 1);
+        if mask <= I32_MAX {
+            return (OP_AND_IMMEDIATE, numerator, mask, width);
+        }
+        let mask_id = m.append(OP_CONSTANT, mask, 0, 0);
+        return (OP_AND, numerator, mask_id, width);
+    }
+    if op == OP_SIGNED_DIV && divisor == 1 {
+        return (OP_SHIFT_RIGHT_LOGICAL, numerator, 0, width);
+    }
+    if op == OP_SIGNED_REM && (divisor == 1 || divisor == all_bits) {
+        return (OP_CONSTANT, 0, 0, 0);
+    }
+    if op == OP_SIGNED_DIV || op == OP_SIGNED_REM {
+        let negative = (divisor & wrapping_shl_u64(1, n32(wrapping_sub(width, 1)))) != 0;
+        let magnitude = if negative {
+            wrapping_sub(0, divisor) & all_bits
+        } else {
+            divisor
+        };
+        if magnitude > 1 && is_power_of_two(magnitude) {
+            let count = trailing_zeros(magnitude);
+            let sign = m.append(
+                OP_SHIFT_RIGHT_ARITHMETIC,
+                numerator,
+                wrapping_sub(width, 1),
+                width
+            );
+            let bias = m.append(OP_SHIFT_RIGHT_LOGICAL, sign, wrapping_sub(width, count), width);
+            let adjusted = m.append(OP_ADD, numerator, bias, width);
+            if op == OP_SIGNED_DIV && !negative {
+                return (OP_SHIFT_RIGHT_ARITHMETIC, adjusted, count, width);
+            }
+            let quotient = m.append(OP_SHIFT_RIGHT_ARITHMETIC, adjusted, count, width);
+            if op == OP_SIGNED_REM {
+                let product = m.append(OP_SHIFT_LEFT, quotient, count, width);
+                return (OP_SUB, numerator, product, width);
+            }
+            return (OP_NEG, quotient, width, width);
+        }
+    }
+    let divisor_id = m.append(OP_CONSTANT, divisor, 0, 0);
+    (op, numerator, divisor_id, width)
+}
+
+fn compare_wide(inout m: Machine, cond: u64, l0: u64, l1: u64, r0: u64, r1: u64) -> u64 {
+    if cond == CC_EQ || cond == CC_NE {
+        let low = m.append(OP_XOR, l0, r0, INTEGER_CELL_BITS);
+        let high = m.append(OP_XOR, l1, r1, INTEGER_CELL_BITS);
+        let either = m.append(OP_OR, low, high, INTEGER_CELL_BITS);
+        return m.append(OP_COMPARE_IMMEDIATE, either, 0, cond);
+    }
+    let mut high_cond = cond;
+    let mut low_cond = cond;
+    if cond == CC_SLT {
+        high_cond = CC_SLT;
+        low_cond = CC_ULT;
+    } else if cond == CC_SLE {
+        high_cond = CC_SLT;
+        low_cond = CC_ULE;
+    } else if cond == CC_SGT {
+        high_cond = CC_SGT;
+        low_cond = CC_UGT;
+    } else if cond == CC_SGE {
+        high_cond = CC_SGT;
+        low_cond = CC_UGE;
+    } else if cond == CC_ULT || cond == CC_ULE {
+        high_cond = CC_ULT;
+    } else {
+        high_cond = CC_UGT;
+    }
+    let high_equal = m.append(OP_COMPARE, l1, r1, CC_EQ);
+    let high_order = m.append(OP_COMPARE, l1, r1, high_cond);
+    let low_order = m.append(OP_COMPARE, l0, r0, low_cond);
+    m.append(OP_SELECT, high_equal, low_order, high_order)
+}
+
+fn wide_rotate_immediate(inout m: Machine, low0: u64, high0: u64, amount: u64) -> (u64, u64) {
+    let mut low = low0;
+    let mut high = high0;
+    if (amount & INTEGER_CELL_BITS) != 0 {
+        low = high0;
+        high = low0;
+    }
+    let shift = amount & wrapping_sub(INTEGER_CELL_BITS, 1);
+    if shift == 0 {
+        return (low, high);
+    }
+    let a = m.append(OP_FUNNEL_RIGHT, low, high, shift);
+    let b = m.append(OP_FUNNEL_RIGHT, high, low, shift);
+    (a, b)
+}
+
+fn wrapping_wide(
+    inout m: Machine,
+    subtract: bool,
+    l0: u64,
+    l1: u64,
+    r0: u64,
+    r1: u64
+) -> (u64, u64) {
+    let head = if subtract {
+        OP_UNSIGNED_SUB_OVERFLOW
+    } else {
+        OP_UNSIGNED_ADD_OVERFLOW
+    };
+    let tail = if subtract {
+        OP_SUB_BORROW
+    } else {
+        OP_ADD_CARRY
+    };
+    let low = m.append(head, l0, r0, INTEGER_CELL_BITS);
+    let carry = m.append(OP_OVERFLOW_FLAG, 0, 0, 0);
+    let high = m.append(tail, l1, r1, carry);
+    (low, high)
+}
+
+fn bitselect(inout m: Machine, mask: u64, yes: u64, no: u64, width: u64) -> u64 {
+    let difference = m.append(OP_XOR, yes, no, width);
+    let selected = m.append(OP_AND, mask, difference, width);
+    m.append(OP_XOR, no, selected, width)
+}
+
+pub fn truthy_value(inout m: Machine, in f: Func, v: u32, in values: Values) -> u64 {
+    let value = f.resolve(v);
+    let low = values.lo(value);
+    if low == ABSENT {
+        return ABSENT;
+    }
+    let ty = f.value_type(value);
+    if ty == TY_I128 {
+        let high = values.hi(value);
+        if high == ABSENT {
+            return ABSENT;
+        }
+        return m.append(OP_OR, low, high, INTEGER_CELL_BITS);
+    }
+    if integer_width(ty) == 0 {
+        return ABSENT;
+    }
+    low
+}
+
+fn guarded_select(inout m: Machine, in f: Func, inst: u32, inout values: Values) -> bool {
+    if f.nresults(inst) != 1 {
+        return false;
+    }
+    let result = f.result(inst, 0);
+    let test = f.resolve(f.arg(inst, 0));
+    let yes = f.resolve(f.arg(inst, 1));
+    let no = f.resolve(f.arg(inst, 2));
+    let ty = f.value_type(result);
+    if f.value_type(yes) != ty || f.value_type(no) != ty {
+        return false;
+    }
+    let t = truthy_value(inout m, in f, test, in values);
+    if t == ABSENT {
+        return false;
+    }
+    let yes_low = values.lo(yes);
+    let no_low = values.lo(no);
+    if yes_low == ABSENT || no_low == ABSENT {
+        return false;
+    }
+    let mut low: u64 = 0;
+    let width = float_width(ty);
+    if width != 0 {
+        let y = m.append(OP_FLOAT_TO_BITS, yes_low, 0, width);
+        let n = m.append(OP_FLOAT_TO_BITS, no_low, 0, width);
+        let selected = m.append(OP_SELECT, t, y, n);
+        low = m.append(OP_BITS_TO_FLOAT, selected, 0, width);
+    } else {
+        if ty == TY_I128 {
+            let yh = values.hi(yes);
+            let nh = values.hi(no);
+            if yh == ABSENT || nh == ABSENT {
+                return false;
+            }
+            values.set_hi(result, m.append(OP_SELECT, t, yh, nh));
+        } else if integer_width(ty) == 0 {
+            return false;
+        }
+        low = m.append(OP_SELECT, t, yes_low, no_low);
+    }
+    if m.t.aarch64 {
+        m.append(OP_SPECTRE_BARRIER, 0, 0, 0);
+    }
+    values.set_lo(result, low);
+    true
+}
+
+// The bits of +-2^k as an f32 (`single`) or f64.
+fn power_bits(k: u64, negative: bool, single: bool) -> u64 {
+    if single {
+        let b = wrapping_shl_u64(wrapping_add(F32_EXPONENT_BIAS, k), n32(F32_FRACTION_BITS));
+        if negative { b | F32_SIGN } else { b }
+    } else {
+        let b = wrapping_shl_u64(wrapping_add(F64_EXPONENT_BIAS, k), n32(F64_FRACTION_BITS));
+        if negative { b | F64_SIGN } else { b }
+    }
+}
+
+// The bits of -(2^k + 1), rounded to the float's precision.
+fn below_power_bits(k: u64, single: bool) -> u64 {
+    let precision = if single { F32_PRECISION } else { F64_PRECISION };
+    if k >= precision {
+        return power_bits(k, true, single);
+    }
+    let fraction = if single {
+        F32_FRACTION_BITS
+    } else {
+        F64_FRACTION_BITS
+    };
+    power_bits(k, true, single) | wrapping_shl_u64(1, n32(wrapping_sub(fraction, k)))
+}
+
+fn checked_float_to_integer(
+    inout m: Machine,
+    input_id: u64,
+    source: u32,
+    output: u32,
+    signed: bool
+) -> u64 {
+    if !m.t.hardware_faults && !m.t.aarch64 {
+        return ABSENT;
+    }
+    let source_width = float_width(source);
+    let width = integer_width(output);
+    if source_width == 0 || width == 0 {
+        return ABSENT;
+    }
+    let single = source == TY_F32;
+    let compare = if single {
+        OP_FLOAT_COMPARE_32
+    } else {
+        OP_FLOAT_COMPARE_64
+    };
+    let k = if signed {
+        wrapping_sub(width, 1)
+    } else {
+        width
+    };
+    let upper = power_bits(k, false, single);
+    let minimum = if signed {
+        power_bits(k, true, single)
+    } else {
+        0
+    };
+    let below = if signed {
+        below_power_bits(k, single)
+    } else if single {
+        F32_MINUS_ONE
+    } else {
+        F64_MINUS_ONE
+    };
+    let mut lower = below;
+    let mut bound = FCC_GREATER_THAN;
+    if below == minimum {
+        lower = minimum;
+        bound = FCC_GREATER_THAN_OR_EQUAL;
+    }
+    let low_limit = m.append(OP_FLOAT_CONSTANT, lower, 0, source_width);
+    let low_valid = m.append(compare, input_id, low_limit, bound);
+    m.append(OP_TRAP_IF_ZERO, low_valid, 0, 0);
+    let high_limit = m.append(OP_FLOAT_CONSTANT, upper, 0, source_width);
+    let high_valid = m.append(compare, input_id, high_limit, FCC_LESS_THAN);
+    m.append(OP_TRAP_IF_ZERO, high_valid, 0, 0);
+    if m.t.aarch64 {
+        let op = if signed {
+            OP_FLOAT_TO_SIGNED_SAT
+        } else {
+            OP_FLOAT_TO_UNSIGNED_SAT
+        };
+        return m.append(op, input_id, source_width, width);
+    }
+    let mut source_value = input_id;
+    let mut high = ABSENT;
+    if !signed && width == INTEGER_CELL_BITS {
+        let high_bit = wrapping_sub(INTEGER_CELL_BITS, 1);
+        let split_bits = power_bits(high_bit, false, single);
+        let split = m.append(OP_FLOAT_CONSTANT, split_bits, 0, source_width);
+        let up = m.append(compare, input_id, split, FCC_GREATER_THAN_OR_EQUAL);
+        let adjusted = m.append(OP_FLOAT_SUB, input_id, split, source_width);
+        source_value = m.append(OP_FLOAT_SELECT, up, adjusted, input_id);
+        high = m.append(OP_SHIFT_LEFT, up, high_bit, INTEGER_CELL_BITS);
+    }
+    let dword = lane_bits(TY_I32);
+    let conversion_width = if width < dword || (signed && width == dword) {
+        dword
+    } else {
+        INTEGER_CELL_BITS
+    };
+    let result = m.append(OP_FLOAT_TO_INTEGER_TRUNC, source_value, source_width, conversion_width);
+    if high != ABSENT {
+        return m.append(OP_OR, result, high, width);
+    }
+    if width < conversion_width {
+        return m.append(OP_TRUNCATE, result, conversion_width, width);
+    }
+    result
+}
+
+fn wide_rotate_register(inout m: Machine, low: u64, high: u64, amount: u64) -> (u64, u64) {
+    let width = INTEGER_CELL_BITS;
+    let other_shift = m.append(OP_NOT, amount, 0, width);
+    let r0_right = m.append(OP_SHIFT_RIGHT_LOGICAL_REGISTER, low, amount, width);
+    let r0_left1 = m.append(OP_SHIFT_LEFT, high, 1, width);
+    let r0_left = m.append(OP_SHIFT_LEFT_REGISTER, r0_left1, other_shift, width);
+    let r0 = m.append(OP_OR, r0_right, r0_left, width);
+    let r1_right = m.append(OP_SHIFT_RIGHT_LOGICAL_REGISTER, high, amount, width);
+    let r1_left1 = m.append(OP_SHIFT_LEFT, low, 1, width);
+    let r1_left = m.append(OP_SHIFT_LEFT_REGISTER, r1_left1, other_shift, width);
+    let r1 = m.append(OP_OR, r1_right, r1_left, width);
+    let swap = m.append(OP_AND_IMMEDIATE, amount, width, width);
+    let a = m.append(OP_SELECT, swap, r1, r0);
+    let b = m.append(OP_SELECT, swap, r0, r1);
+    (a, b)
+}
+
+fn bit_operation_mode(in m: Machine, row: InstData) -> u64 {
+    if is_un(row, UN_POPCNT) && m.t.x86 && m.t.popcnt {
+        X86_HARDWARE_POPCOUNT
+    } else {
+        0
+    }
+}
+
+// ----- wide (i128) instructions -------------------------------------------
+
+pub fn wide_instruction(inout m: Machine, in f: Func, inst: u32, inout values: Values) -> bool {
+    let row = f.inst(inst);
+    let nr = f.nresults(inst);
+    if row.cat == Cat::Isplit {
+        let (lo, hi) = pair(in f, in values, f.arg(inst, 0));
+        if lo == ABSENT || nr != 2 {
+            return false;
+        }
+        let a = f.result(inst, 0);
+        let b = f.result(inst, 1);
+        if vty(in f, a) != TY_I64 || vty(in f, b) != TY_I64 {
+            return false;
+        }
+        values.set_lo(a, lo);
+        values.set_lo(b, hi);
+        return true;
+    }
+    if nr != 1 {
+        return false;
+    }
+    let result = f.result(inst, 0);
+    let output = vty(in f, result);
+    let iw = integer_width(output);
+    if iw != 0 && is_rotate(row) {
+        let value = f.arg(inst, 0);
+        let amount = f.arg(inst, 1);
+        if vty(in f, value) == output && vty(in f, amount) == TY_I128 {
+            let a = input(in f, in values, value);
+            let b = input(in f, in values, amount);
+            if a == ABSENT || b == ABSENT {
+                return false;
+            }
+            values.set_lo(result, m.append(rotate_register_op(row), a, b, iw));
+            return true;
+        }
+    }
+    if row.cat == Cat::Icmp && output == TY_I8 {
+        let (a0, a1) = pair(in f, in values, f.arg(inst, 0));
+        let (b0, b1) = pair(in f, in values, f.arg(inst, 1));
+        if a0 == ABSENT || b0 == ABSENT {
+            return false;
+        }
+        values.set_lo(result, compare_wide(inout m, w(row.flags), a0, a1, b0, b1));
+        return true;
+    }
+    if is_cv(row, CV_IREDUCE) && vty(in f, f.arg(inst, 0)) == TY_I128 {
+        let width = integer_width(output);
+        let low = input(in f, in values, f.arg(inst, 0));
+        if width == 0 || low == ABSENT {
+            return false;
+        }
+        let v = if width == INTEGER_CELL_BITS {
+            low
+        } else {
+            m.append(OP_TRUNCATE, low, INTEGER_CELL_BITS, width)
+        };
+        values.set_lo(result, v);
+        return true;
+    }
+    if output != TY_I128 {
+        return false;
+    }
+    let (lo, hi) = wide_value(inout m, in f, inst, row, in values);
+    if lo == ABSENT {
+        return false;
+    }
+    values.set_lo(result, lo);
+    values.set_hi(result, hi);
+    true
+}
+
+// The two cells of an i128 result, or (ABSENT, 0).
+fn wide_value(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    in values: Values
+) -> (u64, u64) {
+    let none: (u64, u64) = (ABSENT, 0);
+    if row.cat == Cat::Iconcat {
+        let a = f.arg(inst, 0);
+        let b = f.arg(inst, 1);
+        if vty(in f, a) != TY_I64 || vty(in f, b) != TY_I64 {
+            return none;
+        }
+        let x = input(in f, in values, a);
+        let y = input(in f, in values, b);
+        if x == ABSENT || y == ABSENT {
+            return none;
+        }
+        return (x, y);
+    }
+    if is_rotate(row) {
+        let amount = f.arg(inst, 1);
+        let at = vty(in f, amount);
+        if integer_width(at) != 0 || at == TY_I128 {
+            let (v0, v1) = pair(in f, in values, f.arg(inst, 0));
+            if v0 == ABSENT {
+                return none;
+            }
+            let (known, count) = constant_bits(in f, amount);
+            if known {
+                return wide_rotate_immediate(
+                    inout m,
+                    v0,
+                    v1,
+                    right_rotation_count(is_bin(row, BIN_ROTL), count)
+                );
+            }
+            let a = input(in f, in values, amount);
+            if a == ABSENT {
+                return none;
+            }
+            let amt = if is_bin(row, BIN_ROTL) {
+                m.append(OP_NEG, a, 0, INTEGER_CELL_BITS)
+            } else {
+                a
+            };
+            return wide_rotate_register(inout m, v0, v1, amt);
+        }
+    }
+    if is_imm(row, IMM_ROTL) || is_imm(row, IMM_ROTR) {
+        let (v0, v1) = pair(in f, in values, f.arg(inst, 0));
+        if v0 == ABSENT {
+            return none;
+        }
+        return wide_rotate_immediate(
+            inout m,
+            v0,
+            v1,
+            right_rotation_count(is_imm(row, IMM_ROTL), row.imm)
+        );
+    }
+    if is_imm(row, IMM_IRSUB) {
+        let signed = row.imm;
+        let low = m.append(OP_CONSTANT, signed, 0, 0);
+        let negative = (signed & F64_SIGN) != 0;
+        let high = m.append(OP_CONSTANT, if negative { U64_MAX } else { 0 }, 0, 0);
+        let (p0, p1) = pair(in f, in values, f.arg(inst, 0));
+        if p0 == ABSENT {
+            return none;
+        }
+        return wrapping_wide(inout m, true, low, high, p0, p1);
+    }
+    if is_binary(row) {
+        return wide_binary(inout m, in f, inst, row, in values);
+    }
+    if is_te(row, TE_BITSELECT) {
+        let (k0, k1) = pair(in f, in values, f.arg(inst, 0));
+        let (y0, y1) = pair(in f, in values, f.arg(inst, 1));
+        let (n0, n1) = pair(in f, in values, f.arg(inst, 2));
+        if k0 == ABSENT || y0 == ABSENT || n0 == ABSENT {
+            return none;
+        }
+        let a = bitselect(inout m, k0, y0, n0, INTEGER_CELL_BITS);
+        let b = bitselect(inout m, k1, y1, n1, INTEGER_CELL_BITS);
+        return (a, b);
+    }
+    if is_te(row, TE_SELECT) && integer_width(vty(in f, f.arg(inst, 0))) != 0 {
+        let t = input(in f, in values, f.arg(inst, 0));
+        let (y0, y1) = pair(in f, in values, f.arg(inst, 1));
+        let (n0, n1) = pair(in f, in values, f.arg(inst, 2));
+        if t == ABSENT || y0 == ABSENT || n0 == ABSENT {
+            return none;
+        }
+        let a = m.append(OP_SELECT, t, y0, n0);
+        let b = m.append(OP_SELECT, t, y1, n1);
+        return (a, b);
+    }
+    if is_unary(row) {
+        return wide_unary(inout m, in f, inst, row, in values);
+    }
+    none
+}
+
+fn wide_binary(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    in values: Values
+) -> (u64, u64) {
+    let none: (u64, u64) = (ABSENT, 0);
+    let a = f.arg(inst, 0);
+    let b = f.arg(inst, 1);
+    let (a0, a1) = pair(in f, in values, a);
+    let (b0, b1) = pair(in f, in values, b);
+    if a0 == ABSENT || b0 == ABSENT {
+        return none;
+    }
+    if is_bin(row, BIN_IADD) || is_bin(row, BIN_ISUB) {
+        return wrapping_wide(inout m, is_bin(row, BIN_ISUB), a0, a1, b0, b1);
+    }
+    if is_minmax(row) {
+        let choose_left = compare_wide(inout m, minmax_condition(row), a0, a1, b0, b1);
+        let x = m.append(OP_SELECT, choose_left, a0, b0);
+        let y = m.append(OP_SELECT, choose_left, a1, b1);
+        return (x, y);
+    }
+    let (cop, cl, cr) = complemented(in f, row, a, b);
+    let mut op = ABSENT;
+    let mut l0 = a0;
+    let mut l1 = a1;
+    let mut r0 = b0;
+    let mut r1 = b1;
+    let mut used = false;
+    if cop != ABSENT {
+        let (x0, x1) = pair(in f, in values, cl);
+        let (y0, y1) = pair(in f, in values, cr);
+        if x0 != ABSENT && y0 != ABSENT {
+            op = cop;
+            l0 = x0;
+            l1 = x1;
+            r0 = y0;
+            r1 = y1;
+            used = true;
+        }
+    }
+    if !used {
+        if is_bin(row, BIN_BAND) || is_bin(row, BIN_BOR) || is_bin(row, BIN_BXOR) {
+            op = binary_op(row);
+        } else {
+            return none;
+        }
+    }
+    let x = m.append(op, l0, r0, INTEGER_CELL_BITS);
+    let y = m.append(op, l1, r1, INTEGER_CELL_BITS);
+    (x, y)
+}
+
+fn wide_unary(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    in values: Values
+) -> (u64, u64) {
+    let none: (u64, u64) = (ABSENT, 0);
+    let arg = f.arg(inst, 0);
+    let width = INTEGER_CELL_BITS;
+    if is_cv(row, CV_UEXTEND) || is_cv(row, CV_SEXTEND) {
+        let aw = integer_width(vty(in f, arg));
+        let x = input(in f, in values, arg);
+        if aw == 0 || x == ABSENT {
+            return none;
+        }
+        if is_cv(row, CV_UEXTEND) {
+            let zero = m.append(OP_CONSTANT, 0, 0, 0);
+            return (x, zero);
+        }
+        let low = if aw == INTEGER_CELL_BITS {
+            x
+        } else {
+            m.append(OP_SIGN_EXTEND, x, aw, INTEGER_CELL_BITS)
+        };
+        let high = m.append(
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            low,
+            wrapping_sub(INTEGER_CELL_BITS, 1),
+            INTEGER_CELL_BITS
+        );
+        return (low, high);
+    }
+    let (low, high) = pair(in f, in values, arg);
+    let iabs = is_un(row, UN_IABS);
+    let bnot = is_un(row, UN_BNOT);
+    let swap = is_un(row, UN_BSWAP) || is_un(row, UN_BITREV);
+    let cls = is_un(row, UN_CLS);
+    let counts = is_un(row, UN_CLZ) || is_un(row, UN_CTZ) || is_un(row, UN_POPCNT);
+    if !(iabs || bnot || swap || cls || counts) {
+        return none;
+    }
+    if low == ABSENT {
+        return none;
+    }
+    if iabs {
+        let sign = m.append(OP_SHIFT_RIGHT_ARITHMETIC, high, wrapping_sub(width, 1), width);
+        let l = m.append(OP_XOR, low, sign, width);
+        let h = m.append(OP_XOR, high, sign, width);
+        return wrapping_wide(inout m, true, l, h, sign, sign);
+    }
+    if bnot {
+        let x = m.append(OP_NOT, low, 0, width);
+        let y = m.append(OP_NOT, high, 0, width);
+        return (x, y);
+    }
+    if swap {
+        let op = if is_un(row, UN_BSWAP) {
+            OP_BYTE_SWAP
+        } else {
+            OP_REVERSE_BITS
+        };
+        let x = m.append(op, high, 0, width);
+        let y = m.append(op, low, 0, width);
+        return (x, y);
+    }
+    if cls {
+        let sign_bits = wrapping_sub(width, 1);
+        let head = m.append(OP_LEADING_SIGN_BITS, high, 0, width);
+        let sign = m.append(OP_SHIFT_RIGHT_ARITHMETIC, high, sign_bits, width);
+        let unsigned_tail = m.append(OP_XOR, low, sign, width);
+        let tail = m.append(OP_LEADING_ZEROS, unsigned_tail, 0, width);
+        let extended = m.append(OP_ADD_IMMEDIATE, tail, sign_bits, width);
+        let all_sign = m.append(OP_COMPARE_IMMEDIATE, head, sign_bits, CC_EQ);
+        let count = m.append(OP_SELECT, all_sign, extended, head);
+        let zero = m.append(OP_CONSTANT, 0, 0, 0);
+        return (count, zero);
+    }
+    let clz = is_un(row, UN_CLZ);
+    let first = if clz { high } else { low };
+    let second = if clz { low } else { high };
+    let op = integer_bit_op(row);
+    let mode = bit_operation_mode(in m, row);
+    let head = m.append(op, first, mode, INTEGER_CELL_BITS);
+    let tail = m.append(op, second, mode, INTEGER_CELL_BITS);
+    let mut count: u64 = 0;
+    if is_un(row, UN_POPCNT) {
+        count = m.append(OP_ADD, head, tail, INTEGER_CELL_BITS);
+    } else {
+        let extended = m.append(OP_ADD_IMMEDIATE, tail, INTEGER_CELL_BITS, INTEGER_CELL_BITS);
+        count = m.append(OP_SELECT, first, head, extended);
+    }
+    let zero = m.append(OP_CONSTANT, 0, 0, 0);
+    (count, zero)
+}
+
+// ----- float instructions ------------------------------------------------
+
+fn canonicalized(op: u64) -> bool {
+    op == OP_FLOAT_ADD
+        || op == OP_FLOAT_SUB
+        || op == OP_FLOAT_MUL
+        || op == OP_FLOAT_DIV
+        || op == OP_FLOAT_SQRT
+        || op == OP_FLOAT_PROMOTE
+        || op == OP_FLOAT_DEMOTE
+        || op == OP_FLOAT_CEIL
+        || op == OP_FLOAT_FLOOR
+        || op == OP_FLOAT_TRUNC
+        || op == OP_FLOAT_NEAREST
+        || op == OP_FLOAT_MIN
+        || op == OP_FLOAT_MAX
+        || op == OP_FLOAT_FMA_32
+        || op == OP_FLOAT_FMA_64
+}
+
+// The record of a float instruction: (op, a, b, c), op ABSENT to decline,
+// or op FINISHED when `a` is the finished value.
+fn float_record(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    output: u32,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let row = f.inst(inst);
+    let a0 = f.arg(inst, 0);
+    if is_cv(row, CV_FCVT_TO_SINT) || is_cv(row, CV_FCVT_TO_UINT) {
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return none;
+        }
+        let v = checked_float_to_integer(
+            inout m,
+            x,
+            vty(in f, a0),
+            output,
+            is_cv(row, CV_FCVT_TO_SINT)
+        );
+        if v == ABSENT {
+            return none;
+        }
+        return (FINISHED, v, 0, 0);
+    }
+    if row.cat == Cat::F32const && output == TY_F32 {
+        return (OP_FLOAT_CONSTANT, row.imm, 0, float_width(output));
+    }
+    if row.cat == Cat::F64const && output == TY_F64 {
+        return (OP_FLOAT_CONSTANT, row.imm, 0, float_width(output));
+    }
+    if is_binary(row) && vty(in f, a0) == output && vty(in f, f.arg(inst, 1)) == output {
+        let mut op = ABSENT;
+        if is_bin(row, BIN_FADD) {
+            op = OP_FLOAT_ADD;
+        } else if is_bin(row, BIN_FSUB) {
+            op = OP_FLOAT_SUB;
+        } else if is_bin(row, BIN_FMUL) {
+            op = OP_FLOAT_MUL;
+        } else if is_bin(row, BIN_FDIV) {
+            op = OP_FLOAT_DIV;
+        } else if is_bin(row, BIN_FCOPYSIGN) {
+            op = OP_FLOAT_COPY_SIGN;
+        } else if is_bin(row, BIN_FMIN) {
+            op = OP_FLOAT_MIN;
+        } else if is_bin(row, BIN_FMAX) {
+            op = OP_FLOAT_MAX;
+        }
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, f.arg(inst, 1));
+        let fw = float_width(output);
+        if op == ABSENT || x == ABSENT || y == ABSENT || fw == 0 {
+            return none;
+        }
+        return (op, x, y, fw);
+    }
+    if is_unary(row) && vty(in f, a0) == output {
+        let round = m.has_round();
+        let mut op = ABSENT;
+        if is_un(row, UN_SQRT) {
+            op = OP_FLOAT_SQRT;
+        } else if is_un(row, UN_FNEG) {
+            op = OP_FLOAT_NEG;
+        } else if is_un(row, UN_FABS) {
+            op = OP_FLOAT_ABS;
+        } else if is_un(row, UN_CEIL) && round {
+            op = OP_FLOAT_CEIL;
+        } else if is_un(row, UN_FLOOR) && round {
+            op = OP_FLOAT_FLOOR;
+        } else if is_un(row, UN_TRUNC) && round {
+            op = OP_FLOAT_TRUNC;
+        } else if is_un(row, UN_NEAREST) && round {
+            op = OP_FLOAT_NEAREST;
+        }
+        let x = input(in f, in values, a0);
+        let fw = float_width(output);
+        if op == ABSENT || x == ABSENT || fw == 0 {
+            return none;
+        }
+        return (op, x, 0, fw);
+    }
+    if is_unary(row) {
+        let source = vty(in f, a0);
+        let mut op = ABSENT;
+        let mut sw: u64 = 0;
+        let mut rw: u64 = 0;
+        if is_cv(row, CV_FPROMOTE) && source == TY_F32 && output == TY_F64 {
+            op = OP_FLOAT_PROMOTE;
+            sw = float_width(source);
+            rw = float_width(output);
+        } else if is_cv(row, CV_FDEMOTE) && source == TY_F64 && output == TY_F32 {
+            op = OP_FLOAT_DEMOTE;
+            sw = float_width(source);
+            rw = float_width(output);
+        } else if is_cv(row, CV_FCVT_FROM_SINT) {
+            op = OP_SIGNED_TO_FLOAT;
+            sw = integer_width(source);
+            rw = float_width(output);
+        } else if is_cv(row, CV_FCVT_FROM_UINT) {
+            op = OP_UNSIGNED_TO_FLOAT;
+            sw = integer_width(source);
+            rw = float_width(output);
+        } else if is_cv(row, CV_FCVT_TO_SINT_SAT) {
+            op = OP_FLOAT_TO_SIGNED_SAT;
+            sw = float_width(source);
+            rw = integer_width(output);
+        } else if is_cv(row, CV_FCVT_TO_UINT_SAT) {
+            op = OP_FLOAT_TO_UNSIGNED_SAT;
+            sw = float_width(source);
+            rw = integer_width(output);
+        }
+        let x = input(in f, in values, a0);
+        if op == ABSENT || sw == 0 || rw == 0 || x == ABSENT {
+            return none;
+        }
+        return (op, x, sw, rw);
+    }
+    if row.cat == Cat::Fcmp && output == TY_I8 && vty(in f, a0) == vty(in f, f.arg(inst, 1)) {
+        let lt = vty(in f, a0);
+        let op = if lt == TY_F32 {
+            OP_FLOAT_COMPARE_32
+        } else if lt == TY_F64 {
+            OP_FLOAT_COMPARE_64
+        } else {
+            ABSENT
+        };
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, f.arg(inst, 1));
+        if op == ABSENT || x == ABSENT || y == ABSENT {
+            return none;
+        }
+        return (op, x, y, w(row.flags));
+    }
+    return float_record_rest(inout m, in f, inst, row, output, in values);
+}
+
+fn float_record_rest(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let a0 = f.arg(inst, 0);
+    if is_te(row, TE_FMA)
+        && (m.t.aarch64 || m.has_x86_fma())
+        && vty(in f, a0) == output
+        && vty(in f, f.arg(inst, 1)) == output
+        && vty(in f, f.arg(inst, 2)) == output
+    {
+        let op = if output == TY_F32 {
+            OP_FLOAT_FMA_32
+        } else if output == TY_F64 {
+            OP_FLOAT_FMA_64
+        } else {
+            ABSENT
+        };
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, f.arg(inst, 1));
+        let z = input(in f, in values, f.arg(inst, 2));
+        if op == ABSENT || x == ABSENT || y == ABSENT || z == ABSENT {
+            return none;
+        }
+        return (op, x, y, z);
+    }
+    if is_te(row, TE_BITSELECT)
+        && vty(in f, a0) == output
+        && vty(in f, f.arg(inst, 1)) == output
+        && vty(in f, f.arg(inst, 2)) == output
+    {
+        let width = float_width(output);
+        if width == 0 {
+            return none;
+        }
+        let mi = input(in f, in values, a0);
+        if mi == ABSENT {
+            return none;
+        }
+        let mask = m.append(OP_FLOAT_TO_BITS, mi, 0, width);
+        let yi = input(in f, in values, f.arg(inst, 1));
+        if yi == ABSENT {
+            return none;
+        }
+        let yes = m.append(OP_FLOAT_TO_BITS, yi, 0, width);
+        let ni = input(in f, in values, f.arg(inst, 2));
+        if ni == ABSENT {
+            return none;
+        }
+        let no = m.append(OP_FLOAT_TO_BITS, ni, 0, width);
+        let selected = bitselect(inout m, mask, yes, no, width);
+        return (OP_BITS_TO_FLOAT, selected, 0, width);
+    }
+    if is_te(row, TE_SELECT)
+        && float_width(output) != 0
+        && vty(in f, f.arg(inst, 1)) == output
+        && vty(in f, f.arg(inst, 2)) == output
+        && integer_width(vty(in f, a0)) != 0
+    {
+        let t = input(in f, in values, a0);
+        let y = input(in f, in values, f.arg(inst, 1));
+        let n = input(in f, in values, f.arg(inst, 2));
+        if t == ABSENT || y == ABSENT || n == ABSENT {
+            return none;
+        }
+        return (OP_FLOAT_SELECT, t, y, n);
+    }
+    if is_bitcast(row) {
+        let at = vty(in f, a0);
+        let x = input(in f, in values, a0);
+        if (at == TY_F32 && output == TY_I32) || (at == TY_F64 && output == TY_I64) {
+            if x == ABSENT {
+                return none;
+            }
+            return (OP_FLOAT_TO_BITS, x, 0, float_width(at));
+        }
+        if (at == TY_I32 && output == TY_F32) || (at == TY_I64 && output == TY_F64) {
+            if x == ABSENT {
+                return none;
+            }
+            return (OP_BITS_TO_FLOAT, x, 0, float_width(output));
+        }
+        return none;
+    }
+    if row.cat == Cat::StackLoad {
+        let (slot, offset) = stack_location(in f, row.ent, row.offset, ty_bytes(output));
+        let fw = float_width(output);
+        if slot == ABSENT || fw == 0 {
+            return none;
+        }
+        return (OP_FLOAT_STACK_LOAD, slot, offset, fw);
+    }
+    if row.cat == Cat::Load
+        && row.op == LD_LOAD
+        && vty(in f, a0) == TY_I64
+        && supports_memory_format(row.flags)
+    {
+        let width = float_width(output);
+        if width == 0 {
+            return none;
+        }
+        let (slot, offset) = stack_operand(in f, a0, row.offset, ty_bytes(output));
+        if slot != ABSENT {
+            return (OP_FLOAT_STACK_LOAD, slot, offset, width);
+        }
+        if !m.supports_memory_access(row.flags) {
+            return none;
+        }
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return none;
+        }
+        return (OP_FLOAT_LOAD, x, offset32(row.offset), width);
+    }
+    none
+}
+
+fn float_instruction(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    value: u32,
+    in values: Values
+) -> u64 {
+    let output = vty(in f, value);
+    let (op, a, b, c) = float_record(inout m, in f, inst, output, in values);
+    if op == ABSENT {
+        return ABSENT;
+    }
+    if op == FINISHED {
+        return a;
+    }
+    let result = m.append(op, a, b, c);
+    if m.t.canonicalize_nans && canonicalized(op) {
+        let mut compare = ABSENT;
+        let mut bits: u64 = 0;
+        if output == TY_F32 {
+            compare = OP_FLOAT_COMPARE_32;
+            bits = F32_CANONICAL_NAN;
+        } else if output == TY_F64 {
+            compare = OP_FLOAT_COMPARE_64;
+            bits = F64_CANONICAL_NAN;
+        } else {
+            return ABSENT;
+        }
+        let nan = m.append(compare, result, result, FCC_UNORDERED);
+        let canonical = m.append(OP_FLOAT_CONSTANT, bits, 0, float_width(output));
+        return m.append(OP_FLOAT_SELECT, nan, canonical, result);
+    }
+    result
+}
+
+// ----- vector instructions -----------------------------------------------
+
+fn vector_constant(inout m: Machine, in bytes: ChunkSeq[u8]) -> u64 {
+    if bytes.len() != SIMD_BYTES {
+        return ABSENT;
+    }
+    let mut low: u64 = 0;
+    let mut high: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let shift = n32(wrapping_mul(k, BYTE_BITS));
+        low = low | wrapping_shl_u64(widen_u64(bytes.try_get(k).unwrap_or(0)), shift);
+        high = high
+            | wrapping_shl_u64(
+                widen_u64(bytes.try_get(wrapping_add(k, WORD_BYTES)).unwrap_or(0)),
+                shift
+            );
+    }
+    m.append(OP_VECTOR_CONSTANT, low, high, 0)
+}
+
+fn bytes_of(in f: Func, at: self::func::Bytes) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    for k in 0..w(at.bn) {
+        out.push(f.bytes.try_get(wrapping_add(w(at.b0), k)).unwrap_or(0));
+    }
+    out
+}
+
+fn vector_bitselect(inout m: Machine, mask: u64, yes: u64, no: u64) -> u64 {
+    let difference = m.append(OP_VECTOR_XOR, yes, no, 0);
+    let selected = m.append(OP_VECTOR_AND, mask, difference, 0);
+    m.append(OP_VECTOR_XOR, no, selected, 0)
+}
+
+fn vector_integer_min_max(
+    inout m: Machine,
+    row: InstData,
+    lane_ty: u32,
+    left: u64,
+    right: u64
+) -> u64 {
+    let width = integer_width(lane_ty);
+    if width == 0 {
+        return ABSENT;
+    }
+    let signed = is_bin(row, BIN_SMIN) || is_bin(row, BIN_SMAX);
+    let min = is_bin(row, BIN_SMIN) || is_bin(row, BIN_UMIN);
+    if m.t.aarch64
+        || (lane_ty != TY_I64
+            && ((lane_ty == TY_I8 && !signed)
+                || (lane_ty == TY_I16 && signed)
+                || m.has_x86_sse41()))
+    {
+        let mode = width
+            | (if signed { VECTOR_MINMAX_SIGNED } else { 0 })
+            | (if min { VECTOR_MINMAX_MINIMUM } else { 0 });
+        return m.append(OP_VECTOR_INTEGER_MIN_MAX, left, right, mode);
+    }
+    if lane_ty == TY_I16 && !signed {
+        let difference = m.append(OP_VECTOR_UNSIGNED_SAT_SUB, left, right, width);
+        if min {
+            return m.append(OP_VECTOR_SUB, left, difference, width);
+        }
+        return m.append(OP_VECTOR_ADD, right, difference, width);
+    }
+    let greater = if signed { CC_SGT } else { CC_UGT };
+    let mask = m.append(
+        OP_VECTOR_INTEGER_COMPARE,
+        left,
+        right,
+        width | wrapping_shl_u64(greater, SIMD_CONDITION_SHIFT)
+    );
+    if min {
+        return vector_bitselect(inout m, mask, right, left);
+    }
+    vector_bitselect(inout m, mask, left, right)
+}
+
+fn vector_shuffle(inout m: Machine, in mask: ChunkSeq[u8], left: u64, right: u64) -> u64 {
+    let lanes = SIMD_BYTES;
+    if mask.len() != lanes {
+        return ABSENT;
+    }
+    let mut identity_left = true;
+    let mut identity_right = true;
+    let mut identity_mod = true;
+    let mut any_low = false;
+    let mut all_low = true;
+    for k in 0..lanes {
+        let x = widen_u64(mask.try_get(k).unwrap_or(0));
+        if x >= wrapping_mul(lanes, 2) {
+            return ABSENT;
+        }
+        if x != k {
+            identity_left = false;
+        }
+        if x != wrapping_add(k, lanes) {
+            identity_right = false;
+        }
+        if x & wrapping_sub(lanes, 1) != k {
+            identity_mod = false;
+        }
+        if x < lanes {
+            any_low = true;
+        } else {
+            all_low = false;
+        }
+    }
+    if identity_left {
+        return left;
+    }
+    if identity_right {
+        return right;
+    }
+    if left == right && identity_mod {
+        return left;
+    }
+    let x86_shuffle = m.has_x86_shuffle();
+    if !m.t.aarch64 && !x86_shuffle {
+        return ABSENT;
+    }
+    let mode = if x86_shuffle {
+        X86_SWIZZLE_ZERO_HIGH
+    } else {
+        0
+    };
+    if left == right {
+        let mut idx = ChunkSeq::new[u8]();
+        for k in 0..lanes {
+            idx.push(wrapping_u8(widen_u64(mask.try_get(k).unwrap_or(0)) & wrapping_sub(lanes, 1)));
+        }
+        let indices = vector_constant(inout m, in idx);
+        return m.append(OP_VECTOR_SWIZZLE, left, indices, mode);
+    }
+    let mut first = ABSENT;
+    if any_low {
+        let mut idx = ChunkSeq::new[u8]();
+        for k in 0..lanes {
+            let x = widen_u64(mask.try_get(k).unwrap_or(0));
+            idx.push(wrapping_u8(
+                if x86_shuffle && x >= lanes {
+                    X86_SWIZZLE_ZERO_INDEX
+                } else {
+                    x
+                }
+            ));
+        }
+        let indices = vector_constant(inout m, in idx);
+        first = m.append(OP_VECTOR_SWIZZLE, left, indices, mode);
+    }
+    if all_low {
+        return first;
+    }
+    let mut idx = ChunkSeq::new[u8]();
+    for k in 0..lanes {
+        let x = widen_u64(mask.try_get(k).unwrap_or(0));
+        idx.push(wrapping_u8(
+            if x86_shuffle && x < lanes {
+                X86_SWIZZLE_ZERO_INDEX
+            } else {
+                wrapping_sub(x, lanes) & BYTE_MASK
+            }
+        ));
+    }
+    let indices = vector_constant(inout m, in idx);
+    let second = m.append(OP_VECTOR_SWIZZLE, right, indices, mode);
+    if first != ABSENT {
+        return m.append(OP_VECTOR_OR, first, second, 0);
+    }
+    second
+}
+
+// A vector instruction's value, or ABSENT.
+fn vector_instruction(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    value: u32,
+    in values: Values
+) -> u64 {
+    let output = vty(in f, value);
+    if !vector_type(output) {
+        return ABSENT;
+    }
+    let row = f.inst(inst);
+    let a0 = f.arg(inst, 0);
+    let a1 = f.arg(inst, 1);
+    let lane_ty = lane(output);
+    if row.cat == Cat::Vconst {
+        let at = f.constants.try_get(w(row.ent)).unwrap_or(self::func::Bytes { b0: 0, bn: 0 });
+        let bytes = bytes_of(in f, at);
+        return vector_constant(inout m, in bytes);
+    }
+    if is_cv(row, CV_SPLAT) && vty(in f, a0) == lane_ty {
+        let mut source = input(in f, in values, a0);
+        if source == ABSENT {
+            return ABSENT;
+        }
+        let mut width = float_width(lane_ty);
+        if width != 0 {
+            source = m.append(OP_FLOAT_TO_BITS, source, 0, width);
+        } else {
+            width = integer_width(lane_ty);
+            if width == 0 {
+                return ABSENT;
+            }
+        }
+        return m.append(OP_VECTOR_SPLAT, source, 0, width);
+    }
+    let shift_bin = is_bin(row, BIN_ISHL) || is_bin(row, BIN_USHR) || is_bin(row, BIN_SSHR);
+    if shift_bin && vty(in f, a0) == output && integer_width(vty(in f, a1)) != 0 {
+        let width = integer_width(lane_ty);
+        if width == 0 {
+            return ABSENT;
+        }
+        let (known, bits) = constant_bits(in f, a1);
+        let mut count: u64 = 0;
+        let mut mode = width;
+        if known {
+            count = bits & wrapping_sub(width, 1);
+            mode = width | VECTOR_SHIFT_IMMEDIATE;
+        } else {
+            count = input(in f, in values, a1);
+            if count == ABSENT {
+                return ABSENT;
+            }
+        }
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return ABSENT;
+        }
+        return m.append(vector_shift_op(row), x, count, mode);
+    }
+    let shift_imm = is_imm(row, IMM_ISHL) || is_imm(row, IMM_USHR) || is_imm(row, IMM_SSHR);
+    if shift_imm && vty(in f, a0) == output {
+        let width = integer_width(lane_ty);
+        let x = input(in f, in values, a0);
+        if width == 0 || x == ABSENT {
+            return ABSENT;
+        }
+        return m.append(
+            vector_shift_op(row),
+            x,
+            row.imm & wrapping_sub(width, 1),
+            width | VECTOR_SHIFT_IMMEDIATE
+        );
+    }
+    if is_binary(row) && vty(in f, a0) == output && vty(in f, a1) == output {
+        return vector_binary(inout m, in f, inst, row, lane_ty, output, in values);
+    }
+    vector_rest(inout m, in f, inst, row, output, in values)
+}
+
+fn vector_binary(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    lane_ty: u32,
+    output: u32,
+    in values: Values
+) -> u64 {
+    let x = input(in f, in values, f.arg(inst, 0));
+    let y = input(in f, in values, f.arg(inst, 1));
+    let canon = m.t.canonicalize_nans;
+    let mut op = ABSENT;
+    let mut width: u64 = 0;
+    let mut ok = true;
+    if is_bin(row, BIN_BAND) {
+        op = OP_VECTOR_AND;
+    } else if is_bin(row, BIN_BOR) {
+        op = OP_VECTOR_OR;
+    } else if is_bin(row, BIN_BXOR) {
+        op = OP_VECTOR_XOR;
+    } else if is_bin(row, BIN_IADD) {
+        op = OP_VECTOR_ADD;
+        width = integer_width(lane_ty);
+        ok = width != 0;
+    } else if is_bin(row, BIN_ISUB) {
+        op = OP_VECTOR_SUB;
+        width = integer_width(lane_ty);
+        ok = width != 0;
+    } else if is_minmax(row) {
+        if x == ABSENT || y == ABSENT {
+            return ABSENT;
+        }
+        return vector_integer_min_max(inout m, row, lane_ty, x, y);
+    } else if is_bin(row, BIN_IMUL) {
+        let mode = if (lane_ty == TY_I32 || lane_ty == TY_I64) && m.has_x86_sse41() {
+            X86_VECTOR_MUL_SSE41
+        } else {
+            0
+        };
+        op = OP_VECTOR_MUL;
+        let iw = integer_width(lane_ty);
+        ok = iw != 0;
+        width = iw | mode;
+    } else if is_bin(row, BIN_FCOPYSIGN) {
+        op = OP_VECTOR_FLOAT_COPY_SIGN;
+        width = float_width(lane_ty);
+        ok = width != 0;
+    } else if (is_bin(row, BIN_FMIN) || is_bin(row, BIN_FMAX)) && !canon {
+        op = if is_bin(row, BIN_FMIN) {
+            OP_VECTOR_FLOAT_MIN
+        } else {
+            OP_VECTOR_FLOAT_MAX
+        };
+        width = float_width(lane_ty);
+        ok = width != 0;
+    } else if (is_bin(row, BIN_FADD)
+        || is_bin(row, BIN_FSUB)
+        || is_bin(row, BIN_FMUL)
+        || is_bin(row, BIN_FDIV))
+        && !canon
+    {
+        op = if is_bin(row, BIN_FADD) {
+            OP_VECTOR_FLOAT_ADD
+        } else if is_bin(row, BIN_FSUB) {
+            OP_VECTOR_FLOAT_SUB
+        } else if is_bin(row, BIN_FMUL) {
+            OP_VECTOR_FLOAT_MUL
+        } else {
+            OP_VECTOR_FLOAT_DIV
+        };
+        width = float_width(lane_ty);
+        ok = width != 0;
+    } else if is_bin(row, BIN_IADD_PAIRWISE)
+        && (m.t.aarch64 || m.has_x86_shuffle())
+        && lane_ty != TY_I64
+    {
+        op = OP_VECTOR_PAIRWISE_ADD;
+        width = integer_width(lane_ty);
+        ok = width != 0;
+    } else if is_bin(row, BIN_SWIZZLE)
+        && (m.t.aarch64 || m.has_x86_shuffle())
+        && output == vector(TY_I8, LANE_I8X16_LOG2)
+    {
+        op = OP_VECTOR_SWIZZLE;
+    } else if m.t.aarch64 || lane_ty == TY_I8 || lane_ty == TY_I16 {
+        if is_bin(row, BIN_SADD_SAT) {
+            op = OP_VECTOR_SIGNED_SAT_ADD;
+        } else if is_bin(row, BIN_UADD_SAT) {
+            op = OP_VECTOR_UNSIGNED_SAT_ADD;
+        } else if is_bin(row, BIN_SSUB_SAT) {
+            op = OP_VECTOR_SIGNED_SAT_SUB;
+        } else if is_bin(row, BIN_USUB_SAT) {
+            op = OP_VECTOR_UNSIGNED_SAT_SUB;
+        } else if is_bin(row, BIN_AVG_ROUND) && lane_ty != TY_I64 {
+            op = OP_VECTOR_ROUNDED_AVERAGE;
+        } else {
+            return ABSENT;
+        }
+        width = integer_width(lane_ty);
+        ok = width != 0;
+    } else {
+        return ABSENT;
+    }
+    if !ok || op == ABSENT || x == ABSENT || y == ABSENT {
+        return ABSENT;
+    }
+    m.append(op, x, y, width)
+}
+
+fn vector_rest(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    in values: Values
+) -> u64 {
+    let a0 = f.arg(inst, 0);
+    let a1 = f.arg(inst, 1);
+    let lane_ty = lane(output);
+    let canon = m.t.canonicalize_nans;
+    if row.cat == Cat::Insertlane && vty(in f, a0) == output && vty(in f, a1) == lane_ty {
+        let index = row.imm;
+        if index >= lane_count(output) {
+            return ABSENT;
+        }
+        let mut scalar = input(in f, in values, a1);
+        if scalar == ABSENT {
+            return ABSENT;
+        }
+        let mut width = float_width(lane_ty);
+        if width != 0 {
+            scalar = m.append(OP_FLOAT_TO_BITS, scalar, 0, width);
+        } else {
+            width = integer_width(lane_ty);
+            if width == 0 {
+                return ABSENT;
+            }
+        }
+        let v = input(in f, in values, a0);
+        if v == ABSENT {
+            return ABSENT;
+        }
+        return m.append(
+            OP_VECTOR_INSERT,
+            v,
+            scalar,
+            wrapping_shl_u64(index, SIMD_LANE_INDEX_SHIFT) | width
+        );
+    }
+    if row.cat == Cat::Icmp && vty(in f, a0) == output && vty(in f, a1) == output {
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        let width = integer_width(lane_ty);
+        if x == ABSENT || y == ABSENT || width == 0 {
+            return ABSENT;
+        }
+        return m.append(
+            OP_VECTOR_INTEGER_COMPARE,
+            x,
+            y,
+            width | wrapping_shl_u64(w(row.flags), SIMD_CONDITION_SHIFT)
+        );
+    }
+    let f32x4 = vector(TY_F32, LANE_QUAD_LOG2);
+    let f64x2 = vector(TY_F64, LANE_PAIR_LOG2);
+    let lt = vty(in f, a0);
+    if row.cat == Cat::Fcmp
+        && (lt == f32x4 || lt == f64x2)
+        && vty(in f, a1) == lt
+        && output == as_int(lt)
+    {
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        if x == ABSENT || y == ABSENT {
+            return ABSENT;
+        }
+        return m.append(
+            OP_VECTOR_FLOAT_COMPARE,
+            x,
+            y,
+            float_width(lane(lt)) | wrapping_shl_u64(w(row.flags), SIMD_CONDITION_SHIFT)
+        );
+    }
+    let i8x16 = vector(TY_I8, LANE_I8X16_LOG2);
+    if row.cat == Cat::Shuffle
+        && output == i8x16
+        && vty(in f, a0) == output
+        && vty(in f, a1) == output
+    {
+        let at = f.immediates.try_get(w(row.ent)).unwrap_or(self::func::Bytes { b0: 0, bn: 0 });
+        let mask = bytes_of(in f, at);
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        if x == ABSENT || y == ABSENT {
+            return ABSENT;
+        }
+        return vector_shuffle(inout m, in mask, x, y);
+    }
+    if is_unary(row) {
+        return vector_unary(inout m, in f, inst, row, output, in values);
+    }
+    if is_te(row, TE_FMA)
+        && !canon
+        && (m.t.aarch64 || m.has_x86_fma())
+        && vty(in f, a0) == output
+        && vty(in f, a1) == output
+        && vty(in f, f.arg(inst, 2)) == output
+    {
+        let op = if output == f32x4 {
+            OP_VECTOR_FLOAT_FMA_32
+        } else if output == f64x2 {
+            OP_VECTOR_FLOAT_FMA_64
+        } else {
+            ABSENT
+        };
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        let z = input(in f, in values, f.arg(inst, 2));
+        if op == ABSENT || x == ABSENT || y == ABSENT || z == ABSENT {
+            return ABSENT;
+        }
+        return m.append(op, x, y, z);
+    }
+    if is_te(row, TE_BITSELECT)
+        && vty(in f, a0) == output
+        && vty(in f, a1) == output
+        && vty(in f, f.arg(inst, 2)) == output
+    {
+        let k = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        let n = input(in f, in values, f.arg(inst, 2));
+        if k == ABSENT || y == ABSENT || n == ABSENT {
+            return ABSENT;
+        }
+        return vector_bitselect(inout m, k, y, n);
+    }
+    if is_bitcast(row) && vector_type(vty(in f, a0)) {
+        return input(in f, in values, a0);
+    }
+    if row.cat == Cat::StackLoad {
+        let (slot, offset) = stack_location(in f, row.ent, row.offset, SIMD_BYTES);
+        if slot == ABSENT {
+            return ABSENT;
+        }
+        let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
+        return m.append(OP_VECTOR_LOAD, address, 0, 0);
+    }
+    if row.cat == Cat::Load
+        && row.op == LD_LOAD
+        && vty(in f, a0) == TY_I64
+        && supports_memory_format(row.flags)
+    {
+        let (slot, offset) = stack_operand(in f, a0, row.offset, SIMD_BYTES);
+        if m.supports_memory_access(row.flags) || slot != ABSENT {
+            let x = input(in f, in values, a0);
+            if x == ABSENT {
+                return ABSENT;
+            }
+            return m.append(OP_VECTOR_LOAD, x, offset32(row.offset), 0);
+        }
+    }
+    ABSENT
+}
+
+fn vector_unary(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    in values: Values
+) -> u64 {
+    let a0 = f.arg(inst, 0);
+    let x = input(in f, in values, a0);
+    let at = vty(in f, a0);
+    let canon = m.t.canonicalize_nans;
+    let fw = float_width(lane(output));
+    let f32x4 = vector(TY_F32, LANE_QUAD_LOG2);
+    let f64x2 = vector(TY_F64, LANE_PAIR_LOG2);
+    let mut op = ABSENT;
+    let mut c: u64 = fw;
+    if (is_un(row, UN_FNEG) || is_un(row, UN_FABS)) && at == output {
+        op = if is_un(row, UN_FNEG) {
+            OP_VECTOR_FLOAT_NEG
+        } else {
+            OP_VECTOR_FLOAT_ABS
+        };
+        if fw == 0 {
+            return ABSENT;
+        }
+    } else if is_un(row, UN_SQRT) && !canon && at == output {
+        op = OP_VECTOR_FLOAT_SQRT;
+        if fw == 0 {
+            return ABSENT;
+        }
+    } else if (is_un(row, UN_CEIL)
+        || is_un(row, UN_FLOOR)
+        || is_un(row, UN_TRUNC)
+        || is_un(row, UN_NEAREST))
+        && !canon
+        && m.has_round()
+        && at == output
+    {
+        op = if is_un(row, UN_CEIL) {
+            OP_VECTOR_FLOAT_CEIL
+        } else if is_un(row, UN_FLOOR) {
+            OP_VECTOR_FLOAT_FLOOR
+        } else if is_un(row, UN_TRUNC) {
+            OP_VECTOR_FLOAT_TRUNC
+        } else {
+            OP_VECTOR_FLOAT_NEAREST
+        };
+        if fw == 0 {
+            return ABSENT;
+        }
+    } else if is_un(row, UN_FVPROMOTE_LOW) && !canon && at == f32x4 && output == f64x2 {
+        op = OP_VECTOR_PROMOTE_LOW;
+        c = 0;
+    } else if is_un(row, UN_FVDEMOTE) && !canon && at == f64x2 && output == f32x4 {
+        op = OP_VECTOR_DEMOTE;
+        c = 0;
+    } else {
+        return ABSENT;
+    }
+    if x == ABSENT {
+        return ABSENT;
+    }
+    m.append(op, x, 0, c)
+}
+
+fn vector_scalar_instruction(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    value: u32,
+    in values: Values
+) -> u64 {
+    let row = f.inst(inst);
+    let output = vty(in f, value);
+    let a0 = f.arg(inst, 0);
+    let ty = vty(in f, a0);
+    if row.cat == Cat::Extractlane {
+        let index = row.imm;
+        if !vector_type(ty) || output != lane(ty) || index >= lane_count(ty) {
+            return ABSENT;
+        }
+        let fw = float_width(output);
+        let width = if fw != 0 { fw } else { integer_width(output) };
+        let x = input(in f, in values, a0);
+        if width == 0 || x == ABSENT {
+            return ABSENT;
+        }
+        let result = m.append(OP_VECTOR_EXTRACT, x, index, width);
+        if fw != 0 {
+            return m.append(OP_BITS_TO_FLOAT, result, 0, width);
+        }
+        return result;
+    }
+    if !is_unary(row) || !vector_type(ty) {
+        return ABSENT;
+    }
+    let output_width = integer_width(output);
+    if output_width == 0 {
+        return ABSENT;
+    }
+    let mut op = ABSENT;
+    let mut width: u64 = 0;
+    if is_un(row, UN_VANY_TRUE) {
+        op = OP_VECTOR_ANY_TRUE;
+        width = integer_width(lane(ty));
+    } else if is_un(row, UN_VALL_TRUE) {
+        op = OP_VECTOR_ALL_TRUE;
+        width = integer_width(lane(ty));
+    } else if is_cv(row, CV_VHIGH_BITS) {
+        op = OP_VECTOR_HIGH_BITS;
+        width = lane_bits(lane(ty));
+    } else {
+        return ABSENT;
+    }
+    let x = input(in f, in values, a0);
+    if width == 0 || x == ABSENT {
+        return ABSENT;
+    }
+    let result = m.append(op, x, 0, width);
+    if is_cv(row, CV_VHIGH_BITS) && output_width < lane_count(ty) {
+        return m.append(OP_TRUNCATE, result, INTEGER_CELL_BITS, output_width);
+    }
+    result
+}
+
+// ----- integer instructions ----------------------------------------------
+
+// The record of a scalar integer instruction: (op, a, b, c); op ABSENT
+// declines; op FINISHED means `a` is the finished value.
+fn integer_record(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    value: u32,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let row = f.inst(inst);
+    let output = f.value_type(value);
+    let width = integer_width(output);
+    if width == 0 {
+        return none;
+    }
+    let a0 = f.arg(inst, 0);
+    let a1 = f.arg(inst, 1);
+    if row.cat == Cat::GetStackPointer && output == TY_I64 {
+        return (OP_STACK_POINTER, 0, 0, 0);
+    }
+    if row.cat == Cat::AtomicLoad
+        && vty(in f, a0) == TY_I64
+        && m.supports_atomic_access(row.flags)
+    {
+        let op = if m.t.aarch64 { OP_ATOMIC_LOAD } else { OP_LOAD };
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return none;
+        }
+        return (op, x, 0, width);
+    }
+    if row.cat == Cat::AtomicRmw
+        && vty(in f, a0) == TY_I64
+        && vty(in f, a1) == output
+        && m.supports_atomic_access(row.flags)
+    {
+        let op = atomic_rmw_op(row.op);
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        if op == ABSENT || x == ABSENT || y == ABSENT {
+            return none;
+        }
+        return (op, x, y, width);
+    }
+    if row.cat == Cat::AtomicCas
+        && vty(in f, a0) == TY_I64
+        && vty(in f, a1) == output
+        && vty(in f, f.arg(inst, 2)) == output
+        && m.supports_atomic_access(row.flags)
+    {
+        let op = if output == TY_I8 {
+            OP_ATOMIC_CAS_BYTE
+        } else if output == TY_I16 {
+            OP_ATOMIC_CAS_WORD
+        } else if output == TY_I32 {
+            OP_ATOMIC_CAS_DWORD
+        } else {
+            OP_ATOMIC_CAS_QWORD
+        };
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        let z = input(in f, in values, f.arg(inst, 2));
+        if x == ABSENT || y == ABSENT || z == ABSENT {
+            return none;
+        }
+        return (op, x, y, z);
+    }
+    if is_un(row, UN_BSWAP) && vty(in f, a0) == output && output != TY_I8 {
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return none;
+        }
+        return (OP_BYTE_SWAP, x, 0, width);
+    }
+    if integer_bit_op(row) != ABSENT && vty(in f, a0) == output {
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return none;
+        }
+        return (integer_bit_op(row), x, bit_operation_mode(in m, row), width);
+    }
+    if is_un(row, UN_IABS) && vty(in f, a0) == output {
+        let x = input(in f, in values, a0);
+        if x == ABSENT {
+            return none;
+        }
+        return (OP_ABS, x, 0, width);
+    }
+    if (row.cat == Cat::GlobalValue || row.cat == Cat::SymbolValue) && output == TY_I64 {
+        let v = symbol_address(inout m, in f, row.ent, width);
+        if v == ABSENT {
+            return none;
+        }
+        return (FINISHED, v, 0, 0);
+    }
+    if row.cat == Cat::FuncAddr && output == TY_I64 {
+        let e = f.ext_func(row.ent);
+        if e.kind != NameKind::User {
+            return none;
+        }
+        let index = user_index(e.ns, e.index, FUNCTION_NAMESPACE);
+        if index == ABSENT || !m.decl_function_ok(index) {
+            return none;
+        }
+        m.relocations = true;
+        return (OP_FUNCTION_GOT, index, 0, 0);
+    }
+    if row.cat == Cat::Iconst {
+        return (OP_CONSTANT, integer_bits(row.imm, output), 0, 0);
+    }
+    if row.cat == Cat::StackAddr && output == TY_I64 {
+        let (slot, offset) = stack_location(in f, row.ent, row.offset, 0);
+        if slot == ABSENT {
+            return none;
+        }
+        return (OP_STACK_ADDRESS, slot, offset, 0);
+    }
+    if row.cat == Cat::StackLoad {
+        let (slot, offset) = stack_location(in f, row.ent, row.offset, ty_bytes(output));
+        if slot == ABSENT {
+            return none;
+        }
+        return (OP_STACK_LOAD, slot, offset, width);
+    }
+    if is_unary(row) {
+        let source_width = integer_width(vty(in f, a0));
+        if source_width == 0 {
+            return none;
+        }
+        let mut op = ABSENT;
+        if is_un(row, UN_INEG) && source_width == width {
+            op = OP_NEG;
+        } else if is_un(row, UN_BNOT) && source_width == width {
+            op = OP_NOT;
+        } else if is_cv(row, CV_IREDUCE) && source_width > width {
+            op = OP_TRUNCATE;
+        } else if is_cv(row, CV_UEXTEND) && source_width < width {
+            op = OP_ZERO_EXTEND;
+        } else if is_cv(row, CV_SEXTEND) && source_width < width {
+            op = OP_SIGN_EXTEND;
+        }
+        let x = input(in f, in values, a0);
+        if op == ABSENT || x == ABSENT {
+            return none;
+        }
+        return (op, x, source_width, width);
+    }
+    if row.cat == Cat::Load && supports_memory_format(row.flags) && vty(in f, a0) == TY_I64 {
+        return integer_load(inout m, in f, inst, row, output, width, in values);
+    }
+    integer_compute(inout m, in f, inst, row, output, width, in values)
+}
+
+fn atomic_rmw_op(op: u32) -> u64 {
+    if op == RMW_ADD {
+        OP_ATOMIC_ADD
+    } else if op == RMW_SUB {
+        OP_ATOMIC_SUB
+    } else if op == RMW_XCHG {
+        OP_ATOMIC_EXCHANGE
+    } else if op == RMW_AND {
+        OP_ATOMIC_AND
+    } else if op == RMW_NAND {
+        OP_ATOMIC_NAND
+    } else if op == RMW_OR {
+        OP_ATOMIC_OR
+    } else if op == RMW_XOR {
+        OP_ATOMIC_XOR
+    } else if op == RMW_UMIN {
+        OP_ATOMIC_UNSIGNED_MIN
+    } else if op == RMW_UMAX {
+        OP_ATOMIC_UNSIGNED_MAX
+    } else if op == RMW_SMIN {
+        OP_ATOMIC_SIGNED_MIN
+    } else if op == RMW_SMAX {
+        OP_ATOMIC_SIGNED_MAX
+    } else {
+        ABSENT
+    }
+}
+
+fn integer_load(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    width: u64,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let a0 = f.arg(inst, 0);
+    let address = input(in f, in values, a0);
+    if address == ABSENT {
+        return none;
+    }
+    if row.op == LD_LOAD {
+        let (slot, offset) = stack_operand(in f, a0, row.offset, ty_bytes(output));
+        if slot != ABSENT {
+            let v = m.append(OP_STACK_LOAD, slot, offset, width);
+            return (FINISHED, v, 0, 0);
+        }
+    }
+    if !m.supports_memory_access(row.flags) {
+        return none;
+    }
+    let mut access: u64 = 0;
+    let mut signed = false;
+    if row.op == LD_LOAD {
+        access = width;
+    } else if row.op == LD_ULOAD8 {
+        access = lane_bits(TY_I8);
+    } else if row.op == LD_ULOAD16 {
+        access = lane_bits(TY_I16);
+    } else if row.op == LD_ULOAD32 {
+        access = lane_bits(TY_I32);
+    } else if row.op == LD_SLOAD8 {
+        access = lane_bits(TY_I8);
+        signed = true;
+    } else if row.op == LD_SLOAD16 {
+        access = lane_bits(TY_I16);
+        signed = true;
+    } else if row.op == LD_SLOAD32 {
+        access = lane_bits(TY_I32);
+        signed = true;
+    } else {
+        return none;
+    }
+    if row.op != LD_LOAD && access >= width {
+        return none;
+    }
+    let off = offset32(row.offset);
+    if signed {
+        let v = m.append(OP_LOAD, address, off, access);
+        return (OP_SIGN_EXTEND, v, access, width);
+    }
+    (OP_LOAD, address, off, access)
+}
+
+fn integer_compute(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    width: u64,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let a0 = f.arg(inst, 0);
+    let a1 = f.arg(inst, 1);
+    if row.cat == Cat::Icmp && output == TY_I8 && vty(in f, a0) == vty(in f, a1) {
+        let l = input(in f, in values, a0);
+        let r = input(in f, in values, a1);
+        if l == ABSENT || r == ABSENT {
+            return none;
+        }
+        let (known, bits) = constant_bits(in f, a1);
+        let imm = if known {
+            sign_extended_immediate(bits, vty(in f, a1))
+        } else {
+            ABSENT
+        };
+        let lt = vty(in f, a0);
+        if imm != ABSENT {
+            let op = compare_op(lt, true);
+            if op == ABSENT {
+                return none;
+            }
+            return (op, l, imm, w(row.flags));
+        }
+        let op = compare_op(lt, false);
+        if op == ABSENT {
+            return none;
+        }
+        return (op, l, r, w(row.flags));
+    }
+    if row.cat == Cat::IcmpImm && output == TY_I8 {
+        let l = input(in f, in values, a0);
+        if l == ABSENT {
+            return none;
+        }
+        let lt = vty(in f, a0);
+        let imm = sign_extended_immediate(row.imm, lt);
+        if imm != ABSENT {
+            let op = compare_op(lt, true);
+            if op == ABSENT {
+                return none;
+            }
+            return (op, l, imm, w(row.flags));
+        }
+        let bits = integer_bits(row.imm, lt);
+        let r = m.append(OP_CONSTANT, bits, 0, 0);
+        let op = compare_op(lt, false);
+        if op == ABSENT {
+            return none;
+        }
+        return (op, l, r, w(row.flags));
+    }
+    if is_te(row, TE_BITSELECT)
+        && vty(in f, a0) == output
+        && vty(in f, a1) == output
+        && vty(in f, f.arg(inst, 2)) == output
+    {
+        let k = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        let n = input(in f, in values, f.arg(inst, 2));
+        if k == ABSENT || y == ABSENT || n == ABSENT {
+            return none;
+        }
+        return (FINISHED, bitselect(inout m, k, y, n, width), 0, 0);
+    }
+    if is_te(row, TE_SELECT)
+        && integer_width(vty(in f, a0)) != 0
+        && vty(in f, a1) == output
+        && vty(in f, f.arg(inst, 2)) == output
+    {
+        let c = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        let n = input(in f, in values, f.arg(inst, 2));
+        if c == ABSENT || y == ABSENT || n == ABSENT {
+            return none;
+        }
+        return (OP_SELECT, c, y, n);
+    }
+    if is_binary(row) {
+        return integer_binary(inout m, in f, inst, row, output, width, in values);
+    }
+    if row.cat == Cat::BinaryImm && vty(in f, a0) == output {
+        return integer_binary_imm(inout m, in f, inst, row, output, width, in values);
+    }
+    none
+}
+
+fn integer_binary(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    width: u64,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let a0 = f.arg(inst, 0);
+    let a1 = f.arg(inst, 1);
+    let t0 = vty(in f, a0);
+    let t1 = vty(in f, a1);
+    if is_rotate(row) && t0 == output && integer_width(t1) != 0 {
+        let v = input(in f, in values, a0);
+        if v == ABSENT {
+            return none;
+        }
+        let (known, count) = constant_bits(in f, a1);
+        if known {
+            return (OP_ROTATE_RIGHT, v, right_rotation_count(is_bin(row, BIN_ROTL), count), width);
+        }
+        let a = input(in f, in values, a1);
+        if a == ABSENT {
+            return none;
+        }
+        return (rotate_register_op(row), v, a, width);
+    }
+    let shift = is_bin(row, BIN_ISHL) || is_bin(row, BIN_USHR) || is_bin(row, BIN_SSHR);
+    if shift
+        && (m.t.aarch64 || output == TY_I32 || output == TY_I64)
+        && t0 == output
+        && integer_width(t1) != 0
+    {
+        let op = if is_bin(row, BIN_ISHL) {
+            OP_SHIFT_LEFT_REGISTER
+        } else if is_bin(row, BIN_USHR) {
+            OP_SHIFT_RIGHT_LOGICAL_REGISTER
+        } else {
+            OP_SHIFT_RIGHT_ARITHMETIC_REGISTER
+        };
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        if x == ABSENT || y == ABSENT {
+            return none;
+        }
+        return (op, x, y, width);
+    }
+    let divide = is_bin(row, BIN_SDIV)
+        || is_bin(row, BIN_UDIV)
+        || is_bin(row, BIN_SREM)
+        || is_bin(row, BIN_UREM);
+    if divide && m.supports_division(output) && t0 == output && t1 == output {
+        let op = division_op(row);
+        let numerator = input(in f, in values, a0);
+        if numerator == ABSENT {
+            return none;
+        }
+        let (known, bits) = constant_bits(in f, a1);
+        if m.t.aarch64 && known {
+            return division_immediate(inout m, op, numerator, integer_bits(bits, output), width);
+        }
+        let d = input(in f, in values, a1);
+        if d == ABSENT {
+            return none;
+        }
+        return (op, numerator, d, width);
+    }
+    if (is_bin(row, BIN_SMULHI) || is_bin(row, BIN_UMULHI))
+        && (output == TY_I32 || output == TY_I64)
+        && t0 == output
+        && t1 == output
+    {
+        let op = if is_bin(row, BIN_SMULHI) {
+            OP_SIGNED_MUL_HIGH
+        } else {
+            OP_UNSIGNED_MUL_HIGH
+        };
+        let x = input(in f, in values, a0);
+        let y = input(in f, in values, a1);
+        if x == ABSENT || y == ABSENT {
+            return none;
+        }
+        return (op, x, y, width);
+    }
+    if t0 != output || t1 != output {
+        return none;
+    }
+    let cond = minmax_condition(row);
+    if cond != ABSENT {
+        let l = input(in f, in values, a0);
+        let r = input(in f, in values, a1);
+        let cop = compare_op(output, false);
+        if l == ABSENT || r == ABSENT || cop == ABSENT {
+            return none;
+        }
+        let choose_left = m.append(cop, l, r, cond);
+        return (OP_SELECT, choose_left, l, r);
+    }
+    let (cop, cl, cr) = complemented(in f, row, a0, a1);
+    if cop != ABSENT {
+        let x = input(in f, in values, cl);
+        let y = input(in f, in values, cr);
+        if x != ABSENT && y != ABSENT {
+            return (cop, x, y, width);
+        }
+    }
+    let op = binary_op(row);
+    if op == ABSENT {
+        return none;
+    }
+    let l = input(in f, in values, a0);
+    let r = input(in f, in values, a1);
+    if l == ABSENT || r == ABSENT {
+        return none;
+    }
+    let (rk, rb) = constant_bits(in f, a1);
+    let rimm = if rk {
+        sign_extended_immediate(rb, output)
+    } else {
+        ABSENT
+    };
+    if rimm != ABSENT {
+        return (immediate_op(op), l, rimm, width);
+    }
+    if !is_bin(row, BIN_ISUB) {
+        let (lk, lb) = constant_bits(in f, a0);
+        let limm = if lk {
+            sign_extended_immediate(lb, output)
+        } else {
+            ABSENT
+        };
+        if limm != ABSENT {
+            return (immediate_op(op), r, limm, width);
+        }
+    }
+    (op, l, r, width)
+}
+
+fn integer_binary_imm(
+    inout m: Machine,
+    in f: Func,
+    inst: u32,
+    row: InstData,
+    output: u32,
+    width: u64,
+    in values: Values
+) -> (u64, u64, u64, u64) {
+    let none: (u64, u64, u64, u64) = (ABSENT, 0, 0, 0);
+    let left = input(in f, in values, f.arg(inst, 0));
+    if left == ABSENT {
+        return none;
+    }
+    let bits = integer_bits(row.imm, output);
+    if is_imm(row, IMM_ISHL) {
+        return (OP_SHIFT_LEFT, left, bits, width);
+    }
+    if is_imm(row, IMM_USHR) {
+        return (OP_SHIFT_RIGHT_LOGICAL, left, bits, width);
+    }
+    if is_imm(row, IMM_SSHR) {
+        return (OP_SHIFT_RIGHT_ARITHMETIC, left, bits, width);
+    }
+    if is_imm(row, IMM_IRSUB) {
+        if bits == 0 {
+            return (OP_NEG, left, width, width);
+        }
+        let minuend = m.append(OP_CONSTANT, bits, 0, 0);
+        return (OP_SUB, minuend, left, width);
+    }
+    let divide = is_imm(row, IMM_SDIV)
+        || is_imm(row, IMM_UDIV)
+        || is_imm(row, IMM_SREM)
+        || is_imm(row, IMM_UREM);
+    if divide && m.supports_division(output) {
+        return division_immediate(inout m, division_op(row), left, bits, width);
+    }
+    if is_imm(row, IMM_ROTL) || is_imm(row, IMM_ROTR) {
+        return (OP_ROTATE_RIGHT, left, right_rotation_count(is_imm(row, IMM_ROTL), row.imm), width);
+    }
+    let op = binary_op(row);
+    if op == ABSENT {
+        return none;
+    }
+    let imm = sign_extended_immediate(row.imm, output);
+    if imm != ABSENT {
+        return (immediate_op(op), left, imm, width);
+    }
+    let right = m.append(OP_CONSTANT, bits, 0, 0);
+    (op, left, right, width)
+}
+
+// ----- blocks ------------------------------------------------------------
+
+// One non-terminator instruction of `emit_block`; false declines.
+fn emit_instruction(inout m: Machine, in f: Func, inst: u32, inout values: Values) -> bool {
+    let row = f.inst(inst);
+    if row.cat == Cat::Trapz || row.cat == Cat::Trapnz {
+        if !m.t.hardware_faults && !m.t.aarch64 {
+            return false;
+        }
+        let c = truthy_value(inout m, in f, f.arg(inst, 0), in values);
+        if c == ABSENT {
+            return false;
+        }
+        let op = if row.cat == Cat::Trapz {
+            OP_TRAP_IF_ZERO
+        } else {
+            OP_TRAP_IF_NONZERO
+        };
+        m.append(op, c, 0, 0);
+        return true;
+    }
+    if is_te(row, TE_SELECT_SPECTRE_GUARD) {
+        return guarded_select(inout m, in f, inst, inout values);
+    }
+    if row.cat == Cat::AtomicStore {
+        let source = f.arg(inst, 0);
+        let address = f.arg(inst, 1);
+        if vty(in f, address) != TY_I64 || !m.supports_atomic_access(row.flags) {
+            return false;
+        }
+        let op = if m.t.aarch64 {
+            OP_ATOMIC_STORE
+        } else {
+            OP_ATOMIC_EXCHANGE
+        };
+        let a = input(in f, in values, address);
+        let s = input(in f, in values, source);
+        let width = integer_width(vty(in f, source));
+        if a == ABSENT || s == ABSENT || width == 0 {
+            return false;
+        }
+        m.append(op, a, s, width);
+        return true;
+    }
+    if row.cat == Cat::StackStore {
+        let arg = f.arg(inst, 0);
+        let source = vty(in f, arg);
+        let (slot, offset) = stack_location(in f, row.ent, row.offset, ty_bytes(source));
+        if slot == ABSENT {
+            return false;
+        }
+        if vector_type(source) {
+            let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
+            let x = input(in f, in values, arg);
+            if x == ABSENT {
+                return false;
+            }
+            m.append(OP_VECTOR_STORE, address, x, 0);
+        } else {
+            let op = stack_store_op(source);
+            let x = input(in f, in values, arg);
+            if op == ABSENT || x == ABSENT {
+                return false;
+            }
+            m.append(op, x, slot, offset);
+        }
+        return true;
+    }
+    if row.cat == Cat::Store {
+        return emit_store(inout m, in f, inst, row, in values);
+    }
+    if row.cat == Cat::Call {
+        return direct_call(inout m, in f, inst, row.ent, inout values);
+    }
+    if row.cat == Cat::CallIndirect {
+        if row.an == 0 {
+            return false;
+        }
+        let address = f.arg(inst, 0);
+        if vty(in f, address) != TY_I64 {
+            return false;
+        }
+        let a = input(in f, in values, address);
+        if a == ABSENT {
+            return false;
+        }
+        return call(inout m, in f, inst, 1, row.ent, TARGET_INDIRECT, a, inout values);
+    }
+    let checked = checked_binary_op(row);
+    if checked != ABSENT {
+        if f.nresults(inst) != 2 {
+            return false;
+        }
+        let result = f.result(inst, 0);
+        let overflow = f.result(inst, 1);
+        let width = vty(in f, f.arg(inst, 0));
+        if (width != TY_I32 && width != TY_I64)
+            || vty(in f, f.arg(inst, 1)) != width
+            || vty(in f, result) != width
+            || vty(in f, overflow) != TY_I8
+        {
+            return false;
+        }
+        let x = input(in f, in values, f.arg(inst, 0));
+        let y = input(in f, in values, f.arg(inst, 1));
+        if x == ABSENT || y == ABSENT {
+            return false;
+        }
+        values.set_lo(result, m.append(checked, x, y, lane_bits(width)));
+        values.set_lo(overflow, m.append(OP_OVERFLOW_FLAG, 0, 0, 0));
+        return true;
+    }
+    if touches_wide(in f, inst) {
+        return wide_instruction(inout m, in f, inst, inout values);
+    }
+    if f.nresults(inst) != 1 {
+        return false;
+    }
+    let value = f.result(inst, 0);
+    let ty = vty(in f, value);
+    if vector_type(ty) {
+        let v = vector_instruction(inout m, in f, inst, value, in values);
+        if v == ABSENT {
+            return false;
+        }
+        values.set_lo(value, v);
+        return true;
+    }
+    if row.cat == Cat::Extractlane
+        || is_un(row, UN_VANY_TRUE)
+        || is_un(row, UN_VALL_TRUE)
+        || is_cv(row, CV_VHIGH_BITS)
+    {
+        let v = vector_scalar_instruction(inout m, in f, inst, value, in values);
+        if v == ABSENT {
+            return false;
+        }
+        values.set_lo(value, v);
+        return true;
+    }
+    if float_width(ty) != 0 || any_float_arg(in f, inst) {
+        let v = float_instruction(inout m, in f, inst, value, in values);
+        if v == ABSENT {
+            return false;
+        }
+        values.set_lo(value, v);
+        return true;
+    }
+    let (op, a, b, c) = integer_record(inout m, in f, inst, value, in values);
+    if op == ABSENT {
+        return false;
+    }
+    if op == FINISHED {
+        values.set_lo(value, a);
+        return true;
+    }
+    values.set_lo(value, m.append(op, a, b, c));
+    true
+}
+
+fn emit_store(inout m: Machine, in f: Func, inst: u32, row: InstData, in values: Values) -> bool {
+    let source = f.arg(inst, 0);
+    let base = f.arg(inst, 1);
+    if !supports_memory_format(row.flags) || vty(in f, base) != TY_I64 {
+        return false;
+    }
+    let address = input(in f, in values, base);
+    if address == ABSENT {
+        return false;
+    }
+    let st = vty(in f, source);
+    if row.op == ST_STORE && vector_type(st) {
+        let (slot, offset) = stack_operand(in f, base, row.offset, SIMD_BYTES);
+        if !m.supports_memory_access(row.flags) && slot == ABSENT {
+            return false;
+        }
+        let x = input(in f, in values, source);
+        if x == ABSENT {
+            return false;
+        }
+        m.append(OP_VECTOR_STORE, address, x, offset32(row.offset));
+        return true;
+    }
+    if row.op == ST_STORE {
+        let (slot, offset) = stack_operand(in f, base, row.offset, ty_bytes(st));
+        if slot != ABSENT {
+            let op = stack_store_op(st);
+            let x = input(in f, in values, source);
+            if op == ABSENT || x == ABSENT {
+                return false;
+            }
+            m.append(op, x, slot, offset);
+            return true;
+        }
+    }
+    if !m.supports_memory_access(row.flags) {
+        return false;
+    }
+    let op = if row.op == ST_STORE && float_width(st) != 0 {
+        float_store_op(st)
+    } else {
+        store_op(row, st)
+    };
+    let x = input(in f, in values, source);
+    if op == ABSENT || x == ABSENT {
+        return false;
+    }
+    m.append(op, address, x, offset32(row.offset));
+    true
+}
+
+// An instruction reads or makes an i128.
+fn touches_wide(in f: Func, inst: u32) -> bool {
+    for k in 0..w(f.nresults(inst)) {
+        if vty(in f, f.result(inst, n32(k))) == TY_I128 {
+            return true;
+        }
+    }
+    for k in 0..w(f.inst(inst).an) {
+        if vty(in f, f.arg(inst, n32(k))) == TY_I128 {
+            return true;
+        }
+    }
+    false
+}
+
+fn any_float_arg(in f: Func, inst: u32) -> bool {
+    for k in 0..w(f.inst(inst).an) {
+        if float_width(vty(in f, f.arg(inst, n32(k)))) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// `emit_block`: every instruction but the terminator; returns the
+// terminator, or NONE to decline.
+pub fn emit_block(inout m: Machine, in f: Func, block: u32, inout values: Values) -> u32 {
+    let terminator = f.last_inst(block);
+    if terminator == NONE {
+        return NONE;
+    }
+    let mut i = f.first_inst(block);
+    loop {
+        if i == terminator || i == NONE {
+            break;
+        }
+        if !emit_instruction(inout m, in f, i, inout values) {
+            if m.failed == NONE {
+                m.failed = i;
+            }
+            return NONE;
+        }
+        i = f.next_inst(i);
+    }
+    terminator
+}
