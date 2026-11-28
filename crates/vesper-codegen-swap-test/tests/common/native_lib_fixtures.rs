@@ -171,6 +171,60 @@ pub fn keep(x: u32) -> u32 { x }",
 pub struct Buf { data: ChunkSeq[u8], n: u64 }
 pub fn count(inout b: Buf) -> u64 { 7 }",
     ),
+    // `Option::unwrap_or` and its siblings at several payload widths
+    // (#2841): the method calls the free generic, so ir_inline keeps the
+    // method's instances as definitions of their own.
+    (
+        "options",
+        "pub fn u16_or(x: u16, some: bool) -> u16 {
+    let o: Option[u16] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(7)
+}
+pub fn u8_or(x: u8, some: bool) -> u64 {
+    let o: Option[u8] = if some { Option::Some(x) } else { Option::None };
+    widen_u64(o.unwrap_or(0))
+}
+pub fn u32_some(x: u32, some: bool) -> bool {
+    let o: Option[u32] = if some { Option::Some(x) } else { Option::None };
+    o.is_some()
+}
+pub fn i64_or(x: i64, some: bool, d: i64) -> i64 {
+    let o: Option[i64] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(d)
+}
+pub fn u32_or(x: u32, some: bool, d: u32) -> u32 {
+    let o: Option[u32] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(d)
+}",
+    ),
+    // An `Option` passed `in` by value to a definition the inliner keeps
+    // (#2841): `Option::unwrap_or` hands its receiver on to the free
+    // `unwrap_or` this way when the program's inline budget runs out. A
+    // comparison keeps each generic out of the inliner.
+    (
+        "option_args",
+        "fn or_at[T: mod copy](o: Option[T], d: T, k: u64) -> T {
+    if k > 3 { d } else { match o { Option::Some(v) => v, Option::None => d } }
+}
+fn hand_on[T: mod copy](o: Option[T], d: T, k: u64) -> T {
+    if k == 0 { d } else { or_at(o, d, k) }
+}
+pub fn top_u32(x: u32, some: bool, k: u64) -> u32 {
+    let o: Option[u32] = if some { Option::Some(x) } else { Option::None };
+    hand_on(o, 9, k)
+}
+pub fn top_u64(x: u64, some: bool, k: u64) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    hand_on(o, 5, k)
+}",
+    ),
+    (
+        "generic_callees",
+        "fn inner[T: mod copy](x: T) -> T { x }
+fn outer[T: mod copy](x: T, k: i64) -> T { if k > 0 { inner(x) } else { x } }
+pub fn chain(x: u64, k: i64) -> u64 { outer(x, k) }
+pub fn chain_f64(x: f64, k: i64) -> f64 { outer(x, k) }",
+    ),
     (
         "generic_callees",
         "fn inner[T: mod copy](x: T) -> T { x }

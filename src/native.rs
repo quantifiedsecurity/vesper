@@ -4276,15 +4276,26 @@ impl<M: Module> Codegen<'_, '_, M> {
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
             && aggregates::plain_data(self.world, &result_type);
+        // A struct or enum passed `in` by value (#2841, such as the
+        // `Option[T]` that `Option::unwrap_or` hands on to the free
+        // `unwrap_or` when the inliner keeps the call): the call passes the
+        // address of the argument's value (`call_function_into`).
+        let in_aggregate = |p: &Param| {
+            p.pass == Pass::In
+                && !crate::seq::is_seq_type(&p.ty)
+                && !crate::seq::is_slice_type(&p.ty)
+                && !contains_function(self.world, &p.ty)
+                && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
+                && aggregates::plain_data(self.world, &p.ty)
+        };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails
             || crate::fip::uses_caller_slot(self.world, &f)
             || function_value_instance(self.world, source)
             || !(scalar_type(&f.result) || handle_type(&f.result) || words_result || sret_result)
-            || !f
-                .params
-                .iter()
-                .all(|p| scalar_type(&p.ty) || (p.pass == Pass::In && handle_type(&p.ty)))
+            || !f.params.iter().all(|p| {
+                scalar_type(&p.ty) || in_aggregate(p) || (p.pass == Pass::In && handle_type(&p.ty))
+            })
         {
             return None;
         }
