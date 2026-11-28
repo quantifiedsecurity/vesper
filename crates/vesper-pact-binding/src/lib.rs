@@ -6,8 +6,9 @@
 //! [`ProgramDto`](vesper_pact::ProgramDto), the coherence gate and
 //! revision-bound evidence sessions. Checked packages enter as
 //! [`SourcePackage`]s over a caller-implemented [`SourceWorld`], so the
-//! compiler itself can depend on this crate (for source trait elaboration)
-//! while `vesper-pact-bridge`, which runs the compiler, stays above it.
+//! compiler itself can depend on this crate (for source trait elaboration).
+//! The adapter that runs the compiler over it lives with the root
+//! package's tests (tests/pact_bridge/, #2835).
 //!
 //! * definitions get deterministic package-qualified [`DefPath`] identities
 //!   and dense, sorted Pact id tables with reverse maps ([`IdTables`]);

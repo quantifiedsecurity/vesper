@@ -1,4 +1,8 @@
 //! Source trait/impl/model declarations reach the bridge as bindings.
+//!
+//! Moved from crates/vesper-pact-bridge/tests/source_bindings.rs (#2835).
+#[path = "pact_bridge/bridge.rs"]
+mod vesper_pact_bridge;
 use vesper_pact_bridge::*;
 
 const SRC: &str = "copy struct Point { x: i64, y: i64 }

@@ -1,34 +1,11 @@
-//! Checked-source-to-Pact adapter with a coherence-gated evidence session.
-//!
-//! The bridge turns successfully parsed and checked Vesper source packages
-//! into a Pact [`ProgramDto`](vesper_pact::ProgramDto):
-//!
-//! * [`CheckedPackage::check`] runs the real parser and checker and rejects
-//!   any diagnostic;
-//! * definitions get deterministic package-qualified [`DefPath`] identities
-//!   and dense, sorted Pact id tables with reverse maps ([`IdTables`]);
-//! * constructor mode schemes are derived from the checker's `World::mode`
-//!   and verified against it on every well-formed argument-mode combination
-//!   (unrepresentable cases are `Unsupported`, never approximated);
-//! * trait, impl and model declarations enter through the versioned
-//!   [`BindingsDto`], either supplied directly or lowered from source
-//!   declarations ([`CheckedPackage::source_bindings`]); every type they
-//!   mention must resolve to a checked source declaration, a builtin or a
-//!   parameter;
-//! * [`SessionBuilder::build`] validates the program and runs
-//!   `check_coherence`; only the resulting opaque [`CoherentSession`] answers
-//!   queries, and any incoherence blocks it.
-//!
-//! Queries preserve all five solver outcomes. A `Proven` answer becomes
-//! [`Evidence`] only after its derivation re-checks against the session;
-//! [`CoherentSession::consume`] re-checks again and rejects evidence from a
-//! different declaration [`Revision`].
-//!
-//! Everything except [`CheckedPackage`] and the [`SessionBuilder`] wrapper
-//! lives in the root-free `vesper-pact-binding` crate, which the compiler
-//! uses directly for source trait elaboration. The bridge depends on the
-//! compiler; the compiler never depends on the bridge.
+//! The checked-source-to-Pact adapter that was the vesper-pact-bridge crate
+//! (deleted, #2835): `CheckedPackage` runs the Rust parser and checker,
+//! `SessionBuilder` wraps the root-free vesper-pact-binding builder with the
+//! checker prelude. Only the tests/pact_bridge_*.rs suites use it; it goes
+//! with src/pact_frontend at the retirement (#1397).
+#![allow(dead_code, unused_imports)]
 
+#[path = "source.rs"]
 pub mod source;
 
 pub use source::CheckedPackage;

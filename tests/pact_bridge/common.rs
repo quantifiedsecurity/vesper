@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
+use super::vesper_pact_bridge::*;
 use vesper::ast::Mode;
-use vesper_pact_bridge::*;
 
 pub fn std_pkg() -> PackageIdentity {
     PackageIdentity::new("@std/core", "1.0.0")

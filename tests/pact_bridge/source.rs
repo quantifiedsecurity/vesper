@@ -1,7 +1,7 @@
 //! Successfully parsed and checked source packages.
 
-use crate::error::{BridgeError, ErrorKind};
-use crate::identity::PackageIdentity;
+use super::error::{BridgeError, ErrorKind};
+use super::identity::PackageIdentity;
 use std::sync::Arc;
 use vesper::ast::Module;
 use vesper::check::World;

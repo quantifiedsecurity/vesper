@@ -1,4 +1,8 @@
+//! Moved from crates/vesper-pact-bridge/tests/session.rs (#2835).
+#[path = "pact_bridge/common.rs"]
 mod common;
+#[path = "pact_bridge/bridge.rs"]
+mod vesper_pact_bridge;
 
 use common::*;
 use vesper::ast::Mode;
@@ -1212,9 +1216,12 @@ fn pact_validation_failures_block_the_gate() {
 #[test]
 fn example_fixture_binds_real_source() {
     let pkg = PackageIdentity::new("@demo/geometry", "1.0.0");
-    let checked = check(pkg.clone(), include_str!("../examples/geometry.ves"));
+    let checked = check(
+        pkg.clone(),
+        include_str!("fixtures/pact_bridge/geometry.ves"),
+    );
     let bindings: BindingsDto =
-        serde_json::from_str(include_str!("../examples/geometry.bindings.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/pact_bridge/geometry.bindings.json")).unwrap();
     let s = SessionBuilder::new()
         .package(checked, bindings)
         .build()

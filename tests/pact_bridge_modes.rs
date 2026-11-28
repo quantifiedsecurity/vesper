@@ -1,7 +1,11 @@
 //! Source type/mode agreement between `World::mode` and Pact's constructor
 //! schemes, over every allowed copy/affine/linear argument combination.
-
+//!
+//! Moved from crates/vesper-pact-bridge/tests/modes.rs (#2835).
+#[path = "pact_bridge/common.rs"]
 mod common;
+#[path = "pact_bridge/bridge.rs"]
+mod vesper_pact_bridge;
 
 use common::*;
 use std::collections::BTreeMap;
