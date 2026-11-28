@@ -39,27 +39,29 @@ pub fn port_encoded_words(program: &CheckedProgram) -> usize {
     e.words.len() + e.blob.len()
 }
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use vesper_core::ast::{Effect, Effects, Function, Param, Pass, Span, Type, substitute};
 
-#[derive(Clone, Debug)]
+/// The checked facts lint reads. Serializable so a test can take them from
+/// the shipped compiler (`vesper tool-facts lint`, #2838).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckedProgram {
     pub functions: BTreeMap<String, FunctionFacts>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FunctionFacts {
     pub declaration: Function,
     pub actions: Vec<Action>,
     pub parameters: Vec<ParameterFacts>,
     pub source_owned: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParameterFacts {
     pub parameter: Param,
     pub struct_fields: Vec<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
     /// Parent effect of a resolved operation, with checker-inferred type args.
     Perform(Effect),
