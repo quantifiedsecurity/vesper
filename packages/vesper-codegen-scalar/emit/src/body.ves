@@ -144,6 +144,10 @@ const INST_ARRAY_WRITE: u64 = 114;
 const INST_PAIR: u64 = 115;
 // An array field's address (`Codegen::address` of a field path).
 const INST_PLACE: u64 = 116;
+// An early `return` of a struct result through the result pointer, and of
+// a small enum's words (`Codegen::exit_to`).
+const INST_EXIT_SRET: u64 = 124;
+const INST_EXIT_WORDS: u64 = 125;
 // An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
 // a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
 const AW_STORE: u64 = 0;
@@ -4040,6 +4044,22 @@ impl Body {
             let dead = create_block(inout b);
             switch_to_block(inout b, dead);
             ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_EXIT_SRET {
+            // `exit_to` of a struct result, then a block nothing reaches.
+            let size = w.next();
+            if !self.return_sret(inout b, at64(in ops, 0), size) {
+                return false;
+            }
+            let dead = create_block(inout b);
+            switch_to_block(inout b, dead);
+            ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_EXIT_WORDS {
+            // `exit_to` of a small enum's words (`return_words`).
+            let nw = w.next();
+            self.return_words(inout b, inout w, nw);
+            let dead = create_block(inout b);
+            switch_to_block(inout b, dead);
+            ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_CALL_BUILTIN {
             let cb = w.next();
             let sub = w.next();
@@ -4783,6 +4803,53 @@ impl Body {
         resumed
     }
 
+    // `return` of struct value index `i` (`size` bytes) through the result
+    // pointer: copied a word at a time unless it was built there, then the
+    // word 0. False when the function has no result pointer.
+    fn return_sret(inout self, inout b: Builder, i: u64, size: u64) -> bool eff [Ffi[Cranelift]] {
+        if self.sret == invalid() {
+            return false;
+        }
+        if !has_call(in self.homes, i) {
+            let from = self.value(i);
+            let to = Value { id: self.sret };
+            let mut offset: u64 = 0;
+            loop {
+                if offset >= size {
+                    break;
+                }
+                let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
+                ins_store(inout b, PLAIN, word, to, wrapping_i32(offset));
+                offset = wrapping_add(offset, widen_u64(WORD_BYTES));
+            }
+        }
+        // The walk's zero, then a register result's words loaded from
+        // its buffer (`Codegen::return_value`).
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        if self.result_words != 0 {
+            let buffer = Value { id: self.sret };
+            let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..self.result_words {
+                let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+                out.push(ins_load(inout b, ty_i64(), PLAIN, buffer, wrapping_i32(offset)).id);
+            }
+            ins_return(inout b, in out.as_slice());
+        } else {
+            self.emit_return_value(inout b, zero);
+        }
+        true
+    }
+
+    // `return_words`: the `nw` registers the plan names next, returned.
+    fn return_words(inout self, inout b: Builder, inout w: Words, nw: u64) eff [Ffi[Cranelift]] {
+        let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..nw {
+            let index = w.next();
+            out.push(use_var(inout b, var_at(in self.registers, index)).id);
+        }
+        ins_return(inout b, in out.as_slice());
+    }
+
     fn terminator(
         inout self,
         inout b: Builder,
@@ -4852,37 +4919,7 @@ impl Body {
                 ins_return(inout b, in out.as_slice());
                 return true;
             }
-            if self.sret == invalid() {
-                return false;
-            }
-            if !has_call(in self.homes, i) {
-                let from = self.value(i);
-                let to = Value { id: self.sret };
-                let mut offset: u64 = 0;
-                loop {
-                    if offset >= size {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
-                    ins_store(inout b, PLAIN, word, to, wrapping_i32(offset));
-                    offset = wrapping_add(offset, widen_u64(WORD_BYTES));
-                }
-            }
-            // The walk's zero, then a register result's words loaded from
-            // its buffer (`Codegen::return_value`).
-            let zero = ins_iconst(inout b, ty_i64(), 0);
-            if self.result_words != 0 {
-                let buffer = Value { id: self.sret };
-                let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                for k in 0..self.result_words {
-                    let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
-                    out.push(ins_load(inout b, ty_i64(), PLAIN, buffer, wrapping_i32(offset)).id);
-                }
-                ins_return(inout b, in out.as_slice());
-            } else {
-                self.emit_return_value(inout b, zero);
-            }
-            return true;
+            return self.return_sret(inout b, i, size);
         }
         if code == TERM_RETURN_WORDS {
             // `ir_graph_at`'s return of a small enum kept as words
@@ -4893,12 +4930,7 @@ impl Body {
             ops.push(i);
             self.read_operands(inout b, in ops);
             self.drop_exit(inout b, inout m);
-            let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            for k in 0..nw {
-                let index = w.next();
-                out.push(use_var(inout b, var_at(in self.registers, index)).id);
-            }
-            ins_return(inout b, in out.as_slice());
+            self.return_words(inout b, inout w, nw);
             return true;
         }
         if code == TERM_JUMP {

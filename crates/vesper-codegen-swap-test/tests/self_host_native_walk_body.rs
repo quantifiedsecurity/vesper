@@ -84,6 +84,8 @@ thread_local! {
     /// The functions emitted from Vesper on this thread: unlike
     /// `EMITTED`, tests running beside it do not add to it.
     static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The names of the functions emitted from Vesper on this thread.
+    static EMITTED_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Functions emitted from Vesper, and functions the Rust walk kept
@@ -213,6 +215,7 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         HANDLED => {
             EMITTED.fetch_add(1, Ordering::Relaxed);
             EMITTED_HERE.with(|n| n.set(n.get() + 1));
+            EMITTED_NAMES.with(|n| n.borrow_mut().push(function.to_string()));
             if instance.is_some() {
                 INSTANCES.fetch_add(1, Ordering::Relaxed);
             }
@@ -1746,6 +1749,109 @@ fn vesper_enum_words_match() {
 /// Enum-word bodies `vesper_enum_words_match` must see emitted from
 /// Vesper: `find` and `sign` on the optimize path, at least once each.
 const MIN_ENUM_WORD_RESULTS: u64 = 2;
+
+/// Early `return`s (`Op::Exit`, `Codegen::exit_to`) of results that are
+/// not one register (#2832): a tuple and structs through the result
+/// pointer or, optimized, from their buffer in registers; a string; and
+/// an `Option` kept as words (recursion keeps `find` from being inlined).
+const EARLY_RETURN_SOURCE: &str = "
+struct Pair {
+    a: i64,
+    b: u32,
+}
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+fn split(v: u64, d: u64) -> (u64, u64) {
+    if d == 0 {
+        return (0, 0);
+    }
+    (v ^ d, v & d)
+}
+fn pair(x: i64) -> Pair {
+    if x < 0 {
+        return Pair { a: x, b: 9 };
+    }
+    Pair { a: wrapping_mul(x, 2), b: 3 }
+}
+fn wide(x: u64) -> Wide {
+    if x > 10 {
+        return Wide { a: x, b: 1, c: 2 };
+    }
+    Wide { a: 0, b: x, c: wrapping_mul(x, 3) }
+}
+fn label(k: u32) -> Str {
+    if k == 0 {
+        return \"zero\";
+    }
+    if k == 1 {
+        return \"one\";
+    }
+    \"many\"
+}
+fn find(x: i64) -> Option[i64] {
+    if x > 100 {
+        return Option::None;
+    }
+    if x > 3 {
+        return Option::Some(wrapping_mul(x, 2));
+    }
+    find(wrapping_add(x, 5))
+}
+fn main() -> i64 {
+    let (q, r) = split(17, 5);
+    let (z, _) = split(4, 0);
+    let p: Pair = pair(3);
+    let o: Pair = pair(-2);
+    let w: Wide = wide(12);
+    let v: Wide = wide(4);
+    let n: i64 = match find(2) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    };
+    let m: i64 = match find(500) {
+        Option::Some(x) => x,
+        Option::None => 1,
+    };
+    let l: i64 = wrapping_i64(wrapping_add(wrapping_add(label(0).len(), label(1).len()), label(7).len()));
+    wrapping_i64(q ^ r ^ z ^ w.a ^ v.c) ^ p.a ^ widen_i64(p.b) ^ o.a ^ n ^ m ^ l
+}
+";
+
+/// The early-return functions `vesper_early_returns_match` must see
+/// emitted from Vesper in each build.
+const EARLY_RETURNS: [&str; 5] = ["split", "pair", "wide", "label", "find"];
+
+#[test]
+fn vesper_early_returns_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EARLY_RETURN_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the early return program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("early_returns", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "early_returns: {}; emitted from Vesper: {names:?}",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        for f in EARLY_RETURNS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
 
 /// Part 6k: 1-word unary (`~`, `-`, `!`), bitwise (`&`, `|`, `^`),
 /// `wrapping_neg_i8`/`i32`/`i64`, and `u64` bit builtins across both
