@@ -515,7 +515,7 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-compiler",
-        "Stage 1 front end, checked as one unit; bootstrap/stage1.lock (tests/stage2_seed_runner.rs)",
+        "Stage 1 front end, checked as one unit; bootstrap/stage1.lock under the seed C runner (tests/seed_runner.rs)",
     ),
     (
         "vesper-lsp-server",
