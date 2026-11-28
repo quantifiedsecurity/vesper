@@ -4508,3 +4508,65 @@ fn vesper_literal_match_arms_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `ChunkSeq::with_capacity` in the body hook (#2653): a fresh sequence
+/// from the sequence runtime (`seq_make`), of word and byte elements,
+/// pushed to and dropped, or returned.
+const SEQ_CAPACITY: &str = "
+fn sized_seq(n: u64) -> u64 {
+    let mut s = ChunkSeq::with_capacity[u64](n);
+    s.push(n);
+    s.push(1);
+    s.len()
+}
+fn bytes_room(n: u64) -> u64 {
+    let mut s = ChunkSeq::with_capacity[u8](n);
+    s.push(7);
+    s.len()
+}
+fn made(n: u64) -> ChunkSeq[u64] {
+    if n > 1000 {
+        return made(wrapping_sub(n, 1000));
+    }
+    let mut s = ChunkSeq::with_capacity[u64](n);
+    s.push(n);
+    s
+}
+fn main() -> i64 {
+    let m = made(3);
+    wrapping_i64(sized_seq(4) ^ bytes_room(2) ^ m.len())
+}
+";
+
+#[test]
+fn vesper_seq_capacity_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQ_CAPACITY);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("seq_capacity", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "seq_capacity: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SEQ_CAPACITY_EMITTED / 2
+        } else {
+            MIN_SEQ_CAPACITY_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} with_capacity functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SEQ_CAPACITY`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_SEQ_CAPACITY_EMITTED: u64 = 12;
