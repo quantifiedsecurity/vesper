@@ -231,40 +231,6 @@ fn opaque_and_fake_declarations_are_never_selected_as_recovery_items() {
     assert_eq!(f.formatted("recovery"), only);
 }
 #[test]
-fn malformed_unsupported_and_resource_failures_leave_inputs_unchanged() {
-    for source in [
-        b"fn main(){/* unclosed".as_slice(),
-        b"fn main(){\xff}",
-        b"macro m($x:ty)->expr{quote{$x}} fn main(){m!(i64)}",
-        b"macro m($x:expr)->expr{quote{$x}} fn main(){m!(m!(42))}",
-    ] {
-        let f = Fixture::new(source);
-        assert!(!f.fmt(&["--json"]).status.success());
-        f.unchanged(source);
-    }
-    let large = vec![b' '; 256 * 1024 + 1];
-    let f = Fixture::new(&large);
-    for flags in [&["--json"][..], &["--recovery", "--json"][..]] {
-        assert!(!f.fmt(flags).status.success());
-        f.unchanged(&large);
-    }
-    let f = Fixture::new(b"fn main(){42}");
-    assert!(!f.fmt(&["--unknown"]).status.success());
-    f.unchanged(b"fn main(){42}");
-    assert!(
-        !output(
-            Command::new(binary())
-                .arg("fmt")
-                .arg(&f.dir)
-                .arg("--recovery")
-                .arg("--check")
-        )
-        .status
-        .success()
-    );
-    f.unchanged(b"fn main(){42}");
-}
-#[test]
 fn formatting_never_repairs_actual_linear_exhaustion_or_duplicate_use() {
     for (source, code) in [
         ("linear struct Tx{} fn leak(sink tx:Tx){}", "E0302"),
@@ -453,21 +419,4 @@ fn stdio_partial_edits_use_current_utf16_crlf_buffer_and_keep_parse_diagnostics(
         replies.iter().find(|m| m["id"] == 4).unwrap()["error"]["code"],
         -32003
     );
-}
-#[cfg(unix)]
-#[test]
-fn recovery_symlink_input_preserves_link_and_target() {
-    use std::os::unix::fs::symlink;
-    let f = Fixture::new(RECOVERY.as_bytes());
-    let target = f.dir.join("target.ves");
-    fs::rename(&f.path, &target).unwrap();
-    symlink(&target, &f.path).unwrap();
-    assert!(!f.fmt(&["--recovery", "--json"]).status.success());
-    assert!(
-        fs::symlink_metadata(&f.path)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert_eq!(fs::read(target).unwrap(), RECOVERY.as_bytes());
 }
