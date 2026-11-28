@@ -221,6 +221,9 @@ const TY_CODE_I16: u64 = 2;
 const TY_CODE_I32: u64 = 3;
 const TY_CODE_I64: u64 = 4;
 const TY_CODE_F64: u64 = 7;
+// A `String`'s `reserve` (`str_op`'s `Reserve`): the saturated length
+// it needs, grown through the sequence runtime when past the capacity.
+const SEQ_STR_RESERVE: u64 = 40;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -2720,7 +2723,10 @@ impl Gen {
                     if pass == PASS_IN || pass == PASS_INOUT {
                         // An `inout` read lends the storage itself, as an
                         // `in` one does (a foreign handle argument, #2751).
-                        if pass == PASS_INOUT && !self.body_foreign_lends(widen_u64(i.dest)) {
+                        if pass == PASS_INOUT
+                            && !self.body_foreign_lends(widen_u64(i.dest))
+                            && !self.body_seq_lends(widen_u64(i.dest))
+                        {
                             return false;
                         }
                         kind = INST_READ;
@@ -3257,6 +3263,10 @@ impl Gen {
             extra.push(STR_LEN_OFFSET);
             return true;
         }
+        if text && n == 2 && label == ops_s.seq_str_reserve {
+            extra.push(SEQ_STR_RESERVE);
+            return true;
+        }
         if text && n == 1 && label == ops_s.seq_str_as_str {
             extra.push(SEQ_SAME);
             return true;
@@ -3385,6 +3395,28 @@ impl Gen {
             extra.push(lane);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
+        }
+        false
+    }
+
+    // Whether value `v` is the receiver a string operation borrows
+    // `inout` (`reserve`, #2653): the local's storage itself.
+    fn body_seq_lends(in self, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Seq
+                    || self.program.pool_row(self.program.op(i.a)).label != self.ops.seq_str_reserve
+                {
+                    continue;
+                }
+                let at = add(i.a, CALL_ARGS);
+                if self.program.op(at) == PASS_INOUT && self.program.op(inc(at)) == v {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -4039,7 +4071,8 @@ impl Gen {
     }
 
     // What of the sequence runtime graph `f` uses: RUNTIME_GROWS when it
-    // grows a sequence (`seq_runtime_call`), RUNTIME_EMPTY_HEADER when it
+    // grows a sequence or string (`seq_runtime_call`: `push`, a string's
+    // `reserve`), RUNTIME_EMPTY_HEADER when it
     // makes an empty one (`seq_empty_header`). An AOT build needs the
     // runtime in the module for either.
     fn body_runtime(inout self, f: FnRow) -> u64 {
@@ -4058,6 +4091,7 @@ impl Gen {
                 if pool.label == self.ops.seq_push
                     || pool.label == self.ops.seq_resize
                     || pool.label == self.ops.seq_extend
+                    || pool.label == self.ops.seq_str_reserve
                 {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {

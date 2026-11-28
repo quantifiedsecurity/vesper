@@ -55,6 +55,7 @@ use @vesper/cranelift::{
     module_pointer_type
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
+use @vesper/codegen-seq-emit::{runtime_args};
 use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words};
 use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, pass_steps, run_steps};
 use @vesper/native-vectorize::{vectorize_script};
@@ -227,11 +228,13 @@ fn define_one(
     locations: u64,
     in d: Declared,
     in plans: Plans,
-    in calls: CallWords
+    in calls: CallWords,
+    in runtime: Slice[u64],
+    inout pending: ChunkSeq[Builder],
+    inout pending_at: ChunkSeq[u64]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let optimize = if d.optimize { SET } else { 0 };
-    let const_time = at64(in d.const_time, index) == SET;
     if at64(in d.plain, index) != SET || !plans.graph_plain(index) {
         err.extend(in NOT_PLAIN.as_bytes());
         push_dec(inout err, index);
@@ -390,9 +393,11 @@ fn define_one(
             }
         }
     }
-    // No sequence runtime words: a body that frees drop slots in an
-    // object without the runtime is declined (#2653).
-    args.push(0);
+    // The sequence runtime's words (#2653): a body that grows a sequence
+    // or frees a drop slot defines the runtime at its first use, as the
+    // walk does.
+    args.push(runtime.len());
+    args.extend(in runtime);
     args.extend(in plans.words[at..plan_end]);
     let answer = emit_body_words(args, inout b, inout m);
     if answer != HANDLED {
@@ -415,11 +420,39 @@ fn define_one(
             return err;
         }
     }
+    // `native.rs` defers an optimized definition until every function is
+    // lowered (`deferred_defs`): what a lowering defines into the module,
+    // such as the sequence runtime at a body's first growth (#2653), comes
+    // before it.
+    if optimize == SET {
+        pending.push(b);
+        pending_at.push(index);
+        return err;
+    }
     let func = FuncId { id: wrapping_u32(id) };
-    // `native.rs` outlines the cold paths of a deferred (optimized)
-    // definition unless it is constant-time, then defines it and its
-    // helpers in outline order.
-    if optimize == SET && !const_time {
+    if !define_with_cold_helpers(inout m, func, b) {
+        let message = module_error_text(in m);
+        err.extend(in message.as_slice());
+        if err.len() == 0 {
+            err.extend(in DEFINE_FAILED.as_bytes());
+        }
+    }
+    err
+}
+
+// A deferred definition of instance `index` (`native.rs`'s
+// `deferred_defs` loop): its cold paths outlined unless it is
+// constant-time, then it and its helpers defined in outline order. Empty
+// on success, else the error.
+fn define_deferred(
+    inout m: Module,
+    index: u64,
+    sink b: Builder,
+    in d: Declared
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut b = b;
+    if at64(in d.const_time, index) != SET {
         let words = function_words(inout b, 0, ty_i64().code);
         let script = outline_script(in words.as_slice());
         if words.len() == 0 || outline_cold(inout b, inout m, in script.as_slice()) == invalid() {
@@ -430,6 +463,7 @@ fn define_one(
             return err;
         }
     }
+    let func = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
     if !define_with_cold_helpers(inout m, func, b) {
         let message = module_error_text(in m);
         err.extend(in message.as_slice());
@@ -438,6 +472,66 @@ fn define_one(
         }
     }
     err
+}
+
+// The deferred definitions, in lowering order (`pending` holds them in
+// that order; `pending_at` their instances). Empty on success, else the
+// first error, with every builder freed.
+fn define_pending(
+    inout m: Module,
+    sink pending: ChunkSeq[Builder],
+    in pending_at: ChunkSeq[u64],
+    in d: Declared
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    // Popped once into `order`, the builders come off it first to last.
+    let mut rest = pending;
+    let mut order: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
+    loop {
+        match rest.pop() {
+            Option::Some(b) => order.push(b),
+            Option::None => break,
+        }
+    }
+    drained(rest);
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut k: u64 = 0;
+    loop {
+        match order.pop() {
+            Option::Some(b) => {
+                if err.len() != 0 {
+                    builder_free(b);
+                } else {
+                    err = define_deferred(inout m, at64(in pending_at, k), b, in d);
+                }
+                k = wrapping_add(k, 1);
+            }
+            Option::None => break,
+        }
+    }
+    drained(order);
+    err
+}
+
+// Frees the builders of `pending`.
+fn free_pending(sink pending: ChunkSeq[Builder]) eff [Ffi[Cranelift]] {
+    let mut rest = pending;
+    loop {
+        match rest.pop() {
+            Option::Some(b) => builder_free(b),
+            Option::None => break,
+        }
+    }
+    drained(rest);
+}
+
+// Consumes `s`, which every caller has emptied.
+fn drained(sink s: ChunkSeq[Builder]) {
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(s)
+    } with {
+        return u => u,
+        raise(e, k) => (),
+    }
 }
 
 // The CLIF passes of an optimized definition, as `native.rs` runs them
@@ -865,6 +959,37 @@ pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]]
     object_of(in req, true)
 }
 
+// The triples' operating system word that makes the runtime's Windows
+// flag.
+const WINDOWS: Str = "windows";
+
+// The sequence runtime's argument words for `triple`
+// (`codegen_swap::seq::runtime_args`).
+pub fn runtime_words(in triple: Slice[u8]) -> ChunkSeq[u64] {
+    runtime_args(contains(in triple, WINDOWS))
+}
+
+// Whether `word` occurs in `s`.
+fn contains(in s: Slice[u8], in word: Str) -> bool {
+    let w = word.as_bytes();
+    if w.len() > s.len() {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(s.len(), w.len()), 1) {
+        let mut same = true;
+        for i in 0..w.len() {
+            if s.try_get(wrapping_add(at, i)).unwrap_or(0) != w.try_get(i).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
 fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -921,15 +1046,29 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
     let plans = plans_of(in walk.as_slice(), in calls[from..calls.len()], in d, executable);
     let count = d.ids.len();
     let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), count);
+    let runtime = runtime_words(in triple.as_slice());
+    let mut pending: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
+    let mut pending_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // A library stops at its first refused definition. An executable
     // goes on through the rest, so its error also says how many the body
     // hook still refuses (the Rust-free vesper's meter, #2831).
     let mut first_err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut refused: u64 = 0;
     for index in 0..count {
-        let err = define_one(inout m, index, locations, in d, in plans, in callees);
+        let err = define_one(
+            inout m,
+            index,
+            locations,
+            in d,
+            in plans,
+            in callees,
+            in runtime.as_slice(),
+            inout pending,
+            inout pending_at
+        );
         if err.len() != 0 {
             if !executable {
+                free_pending(pending);
                 module_free(m);
                 return failure(in err.as_slice());
             }
@@ -940,6 +1079,7 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         }
     }
     if refused != 0 {
+        free_pending(pending);
         module_free(m);
         first_err.push(NEWLINE);
         push_dec(inout first_err, refused);
@@ -947,6 +1087,11 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         push_dec(inout first_err, count);
         first_err.extend(in REFUSED_TAIL.as_bytes());
         return failure(in first_err.as_slice());
+    }
+    let err = define_pending(inout m, pending, in pending_at, in d);
+    if err.len() != 0 {
+        module_free(m);
+        return failure(in err.as_slice());
     }
     if !executable {
         // `compile_exports` after the walk: the 128-bit export entries, then

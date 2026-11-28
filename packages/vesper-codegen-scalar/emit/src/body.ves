@@ -37,7 +37,7 @@
 // `FULL_REFRESH_VALUES` values reads every value from its register before
 // each instruction and each terminator, not just the operands.
 
-use @vesper/cranelift::codes::{Bin, Cv, FloatCc, Ternary, TyCode, Un};
+use @vesper/cranelift::codes::{Bin, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/cranelift::{
     Block, FuncId, Ty, Value, Var, append_block_param, call_args, cc_eq, cc_ne, cc_sge, cc_sgt,
     cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var,
@@ -45,11 +45,11 @@ use @vesper/cranelift::{
     ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const,
     ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fmul, ins_fneg, ins_fsub, ins_iadd, ins_icmp,
     ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_isub,
-    ins_jump, ins_jump0, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend, ins_srem,
-    ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result, invalid,
-    is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64, ty_i128, ty_i32,
-    ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm, ins_load,
-    ins_stack_addr, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
+    ins_jump, ins_jump0, ins_overflow, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend,
+    ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result,
+    invalid, is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64,
+    ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm,
+    ins_load, ins_stack_addr, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
     ins_uload32, mem_can_move, mem_readonly, mem_trusted, data_align, data_define, data_new,
     declare_anonymous_data, define_data, import_data, ins_symbol_value, Slot, ins_istore8,
     ins_istore16, ins_istore32, module_get_function, module_jit, module_kind, set_cold_block,
@@ -196,6 +196,11 @@ const SEQ_EXTEND: u64 = 39;
 const TAIL_PUSH: u64 = 0;
 const TAIL_RESIZE: u64 = 1;
 const TAIL_EXTEND: u64 = 2;
+// A `String`'s `reserve` (#2653), and the byte stride its growth takes.
+const SEQ_STR_RESERVE: u64 = 40;
+const BYTE_STRIDE: i64 = 1;
+// The length a request past the address space saturates to.
+const SATURATED_LEN: i64 = -1;
 // The plan's runtime word (@vesper/codegen-scalar's `body_runtime`): the
 // body grows a sequence, reads the shared empty header, or frees one
 // (`RUNTIME_FREES`).
@@ -2533,10 +2538,16 @@ impl Body {
             return self.seq_push(inout b, inout m, inout w, x, y);
         }
         if form == SEQ_RESIZE {
+            self.ensure_runtime(inout b, inout m);
             return self.seq_resize(inout b, inout m, inout w, x, y, z);
         }
         if form == SEQ_EXTEND {
+            self.ensure_runtime(inout b, inout m);
             return self.seq_extend(inout b, inout m, inout w, x, y);
+        }
+        if form == SEQ_STR_RESERVE {
+            self.ensure_runtime(inout b, inout m);
+            return str_reserve(inout b, inout m, x, y);
         }
         if form == SEQ_TRY_SET {
             return self.seq_try_set(inout b, inout m, inout w, x, y, z);
@@ -2915,6 +2926,7 @@ impl Body {
         let stride = w.next();
         let kind = w.next();
         let local = w.next();
+        self.ensure_runtime(inout b, inout m);
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let next = ins_iadd_imm(inout b, len, 1);
         let t = Tail {
@@ -5000,8 +5012,19 @@ pub fn emit_body_words(
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
         return DECLINED;
     }
-    if (runtime & (RUNTIME_GROWS | RUNTIME_EMPTY_HEADER)) != 0 && !jit && !has_runtime(inout m) {
+    // A body that grows one defines the runtime at its first growth when
+    // the request gives the runtime's words (#2653), as the walk does in a
+    // hosted object.
+    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && !jit && !has_runtime(inout m) {
         return DECLINED;
+    }
+    if (runtime & RUNTIME_GROWS) != 0 && !jit {
+        if module_kind(in m) == module_freestanding() {
+            return DECLINED;
+        }
+        if nruntime == 0 && !has_runtime(inout m) {
+            return DECLINED;
+        }
     }
     for k in 0..nc {
         if at64(in callees, k) == NO_CALLEE && !has_call(in builtin_calls, k) {
@@ -5129,6 +5152,38 @@ pub fn emit_body_words(
 
 // `emit_drop_glue` of a sequence of scalars: an empty one (handle 0) is not
 // freed, any other is returned to the runtime.
+// `str_op`'s `Reserve` of string storage `s`: the length it needs,
+// saturated past the address space, grown through the sequence runtime
+// when past the capacity.
+fn str_reserve(
+    inout b: Builder,
+    inout m: Module,
+    s: Value,
+    n: Value
+) -> Value eff [Ffi[Cranelift]] {
+    let len = ins_load(inout b, ty_i64(), PLAIN, s, STR_LEN);
+    let sum = ins_overflow(inout b, Overflow::UaddOverflow, len, n);
+    let over = inst_result(inout b, 1);
+    let max = ins_iconst(inout b, ty_i64(), SATURATED_LEN);
+    let needed = ins_select(inout b, over, max, sum);
+    let cap = ins_load(inout b, ty_i64(), PLAIN, s, STR_CAP);
+    let fits = ins_icmp(inout b, cc_ule(), needed, cap);
+    let grow = create_block(inout b);
+    let done = create_block(inout b);
+    ins_brif0(inout b, fits, done, grow);
+    switch_to_block(inout b, grow);
+    let stride = ins_iconst(inout b, ty_i64(), BYTE_STRIDE);
+    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    args.push(s.id);
+    args.push(stride.id);
+    args.push(needed.id);
+    let _ = runtime_call(inout b, inout m, in SEQ_GROW, in args.as_slice());
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ins_jump(inout b, done, in none.as_slice());
+    switch_to_block(inout b, done);
+    ins_iconst(inout b, ty_i64(), 0)
+}
+
 fn seq_free(inout b: Builder, inout m: Module, value: Value) eff [Ffi[Cranelift]] {
     let held = ins_icmp_imm(inout b, cc_ne(), value, 0);
     let drop = create_block(inout b);
