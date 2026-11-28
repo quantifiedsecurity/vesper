@@ -50,6 +50,11 @@ use super::{
     kind_unsigned
 };
 use super::blocks::{layout};
+use super::refusals::{
+    WHY_CAPTURES, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE,
+    WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE,
+    why_of
+};
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
 
@@ -2536,6 +2541,7 @@ impl Gen {
     ) -> bool {
         let dest = self.body_value(in h, widen_u64(i.dest));
         if dest == NONE64 {
+            self.why = why_of(WHY_INST_DEST, widen_u64(i.op));
             return false;
         }
         let ty = default_type(inout self.ctx.types, i.ty);
@@ -2546,6 +2552,7 @@ impl Gen {
         if post == NONE64
             || (self.body_lane(i.ty) == 0 && !(kept != 0 && (i.op == Op::Call || i.op == Op::Seq)))
         {
+            self.why = why_of(WHY_INST_LANE, widen_u64(i.op));
             return false;
         }
         // `ir_inline::operands`, which the walk reads before the arm.
@@ -4134,19 +4141,24 @@ impl Gen {
                 let call = at(in slots.calls, off);
                 self.handle_row = at(in slots.rows, off);
                 self.handle_base = at(in slots.bases, off);
+                let inst = self.program.inst(x);
                 if !self.body_inst(
                     in h,
                     f.name,
-                    self.program.inst(x),
+                    inst,
                     planned,
                     call,
                     inout builtin_calls,
                     inout block_words
                 ) {
+                    if self.why == WHY_NONE {
+                        self.why = why_of(WHY_INST_ARM, widen_u64(inst.op));
+                    }
                     return false;
                 }
             }
             if !self.body_terminator(in h, f, bi, inout block_words) {
+                self.why = why_of(WHY_TERMINATOR, widen_u64(row.term));
                 return false;
             }
         }
@@ -4165,6 +4177,18 @@ impl Gen {
             || !self.body_no_trailer(f)
             || (self.body_lane(h.result) == 0 && self.enums.returns(fi) == 0)
         {
+            let stage = if !h.plain {
+                WHY_NOT_PLAIN
+            } else if h.captures != 0 {
+                WHY_CAPTURES
+            } else if f.bc == 0 {
+                WHY_NO_BLOCKS
+            } else if !self.body_no_trailer(f) {
+                WHY_TRAILER
+            } else {
+                WHY_RESULT_LANE
+            };
+            self.why = why_of(stage, 0);
             return;
         }
         let mut graph_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -4188,10 +4212,8 @@ impl Gen {
                 }
             }
             let seq = self.body_seq_type(t);
-            if !self.body_register(t) && self.body_lane(t) != LANE_PRODUCT && !seq {
-                return;
-            }
-            if entry == 0 {
+            if (!self.body_register(t) && self.body_lane(t) != LANE_PRODUCT && !seq) || entry == 0 {
+                self.why = why_of(WHY_LOCAL_TYPE, widen_u64(t));
                 return;
             }
             // A sequence keeps a home slot (`register_locals` keeps only
@@ -4227,11 +4249,13 @@ impl Gen {
                 self.body_lane(n32(u64_at(in h.vty, k)))
             };
             if lane == 0 {
+                self.why = why_of(WHY_VALUE_LANE, u64_at(in h.vty, k));
                 return;
             }
             graph_words.push(lane);
         }
         if !self.body_layout(in h, f, inout graph_words) {
+            self.why = why_of(WHY_LAYOUT, 0);
             return;
         }
         let mut builtin_calls: ChunkSeq[u64] = ChunkSeq::new[u64]();

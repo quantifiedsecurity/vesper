@@ -1,0 +1,126 @@
+// Why the body planner (`Gen::body`, body.ves) gave a function no plan:
+// one word per function, which @vesper/native-lib names in its "no body
+// plan" error so each refusal can go to the lane that owns it.
+//
+// A reason is `stage << WHY_STAGE_SHIFT | detail`: the stage is one of the
+// `WHY_*` stages below, and the detail is the instruction's `Op`, the
+// terminator's `Term`, or a type id, as the stage says.
+
+use @vesper/check-data::util::{push_decimal};
+
+// The function has a plan (or was never asked about).
+pub const WHY_NONE: u64 = 0;
+// Where a reason's stage starts, above its 32-bit detail.
+pub const WHY_STAGE_SHIFT: u64 = 32;
+const WHY_DETAIL_MASK: u64 = 4294967295;
+// Header stages: the function's header is not plain, it captures, it has
+// no blocks, it has a trailer, or its result has no lane.
+pub const WHY_NOT_PLAIN: u64 = 1;
+pub const WHY_CAPTURES: u64 = 2;
+pub const WHY_NO_BLOCKS: u64 = 3;
+pub const WHY_TRAILER: u64 = 4;
+pub const WHY_RESULT_LANE: u64 = 5;
+// A local's type (detail: the type) is not a register, or has no entry.
+pub const WHY_LOCAL_TYPE: u64 = 6;
+// A value's type (detail: the type) has no lane.
+pub const WHY_VALUE_LANE: u64 = 7;
+// The graph's layout words.
+pub const WHY_LAYOUT: u64 = 8;
+// An instruction (detail: its `Op`): its destination has no value, its
+// type has no kind or lane, or its arm refused it.
+pub const WHY_INST_DEST: u64 = 9;
+pub const WHY_INST_LANE: u64 = 10;
+pub const WHY_INST_ARM: u64 = 11;
+// A block terminator (detail: its `Term`).
+pub const WHY_TERMINATOR: u64 = 12;
+// @vesper/native-lib's own reasons: the optimize path waits on the graph's
+// small-enum facts, the program has no graph for the instance, or the
+// generic instance's substituted graph was not planned.
+pub const WHY_ENUM_FACTS: u64 = 13;
+pub const WHY_NO_GRAPH: u64 = 14;
+pub const WHY_INSTANCE: u64 = 15;
+// The optimize path would hoist more of its header than the entry slice
+// views native-lib computes.
+pub const WHY_HEADER_HOIST: u64 = 16;
+
+pub fn why_of(stage: u64, detail: u64) -> u64 {
+    (stage << WHY_STAGE_SHIFT) | (detail & WHY_DETAIL_MASK)
+}
+
+const OP_NAMES: Str = "Const Unit Read Bind Write Unary Binary Tuple Data Project Index Call Indirect Try Closure Handle Vector Tiled Seq Fip Loop Exit";
+const TERM_NAMES: Str = "Return Jump Branch Match Unreachable";
+
+// The `index`th space-separated word of `names`, or the index itself.
+fn push_nth(in names: Str, index: u64, inout out: ChunkSeq[u8]) {
+    let bytes = names.as_bytes();
+    let mut word: u64 = 0;
+    let mut start: u64 = 0;
+    for k in 0..bytes.len() {
+        let space = match bytes.try_get(k) {
+            Option::Some(b) => b == 32,
+            Option::None => false,
+        };
+        if space {
+            if word == index {
+                out.extend(in bytes[start..k]);
+                return;
+            }
+            word = wrapping_add(word, 1);
+            start = wrapping_add(k, 1);
+        }
+    }
+    if word == index {
+        out.extend(in bytes[start..bytes.len()]);
+        return;
+    }
+    push_decimal(inout out, index);
+}
+
+// The text of reason `why`, such as "instruction Call refused by its arm".
+pub fn push_why(why: u64, inout out: ChunkSeq[u8]) {
+    let stage = why >> WHY_STAGE_SHIFT;
+    let detail = why & WHY_DETAIL_MASK;
+    if stage == WHY_NOT_PLAIN {
+        out.extend(in "the header is not plain".as_bytes());
+    } else if stage == WHY_CAPTURES {
+        out.extend(in "it captures".as_bytes());
+    } else if stage == WHY_NO_BLOCKS {
+        out.extend(in "it has no blocks".as_bytes());
+    } else if stage == WHY_TRAILER {
+        out.extend(in "it has a trailer".as_bytes());
+    } else if stage == WHY_RESULT_LANE {
+        out.extend(in "its result has no lane".as_bytes());
+    } else if stage == WHY_LOCAL_TYPE {
+        out.extend(in "a local's type is not a register: type ".as_bytes());
+        push_decimal(inout out, detail);
+    } else if stage == WHY_VALUE_LANE {
+        out.extend(in "a value's type has no lane: type ".as_bytes());
+        push_decimal(inout out, detail);
+    } else if stage == WHY_LAYOUT {
+        out.extend(in "the graph layout".as_bytes());
+    } else if stage == WHY_INST_DEST || stage == WHY_INST_LANE || stage == WHY_INST_ARM {
+        out.extend(in "instruction ".as_bytes());
+        push_nth(in OP_NAMES, detail, inout out);
+        if stage == WHY_INST_DEST {
+            out.extend(in ": its destination has no value".as_bytes());
+        } else if stage == WHY_INST_LANE {
+            out.extend(in ": its type has no kind or lane".as_bytes());
+        } else {
+            out.extend(in ": its arm refused it".as_bytes());
+        }
+    } else if stage == WHY_TERMINATOR {
+        out.extend(in "terminator ".as_bytes());
+        push_nth(in TERM_NAMES, detail, inout out);
+    } else if stage == WHY_ENUM_FACTS {
+        out.extend(in "the optimize path waits on its small-enum facts".as_bytes());
+    } else if stage == WHY_NO_GRAPH {
+        out.extend(in "the program has no graph for it".as_bytes());
+    } else if stage == WHY_INSTANCE {
+        out.extend(in "its substituted graph was not planned".as_bytes());
+    } else if stage == WHY_HEADER_HOIST {
+        out.extend(in "the optimize path hoists more than its entry slice views".as_bytes());
+    } else {
+        out.extend(in "reason ".as_bytes());
+        push_decimal(inout out, why);
+    }
+}

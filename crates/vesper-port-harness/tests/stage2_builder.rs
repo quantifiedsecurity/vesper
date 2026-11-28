@@ -50,6 +50,8 @@ const EXPORT_DECLINES: &[&str] = &[
     "syntax or assembly errors",
     "a target without .vsys support",
 ];
+/// `OBJECT_DECLINES`' native-lib error, whose text the object path holds.
+const OBJECT_NATIVE_LIB_ERROR: u64 = 2;
 /// Why @vesper/port-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
     "",
@@ -204,6 +206,9 @@ fn stage2_port_builder_matches_rust() {
     let (mut interface, mut binding, mut object) =
         (Tally::default(), Tally::default(), Tally::default());
     let ports: Vec<&Port> = PORTS.iter().filter(|p| selected(p.1)).collect();
+    // Each declined object's first error line, so each refusal can go to
+    // the lane that owns it.
+    let mut refusals: Vec<(&'static str, String)> = Vec::new();
     for port in &ports {
         let (_, library, _, rust_types, _) = **port;
         let dir = scratch.join(library);
@@ -243,12 +248,26 @@ fn stage2_port_builder_matches_rust() {
             object.compare(library, &rust.object, &ours.object);
         } else {
             object.decline(library, reason(OBJECT_DECLINES, outcome.object));
+            // A refused object's path holds native-lib's error.
+            let error = if outcome.object == OBJECT_NATIVE_LIB_ERROR {
+                std::fs::read(&ours.object).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let error = String::from_utf8_lossy(&error);
+            let first = error.lines().next().unwrap_or("").trim();
+            if !first.is_empty() {
+                refusals.push((library, first.to_string()));
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
     interface.report("interfaces", ports.len());
     binding.report("bindings", ports.len());
     object.report("objects", ports.len());
+    for (library, error) in &refusals {
+        eprintln!("  {library}: {error}");
+    }
     assert!(
         interface.differ.is_empty() && binding.differ.is_empty() && object.differ.is_empty(),
         "the port builder wrote outputs that differ from the Rust compiler's"

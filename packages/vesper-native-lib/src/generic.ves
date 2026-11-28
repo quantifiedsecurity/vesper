@@ -20,10 +20,14 @@ use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/place-ir::{Op, Program, Tag, put_names, put_types, read_program};
 use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{IVars, cmp_names, discover_roots, program_facts, syms_new};
-use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix};
+use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
+use @vesper/codegen-scalar::refusals::{WHY_ENUM_FACTS, WHY_INSTANCE, WHY_NO_GRAPH, why_of};
 use @vesper/check-layout::{layouts_new};
 use super::enums::{graph_enums};
 
+// The instance inputs carry no foreign-call facts (codegen-scalar's
+// `NO_FOREIGN`).
+const NO_FOREIGN_FACTS: Str = "";
 // The bytes of one input word.
 const WORD_BYTES: u64 = 8;
 // A body plan entry's function and word count, before its words.
@@ -48,11 +52,13 @@ const BOUND_WORDS: u64 = 2;
 // `[function, n, n words]` entry per planned instance, and `at[i]` is the
 // start of instance `i`'s plan words (`NO_INSTANCE_PLAN` when it has
 // none). `generic[i]` is 1 for an instance with type arguments, whose
-// generic graph's plan must not be taken.
+// generic graph's plan must not be taken. `why[i]` is why a generic
+// instance has no plan (codegen-scalar refusals.ves).
 pub struct InstancePlans {
     pub words: ChunkSeq[u64],
     pub at: ChunkSeq[u64],
     pub generic: ChunkSeq[u64],
+    pub why: ChunkSeq[u64],
 }
 
 // The generic instances' plans over the walk's calls input `walk`, whose
@@ -68,9 +74,11 @@ pub fn instance_plans(
         words: ChunkSeq::new[u64](),
         at: ChunkSeq::new[u64](),
         generic: ChunkSeq::new[u64](),
+        why: ChunkSeq::new[u64](),
     };
     out.at.resize(count, NO_INSTANCE_PLAN);
     out.generic.resize(count, 0);
+    out.why.resize(count, why_of(WHY_INSTANCE, 0));
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in walk);
     let p = read_program(inout r, in walk, in c);
@@ -132,13 +140,24 @@ pub fn instance_plans(
         let ok = out.generic.try_set(i, 1);
         let fi = graph_index(in p, inst.name);
         if fi == p.fn_count() {
+            let ok = out.why.try_set(i, why_of(WHY_NO_GRAPH, 0));
             continue;
         }
         let (input, row) = instance_input(inout c, in p, fi, in vars);
         if optimize && instance_enums(in input.as_slice(), row) {
+            let ok = out.why.try_set(i, why_of(WHY_ENUM_FACTS, 0));
             continue;
         }
-        let plans = codegen_scalar_body_plan_prefix(in input.as_slice());
+        let (plans, whys) = codegen_scalar_body_plan_prefix_why(
+            in input.as_slice(),
+            in NO_FOREIGN_FACTS.as_bytes()
+        );
+        match whys.try_get(row) {
+            Option::Some(why) => {
+                let ok = out.why.try_set(i, why);
+            },
+            Option::None => {},
+        }
         let mut j: u64 = 0;
         loop {
             if add(j, PLAN_HEADER_WORDS) > plans.len() {
