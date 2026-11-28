@@ -28,7 +28,7 @@ use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY, codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why
 };
 use @vesper/codegen-scalar::refusals::{WHY_ENUM_FACTS, WHY_INSTANCE, WHY_NO_GRAPH, why_of};
-use @vesper/codegen-aggregates::homes::{result_home_words};
+use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED, result_home_words};
 use @vesper/check-layout::{layouts_new};
 use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
 
@@ -50,9 +50,9 @@ const WORD_BYTES: u64 = 8;
 const PLAN_HEADER_WORDS: u64 = 2;
 // A result homes entry's status and count, before its indexes.
 pub const HOME_HEADER_WORDS: u64 = 2;
-// The words reserved for the generic instances' result homes entries, as
-// `INSTANCE_WORDS_RESERVE` is for their plans.
-const INSTANCE_HOMES_RESERVE: u64 = 65536;
+// The entry of `InstancePlans::main` that holds the walk's program's
+// result homes: above every function row and `NESTED_CALLS_ENTRY` one.
+pub const HOMES_ENTRY: u64 = 9223372036854775808;
 // No plan for an instance (not generic, or the planner refused it).
 pub const NO_INSTANCE_PLAN: u64 = 18446744073709551615;
 // `mono::instance_name`'s punctuation: `name<K=T,U=V>`.
@@ -80,22 +80,18 @@ pub struct InstancePlans {
     // with the small-enum facts (facts.ves); empty when the instances
     // were not found.
     pub main: ChunkSeq[u64],
-    // On the optimize path, the result homes of the walk's whole program
-    // (@vesper/codegen-aggregates `result_home_words`, one entry per
-    // program function); empty when the instances were not found.
-    pub main_homes: ChunkSeq[u64],
+    // On the optimize path it ends with the result homes of the walk's
+    // whole program (@vesper/codegen-aggregates `result_home_words`, one
+    // entry per program function) as a `HOMES_ENTRY` entry.
     // Per program function, why `main` has no plan for it (refusals.ves
     // `WHY_*`).
     pub main_why: ChunkSeq[u64],
     pub words: ChunkSeq[u64],
     pub at: ChunkSeq[u64],
     pub generic: ChunkSeq[u64],
+    // On the optimize path, a planned instance's plan words in `words`
+    // are followed by its result homes entry (`status, n, n indexes`).
     pub why: ChunkSeq[u64],
-    // On the optimize path, each planned instance's result homes entry
-    // (`status, n, n indexes`): `homes[home_at[i]..]`, `NO_INSTANCE_PLAN`
-    // when it has none.
-    pub homes: ChunkSeq[u64],
-    pub home_at: ChunkSeq[u64],
 }
 
 // The generic instances' plans over the walk's calls input `walk`, whose
@@ -111,17 +107,13 @@ pub fn instance_plans(
 ) -> InstancePlans {
     let mut out = InstancePlans {
         main: ChunkSeq::new[u64](),
-        main_homes: ChunkSeq::new[u64](),
         main_why: ChunkSeq::new[u64](),
         words: ChunkSeq::new[u64](),
         at: ChunkSeq::new[u64](),
         generic: ChunkSeq::new[u64](),
         why: ChunkSeq::new[u64](),
-        homes: ChunkSeq::new[u64](),
-        home_at: ChunkSeq::new[u64](),
     };
     out.at.resize(count, NO_INSTANCE_PLAN);
-    out.home_at.resize(count, NO_INSTANCE_PLAN);
     out.generic.resize(count, 0);
     out.why.resize(count, why_of(WHY_INSTANCE, 0));
     let mut r = Reader { pos: 0 };
@@ -180,7 +172,7 @@ pub fn instance_plans(
     let mut ls = layouts_new();
     let abis = instance_abis(inout ls, inout c, in calls, k, in found, in roots, optimize);
     if optimize {
-        let (main, main_why, homes) = main_plans(
+        let (main, main_why) = main_plans(
             inout c,
             in p,
             in calls,
@@ -191,12 +183,8 @@ pub fn instance_plans(
         );
         out.main = main;
         out.main_why = main_why;
-        out.main_homes = homes;
     }
     out.words.reserve(INSTANCE_WORDS_RESERVE);
-    if optimize {
-        out.homes.reserve(INSTANCE_HOMES_RESERVE);
-    }
     for i in 0..count {
         let inst = found.inst(i);
         let vars = found.vars_of(inst);
@@ -246,19 +234,19 @@ pub fn instance_plans(
             Option::None => {},
         }
         let mut fits = true;
+        // The instance's result homes entry, which follows its plan words.
+        let mut home: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if optimize {
             let all = result_home_words(in input.as_slice());
             let entry = home_entry(in all, row);
             if entry < all.len() {
                 let n = add(u64_of(in all, inc(entry)), HOME_HEADER_WORDS);
-                // Words past the reserve grow `out.homes` in the scratch.
-                if add(out.homes.len(), n) > INSTANCE_HOMES_RESERVE {
-                    fits = false;
-                }
-                let ok = out.home_at.try_set(i, out.homes.len());
                 for x in entry..add(entry, n) {
-                    out.homes.push(u64_of(in all, x));
+                    home.push(u64_of(in all, x));
                 }
+            } else {
+                home.push(HOMES_UNPLANNED);
+                home.push(0);
             }
         }
         let mut j: u64 = 0;
@@ -272,7 +260,8 @@ pub fn instance_plans(
             if function == row {
                 // Words past the reserve grow `out.words` in the scratch,
                 // which then stays.
-                if add(add(out.words.len(), PLAN_HEADER_WORDS), n) > INSTANCE_WORDS_RESERVE {
+                let size = add(add(PLAN_HEADER_WORDS, n), home.len());
+                if add(out.words.len(), size) > INSTANCE_WORDS_RESERVE {
                     fits = false;
                 }
                 out.words.push(function);
@@ -281,6 +270,7 @@ pub fn instance_plans(
                 for x in start..add(start, n) {
                     out.words.push(u64_of(in plans, x));
                 }
+                out.words.extend(in home.as_slice());
                 break;
             }
             j = add(start, n);
@@ -582,8 +572,9 @@ fn instance_input(
 }
 
 // The plans of the walk's whole program with the small-enum facts, the
-// plan of a graph `plannable` refuses dropped, and the result homes of
-// its graphs (`result_home_words` over the same input).
+// plan of a graph `plannable` refuses dropped, then the result homes of
+// its graphs (`result_home_words` over the same input) as a
+// `HOMES_ENTRY` entry.
 fn main_plans(
     inout c: Ctx,
     in p: Program,
@@ -592,7 +583,7 @@ fn main_plans(
     in abis: Abis,
     in prefix: Slice[u8],
     in foreign: Slice[u8]
-) -> (ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..p.fn_count() {
@@ -655,25 +646,26 @@ fn main_plans(
         j = add(start, n);
     }
     let homes = result_home_words(in input.as_slice());
-    let bytes = wrapping_mul(add(add(out.len(), why.len()), homes.len()), WORD_BYTES);
+    out.push(HOMES_ENTRY);
+    out.push(homes.len());
+    out.extend(in homes.as_slice());
+    let bytes = wrapping_mul(add(out.len(), why.len()), WORD_BYTES);
     if hole_end == 0 || add(bytes, MAIN_HOLE_SLACK_BYTES) > size {
-        return (out, why, homes);
+        return (out, why);
     }
     let outside = stage2_heap_swap(wrapping_sub(hole_end, size));
     let mut kept_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](out.len());
     kept_out.extend(in out.as_slice());
     let mut kept_why: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](why.len());
     kept_why.extend(in why.as_slice());
-    let mut kept_homes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](homes.len());
-    kept_homes.extend(in homes.as_slice());
     let kept_end = stage2_heap_mark();
     let _ = stage2_heap_swap(outside);
     if kept_end > hole_end {
         // The copies ran past the hole: keep the scratch.
-        return (out, why, homes);
+        return (out, why);
     }
     stage2_heap_reset(hole_end);
-    (kept_out, kept_why, kept_homes)
+    (kept_out, kept_why)
 }
 
 // `put_program_section`'s pool and path tables.

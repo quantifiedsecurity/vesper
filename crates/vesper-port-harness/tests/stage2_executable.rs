@@ -222,7 +222,7 @@ const OBJECT_FAILED: u64 = 2;
 /// Rust-free `vesper`'s definitions: at most this many may be refused.
 /// Lower it as the native walk lanes land; once it reaches 0 the
 /// executable is built and must answer as the Rust compiler does.
-const MAX_CLI_REFUSED: usize = 18;
+const MAX_CLI_REFUSED: usize = 16;
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 /// What the Rust-free `vesper` says for a command it does not have yet.
