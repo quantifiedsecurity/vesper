@@ -530,6 +530,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --lib`'s interface and binding from Stage 2's front end (#2270) as a native executable beside the Rust CLI (tests/self_host_codegen_export.rs); Stage 2 builds it inside @vesper/port-builder (//:vesper-port-builder.wasm, #2666)",
     ),
     (
+        "vesper-cli",
+        "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links",
+    ),
+    (
         "vesper-cranelift-native",
         "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, and Stage 2 builds it once the port builder drops the Cranelift component",
     ),

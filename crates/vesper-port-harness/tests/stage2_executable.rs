@@ -212,3 +212,100 @@ fn stage2_executables_match_rust() {
         failures.join("\n")
     );
 }
+
+/// The Rust-free `vesper` (packages/vesper-cli, Stage 2 retirement slice
+/// 4g, #2831), relative to this crate.
+const CLI_PACKAGE: &str = "../../packages/vesper-cli";
+/// @vesper/exe-builder's `OBJECT_FAILED`: native-lib refused definitions.
+const OBJECT_FAILED: u64 = 2;
+/// The progress meter while the body hook still refuses some of the
+/// Rust-free `vesper`'s definitions: at most this many may be refused.
+/// Lower it as the native walk lanes land; once it reaches 0 the
+/// executable is built and must answer as the Rust compiler does.
+const MAX_CLI_REFUSED: usize = 23;
+/// The arguments both `vesper`s must answer byte for byte.
+const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
+/// What the Rust-free `vesper` says for a command it does not have yet.
+const NOT_YET: &str = "not yet in the Rust-free vesper";
+
+/// The refused count of native-lib's executable error (its last line,
+/// `<refused> of <count> definitions refused`).
+fn refused_count(error: &str) -> Option<usize> {
+    let last = error.trim_end().lines().last()?;
+    last.split_once(" of ")?.0.parse().ok()
+}
+
+#[test]
+fn stage2_builds_the_rust_free_vesper() {
+    let builder = env_path(stage2::EXE_BUILDER_ENV);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    let (Some(builder), Some(compiler)) = (builder, compiler) else {
+        assert!(
+            !bazel(),
+            "{} and {} must be set under Bazel",
+            stage2::EXE_BUILDER_ENV,
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {} (//:vesper-exe-builder.wasm) and {} (the Rust compiler)",
+            stage2::EXE_BUILDER_ENV,
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    // The fixtures sit two levels below the crate.
+    let package = std::fs::canonicalize(fixtures().join("../..").join(CLI_PACKAGE)).unwrap();
+    let scratch = std::env::temp_dir().join(format!("vesper-stage2-cli-{}", std::process::id()));
+    let object = scratch.join("vesper.o");
+    let built = stage2::build_executable(&stage2::ExeRequest {
+        builder: &builder,
+        wasmtime: &wasmtime,
+        package: &package,
+        target: TRIPLE,
+        object: &object,
+        scratch: &scratch.join("scratch"),
+    })
+    .unwrap();
+    if built.object != 0 {
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(
+            built.object, OBJECT_FAILED,
+            "the Rust-free vesper did not reach native-lib: {}",
+            built.error
+        );
+        let refused = refused_count(&built.error)
+            .unwrap_or_else(|| panic!("no refused count in: {}", built.error));
+        eprintln!(
+            "the Rust-free vesper: {refused} definitions refused (at most {MAX_CLI_REFUSED})"
+        );
+        assert!(
+            refused <= MAX_CLI_REFUSED,
+            "{refused} definitions refused, more than {MAX_CLI_REFUSED}: {}",
+            built.error
+        );
+        return;
+    }
+    let exe = scratch.join("vesper");
+    checked(
+        Command::new(LINKER)
+            .arg(&object)
+            .arg("-o")
+            .arg(&exe)
+            .arg("-lm"),
+    )
+    .unwrap();
+    for args in CLI_ANSWERS {
+        let ours = run(Command::new(&exe).args(*args)).unwrap();
+        let theirs = run(Command::new(&compiler).args(*args)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {args:?} answers differently"
+        );
+    }
+    let fmt = run(Command::new(&exe).arg("fmt")).unwrap();
+    assert_eq!(fmt.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fmt.stderr).contains(NOT_YET));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
