@@ -29,7 +29,7 @@ use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, InstRow, Program, read_program};
 use self::blocks::{block_layout};
 use @vesper/codegen-aggregates::{EnumWords, enum_words_none, scalar_enum_words};
-use self::handlers::{HandlerFacts, read_handler_facts};
+use self::handlers::{HandlerFacts, read_handler_facts, read_pool_handler_facts};
 use self::foreign::{ForeignFacts, read_foreign_facts};
 use self::body::{NO_LOCAL};
 use self::refusals::{WHY_NONE};
@@ -1528,13 +1528,28 @@ fn read_gen_with(in bytes: Slice[u8], facts: bool, in foreign_bytes: Slice[u8]) 
     let mut ctx = read_ctx(inout reader, in bytes);
     let mut program = read_program(inout reader, in bytes, in ctx);
     // The handler facts (#2657), when the input has them.
-    let handlers = read_handler_facts(inout reader, in bytes, inout ctx.names, program.fn_count());
+    let mut handlers = read_handler_facts(
+        inout reader,
+        in bytes,
+        inout ctx.names,
+        program.fn_count()
+    );
     // The foreign-call facts (#2751), when the input has them.
     let foreign = if foreign_bytes.len() == 0 {
         read_foreign_facts(inout reader, in bytes, inout ctx.names)
     } else {
         let mut at = Reader { pos: 0 };
-        read_foreign_facts(inout at, in foreign_bytes, inout ctx.names)
+        let found = read_foreign_facts(inout at, in foreign_bytes, inout ctx.names);
+        // Stage 2's handler facts follow them, keyed by pool row (#2831).
+        if !handlers.present {
+            handlers = read_pool_handler_facts(
+                inout at,
+                in foreign_bytes,
+                inout ctx.names,
+                in program
+            );
+        }
+        found
     };
     // `scalar_enums` facts after the program (the optimize path's body
     // plans): the graphs as the walk lowers them, small enums as words.
@@ -1634,23 +1649,52 @@ pub fn codegen_scalar_body_plan_prefix(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // `codegen_scalar_body_plan_prefix` with the foreign-call facts `foreign`
-// (@vesper/native-lib: the facts after its calls input, #2751).
+// (@vesper/native-lib: the facts after its calls input, #2751) and, after
+// them, Stage 2's handler facts (#2831); the plans are followed by each
+// function's nested calls (`NESTED_CALLS_ENTRY`).
 pub fn codegen_scalar_body_plan_prefix_with(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> ChunkSeq[u64] {
-    body_plans(read_gen_with(in bytes, false, in foreign))
+    let codegen = read_gen_with(in bytes, false, in foreign);
+    let nested = nested_entries(in codegen);
+    let mut out = body_plans(codegen);
+    out.extend(in nested.as_slice());
+    out
 }
 
-// `codegen_scalar_body_plan_prefix_with` and, per program function, why it
-// has no plan (refusals.ves `WHY_*`; `WHY_NONE` for a planned function),
+// Each handler's nested calls (#2831), which @vesper/native-lib's callees
+// must list after the body's own: `[NESTED_CALLS_ENTRY | function, n, n
+// instructions]`, for each function that has any.
+fn nested_entries(in codegen: Gen) -> ChunkSeq[u64] {
+    let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..codegen.program.fn_count() {
+        let insts = codegen.nested_call_insts(fi);
+        if insts.len() == 0 {
+            continue;
+        }
+        nested.push(NESTED_CALLS_ENTRY | fi);
+        nested.push(insts.len());
+        nested.extend(in insts.as_slice());
+    }
+    nested
+}
+
+// The function word of a `codegen_scalar_body_plan_prefix_with` entry that
+// lists a function's nested calls rather than its plan.
+pub const NESTED_CALLS_ENTRY: u64 = 4611686018427387904;
+// `codegen_scalar_body_plan_prefix_with` (nested calls included) and, per
+// program function, why it has no plan (refusals.ves `WHY_*`; `WHY_NONE` for a planned function),
 // for @vesper/native-lib's errors.
 pub fn codegen_scalar_body_plan_prefix_why(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let codegen = read_gen_with(in bytes, false, in foreign);
+    let nested = nested_entries(in codegen);
     let mut whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let plans = body_plans_why(read_gen_with(in bytes, false, in foreign), inout whys);
+    let mut plans = body_plans_why(codegen, inout whys);
+    plans.extend(in nested.as_slice());
     (plans, whys)
 }
 

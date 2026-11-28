@@ -307,8 +307,9 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: frees drop slots"));
             return;
         }
-        // @vesper/native-lib emits no handler (#2657), so it lists only
-        // the body's own callees.
+        // @vesper/native-lib plans a handler from Stage 2's handler facts
+        // (#2831), which a calls input from the Rust compiler does not
+        // carry, so a body with nested calls stays with the walk.
         if codegen_swap::body::nested_callees(args).is_some_and(|n| !n.is_empty()) {
             r.refused = Some(format!("{function}: a handler's nested calls"));
             return;
