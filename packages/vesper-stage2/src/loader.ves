@@ -4,7 +4,7 @@
 
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
-use @vesper/preludes::{strings_source};
+use @vesper/preludes::{option_source, strings_source};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_traits_wanted};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
@@ -2084,38 +2084,103 @@ fn append_option_methods(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
     if !wanted {
         return;
     }
-    out.extend(in "impl [T: mod copy] Option[T] { ".as_bytes());
-    for k in 0..4 {
+    // Rust parses the whole prelude file and drops the methods the
+    // program defines; blanking a dropped method keeps the others' spans.
+    let text = option_source().as_bytes();
+    let mut blank = ChunkSeq::new[bool]();
+    for _i in 0..text.len() {
+        blank.push(false);
+    }
+    for k in 0..OPTION_METHOD_COUNT {
         let d = match defined.try_get(k) {
             Option::Some(v) => v,
             Option::None => true,
         };
         if d {
-            continue;
-        }
-        if k == 0 {
-            out.extend(
-                in "fn is_some(self) -> bool { match self { Option::Some(_) => true, Option::None => false } } "
-                    .as_bytes()
-            );
-        } else if k == 1 {
-            out.extend(
-                in "fn is_none(self) -> bool { match self { Option::Some(_) => false, Option::None => true } } "
-                    .as_bytes()
-            );
-        } else if k == 2 {
-            out.extend(
-                in "fn unwrap_or(self, fallback: T) -> T { match self { Option::Some(x) => x, Option::None => fallback } } "
-                    .as_bytes()
-            );
-        } else {
-            out.extend(
-                in "fn or(self, other: Option[T]) -> Option[T] { match self { Option::Some(x) => Option::Some(x), Option::None => other } } "
-                    .as_bytes()
-            );
+            blank_method(in text, option_method_name(k), inout blank);
         }
     }
-    out.extend(in "} ".as_bytes());
+    for i in 0..text.len() {
+        let c = match text.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => SPACE,
+        };
+        let gone = match blank.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => false,
+        };
+        out.push(if gone && c != NEWLINE { SPACE } else { c });
+    }
+}
+
+const OPTION_METHOD_COUNT: u64 = 4;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const OPEN_PAREN: u8 = 40;
+// A method's first line in the prelude starts `    fn <name>(`, and its
+// last line is `    }`.
+const METHOD_START: Str = "    fn ";
+const METHOD_END: Str = "    }";
+
+// The prelude method `k` of `scan_option_methods`' order.
+fn option_method_name(k: u64) -> Str {
+    if k == 0 {
+        "is_some"
+    } else if k == 1 {
+        "is_none"
+    } else if k == 2 {
+        "unwrap_or"
+    } else {
+        "or"
+    }
+}
+
+fn bytes_at(in text: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
+    if wrapping_add(at, part.len()) > text.len() {
+        return false;
+    }
+    for i in 0..part.len() {
+        if byte_at(in text, wrapping_add(at, i)) != byte_at(in part, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Marks the lines of the prelude method `name` in `blank`.
+fn blank_method(in text: Slice[u8], in name: Str, inout blank: ChunkSeq[bool]) {
+    let start = METHOD_START.as_bytes();
+    let end = METHOD_END.as_bytes();
+    let mut head = ChunkSeq::new[u8]();
+    head.extend(in start);
+    head.extend(in name.as_bytes());
+    head.push(OPEN_PAREN);
+    let mut line: u64 = 0;
+    let mut inside = false;
+    loop {
+        if line >= text.len() {
+            return;
+        }
+        let mut next = line;
+        loop {
+            if next >= text.len() || byte_at(in text, next) == NEWLINE {
+                break;
+            }
+            next = wrapping_add(next, 1);
+        }
+        if !inside && bytes_at(in text, line, in head.as_slice()) {
+            inside = true;
+        }
+        if inside {
+            for i in line..next {
+                let _b = blank.try_set(i, true);
+            }
+            if wrapping_sub(next, line) == end.len() && bytes_at(in text, line, in end) {
+                return;
+            }
+        }
+        line = wrapping_add(next, 1);
+    }
 }
 
 fn scan_dir_mods(
