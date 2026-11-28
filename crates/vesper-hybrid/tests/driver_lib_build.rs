@@ -185,7 +185,7 @@ fn package_lib_builds_match_the_default_compiler() {
             continue;
         }
         packages += 1;
-        if (packages - 1) % stride != 0 {
+        if !(packages - 1).is_multiple_of(stride) {
             continue;
         }
         let rust = build(
