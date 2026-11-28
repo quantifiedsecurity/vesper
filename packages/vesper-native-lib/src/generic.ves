@@ -623,6 +623,9 @@ fn main_plans(
     for i in 0..o.len() {
         let ok = input.try_write_u64_le(add(base, wrapping_mul(i, WORD_BYTES)), u64_of(in o, i));
     }
+    // Past the input: the planner's scratch, freed once the plans are in
+    // the hole.
+    let planned_from = stage2_heap_mark();
     let (plans, whys) = codegen_scalar_body_plan_bytes_why(in input.as_slice(), in foreign);
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut why = whys;
@@ -645,27 +648,59 @@ fn main_plans(
         }
         j = add(start, n);
     }
-    let homes = result_home_words(in input.as_slice());
-    out.push(HOMES_ENTRY);
-    out.push(homes.len());
-    out.extend(in homes.as_slice());
     let bytes = wrapping_mul(add(out.len(), why.len()), WORD_BYTES);
     if hole_end == 0 || add(bytes, MAIN_HOLE_SLACK_BYTES) > size {
+        push_homes(inout out, in input);
         return (out, why);
     }
+    // The plans go into the hole first, and the planner's scratch is freed
+    // before `result_home_words`, whose own scratch is about as large
+    // (aegis, ebpf, fmt and highlight ran out of memory with both); the
+    // input stays.
     let outside = stage2_heap_swap(wrapping_sub(hole_end, size));
-    let mut kept_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](out.len());
-    kept_out.extend(in out.as_slice());
+    let mut kept_plans: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](out.len());
+    kept_plans.extend(in out.as_slice());
     let mut kept_why: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](why.len());
     kept_why.extend(in why.as_slice());
     let kept_end = stage2_heap_mark();
     let _ = stage2_heap_swap(outside);
     if kept_end > hole_end {
         // The copies ran past the hole: keep the scratch.
+        push_homes(inout out, in input);
         return (out, why);
+    }
+    stage2_heap_reset(planned_from);
+    let homes = result_home_words(in input.as_slice());
+    let words = add(add(kept_plans.len(), PLAN_HEADER_WORDS), homes.len());
+    if add(add(kept_end, wrapping_mul(words, WORD_BYTES)), MAIN_HOLE_SLACK_BYTES) > hole_end {
+        kept_plans.push(HOMES_ENTRY);
+        kept_plans.push(homes.len());
+        kept_plans.extend(in homes.as_slice());
+        return (kept_plans, kept_why);
+    }
+    let outside = stage2_heap_swap(kept_end);
+    let mut kept_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](words);
+    kept_out.extend(in kept_plans.as_slice());
+    kept_out.push(HOMES_ENTRY);
+    kept_out.push(homes.len());
+    kept_out.extend(in homes.as_slice());
+    let out_end = stage2_heap_mark();
+    let _ = stage2_heap_swap(outside);
+    if out_end > hole_end {
+        // The copy ran past the hole: keep the scratch.
+        return (kept_out, kept_why);
     }
     stage2_heap_reset(hole_end);
     (kept_out, kept_why)
+}
+
+// Appends the result homes of `input`'s graphs to plan words `out`, as
+// their `HOMES_ENTRY` entry.
+fn push_homes(inout out: ChunkSeq[u64], in input: ChunkSeq[u8]) {
+    let homes = result_home_words(in input.as_slice());
+    out.push(HOMES_ENTRY);
+    out.push(homes.len());
+    out.extend(in homes.as_slice());
 }
 
 // `put_program_section`'s pool and path tables.
