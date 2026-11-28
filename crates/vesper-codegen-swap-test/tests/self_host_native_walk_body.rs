@@ -2528,6 +2528,170 @@ fn vesper_struct_field_reads_and_writes_match() {
 /// stays on the walk, and `main` lends `inout` structs to calls.
 const MIN_FIELD_BODIES: u64 = 20;
 
+/// Struct fields of locals (#2895): fields of struct locals read by value
+/// and assigned, scalar, nested and whole-struct. On the optimize path a
+/// local the walk splits into word variables (`aggregates::split_locals`:
+/// `split_sum`, `kept`) or builds in place (`swap_halves`) keeps its graph
+/// on the walk, so those emit from Vesper only unoptimized; `wide`'s local
+/// is too wide to split and stays in memory at both settings. A loop
+/// keeps each callee a call.
+const LOCAL_FIELDS_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Box2 {
+    a: Pair,
+    b: Pair,
+    k: u64,
+}
+fn total(t: Box2) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, wrapping_add(t.b.hi, t.k))
+}
+fn split_sum(x: u64) -> u64 {
+    let mut t = Box2 { a: Pair { lo: x, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.a.lo = wrapping_add(t.a.lo, i);
+        t.k = wrapping_add(t.k, t.b.hi);
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, t.k)
+}
+fn kept(x: u64) -> u64 {
+    let mut t = Box2 { a: Pair { lo: x, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        s = wrapping_add(s, total(t));
+        s = wrapping_add(s, total(t));
+        s = wrapping_add(s, total(t));
+        i = wrapping_add(i, 1);
+    }
+    t.k = s;
+    let p = t.a;
+    t.b = p;
+    let q = t.b;
+    wrapping_add(t.k, wrapping_add(q.lo, total(t)))
+}
+fn swap_halves(x: u64) -> u64 {
+    let mut t = Box2 { a: Pair { lo: x, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let a = t.a;
+        t.a = t.b;
+        t.b = a;
+        s_touch(t);
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.hi, total(t))
+}
+fn s_touch(t: Box2) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    t.k
+}
+copy struct Wide {
+    p0: Pair,
+    p1: Pair,
+    p2: Pair,
+    p3: Pair,
+    p4: Pair,
+    p5: Pair,
+    p6: Pair,
+    p7: Pair,
+    p8: Pair,
+}
+fn make_wide(x: u64) -> Wide {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    let p = Pair { lo: x, hi: 1 };
+    Wide { p0: p, p1: p, p2: p, p3: p, p4: p, p5: p, p6: p, p7: p, p8: p }
+}
+fn wide(x: u64) -> u64 {
+    let mut w = make_wide(x);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w.p8.hi = wrapping_add(w.p8.hi, w.p0.lo);
+        let q = w.p1;
+        w.p2 = q;
+        w.p1 = w.p3;
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(w.p8.hi, wrapping_add(w.p2.lo, w.p1.hi))
+}
+fn main() -> i64 {
+    wrapping_i64(split_sum(7) ^ kept(9) ^ swap_halves(11) ^ wide(13))
+}
+";
+
+#[test]
+fn vesper_struct_local_fields_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LOCAL_FIELDS_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the struct local fields program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("struct_local_fields", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "struct local fields: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // A cross build compiles each setting once (no run).
+        let min_emitted = if cross() {
+            MIN_LOCAL_FIELD_BODIES / 2
+        } else {
+            MIN_LOCAL_FIELD_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} struct local field bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `LOCAL_FIELDS_SOURCE`'s `total`, `s_touch`, `make_wide` and `wide` at
+/// both optimizer settings and `split_sum`, `kept`, `swap_halves` and
+/// `main` unoptimized, each compiled for its object and its run.
+const MIN_LOCAL_FIELD_BODIES: u64 = 24;
+
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
 /// narrow integer, a `bool`, a float and a compound write. `bump` and
