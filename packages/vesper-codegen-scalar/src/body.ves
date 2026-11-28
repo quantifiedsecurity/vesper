@@ -113,8 +113,24 @@ pub const INST_BIND_FUSED: u64 = 81;
 // (read only, or copied), the table's size, then its words.
 pub const INST_TABLE: u64 = 112;
 // An element of an array (`ExprKind::Index`, #2789): the array's length,
-// the element's lane, then `INDEX_TRAPS` or `INDEX_RAISES` and the raise.
+// the element's lane and stride, then `INDEX_UNCHECKED`, `INDEX_TRAPS`, or
+// `INDEX_RAISES` and the raise. A struct element is copied out.
 pub const INST_INDEX: u64 = 113;
+// An element write of an array local or an array field of one
+// (`Codegen::array_store` of an `Op::Write` whose `(index, value)` pair is
+// built only for it, `written_pair`, #2820): the index and the value, the
+// local and its path's field offsets, the array's length, the element's
+// lane and stride, the check as `INST_INDEX`'s, then `AW_STORE` or a
+// compound write's operator, integer kind and overflow raise. The operand
+// is the pair.
+pub const INST_ARRAY_WRITE: u64 = 114;
+// The `(index, value)` pair of an element write (`written_pair`), which the
+// walk does not build: its operands are read, and its value is zero.
+pub const INST_PAIR: u64 = 115;
+// The address of an array field of a local (`Codegen::address` of a
+// field path), read only to be indexed: the local, then the offsets of
+// its path's fields.
+pub const INST_PLACE: u64 = 116;
 // `INST_SEQ`'s forms: a header word loaded at an offset (`Str::len`,
 // `Slice::len`); the operand itself (`as_str`); a byte view of a string
 // (`as_bytes`); a checked byte (`byte_at`); a checked slice element
@@ -175,7 +191,7 @@ const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
-const NO_RAISE: u64 = 18446744073709551615;
+pub const NO_RAISE: u64 = 18446744073709551615;
 const NO_TAG: u64 = 18446744073709551614;
 pub const INST_ICONST: u64 = 16;
 pub const INST_F64CONST: u64 = 17;
@@ -348,9 +364,9 @@ const CALL_ARGS: u64 = 2;
 const CALL_ARG_WORDS: u64 = 4;
 const CALL_ARG_ROOT_OFFSET: u64 = 2;
 const CALL_ARG_PATH_OFFSET: u64 = 3;
-const PASS_IN: u64 = 0;
+pub const PASS_IN: u64 = 0;
 const PASS_INOUT: u64 = 1;
-const PASS_SINK: u64 = 2;
+pub const PASS_SINK: u64 = 2;
 // `INST_INOUT_CALL`'s argument tags.
 pub const ARG_IN: u64 = 0;
 pub const ARG_INOUT: u64 = 1;
@@ -2078,6 +2094,10 @@ impl Gen {
     ) -> bool {
         let place = self.program.op(i.a);
         let assign = n32(self.program.op(inc(i.a)));
+        if self.array_write_op(assign) != NONE64 {
+            kind = INST_ARRAY_WRITE;
+            return self.body_array_write(in h, i, inout ops, inout extra);
+        }
         let k = self.body_local(in h, place);
         if k == NONE64 || !self.body_operand(in h, add(i.a, 2), inout ops) {
             return false;
@@ -2539,13 +2559,23 @@ impl Gen {
                         extra.push(k);
                         extra.push(0);
                     } else if pass == PASS_SINK {
-                        let size = self.body_product_size(local_ty);
-                        if size == 0 || size % WORD_BYTES != 0 {
-                            return false;
+                        // An array read only indexed right away (`read_in_place`)
+                        // is its place.
+                        let f = self.program.function(self.fi);
+                        let at = self.table_def(f, widen_u64(i.dest));
+                        if at != NONE64 && self.array_in_place(f, at) {
+                            kind = INST_READ;
+                            extra.push(k);
+                            extra.push(0);
+                        } else {
+                            let size = self.body_product_size(local_ty);
+                            if size == 0 || size % WORD_BYTES != 0 {
+                                return false;
+                            }
+                            kind = INST_READ_COPY;
+                            extra.push(k);
+                            extra.push(size);
                         }
-                        kind = INST_READ_COPY;
-                        extra.push(k);
-                        extra.push(size);
                     } else {
                         return false;
                     }
@@ -2560,7 +2590,9 @@ impl Gen {
                 }
             } else {
                 let res_lane = self.body_lane(i.ty);
-                if res_lane == 0 || res_lane == LANE_PRODUCT || post != 0 {
+                // An aggregate field is read as its place (`array_field_place`).
+                let place = res_lane == LANE_PRODUCT;
+                if res_lane == 0 || (place && !self.array_field_place(i)) || post != 0 {
                     return false;
                 }
                 let mut cur_ty = self.body_local_type(in h, k);
@@ -2605,9 +2637,14 @@ impl Gen {
                 if self.body_kind(i.ty) != 0 && self.body_opaque_products(in h) {
                     return false;
                 }
-                kind = INST_READ_FIELD;
-                extra.push(k);
-                extra.push(res_lane);
+                if place {
+                    kind = INST_PLACE;
+                    extra.push(k);
+                } else {
+                    kind = INST_READ_FIELD;
+                    extra.push(k);
+                    extra.push(res_lane);
+                }
                 extra.push(offs.len());
                 extra.extend(in offs.as_slice());
             }
@@ -2662,6 +2699,11 @@ impl Gen {
             }
         } else if i.op == Op::Write {
             if !self.body_write(in h, i, inout ops, inout kind, inout extra) {
+                return false;
+            }
+        } else if i.op == Op::Tuple && self.array_pair(i) {
+            kind = INST_PAIR;
+            if !self.body_pair_operands(in h, i, inout ops) {
                 return false;
             }
         } else if i.op == Op::Data || i.op == Op::Tuple {
@@ -2863,6 +2905,9 @@ impl Gen {
                 && kind != INST_READ_COPY
                 && kind != INST_CALL
                 && kind != INST_TABLE
+                && kind != INST_PAIR
+                && kind != INST_INDEX
+                && kind != INST_PLACE
             {
                 return false;
             }
@@ -2873,6 +2918,8 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_RAISE
                 && kind != INST_INDEX
+                && kind != INST_ARRAY_WRITE
+                && kind != INST_PAIR
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
