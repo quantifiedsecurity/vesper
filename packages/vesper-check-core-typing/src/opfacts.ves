@@ -27,6 +27,7 @@ use @vesper/check-data::types::{TyKind};
 use self::exprs::{Arm, Arg, Ck, Ex, Stmt, put, put_u64};
 use self::relations::{lit_of};
 use self::ints::{default_of};
+use self::callfacts::{CallRange, all_ranges, call_bounds};
 
 // Keep equal to exprs.ves.
 const NONE32: u32 = 4294967295;
@@ -154,6 +155,9 @@ pub struct OpFacts {
     // operation the last walk did not cover the same way.
     current: u32,
     stale: bool,
+    // Every function's result range (callfacts.ves), once computed.
+    ranges: ChunkSeq[CallRange],
+    ranges_ready: bool,
 }
 
 pub fn facts_new() -> OpFacts {
@@ -166,7 +170,9 @@ pub fn facts_new() -> OpFacts {
         partial: ChunkSeq::new[u64](),
         overflow: ChunkSeq::new[u64](),
         current: NONE32,
-        stale: false
+        stale: false,
+        ranges: ChunkSeq::new[CallRange](),
+        ranges_ready: false
     }
 }
 
@@ -277,6 +283,11 @@ pub fn op_fails(inout facts: OpFacts, start: u64, end: u64, partial: bool) -> bo
 // After a run that checked `body`: walks it, and returns whether the run
 // asked about operations before this walk (so it is checked again).
 pub fn finish_run(inout ck: Ck, body: u32, params: u32) -> bool {
+    if !ck.facts.ranges_ready {
+        let mut ranges = all_ranges(in ck);
+        swap(inout ranges, inout ck.facts.ranges);
+        ck.facts.ranges_ready = true;
+    }
     record_ops(inout ck, body, params);
     let stale = ck.facts.stale;
     ck.facts.stale = false;
@@ -318,7 +329,7 @@ fn copy_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
 
 // An integer value: sign and magnitude, or `big` (magnitude of at least
 // 2^64, sign only). Zero is never negative.
-copy struct V {
+pub copy struct V {
     neg: bool,
     mag: u64,
     big: bool,
@@ -331,14 +342,14 @@ copy struct OptV {
 }
 
 // Optional inclusive bounds.
-copy struct B {
+pub copy struct B {
     has: bool,
     lo: V,
     hi: V,
 }
 
 // An integer kind: `bits` is 0 for a type that is not an integer.
-copy struct K {
+pub copy struct K {
     bits: u32,
     signed: bool,
 }
@@ -389,15 +400,15 @@ struct Fw {
     next_mutation: u64,
 }
 
-fn v_small(neg: bool, mag: u64) -> V {
+pub fn v_small(neg: bool, mag: u64) -> V {
     V { neg: neg && mag != 0, mag: mag, big: false }
 }
 
-fn v_big(neg: bool) -> V {
+pub fn v_big(neg: bool) -> V {
     V { neg: neg, mag: 0, big: true }
 }
 
-fn v_zero() -> V {
+pub fn v_zero() -> V {
     v_small(false, 0)
 }
 
@@ -413,15 +424,15 @@ fn no_v() -> OptV {
     OptV { has: false, v: v_zero() }
 }
 
-fn no_bounds() -> B {
+pub fn no_bounds() -> B {
     B { has: false, lo: v_zero(), hi: v_zero() }
 }
 
-fn bounds(lo: V, hi: V) -> B {
+pub fn bounds(lo: V, hi: V) -> B {
     B { has: true, lo: lo, hi: hi }
 }
 
-fn v_eq(a: V, b: V) -> bool {
+pub fn v_eq(a: V, b: V) -> bool {
     !a.big && !b.big && a.neg == b.neg && a.mag == b.mag
 }
 
@@ -454,19 +465,19 @@ fn v_cmp(a: V, b: V) -> i64 {
     if above != a.neg { 1 } else { -1 }
 }
 
-fn v_lt(a: V, b: V) -> bool {
+pub fn v_lt(a: V, b: V) -> bool {
     v_cmp(a, b) < 0
 }
 
-fn v_le(a: V, b: V) -> bool {
+pub fn v_le(a: V, b: V) -> bool {
     v_cmp(a, b) <= 0
 }
 
-fn v_min(a: V, b: V) -> V {
+pub fn v_min(a: V, b: V) -> V {
     if v_le(a, b) { a } else { b }
 }
 
-fn v_max(a: V, b: V) -> V {
+pub fn v_max(a: V, b: V) -> V {
     if v_le(a, b) { b } else { a }
 }
 
@@ -517,7 +528,7 @@ fn v_mul(a: V, b: V) -> OptV {
 }
 
 // Truncating `a / b` (b nonzero, neither big).
-fn v_div(a: V, b: V) -> V {
+pub fn v_div(a: V, b: V) -> V {
     v_small(a.neg != b.neg, quotient(a.mag, b.mag))
 }
 
@@ -543,18 +554,18 @@ fn remainder(n: u64, d: u64) -> u64 {
 
 // `a + 1` and `a - 1`, kept at `a` where the domain ends (Rust's
 // `saturating_add`/`saturating_sub` at the `i128` ends).
-fn v_succ(a: V) -> V {
+pub fn v_succ(a: V) -> V {
     let s = v_add(a, v_one());
     if s.has { s.v } else { a }
 }
 
-fn v_pred(a: V) -> V {
+pub fn v_pred(a: V) -> V {
     let s = v_sub(a, v_one());
     if s.has { s.v } else { a }
 }
 
 // The value of an integer literal row: sign, low and high magnitude words.
-fn v_of_literal(neg: bool, mag: u64, hi: u64) -> V {
+pub fn v_of_literal(neg: bool, mag: u64, hi: u64) -> V {
     if hi != 0 {
         return v_big(neg);
     }
@@ -567,7 +578,7 @@ fn no_kind() -> K {
     K { bits: 0, signed: false }
 }
 
-fn kind_of_sym(in ck: Ck, sym: u32) -> K {
+pub fn kind_of_sym(in ck: Ck, sym: u32) -> K {
     let k = ck.ctx.world.k;
     if sym == k.u8_ {
         K { bits: 8, signed: false }
@@ -594,7 +605,7 @@ fn kind_of_sym(in ck: Ck, sym: u32) -> K {
     }
 }
 
-fn valid_ty(in ck: Ck, ty: u32) -> bool {
+pub fn valid_ty(in ck: Ck, ty: u32) -> bool {
     ty != NONE32 && w(ty) < ck.ctx.types.nodes.len()
 }
 
@@ -629,11 +640,11 @@ fn kind_of(in ck: Ck, id: u32) -> K {
     kind_of_ty(in ck, ty_of(in ck, id))
 }
 
-fn is_u128(k: K) -> bool {
+pub fn is_u128(k: K) -> bool {
     k.bits == WIDE_BITS && !k.signed
 }
 
-fn kind_min(k: K) -> V {
+pub fn kind_min(k: K) -> V {
     if !k.signed {
         return v_zero();
     }
@@ -643,7 +654,7 @@ fn kind_min(k: K) -> V {
     v_small(true, wrapping_shl_u64(1, wrapping_sub(k.bits, 1)))
 }
 
-fn kind_max(k: K) -> V {
+pub fn kind_max(k: K) -> V {
     if k.bits >= WIDE_BITS {
         return v_big(false);
     }
@@ -686,34 +697,34 @@ fn kid(in ck: Ck, ex: Ex, i: u64) -> u32 {
     u32_at(in ck.kids, add(w(ex.a), i))
 }
 
-fn stmt_at(in ck: Ck, i: u64) -> Stmt {
+pub fn stmt_at(in ck: Ck, i: u64) -> Stmt {
     match ck.stmts.try_get(i) {
         Option::Some(s) => s,
-        Option::None => Stmt { is_let: false, pat: 0, ty: 0, value: NONE32 },
+        Option::None => Stmt { is_let: false, mutable: false, pat: 0, ty: 0, value: NONE32 },
     }
 }
 
-fn arg_at(in ck: Ck, ex: Ex, i: u64) -> Arg {
+pub fn arg_at(in ck: Ck, ex: Ex, i: u64) -> Arg {
     match ck.args.try_get(add(w(ex.a), i)) {
         Option::Some(a) => a,
         Option::None => Arg { pass: 0, explicit: false, expr: NONE32 },
     }
 }
 
-fn arm_at(in ck: Ck, ex: Ex, i: u64) -> Arm {
+pub fn arm_at(in ck: Ck, ex: Ex, i: u64) -> Arm {
     match ck.arms.try_get(add(w(ex.a), i)) {
         Option::Some(a) => a,
         Option::None => Arm { pat: NONE32, body: NONE32 },
     }
 }
 
-fn spells(in ck: Ck, sym: u32, in text: Str) -> bool {
+pub fn spells(in ck: Ck, sym: u32, in text: Str) -> bool {
     ck.ctx.names.spells(sym, in text.as_bytes())
 }
 
 // The root of a place (`Place::from_expr`): a name, or a field path of
 // one. NONE32 for any other expression.
-fn place_root(in ck: Ck, id: u32) -> u32 {
+pub fn place_root(in ck: Ck, id: u32) -> u32 {
     let e = ck.ex(id);
     if e.kind == E_NAME {
         return e.x;
@@ -987,7 +998,7 @@ fn const_value(in ck: Ck, sym: u32) -> OptV {
 }
 
 // The `+`, `-` or `*` of a wrapping intrinsic name, or 0.
-fn wrapping_op(in ck: Ck, sym: u32) -> u32 {
+pub fn wrapping_op(in ck: Ck, sym: u32) -> u32 {
     if spells(in ck, sym, WRAPPING_ADD) {
         B_ADD
     } else if spells(in ck, sym, WRAPPING_SUB) {
@@ -1217,6 +1228,13 @@ fn integer_bounds(in ck: Ck, in fw: Fw, id: u32) -> B {
             if x.has && y.has && !x.lo.neg && v_lt(v_zero(), y.lo) {
                 return bounds(v_zero(), v_min(x.hi, v_pred(y.hi)));
             }
+        }
+    }
+    // A call of a function whose returns are bounded (callfacts.ves).
+    if e.kind == E_CALL {
+        let callee = ck.ex(e.x);
+        if callee.kind == E_NAME && lookup(in fw, callee.x) == NONE64 {
+            return call_bounds(in ck, callee);
         }
     }
     no_bounds()
@@ -1811,7 +1829,7 @@ fn push_kid(inout out: ChunkSeq[u32], id: u32) {
 }
 
 // Every child expression of a row.
-fn children(in ck: Ck, e: Ex, inout out: ChunkSeq[u32]) {
+pub fn children(in ck: Ck, e: Ex, inout out: ChunkSeq[u32]) {
     if e.kind == E_TUPLE || e.kind == E_STRUCT {
         for i in 0..w(e.n) {
             out.push(kid(in ck, e, i));
