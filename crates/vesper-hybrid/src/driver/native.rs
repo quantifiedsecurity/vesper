@@ -21,6 +21,12 @@ const NATIVE_PLAIN: u8 = 0;
 const NATIVE_NEEDS_VERIFY: u8 = 1;
 /// The verified code: the report record, then the code.
 const NATIVE_VERIFIED: u8 = 2;
+/// The @vesper/native-lib executable request (`native_exe_code` in
+/// modules/driver/src/native.ves, #1894): `NATIVE_EXE_MADE` with the
+/// request as the text, or `NATIVE_EXE_DECLINED`.
+const NATIVE_EXE_REQUEST: u8 = 3;
+const NATIVE_EXE_DECLINED: i64 = 0;
+const NATIVE_EXE_MADE: i64 = 1;
 
 impl Session {
     pub(super) fn native_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
@@ -151,6 +157,24 @@ impl Session {
                 !o.verifiers.is_empty()
                     || !vesper::native_verifiers::capability_verifiers(world).is_empty(),
             )),
+            // The CLIF text stays Rust's: @vesper/native-lib's has no
+            // `; <function>` headers.
+            NATIVE_EXE_REQUEST if clif => Ok(NATIVE_EXE_DECLINED),
+            NATIVE_EXE_REQUEST => {
+                match crate::vesper_hybrid::driver_exe_request(
+                    world,
+                    o.entry(),
+                    o.target(),
+                    o.optimize,
+                    o.slot(TARGET_FEATURES).is_some_and(|f| !f.is_empty()),
+                ) {
+                    Some(request) => {
+                        self.text = request;
+                        Ok(NATIVE_EXE_MADE)
+                    }
+                    None => Ok(NATIVE_EXE_DECLINED),
+                }
+            }
             NATIVE_PLAIN => {
                 let (bytes, text) =
                     native::object_with_options(world, o.entry(), o.target(), o.optimize)?;
