@@ -7,6 +7,7 @@
 // @vesper-std/process. Every other command, and arguments that are not
 // UTF-8, go back to the Rust CLI (`main_code` returns `delegate()`).
 //
+// @export vsys Cranelift direct rust=vesper_cranelift_sys
 // @export vsys StdFs
 // @export vsys StdProcess
 // @export vsys StdEnv
@@ -40,8 +41,9 @@ use @vesper/driver::{
     cmd_none, cmd_check, cmd_run, cmd_jit, cmd_build, cmd_emit, slot_input, slot_output,
     slot_format, slot_entry, slot_target, slot_linker, slot_codegen, slot_policy, slot_package, has,
     is, value_start, value_end, lib_mode, exclusive, package_checks, lib_job_checks, record,
-    record_format as driver_record_format, with_extension, windows_linker_flavor,
-    windows_link_args_nul
+    slot_target_features, slot_lib_name, slot_interface, slot_rust_binding, slot_rust_types,
+    lib_has_instances, lib_default_name, record_format as driver_record_format, with_extension,
+    windows_linker_flavor, windows_link_args_nul
 };
 use @vesper-std/env::{arg_count, arg_bytes, var_bytes, os, os_linux, os_macos, os_windows};
 use @vesper-std/process::{command_path, arg_bytes as proc_arg, spawn, wait, release, success};
@@ -83,6 +85,8 @@ use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
 use self::front::{FrontParse, parse_front, cst_text};
 use self::interface::{interface_json};
+// `build --lib` of a package in Vesper (#1893).
+use self::lib_build::{LIB_BUILT, LibOutputs, lib_build_package};
 // `vesper emit --format ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
 // The checked world the driver holds (#2024).
@@ -348,7 +352,8 @@ pub fn main_code()
         Ffi[StdEnv],
         Ffi[Blake3],
         Ffi[HybridDriver],
-        Ffi[HybridCommands]
+        Ffi[HybridCommands],
+        Ffi[Cranelift]
     ] {
     let args = match read_args() {
         Option::Some(a) => a,
@@ -514,7 +519,14 @@ const NO_INTERFACE_PACKAGE: Str = "interface export requires --package @org/name
 fn drive(
     inout s: Session,
     in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[HybridDriver], Ffi[HybridCommands]] {
+) -> i64 eff [
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Ffi[HybridDriver],
+    Ffi[HybridCommands],
+    Ffi[Cranelift]
+] {
     let c = o.command;
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -624,6 +636,9 @@ fn drive(
         if err.len() != 0 {
             return error(in err.as_slice());
         }
+        if package && lib_build_vesper(in o) {
+            return 0;
+        }
         return pass(inout s, step_lib_build());
     }
     if c == cmd_check() {
@@ -685,6 +700,106 @@ fn drive(
         return build(inout s, in o, in source.as_slice(), held);
     }
     emit(inout s, in o)
+}
+
+// `build --lib` of a package in Vesper (lib_build.ves), when the Rust
+// `LibBuild` pass would build it the same way: an explicit x86-64 or
+// AArch64 triple without extra CPU features, both optimizers on, no
+// `--instance`. True when the outputs were written and the summary
+// printed; false leaves the whole build to `LibBuild`.
+fn lib_build_vesper(
+    in o: Options
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
+    if !has(in o, slot_target()) || has(in o, slot_target_features()) {
+        return false;
+    }
+    if !o.optimize || !o.ast_optimize || o.split_optimize || lib_has_instances(in o) {
+        return false;
+    }
+    let triple = value(in o, slot_target());
+    if !starts_with(in triple.as_slice(), in LIB_TRIPLE_X86_64.as_bytes())
+        && !starts_with(in triple.as_slice(), in LIB_TRIPLE_AARCH64.as_bytes())
+    {
+        return false;
+    }
+    let input = value(in o, slot_input());
+    let library = if has(in o, slot_lib_name()) {
+        value(in o, slot_lib_name())
+    } else {
+        lib_default_name(in input.as_slice(), os() == os_windows())
+    };
+    if library.len() == 0 {
+        return false;
+    }
+    let output = value(in o, slot_output());
+    let out = LibOutputs {
+        object: value(in o, slot_output()),
+        has_interface: has(in o, slot_interface()),
+        interface: value(in o, slot_interface()),
+        has_binding: has(in o, slot_rust_binding()),
+        binding: value(in o, slot_rust_binding()),
+    };
+    let types = value(in o, slot_rust_types());
+    let built = lib_build_package(
+        in input.as_slice(),
+        in library.as_slice(),
+        in triple.as_slice(),
+        has(in o, slot_rust_types()),
+        in types.as_slice(),
+        in out
+    );
+    lib_build_stats(in library.as_slice(), built.declined);
+    if built.declined != LIB_BUILT {
+        return false;
+    }
+    if !o.json {
+        let line = fmt{
+            new;
+            write_str(in "built "),
+            write_bytes(in output.as_slice()),
+            write_str(in " ("),
+            write_u64(built.functions),
+            write_str(in " exported function(s), "),
+            write_bytes(in built.abi.as_slice()),
+            write_str(in ")\n")
+        };
+        print(stdout_stream(), in line.as_slice());
+    }
+    true
+}
+
+// The triple prefixes of the native targets (`native::isa_with_flags`).
+const LIB_TRIPLE_X86_64: Str = "x86_64-";
+const LIB_TRIPLE_AARCH64: Str = "aarch64-";
+// The hybrid's stats switch; with it set, the driver says on stderr
+// whether it built the library or why it left it to the Rust pass.
+const HYBRID_STATS: Str = "VESPER_HYBRID_STATS";
+
+// `vesper-hybrid: lib build <library> in Vesper` or `... left to Rust
+// (reason <n>)` on stderr at `VESPER_HYBRID_STATS`.
+fn lib_build_stats(in library: Slice[u8], declined: u64) eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+    match var_bytes(in HYBRID_STATS) {
+        Option::Some(_) => (),
+        Option::None => return,
+    }
+    let line = if declined == LIB_BUILT {
+        fmt{
+            new;
+            write_str(in "vesper-hybrid: lib build "),
+            write_bytes(in library),
+            write_str(in " in Vesper\n")
+        }
+    } else {
+        fmt{
+            new;
+            write_str(in "vesper-hybrid: lib build "),
+            write_bytes(in library),
+            write_str(in " left to Rust (reason "),
+            write_u64(declined),
+            write_str(in ")\n")
+        }
+    };
+    print(stderr_stream(), in line.as_slice());
 }
 
 // A front-end pass the driver ran itself (`front.ves`) left the session's

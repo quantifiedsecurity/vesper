@@ -1,0 +1,92 @@
+// `vesper build --lib` of a package in Vesper (hd_step `LibBuild`, #1893):
+// the Stage 2 port builder's pipeline (packages/vesper-port-builder). The
+// interface JSON and the Rust binding come from @vesper/export-build's
+// `export_files_dir`, @vesper/native-lib's request from its
+// `native_request` (over Stage 2's front end), and the object from
+// @vesper/native-lib. The driver (lib.ves) hands a build here only when
+// the Rust pass would build it the same way: a package, an explicit
+// triple without extra CPU features, optimized, no `--instance`. Every
+// decline leaves the whole build to the `LibBuild` pass, which also
+// reports any error, so nothing is written unless all three outputs were
+// made.
+use @vesper/export-build::{DECLINE_NONE, export_files_dir};
+use @vesper/export-build::native_request::{interface_summary, native_request};
+use @vesper/native-lib::{library_object_bytes};
+use @vesper-std/fs::{IoError, write_path};
+
+// Why the build was left to the `LibBuild` pass (`LibBuilt.declined`),
+// after @vesper/export-build's `DECLINE_*` reasons.
+pub const LIB_BUILT: u64 = 0;
+pub const LIB_NO_CALLS: u64 = 100;
+pub const LIB_NO_OBJECT: u64 = 101;
+pub const LIB_IO: u64 = 102;
+
+// A build's outcome: `LIB_BUILT` and the summary's exported function
+// count and ABI tag, or why it was declined (an export-build `DECLINE_*`
+// or a `LIB_*` reason).
+pub struct LibBuilt {
+    pub declined: u64,
+    pub functions: u64,
+    pub abi: ChunkSeq[u8],
+}
+
+fn declined(why: u64) -> LibBuilt {
+    LibBuilt { declined: why, functions: 0, abi: ChunkSeq::new[u8]() }
+}
+
+// The outputs that are written: the object at `object`, the interface
+// JSON when `has_interface`, the binding when `has_binding`.
+pub struct LibOutputs {
+    pub object: ChunkSeq[u8],
+    pub has_interface: bool,
+    pub interface: ChunkSeq[u8],
+    pub has_binding: bool,
+    pub binding: ChunkSeq[u8],
+}
+
+// Builds library `library` of the package at `root` for `triple` (with
+// `--rust-types` `types` when `has_types`) and writes `out`.
+pub fn lib_build_package(
+    in root: Slice[u8],
+    in library: Slice[u8],
+    in triple: Slice[u8],
+    has_types: bool,
+    in types: Slice[u8],
+    in out: LibOutputs
+) -> LibBuilt eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let files = export_files_dir(in root, in library, in triple, has_types, in types);
+    if files.declined != DECLINE_NONE {
+        return declined(widen_u64(files.declined));
+    }
+    let (made, req) = native_request(
+        in root,
+        in triple,
+        in files.native.as_slice(),
+        in files.wrappers.as_slice()
+    );
+    if !made {
+        return declined(LIB_NO_CALLS);
+    }
+    let (built, object) = library_object_bytes(in req.as_slice());
+    if !built {
+        return declined(LIB_NO_OBJECT);
+    }
+    let written = handle Fail[IoError] in {
+        write_path(in out.object.as_slice(), in object.as_slice());
+        if out.has_interface {
+            write_path(in out.interface.as_slice(), in files.interface.as_slice());
+        }
+        if out.has_binding {
+            write_path(in out.binding.as_slice(), in files.binding.as_slice());
+        }
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !written {
+        return declined(LIB_IO);
+    }
+    let (functions, abi) = interface_summary(in files.native.as_slice());
+    LibBuilt { declined: LIB_BUILT, functions: functions, abi: abi }
+}
