@@ -11,7 +11,9 @@ use @vesper/check-data::util::{n32, u32_at, w};
 use @vesper/check-data::world::{Generic, World, set_by_symbol};
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
-use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR, Pm, Pt};
+use @vesper/place-ir-lower::ast::{
+    Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR, Pm, Pt, hd_lit_tys
+};
 use @vesper-std/arena::{idx_from_raw};
 use self::collect::{CollectedProgram, ParamInfo, lower_effects, lower_ty, translate_sym};
 use self::float_math::{
@@ -30,6 +32,8 @@ const X_FIELD: u8 = 5;
 const X_INDEX: u8 = 6;
 const X_UNARY: u8 = 7;
 const X_BINARY: u8 = 8;
+// Where a `.eq` node's argument pass sits in its `x` (tables.ves).
+pub const SEQ_EQ_PASS_SHIFT: u32 = 56;
 const X_ASSIGN: u8 = 9;
 const X_BLOCK: u8 = 10;
 const X_CALL: u8 = 11;
@@ -560,12 +564,21 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     }
                     if n == 1 && lc.names.spells(n32(ce.b), in "eq".as_bytes()) {
                         let eop = widen_u64(lc.names.intern(in "==".as_bytes()));
-                        let rhs = match ast.args
+                        let (rhs, pass) = match ast.args
                             .get(idx_from_raw[ArgNode](list_at(in ast, e.c, 0)))
                         {
-                            Option::Some(ag) => lower_expr(inout lc, in ast, mod_idx, ag.expr),
-                            Option::None => 0,
+                            Option::Some(ag) => (
+                                lower_expr(inout lc, in ast, mod_idx, ag.expr),
+                                widen_u64(ag.pass)
+                            ),
+                            Option::None => (0, 0),
                         };
+                        // The `.eq` call's callee and argument pass stay on
+                        // the node, in `x` alone (callee + 1, the pass above
+                        // bit SEQ_EQ_PASS_SHIFT): other passes read `n` of
+                        // every node. Native lowering restores a sequence
+                        // receiver's call (`SeqOp::BytesEq`, tables.ves
+                        // `restore_seq_eq`).
                         let idx = lc.ir.exs.len();
                         lc.ir.exs.push(Ex {
                             kind: X_BINARY,
@@ -576,7 +589,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                             c: rhs,
                             n: 0,
                             m: 0,
-                            x: 0
+                            x: wrapping_add(callee, 1) | wrapping_shl_u64(pass, SEQ_EQ_PASS_SHIFT)
                         });
                         return idx;
                     }
@@ -847,7 +860,9 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         lc.ir.pool_count = wrapping_add(lc.ir.pool_count, 1);
         let empty_es = ChunkSeq::new[EffNode]();
         let empty_ea = ChunkSeq::new[u32]();
-        let empty_row = lc.types.mk_row(in empty_es, in empty_ea, 0);
+        // `Hd.outgoing` is a Row type; handler_rows.ves fills it in.
+        let empty_id = lc.types.mk_row(in empty_es, in empty_ea, 0);
+        let empty_row = lc.types.row_type(empty_id);
         let hidx = lc.ir.hds.len();
         lc.ir.hds.push(Hd {
             pool: pool,
@@ -862,6 +877,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             return_clause: ret,
             op_count: on,
             outgoing: empty_row,
+            lit_tys: hd_lit_tys(NONE32, NONE32),
             move_start: 0,
             move_count: 0
         });
