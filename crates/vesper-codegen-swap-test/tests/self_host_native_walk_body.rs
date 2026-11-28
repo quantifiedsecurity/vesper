@@ -5059,3 +5059,102 @@ fn vesper_struct_seq_drops_match() {
 /// `STRUCT_SEQ_DROPS`' functions emitted from Vesper on this test's
 /// thread, both settings, both comparisons of a JIT-running host.
 const MIN_STRUCT_SEQ_DROPS_EMITTED: u64 = 6;
+
+/// Reads `bounds_hoist` proves in bounds (#2653): a `try_get` of a slice
+/// kept as `Option` words and one of a `ChunkSeq` fused with its `match`
+/// (`Hoisted(TryGet)`), and a slice index (`Hoisted(Get)`), each with no
+/// bounds check on the optimize path.
+const HOISTED_READS: &str = "
+fn sum_bytes(in s: Slice[u8]) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= s.len() {
+            break;
+        }
+        let b = match s.try_get(i) {
+            Option::Some(x) => widen_u64(x),
+            Option::None => 0,
+        };
+        acc = wrapping_add(acc, b);
+        i = wrapping_add(i, 1);
+    }
+    acc
+}
+
+fn sum_words(in s: ChunkSeq[u64]) -> u64 {
+    let mut acc: u64 = 0;
+    for i in 0..s.len() {
+        match s.try_get(i) {
+            Option::Some(x) => {
+                acc = wrapping_add(acc, x);
+            },
+            Option::None => (),
+        }
+    }
+    acc
+}
+
+fn sum_index(in s: Slice[u32]) -> u64 eff [Fail[RuntimeError]] {
+    let mut acc: u64 = 0;
+    for i in 0..s.len() {
+        acc = wrapping_add(acc, widen_u64(s[i]));
+    }
+    acc
+}
+
+fn sum_index_or(in s: Slice[u32]) -> u64 {
+    handle Fail[RuntimeError] in {
+        sum_index(in s)
+    } with {
+        return value => value,
+        raise(error, resume) => 77,
+    }
+}
+
+fn main() -> i64 {
+    let mut q: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    q.push(6);
+    q.push(9);
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    s.push(3);
+    s.push(4);
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(5);
+    wrapping_i64(sum_bytes(in s.as_slice()) ^ sum_words(in w) ^ sum_index_or(in q.as_slice()))
+}
+";
+
+#[test]
+fn vesper_hoisted_reads_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HOISTED_READS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("hoisted_reads", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "hoisted_reads: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_HOISTED_READS_EMITTED / 2
+        } else {
+            MIN_HOISTED_READS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} hoisted-read functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `HOISTED_READS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host: the three
+/// readers.
+const MIN_HOISTED_READS_EMITTED: u64 = 12;

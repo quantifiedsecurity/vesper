@@ -246,6 +246,9 @@ const SEQ_CHUNK_TRY_GET: u64 = 43;
 // and payload words, as `SEQ_LAST`'s is.
 const SEQ_TRY_GET_WORDS: u64 = 44;
 const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
+// Added to a get or `try_get` form whose read `bounds_hoist` proved in
+// bounds (`Hoisted(..)`): the same access with no bounds check.
+const SEQ_HOISTED: u64 = 100;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -414,15 +417,18 @@ const FUSED_NONE: u64 = 1;
 const FUSED_ANY: u64 = 2;
 // The words of each fused read (`Gen::fused`): its value index, its
 // block, and its element's stride and lane once its `try_get` is planned.
-const FUSED_WORDS: u64 = 4;
+const FUSED_WORDS: u64 = 5;
 const FUSED_BLOCK: u64 = 1;
 const FUSED_STRIDE: u64 = 2;
 const FUSED_LANE: u64 = 3;
+// Whether the read is hoisted, so its `Some` is always taken.
+const FUSED_ALWAYS: u64 = 4;
 // `fused_try_gets`' words per read: its value id and its block.
 pub const FUSED_READ_WORDS: u64 = 2;
 // The names `fused_try_gets` matches: a checked `try_get`'s pool label
 // and `Option`'s variants.
 const TRY_GET_LABEL: Str = "TryGet";
+const HOISTED_TRY_GET_LABEL: Str = "Hoisted(TryGet)";
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
 
@@ -3466,6 +3472,23 @@ impl Gen {
         let slice = node.kind == TyKind::Named && node.n == 1 && node.name == k.slice;
         let chunk = node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq;
         let ops_s = self.ops;
+        // A read `bounds_hoist` proved in bounds (`Hoisted(TryGet)`,
+        // `Hoisted(Get)`): its access's form plus `SEQ_HOISTED`, with no
+        // bounds check (#2653).
+        let hoisted = label == ops_s.seq_hoisted_try_get || label == ops_s.seq_hoisted_get;
+        let label = if label == ops_s.seq_hoisted_try_get {
+            ops_s.seq_try_get
+        } else if label != ops_s.seq_hoisted_get {
+            label
+        } else if chunk {
+            ops_s.seq_get
+        } else {
+            ops_s.seq_slice_get
+        };
+        let unchecked = if hoisted { SEQ_HOISTED } else { 0 };
+        if hoisted && (n != 2 || !(slice || chunk)) {
+            return false;
+        }
         // A `try_get` fused with its block's `match`: the bounds check and
         // the element address (`seq_fused_try_get`), its stride and lane
         // kept for the arms' binds.
@@ -3480,13 +3503,15 @@ impl Gen {
             }
             set(inout self.fused, add(fused, FUSED_STRIDE), stride);
             set(inout self.fused, add(fused, FUSED_LANE), lane);
-            extra.push(
+            set(inout self.fused, add(fused, FUSED_ALWAYS), if hoisted { 1 } else { 0 });
+            extra.push(add(
+                unchecked,
                 if chunk {
                     SEQ_FUSED_CHUNK_TRY_GET
                 } else {
                     SEQ_FUSED_TRY_GET
                 }
-            );
+            ));
             extra.push(stride);
             return true;
         }
@@ -3495,11 +3520,14 @@ impl Gen {
             return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_LAST, inout extra);
         }
         if (slice || chunk) && n == 2 && label == ops_s.seq_try_get && kept != 0 {
-            let form = if chunk {
-                SEQ_CHUNK_TRY_GET_WORDS
-            } else {
-                SEQ_TRY_GET_WORDS
-            };
+            let form = add(
+                unchecked,
+                if chunk {
+                    SEQ_CHUNK_TRY_GET_WORDS
+                } else {
+                    SEQ_TRY_GET_WORDS
+                }
+            );
             return self.body_seq_option(in h, i, dest, kept, receiver, form, inout extra);
         }
         if kept != 0 {
@@ -3618,9 +3646,12 @@ impl Gen {
             if stride == 0 {
                 return false;
             }
-            extra.push(if chunk { SEQ_CHUNK_GET } else { SEQ_GET });
+            extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
             extra.push(stride);
             extra.push(lane);
+            if hoisted {
+                return true;
+            }
             return self.body_raise(
                 in h,
                 ops_s.runtime_error,
@@ -3637,13 +3668,14 @@ impl Gen {
             if stride == 0 {
                 return false;
             }
-            extra.push(
+            extra.push(add(
+                unchecked,
                 if chunk {
                     SEQ_CHUNK_TRY_GET
                 } else {
                     SEQ_TRY_GET
                 }
-            );
+            ));
             extra.push(stride);
             extra.push(lane);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
@@ -4350,7 +4382,9 @@ impl Gen {
                 none = true;
             }
             emitted = inc(emitted);
-            if outcome == FUSED_ANY || (some && none) {
+            // A hoisted read is `Some`: its first `Some` arm is taken.
+            let always = outcome == FUSED_SOME && self.body_fused_always(v);
+            if outcome == FUSED_ANY || (some && none) || always {
                 arms_words.push(MATCH_JUMP);
                 arms_words.push(0);
                 arms_words.push(target);
@@ -4821,9 +4855,16 @@ impl Gen {
                 self.fused.push(u64_at(in reads, inc(k)));
                 self.fused.push(0);
                 self.fused.push(0);
+                self.fused.push(0);
             }
             k = add(k, FUSED_READ_WORDS);
         }
+    }
+
+    // Whether value index `v`'s fused read is hoisted (`FUSED_ALWAYS`).
+    fn body_fused_always(in self, v: u64) -> bool {
+        let at = self.body_fused_at(v);
+        at != NONE64 && u64_at(in self.fused, add(at, FUSED_ALWAYS)) != 0
     }
 
     // The position in `self.fused` of value index `v`'s fused read, or
@@ -5134,6 +5175,7 @@ pub fn fused_try_gets(inout names: Names, in program: Program, fi: u64) -> Chunk
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let f = program.function(fi);
     let try_get = names.intern(in TRY_GET_LABEL.as_bytes());
+    let hoisted_try_get = names.intern(in HOISTED_TRY_GET_LABEL.as_bytes());
     let some = names.intern(in SOME_NAME.as_bytes());
     let none = names.intern(in NONE_NAME.as_bytes());
     for bi in 0..f.bc {
@@ -5147,7 +5189,8 @@ pub fn fused_try_gets(inout names: Names, in program: Program, fi: u64) -> Chunk
             let i = program.inst(add(row.i0, ii));
             if widen_u64(i.dest) == v && i.op == Op::Seq {
                 let pool = program.pool_row(program.op(i.a));
-                read = pool.kind == PoolKind::Seq && pool.label == try_get;
+                read = pool.kind == PoolKind::Seq
+                    && (pool.label == try_get || pool.label == hoisted_try_get);
             }
         }
         if !read {
