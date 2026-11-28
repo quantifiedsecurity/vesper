@@ -3128,12 +3128,13 @@ fn ffi_abi(target: &str) -> &'static str {
 /// Builds `entry` of a foreign program with its call plan in place.
 fn build_ffi(
     checked: &vesper::ffi_lowering::ForeignChecked,
+    entry: &str,
     target: &'static str,
     optimize: bool,
 ) -> Result<Build, String> {
     checked
         .with_lowering(Some(target), |w| {
-            vesper::native::object_with_options(w, "main", Some(target), optimize)
+            vesper::native::object_with_options(w, entry, Some(target), optimize)
         })
         .map(|(object, clif)| Build {
             clif: split_clif(&clif),
@@ -3163,12 +3164,26 @@ fn foreign_bodies(vsys: &str, source: &str, label: &str) -> (Diff, u64) {
             e.diagnostics
         )
     });
+    checked_bodies(&checked, "main", label)
+}
+
+/// Builds `checked` from `entry` with and without the body hook at both
+/// optimizer settings: the differences and the bodies that came from
+/// Vesper.
+fn checked_bodies(
+    checked: &vesper::ffi_lowering::ForeignChecked,
+    entry: &str,
+    label: &str,
+) -> (Diff, u64) {
+    vesper();
+    let target = target().unwrap_or("x86_64-unknown-linux-gnu");
     let mut total = Diff::default();
     let before = EMITTED.load(Ordering::Relaxed);
     for optimize in [true, false] {
         PLAN.with(|p| *p.borrow_mut() = None);
-        let rust = build_ffi(&checked, target, optimize);
-        let hooked = codegen_swap::with_hooks(hooks(), || build_ffi(&checked, target, optimize));
+        let rust = build_ffi(checked, entry, target, optimize);
+        let hooked =
+            codegen_swap::with_hooks(hooks(), || build_ffi(checked, entry, target, optimize));
         let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
         let mut d = Diff {
             worlds: 1,
@@ -4109,3 +4124,30 @@ fn vesper_unit_arms_and_nested_enums_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// The sample std driver (crates/vesper-std-driver, #1125) over
+/// @vesper-std/fs, process and env, built from `run` (#2751).
+#[test]
+fn vesper_bodies_of_the_std_driver_match() {
+    big_stack(|| {
+        vesper();
+        let checked = vesper_codegen_swap_test::foreign_package(
+            &check_harness::repo(),
+            "crates/vesper-std-driver/vesper",
+        );
+        let (total, emitted) = checked_bodies(&checked, "run", "stddriver");
+        eprintln!(
+            "std driver bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_STD_DRIVER_BODIES,
+            "only {emitted} std driver bodies came from Vesper (expected >= {MIN_STD_DRIVER_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The std driver's bodies emitted from Vesper, both settings (of 368).
+const MIN_STD_DRIVER_BODIES: u64 = 174;
