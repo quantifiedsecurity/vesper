@@ -105,6 +105,16 @@ const WORD_BYTES: u64 = 8;
 // @vesper/native-lib. The status word, then the input's bytes when it is
 // `Status::Ok`.
 pub fn library_walk_calls_input(in input: Slice[u8], optimize: bool) -> (u64, ChunkSeq[u8]) {
+    let (status, out, rest) = library_walk_calls_input_rest(in input, optimize);
+    (status, out)
+}
+
+// `library_walk_calls_input`, with where what follows the input's calls
+// section starts (the foreign-call facts, #2751).
+pub fn library_walk_calls_input_rest(
+    in input: Slice[u8],
+    optimize: bool
+) -> (u64, ChunkSeq[u8], u64) {
     // Stage 2's self-built heap frees nothing by itself, and each pass
     // leaves its temporaries behind: a big library's pipeline outgrew the
     // 4 GiB memory (#2735). Between passes the state is written into a
@@ -127,23 +137,24 @@ pub fn library_walk_calls_input(in input: Slice[u8], optimize: bool) -> (u64, Ch
     let mut c = read_ctx(inout r, in input);
     let mut p = read_program(inout r, in input, in c);
     let mut calls = read_calls(inout r, in input, in c);
+    let rest = r.pos;
     // A `Box` world runs the whole pipeline as it is: its drops come
     // between token threading and hoisting, and are not compacted.
     if c.world.box_active {
         let status = run(inout c, inout p, in calls, Stage::Hoist, optimize);
         if status != Status::Ok {
-            return (status, ChunkSeq::new[u8]());
+            return (status, ChunkSeq::new[u8](), rest);
         }
-        return (Status::Ok, calls_input_bytes(in c, in p, in calls));
+        return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
     }
     let status = run_optimize(inout c, inout p, in calls, Stage::Hoist, optimize);
     if status != Status::Ok {
-        return (status, ChunkSeq::new[u8]());
+        return (status, ChunkSeq::new[u8](), rest);
     }
     let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
     let status = run_inline(inout c, inout p, in calls, Stage::Hoist, optimize);
     if status != Status::Ok {
-        return (status, ChunkSeq::new[u8]());
+        return (status, ChunkSeq::new[u8](), rest);
     }
     let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
     // Token threading and bounds hoisting go function by function, with
@@ -184,7 +195,7 @@ pub fn library_walk_calls_input(in input: Slice[u8], optimize: bool) -> (u64, Ch
             }
         }
     }
-    (Status::Ok, calls_input_bytes(in c, in p, in calls))
+    (Status::Ok, calls_input_bytes(in c, in p, in calls), rest)
 }
 
 // The calls input of `c`, `p` and `calls`: check-data's names, types and
