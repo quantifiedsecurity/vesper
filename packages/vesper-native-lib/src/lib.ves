@@ -70,8 +70,8 @@ use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input_rest};
 use self::declare::{
-    Declared, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable, declare_library,
-    declared_new, exports_new
+    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
+    declare_library, declared_new, exports_new
 };
 use self::generic::{NO_INSTANCE_PLAN, instance_plans};
 
@@ -133,6 +133,9 @@ const TOKEN_PAIR_WORDS: u64 = 2;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
 const NO_BODY_PLAN: Str = "no body plan for a definition: ";
+// An executable's error ends with `<refused> of <count> definitions refused`.
+const REFUSED_OF: Str = " of ";
+const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
 const RESULT_HOMES: Str = "a definition builds its result in place, which needs result homes: ";
@@ -898,12 +901,32 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
     let plans = plans_of(in walk.as_slice(), in calls[from..calls.len()], in d, executable);
     let count = d.ids.len();
     let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), count);
+    // A library stops at its first refused definition. An executable
+    // goes on through the rest, so its error also says how many the body
+    // hook still refuses (the Rust-free vesper's meter, #2831).
+    let mut first_err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut refused: u64 = 0;
     for index in 0..count {
         let err = define_one(inout m, index, locations, in d, in plans, in callees);
         if err.len() != 0 {
-            module_free(m);
-            return failure(in err.as_slice());
+            if !executable {
+                module_free(m);
+                return failure(in err.as_slice());
+            }
+            if refused == 0 {
+                first_err = err;
+            }
+            refused = wrapping_add(refused, 1);
         }
+    }
+    if refused != 0 {
+        module_free(m);
+        first_err.push(NEWLINE);
+        push_dec(inout first_err, refused);
+        first_err.extend(in REFUSED_OF.as_bytes());
+        push_dec(inout first_err, count);
+        first_err.extend(in REFUSED_TAIL.as_bytes());
+        return failure(in first_err.as_slice());
     }
     if !executable {
         // `compile_exports` after the walk: the 128-bit export entries, then

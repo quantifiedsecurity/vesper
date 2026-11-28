@@ -1,0 +1,72 @@
+// @vesper/cli: the `vesper` command line with no Rust in it (Stage 2
+// retirement slice 4g, #2831). Stage 2 builds this package into a native
+// executable through @vesper/exe-builder, and the host links it against
+// the C library alone (`cc <object> -o vesper -lm`).
+//
+// It answers what runs in Vesper without the Rust CLI around it: no
+// arguments and `--help` print the help, and `--version` the banner, byte
+// for byte as `vesper` does (@vesper/driver::cli). Every command says it
+// is not here yet and exits with 1. The commands whose engines are already
+// Vesper join as Stage 2 builds them natively: `fmt` (@vesper/fmt, waiting
+// on sequence and string bodies in the native walk), then `run`, `emit ir`,
+// `ebpf check`, the verified build and the `lsp` loop.
+use @vesper/driver::{eq};
+use @vesper/driver::cli::{cli_help, version_banner};
+use @vesper-std/env::{arg_bytes, arg_count, os_name};
+use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
+
+// Exit statuses: Rust's for a failed command, and for a panicking `main`
+// (a failed print, as `print!` panics).
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const EXIT_PANIC: u64 = 101;
+
+// The command, after the program name.
+const ARG_COMMAND: u64 = 1;
+const NOT_YET: Str = ": not yet in the Rust-free vesper (#2831)\n";
+const ERROR_PREFIX: Str = "vesper: ";
+
+fn arg(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(i) {
+        Option::Some(a) => a,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// `vesper: <command>: not yet ...` on stderr.
+fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    line.extend(in command);
+    line.extend(in NOT_YET.as_bytes());
+    write_stderr(in line.as_slice());
+    EXIT_FAILED
+}
+
+fn route() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    if arg_count() <= ARG_COMMAND {
+        write_stdout(in cli_help().as_bytes());
+        return EXIT_OK;
+    }
+    let command = arg(ARG_COMMAND);
+    let name = command.as_slice();
+    if eq(in name, in "--help") || eq(in name, in "-h") {
+        write_stdout(in cli_help().as_bytes());
+        return EXIT_OK;
+    }
+    if eq(in name, in "--version") || eq(in name, in "-V") {
+        let banner = version_banner(in arch_name(), in os_name());
+        write_stdout(in banner.as_slice());
+        return EXIT_OK;
+    }
+    not_yet(in name)
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        route()
+    } with {
+        return v => v,
+        raise(_e, _) => EXIT_PANIC,
+    }
+}
