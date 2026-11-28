@@ -1,0 +1,499 @@
+// `cranelift_frontend::ssa::SSABuilder` (0.125): the SSA construction of
+// Braun et al. that `use_var`, `def_var` and `seal_block` run, ported step
+// for step so it makes the same block parameters, aliases and zeros in the
+// same order, and so the same entity numbers.
+
+use self::func::{Cat, Func, InstData, NONE, n32, u32_at, w};
+use self::types::{TY_F32, TY_F64, TY_I128, TY_I64, VECTOR_BYTES, is_int_lane, is_vector, lane};
+
+const EMPTY_KEY: u64 = 18446744073709551615;
+const FIRST_TABLE: u64 = 64;
+// Grow the table past this load, in percent.
+const MAX_LOAD_PERCENT: u64 = 50;
+const PERCENT: u64 = 100;
+const HASH_MULTIPLIER: u64 = 11400714819323198485;
+const HASH_SHIFT: u32 = 32;
+
+// The pending calls of the state machine (`Call`).
+const CALL_USE_VAR: u32 = 0;
+const CALL_FINISH: u32 = 1;
+
+// A list in one of the pools: pool[l0..l0+ln].
+pub copy struct List {
+    l0: u32,
+    ln: u32,
+}
+
+pub struct Ssa {
+    keys: ChunkSeq[u64],
+    defs: ChunkSeq[u32],
+    used: u64,
+    preds: ChunkSeq[List],
+    pred_pool: ChunkSeq[u32],
+    undef: ChunkSeq[List],
+    undef_pool: ChunkSeq[u32],
+    sealed: ChunkSeq[bool],
+    single: ChunkSeq[u32],
+    stamp: ChunkSeq[u32],
+    generation: u32,
+    call_kind: ChunkSeq[u32],
+    call_a: ChunkSeq[u32],
+    call_b: ChunkSeq[u32],
+    results: ChunkSeq[u32],
+    // `SideEffects::instructions_added_to_blocks`.
+    added: ChunkSeq[u32],
+}
+
+pub fn new_ssa() -> Ssa {
+    let mut keys = ChunkSeq::with_capacity[u64](FIRST_TABLE);
+    let mut defs = ChunkSeq::with_capacity[u32](FIRST_TABLE);
+    for k in 0..FIRST_TABLE {
+        keys.push(EMPTY_KEY);
+        defs.push(NONE);
+    }
+    Ssa {
+        keys: keys,
+        defs: defs,
+        used: 0,
+        preds: ChunkSeq::new[List](),
+        pred_pool: ChunkSeq::new[u32](),
+        undef: ChunkSeq::new[List](),
+        undef_pool: ChunkSeq::new[u32](),
+        sealed: ChunkSeq::new[bool](),
+        single: ChunkSeq::new[u32](),
+        stamp: ChunkSeq::new[u32](),
+        generation: 0,
+        call_kind: ChunkSeq::new[u32](),
+        call_a: ChunkSeq::new[u32](),
+        call_b: ChunkSeq::new[u32](),
+        results: ChunkSeq::new[u32](),
+        added: ChunkSeq::new[u32]()
+    }
+}
+
+fn key(var: u32, block: u32) -> u64 {
+    wrapping_shl_u64(w(var), HASH_SHIFT) | w(block)
+}
+
+fn slot_of(k: u64, size: u64) -> u64 {
+    wrapping_shr_u64(wrapping_mul(k, HASH_MULTIPLIER), HASH_SHIFT) & wrapping_sub(size, 1)
+}
+
+// Append `x` to list `l` of `pool`, moving the list to the end when it is
+// not there already.
+fn list_push(inout pool: ChunkSeq[u32], l: List, x: u32) -> List {
+    let mut row = l;
+    let end = wrapping_add(w(row.l0), w(row.ln));
+    if row.ln == 0 {
+        row.l0 = n32(pool.len());
+    } else if end != pool.len() {
+        let l0 = pool.len();
+        for k in 0..w(row.ln) {
+            let p = u32_at(in pool, wrapping_add(w(row.l0), k));
+            pool.push(p);
+        }
+        row.l0 = n32(l0);
+    }
+    pool.push(x);
+    row.ln = wrapping_add(row.ln, 1);
+    row
+}
+
+fn no_list() -> List {
+    List { l0: 0, ln: 0 }
+}
+
+impl Ssa {
+    // ----- the (variable, block) table ----------------------------------------
+
+    pub fn get_def(in self, var: u32, block: u32) -> u32 {
+        let k = key(var, block);
+        let size = self.keys.len();
+        let mut s = slot_of(k, size);
+        for _ in 0..size {
+            let at = self.keys.try_get(s).unwrap_or(EMPTY_KEY);
+            if at == EMPTY_KEY {
+                return NONE;
+            }
+            if at == k {
+                return self.defs.try_get(s).unwrap_or(NONE);
+            }
+            s = wrapping_add(s, 1) & wrapping_sub(size, 1);
+        }
+        NONE
+    }
+
+    fn grow(inout self) {
+        let size = wrapping_mul(self.keys.len(), 2);
+        let mut keys = ChunkSeq::with_capacity[u64](size);
+        let mut defs = ChunkSeq::with_capacity[u32](size);
+        for k in 0..size {
+            keys.push(EMPTY_KEY);
+            defs.push(NONE);
+        }
+        for s in 0..self.keys.len() {
+            let k = self.keys.try_get(s).unwrap_or(EMPTY_KEY);
+            if k != EMPTY_KEY {
+                let mut t = slot_of(k, size);
+                loop {
+                    if keys.try_get(t).unwrap_or(EMPTY_KEY) == EMPTY_KEY {
+                        break;
+                    }
+                    t = wrapping_add(t, 1) & wrapping_sub(size, 1);
+                }
+                let ok = keys.try_set(t, k);
+                let ok2 = defs.try_set(t, self.defs.try_get(s).unwrap_or(NONE));
+            }
+        }
+        self.keys = keys;
+        self.defs = defs;
+    }
+
+    pub fn def_var(inout self, var: u32, val: u32, block: u32) {
+        if wrapping_mul(wrapping_add(self.used, 1), PERCENT)
+            > wrapping_mul(self.keys.len(), MAX_LOAD_PERCENT)
+        {
+            self.grow();
+        }
+        let k = key(var, block);
+        let size = self.keys.len();
+        let mut s = slot_of(k, size);
+        loop {
+            let at = self.keys.try_get(s).unwrap_or(EMPTY_KEY);
+            if at == k {
+                let ok = self.defs.try_set(s, val);
+                return;
+            }
+            if at == EMPTY_KEY {
+                let ok = self.keys.try_set(s, k);
+                let ok2 = self.defs.try_set(s, val);
+                self.used = wrapping_add(self.used, 1);
+                return;
+            }
+            s = wrapping_add(s, 1) & wrapping_sub(size, 1);
+        }
+    }
+
+    // ----- blocks -------------------------------------------------------------
+
+    // `declare_block`: the per-block rows reach `block`.
+    pub fn declare_block(inout self, block: u32) {
+        loop {
+            if self.preds.len() > w(block) {
+                break;
+            }
+            self.preds.push(no_list());
+            self.undef.push(no_list());
+            self.sealed.push(false);
+            self.single.push(NONE);
+            self.stamp.push(0);
+        }
+    }
+
+    pub fn nblocks(in self) -> u64 {
+        self.preds.len()
+    }
+
+    pub fn is_sealed(in self, block: u32) -> bool {
+        self.sealed.try_get(w(block)).unwrap_or(false)
+    }
+
+    pub fn npreds(in self, block: u32) -> u32 {
+        self.preds.try_get(w(block)).unwrap_or(no_list()).ln
+    }
+
+    pub fn pred(in self, block: u32, k: u32) -> u32 {
+        let l = self.preds.try_get(w(block)).unwrap_or(no_list());
+        u32_at(in self.pred_pool, wrapping_add(w(l.l0), w(k)))
+    }
+
+    pub fn has_any_predecessors(in self, block: u32) -> bool {
+        self.npreds(block) != 0
+    }
+
+    pub fn declare_block_predecessor(inout self, block: u32, inst: u32) {
+        self.declare_block(block);
+        let l = self.preds.try_get(w(block)).unwrap_or(no_list());
+        let next = list_push(inout self.pred_pool, l, inst);
+        let ok = self.preds.try_set(w(block), next);
+    }
+
+    // ----- use_var ------------------------------------------------------------
+
+    pub fn use_var(inout self, inout f: Func, var: u32, ty: u32, block: u32) -> u32 {
+        self.use_var_nonlocal(inout f, var, ty, block);
+        self.run_state_machine(inout f, var, ty)
+    }
+
+    fn use_var_nonlocal(inout self, inout f: Func, var: u32, ty: u32, block0: u32) {
+        let here = self.get_def(var, block0);
+        if here != NONE {
+            self.results.push(here);
+            return;
+        }
+        let (val, from) = self.find_var(inout f, var, ty, block0);
+        let mut block = block0;
+        loop {
+            if block == from {
+                break;
+            }
+            self.def_var(var, val, block);
+            block = self.single.try_get(w(block)).unwrap_or(NONE);
+            if block == NONE {
+                break;
+            }
+        }
+    }
+
+    fn find_var(inout self, inout f: Func, var: u32, ty: u32, block0: u32) -> (u32, u32) {
+        self.generation = wrapping_add(self.generation, 1);
+        let mut block = block0;
+        loop {
+            let pred = self.single.try_get(w(block)).unwrap_or(NONE);
+            if pred == NONE {
+                break;
+            }
+            if self.stamp.try_get(w(block)).unwrap_or(0) == self.generation {
+                break;
+            }
+            let ok = self.stamp.try_set(w(block), self.generation);
+            block = pred;
+            let val = self.get_def(var, block);
+            if val != NONE {
+                self.results.push(val);
+                return (val, block);
+            }
+        }
+        let val = f.append_param(block, ty);
+        self.def_var(var, val, block);
+        if self.is_sealed(block) {
+            self.begin_predecessors_lookup(val, block);
+        } else {
+            let l = self.undef.try_get(w(block)).unwrap_or(no_list());
+            let next = list_push(inout self.undef_pool, l, var);
+            let ok = self.undef.try_set(w(block), next);
+            self.results.push(val);
+        }
+        (val, block)
+    }
+
+    // ----- sealing ------------------------------------------------------------
+
+    pub fn seal_block(inout self, inout f: Func, block: u32) {
+        self.seal_one_block(inout f, block);
+    }
+
+    pub fn seal_all_blocks(inout self, inout f: Func) {
+        for b in 0..self.preds.len() {
+            self.seal_one_block(inout f, n32(b));
+        }
+    }
+
+    fn seal_one_block(inout self, inout f: Func, block: u32) {
+        if self.is_sealed(block) {
+            return;
+        }
+        let ok = self.sealed.try_set(w(block), true);
+        let undef = self.undef.try_get(w(block)).unwrap_or(no_list());
+        let ssa_params = undef.ln;
+        if self.npreds(block) == 1 {
+            let pred = f.inst_block(self.pred(block, 0));
+            let ok2 = self.single.try_set(w(block), pred);
+        }
+        for idx in 0..w(ssa_params) {
+            let var = u32_at(in self.undef_pool, wrapping_add(w(undef.l0), idx));
+            let np = f.nparams(block);
+            let val = f.param(block, wrapping_sub(np, wrapping_sub(ssa_params, n32(idx))));
+            self.begin_predecessors_lookup(val, block);
+            let ty = f.value_type(val);
+            let v = self.run_state_machine(inout f, var, ty);
+        }
+        let ok3 = self.undef.try_set(w(block), no_list());
+    }
+
+    fn push_call(inout self, kind: u32, a: u32, b: u32) {
+        self.call_kind.push(kind);
+        self.call_a.push(a);
+        self.call_b.push(b);
+    }
+
+    fn begin_predecessors_lookup(inout self, sentinel: u32, dest: u32) {
+        self.push_call(CALL_FINISH, sentinel, dest);
+        let n = self.npreds(dest);
+        for k in 0..w(n) {
+            let p = self.pred(dest, n32(wrapping_sub(wrapping_sub(w(n), 1), k)));
+            self.push_call(CALL_USE_VAR, p, 0);
+        }
+    }
+
+    fn finish_predecessors_lookup(inout self, inout f: Func, sentinel: u32, dest: u32) -> u32 {
+        let n = w(self.npreds(dest));
+        let start = wrapping_sub(self.results.len(), n);
+        // The predecessors' values, then drop them from the stack.
+        let mut vals = ChunkSeq::with_capacity[u32](n);
+        for k in 0..n {
+            vals.push(u32_at(in self.results, wrapping_add(start, k)));
+        }
+        for k in 0..n {
+            let x = self.results.pop();
+        }
+        let mut pred_val = NONE;
+        let mut same = true;
+        let mut any = false;
+        for k in 0..n {
+            let v = f.resolve(u32_at(in vals, k));
+            if v != sentinel {
+                if !any {
+                    any = true;
+                    pred_val = v;
+                } else if v != pred_val {
+                    same = false;
+                }
+            }
+        }
+        if !any {
+            if !f.is_inserted(dest) {
+                f.append_block(dest);
+            }
+            self.added.push(dest);
+            pred_val = emit_zero(inout f, f.value_type(sentinel), dest);
+            same = true;
+        }
+        if same {
+            f.remove_param(sentinel);
+            f.change_to_alias(sentinel, pred_val);
+            return pred_val;
+        }
+        for k in 0..n {
+            let branch = self.pred(dest, n32(k));
+            let v = u32_at(in vals, k);
+            let nd = f.ndests(branch);
+            for d in 0..w(nd) {
+                let id = f.dest_id(branch, n32(d));
+                if f.dest(id).block == dest {
+                    f.append_dest_arg(id, v);
+                }
+            }
+        }
+        sentinel
+    }
+
+    fn run_state_machine(inout self, inout f: Func, var: u32, ty: u32) -> u32 {
+        loop {
+            let n = self.call_kind.len();
+            if n == 0 {
+                break;
+            }
+            let last = wrapping_sub(n, 1);
+            let kind = u32_at(in self.call_kind, last);
+            let a = u32_at(in self.call_a, last);
+            let b = u32_at(in self.call_b, last);
+            let x = self.call_kind.pop();
+            let y = self.call_a.pop();
+            let z = self.call_b.pop();
+            if kind == CALL_USE_VAR {
+                let block = f.inst_block(a);
+                self.use_var_nonlocal(inout f, var, ty, block);
+            } else {
+                let val = self.finish_predecessors_lookup(inout f, a, b);
+                self.results.push(val);
+            }
+        }
+        let n = self.results.len();
+        let v = u32_at(in self.results, wrapping_sub(n, 1));
+        let x = self.results.pop();
+        v
+    }
+}
+
+fn row(cat: u32, op: u32, ty: u32, imm: u64) -> InstData {
+    InstData {
+        cat: cat,
+        op: op,
+        ty: ty,
+        imm: imm,
+        offset: 0,
+        flags: 0,
+        ent: NONE,
+        a0: 0,
+        an: 0,
+        r0: 0,
+        rn: 0,
+        d0: 0,
+        dn: 0,
+        block: NONE,
+        prev: NONE,
+        next: NONE,
+        srcloc: NONE
+    }
+}
+
+// `emit_zero`. The instructions go in front of the block's first one, each
+// after the one before, as the cursor leaves them.
+pub fn emit_zero(inout f: Func, ty: u32, block: u32) -> u32 {
+    // The instruction the zero goes in front of: fixed before the first
+    // insertion, so a second instruction follows the first.
+    let before = f.first_inst(block);
+    if ty == TY_I128 {
+        let z = place(inout f, block, before, row(Cat::Iconst, 0, TY_I64, 0), TY_I64);
+        let mut ext = row(Cat::Convert, CONVERT_UEXTEND, TY_I128, 0);
+        let za = single(z);
+        ext.a0 = f.push_args(in za.as_slice());
+        ext.an = 1;
+        return place(inout f, block, before, ext, TY_I128);
+    }
+    if !is_vector(ty) && is_int_lane(ty) {
+        return place(inout f, block, before, row(Cat::Iconst, 0, ty, 0), ty);
+    }
+    if ty == TY_F32 {
+        return place(inout f, block, before, row(Cat::F32const, 0, TY_F32, 0), TY_F32);
+    }
+    if ty == TY_F64 {
+        return place(inout f, block, before, row(Cat::F64const, 0, TY_F64, 0), TY_F64);
+    }
+    let l = lane(ty);
+    if is_int_lane(l) {
+        let mut zeros = ChunkSeq::new[u8]();
+        for k in 0..VECTOR_BYTES {
+            zeros.push(0);
+        }
+        let c = f.insert_constant(in zeros.as_slice());
+        let mut v = row(Cat::Vconst, 0, ty, 0);
+        v.ent = c;
+        return place(inout f, block, before, v, ty);
+    }
+    let cat = if l == TY_F32 {
+        Cat::F32const
+    } else {
+        Cat::F64const
+    };
+    let scalar = place(inout f, block, before, row(cat, 0, l, 0), l);
+    let mut s = row(Cat::Convert, CONVERT_SPLAT, ty, 0);
+    let sa = single(scalar);
+    s.a0 = f.push_args(in sa.as_slice());
+    s.an = 1;
+    place(inout f, block, before, s, ty)
+}
+
+// `Cv::Uextend` and `Cv::Splat` of @vesper/cranelift's codes.
+const CONVERT_UEXTEND: u32 = 1;
+const CONVERT_SPLAT: u32 = 13;
+
+fn single(v: u32) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::new[u32]();
+    s.push(v);
+    s
+}
+
+fn place(inout f: Func, block: u32, before: u32, data: InstData, ty: u32) -> u32 {
+    let i = f.make_inst(data);
+    let mut types = ChunkSeq::new[u32]();
+    types.push(ty);
+    f.make_results(i, in types.as_slice());
+    if before == NONE {
+        f.append_inst(i, block);
+    } else {
+        f.insert_inst_before(i, before);
+    }
+    f.result(i, 0)
+}

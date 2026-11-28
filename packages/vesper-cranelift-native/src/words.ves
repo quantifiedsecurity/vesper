@@ -1,0 +1,199 @@
+// A built function as words, for the differential that rebuilds it with
+// Cranelift's own data-flow graph (crates/vesper-codegen-swap-test,
+// `self_host_cranelift_native`). All little-endian u64s:
+//
+// - `VERSION`, the name's namespace (NONE: the default name) and index;
+// - the signature: `cc, n_params, (type, ext)..., n_returns, (type, ext)...`;
+// - the user names in declaration order (`n, (ns, index)...`);
+// - the signatures, external functions (`kind, ns, index, sig,
+//   colocated`), global values (`ns, index, offset, colocated, tls`), stack
+//   slots (`size, align_shift`), constants and immediates (`n, bytes...`),
+//   jump tables (`n, (block, n_args, args...)...`, the default first), each
+//   list after its length;
+// - `n_blocks`, then the values: `kind, a, b, type`;
+// - the instructions: `cat, op, type, imm, offset, flags, entity, srcloc,
+//   n_args, args..., n_results, results..., n_dests, (block, n_args,
+//   args...)...` (a `br_table`'s destinations are its table's);
+// - the layout: `n`, then per block `block, cold, n_params, params...,
+//   n_insts, insts...`.
+
+use self::func::{Bytes, Cat, Func, NAME_NS_SHIFT, NONE, SigData, TableData, n32, u32_at, w};
+
+pub const VERSION: u64 = 1;
+// A user name key's index bits.
+const NAME_INDEX_MASK: u64 = 4294967295;
+
+fn push_sig(inout out: ChunkSeq[u64], in f: Func, s: SigData) {
+    out.push(w(s.cc));
+    out.push(w(s.pn));
+    for k in 0..w(s.pn) {
+        let p = f.abi
+            .try_get(wrapping_add(w(s.p0), k))
+            .unwrap_or(self::func::AbiParam { ty: 0, ext: 0 });
+        out.push(w(p.ty));
+        out.push(w(p.ext));
+    }
+    out.push(w(s.rn));
+    for k in 0..w(s.rn) {
+        let p = f.abi
+            .try_get(wrapping_add(w(s.r0), k))
+            .unwrap_or(self::func::AbiParam { ty: 0, ext: 0 });
+        out.push(w(p.ty));
+        out.push(w(p.ext));
+    }
+}
+
+fn push_bytes(inout out: ChunkSeq[u64], in f: Func, at: Bytes) {
+    out.push(w(at.bn));
+    for k in 0..w(at.bn) {
+        out.push(widen_u64(f.bytes.try_get(wrapping_add(w(at.b0), k)).unwrap_or(0)));
+    }
+}
+
+fn push_dest(inout out: ChunkSeq[u64], in f: Func, d: u32) {
+    let row = f.dest(d);
+    out.push(w(row.block));
+    out.push(w(row.an));
+    for k in 0..w(row.an) {
+        out.push(w(u32_at(in f.args, wrapping_add(w(row.a0), k))));
+    }
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+pub fn function_words(in f: Func) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    out.push(VERSION);
+    out.push(w(f.name_ns));
+    out.push(w(f.name_index));
+    push_sig(inout out, in f, f.sig);
+    out.push(f.nnames());
+    for k in 0..f.nnames() {
+        let key = f.name_at(k);
+        out.push(wrapping_shr_u64(key, NAME_NS_SHIFT));
+        out.push(key & NAME_INDEX_MASK);
+    }
+    out.push(f.sigs.len());
+    for s in 0..f.sigs.len() {
+        push_sig(inout out, in f, f.sig_data(n32(s)));
+    }
+    out.push(f.ext_funcs.len());
+    for k in 0..f.ext_funcs.len() {
+        let e = f.ext_func(n32(k));
+        out.push(w(e.kind));
+        out.push(w(e.ns));
+        out.push(w(e.index));
+        out.push(w(e.sig));
+        out.push(flag(e.colocated));
+    }
+    out.push(f.globals.len());
+    for k in 0..f.globals.len() {
+        let g = f.global(n32(k));
+        out.push(w(g.ns));
+        out.push(w(g.index));
+        out.push(g.offset);
+        out.push(flag(g.colocated));
+        out.push(flag(g.tls));
+    }
+    out.push(f.slots.len());
+    for k in 0..f.slots.len() {
+        let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
+        out.push(w(s.size));
+        out.push(w(s.align_shift));
+    }
+    out.push(f.constants.len());
+    for k in 0..f.constants.len() {
+        push_bytes(inout out, in f, f.constants.try_get(k).unwrap_or(Bytes { b0: 0, bn: 0 }));
+    }
+    out.push(f.immediates.len());
+    for k in 0..f.immediates.len() {
+        push_bytes(inout out, in f, f.immediates.try_get(k).unwrap_or(Bytes { b0: 0, bn: 0 }));
+    }
+    out.push(f.tables.len());
+    for k in 0..f.tables.len() {
+        let t = f.tables.try_get(k).unwrap_or(TableData { d0: 0, dn: 0 });
+        out.push(w(t.dn));
+        for d in 0..w(t.dn) {
+            push_dest(inout out, in f, n32(wrapping_add(w(t.d0), d)));
+        }
+    }
+    out.push(f.nblocks());
+    out.push(f.nvalues());
+    for v in 0..f.nvalues() {
+        let x = f.val(n32(v));
+        out.push(w(x.kind));
+        out.push(w(x.a));
+        out.push(w(x.b));
+        out.push(w(x.ty));
+    }
+    out.push(f.ninsts());
+    for i in 0..f.ninsts() {
+        let row = f.inst(n32(i));
+        out.push(w(row.cat));
+        out.push(w(row.op));
+        out.push(w(row.ty));
+        out.push(row.imm);
+        out.push(row.offset);
+        out.push(w(row.flags));
+        out.push(w(row.ent));
+        out.push(w(row.srcloc));
+        out.push(w(row.an));
+        for k in 0..w(row.an) {
+            out.push(w(u32_at(in f.args, wrapping_add(w(row.a0), k))));
+        }
+        out.push(w(row.rn));
+        for k in 0..w(row.rn) {
+            out.push(w(u32_at(in f.results, wrapping_add(w(row.r0), k))));
+        }
+        let nd = if row.cat == Cat::BrTable { 0 } else { row.dn };
+        out.push(w(nd));
+        for k in 0..w(nd) {
+            push_dest(inout out, in f, wrapping_add(row.d0, n32(k)));
+        }
+    }
+    let mut placed: u64 = 0;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        placed = wrapping_add(placed, 1);
+        b = f.next_block(b);
+    }
+    out.push(placed);
+    b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let row = f.blk(b);
+        out.push(w(b));
+        out.push(flag(row.cold));
+        out.push(w(row.pn));
+        for k in 0..w(row.pn) {
+            out.push(w(f.param(b, n32(k))));
+        }
+        let mut n: u64 = 0;
+        let mut i = row.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            n = wrapping_add(n, 1);
+            i = f.next_inst(i);
+        }
+        out.push(n);
+        i = row.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            out.push(w(i));
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+    out
+}

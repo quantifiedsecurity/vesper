@@ -52,6 +52,7 @@ pub mod extras;
 pub mod lend;
 pub mod seam;
 pub mod seq_extras;
+pub mod trace;
 pub use extras::{
     vcl_define_function_bytes, vcl_module_data_at, vcl_module_data_count, vcl_module_data_linkage,
     vcl_module_data_name, vcl_module_function_at, vcl_module_function_linkage,
@@ -299,6 +300,8 @@ pub struct Builder {
     cold: std::collections::VecDeque<(u32, Function)>,
     /// For a helper from `vcl_take_cold_helper`: its module function index.
     cold_func: Option<u32>,
+    /// The calls so far, while [`trace::start`] is in effect.
+    trace: Option<Vec<u64>>,
 }
 
 /// A data object's contents and relocations.
@@ -365,6 +368,7 @@ impl Builder {
             words: seam::Words::default(),
             cold: Default::default(),
             cold_func: None,
+            trace: None,
         })
     }
     /// A finalized builder holding `func` (a cold helper).
@@ -381,6 +385,7 @@ impl Builder {
             words: seam::Words::default(),
             cold: Default::default(),
             cold_func: Some(cold_func),
+            trace: None,
         })
     }
     /// Finalize the builder and hand back its function.
@@ -400,6 +405,10 @@ impl Builder {
         let fb = self.fb.take().ok_or("builder already finished")?;
         catch_unwind(AssertUnwindSafe(|| fb.finalize())).map_err(panic_message)?;
         self.finalized = true;
+        if let (Some(calls), Some(f)) = (self.trace.take(), self.func) {
+            // SAFETY: `fb` is gone, so nothing else borrows the function.
+            trace::finished(calls, unsafe { f.as_ref() }.display().to_string());
+        }
         Ok(())
     }
     fn fb(&mut self) -> &mut FunctionBuilder<'static> {
@@ -413,6 +422,93 @@ impl Builder {
     fn live(&self) -> bool {
         self.fb.is_some() || self.lent.is_some()
     }
+}
+
+/// Records a call on a traced builder (`trace.rs`); `args` runs only then.
+pub(crate) fn note(
+    b: *mut Builder,
+    call: trace::Call,
+    args: impl FnOnce() -> Vec<u64>,
+    answer: u64,
+) {
+    // SAFETY: the `.vsys` contract: `b` is null or a live handle.
+    let Some(builder) = (unsafe { b.as_mut() }) else {
+        return;
+    };
+    if builder.trace.is_none() {
+        return;
+    }
+    let words = args();
+    if let Some(t) = builder.trace.as_mut() {
+        trace::push(t, call, &words, answer);
+    }
+}
+/// The words of the signature `sig` of a traced builder's function.
+fn import_signature_words(b: *mut Builder, sig: u32) -> Vec<u64> {
+    // SAFETY: as in [`note`].
+    let Some(builder) = (unsafe { b.as_mut() }) else {
+        return Vec::new();
+    };
+    if sig == INVALID || !builder.live() {
+        return Vec::new();
+    }
+    let f = &builder.fb().func;
+    f.dfg
+        .signatures
+        .get(ir::SigRef::from_u32(sig))
+        .map(trace::signature)
+        .unwrap_or_default()
+}
+/// `func`, then the import's `colocated` flag and its signature's words.
+fn import_function_words(b: *mut Builder, func: u32, fref: u32) -> Vec<u64> {
+    let mut out = vec![u64::from(func)];
+    // SAFETY: as in [`note`].
+    let Some(builder) = (unsafe { b.as_mut() }) else {
+        return out;
+    };
+    if fref == INVALID || !builder.live() {
+        return out;
+    }
+    let f = &builder.fb().func;
+    if let Some(ext) = f.dfg.ext_funcs.get(ir::FuncRef::from_u32(fref)) {
+        out.push(u64::from(ext.colocated));
+        out.extend(trace::signature(&f.dfg.signatures[ext.signature]));
+    }
+    out
+}
+/// `data`, then the global value's `colocated` and `tls` flags.
+fn import_data_words(b: *mut Builder, data: u32, gv: u32) -> Vec<u64> {
+    let mut out = vec![u64::from(data)];
+    // SAFETY: as in [`note`].
+    let Some(builder) = (unsafe { b.as_mut() }) else {
+        return out;
+    };
+    if gv == INVALID || !builder.live() {
+        return out;
+    }
+    let f = &builder.fb().func;
+    if let Some(ir::GlobalValueData::Symbol { colocated, tls, .. }) =
+        f.global_values.get(ir::GlobalValue::from_u32(gv))
+    {
+        out.push(u64::from(*colocated));
+        out.push(u64::from(*tls));
+    }
+    out
+}
+/// The module's pointer type and default convention, then the operands.
+pub(crate) fn memory_call_words(m: *const Module, a: u32, b: u32, c: u32) -> Vec<u64> {
+    // SAFETY: the `.vsys` contract: `m` is null or a live handle.
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return Vec::new();
+    };
+    let config = m.get().target_config();
+    vec![
+        u64::from(codes::ty_code(config.pointer_type())),
+        trace::call_conv_code(config.default_call_conv),
+        u64::from(a),
+        u64::from(b),
+        u64::from(c),
+    ]
 }
 
 fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
@@ -1201,7 +1297,15 @@ pub unsafe extern "C" fn vcl_builder_new(m: *const Module, sig: u32) -> *mut Bui
         return std::ptr::null_mut();
     };
     match m.sigs.get(sig as usize) {
-        Some(s) => Box::into_raw(Builder::new(s.clone())),
+        Some(s) => {
+            let mut b = Builder::new(s.clone());
+            if trace::active() {
+                let mut calls = Vec::new();
+                trace::push(&mut calls, trace::Call::BuilderNew, &trace::signature(s), 0);
+                b.trace = Some(calls);
+            }
+            Box::into_raw(b)
+        }
         None => std::ptr::null_mut(),
     }
 }
@@ -1227,47 +1331,90 @@ pub unsafe extern "C" fn vcl_builder_error(b: *const Builder, out: *mut u8, out_
 /// Import module function `func` into the function; returns a FuncRef.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_import_function(b: *mut Builder, m: *mut Module, func: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // SAFETY: a live handle.
-        let m = unsafe { m.as_mut() }.ok_or("null module")?;
-        let id = func_id(m, func)?;
-        Ok(m.get_mut().declare_func_in_func(id, b.fb().func).as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // SAFETY: a live handle.
+            let m = unsafe { m.as_mut() }.ok_or("null module")?;
+            let id = func_id(m, func)?;
+            Ok(m.get_mut().declare_func_in_func(id, b.fb().func).as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::ImportFunction,
+        || import_function_words(b, func, answer),
+        u64::from(answer),
+    );
+    answer
 }
 /// Import module signature `sig` (for `vcl_call_indirect`); returns a SigRef.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_import_signature(b: *mut Builder, m: *const Module, sig: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // SAFETY: a live handle.
-        let m = unsafe { m.as_ref() }.ok_or("null module")?;
-        let s = m
-            .sigs
-            .get(sig as usize)
-            .ok_or_else(|| format!("unknown signature {sig}"))?;
-        Ok(b.fb().import_signature(s.clone()).as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // SAFETY: a live handle.
+            let m = unsafe { m.as_ref() }.ok_or("null module")?;
+            let s = m
+                .sigs
+                .get(sig as usize)
+                .ok_or_else(|| format!("unknown signature {sig}"))?;
+            Ok(b.fb().import_signature(s.clone()).as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::ImportSignature,
+        || import_signature_words(b, answer),
+        u64::from(answer),
+    );
+    answer
 }
 /// Import module data `data`; returns a GlobalValue.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_import_data(b: *mut Builder, m: *const Module, data: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // SAFETY: a live handle.
-        let m = unsafe { m.as_ref() }.ok_or("null module")?;
-        let id = data_id(m, data)?;
-        Ok(m.get().declare_data_in_func(id, b.fb().func).as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // SAFETY: a live handle.
+            let m = unsafe { m.as_ref() }.ok_or("null module")?;
+            let id = data_id(m, data)?;
+            Ok(m.get().declare_data_in_func(id, b.fb().func).as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::ImportData,
+        || import_data_words(b, data, answer),
+        u64::from(answer),
+    );
+    answer
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_create_block(b: *mut Builder) -> u32 {
-    with_builder(b, INVALID, |b| Ok(b.fb().create_block().as_u32()))
+    let answer: u32 = with_builder(b, INVALID, |b| Ok(b.fb().create_block().as_u32()));
+    crate::note(
+        b,
+        crate::trace::Call::CreateBlock,
+        Vec::new,
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_append_block_param(b: *mut Builder, blk: u32, ty_code: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        Ok(b.fb().append_block_param(block(blk), t).as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            Ok(b.fb().append_block_param(block(blk), t).as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::AppendBlockParam,
+        || vec![u64::from(blk), u64::from(ty_code)],
+        u64::from(answer),
+    );
+    answer
 }
 /// Give `blk` the function's parameters; returns how many.
 #[unsafe(no_mangle)]
@@ -1275,91 +1422,172 @@ pub unsafe extern "C" fn vcl_append_block_params_for_function_params(
     b: *mut Builder,
     blk: u32,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let fb = b.fb();
-        fb.append_block_params_for_function_params(block(blk));
-        Ok(fb.block_params(block(blk)).len() as u32)
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let fb = b.fb();
+            fb.append_block_params_for_function_params(block(blk));
+            Ok(fb.block_params(block(blk)).len() as u32)
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::AppendBlockParamsForFunctionParams,
+        || vec![u64::from(blk)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_block_param(b: *mut Builder, blk: u32, i: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let fb = b.fb();
-        fb.block_params(block(blk))
-            .get(i as usize)
-            .map(|v| v.as_u32())
-            .ok_or_else(|| format!("block{blk} has no parameter {i}"))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let fb = b.fb();
+            fb.block_params(block(blk))
+                .get(i as usize)
+                .map(|v| v.as_u32())
+                .ok_or_else(|| format!("block{blk} has no parameter {i}"))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::BlockParam,
+        || vec![u64::from(blk), u64::from(i)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_switch_to_block(b: *mut Builder, blk: u32) {
     with_builder(b, (), |b| {
         b.fb().switch_to_block(block(blk));
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::SwitchToBlock,
+        || vec![u64::from(blk)],
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_seal_block(b: *mut Builder, blk: u32) {
     with_builder(b, (), |b| {
         b.fb().seal_block(block(blk));
         Ok(())
-    })
+    });
+    crate::note(b, crate::trace::Call::SealBlock, || vec![u64::from(blk)], 0);
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_seal_all_blocks(b: *mut Builder) {
     with_builder(b, (), |b| {
         b.fb().seal_all_blocks();
         Ok(())
-    })
+    });
+    crate::note(b, crate::trace::Call::SealAllBlocks, Vec::new, 0);
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_declare_var(b: *mut Builder, ty_code: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        Ok(b.fb().declare_var(t).as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            Ok(b.fb().declare_var(t).as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::DeclareVar,
+        || vec![u64::from(ty_code)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_def_var(b: *mut Builder, var: u32, v: u32) {
     with_builder(b, (), |b| {
         b.fb().def_var(Variable::from_u32(var), value(v));
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::DefVar,
+        || vec![u64::from(var), u64::from(v)],
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_use_var(b: *mut Builder, var: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        Ok(b.fb().use_var(Variable::from_u32(var)).as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            Ok(b.fb().use_var(Variable::from_u32(var)).as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::UseVar,
+        || vec![u64::from(var)],
+        u64::from(answer),
+    );
+    answer
 }
 /// An explicit stack slot of `size` bytes aligned to `1 << align_shift`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_stack_slot(b: *mut Builder, size: u32, align_shift: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let shift = u8::try_from(align_shift).map_err(|e| e.to_string())?;
-        Ok(b.fb()
-            .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, shift))
-            .as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let shift = u8::try_from(align_shift).map_err(|e| e.to_string())?;
+            Ok(b.fb()
+                .create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    shift,
+                ))
+                .as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::StackSlot,
+        || vec![u64::from(size), u64::from(align_shift)],
+        u64::from(answer),
+    );
+    answer
 }
 /// Result `i` of the last instruction emitted.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_inst_result(b: *mut Builder, i: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let inst = b.last.ok_or("no instruction yet")?;
-        b.fb()
-            .inst_results(inst)
-            .get(i as usize)
-            .map(|v| v.as_u32())
-            .ok_or_else(|| format!("the last instruction has no result {i}"))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let inst = b.last.ok_or("no instruction yet")?;
+            b.fb()
+                .inst_results(inst)
+                .get(i as usize)
+                .map(|v| v.as_u32())
+                .ok_or_else(|| format!("the last instruction has no result {i}"))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::InstResult,
+        || vec![u64::from(i)],
+        u64::from(answer),
+    );
+    answer
 }
 /// The type code of value `v`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_value_type(b: *mut Builder, v: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        Ok(codes::ty_code(b.fb().func.dfg.value_type(value(v))))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            Ok(codes::ty_code(b.fb().func.dfg.value_type(value(v))))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::ValueType,
+        || vec![u64::from(v)],
+        u64::from(answer),
+    );
+    answer
 }
 
 /// Record the instruction that defined `v` (for `vcl_inst_result`).
@@ -1591,107 +1819,215 @@ fn store(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_iconst(b: *mut Builder, ty_code: u32, imm: i64) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = iconst(b.fb(), ty_code, imm)?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = iconst(b.fb(), ty_code, imm)?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Iconst,
+        || vec![u64::from(ty_code), imm as u64],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_f32const(b: *mut Builder, bits: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = b
-            .fb()
-            .ins()
-            .f32const(ir::immediates::Ieee32::with_bits(bits));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = b
+                .fb()
+                .ins()
+                .f32const(ir::immediates::Ieee32::with_bits(bits));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::F32const,
+        || vec![u64::from(bits)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_f64const(b: *mut Builder, bits: u64) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = b
-            .fb()
-            .ins()
-            .f64const(ir::immediates::Ieee64::with_bits(bits));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = b
+                .fb()
+                .ins()
+                .f64const(ir::immediates::Ieee64::with_bits(bits));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::F64const,
+        || vec![bits],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_binary(b: *mut Builder, op: u32, x: u32, y: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = binary(b.fb(), op, value(x), value(y))?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = binary(b.fb(), op, value(x), value(y))?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Binary,
+        || vec![u64::from(op), u64::from(x), u64::from(y)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_binary_imm(b: *mut Builder, op: u32, x: u32, imm: i64) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = binary_imm(b.fb(), op, value(x), imm)?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = binary_imm(b.fb(), op, value(x), imm)?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::BinaryImm,
+        || vec![u64::from(op), u64::from(x), imm as u64],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_unary(b: *mut Builder, op: u32, x: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = unary(b.fb(), op, value(x))?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = unary(b.fb(), op, value(x))?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Unary,
+        || vec![u64::from(op), u64::from(x)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_convert(b: *mut Builder, op: u32, ty_code: u32, x: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = convert(b.fb(), op, t, value(x))?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = convert(b.fb(), op, t, value(x))?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Convert,
+        || vec![u64::from(op), u64::from(ty_code), u64::from(x)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_ternary(b: *mut Builder, op: u32, x: u32, y: u32, z: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = ternary(b.fb(), op, value(x), value(y), value(z))?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = ternary(b.fb(), op, value(x), value(y), value(z))?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Ternary,
+        || vec![u64::from(op), u64::from(x), u64::from(y), u64::from(z)],
+        u64::from(answer),
+    );
+    answer
 }
 /// An overflow-checked operation: returns the value; the flag is
 /// `vcl_inst_result(b, 1)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_overflow(b: *mut Builder, op: u32, x: u32, y: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let (x, y) = (value(x), value(y));
-        let i = b.fb().ins();
-        let (v, _) = match op {
-            1 => i.uadd_overflow(x, y),
-            2 => i.sadd_overflow(x, y),
-            3 => i.usub_overflow(x, y),
-            4 => i.ssub_overflow(x, y),
-            5 => i.umul_overflow(x, y),
-            6 => i.smul_overflow(x, y),
-            _ => return Err(unknown("overflow", op)),
-        };
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let (x, y) = (value(x), value(y));
+            let i = b.fb().ins();
+            let (v, _) = match op {
+                1 => i.uadd_overflow(x, y),
+                2 => i.sadd_overflow(x, y),
+                3 => i.usub_overflow(x, y),
+                4 => i.ssub_overflow(x, y),
+                5 => i.umul_overflow(x, y),
+                6 => i.smul_overflow(x, y),
+                _ => return Err(unknown("overflow", op)),
+            };
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Overflow,
+        || vec![u64::from(op), u64::from(x), u64::from(y)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_icmp(b: *mut Builder, cc: u32, x: u32, y: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = icmp(b.fb(), cc, value(x), value(y))?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = icmp(b.fb(), cc, value(x), value(y))?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Icmp,
+        || vec![u64::from(cc), u64::from(x), u64::from(y)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_icmp_imm(b: *mut Builder, cc: u32, x: u32, imm: i64) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = icmp_imm(b.fb(), cc, value(x), imm)?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = icmp_imm(b.fb(), cc, value(x), imm)?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::IcmpImm,
+        || vec![u64::from(cc), u64::from(x), imm as u64],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_fcmp(b: *mut Builder, cc: u32, x: u32, y: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let c = codes::floatcc(cc).ok_or_else(|| format!("unknown FloatCC {cc}"))?;
-        let v = b.fb().ins().fcmp(c, value(x), value(y));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let c = codes::floatcc(cc).ok_or_else(|| format!("unknown FloatCC {cc}"))?;
+            let v = b.fb().ins().fcmp(c, value(x), value(y));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Fcmp,
+        || vec![u64::from(cc), u64::from(x), u64::from(y)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_load(
@@ -1702,10 +2038,27 @@ pub unsafe extern "C" fn vcl_load(
     addr: u32,
     offset: i32,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = load(b.fb(), op, ty_code, fl, value(addr), offset)?;
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = load(b.fb(), op, ty_code, fl, value(addr), offset)?;
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Load,
+        || {
+            vec![
+                u64::from(op),
+                u64::from(ty_code),
+                u64::from(fl),
+                u64::from(addr),
+                i64::from(offset) as u64,
+            ]
+        },
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_store(
@@ -1720,7 +2073,21 @@ pub unsafe extern "C" fn vcl_store(
         let i = store(b.fb(), op, fl, value(x), value(addr), offset)?;
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::Store,
+        || {
+            vec![
+                u64::from(op),
+                u64::from(fl),
+                u64::from(x),
+                u64::from(addr),
+                i64::from(offset) as u64,
+            ]
+        },
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_stack_addr(
@@ -1729,14 +2096,29 @@ pub unsafe extern "C" fn vcl_stack_addr(
     slot: u32,
     offset: i32,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = b
-            .fb()
-            .ins()
-            .stack_addr(t, ir::StackSlot::from_u32(slot), offset);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = b
+                .fb()
+                .ins()
+                .stack_addr(t, ir::StackSlot::from_u32(slot), offset);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::StackAddr,
+        || {
+            vec![
+                u64::from(ty_code),
+                u64::from(slot),
+                i64::from(offset) as u64,
+            ]
+        },
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_stack_load(
@@ -1745,14 +2127,29 @@ pub unsafe extern "C" fn vcl_stack_load(
     slot: u32,
     offset: i32,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = b
-            .fb()
-            .ins()
-            .stack_load(t, ir::StackSlot::from_u32(slot), offset);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = b
+                .fb()
+                .ins()
+                .stack_load(t, ir::StackSlot::from_u32(slot), offset);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::StackLoad,
+        || {
+            vec![
+                u64::from(ty_code),
+                u64::from(slot),
+                i64::from(offset) as u64,
+            ]
+        },
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_stack_store(b: *mut Builder, x: u32, slot: u32, offset: i32) {
@@ -1763,23 +2160,47 @@ pub unsafe extern "C" fn vcl_stack_store(b: *mut Builder, x: u32, slot: u32, off
             .stack_store(value(x), ir::StackSlot::from_u32(slot), offset);
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::StackStore,
+        || vec![u64::from(x), u64::from(slot), i64::from(offset) as u64],
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_extractlane(b: *mut Builder, x: u32, lane: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let lane = u8::try_from(lane).map_err(|e| e.to_string())?;
-        let v = b.fb().ins().extractlane(value(x), lane);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let lane = u8::try_from(lane).map_err(|e| e.to_string())?;
+            let v = b.fb().ins().extractlane(value(x), lane);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Extractlane,
+        || vec![u64::from(x), u64::from(lane)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_insertlane(b: *mut Builder, x: u32, y: u32, lane: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let lane = u8::try_from(lane).map_err(|e| e.to_string())?;
-        let v = b.fb().ins().insertlane(value(x), value(y), lane);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let lane = u8::try_from(lane).map_err(|e| e.to_string())?;
+            let v = b.fb().ins().insertlane(value(x), value(y), lane);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Insertlane,
+        || vec![u64::from(x), u64::from(y), u64::from(lane)],
+        u64::from(answer),
+    );
+    answer
 }
 /// A vector constant of type `ty` from little-endian `bytes`.
 #[unsafe(no_mangle)]
@@ -1789,15 +2210,30 @@ pub unsafe extern "C" fn vcl_vconst(
     bytes: *const u8,
     len: usize,
 ) -> u32 {
-    // SAFETY: the `.vsys` CSlice contract.
-    let data = unsafe { slice(bytes, len) }.to_vec();
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let fb = b.fb();
-        let c = fb.func.dfg.constants.insert(ir::ConstantData::from(data));
-        let v = fb.ins().vconst(t, c);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        // SAFETY: the `.vsys` CSlice contract.
+        let data = unsafe { slice(bytes, len) }.to_vec();
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let fb = b.fb();
+            let c = fb.func.dfg.constants.insert(ir::ConstantData::from(data));
+            let v = fb.ins().vconst(t, c);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Vconst,
+        || {
+            [
+                vec![u64::from(ty_code)],
+                crate::trace::list(unsafe { slice(bytes, len) }),
+            ]
+            .concat()
+        },
+        u64::from(answer),
+    );
+    answer
 }
 /// `shuffle(x, y, mask)` with a 16-byte lane mask.
 #[unsafe(no_mangle)]
@@ -1808,17 +2244,32 @@ pub unsafe extern "C" fn vcl_shuffle(
     mask: *const u8,
     len: usize,
 ) -> u32 {
-    // SAFETY: the `.vsys` CSlice contract.
-    let data = unsafe { slice(mask, len) }.to_vec();
-    with_builder(b, INVALID, |b| {
-        if data.len() != 16 {
-            return Err(format!("a shuffle mask has 16 bytes, not {}", data.len()));
-        }
-        let fb = b.fb();
-        let imm = fb.func.dfg.immediates.push(ir::ConstantData::from(data));
-        let v = fb.ins().shuffle(value(x), value(y), imm);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        // SAFETY: the `.vsys` CSlice contract.
+        let data = unsafe { slice(mask, len) }.to_vec();
+        with_builder(b, INVALID, |b| {
+            if data.len() != 16 {
+                return Err(format!("a shuffle mask has 16 bytes, not {}", data.len()));
+            }
+            let fb = b.fb();
+            let imm = fb.func.dfg.immediates.push(ir::ConstantData::from(data));
+            let v = fb.ins().shuffle(value(x), value(y), imm);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Shuffle,
+        || {
+            [
+                vec![u64::from(x), u64::from(y)],
+                crate::trace::list(unsafe { slice(mask, len) }),
+            ]
+            .concat()
+        },
+        u64::from(answer),
+    );
+    answer
 }
 /// `atomic_rmw` with op 1 add, 2 sub, 3 and, 4 nand, 5 or, 6 xor, 7 xchg,
 /// 8 umin, 9 umax, 10 smin, 11 smax.
@@ -1831,34 +2282,60 @@ pub unsafe extern "C" fn vcl_atomic_rmw(
     addr: u32,
     x: u32,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        use ir::AtomicRmwOp as A;
-        let rmw = match op {
-            1 => A::Add,
-            2 => A::Sub,
-            3 => A::And,
-            4 => A::Nand,
-            5 => A::Or,
-            6 => A::Xor,
-            7 => A::Xchg,
-            8 => A::Umin,
-            9 => A::Umax,
-            10 => A::Smin,
-            11 => A::Smax,
-            _ => return Err(unknown("atomic_rmw", op)),
-        };
-        let (t, f) = (ty(ty_code)?, flags(fl)?);
-        let v = b.fb().ins().atomic_rmw(t, f, rmw, value(addr), value(x));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            use ir::AtomicRmwOp as A;
+            let rmw = match op {
+                1 => A::Add,
+                2 => A::Sub,
+                3 => A::And,
+                4 => A::Nand,
+                5 => A::Or,
+                6 => A::Xor,
+                7 => A::Xchg,
+                8 => A::Umin,
+                9 => A::Umax,
+                10 => A::Smin,
+                11 => A::Smax,
+                _ => return Err(unknown("atomic_rmw", op)),
+            };
+            let (t, f) = (ty(ty_code)?, flags(fl)?);
+            let v = b.fb().ins().atomic_rmw(t, f, rmw, value(addr), value(x));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::AtomicRmw,
+        || {
+            vec![
+                u64::from(op),
+                u64::from(ty_code),
+                u64::from(fl),
+                u64::from(addr),
+                u64::from(x),
+            ]
+        },
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_atomic_load(b: *mut Builder, ty_code: u32, fl: u32, addr: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let (t, f) = (ty(ty_code)?, flags(fl)?);
-        let v = b.fb().ins().atomic_load(t, f, value(addr));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let (t, f) = (ty(ty_code)?, flags(fl)?);
+            let v = b.fb().ins().atomic_load(t, f, value(addr));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::AtomicLoad,
+        || vec![u64::from(ty_code), u64::from(fl), u64::from(addr)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_atomic_store(b: *mut Builder, fl: u32, x: u32, addr: u32) {
@@ -1867,7 +2344,13 @@ pub unsafe extern "C" fn vcl_atomic_store(b: *mut Builder, fl: u32, x: u32, addr
         let i = b.fb().ins().atomic_store(f, value(x), value(addr));
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::AtomicStore,
+        || vec![u64::from(fl), u64::from(x), u64::from(addr)],
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_atomic_cas(
@@ -1877,62 +2360,132 @@ pub unsafe extern "C" fn vcl_atomic_cas(
     expected: u32,
     replacement: u32,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let f = flags(fl)?;
-        let v = b
-            .fb()
-            .ins()
-            .atomic_cas(f, value(addr), value(expected), value(replacement));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let f = flags(fl)?;
+            let v = b
+                .fb()
+                .ins()
+                .atomic_cas(f, value(addr), value(expected), value(replacement));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::AtomicCas,
+        || {
+            vec![
+                u64::from(fl),
+                u64::from(addr),
+                u64::from(expected),
+                u64::from(replacement),
+            ]
+        },
+        u64::from(answer),
+    );
+    answer
 }
 /// Splits a 128-bit integer into `(lo, hi)`: returns `lo`; `hi` is
 /// `vcl_inst_result(b, 1)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_isplit(b: *mut Builder, x: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let (lo, _hi) = b.fb().ins().isplit(value(x));
-        Ok(defined(b, lo))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let (lo, _hi) = b.fb().ins().isplit(value(x));
+            Ok(defined(b, lo))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Isplit,
+        || vec![u64::from(x)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_iconcat(b: *mut Builder, lo: u32, hi: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let v = b.fb().ins().iconcat(value(lo), value(hi));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let v = b.fb().ins().iconcat(value(lo), value(hi));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Iconcat,
+        || vec![u64::from(lo), u64::from(hi)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_func_addr(b: *mut Builder, ty_code: u32, fref: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = b.fb().ins().func_addr(t, ir::FuncRef::from_u32(fref));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = b.fb().ins().func_addr(t, ir::FuncRef::from_u32(fref));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::FuncAddr,
+        || vec![u64::from(ty_code), u64::from(fref)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_symbol_value(b: *mut Builder, ty_code: u32, gv: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = b.fb().ins().symbol_value(t, ir::GlobalValue::from_u32(gv));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = b.fb().ins().symbol_value(t, ir::GlobalValue::from_u32(gv));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::SymbolValue,
+        || vec![u64::from(ty_code), u64::from(gv)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_global_value(b: *mut Builder, ty_code: u32, gv: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = b.fb().ins().global_value(t, ir::GlobalValue::from_u32(gv));
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = b.fb().ins().global_value(t, ir::GlobalValue::from_u32(gv));
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::GlobalValue,
+        || vec![u64::from(ty_code), u64::from(gv)],
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_get_stack_pointer(b: *mut Builder, ty_code: u32) -> u32 {
-    with_builder(b, INVALID, |b| {
-        let t = ty(ty_code)?;
-        let v = b.fb().ins().get_stack_pointer(t);
-        Ok(defined(b, v))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            let t = ty(ty_code)?;
+            let v = b.fb().ins().get_stack_pointer(t);
+            Ok(defined(b, v))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::GetStackPointer,
+        || vec![u64::from(ty_code)],
+        u64::from(answer),
+    );
+    answer
 }
 
 /// Call `fref` with `args`; returns how many results it has (read them with
@@ -1944,13 +2497,28 @@ pub unsafe extern "C" fn vcl_call(
     args: *const u32,
     args_len: usize,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // Converted inside the panic boundary: an invalid number panics.
-        let args = values(args, args_len)?;
-        let i = b.fb().ins().call(ir::FuncRef::from_u32(fref), &args);
-        placed(b, i);
-        Ok(b.fb().inst_results(i).len() as u32)
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // Converted inside the panic boundary: an invalid number panics.
+            let args = values(args, args_len)?;
+            let i = b.fb().ins().call(ir::FuncRef::from_u32(fref), &args);
+            placed(b, i);
+            Ok(b.fb().inst_results(i).len() as u32)
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::CallDirect,
+        || {
+            [
+                vec![u64::from(fref)],
+                crate::trace::list(unsafe { slice(args, args_len) }),
+            ]
+            .concat()
+        },
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_call_indirect(
@@ -1960,16 +2528,31 @@ pub unsafe extern "C" fn vcl_call_indirect(
     args: *const u32,
     args_len: usize,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // Converted inside the panic boundary: an invalid number panics.
-        let args = values(args, args_len)?;
-        let i = b
-            .fb()
-            .ins()
-            .call_indirect(ir::SigRef::from_u32(sigref), value(callee), &args);
-        placed(b, i);
-        Ok(b.fb().inst_results(i).len() as u32)
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // Converted inside the panic boundary: an invalid number panics.
+            let args = values(args, args_len)?;
+            let i = b
+                .fb()
+                .ins()
+                .call_indirect(ir::SigRef::from_u32(sigref), value(callee), &args);
+            placed(b, i);
+            Ok(b.fb().inst_results(i).len() as u32)
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::CallIndirect,
+        || {
+            [
+                vec![u64::from(sigref), u64::from(callee)],
+                crate::trace::list(unsafe { slice(args, args_len) }),
+            ]
+            .concat()
+        },
+        u64::from(answer),
+    );
+    answer
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_return_call(
@@ -1984,7 +2567,19 @@ pub unsafe extern "C" fn vcl_return_call(
         let i = b.fb().ins().return_call(ir::FuncRef::from_u32(fref), &args);
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::ReturnCall,
+        || {
+            [
+                vec![u64::from(fref)],
+                crate::trace::list(unsafe { slice(args, args_len) }),
+            ]
+            .concat()
+        },
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_jump(b: *mut Builder, blk: u32, args: *const u32, args_len: usize) {
@@ -1994,7 +2589,19 @@ pub unsafe extern "C" fn vcl_jump(b: *mut Builder, blk: u32, args: *const u32, a
         let i = b.fb().ins().jump(block(blk), &args);
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::Jump,
+        || {
+            [
+                vec![u64::from(blk)],
+                crate::trace::list(unsafe { slice(args, args_len) }),
+            ]
+            .concat()
+        },
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_brif(
@@ -2017,7 +2624,21 @@ pub unsafe extern "C" fn vcl_brif(
             .brif(value(c), block(then_blk), &t, block(else_blk), &e);
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::Brif,
+        || {
+            [
+                vec![u64::from(c), u64::from(then_blk)],
+                crate::trace::list(unsafe { slice(then_args, then_len) }),
+                vec![u64::from(else_blk)],
+                crate::trace::list(unsafe { slice(else_args, else_len) }),
+            ]
+            .concat()
+        },
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_return(b: *mut Builder, vals: *const u32, len: usize) {
@@ -2027,7 +2648,13 @@ pub unsafe extern "C" fn vcl_return(b: *mut Builder, vals: *const u32, len: usiz
         let i = b.fb().ins().return_(&vals);
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::Return,
+        || crate::trace::list(unsafe { slice(vals, len) }),
+        0,
+    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_trap(b: *mut Builder, code: u32) {
@@ -2036,7 +2663,8 @@ pub unsafe extern "C" fn vcl_trap(b: *mut Builder, code: u32) {
         let i = b.fb().ins().trap(t);
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(b, crate::trace::Call::Trap, || vec![u64::from(code)], 0);
 }
 /// `trapnz` (`if_nonzero`) or `trapz`.
 #[unsafe(no_mangle)]
@@ -2050,7 +2678,13 @@ pub unsafe extern "C" fn vcl_trap_if(b: *mut Builder, c: u32, if_nonzero: bool, 
         };
         placed(b, i);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::TrapIf,
+        || vec![u64::from(c), u64::from(if_nonzero), u64::from(code)],
+        0,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,17 +2949,27 @@ pub unsafe extern "C" fn vcl_import_data_colocated(
     data: u32,
     colocated: bool,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // SAFETY: a live handle.
-        let m = unsafe { m.as_ref() }.ok_or("null module")?;
-        let id = data_id(m, data)?;
-        let fb = b.fb();
-        let gv = m.get().declare_data_in_func(id, fb.func);
-        if let ir::GlobalValueData::Symbol { colocated: c, .. } = &mut fb.func.global_values[gv] {
-            *c = colocated;
-        }
-        Ok(gv.as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // SAFETY: a live handle.
+            let m = unsafe { m.as_ref() }.ok_or("null module")?;
+            let id = data_id(m, data)?;
+            let fb = b.fb();
+            let gv = m.get().declare_data_in_func(id, fb.func);
+            if let ir::GlobalValueData::Symbol { colocated: c, .. } = &mut fb.func.global_values[gv]
+            {
+                *c = colocated;
+            }
+            Ok(gv.as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::ImportDataColocated,
+        || import_data_words(b, data, answer),
+        u64::from(answer),
+    );
+    answer
 }
 
 // ---------------------------------------------------------------------------
@@ -2337,7 +2981,8 @@ pub unsafe extern "C" fn vcl_set_srcloc(b: *mut Builder, loc: u32) {
     with_builder(b, (), |b| {
         b.fb().set_srcloc(ir::SourceLoc::new(loc));
         Ok(())
-    })
+    });
+    crate::note(b, crate::trace::Call::SetSrcloc, || vec![u64::from(loc)], 0);
 }
 /// Mark `blk` cold (laid out last).
 #[unsafe(no_mangle)]
@@ -2345,14 +2990,29 @@ pub unsafe extern "C" fn vcl_set_cold_block(b: *mut Builder, blk: u32) {
     with_builder(b, (), |b| {
         b.fb().set_cold_block(block(blk));
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::SetColdBlock,
+        || vec![u64::from(blk)],
+        0,
+    );
 }
 /// The block being emitted into (`INVALID` if none).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_current_block(b: *mut Builder) -> u32 {
-    with_builder(b, INVALID, |b| {
-        Ok(b.fb().current_block().map_or(INVALID, |blk| blk.as_u32()))
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            Ok(b.fb().current_block().map_or(INVALID, |blk| blk.as_u32()))
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::CurrentBlock,
+        Vec::new,
+        u64::from(answer),
+    );
+    answer
 }
 /// Name the function `UserFuncName::user(namespace, index)`.
 #[unsafe(no_mangle)]
@@ -2360,7 +3020,13 @@ pub unsafe extern "C" fn vcl_set_func_name(b: *mut Builder, namespace: u32, inde
     with_builder(b, (), |b| {
         b.fb().func.name = UserFuncName::user(namespace, index);
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::SetFuncName,
+        || vec![u64::from(namespace), u64::from(index)],
+        0,
+    );
 }
 /// `vcl_import_function`, then set the import's `colocated` flag (its
 /// `ExtFuncData`); returns the FuncRef.
@@ -2371,15 +3037,24 @@ pub unsafe extern "C" fn vcl_import_function_colocated(
     func: u32,
     colocated: bool,
 ) -> u32 {
-    with_builder(b, INVALID, |b| {
-        // SAFETY: a live handle.
-        let m = unsafe { m.as_mut() }.ok_or("null module")?;
-        let id = func_id(m, func)?;
-        let fb = b.fb();
-        let r = m.get_mut().declare_func_in_func(id, fb.func);
-        fb.func.dfg.ext_funcs[r].colocated = colocated;
-        Ok(r.as_u32())
-    })
+    let answer: u32 = {
+        with_builder(b, INVALID, |b| {
+            // SAFETY: a live handle.
+            let m = unsafe { m.as_mut() }.ok_or("null module")?;
+            let id = func_id(m, func)?;
+            let fb = b.fb();
+            let r = m.get_mut().declare_func_in_func(id, fb.func);
+            fb.func.dfg.ext_funcs[r].colocated = colocated;
+            Ok(r.as_u32())
+        })
+    };
+    crate::note(
+        b,
+        crate::trace::Call::ImportFunctionColocated,
+        || import_function_words(b, func, answer),
+        u64::from(answer),
+    );
+    answer
 }
 /// A `cranelift_frontend::Switch` on `x`: jump to `blocks[i]` when `x`
 /// equals `indices[i]`, else to `otherwise`.
@@ -2393,19 +3068,34 @@ pub unsafe extern "C" fn vcl_switch(
     blocks: *const u32,
     blocks_len: usize,
 ) {
-    // SAFETY: the `.vsys` CSlice contract.
-    let (indices, blocks) = unsafe { (slice(indices, indices_len), slice(blocks, blocks_len)) };
-    with_builder(b, (), |b| {
-        if indices.len() != blocks.len() {
-            return Err("switch indices and blocks differ in length".into());
-        }
-        let mut s = Switch::new();
-        for (&i, &blk) in indices.iter().zip(blocks) {
-            s.set_entry(u128::from(i), block(blk));
-        }
-        s.emit(b.fb(), value(x), block(otherwise));
-        Ok(())
-    })
+    {
+        // SAFETY: the `.vsys` CSlice contract.
+        let (indices, blocks) = unsafe { (slice(indices, indices_len), slice(blocks, blocks_len)) };
+        with_builder(b, (), |b| {
+            if indices.len() != blocks.len() {
+                return Err("switch indices and blocks differ in length".into());
+            }
+            let mut s = Switch::new();
+            for (&i, &blk) in indices.iter().zip(blocks) {
+                s.set_entry(u128::from(i), block(blk));
+            }
+            s.emit(b.fb(), value(x), block(otherwise));
+            Ok(())
+        })
+    }
+    crate::note(
+        b,
+        crate::trace::Call::Switch,
+        || {
+            [
+                vec![u64::from(x), u64::from(otherwise)],
+                crate::trace::list(unsafe { slice(indices, indices_len) }),
+                crate::trace::list(unsafe { slice(blocks, blocks_len) }),
+            ]
+            .concat()
+        },
+        0,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2444,9 +3134,26 @@ pub unsafe extern "C" fn vcl_emit(
     out: *mut u32,
     out_len: usize,
 ) -> u32 {
-    // SAFETY: the `.vsys` CSlice contract.
-    let (code, out) = unsafe { (slice(code, code_len), slice_mut(out, out_len)) };
-    with_builder(b, INVALID, |b| emit(b, code, out))
+    let answer: u32 = {
+        // SAFETY: the `.vsys` CSlice contract.
+        let (code, out) = unsafe { (slice(code, code_len), slice_mut(out, out_len)) };
+        with_builder(b, INVALID, |b| emit(b, code, out))
+    };
+    crate::note(
+        b,
+        crate::trace::Call::Emit,
+        || {
+            [
+                crate::trace::list(unsafe { slice(code, code_len) }),
+                crate::trace::list(unsafe {
+                    slice(out as *const u32, (answer as usize).min(out_len))
+                }),
+            ]
+            .concat()
+        },
+        u64::from(answer),
+    );
+    answer
 }
 fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
     let mut pc = 0;

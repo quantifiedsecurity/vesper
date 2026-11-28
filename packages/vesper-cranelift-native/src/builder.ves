@@ -1,0 +1,1478 @@
+// `cranelift_frontend::FunctionBuilder` (0.125) over `Func`, with the
+// instruction calls of the shim (crates/vesper-cranelift-sys/src/lib.rs):
+// the same block bookkeeping, successor declarations and SSA calls, so a
+// function built here has the entity numbers the shim's has.
+//
+// A call that the shim refuses (an unknown opcode, an invalid value, a
+// block already filled) records the builder's error and returns NONE; the
+// builder then refuses every later call, as the shim's does.
+
+use self::func::{
+    AbiParam, Cat, ExtFunc, Func, GlobalData, InstData, LibCall, NONE, NameKind, SigData, n32,
+    new_func, u32_at, w
+};
+use self::ssa::{Ssa, new_ssa};
+use self::types::{
+    TY_F32, TY_F64, TY_I128, TY_I32, TY_I64, TY_I8, double, half, is_vector, lane, lane_bits,
+    lanes_log2, truthy, vector
+};
+
+// `BlockStatus`.
+const EMPTY: u32 = 0;
+const PARTIAL: u32 = 1;
+const FILLED: u32 = 2;
+
+// Opcode codes of @vesper/cranelift's codes.ves that change a result type
+// or take a masked immediate.
+const UN_VANY_TRUE: u32 = 18;
+const UN_VALL_TRUE: u32 = 19;
+const UN_FVPROMOTE_LOW: u32 = 20;
+const UN_FVDEMOTE: u32 = 21;
+const BIN_IMM_SDIV: u32 = 4;
+const BIN_IMM_SREM: u32 = 6;
+const BIN_IMM_IADD: u32 = 1;
+const LOAD_UNSIGNED_32: u32 = 6;
+const LOAD_SIGNED_32: u32 = 7;
+const LOAD_LAST: u32 = 7;
+const STORE_LAST: u32 = 4;
+const TERNARY_LAST: u32 = 4;
+const OVERFLOW_LAST: u32 = 6;
+const ATOMIC_RMW_LAST: u32 = 11;
+const CONVERT_UEXTEND: u32 = 1;
+const CONVERT_IREDUCE: u32 = 3;
+const CONVERT_LAST: u32 = 15;
+// `IntCC` codes: Ugt, Uge and Eq, and the unsigned twin of each signed one.
+const CC_EQ: u32 = 0;
+const CC_UGE: u32 = 7;
+const CC_UGT: u32 = 8;
+const CC_SLT: u32 = 2;
+const CC_SLE: u32 = 5;
+const CC_LAST: u32 = 9;
+const FLOAT_CC_LAST: u32 = 13;
+// Bits of the widest immediate.
+const IMM_BITS: u64 = 64;
+const U32_MAX: u64 = 4294967295;
+// The lanes of a shuffle mask.
+const SHUFFLE_MASK_BYTES: u64 = 16;
+// A vector of 16 lanes of i8 (`I8X16`): log2 of the lanes.
+const I8X16_LOG2: u32 = 4;
+// f64x2 and f32x4: log2 of the lanes.
+const F64X2_LOG2: u32 = 1;
+const F32X4_LOG2: u32 = 2;
+// Bits of the switch discriminant past which the jump table needs a
+// bounds check.
+const TABLE_INDEX_BITS: u64 = 32;
+// A jump table of up to this many contiguous ranges is a branch chain.
+const SEARCH_BRANCHES: u64 = 3;
+
+// `vcl_emit` batches (the shim's `batch` module): the kind is the low
+// byte of an instruction's first word, the opcode or condition bits 8-23
+// and the type bits 32-63; an operand word with BATCH_RESULT set names an
+// earlier answer of the batch.
+const BATCH_ICONST: u64 = 1;
+const BATCH_BINARY: u64 = 2;
+const BATCH_BINARY_IMM: u64 = 3;
+const BATCH_UNARY: u64 = 4;
+const BATCH_ICMP: u64 = 5;
+const BATCH_ICMP_IMM: u64 = 6;
+const BATCH_CONVERT: u64 = 7;
+const BATCH_TERNARY: u64 = 8;
+const BATCH_LOAD: u64 = 9;
+const BATCH_STORE: u64 = 10;
+const BATCH_KIND_MASK: u64 = 255;
+const BATCH_OP_SHIFT: u32 = 8;
+const BATCH_OP_MASK: u64 = 65535;
+const BATCH_TY_SHIFT: u32 = 32;
+const BATCH_RESULT: u64 = 9223372036854775808;
+const LOW_32: u64 = 4294967295;
+const SIGN_32: u64 = 2147483648;
+const HIGH_32: u64 = 18446744069414584320;
+
+pub struct Builder {
+    f: Func,
+    ssa: Ssa,
+    status: ChunkSeq[u32],
+    var_types: ChunkSeq[u32],
+    position: u32,
+    srcloc: u32,
+    // The last instruction made (`vcl_inst_result` reads its results).
+    last: u32,
+    error: ChunkSeq[u8],
+    finalized: bool,
+}
+
+pub fn new_builder(sig: SigData, in abi: Slice[AbiParam]) -> Builder {
+    Builder {
+        f: new_func(sig, in abi),
+        ssa: new_ssa(),
+        status: ChunkSeq::new[u32](),
+        var_types: ChunkSeq::new[u32](),
+        position: NONE,
+        srcloc: NONE,
+        last: NONE,
+        error: ChunkSeq::new[u8](),
+        finalized: false
+    }
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    out.extend(in s.as_bytes());
+    out
+}
+
+pub fn row(cat: u32, op: u32, ty: u32) -> InstData {
+    InstData {
+        cat: cat,
+        op: op,
+        ty: ty,
+        imm: 0,
+        offset: 0,
+        flags: 0,
+        ent: NONE,
+        a0: 0,
+        an: 0,
+        r0: 0,
+        rn: 0,
+        d0: 0,
+        dn: 0,
+        block: NONE,
+        prev: NONE,
+        next: NONE,
+        srcloc: NONE
+    }
+}
+
+// `Imm64::mask_to_width`.
+fn mask(imm: u64, bits: u64) -> u64 {
+    if bits >= IMM_BITS || bits == 0 {
+        return imm;
+    }
+    imm & wrapping_sub(wrapping_shl_u64(1, n32(bits)), 1)
+}
+
+fn is_terminator(cat: u32) -> bool {
+    cat == Cat::Jump
+        || cat == Cat::Brif
+        || cat == Cat::BrTable
+        || cat == Cat::Return
+        || cat == Cat::ReturnCall
+        || cat == Cat::Trap
+}
+
+impl Builder {
+    // ----- state --------------------------------------------------------------
+
+    pub fn ok(in self) -> bool {
+        self.error.len() == 0 && !self.finalized
+    }
+
+    pub fn fail(inout self, in why: Str) {
+        if self.error.len() == 0 {
+            self.error.extend(in why.as_bytes());
+        }
+    }
+
+    pub fn error_text(in self) -> ChunkSeq[u8] {
+        let mut out = ChunkSeq::new[u8]();
+        out.extend(in self.error.as_slice());
+        out
+    }
+
+    // The function, when the builder is done with it.
+    pub fn into_func(sink self) -> Func {
+        self.f
+    }
+
+    fn status_of(in self, b: u32) -> u32 {
+        self.status.try_get(w(b)).unwrap_or(EMPTY)
+    }
+
+    fn set_status(inout self, b: u32, s: u32) {
+        loop {
+            if self.status.len() > w(b) {
+                break;
+            }
+            self.status.push(EMPTY);
+        }
+        let ok = self.status.try_set(w(b), s);
+    }
+
+    fn is_pristine(in self, b: u32) -> bool {
+        self.status_of(b) == EMPTY
+    }
+
+    fn is_filled(in self, b: u32) -> bool {
+        self.status_of(b) == FILLED
+    }
+
+    // A value the function has (an argument the shim would refuse).
+    fn valid(inout self, v: u32) -> bool {
+        if v == NONE || w(v) >= self.f.nvalues() {
+            self.fail("invalid value number in an argument list");
+            return false;
+        }
+        true
+    }
+
+    fn valid_all(inout self, in vals: Slice[u32]) -> bool {
+        for k in 0..vals.len() {
+            if !self.valid(vals.try_get(k).unwrap_or(NONE)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn valid_block(inout self, b: u32) -> bool {
+        if b == NONE || w(b) >= self.f.nblocks() {
+            self.fail("invalid block number");
+            return false;
+        }
+        true
+    }
+
+    pub fn value_type(inout self, v: u32) -> u32 {
+        if !self.ok() || !self.valid(v) {
+            return NONE;
+        }
+        self.f.value_type(v)
+    }
+
+    // ----- blocks -------------------------------------------------------------
+
+    pub fn create_block(inout self) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let b = self.f.make_block();
+        self.ssa.declare_block(b);
+        b
+    }
+
+    pub fn append_block_param(inout self, b: u32, ty: u32) -> u32 {
+        if !self.ok() || !self.valid_block(b) {
+            return NONE;
+        }
+        self.f.append_param(b, ty)
+    }
+
+    pub fn append_block_params_for_function_params(inout self, b: u32) -> u32 {
+        if !self.ok() || !self.valid_block(b) {
+            return NONE;
+        }
+        for k in 0..w(self.f.sig.pn) {
+            let p = self.f.param_abi(n32(k));
+            let v = self.f.append_param(b, p.ty);
+        }
+        self.f.nparams(b)
+    }
+
+    pub fn block_param(inout self, b: u32, i: u32) -> u32 {
+        if !self.ok() || !self.valid_block(b) {
+            return NONE;
+        }
+        let v = self.f.param(b, i);
+        if v == NONE {
+            self.fail("the block has no such parameter");
+        }
+        v
+    }
+
+    pub fn switch_to_block(inout self, b: u32) {
+        if !self.ok() || !self.valid_block(b) {
+            return;
+        }
+        self.position = b;
+    }
+
+    pub fn current_block(in self) -> u32 {
+        self.position
+    }
+
+    pub fn seal_block(inout self, b: u32) {
+        if !self.ok() || !self.valid_block(b) {
+            return;
+        }
+        self.ssa.added.clear();
+        self.ssa.seal_block(inout self.f, b);
+        self.handle_side_effects();
+    }
+
+    pub fn seal_all_blocks(inout self) {
+        if !self.ok() {
+            return;
+        }
+        self.ssa.added.clear();
+        self.ssa.seal_all_blocks(inout self.f);
+        self.handle_side_effects();
+    }
+
+    fn handle_side_effects(inout self) {
+        for k in 0..self.ssa.added.len() {
+            let b = u32_at(in self.ssa.added, k);
+            if self.is_pristine(b) {
+                self.set_status(b, PARTIAL);
+            }
+        }
+        self.ssa.added.clear();
+    }
+
+    pub fn set_cold_block(inout self, b: u32) {
+        if !self.ok() || !self.valid_block(b) {
+            return;
+        }
+        self.f.set_cold(b);
+    }
+
+    pub fn set_srcloc(inout self, loc: u32) {
+        if !self.ok() {
+            return;
+        }
+        self.srcloc = loc;
+    }
+
+    pub fn set_func_name(inout self, ns: u32, index: u32) {
+        if !self.ok() {
+            return;
+        }
+        self.f.name_ns = ns;
+        self.f.name_index = index;
+    }
+
+    fn ensure_inserted_block(inout self) -> bool {
+        let b = self.position;
+        if b == NONE {
+            self.fail("no block to insert into: call switch_to_block first");
+            return false;
+        }
+        if self.is_pristine(b) {
+            if !self.f.is_inserted(b) {
+                self.f.append_block(b);
+            }
+            self.set_status(b, PARTIAL);
+        } else if self.is_filled(b) {
+            self.fail("you cannot add an instruction to a block already filled");
+            return false;
+        }
+        true
+    }
+
+    // ----- variables ----------------------------------------------------------
+
+    pub fn declare_var(inout self, ty: u32) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let v = n32(self.var_types.len());
+        self.var_types.push(ty);
+        v
+    }
+
+    pub fn def_var(inout self, var: u32, v: u32) {
+        if !self.ok() || !self.valid(v) {
+            return;
+        }
+        let ty = self.var_types.try_get(w(var)).unwrap_or(NONE);
+        if ty == NONE {
+            self.fail("variable is used but its type has not been declared");
+            return;
+        }
+        if ty != self.f.value_type(v) {
+            self.fail("declared type of variable doesn't match type of value");
+            return;
+        }
+        if self.position == NONE {
+            self.fail("no current block");
+            return;
+        }
+        self.ssa.def_var(var, v, self.position);
+    }
+
+    pub fn use_var(inout self, var: u32) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        if !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let ty = self.var_types.try_get(w(var)).unwrap_or(NONE);
+        if ty == NONE {
+            self.fail("variable is used but its type has not been declared");
+            return NONE;
+        }
+        self.ssa.added.clear();
+        let v = self.ssa.use_var(inout self.f, var, ty, self.position);
+        self.handle_side_effects();
+        v
+    }
+
+    // ----- entities -----------------------------------------------------------
+
+    pub fn stack_slot(inout self, size: u32, align_shift: u32) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        self.f.new_slot(size, align_shift)
+    }
+
+    pub fn import_signature(
+        inout self,
+        cc: u32,
+        in params: Slice[AbiParam],
+        in returns: Slice[AbiParam]
+    ) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        self.f.new_sig(cc, in params, in returns)
+    }
+
+    // `declare_func_in_func`: the signature, then the external function.
+    pub fn import_function(
+        inout self,
+        func_id: u32,
+        cc: u32,
+        in params: Slice[AbiParam],
+        in returns: Slice[AbiParam],
+        colocated: bool
+    ) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let sig = self.f.new_sig(cc, in params, in returns);
+        self.f.new_ext_func(ExtFunc {
+            kind: NameKind::User,
+            ns: 0,
+            index: func_id,
+            sig: sig,
+            colocated: colocated
+        })
+    }
+
+    pub fn set_import_colocated(inout self, fref: u32, colocated: bool) {
+        self.f.set_ext_colocated(fref, colocated);
+    }
+
+    // `declare_data_in_func`.
+    pub fn import_data(inout self, data_id: u32, colocated: bool, tls: bool) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        self.f.new_global(GlobalData {
+            ns: 1,
+            index: data_id,
+            offset: 0,
+            colocated: colocated,
+            tls: tls
+        })
+    }
+
+    pub fn set_global_colocated(inout self, gv: u32, colocated: bool) {
+        self.f.set_global_colocated(gv, colocated);
+    }
+
+    // ----- building -----------------------------------------------------------
+
+    // `FuncInstBuilder::build`: make the instruction and its results, put it
+    // at the bottom of the current block, and declare its successors.
+    fn build(inout self, data: InstData, in types: Slice[u32]) -> u32 {
+        if !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let i = self.f.make_inst(data);
+        self.f.make_results(i, in types);
+        self.f.append_inst(i, self.position);
+        if self.srcloc != NONE {
+            self.f.set_srcloc(i, self.srcloc);
+        }
+        let cat = data.cat;
+        if cat == Cat::Jump {
+            let d = self.f.dest(data.d0);
+            self.ssa.declare_block_predecessor(d.block, i);
+        } else if cat == Cat::Brif {
+            let t = self.f.dest(data.d0).block;
+            let e = self.f.dest(wrapping_add(data.d0, 1)).block;
+            self.ssa.declare_block_predecessor(t, i);
+            if t != e {
+                self.ssa.declare_block_predecessor(e, i);
+            }
+        } else if cat == Cat::BrTable {
+            // Each block once, in table order.
+            let n = self.f.ndests(i);
+            let mut seen = ChunkSeq::new[u32]();
+            for k in 0..w(n) {
+                let b = self.f.dest(self.f.dest_id(i, n32(k))).block;
+                let mut dup = false;
+                for s in 0..seen.len() {
+                    if u32_at(in seen, s) == b {
+                        dup = true;
+                    }
+                }
+                if !dup {
+                    seen.push(b);
+                    self.ssa.declare_block_predecessor(b, i);
+                }
+            }
+        }
+        if is_terminator(cat) {
+            self.set_status(self.position, FILLED);
+        }
+        self.last = i;
+        i
+    }
+
+    // An instruction with one result of `ty` and arguments `args`.
+    fn one(inout self, data: InstData, in args: Slice[u32], ty: u32) -> u32 {
+        if !self.ok() || !self.valid_all(in args) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_args(in args);
+        row.an = n32(args.len());
+        let mut types = ChunkSeq::new[u32]();
+        types.push(ty);
+        let i = self.build(row, in types.as_slice());
+        if i == NONE {
+            return NONE;
+        }
+        self.f.result(i, 0)
+    }
+
+    // An instruction with no results.
+    fn none(inout self, data: InstData, in args: Slice[u32]) -> u32 {
+        if !self.ok() || !self.valid_all(in args) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_args(in args);
+        row.an = n32(args.len());
+        let types = ChunkSeq::new[u32]();
+        self.build(row, in types.as_slice())
+    }
+
+    fn ty_of(in self, v: u32) -> u32 {
+        self.f.value_type(v)
+    }
+
+    pub fn iconst(inout self, ty: u32, imm: u64) -> u32 {
+        let mut r = row(Cat::Iconst, 0, ty);
+        r.imm = mask(imm, lane_bits(lane(ty)));
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn f32const(inout self, bits: u32) -> u32 {
+        let mut r = row(Cat::F32const, 0, TY_F32);
+        r.imm = w(bits);
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), TY_F32)
+    }
+
+    pub fn f64const(inout self, bits: u64) -> u32 {
+        let mut r = row(Cat::F64const, 0, TY_F64);
+        r.imm = bits;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), TY_F64)
+    }
+
+    pub fn binary(inout self, op: u32, x: u32, y: u32) -> u32 {
+        if op == 0 || op > 38 {
+            self.fail("unknown binary opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let args = pair(x, y);
+        self.one(row(Cat::Binary, op, ty), in args.as_slice(), ty)
+    }
+
+    pub fn binary_imm(inout self, op: u32, x: u32, imm: u64) -> u32 {
+        let known = (op >= 1 && op <= 7) || (op >= 10 && op <= 12) || (op >= 16 && op <= 20);
+        if !known {
+            self.fail("unknown binary_imm opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let mut r = row(Cat::BinaryImm, op, ty);
+        r.imm = if op == BIN_IMM_SDIV || op == BIN_IMM_SREM {
+            mask(imm, bits_of(ty))
+        } else {
+            imm
+        };
+        let args = single(x);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn unary(inout self, op: u32, x: u32) -> u32 {
+        if op == 0 || op > UN_FVDEMOTE || op == 17 {
+            self.fail("unknown unary opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let tx = self.ty_of(x);
+        let ty = if op == UN_VANY_TRUE || op == UN_VALL_TRUE {
+            TY_I8
+        } else if op == UN_FVPROMOTE_LOW {
+            vector(TY_F64, F64X2_LOG2)
+        } else if op == UN_FVDEMOTE {
+            vector(TY_F32, F32X4_LOG2)
+        } else {
+            tx
+        };
+        let args = single(x);
+        self.one(row(Cat::Unary, op, ty), in args.as_slice(), ty)
+    }
+
+    pub fn convert(inout self, op: u32, ty: u32, x: u32) -> u32 {
+        if op == 0 || op > CONVERT_LAST {
+            self.fail("unknown convert opcode");
+            return NONE;
+        }
+        let args = single(x);
+        self.one(row(Cat::Convert, op, ty), in args.as_slice(), ty)
+    }
+
+    pub fn ternary(inout self, op: u32, x: u32, y: u32, z: u32) -> u32 {
+        if op == 0 || op > TERNARY_LAST {
+            self.fail("unknown ternary opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) || !self.valid(y) {
+            return NONE;
+        }
+        // select(c, x, y) and the like take the type of the second operand;
+        // fma all three.
+        let ty = self.ty_of(y);
+        let mut args = pair(x, y);
+        args.push(z);
+        self.one(row(Cat::Ternary, op, ty), in args.as_slice(), ty)
+    }
+
+    // The value result; `inst_result(1)` reads the flag.
+    pub fn overflow(inout self, op: u32, x: u32, y: u32) -> u32 {
+        if op == 0 || op > OVERFLOW_LAST {
+            self.fail("unknown overflow opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) || !self.valid(y) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let mut r = row(Cat::Overflow, op, ty);
+        let args = pair(x, y);
+        r.a0 = self.f.push_args(in args.as_slice());
+        r.an = 2;
+        let mut types = ChunkSeq::new[u32]();
+        types.push(ty);
+        types.push(TY_I8);
+        let i = self.build(r, in types.as_slice());
+        if i == NONE {
+            return NONE;
+        }
+        self.f.result(i, 0)
+    }
+
+    pub fn icmp(inout self, cc: u32, x: u32, y: u32) -> u32 {
+        if cc > CC_LAST {
+            self.fail("unknown IntCC");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = truthy(self.ty_of(x));
+        let mut r = row(Cat::Icmp, 0, self.ty_of(x));
+        r.flags = cc;
+        let args = pair(x, y);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn icmp_imm(inout self, cc: u32, x: u32, imm: u64) -> u32 {
+        if cc > CC_LAST {
+            self.fail("unknown IntCC");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let tx = self.ty_of(x);
+        let mut r = row(Cat::IcmpImm, 0, tx);
+        r.flags = cc;
+        // Signed conditions keep only the type's bits (`mask_immediates`).
+        r.imm = if cc >= CC_SLT && cc <= CC_SLE {
+            mask(imm, bits_of(tx))
+        } else {
+            imm
+        };
+        let args = single(x);
+        self.one(r, in args.as_slice(), truthy(tx))
+    }
+
+    pub fn fcmp(inout self, cc: u32, x: u32, y: u32) -> u32 {
+        if cc > FLOAT_CC_LAST {
+            self.fail("unknown FloatCC");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let tx = self.ty_of(x);
+        let mut r = row(Cat::Fcmp, 0, tx);
+        r.flags = cc;
+        let args = pair(x, y);
+        self.one(r, in args.as_slice(), truthy(tx))
+    }
+
+    pub fn load(inout self, op: u32, ty: u32, flags: u32, addr: u32, offset: u64) -> u32 {
+        if op == 0 || op > LOAD_LAST {
+            self.fail("unknown load opcode");
+            return NONE;
+        }
+        let rt = if op == LOAD_UNSIGNED_32 || op == LOAD_SIGNED_32 {
+            TY_I64
+        } else {
+            ty
+        };
+        let mut r = row(Cat::Load, op, rt);
+        r.flags = flags;
+        r.offset = offset;
+        let args = single(addr);
+        self.one(r, in args.as_slice(), rt)
+    }
+
+    pub fn store(inout self, op: u32, flags: u32, x: u32, addr: u32, offset: u64) {
+        if op == 0 || op > STORE_LAST {
+            self.fail("unknown store opcode");
+            return;
+        }
+        let mut r = row(Cat::Store, op, 0);
+        r.flags = flags;
+        r.offset = offset;
+        let args = pair(x, addr);
+        let i = self.none(r, in args.as_slice());
+    }
+
+    pub fn stack_addr(inout self, ty: u32, slot: u32, offset: u64) -> u32 {
+        let mut r = row(Cat::StackAddr, 0, ty);
+        r.ent = slot;
+        r.offset = offset;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn stack_load(inout self, ty: u32, slot: u32, offset: u64) -> u32 {
+        let mut r = row(Cat::StackLoad, 0, ty);
+        r.ent = slot;
+        r.offset = offset;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn stack_store(inout self, x: u32, slot: u32, offset: u64) {
+        let mut r = row(Cat::StackStore, 0, 0);
+        r.ent = slot;
+        r.offset = offset;
+        let args = single(x);
+        let i = self.none(r, in args.as_slice());
+    }
+
+    pub fn extractlane(inout self, x: u32, lane_index: u32) -> u32 {
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = lane(self.ty_of(x));
+        let mut r = row(Cat::Extractlane, 0, self.ty_of(x));
+        r.imm = w(lane_index);
+        let args = single(x);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn insertlane(inout self, x: u32, y: u32, lane_index: u32) -> u32 {
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let mut r = row(Cat::Insertlane, 0, ty);
+        r.imm = w(lane_index);
+        let args = pair(x, y);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn vconst(inout self, ty: u32, in data: Slice[u8]) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let c = self.f.insert_constant(in data);
+        let mut r = row(Cat::Vconst, 0, ty);
+        r.ent = c;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn shuffle(inout self, x: u32, y: u32, in mask_bytes: Slice[u8]) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        if mask_bytes.len() != SHUFFLE_MASK_BYTES {
+            self.fail("a shuffle mask has 16 bytes");
+            return NONE;
+        }
+        let imm = self.f.push_immediate(in mask_bytes);
+        let ty = vector(TY_I8, I8X16_LOG2);
+        let mut r = row(Cat::Shuffle, 0, ty);
+        r.ent = imm;
+        let args = pair(x, y);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn atomic_rmw(inout self, op: u32, ty: u32, flags: u32, addr: u32, x: u32) -> u32 {
+        if op == 0 || op > ATOMIC_RMW_LAST {
+            self.fail("unknown atomic_rmw opcode");
+            return NONE;
+        }
+        let mut r = row(Cat::AtomicRmw, op, ty);
+        r.flags = flags;
+        let args = pair(addr, x);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn atomic_load(inout self, ty: u32, flags: u32, addr: u32) -> u32 {
+        let mut r = row(Cat::AtomicLoad, 0, ty);
+        r.flags = flags;
+        let args = single(addr);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn atomic_store(inout self, flags: u32, x: u32, addr: u32) {
+        let mut r = row(Cat::AtomicStore, 0, 0);
+        r.flags = flags;
+        let args = pair(x, addr);
+        let i = self.none(r, in args.as_slice());
+    }
+
+    pub fn atomic_cas(inout self, flags: u32, addr: u32, expected: u32, replacement: u32) -> u32 {
+        if !self.ok() || !self.valid(replacement) {
+            return NONE;
+        }
+        let ty = self.ty_of(replacement);
+        let mut r = row(Cat::AtomicCas, 0, ty);
+        r.flags = flags;
+        let mut args = pair(addr, expected);
+        args.push(replacement);
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    // The low half; `inst_result(1)` reads the high one.
+    pub fn isplit(inout self, x: u32) -> u32 {
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let h = half(ty);
+        let mut r = row(Cat::Isplit, 0, ty);
+        let args = single(x);
+        r.a0 = self.f.push_args(in args.as_slice());
+        r.an = 1;
+        let mut types = ChunkSeq::new[u32]();
+        types.push(h);
+        types.push(h);
+        let i = self.build(r, in types.as_slice());
+        if i == NONE {
+            return NONE;
+        }
+        self.f.result(i, 0)
+    }
+
+    pub fn iconcat(inout self, lo: u32, hi: u32) -> u32 {
+        if !self.ok() || !self.valid(lo) {
+            return NONE;
+        }
+        let ty = double(self.ty_of(lo));
+        let args = pair(lo, hi);
+        self.one(row(Cat::Iconcat, 0, self.ty_of(lo)), in args.as_slice(), ty)
+    }
+
+    pub fn func_addr(inout self, ty: u32, fref: u32) -> u32 {
+        let mut r = row(Cat::FuncAddr, 0, ty);
+        r.ent = fref;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn symbol_value(inout self, ty: u32, gv: u32) -> u32 {
+        let mut r = row(Cat::SymbolValue, 0, ty);
+        r.ent = gv;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn global_value(inout self, ty: u32, gv: u32) -> u32 {
+        let mut r = row(Cat::GlobalValue, 0, ty);
+        r.ent = gv;
+        let args = ChunkSeq::new[u32]();
+        self.one(r, in args.as_slice(), ty)
+    }
+
+    pub fn get_stack_pointer(inout self, ty: u32) -> u32 {
+        let args = ChunkSeq::new[u32]();
+        self.one(row(Cat::GetStackPointer, 0, ty), in args.as_slice(), ty)
+    }
+
+    // A call's results are its signature's returns; returns how many.
+    fn call_with(inout self, data: InstData, sig: u32, in args: Slice[u32]) -> u32 {
+        if !self.ok() || !self.valid_all(in args) {
+            return NONE;
+        }
+        let mut r = data;
+        r.a0 = self.f.push_args(in args);
+        r.an = n32(args.len());
+        let sd = self.f.sig_data(sig);
+        let mut types = ChunkSeq::new[u32]();
+        for k in 0..w(sd.rn) {
+            types.push(self.f.sig_return_abi(sig, n32(k)).ty);
+        }
+        let i = self.build(r, in types.as_slice());
+        if i == NONE {
+            return NONE;
+        }
+        self.f.nresults(i)
+    }
+
+    pub fn call(inout self, fref: u32, in args: Slice[u32]) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let sig = self.f.ext_func(fref).sig;
+        let mut r = row(Cat::Call, 0, 0);
+        r.ent = fref;
+        self.call_with(r, sig, in args)
+    }
+
+    pub fn call_indirect(inout self, sigref: u32, callee: u32, in args: Slice[u32]) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let mut all = single(callee);
+        for k in 0..args.len() {
+            all.push(args.try_get(k).unwrap_or(NONE));
+        }
+        let mut r = row(Cat::CallIndirect, 0, 0);
+        r.ent = sigref;
+        self.call_with(r, sigref, in all.as_slice())
+    }
+
+    pub fn return_call(inout self, fref: u32, in args: Slice[u32]) {
+        let mut r = row(Cat::ReturnCall, 0, 0);
+        r.ent = fref;
+        let i = self.none(r, in args);
+    }
+
+    pub fn jump(inout self, b: u32, in args: Slice[u32]) {
+        if !self.ok() || !self.valid_block(b) || !self.valid_all(in args) {
+            return;
+        }
+        let mut r = row(Cat::Jump, 0, 0);
+        r.d0 = self.f.push_dest(b, in args);
+        r.dn = 1;
+        let types = ChunkSeq::new[u32]();
+        let i = self.build(r, in types.as_slice());
+    }
+
+    pub fn brif(inout self, c: u32, t: u32, in targs: Slice[u32], e: u32, in eargs: Slice[u32]) {
+        if !self.ok() || !self.valid(c) || !self.valid_block(t) || !self.valid_block(e) {
+            return;
+        }
+        if !self.valid_all(in targs) || !self.valid_all(in eargs) {
+            return;
+        }
+        let mut r = row(Cat::Brif, 0, 0);
+        let args = single(c);
+        r.a0 = self.f.push_args(in args.as_slice());
+        r.an = 1;
+        r.d0 = self.f.push_dest(t, in targs);
+        let d1 = self.f.push_dest(e, in eargs);
+        r.dn = 2;
+        let types = ChunkSeq::new[u32]();
+        let i = self.build(r, in types.as_slice());
+    }
+
+    // A `br_table` on `x` over table `table`.
+    fn br_table(inout self, x: u32, table: u32) {
+        let mut r = row(Cat::BrTable, 0, 0);
+        r.ent = table;
+        let args = single(x);
+        let i = self.none(r, in args.as_slice());
+    }
+
+    pub fn return_(inout self, in vals: Slice[u32]) {
+        let i = self.none(row(Cat::Return, 0, 0), in vals);
+    }
+
+    pub fn trap(inout self, code: u32) {
+        let mut r = row(Cat::Trap, 0, 0);
+        r.imm = w(code);
+        let args = ChunkSeq::new[u32]();
+        let i = self.none(r, in args.as_slice());
+    }
+
+    pub fn trap_if(inout self, c: u32, if_nonzero: bool, code: u32) {
+        let mut r = row(if if_nonzero { Cat::Trapnz } else { Cat::Trapz }, 0, 0);
+        r.imm = w(code);
+        let args = single(c);
+        let i = self.none(r, in args.as_slice());
+    }
+
+    // Result `k` of the last instruction.
+    pub fn inst_result(inout self, k: u32) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        if self.last == NONE {
+            self.fail("no instruction yet");
+            return NONE;
+        }
+        let v = self.f.result(self.last, k);
+        if v == NONE {
+            self.fail("the last instruction has no such result");
+        }
+        v
+    }
+
+    // `call_memset` and `call_memmove`: a libcall import of the pointer
+    // type `ptr` and the default convention `cc`.
+    pub fn call_memset(inout self, ptr: u32, cc: u32, dst: u32, val: u32, count: u32) {
+        if !self.ok() {
+            return;
+        }
+        let mut params = ChunkSeq::new[AbiParam]();
+        params.push(AbiParam { ty: ptr, ext: 0 });
+        params.push(AbiParam { ty: TY_I32, ext: 0 });
+        params.push(AbiParam { ty: ptr, ext: 0 });
+        let mut returns = ChunkSeq::new[AbiParam]();
+        returns.push(AbiParam { ty: ptr, ext: 0 });
+        let sig = self.f.new_sig(cc, in params.as_slice(), in returns.as_slice());
+        let fref = self.f.new_ext_func(ExtFunc {
+            kind: NameKind::LibCall,
+            ns: 0,
+            index: LibCall::Memset,
+            sig: sig,
+            colocated: false
+        });
+        let ch = self.convert(CONVERT_UEXTEND, TY_I32, val);
+        let mut args = pair(dst, ch);
+        args.push(count);
+        let n = self.call(fref, in args.as_slice());
+    }
+
+    pub fn call_memmove(inout self, ptr: u32, cc: u32, dst: u32, src: u32, count: u32) {
+        if !self.ok() {
+            return;
+        }
+        let mut params = ChunkSeq::new[AbiParam]();
+        params.push(AbiParam { ty: ptr, ext: 0 });
+        params.push(AbiParam { ty: ptr, ext: 0 });
+        params.push(AbiParam { ty: ptr, ext: 0 });
+        let mut returns = ChunkSeq::new[AbiParam]();
+        returns.push(AbiParam { ty: ptr, ext: 0 });
+        let sig = self.f.new_sig(cc, in params.as_slice(), in returns.as_slice());
+        let fref = self.f.new_ext_func(ExtFunc {
+            kind: NameKind::LibCall,
+            ns: 0,
+            index: LibCall::Memmove,
+            sig: sig,
+            colocated: false
+        });
+        let mut args = pair(dst, src);
+        args.push(count);
+        let n = self.call(fref, in args.as_slice());
+    }
+
+    // `FunctionBuilder::finalize`: every block in use is sealed and filled.
+    pub fn finalize(inout self) -> bool {
+        if !self.ok() {
+            return false;
+        }
+        for b in 0..self.f.nblocks() {
+            let blk = n32(b);
+            if !self.is_pristine(blk) {
+                if !self.ssa.is_sealed(blk) {
+                    self.fail("FunctionBuilder finalized, but a block is not sealed");
+                    return false;
+                }
+                if !self.is_filled(blk) {
+                    self.fail("FunctionBuilder finalized, but a block is not filled");
+                    return false;
+                }
+            }
+        }
+        self.finalized = true;
+        true
+    }
+
+    pub fn is_finalized(in self) -> bool {
+        self.finalized
+    }
+
+    // ----- batches ------------------------------------------------------------
+
+    // `vcl_emit`: the word-encoded instructions of `code` (the shim's
+    // `batch` kinds), each answer pushed to `out`; how many, or NONE.
+    pub fn emit(inout self, in code: Slice[u64], inout out: ChunkSeq[u32]) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        let start = out.len();
+        let mut pc: u64 = 0;
+        loop {
+            if pc >= code.len() {
+                break;
+            }
+            let head = code.try_get(pc).unwrap_or(0);
+            let kind = head & BATCH_KIND_MASK;
+            let op = n32(wrapping_shr_u64(head, BATCH_OP_SHIFT) & BATCH_OP_MASK);
+            let ty = n32(wrapping_shr_u64(head, BATCH_TY_SHIFT));
+            let a1 = code.try_get(wrapping_add(pc, 1)).unwrap_or(0);
+            let a2 = code.try_get(wrapping_add(pc, 2)).unwrap_or(0);
+            let a3 = code.try_get(wrapping_add(pc, 3)).unwrap_or(0);
+            let a4 = code.try_get(wrapping_add(pc, 4)).unwrap_or(0);
+            let mut v = NONE;
+            let mut width: u64 = 0;
+            if kind == BATCH_ICONST {
+                v = self.iconst(ty, a1);
+                width = 2;
+            } else if kind == BATCH_BINARY {
+                v = self.binary(op, batch_value(in out, start, a1), batch_value(in out, start, a2));
+                width = 3;
+            } else if kind == BATCH_BINARY_IMM {
+                v = self.binary_imm(op, batch_value(in out, start, a1), a2);
+                width = 3;
+            } else if kind == BATCH_UNARY {
+                v = self.unary(op, batch_value(in out, start, a1));
+                width = 2;
+            } else if kind == BATCH_ICMP {
+                v = self.icmp(op, batch_value(in out, start, a1), batch_value(in out, start, a2));
+                width = 3;
+            } else if kind == BATCH_ICMP_IMM {
+                v = self.icmp_imm(op, batch_value(in out, start, a1), a2);
+                width = 3;
+            } else if kind == BATCH_CONVERT {
+                v = self.convert(op, ty, batch_value(in out, start, a1));
+                width = 2;
+            } else if kind == BATCH_TERNARY {
+                v = self.ternary(
+                    op,
+                    batch_value(in out, start, a1),
+                    batch_value(in out, start, a2),
+                    batch_value(in out, start, a3)
+                );
+                width = 4;
+            } else if kind == BATCH_LOAD {
+                v = self.load(op, ty, n32(a1), batch_value(in out, start, a2), sign_extend_32(a3));
+                width = 4;
+            } else if kind == BATCH_STORE {
+                self.store(
+                    op,
+                    n32(a1),
+                    batch_value(in out, start, a2),
+                    batch_value(in out, start, a3),
+                    sign_extend_32(a4)
+                );
+                width = 5;
+            } else {
+                self.fail("unknown batch kind");
+                return NONE;
+            }
+            if !self.ok() {
+                return NONE;
+            }
+            out.push(v);
+            pc = wrapping_add(pc, width);
+        }
+        n32(wrapping_sub(out.len(), start))
+    }
+
+    // ----- switch -------------------------------------------------------------
+
+    // `cranelift_frontend::Switch::emit`: jump to blocks[i] when `x` is
+    // indices[i], else to `otherwise`.
+    pub fn switch(
+        inout self,
+        x: u32,
+        otherwise: u32,
+        in indices: Slice[u64],
+        in blocks: Slice[u32]
+    ) {
+        if !self.ok() {
+            return;
+        }
+        if indices.len() != blocks.len() {
+            self.fail("switch indices and blocks differ in length");
+            return;
+        }
+        if !self.valid(x) {
+            return;
+        }
+        // The cases sorted by index (insertion sort keeps it simple).
+        let mut idx = ChunkSeq::new[u64]();
+        let mut blk = ChunkSeq::new[u32]();
+        for k in 0..indices.len() {
+            let i = indices.try_get(k).unwrap_or(0);
+            let b = blocks.try_get(k).unwrap_or(NONE);
+            let mut at = idx.len();
+            for s in 0..idx.len() {
+                if idx.try_get(s).unwrap_or(0) == i {
+                    self.fail("Tried to set the same switch entry twice");
+                    return;
+                }
+                if at == idx.len() && idx.try_get(s).unwrap_or(0) > i {
+                    at = s;
+                }
+            }
+            idx.push(0);
+            blk.push(NONE);
+            let mut s = wrapping_sub(idx.len(), 1);
+            loop {
+                if s <= at {
+                    break;
+                }
+                let ok = idx.try_set(s, idx.try_get(wrapping_sub(s, 1)).unwrap_or(0));
+                let ok2 = blk.try_set(s, blk.try_get(wrapping_sub(s, 1)).unwrap_or(NONE));
+                s = wrapping_sub(s, 1);
+            }
+            let ok3 = idx.try_set(at, i);
+            let ok4 = blk.try_set(at, b);
+        }
+        // Contiguous ranges: first index, blocks blk[r0..r0+rn].
+        let mut first = ChunkSeq::new[u64]();
+        let mut r0 = ChunkSeq::new[u64]();
+        let mut rn = ChunkSeq::new[u64]();
+        for k in 0..idx.len() {
+            let i = idx.try_get(k).unwrap_or(0);
+            let n = first.len();
+            let start = k == 0 || i > wrapping_add(idx.try_get(wrapping_sub(k, 1)).unwrap_or(0), 1);
+            if start {
+                first.push(i);
+                r0.push(k);
+                rn.push(1);
+            } else {
+                let last = wrapping_sub(n, 1);
+                let ok = rn.try_set(last, wrapping_add(rn.try_get(last).unwrap_or(0), 1));
+            }
+        }
+        self.search_tree(x, otherwise, in first, in r0, in rn, in blk);
+    }
+
+    fn search_tree(
+        inout self,
+        x: u32,
+        otherwise: u32,
+        in first: ChunkSeq[u64],
+        in r0: ChunkSeq[u64],
+        in rn: ChunkSeq[u64],
+        in blk: ChunkSeq[u32]
+    ) {
+        let n = first.len();
+        if n == 0 {
+            let none = ChunkSeq::new[u32]();
+            self.jump(otherwise, in none.as_slice());
+            return;
+        }
+        if n <= SEARCH_BRANCHES {
+            self.search_branches(x, otherwise, in first, in r0, in rn, in blk, 0, n);
+            return;
+        }
+        // The stack of (block, lo, hi) over the ranges.
+        let mut sb = ChunkSeq::new[u32]();
+        let mut slo = ChunkSeq::new[u64]();
+        let mut shi = ChunkSeq::new[u64]();
+        sb.push(NONE);
+        slo.push(0);
+        shi.push(n);
+        loop {
+            let depth = sb.len();
+            if depth == 0 {
+                break;
+            }
+            let top = wrapping_sub(depth, 1);
+            let b = u32_at(in sb, top);
+            let lo = slo.try_get(top).unwrap_or(0);
+            let hi = shi.try_get(top).unwrap_or(0);
+            let p1 = sb.pop();
+            let p2 = slo.pop();
+            let p3 = shi.pop();
+            if b != NONE {
+                self.switch_to_block(b);
+            }
+            let len = wrapping_sub(hi, lo);
+            if len <= SEARCH_BRANCHES {
+                self.search_branches(x, otherwise, in first, in r0, in rn, in blk, lo, hi);
+            } else {
+                let split = wrapping_add(lo, len / 2);
+                let left = self.create_block();
+                let right = self.create_block();
+                let first_index = first.try_get(split).unwrap_or(0);
+                let take_right = self.icmp_imm_wide(CC_UGE, x, first_index);
+                let none = ChunkSeq::new[u32]();
+                self.brif(take_right, right, in none.as_slice(), left, in none.as_slice());
+                self.seal_block(left);
+                self.seal_block(right);
+                sb.push(left);
+                slo.push(lo);
+                shi.push(split);
+                sb.push(right);
+                slo.push(split);
+                shi.push(hi);
+            }
+            if !self.ok() {
+                return;
+            }
+        }
+    }
+
+    fn search_branches(
+        inout self,
+        x: u32,
+        otherwise: u32,
+        in first: ChunkSeq[u64],
+        in r0: ChunkSeq[u64],
+        in rn: ChunkSeq[u64],
+        in blk: ChunkSeq[u32],
+        lo: u64,
+        hi: u64
+    ) {
+        let none = ChunkSeq::new[u32]();
+        let count = wrapping_sub(hi, lo);
+        for step in 0..count {
+            // Last range first.
+            let ix = wrapping_sub(wrapping_sub(hi, 1), step);
+            let alternate = if ix == lo {
+                otherwise
+            } else {
+                self.create_block()
+            };
+            let fi = first.try_get(ix).unwrap_or(0);
+            let start = r0.try_get(ix).unwrap_or(0);
+            let len = rn.try_get(ix).unwrap_or(0);
+            if fi == 0 {
+                if len == 1 {
+                    let only = u32_at(in blk, start);
+                    self.brif(x, otherwise, in none.as_slice(), only, in none.as_slice());
+                } else {
+                    self.jump_table(x, otherwise, 0, in blk, start, len);
+                }
+            } else if len == 1 {
+                let only = u32_at(in blk, start);
+                let good = self.icmp_imm_wide(CC_EQ, x, fi);
+                self.brif(good, only, in none.as_slice(), alternate, in none.as_slice());
+            } else {
+                let good = self.icmp_imm_wide(CC_UGE, x, fi);
+                let jt = self.create_block();
+                self.brif(good, jt, in none.as_slice(), alternate, in none.as_slice());
+                self.seal_block(jt);
+                self.switch_to_block(jt);
+                self.jump_table(x, otherwise, fi, in blk, start, len);
+            }
+            if alternate != otherwise {
+                self.seal_block(alternate);
+                self.switch_to_block(alternate);
+            }
+        }
+    }
+
+    // `icmp_imm_u128` for an index that fits in 64 bits.
+    fn icmp_imm_wide(inout self, cc: u32, x: u32, y: u64) -> u32 {
+        if self.ty_of(x) != TY_I128 || y <= 9223372036854775807 {
+            return self.icmp_imm(cc, x, y);
+        }
+        let lsb = self.iconst(TY_I64, y);
+        let msb = self.iconst(TY_I64, 0);
+        let index = self.iconcat(lsb, msb);
+        self.icmp(cc, x, index)
+    }
+
+    fn jump_table(
+        inout self,
+        x: u32,
+        otherwise: u32,
+        first_index: u64,
+        in blk: ChunkSeq[u32],
+        start: u64,
+        len: u64
+    ) {
+        // block, 0 arguments, per destination; the default first.
+        let mut spec = ChunkSeq::new[u32]();
+        spec.push(otherwise);
+        spec.push(0);
+        for k in 0..len {
+            spec.push(u32_at(in blk, wrapping_add(start, k)));
+            spec.push(0);
+        }
+        let table = self.f.new_table(in spec.as_slice());
+        let mut discr = x;
+        if first_index != 0 {
+            discr = self.binary_imm(BIN_IMM_IADD, x, wrapping_neg_u64(first_index));
+        }
+        let bits = bits_of(self.ty_of(discr));
+        if bits > TABLE_INDEX_BITS {
+            let next = self.create_block();
+            let big = self.icmp_imm(CC_UGT, discr, U32_MAX);
+            let none = ChunkSeq::new[u32]();
+            self.brif(big, otherwise, in none.as_slice(), next, in none.as_slice());
+            self.seal_block(next);
+            self.switch_to_block(next);
+            discr = self.convert(CONVERT_IREDUCE, TY_I32, discr);
+        } else if bits < TABLE_INDEX_BITS {
+            discr = self.convert(CONVERT_UEXTEND, TY_I32, discr);
+        }
+        self.br_table(discr, table);
+    }
+}
+
+// A type's bits (`Type::bits`: every lane).
+pub fn bits_of(ty: u32) -> u64 {
+    wrapping_shl_u64(lane_bits(lane(ty)), lanes_log2(ty))
+}
+
+fn wrapping_neg_u64(x: u64) -> u64 {
+    wrapping_sub(0, x)
+}
+
+fn single(v: u32) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::new[u32]();
+    s.push(v);
+    s
+}
+
+fn pair(a: u32, b: u32) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::new[u32]();
+    s.push(a);
+    s.push(b);
+    s
+}
+
+// An operand of a batch: an earlier answer, or a value number.
+fn batch_value(in out: ChunkSeq[u32], start: u64, word: u64) -> u32 {
+    if (word & BATCH_RESULT) != 0 {
+        let i = word & LOW_32;
+        return u32_at(in out, wrapping_add(start, i));
+    }
+    n32(word)
+}
+
+// An `i32` offset word as the 64 bits of its value.
+pub fn sign_extend_32(word: u64) -> u64 {
+    let low = word & LOW_32;
+    if (low & SIGN_32) != 0 {
+        low | HIGH_32
+    } else {
+        low
+    }
+}

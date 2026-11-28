@@ -33,6 +33,8 @@ mod check_harness;
 mod check_words;
 #[path = "../../../tests/common/codegen_calls_words.rs"]
 mod codegen_calls_words;
+#[path = "common/cranelift_native.rs"]
+mod cranelift_native;
 #[path = "../../../tests/self_host_codegen_export/words.rs"]
 mod export_words;
 #[path = "../../../tests/common/ir_words.rs"]
@@ -653,4 +655,78 @@ fn malformed_requests_are_refused() {
         let short = &whole[..whole.len() - cut * WORD_BYTES];
         assert!(refused(short), "a request without {what}");
     }
+}
+
+/// The package that rebuilds the shim's functions in Vesper (SH7 slice 6,
+/// #2216).
+const CRANELIFT_NATIVE: &str = "packages/vesper-cranelift-native";
+
+/// Every function the driver built through the shim, replayed through
+/// @vesper/cranelift-native's builder from the shim's record of the calls:
+/// each call gives the same answer, and the function it builds, rebuilt
+/// with Cranelift's data-flow graph, prints as the shim's function.
+#[test]
+fn cranelift_native_builds_the_same_functions() {
+    let replay = check_harness::Package::load(CRANELIFT_NATIVE).entry("replay_trace", true);
+    let mut functions = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            functions += 1;
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let words = replay.words(&bytes);
+            let fail = |why: String| format!("{library} function {n}: {why}");
+            match words.first().copied() {
+                Some(cranelift_native::REPLAYED) => {}
+                Some(cranelift_native::DIVERGED) => {
+                    failures.push(fail(format!(
+                        "call {} (code {}) answered {} for the shim's {}",
+                        words.get(1).copied().unwrap_or(0),
+                        words.get(2).copied().unwrap_or(0),
+                        words.get(4).copied().unwrap_or(0),
+                        words.get(3).copied().unwrap_or(0),
+                    )));
+                    continue;
+                }
+                Some(cranelift_native::REFUSED) => {
+                    let text: Vec<u8> = words.iter().skip(2).map(|&b| b as u8).collect();
+                    let text = String::from_utf8_lossy(&text);
+                    failures.push(fail(format!(
+                        "call {} refused: {text}",
+                        words.get(1).copied().unwrap_or(0)
+                    )));
+                    continue;
+                }
+                other => {
+                    failures.push(fail(format!("malformed answer {other:?}")));
+                    continue;
+                }
+            }
+            match cranelift_native::rebuild(&words[1..]) {
+                Ok(func) => {
+                    let vesper = func.display().to_string();
+                    if let Some(d) = check_harness::first_difference(&t.clif, &vesper) {
+                        failures.push(fail(d));
+                    }
+                }
+                Err(why) => failures.push(fail(format!("cannot rebuild: {why}"))),
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native: {} of {functions} functions the same",
+        functions - failures.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
