@@ -45,8 +45,8 @@ use @vesper/cranelift::{
     ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const,
     ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fmul, ins_fneg, ins_fsub, ins_iadd, ins_icmp,
     ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_isub,
-    ins_jump, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend, ins_srem, ins_sshr,
-    ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result, invalid,
+    ins_jump, ins_jump0, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend, ins_srem,
+    ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result, invalid,
     is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64, ty_i128, ty_i32,
     ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm, ins_load,
     ins_stack_addr, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
@@ -58,7 +58,10 @@ use @vesper/cranelift::{
     sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/codegen-seq-emit::common::{runtime_call};
+use @vesper/codegen-seq-emit::bytes::{seq_fill_elems};
+use @vesper/codegen-seq-emit::common::{
+    ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
+};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -185,6 +188,13 @@ const SEQ_GROW: Str = "vesper_seq_grow";
 // `ChunkSeq::new` (#2750), and the runtime's shared empty header.
 const SEQ_NEW: u64 = 37;
 const SEQ_EMPTY: Str = "vesper_seq_empty";
+// A `ChunkSeq`'s `resize` and `extend` (#2750).
+const SEQ_RESIZE: u64 = 38;
+const SEQ_EXTEND: u64 = 39;
+// What `seq_reserve_then` stores once the room is there (`Tail::form`).
+const TAIL_PUSH: u64 = 0;
+const TAIL_RESIZE: u64 = 1;
+const TAIL_EXTEND: u64 = 2;
 // The plan's runtime word (@vesper/codegen-scalar's `body_runtime`): the
 // body grows a sequence, reads the shared empty header, or frees one
 // (`RUNTIME_FREES`).
@@ -511,6 +521,20 @@ fn foreign_ext(scalar: u64) -> u32 {
 }
 
 // A reader over the request's words (0 past the end, as `call_arg`).
+// What `seq_reserve_then` stores once there is room (`Body::tail`): a
+// pushed element, a `resize` fill or an `extend` move. `len` is the old
+// length and `to` the new one; `source` is the moved view.
+copy struct Tail {
+    form: u64,
+    len: Value,
+    to: Value,
+    value: Value,
+    stride: u64,
+    kind: u64,
+    desc: ElemDesc,
+    source: (Value, Value, Value),
+}
+
 struct Words {
     args: ChunkSeq[u64],
     at: u64,
@@ -2242,6 +2266,12 @@ impl Body {
         if form == SEQ_PUSH {
             return self.seq_push(inout b, inout m, inout w, x, y);
         }
+        if form == SEQ_RESIZE {
+            return self.seq_resize(inout b, inout m, inout w, x, y, z);
+        }
+        if form == SEQ_EXTEND {
+            return self.seq_extend(inout b, inout m, inout w, x, y);
+        }
         if form == SEQ_TRY_SET {
             return self.seq_try_set(inout b, inout m, inout w, x, y, z);
         }
@@ -2621,29 +2651,163 @@ impl Body {
         let local = w.next();
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let next = ins_iadd_imm(inout b, len, 1);
+        let t = Tail {
+            form: TAIL_PUSH,
+            len: len,
+            to: next,
+            value: y,
+            stride: stride,
+            kind: kind,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: (x, x, x),
+        };
+        self.reserve_then(inout b, inout m, x, next, local, t);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `resize` (the walk's hosted path): a shorter length stored at once,
+    // a longer one filled with `v` once `seq_reserve_then` has the room.
+    fn seq_resize(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        n: Value,
+        v: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let stride = w.next();
+        let flags = w.next();
+        let ty = w.next();
+        let local = w.next();
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let longer = ins_icmp(inout b, cc_ugt(), n, len);
+        let grow = create_block(inout b);
+        let shrink = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, longer, grow, shrink);
+        switch_to_block(inout b, shrink);
+        let shorter = ins_icmp(inout b, cc_ult(), n, len);
+        seq_set_len_if(inout b, x, shorter, n);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, grow);
+        let t = Tail {
+            form: TAIL_RESIZE,
+            len: len,
+            to: n,
+            value: v,
+            stride: stride,
+            kind: 0,
+            desc: ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) },
+            source: (x, x, x),
+        };
+        self.reserve_then(inout b, inout m, x, n, local, t);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `extend` from a slice or a sequence `y`: its elements moved after
+    // the receiver's once `seq_reserve_then` has the room.
+    fn seq_extend(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let stride = w.next();
+        let local = w.next();
+        let from_seq = w.next() != 0;
+        let source = if from_seq {
+            self.chunk_view(inout b, y)
+        } else {
+            self.seq_view(inout b, y)
+        };
+        let (_, _, slen) = source;
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let needed = ins_iadd(inout b, len, slen);
+        let t = Tail {
+            form: TAIL_EXTEND,
+            len: len,
+            to: needed,
+            value: y,
+            stride: stride,
+            kind: 0,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: source,
+        };
+        self.reserve_then(inout b, inout m, x, needed, local, t);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `seq_reserve_then`: the tail through handle `x` when `needed` fits
+    // its capacity, else (cold) through the handle `vesper_seq_grow`
+    // returns, written back to the receiver's `local` first.
+    fn reserve_then(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        x: Value,
+        needed: Value,
+        local: u64,
+        t: Tail
+    ) eff [Ffi[Cranelift]] {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
-        let fits = ins_icmp(inout b, cc_ule(), next, cap);
+        let fits = ins_icmp(inout b, cc_ule(), needed, cap);
         let fast = create_block(inout b);
         let grow = create_block(inout b);
         let done = create_block(inout b);
-        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_brif0(inout b, fits, fast, grow);
         switch_to_block(inout b, fast);
-        self.push_tail(inout b, x, len, next, y, stride, kind);
-        ins_jump(inout b, done, in none.as_slice());
+        self.tail(inout b, in m, x, t);
+        ins_jump0(inout b, done);
         switch_to_block(inout b, grow);
         set_cold_block(inout b, grow);
-        let sv = ins_iconst(inout b, ty_i64(), wrapping_i64(stride));
+        let sv = ins_iconst(inout b, ty_i64(), wrapping_i64(t.stride));
         let mut rargs: ChunkSeq[u32] = ChunkSeq::new[u32]();
         rargs.push(x.id);
         rargs.push(sv.id);
-        rargs.push(next.id);
+        rargs.push(needed.id);
         let grown = runtime_call(inout b, inout m, in SEQ_GROW, in rargs.as_slice());
         self.write_back(inout b, local, grown);
-        self.push_tail(inout b, grown, len, next, y, stride, kind);
-        ins_jump(inout b, done, in none.as_slice());
+        self.tail(inout b, in m, grown, t);
+        ins_jump0(inout b, done);
         switch_to_block(inout b, done);
-        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // The store `seq_reserve_then` makes through handle `h`.
+    fn tail(inout self, inout b: Builder, in m: Module, h: Value, t: Tail) eff [Ffi[Cranelift]] {
+        if t.form == TAIL_PUSH {
+            self.push_tail(inout b, h, t.len, t.to, t.value, t.stride, t.kind);
+        } else if t.form == TAIL_RESIZE {
+            // `SEQ_RESIZE_GROW_TAIL`
+            let added = ins_isub(inout b, t.to, t.len);
+            seq_fill_elems(
+                inout b,
+                in m,
+                h,
+                t.len,
+                added,
+                t.value,
+                t.desc,
+                self.optimize,
+                NO_VALUE_WORD,
+                false
+            );
+            ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
+        } else {
+            // `SEQ_EXTEND_TAIL`
+            let (sh, sstart, slen) = t.source;
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let dst = self.seq_elem_addr(inout b, h, zero, t.len, t.stride);
+            let src = self.seq_elem_addr(inout b, sh, sstart, zero, t.stride);
+            let bytes = ins_imul_imm(inout b, slen, wrapping_i64(t.stride));
+            seq_move(inout b, in m, dst, src, bytes);
+            let some = ins_icmp_imm(inout b, cc_ne(), slen, 0);
+            seq_set_len_if(inout b, h, some, t.to);
+        }
     }
 
     // `push`'s store through handle `h`: the element at `len`, then the

@@ -46,7 +46,7 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use super::{
     CONV_NARROW, FOP_ABS, FOP_CEIL, FOP_FLOOR, FOP_FMA, FOP_FROM_BITS_F32, FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
-    FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get,
+    FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
     kind_unsigned
 };
 use super::blocks::{layout};
@@ -203,6 +203,24 @@ const SEQ_SET: u64 = 35;
 const SEQ_PUSH: u64 = 36;
 // `ChunkSeq::new`: the shared empty header (`seq_empty_header`).
 const SEQ_NEW: u64 = 37;
+// A `ChunkSeq`'s `resize` (`SEQ_RESIZE_CMP`, `SEQ_RESIZE_SHRINK`, then
+// `seq_reserve_then` with `SEQ_RESIZE_GROW_TAIL`): the element's stride
+// and `seq_elem_desc` flags and type code, then the receiver's local.
+const SEQ_RESIZE: u64 = 38;
+// A `ChunkSeq`'s `extend` from a slice or a sequence (`seq_reserve_then`
+// with `SEQ_EXTEND_TAIL`): the element's stride, the receiver's local,
+// then whether the source is a sequence.
+const SEQ_EXTEND: u64 = 39;
+// `seq_elem_desc`'s flag bits and the shift of its integer bit count.
+const ELEM_SIGNED: u64 = 2;
+const ELEM_F64: u64 = 16;
+const ELEM_BITS_SHIFT: u64 = 8;
+// `codegen_swap::ty_code` of the one-word scalar lanes.
+const TY_CODE_I8: u64 = 1;
+const TY_CODE_I16: u64 = 2;
+const TY_CODE_I32: u64 = 3;
+const TY_CODE_I64: u64 = 4;
+const TY_CODE_F64: u64 = 7;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -3282,6 +3300,40 @@ impl Gen {
             extra.push(l);
             return true;
         }
+        if chunk && n == 3 && label == ops_s.seq_resize {
+            let (stride, lane) = self.body_elem(receiver);
+            let l = self.body_receiver_local(in h, i);
+            if stride == 0 || l == NONE64 {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+            extra.push(SEQ_RESIZE);
+            extra.push(stride);
+            extra.push(flags);
+            extra.push(ty);
+            extra.push(l);
+            return true;
+        }
+        if chunk && n == 2 && label == ops_s.seq_extend {
+            let (stride, lane) = self.body_elem(receiver);
+            let l = self.body_receiver_local(in h, i);
+            let source = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 1)))
+            );
+            let sn = self.ctx.types.node(source);
+            let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
+            let from_slice = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.slice;
+            if stride == 0 || l == NONE64 || !(from_seq || from_slice) {
+                return false;
+            }
+            extra.push(SEQ_EXTEND);
+            extra.push(stride);
+            extra.push(l);
+            extra.push(if from_seq { 1 } else { 0 });
+            return true;
+        }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
         if n == 2 && get {
             let (stride, lane) = self.body_elem(receiver);
@@ -3982,7 +4034,10 @@ impl Gen {
                 if pool.kind != POOL_SEQ {
                     continue;
                 }
-                if pool.label == self.ops.seq_push {
+                if pool.label == self.ops.seq_push
+                    || pool.label == self.ops.seq_resize
+                    || pool.label == self.ops.seq_extend
+                {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
@@ -3990,6 +4045,33 @@ impl Gen {
             }
         }
         uses
+    }
+
+    // `seq_elem_desc` of one-word element `elem` of `stride` bytes on
+    // `lane`: its flags (signedness and integer bits, or an `f64`) and
+    // `ty_code` of its scalar.
+    fn body_elem_desc(in self, elem: u32, stride: u64, lane: u64) -> (u64, u64) {
+        if lane == LANE_F64 {
+            return (ELEM_F64, TY_CODE_F64);
+        }
+        let kind = self.kind_of(elem);
+        let mut flags: u64 = 0;
+        if kind != 0 {
+            if !kind_unsigned(kind) {
+                flags = flags | ELEM_SIGNED;
+            }
+            flags = flags | (kind_bits(kind) << ELEM_BITS_SHIFT);
+        }
+        let ty = if stride == STRIDE_BYTE {
+            TY_CODE_I8
+        } else if stride == STRIDE_HALF {
+            TY_CODE_I16
+        } else if stride == STRIDE_QUARTER {
+            TY_CODE_I32
+        } else {
+            TY_CODE_I64
+        };
+        (flags, ty)
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).

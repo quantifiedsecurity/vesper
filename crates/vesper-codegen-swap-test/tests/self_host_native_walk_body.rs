@@ -3322,6 +3322,17 @@ fn resize_to(inout s: ChunkSeq[u64], n: u64) {
         s.resize(n, 0);
     }
 }
+fn shrink_to(inout s: ChunkSeq[u8], n: u64) -> u64 {
+    s.resize(n, 7);
+    s.len()
+}
+fn append(inout s: ChunkSeq[u64], in xs: Slice[u64]) {
+    s.extend(in xs);
+}
+fn append_seq(inout s: ChunkSeq[u16], in t: ChunkSeq[u16]) -> u64 {
+    s.extend(in t.as_slice());
+    s.len()
+}
 fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
     s.try_set(i, x)
 }
@@ -3361,9 +3372,16 @@ fn main() -> i64 {
     grow(inout w, 13);
     let g = grow_twice(inout q, 6);
     resize_to(inout w, 6);
+    let mut sb: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let sl = shrink_to(inout sb, 5) ^ shrink_to(inout sb, 2) ^ shrink_to(inout sb, 9);
+    let mut ws: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    append(inout ws, in w.as_slice());
+    append(inout ws, in w.as_slice());
+    let mut hs: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let hl = append_seq(inout hs, in h) ^ append_seq(inout hs, in h) ^ ws.len() ^ sl;
     let ok = set_at(inout w, 4, 99);
     let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
-        ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
+        ^ relay_len(in w) ^ g ^ hl ^ (if ok { 1 } else { 0 });
     let m = pass_on(41);
     let mut e = fresh();
     grow(inout e, 3);
@@ -3414,7 +3432,7 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 54;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
 /// when bound again and at each return, left empty when moved out; and
