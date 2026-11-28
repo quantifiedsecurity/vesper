@@ -64,7 +64,10 @@ use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
-use @vesper/place-ir::{Op, Program, Term, read_program};
+use @vesper/place-ir::{Program, read_program};
+use @vesper/codegen-aggregates::homes::{
+    HOMES_ELSEWHERE, HOMES_LISTED, HOMES_SPLIT, HOMES_UNPLANNED
+};
 use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
@@ -73,7 +76,7 @@ use self::declare::{
     Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
     declare_library, declared_new, exports_new
 };
-use self::generic::{NO_INSTANCE_PLAN, instance_plans};
+use self::generic::{HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
 
 // The answer's status words.
 const OK: u64 = 0;
@@ -124,12 +127,6 @@ const NO_PLAN: u64 = 18446744073709551615;
 // A header parameter's words before its paths: name, pass, path count,
 // type, span start and end.
 const HEADER_PARAM_WORDS: u64 = 6;
-// A block header's words besides its incoming token pairs before the
-// parameters (@vesper/place-ir `read_block`): the entry token, the
-// incoming count and the outgoing token.
-const BLOCK_HEADER_WORDS: u64 = 3;
-// The words of each incoming token pair (block, token).
-const TOKEN_PAIR_WORDS: u64 = 2;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
 const NO_BODY_PLAN: Str = "no body plan for a definition: ";
@@ -138,7 +135,11 @@ const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
-const RESULT_HOMES: Str = "a definition builds its result in place, which needs result homes: ";
+const RESULT_HOMES: Str = "a definition builds its result in place, but has no result pointer: ";
+const NO_HOMES: Str = "a definition has no result homes: ";
+const SPLIT_LOCALS: Str = "a definition splits locals, which the walk lowers itself: ";
+const ELSEWHERE_HOMES: Str = "a definition builds a value in place outside its result: ";
+const NO_REFUSAL: Str = "";
 
 pub struct Reader {
     pub pos: u64,
@@ -304,9 +305,30 @@ fn define_one(
     // pointer parameter, or a register result's local buffer.
     let kind = at64(in d.result_kind, index);
     let words = at64(in d.result_words, index);
-    if (kind == RESULT_SRET || kind == RESULT_BUFFER) && plans.result_built(index) {
+    // The values `aggregates::plan` builds in the result (#2843), on the
+    // optimize path. The walk keeps a graph with split locals or another
+    // home, or with a result home but no result pointer, to itself.
+    let homes = plans.homes_of(index, optimize == SET);
+    let has_pointer = kind == RESULT_SRET || kind == RESULT_BUFFER;
+    let home_status = if homes.len() == 0 {
+        HOMES_UNPLANNED
+    } else {
+        at64(in homes, 0)
+    };
+    let refusal = if home_status == HOMES_SPLIT {
+        SPLIT_LOCALS
+    } else if home_status == HOMES_ELSEWHERE {
+        ELSEWHERE_HOMES
+    } else if home_status != HOMES_LISTED {
+        NO_HOMES
+    } else if at64(in homes, 1) != 0 && !has_pointer {
+        RESULT_HOMES
+    } else {
+        NO_REFUSAL
+    };
+    if refusal.len() != 0 {
         builder_free(b);
-        err.extend(in RESULT_HOMES.as_bytes());
+        err.extend(in refusal.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
         return err;
@@ -339,7 +361,7 @@ fn define_one(
     args.push(nc);
     args.extend(in callees.as_slice());
     args.push(result);
-    args.push(0);
+    args.extend(in homes[1..homes.len()]);
     // No parameter has an address: every one is its block parameter
     // (`codegen_swap::body::NO_VALUE` per parameter, #2563).
     args.push(widen_u64(wrapping_sub(np, first)));
@@ -490,14 +512,16 @@ pub struct Plans {
     // per instance: the graph half of the plain gate (`graph_plain` of its
     // function's graph; 0 when the program has no graph for it)
     graph: ChunkSeq[u64],
+    // on the optimize path, per instance: the start of its result homes
+    // entry in `homes` (`status, n, n indexes`, @vesper/codegen-aggregates
+    // `result_home_words`), `NO_PLAN` when it has none
+    home_at: ChunkSeq[u64],
+    homes: ChunkSeq[u64],
     // per instance: where its entry views start in `views` (NO_PLAN for
     // none), each as `[count, then per view its parameter index, read
     // count and reads' value indexes]`
     view_at: ChunkSeq[u64],
     views: ChunkSeq[u64],
-    // per instance: SET when its graph may return a value that
-    // `aggregates::plan` builds in the result (`result_built`)
-    built: ChunkSeq[u64],
     // per instance: why it has no plan (codegen-scalar refusals.ves)
     why: ChunkSeq[u64],
 }
@@ -506,65 +530,26 @@ impl Plans {
     fn graph_plain(in self, index: u64) -> bool {
         at64(in self.graph, index) == SET
     }
-    fn result_built(in self, index: u64) -> bool {
-        at64(in self.built, index) == SET
-    }
-}
-
-// Whether graph `fi` may return a value that `aggregates::plan` gives a
-// home in the result (`Home::Result`): a constructor, tuple or call, or a
-// block parameter joining them. native-lib passes no result homes (the
-// walk's request lists them), so such a body would copy what the walk
-// builds in place.
-fn result_built(in p: Program, fi: u64) -> bool {
-    let f = p.function(fi);
-    for bi in 0..f.bc {
-        let row = p.block(wrapping_add(f.b0, bi));
-        let mut returned: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if row.term == Term::Return {
-            returned.push(p.op(row.ta));
+    // Instance `index`'s result homes entry; off the optimize path the
+    // walk lists none. Empty when the optimize path has no entry.
+    fn homes_of(in self, index: u64, optimize: bool) -> ChunkSeq[u64] {
+        let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !optimize {
+            out.push(HOMES_LISTED);
+            out.push(0);
+            return out;
         }
-        for ii in 0..row.ic {
-            let i = p.inst(wrapping_add(row.i0, ii));
-            if i.op == Op::Exit {
-                returned.push(p.op(i.a));
-            }
+        let at = at64(in self.home_at, index);
+        if at == NO_PLAN || wrapping_add(at, HOME_HEADER_WORDS) > self.homes.len() {
+            return out;
         }
-        for k in 0..returned.len() {
-            if built_value(in p, fi, at64(in returned, k)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-// Whether value `v` of graph `fi` is a block parameter or the result of a
-// constructor, tuple or call.
-fn built_value(in p: Program, fi: u64, v: u64) -> bool {
-    let f = p.function(fi);
-    for bi in 0..f.bc {
-        let row = p.block(wrapping_add(f.b0, bi));
-        // the block's header: its tokens, then the parameter count and values
-        let incoming = p.op(wrapping_add(row.ha, 1));
-        let pa = wrapping_add(
-            wrapping_add(row.ha, BLOCK_HEADER_WORDS),
-            wrapping_mul(incoming, TOKEN_PAIR_WORDS)
+        let end = wrapping_add(
+            wrapping_add(at, HOME_HEADER_WORDS),
+            at64(in self.homes, wrapping_add(at, 1))
         );
-        let np = p.op(pa);
-        for k in 0..np {
-            if p.op(wrapping_add(wrapping_add(pa, 1), k)) == v {
-                return true;
-            }
-        }
-        for ii in 0..row.ic {
-            let i = p.inst(wrapping_add(row.i0, ii));
-            if widen_u64(i.dest) == v {
-                return i.op == Op::Data || i.op == Op::Tuple || i.op == Op::Call;
-            }
-        }
+        out.extend(in self.homes[at..end]);
+        out
     }
-    false
 }
 
 // The direct callee words of each instance (@vesper/native-walk's
@@ -662,9 +647,10 @@ fn plans_of(
     let p = read_program(inout r, in program, in c);
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut graph: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut home_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut view_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut built: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut why: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let count = d.name_at.len();
     for i in 0..count {
@@ -677,8 +663,11 @@ fn plans_of(
         let sym = c.names.lookup(in d.names[start..end]);
         let mut plan = NO_PLAN;
         let mut plain: u64 = 0;
+        // the start of the instance's result homes entry, in
+        // `generic.homes` for a generic instance, else `generic.main_homes`
+        let mut home = NO_PLAN;
+        let mut from_instance = false;
         let mut view = NO_PLAN;
-        let mut builds: u64 = 0;
         let mut reason = why_of(WHY_NO_GRAPH, 0);
         for j in 0..p.fn_count() {
             if p.function(j).name == sym {
@@ -688,6 +677,7 @@ fn plans_of(
                     Option::None => NO_PLAN,
                 };
                 plain = if graph_plain(in p, j) { SET } else { 0 };
+                home = home_entry(in generic.main_homes, j);
                 // The slice parameters the optimize path reads once at
                 // entry (`entry_views`); any other header hoist leaves the
                 // graph to the walk.
@@ -699,7 +689,6 @@ fn plans_of(
                         reason = why_of(WHY_HEADER_HOIST, 0);
                     }
                 }
-                builds = if result_built(in p, j) { SET } else { 0 };
                 break;
             }
         }
@@ -710,12 +699,25 @@ fn plans_of(
             } else {
                 wrapping_add(words.len(), own)
             };
+            let own_home = at64(in generic.home_at, i);
+            home = if own_home == NO_INSTANCE_PLAN {
+                NO_PLAN
+            } else {
+                own_home
+            };
+            from_instance = true;
             reason = at64(in generic.why, i);
         }
         at.push(plan);
         graph.push(plain);
+        home_at.push(
+            if from_instance {
+                copy_homes(in generic.homes, home, inout homes)
+            } else {
+                copy_homes(in generic.main_homes, home, inout homes)
+            }
+        );
         view_at.push(view);
-        built.push(builds);
         why.push(reason);
     }
     words.extend(in generic.words.as_slice());
@@ -723,12 +725,29 @@ fn plans_of(
         words: words,
         at: at,
         graph: graph,
+        home_at: home_at,
+        homes: homes,
         view_at: view_at,
         views: views,
-        built: built,
         nested: nested,
         why: why
     }
+}
+
+// Copies the result homes entry at `at` of `from` (`status, n, n
+// indexes`) to `out` and answers its start there, or `NO_PLAN` when `from`
+// has no entry at `at`.
+fn copy_homes(in from: ChunkSeq[u64], at: u64, inout out: ChunkSeq[u64]) -> u64 {
+    if at == NO_PLAN || wrapping_add(at, HOME_HEADER_WORDS) > from.len() {
+        return NO_PLAN;
+    }
+    let end = wrapping_add(wrapping_add(at, HOME_HEADER_WORDS), at64(in from, wrapping_add(at, 1)));
+    if end > from.len() {
+        return NO_PLAN;
+    }
+    let start = out.len();
+    out.extend(in from[at..end]);
+    start
 }
 
 // `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
