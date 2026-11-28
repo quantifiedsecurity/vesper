@@ -21,13 +21,13 @@
 // before the walk (`callee_range`).
 
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, TyPass, Types};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types};
 use @vesper/check-data::util::{n32, u32_at, u64_at, w};
-use @vesper/check-data::world::{SpanRow, World, constructor};
+use @vesper/check-data::world::{Bounds, SpanRow, World, bounds_new, constructor, mode_of};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd, Pm, Pt};
 use self::ast_lower::{PT_MUTABLE};
-use self::typecheck::{sort_spans};
+use self::typecheck::{find_eop, sort_spans};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -172,6 +172,8 @@ struct Fw {
     overflow: ChunkSeq[SpanRow],
     // Result-range summaries by function row (`callee_range`).
     ranges: ChunkSeq[RR],
+    // The walked function's generic mode bounds (`Checker::bounds`).
+    bounds: Bounds,
     dead: u64,
     total_operands: u64,
     next_id: u64,
@@ -3008,6 +3010,91 @@ fn ev_block(inout fw: Fw, in a: Ast, e: Ex) -> bool {
     never
 }
 
+// `Env::invalidate_borrowed_facts`: every borrowed binding in scope gets a
+// new write identity and loses its exact and nonzero facts.
+fn invalidate_borrowed(inout fw: Fw) {
+    for i in 0..fw.env.len() {
+        match binding(in fw, i) {
+            Option::Some(b) => {
+                if b.pass != TyPass::Sink && lookup(in fw, b.name) == i {
+                    forget(inout fw, i);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn non_copy(inout fw: Fw, ty: u32) -> bool {
+    valid_ty(in fw, ty)
+        && mode_of(inout fw.types, in fw.names, in fw.world, ty, in fw.bounds) != TyMode::Copy
+}
+
+// The function `<type>::<method>`'s symbol, or NONE32.
+fn method_symbol(in fw: Fw, ty: u32, method: u32) -> u32 {
+    if !valid_ty(in fw, ty) || fw.types.kind(ty) != TyKind::Named {
+        return NONE32;
+    }
+    let owner = fw.types.name(ty);
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..fw.names.size(owner) {
+        bytes.push(fw.names.byte(owner, i));
+    }
+    bytes.push(PATH_SEPARATOR);
+    bytes.push(PATH_SEPARATOR);
+    for i in 0..fw.names.size(method) {
+        bytes.push(fw.names.byte(method, i));
+    }
+    fw.names.lookup(in bytes.as_slice())
+}
+
+// Rust's `apply_args` invalidation: a call checked against a signature (a
+// user function or method, an effect operation, a value call) whose
+// arguments include a value that is not copy may resume a continuation
+// that changes what the caller's borrowed bindings alias; so may calling
+// a function value that is not copy.
+fn call_invalidates(inout fw: Fw, in a: Ast, e: Ex, callee: Ex) -> bool {
+    let mut receiver = NONE64;
+    let mut value_call = false;
+    if callee.kind == X_NAME {
+        let sym = n32(callee.a);
+        if lookup(in fw, sym) != NONE64 {
+            value_call = true;
+        } else if is_constructor(in fw, sym) || is_wrapping_intrinsic(in fw, sym) {
+            return false;
+        } else if fn_index(in a, sym) == NONE64 {
+            match find_eop(in a, inout fw.names, sym) {
+                Option::Some(_op) => {},
+                Option::None => return false,
+            }
+        }
+    } else if callee.kind == X_FIELD {
+        let base = ex(in a, callee.a);
+        let label = base.kind == X_NAME && lookup(in fw, n32(base.a)) == NONE64;
+        if !label {
+            let rt = ty_of(in fw, base);
+            if method_symbol(in fw, rt, n32(callee.b)) == NONE32 {
+                return false;
+            }
+            receiver = callee.a;
+        }
+    } else {
+        value_call = true;
+    }
+    if value_call && non_copy(inout fw, ty_of(in fw, callee)) {
+        return true;
+    }
+    if receiver != NONE64 && non_copy(inout fw, ty_of(in fw, ex(in a, receiver))) {
+        return true;
+    }
+    for i in 0..e.n {
+        if non_copy(inout fw, ty_of(in fw, ex(in a, call_arg(in a, e, i)))) {
+            return true;
+        }
+    }
+    false
+}
+
 fn ev_call(inout fw: Fw, in a: Ast, e: Ex) {
     let callee = ex(in a, e.a);
     if callee.kind == X_FIELD {
@@ -3024,6 +3111,9 @@ fn ev_call(inout fw: Fw, in a: Ast, e: Ex) {
                 forget(inout fw, lookup(in fw, root));
             }
         }
+    }
+    if call_invalidates(inout fw, in a, e, callee) {
+        invalidate_borrowed(inout fw);
     }
     if callee.kind == X_FIELD {
         let method = n32(callee.b);
@@ -3325,6 +3415,7 @@ pub fn record_failure_ops(
         partial: ChunkSeq::new[SpanRow](),
         overflow: ChunkSeq::new[SpanRow](),
         ranges: ChunkSeq::new[RR](),
+        bounds: bounds_new(),
         dead: 0,
         total_operands: 0,
         next_id: 0,
@@ -3350,6 +3441,13 @@ pub fn record_failure_ops(
         fw.exits.clear();
         fw.dead = 0;
         fw.total_operands = 0;
+        fw.bounds = bounds_new();
+        for gi in 0..f.generic_count {
+            let g = a.generic(wrapping_add(f.generic_start, gi));
+            if !g.is_row {
+                fw.bounds.set(g.name, g.bound);
+            }
+        }
         for pi in 0..f.param_count {
             match a.pms.try_get(wrapping_add(f.param_start, pi)) {
                 Option::Some(pm) => bind_name(inout fw, pm.name, pm.pass, pm.ty),
@@ -3372,6 +3470,7 @@ pub fn record_failure_ops(
         partial: p,
         overflow: o,
         ranges: _ranges,
+        bounds: _bounds,
         dead: _dead,
         total_operands: _total,
         next_id: _id,

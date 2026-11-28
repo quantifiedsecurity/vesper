@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 75;
+const MIN_SAME_FUNCTIONS: usize = 77;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -420,6 +420,14 @@ pub fn shr(v: u64, x: u64) -> u64 { v >> low(x) }
 fn lane(x: u64) -> u64 { if x < 4 { x } else { 0 } }
 pub fn pick(t: [u64; 4], x: u64) -> u64 { t[lane(x)] }",
         &["lane", "low", "pick", "shr"],
+    ),
+    // A call with an argument that is not copy forgets the facts of the
+    // caller's borrowed bindings (`invalidate_borrowed_facts`).
+    (
+        "borrowed_facts",
+        "fn take(in s: ChunkSeq[u8]) -> u64 { s.len() }
+pub fn part(d: u64, in s: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] { if d != 0 { let n = take(in s); n / d } else { 0 } }",
+        &["part", "take"],
     ),
     (
         "floats",
