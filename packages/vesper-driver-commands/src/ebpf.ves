@@ -1,11 +1,14 @@
 // `vesper ebpf` (`src/ebpf_commands.rs`): CLI subcommand/flag parsing and
 // error formatting here; @vesper/ebpf-check reads the ELF, hex or raw
-// program, verifies it, bounds its stack and renders the report. Only the
-// optional kernel load (`bpf(2)`) still runs in Rust, through
+// program, verifies it, bounds its stack and renders the report, and
+// @vesper/ebpf-load loads it into the kernel for `--load` (#2833). Only
+// programs that need kernel or program BTF (CO-RE relocations, kfunc
+// calls, callbacks) still load in Rust, through
 // `@vesper/driver-engines::ebpf_load` (#1996).
 use @vesper/driver-engines::{ebpf_load};
 use @vesper/driver::{Args, args_count, arg_start, arg_end, eq};
 use @vesper/ebpf-check::{check};
+use @vesper/ebpf-load::{load as kernel_load};
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, error_text, read_path, arch, arch_x86_64, arch_aarch64};
 use super::{PrintFailed, arg, byte_at, print, fail, stdout_stream};
@@ -50,7 +53,13 @@ fn ebpf_check(
     load: bool,
     disassemble: bool,
     budget: u64
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+) -> ChunkSeq[u8] eff [
+    Ffi[StdFs],
+    Ffi[StdEnv],
+    Ffi[HybridCommands],
+    Ffi[EbpfSys],
+    Fail[PrintFailed]
+] {
     let read = read_program(in path);
     if !read.ok {
         let mut err: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](path.len());
@@ -71,12 +80,17 @@ fn ebpf_check(
     if checked.error.len() != 0 || !load {
         return checked.error;
     }
-    ebpf_load(in path)
+    let loaded = kernel_load(in checked.prog);
+    if loaded.declined {
+        return ebpf_load(in path);
+    }
+    print(stdout_stream(), in loaded.print.as_slice());
+    loaded.error
 }
 
 pub fn run_ebpf(
     in args: Args
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[EbpfSys], Fail[PrintFailed]] {
     let n = args_count(in args);
     if n <= 1 {
         print_help();

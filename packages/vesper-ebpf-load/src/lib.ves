@@ -1,0 +1,556 @@
+// @vesper/ebpf-load: `vesper ebpf check --load` (#2833, slice 4f of #1397),
+// the port of `ebpf_kernel_load` in src/ebpf_commands.rs over
+// vesper_ebpf::kernel::load. `load` probes whether the host permits
+// `bpf(2)` (a map and a trivial XDP program), creates the program's maps,
+// points its map loads at them, loads it with the kernel verifier log on a
+// retry, closes everything again, and returns the `kernel: ...` line or
+// error the Rust command prints.
+//
+// Each `union bpf_attr` is a pinned buffer that Vesper lays out, with the
+// `Pinned::address()` of the other pinned buffers the command names (the
+// instructions, the license, the log) in its pointer fields; the C
+// library's `syscall` passes it to the kernel. Programs that need the running kernel's BTF
+// (CO-RE relocations, kfunc calls) or program BTF (callbacks) are
+// `declined` for now: the caller loads them through the Rust hook.
+
+use @vesper/ebpf::insn::{RawInsn, slots_to_bytes};
+use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type, prog_kernel_type};
+use @vesper/ebpf-check::prog::{Prog};
+use @vesper/ebpf-check::text::{put, put_bytes, put_i64, put_u64, put_debug_str};
+
+// `bpf(2)` commands.
+const BPF_MAP_CREATE: i64 = 0;
+const BPF_PROG_LOAD: i64 = 5;
+// The prefix of `union bpf_attr` every command fills (`ATTR_SIZE`).
+const ATTR_SIZE: u64 = 144;
+// The verifier log of a rejected program (`LOG_SIZE`, 4 MiB).
+const LOG_SIZE: u64 = 4194304;
+const U64_BYTES: u64 = 8;
+
+// `BPF_MAP_CREATE` fields.
+const MAP_TYPE_AT: u64 = 0;
+const MAP_KEY_SIZE_AT: u64 = 4;
+const MAP_VALUE_SIZE_AT: u64 = 8;
+const MAP_MAX_ENTRIES_AT: u64 = 12;
+const MAP_FLAGS_AT: u64 = 16;
+const MAP_NAME_AT: u64 = 28;
+// `BPF_PROG_LOAD` fields.
+const PROG_TYPE_AT: u64 = 0;
+const PROG_INSN_CNT_AT: u64 = 4;
+const PROG_INSNS_AT: u64 = 8;
+const PROG_LICENSE_AT: u64 = 16;
+const PROG_LOG_LEVEL_AT: u64 = 24;
+const PROG_LOG_SIZE_AT: u64 = 28;
+const PROG_LOG_BUF_AT: u64 = 32;
+const PROG_NAME_AT: u64 = 48;
+// `log_level` 1: the verifier's reason for a rejection.
+const LOG_LEVEL_REASON: u64 = 1;
+
+// `BPF_OBJ_NAME_LEN` (16) less its NUL.
+const OBJ_NAME_MAX: u64 = 15;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_DOT: u8 = 46;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_LF: u8 = 10;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const U32_BYTES: u64 = 4;
+const U32_MAX: u64 = 4294967295;
+
+// The Linux errno values the loader tells apart.
+const EPERM: i64 = 1;
+const EACCES: i64 = 13;
+const ENOSYS: i64 = 38;
+
+// `LD_IMM64` and its `src` kinds (`insn::pseudo`).
+const LD_IMM64: u8 = 24;
+const PSEUDO_MAP_FD: u8 = 1;
+const PSEUDO_FUNC: u8 = 4;
+
+// The probe (`kernel::probe`): a one-entry array map and a
+// program, both PROBE_NAME, `r0 = XDP_PASS; exit`, licensed as
+// `Asm::finish` licenses programs.
+const PROBE_KEY_SIZE: u64 = 4;
+const PROBE_VALUE_SIZE: u64 = 4;
+const PROBE_MAX_ENTRIES: u64 = 1;
+const PROBE_NAME: Str = "vesper_probe";
+const PROBE_LICENSE: Str = "Dual MIT/GPL";
+const MOV64_IMM: u8 = 183;
+const EXIT: u8 = 149;
+const XDP_PASS: i32 = 2;
+
+// `LoadError`'s variants, and none.
+const FAULT_NONE: u64 = 0;
+const FAULT_UNAVAILABLE: u64 = 1;
+const FAULT_MAP_CREATE: u64 = 2;
+const FAULT_REJECTED: u64 = 3;
+const FAULT_INVALID: u64 = 4;
+
+// What `load` did: `declined` (the caller loads the program through the
+// Rust hook), else the line to print and the error (empty when the
+// command succeeds).
+pub struct Outcome {
+    pub declined: bool,
+    pub print: ChunkSeq[u8],
+    pub error: ChunkSeq[u8],
+}
+
+// A `LoadError` (`kind` FAULT_NONE: none). `text` is the map's name for
+// FAULT_MAP_CREATE, the log for FAULT_REJECTED and the message for
+// FAULT_INVALID.
+struct Fault {
+    kind: u64,
+    errno: i64,
+    text: ChunkSeq[u8],
+}
+
+fn no_fault() -> Fault {
+    Fault { kind: FAULT_NONE, errno: 0, text: ChunkSeq::new[u8]() }
+}
+
+fn invalid(in message: Slice[u8]) -> Fault {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in message);
+    Fault { kind: FAULT_INVALID, errno: 0, text: text }
+}
+
+// `unavailable`: errnos that mean the host does not permit `bpf()`.
+fn unavailable(errno: i64) -> bool {
+    errno == EPERM || errno == ENOSYS || errno == EACCES
+}
+
+// ------------------------------------------------------- the attribute
+
+fn attr_new() -> ChunkSeq[u8] {
+    let mut a: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ATTR_SIZE);
+    a.resize(ATTR_SIZE, 0);
+    a
+}
+
+// `put_u32`: `v` as native-endian (little-endian on every Linux target
+// the compiler builds) bytes at `at`.
+fn put_u32(inout a: ChunkSeq[u8], at: u64, v: u64) {
+    for i in 0..U32_BYTES {
+        let b = wrapping_u8(
+            wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, BYTE_BITS))) & BYTE_MASK
+        );
+        let _ok = a.try_set(wrapping_add(at, i), b);
+    }
+}
+
+// An address, as a native-endian `u64`, at `at`.
+fn put_address(inout a: ChunkSeq[u8], at: u64, v: u64) {
+    for i in 0..U64_BYTES {
+        let b = wrapping_u8(
+            wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, BYTE_BITS))) & BYTE_MASK
+        );
+        let _ok = a.try_set(wrapping_add(at, i), b);
+    }
+}
+
+fn name_byte(c: u8, dot: bool) -> bool {
+    (c >= ASCII_ZERO && c <= ASCII_NINE)
+        || (c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z)
+        || (c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z)
+        || c == ASCII_UNDERSCORE
+        || (dot && c == ASCII_DOT)
+}
+
+// `put_name`: an object name of at most 15 bytes of [A-Za-z0-9_.] at
+// `at`, else FAULT_INVALID `object name "..."`.
+fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) -> Fault {
+    let mut ok = name.len() <= OBJ_NAME_MAX;
+    for i in 0..name.len() {
+        if !name_byte(name.try_get(i).unwrap_or(0), true) {
+            ok = false;
+        }
+    }
+    if !ok {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout m, "object name ");
+        put_debug_str(inout m, in name);
+        return invalid(in m.as_slice());
+    }
+    for i in 0..name.len() {
+        let _ok = a.try_set(wrapping_add(at, i), name.try_get(i).unwrap_or(0));
+    }
+    no_fault()
+}
+
+// ----------------------------------------------------------- the calls
+
+// `bpf(cmd, attr)` over the C library's `syscall`: a descriptor, or
+// `-errno`. The attribute block is pinned for the call, so the kernel
+// gets `(attr, size)`.
+fn bpf(cmd: i64, sink a: ChunkSeq[u8]) -> i64 eff [Ffi[EbpfSys]] {
+    let mut pinned = Pinned { data: a };
+    let (r, errno) = EbpfSys::syscall(EbpfSys::SYS_BPF, cmd, inout pinned);
+    let Pinned { data: _attr } = pinned;
+    if r < 0 {
+        wrapping_sub(0, widen_i64(errno))
+    } else {
+        r
+    }
+}
+
+fn close_fd(fd: i64) eff [Ffi[EbpfSys]] {
+    let _closed = EbpfSys::close(wrapping_i32(fd));
+}
+
+fn close_all(in fds: ChunkSeq[i64]) eff [Ffi[EbpfSys]] {
+    for i in 0..fds.len() {
+        close_fd(fds.try_get(i).unwrap_or(0));
+    }
+}
+
+// A map to create: its name and the kernel's fields.
+struct MapDef {
+    name: ChunkSeq[u8],
+    kernel_type: u64,
+    key_size: u64,
+    value_size: u64,
+    max_entries: u64,
+    flags: u64,
+}
+
+fn map_def(in prog: Prog, m: u64) -> MapDef {
+    let start = prog.map_word(m, 0);
+    let end = prog.map_word(m, 1);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in prog.pool[start..end]);
+    MapDef {
+        name: name,
+        kernel_type: prog.map_word(m, 2),
+        key_size: prog.map_word(m, 3),
+        value_size: prog.map_word(m, 4),
+        max_entries: prog.map_word(m, 5),
+        flags: prog.map_word(m, 6)
+    }
+}
+
+// `create_map`: the map's descriptor in `fds`, or the fault.
+fn create_map(in def: MapDef, inout fds: ChunkSeq[i64]) -> Fault eff [Ffi[EbpfSys]] {
+    let mut a = attr_new();
+    put_u32(inout a, MAP_TYPE_AT, def.kernel_type);
+    put_u32(inout a, MAP_KEY_SIZE_AT, def.key_size);
+    put_u32(inout a, MAP_VALUE_SIZE_AT, def.value_size);
+    put_u32(inout a, MAP_MAX_ENTRIES_AT, def.max_entries);
+    put_u32(inout a, MAP_FLAGS_AT, def.flags);
+    let named = put_name(inout a, MAP_NAME_AT, in def.name.as_slice());
+    if named.kind != FAULT_NONE {
+        return named;
+    }
+    let r = bpf(BPF_MAP_CREATE, a);
+    if r >= 0 {
+        fds.push(r);
+        return no_fault();
+    }
+    let errno = wrapping_sub(0, r);
+    if unavailable(errno) {
+        return Fault { kind: FAULT_UNAVAILABLE, errno: errno, text: ChunkSeq::new[u8]() };
+    }
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in def.name.as_slice());
+    Fault { kind: FAULT_MAP_CREATE, errno: errno, text: name }
+}
+
+// What `load_inner` sends: the instructions' bytes, the NUL-ended license
+// and the filtered name.
+struct Image {
+    insns: ChunkSeq[u8],
+    count: u64,
+    license: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+    kernel_type: u64,
+}
+
+// One `BPF_PROG_LOAD` attempt: the descriptor or `-errno`, and the log
+// buffer back.
+struct Attempt {
+    r: i64,
+    log: ChunkSeq[u8],
+}
+
+// `BPF_PROG_LOAD`, with the verifier log in `log` when it is not empty.
+// The instructions, the license and the log are pinned for the call, and
+// their addresses go in the attribute block.
+fn prog_load(in img: Image, sink log: ChunkSeq[u8]) -> Attempt eff [Ffi[EbpfSys]] {
+    let mut insns: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.insns.len());
+    insns.extend(in img.insns.as_slice());
+    let pinned_insns = Pinned { data: insns };
+    let mut license: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](img.license.len());
+    license.extend(in img.license.as_slice());
+    let pinned_license = Pinned { data: license };
+    let log_len = log.len();
+    // the kernel writes the log through its address
+    let mut pinned_log = Pinned { data: log };
+    let mut a = attr_new();
+    put_u32(inout a, PROG_TYPE_AT, img.kernel_type);
+    put_u32(inout a, PROG_INSN_CNT_AT, img.count);
+    put_address(inout a, PROG_INSNS_AT, pinned_insns.address());
+    put_address(inout a, PROG_LICENSE_AT, pinned_license.address());
+    if log_len != 0 {
+        put_u32(inout a, PROG_LOG_LEVEL_AT, LOG_LEVEL_REASON);
+        put_u32(inout a, PROG_LOG_SIZE_AT, log_len);
+        put_address(inout a, PROG_LOG_BUF_AT, pinned_log.address());
+    }
+    // the filtered name is always a valid object name
+    let _named = put_name(inout a, PROG_NAME_AT, in img.name.as_slice());
+    let r = bpf(BPF_PROG_LOAD, a);
+    let Pinned { data: _insns } = pinned_insns;
+    let Pinned { data: _license } = pinned_license;
+    let Pinned { data: back } = pinned_log;
+    Attempt { r: r, log: back }
+}
+
+// The rest of `load_inner` once the instructions are relocated: load
+// without a log (a verbose log can overflow and fail an accepted load
+// with ENOSPC), then, on a rejection, again with the log for the reason.
+// The program's descriptor is closed again.
+fn load_image(in img: Image) -> Fault eff [Ffi[EbpfSys]] {
+    let first = prog_load(in img, ChunkSeq::new[u8]()).r;
+    if first >= 0 {
+        close_fd(first);
+        return no_fault();
+    }
+    let errno = wrapping_sub(0, first);
+    // EPERM: the host lets us create maps but not load XDP programs
+    // (verifier rejections are EACCES, EINVAL, E2BIG, ...)
+    if errno == ENOSYS || errno == EPERM {
+        return Fault { kind: FAULT_UNAVAILABLE, errno: errno, text: ChunkSeq::new[u8]() };
+    }
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](LOG_SIZE);
+    buffer.resize(LOG_SIZE, 0);
+    let again = prog_load(in img, buffer);
+    // accepted with a log after failing without one: the first failure
+    // is reported anyway, it is not deterministic evidence
+    if again.r >= 0 {
+        close_fd(again.r);
+    }
+    let mut log = again.log;
+    let mut end = log.len();
+    for i in 0..log.len() {
+        if log.try_get(i).unwrap_or(0) == 0 {
+            end = i;
+            break;
+        }
+    }
+    log.truncate(end);
+    Fault { kind: FAULT_REJECTED, errno: errno, text: log }
+}
+
+// `image` of `insns` (already relocated) for `name`, `license` and
+// `ptype`, or FAULT_INVALID when there are more than `u32::MAX` slots.
+fn image(
+    in insns: Slice[RawInsn],
+    in name: Slice[u8],
+    in license: Slice[u8],
+    ptype: ProgramType,
+    inout fault: Fault
+) -> Image {
+    let mut lic: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(license.len(), 1));
+    lic.extend(in license);
+    lic.push(0);
+    // `prog.name`'s [A-Za-z0-9_] characters, at most 15
+    let mut short: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](OBJ_NAME_MAX);
+    for i in 0..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if short.len() < OBJ_NAME_MAX && name_byte(c, false) {
+            short.push(c);
+        }
+    }
+    if insns.len() > U32_MAX {
+        fault = invalid(in "too long".as_bytes());
+    }
+    Image {
+        insns: slots_to_bytes(in insns),
+        count: insns.len(),
+        license: lic,
+        name: short,
+        kernel_type: widen_u64(prog_kernel_type(ptype))
+    }
+}
+
+// `kernel::probe`: whether the host lets this process use `bpf()` for XDP
+// programs.
+fn probe() -> Fault eff [Ffi[EbpfSys]] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout name, PROBE_NAME);
+    let def = MapDef {
+        name: name,
+        kernel_type: widen_u64(map_kernel_type(MapKind::ArrayMap)),
+        key_size: PROBE_KEY_SIZE,
+        value_size: PROBE_VALUE_SIZE,
+        max_entries: PROBE_MAX_ENTRIES,
+        flags: 0
+    };
+    let mut fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    let made = create_map(in def, inout fds);
+    close_all(in fds);
+    if made.kind != FAULT_NONE {
+        return made;
+    }
+    let mut insns: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
+    insns.push(RawInsn { code: MOV64_IMM, dst: 0, src: 0, off: 0, imm: XDP_PASS });
+    insns.push(RawInsn { code: EXIT, dst: 0, src: 0, off: 0, imm: 0 });
+    let mut fault = no_fault();
+    let img = image(
+        in insns.as_slice(),
+        in PROBE_NAME.as_bytes(),
+        in PROBE_LICENSE.as_bytes(),
+        ProgramType::Xdp,
+        inout fault
+    );
+    load_image(in img)
+}
+
+// `relocate`: the map loads of `prog` pointed at `fds`.
+fn relocate(in prog: Prog, in fds: ChunkSeq[i64], inout fault: Fault) -> ChunkSeq[RawInsn] {
+    let mut insns: ChunkSeq[RawInsn] = ChunkSeq::with_capacity[RawInsn](prog.insns.len());
+    insns.extend(in prog.insns.as_slice());
+    for r in 0..prog.map_reloc_count() {
+        let at = prog.map_reloc_word(r, 0);
+        let map = prog.map_reloc_word(r, 1);
+        if map >= fds.len() {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, "relocation to missing map ");
+            put_u64(inout m, map);
+            fault = invalid(in m.as_slice());
+            return insns;
+        }
+        let fd = fds.try_get(map).unwrap_or(0);
+        let slot = match insns.try_get(at) {
+            Option::Some(s) => s,
+            Option::None => {
+                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout m, "relocation at missing slot ");
+                put_u64(inout m, at);
+                fault = invalid(in m.as_slice());
+                return insns;
+            },
+        };
+        if slot.src != PSEUDO_MAP_FD {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, "slot ");
+            put_u64(inout m, at);
+            put(inout m, " is not a map load");
+            fault = invalid(in m.as_slice());
+            return insns;
+        }
+        let fixed = RawInsn {
+            code: slot.code,
+            dst: slot.dst,
+            src: slot.src,
+            off: slot.off,
+            imm: wrapping_i32(fd)
+        };
+        let _ok = insns.try_set(at, fixed);
+    }
+    insns
+}
+
+// `load_inner` with `kernel_ext` false and no shared maps, for a program
+// `prepare` leaves as it is.
+fn load_prog(in prog: Prog) -> Fault eff [Ffi[EbpfSys]] {
+    let mut fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    for m in 0..prog.map_count() {
+        let def = map_def(in prog, m);
+        let made = create_map(in def, inout fds);
+        if made.kind != FAULT_NONE {
+            close_all(in fds);
+            return made;
+        }
+    }
+    let mut fault = no_fault();
+    let insns = relocate(in prog, in fds, inout fault);
+    if fault.kind != FAULT_NONE {
+        close_all(in fds);
+        return fault;
+    }
+    let img = image(
+        in insns.as_slice(),
+        in prog.name.as_slice(),
+        in prog.license.as_slice(),
+        prog.ptype,
+        inout fault
+    );
+    if fault.kind != FAULT_NONE {
+        close_all(in fds);
+        return fault;
+    }
+    let loaded = load_image(in img);
+    close_all(in fds);
+    loaded
+}
+
+// Whether the program passes callbacks (`LD_IMM64` of a function), which
+// needs program BTF with func_info.
+fn has_callbacks(in prog: Prog) -> bool {
+    for i in 0..prog.insns.len() {
+        let insn = match prog.insns.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        if insn.code == LD_IMM64 && insn.src == PSEUDO_FUNC {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `load` hands the program back: `prepare` would read the running
+// kernel's BTF (CO-RE relocations, kfunc calls) or the load needs program
+// BTF (callbacks). Those still load through the Rust hook.
+pub fn declines(in prog: Prog) -> bool {
+    prog.core_count != 0 || prog.kfunc_count() != 0 || has_callbacks(in prog)
+}
+
+// `ebpf_kernel_load` of `prog` once @vesper/ebpf-check accepted it.
+pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys]] {
+    let mut out = Outcome {
+        declined: false,
+        print: ChunkSeq::new[u8](),
+        error: ChunkSeq::new[u8]()
+    };
+    if EbpfSys::IS_LINUX == 0 {
+        put(
+            inout out.print,
+            "kernel: unavailable (eBPF loading needs Linux); only the pre-flight verifier ran\n"
+        );
+        return out;
+    }
+    if declines(in prog) {
+        out.declined = true;
+        return out;
+    }
+    let mut fault = probe();
+    if fault.kind == FAULT_NONE {
+        fault = load_prog(in prog);
+    }
+    if fault.kind == FAULT_NONE {
+        put(inout out.print, "kernel: loaded and accepted by the running kernel's verifier\n");
+    } else if fault.kind == FAULT_UNAVAILABLE {
+        put(inout out.print, "kernel: unavailable (bpf() refused with errno ");
+        put_i64(inout out.print, fault.errno);
+        put(inout out.print, "); only the pre-flight verifier ran\n");
+    } else if fault.kind == FAULT_REJECTED {
+        put(inout out.error, "kernel: rejected by the running kernel's verifier (errno ");
+        put_i64(inout out.error, fault.errno);
+        put(inout out.error, "):\n");
+        put_bytes(inout out.error, in fault.text.as_slice());
+    } else if fault.kind == FAULT_MAP_CREATE {
+        put(inout out.error, "kernel: map ");
+        put_bytes(inout out.error, in fault.text.as_slice());
+        put(inout out.error, ": errno ");
+        put_i64(inout out.error, fault.errno);
+    } else {
+        put(inout out.error, "kernel: invalid program: ");
+        put_bytes(inout out.error, in fault.text.as_slice());
+    }
+    out
+}

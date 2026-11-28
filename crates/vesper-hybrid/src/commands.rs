@@ -55,7 +55,9 @@ pub mod host {
     }
 
     /// Load the program at `path` into the running kernel for `vesper ebpf
-    /// check --load`, once @vesper/ebpf-check accepted it, printing the
+    /// check --load`, once @vesper/ebpf-check accepted it and
+    /// @vesper/ebpf-load declined it (CO-RE relocations, kfunc calls or
+    /// callbacks, which need kernel or program BTF; #2833), printing the
     /// `kernel: ...` line as `src/ebpf_commands.rs` does. Returns `0` on
     /// success or `err.len()` (`> 0`) on error, storing the error bytes in
     /// `LAST_EBPF_ERR`.

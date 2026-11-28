@@ -452,6 +452,9 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     // SH7 slice 6 (#2216): the Cranelift builder port uses
                     // `use` (#880) and `pub const`.
                     || path.ends_with("packages/vesper-cranelift-native")
+                    // Claim #2833: the eBPF kernel loader uses `use` (#880)
+                    // and `pub` fields.
+                    || path.ends_with("packages/vesper-ebpf-load")
                     // The preludes package exports with `pub fn`; its
                     // preludes/ files stay in the corpus.
                     || path.ends_with("packages/vesper-preludes/src")

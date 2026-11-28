@@ -484,18 +484,19 @@ pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Compiler packages over the WASI host libraries (StdFs, StdEnv,
-/// StdProcess, Blake3 and HybridCommands, whose wasm32-wasip2 sources import
-/// nothing or WASI calls): (stem, package, path, probe `src/lib.ves`, the
-/// probe's exit code). Both Stage 2 compilers must build each one to the same
-/// bytes, and the probe must run to that code. @vesper/driver-commands left
-/// the gaps when its engine calls moved to @vesper/driver-engines (#1996):
+/// StdProcess, Blake3, HybridCommands and EbpfSys, whose wasm32-wasip2
+/// sources import nothing or WASI calls): (stem, package, path, probe
+/// `src/lib.ves`, the probe's exit code). Both Stage 2 compilers must
+/// build each one to the same bytes, and the probe must run to that code.
+/// @vesper/driver-commands left the gaps when its engine calls moved to
+/// @vesper/driver-engines (#1996):
 /// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
 /// and exits with [`DRIVER_REFUSAL_EXIT`].
 pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[(
     "driver-commands",
     "@vesper/driver-commands",
     "packages/vesper-driver-commands",
-    "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
+    "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
     DRIVER_REFUSAL_EXIT,
 )];
 
@@ -524,6 +525,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-driver-engines",
         "the command engines still in Rust (#1996), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 refuses each engine)",
+    ),
+    (
+        "vesper-ebpf-load",
+        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
     ),
     (
         "vesper-export-build",

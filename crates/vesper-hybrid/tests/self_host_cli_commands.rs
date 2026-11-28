@@ -1105,6 +1105,9 @@ fn ebpf_matches_the_default_compiler() {
         &["ebpf", "check", "malformed.hex"],
         &["ebpf", "check", "ok.hex"],
         &["ebpf", "check", "ok.hex", "--disassemble"],
+        &["ebpf", "check", "ok.hex", "--load"],
+        &["ebpf", "check", "ok.bin", "--load"],
+        &["ebpf", "check", "bad.hex", "--load"],
         &["ebpf", "check", "ok.bin"],
         &["ebpf", "check", "bad.hex"],
         &["ebpf", "check", "mitigator.o"],
@@ -1117,6 +1120,8 @@ fn ebpf_matches_the_default_compiler() {
         &["ebpf", "check", "cut.o"],
         &["ebpf", "check", "core.o", "--disassemble"],
         &["ebpf", "check", "ids.o", "--disassemble"],
+        &["ebpf", "check", "core.o", "--load"],
+        &["ebpf", "check", "ids.o", "--load"],
     ];
     let mut diffs = vec![];
     for argv in cases {
