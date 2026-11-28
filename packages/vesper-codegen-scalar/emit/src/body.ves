@@ -128,8 +128,18 @@ const INST_BIND_FUSED: u64 = 81;
 // does not raise traps with `index_check`'s code.
 const INST_TABLE: u64 = 112;
 const INST_INDEX: u64 = 113;
+// An element write of an array local or field (arrays.ves): stored in place.
+const INST_ARRAY_WRITE: u64 = 114;
+// An element write's pair, which is not built: zero.
+const INST_PAIR: u64 = 115;
+// An array field's address (`Codegen::address` of a field path).
+const INST_PLACE: u64 = 116;
+// An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
+// a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
+const AW_STORE: u64 = 0;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
+const INDEX_UNCHECKED: u64 = 2;
 const INDEX_TRAP: u32 = 2;
 const SEQ_WORD: u64 = 1;
 const SEQ_SAME: u64 = 2;
@@ -1613,23 +1623,7 @@ impl Body {
         if read_only {
             return table;
         }
-        let bytes_size = if size < widen_u64(WORD_BYTES) {
-            WORD_BYTES
-        } else {
-            wrapping_u32(size)
-        };
-        let slot = create_stack_slot(inout b, bytes_size, SLOT_ALIGN_SHIFT);
-        let copy = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-        let mut at: u64 = 0;
-        loop {
-            if at >= size {
-                break;
-            }
-            let word = ins_load(inout b, ty_i64(), PLAIN, table, wrapping_i32(at));
-            ins_store(inout b, PLAIN, word, copy, wrapping_i32(at));
-            at = wrapping_add(at, widen_u64(WORD_BYTES));
-        }
-        copy
+        fresh_copy(inout b, in m, table, size)
     }
 
     // `ExprKind::Index` of array `x` at index `y` (#2789): the operands as
@@ -1645,13 +1639,105 @@ impl Body {
     ) -> Value eff [Ffi[Cranelift]] {
         let len = w.next();
         let lane = w.next();
-        let raises = w.next() == INDEX_RAISES;
+        let stride = w.next();
+        let mode = w.next();
         let base_var = temp(inout b, x);
         let base = use_var(inout b, base_var);
         let index_var = temp(inout b, y);
         let index = use_var(inout b, index_var);
-        let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
-        if raises {
+        let address = self.element(inout b, inout m, inout w, base, index, len, stride, mode);
+        if is_invalid(address) {
+            return address;
+        }
+        // A struct element is copied to fresh storage.
+        if lane == LANE_PRODUCT {
+            return fresh_copy(inout b, in m, address, stride);
+        }
+        ins_load(inout b, lane_type(lane), PLAIN, address, 0)
+    }
+
+    // `Codegen::array_store` of a value at an index of an array local or an
+    // array field of one (arrays.ves): the bounds-checked element address, then the store.
+    // The index and the value are as the pair read them. Invalid when the
+    // module refuses the raise.
+    fn array_write(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words
+    ) -> Value eff [Ffi[Cranelift]] {
+        let index = self.value(w.next());
+        let value = self.value(w.next());
+        let local = w.next();
+        let base = self.place(inout b, inout w, local);
+        let len = w.next();
+        let lane = w.next();
+        let stride = w.next();
+        let mode = w.next();
+        let address = self.element(inout b, inout m, inout w, base, index, len, stride, mode);
+        if is_invalid(address) {
+            return address;
+        }
+        let write_op = w.next();
+        if lane == LANE_PRODUCT {
+            copy_words(inout b, value, address, stride);
+        } else if write_op == AW_STORE {
+            ins_store(inout b, PLAIN, value, address, 0);
+        } else {
+            // A compound write: the element, `checked_arithmetic`'s overflow
+            // test when the words name a raise, then `binary`.
+            let ik = w.next();
+            let overflow = w.next();
+            let old = ins_load(inout b, ty_i64(), PLAIN, address, 0);
+            if overflow != NO_RAISE {
+                let size = w.next();
+                let tag = w.next();
+                let flag = emit_overflow_test(inout b, write_op, ik, old, value);
+                if !self.raising(inout b, inout m, inout w, flag, true, overflow, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            let next = if write_op == CK_ADD {
+                ins_iadd(inout b, old, value)
+            } else if write_op == CK_SUB {
+                ins_isub(inout b, old, value)
+            } else {
+                ins_imul(inout b, old, value)
+            };
+            ins_store(inout b, PLAIN, next, address, 0);
+        }
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `Codegen::address` of a field path of local `k`: its pointer, then
+    // one `offset` for each of the path's fields (their offsets follow).
+    fn place(inout self, inout b: Builder, inout w: Words, k: u64) -> Value eff [Ffi[Cranelift]] {
+        let mut ptr = self.use_local(inout b, k);
+        let steps = w.next();
+        for _ in 0..steps {
+            ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(w.next()));
+        }
+        ptr
+    }
+
+    // `index_check` of `index` into a `len`-element array at `base`, then
+    // the element's address: the check raises (its words follow) or traps.
+    // Invalid when the module refuses the raise.
+    fn element(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        base: Value,
+        index: Value,
+        len: u64,
+        stride: u64,
+        mode: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        if mode == INDEX_UNCHECKED {
+            // No check: `index_below` reads the index as in bounds.
+        } else if mode == INDEX_RAISES {
+            let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let raise = w.next();
             let size = w.next();
             let tag = w.next();
@@ -1659,6 +1745,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         } else {
+            let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let good = create_block(inout b);
             let bad = create_block(inout b);
             ins_brif0(inout b, valid, good, bad);
@@ -1666,9 +1753,8 @@ impl Body {
             ins_trap(inout b, trap_user(INDEX_TRAP));
             switch_to_block(inout b, good);
         }
-        let offset = ins_imul_imm(inout b, index, widen_i64(WORD_BYTES));
-        let address = ins_iadd(inout b, base, offset);
-        ins_load(inout b, lane_type(lane), PLAIN, address, 0)
+        let offset = ins_imul_imm(inout b, index, wrapping_i64(stride));
+        ins_iadd(inout b, base, offset)
     }
 
     // `Codegen::string_literal`: `{n, 0, &static_bytes}` in fresh zeroed
@@ -2909,6 +2995,9 @@ impl Body {
             let base = use_var(inout b, base_var);
             let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
             ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+        } else if kind == INST_PLACE {
+            let k = w.next();
+            self.place(inout b, inout w, k)
         } else if kind == INST_READ_FIELD {
             let k = w.next();
             let flane = w.next();
@@ -2954,6 +3043,14 @@ impl Body {
             v
         } else if kind == INST_INDEX {
             let v = self.index(inout b, inout m, inout w, x, y);
+            if is_invalid(v) {
+                return false;
+            }
+            v
+        } else if kind == INST_PAIR {
+            ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_ARRAY_WRITE {
+            let v = self.array_write(inout b, inout m, inout w);
             if is_invalid(v) {
                 return false;
             }
@@ -3830,4 +3927,37 @@ pub fn emit_body_words(
         return BODY_ERROR;
     }
     HANDLED
+}
+
+// `Codegen::alloc_uninit` of `size` bytes (at least a word), then
+// `copy_bytes` of the `size` bytes at `from` into it: the copy's address.
+fn fresh_copy(
+    inout b: Builder,
+    in m: Module,
+    from: Value,
+    size: u64
+) -> Value eff [Ffi[Cranelift]] {
+    let bytes_size = if size < widen_u64(WORD_BYTES) {
+        WORD_BYTES
+    } else {
+        wrapping_u32(size)
+    };
+    let slot = create_stack_slot(inout b, bytes_size, SLOT_ALIGN_SHIFT);
+    let copy = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+    copy_words(inout b, from, copy, size);
+    copy
+}
+
+// `Codegen::copy_bytes` of `size` bytes from `from` to `to`, a word at a
+// time.
+fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cranelift]] {
+    let mut at: u64 = 0;
+    loop {
+        if at >= size {
+            break;
+        }
+        let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(at));
+        ins_store(inout b, PLAIN, word, to, wrapping_i32(at));
+        at = wrapping_add(at, widen_u64(WORD_BYTES));
+    }
 }
