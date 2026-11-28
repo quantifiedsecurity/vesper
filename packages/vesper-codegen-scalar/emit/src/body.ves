@@ -55,7 +55,7 @@ use @vesper/cranelift::{
     ins_istore16, ins_istore32, module_get_function, module_jit, module_kind, set_cold_block,
     module_get_data, call_conv_default, declare_function, ext_none, ext_sext, ext_uext,
     linkage_import, linkage_local, module_freestanding, sig_new, sig_param, sig_return,
-    sig_param_ext, sig_return_ext, ty_i16
+    sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::common::{runtime_call};
@@ -473,6 +473,7 @@ const FOREIGN_PARAM_SLICE: u64 = 3;
 const FOREIGN_SOURCE_SLICE_LOCAL: u64 = 5;
 const FOREIGN_SOURCE_SLICE_TEMP: u64 = 6;
 const FOREIGN_RESULT_SCALAR: u64 = 1;
+const FOREIGN_CALL_INDIRECT: u64 = 2;
 const FOREIGN_RESULT_OPTION_HANDLE: u64 = 2;
 const FOREIGN_BITS_MASK: u64 = 255;
 const FOREIGN_SIGNED: u64 = 256;
@@ -1487,6 +1488,10 @@ impl Body {
             temps.push(temp(inout b, self.value(at64(in ops, k))).id);
         }
         let sig = sig_new(inout m, call_conv_default());
+        // A callback type's call: its first argument's handle word is the
+        // pointer called, not a C argument.
+        let indirect = w.next() == FOREIGN_CALL_INDIRECT;
+        let mut pointer = Value { id: invalid() };
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut ti: u64 = 0;
@@ -1586,6 +1591,8 @@ impl Body {
                 sig_param_ext(inout m, sig, ty_i64(), ext_none());
                 args.push(view.id);
                 args.push(len.id);
+            } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
+                pointer = value;
             } else if form == FOREIGN_PARAM_HANDLE {
                 // `ParameterType::Handle`: the word, as a C pointer.
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
@@ -1615,9 +1622,7 @@ impl Body {
             let offset = w.next();
             let none = w.next();
             sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
-            let callee = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
-            let fun = import_function(inout b, inout m, callee);
-            let _ = ins_call(inout b, fun, in args.as_slice());
+            self.foreign_call(inout b, inout m, in name, sig, indirect, pointer, in args);
             let word = inst_result(inout b, 0);
             let present = ins_icmp_imm(inout b, cc_ne(), word, 0);
             let ptr = self.zeroed(inout b, in m, size);
@@ -1632,9 +1637,7 @@ impl Body {
         if result == FOREIGN_RESULT_SCALAR {
             sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
         }
-        let callee = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
-        let fun = import_function(inout b, inout m, callee);
-        let _ = ins_call(inout b, fun, in args.as_slice());
+        self.foreign_call(inout b, inout m, in name, sig, indirect, pointer, in args);
         if result == FOREIGN_RESULT_SCALAR {
             let raw = inst_result(inout b, 0);
             if foreign_bits(scalar) == WORD_BITS {
@@ -1646,6 +1649,29 @@ impl Body {
             }
         } else {
             ins_iconst(inout b, ty_i64(), 0)
+        }
+    }
+
+    // The call of a foreign operation under C signature `sig`: through
+    // `pointer` (`Callee::Indirect`), or of the imported symbol `name`
+    // (`foreign_import`).
+    fn foreign_call(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        in name: ChunkSeq[u8],
+        sig: SigId,
+        indirect: bool,
+        pointer: Value,
+        in args: ChunkSeq[u32]
+    ) eff [Ffi[Cranelift]] {
+        if indirect {
+            let sig_ref = import_signature(inout b, in m, sig);
+            let _ = ins_call_indirect(inout b, sig_ref, pointer, in args.as_slice());
+        } else {
+            let callee = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
+            let fun = import_function(inout b, inout m, callee);
+            let _ = ins_call(inout b, fun, in args.as_slice());
         }
     }
 
