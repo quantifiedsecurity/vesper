@@ -127,7 +127,7 @@ GitHub Actions disk cache otherwise, for example on pull requests from forks.
 | `buildbuddy` | BuildBuddy remote cache and build event upload |
 | `rbe` | also execute every action on BuildBuddy's Linux executors |
 | `rbe_build` | remote builds and audited tests, other Rust tests local |
-| `ci_tests` | resource-based local test scheduling for the 8 CPU / 22GB workflow; `Self-host codegen differentials` raises its memory budget to 20,480 MiB on its 25GB VM |
+| `ci_tests` | resource-based local test scheduling for the 8 CPU / 28GB workflow; `Self-host codegen differentials` raises its memory budget to 20,480 MiB on its 25GB VM |
 | `ci_opt` | optimized Rust builds with debug assertions and overflow checks on, for `Test all targets`, the three `Self-host ...` checks and the executables `Native and acceptance scripts` runs |
 
 The `buildbuddy` config also writes remote RPC diagnostics to
@@ -156,7 +156,7 @@ would conflict constantly. Bazel regenerates it locally.
 ## Test throughput and cache keys
 
 `Test all targets` and the Lean replay step use `--config=ci_tests`. Local tests share a six-CPU,
-18,432 MiB scheduling budget on the 8 CPU / 22GB VM. The remaining capacity is
+18,432 MiB scheduling budget on the 8 CPU / 28GB VM. The remaining capacity is
 for Bazel, downloads and other workflow processes. `--local_test_jobs=0` lets
 Bazel use test resource estimates; a positive test-count limit bypasses those
 estimates. Unclassified tests reserve 4,096 MiB, while the large Lean replays
