@@ -1,0 +1,378 @@
+// The handler facts of a lowered program, for @vesper/codegen-scalar's
+// body plans (#2831, after the hybrid's tests/common/handler_facts.rs of
+// #2657). The Place IR keeps an `Op::Handle`'s expression as a pool row
+// with no label; the planner needs what that expression holds: its effect,
+// its clauses' patterns, the nested graphs of its body and clauses, and the
+// names they capture.
+//
+// The Rust facts list each program function's handlers in order, so they
+// fit only the program they were made from. Stage 2's facts go into the
+// calls input, and @vesper/library-ir inlines and compacts that program
+// before @vesper/native-lib plans it, so these facts are keyed by the
+// handler's pool row instead (the AST's pool row, which the library passes
+// keep), and name each nested graph by its symbol. codegen-scalar
+// (`read_pool_handler_facts`) places them on the program it plans:
+//
+//     POOL_HANDLER_FACTS, n, n x (pool row, handler)
+//     handler:
+//         effect name text, k, k x argument type name text,
+//         labelled, stateful, region            (0 or 1 each)
+//         body graph name text
+//         return pattern, return clause graph name text
+//         m, m x (operation name text, p, p x pattern, clause graph name text)
+//         f, f x free name text                 of the clauses, in name order
+//         g, g x free name text                 of the whole expression
+//     pattern:
+//         PATTERN_WILD | PATTERN_BIND, name text | PATTERN_OTHER
+//
+// A text is its byte length, then its bytes in words (little-endian,
+// the last one padded with zeros).
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{n32, u64_at, w};
+use @vesper/place-ir::{Program};
+use @vesper/place-ir::codes::{Pat};
+use @vesper/place-ir-lower::ast::{Ast, Cl, Hd};
+use @vesper/place-ir-lower::lower::{L};
+
+// The first word of the section: "HANDPOOL" in ASCII, little-endian.
+pub const POOL_HANDLER_FACTS: u64 = 5498700876204622152;
+
+// A pattern's kind in the facts.
+const PATTERN_WILD: u64 = 0;
+const PATTERN_BIND: u64 = 1;
+const PATTERN_OTHER: u64 = 2;
+
+// The nested graphs' name prefixes (@vesper/place-ir-lower `nested_name`).
+const BODY_PREFIX: Str = "$handler_body_";
+const CLAUSE_PREFIX: Str = "$handler_clause_";
+const SPAN_SEP: u8 = 95;
+
+// `regions::block_capacity`: a handler of the built-in region effect whose
+// return clause binds the reserved marker, alone or with `:<capacity>`.
+const REGION_EFFECT: Str = "Region";
+const REGION_MARKER: Str = "$region";
+const CAPACITY_SEP: u8 = 58;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+const BYTE_BITS: u32 = 8;
+const WORD_BITS: u32 = 64;
+const DECIMAL_BASE: u64 = 10;
+const NONE32: u32 = 4294967295;
+// A function header's words per parameter besides its projections: its
+// name, a word, the projection count, then three words after the
+// projections (as @vesper/stage2 `prog_fn_params` reads them).
+const PARAM_WORDS: u64 = 6;
+const PARAM_PROJECTIONS: u64 = 2;
+
+fn push_dec(inout out: ChunkSeq[u8], v: u64) {
+    if v >= DECIMAL_BASE {
+        push_dec(inout out, v / DECIMAL_BASE);
+    }
+    out.push(wrapping_u8(wrapping_add(v % DECIMAL_BASE, widen_u64(DIGIT_ZERO))));
+}
+
+fn put_text(inout o: ChunkSeq[u64], in bytes: Slice[u8]) {
+    o.push(bytes.len());
+    let mut word: u64 = 0;
+    let mut shift: u32 = 0;
+    for k in 0..bytes.len() {
+        word = word | wrapping_shl_u64(widen_u64(bytes.try_get(k).unwrap_or(0)), shift);
+        shift = wrapping_add(shift, BYTE_BITS);
+        if shift == WORD_BITS {
+            o.push(word);
+            word = 0;
+            shift = 0;
+        }
+    }
+    if shift != 0 {
+        o.push(word);
+    }
+}
+
+fn put_name(inout o: ChunkSeq[u64], in names: Names, sym: u32) {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    names.write(sym, inout bytes);
+    put_text(inout o, in bytes.as_slice());
+}
+
+// The nested graph name of the expression spanning `s0..s1`.
+fn nested_name(in prefix: Str, s0: u64, s1: u64) -> ChunkSeq[u8] {
+    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    b.extend(in prefix.as_bytes());
+    push_dec(inout b, s0);
+    b.push(SPAN_SEP);
+    push_dec(inout b, s1);
+    b
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        if a.try_get(k).unwrap_or(0) != b.try_get(k).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether name `a` sorts before `b` (by bytes, as Rust's `String` order).
+fn name_before(in names: Names, a: u32, b: u32) -> bool {
+    let na = names.size(a);
+    let nb = names.size(b);
+    let n = if na < nb { na } else { nb };
+    for k in 0..n {
+        let x = names.byte(a, k);
+        let y = names.byte(b, k);
+        if x != y {
+            return x < y;
+        }
+    }
+    na < nb
+}
+
+// `set` with `sym` added once, kept in name order.
+fn insert_sorted(inout set: ChunkSeq[u32], in names: Names, sym: u32) {
+    for k in 0..set.len() {
+        if set.try_get(k).unwrap_or(NONE32) == sym {
+            return;
+        }
+    }
+    set.push(sym);
+    let mut j = wrapping_sub(set.len(), 1);
+    loop {
+        if j == 0 {
+            break;
+        }
+        let before = set.try_get(wrapping_sub(j, 1)).unwrap_or(NONE32);
+        if !name_before(in names, sym, before) {
+            break;
+        }
+        let ok = set.try_set(j, before);
+        let ok2 = set.try_set(wrapping_sub(j, 1), sym);
+        j = wrapping_sub(j, 1);
+    }
+}
+
+// The parameter names of the program function named `name` (none when the
+// program has no such function).
+fn graph_params(in p: Program, in names: Names, in name: Slice[u8]) -> ChunkSeq[u32] {
+    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let sym = names.lookup(in name);
+    if sym == NONE32 {
+        return out;
+    }
+    for fi in 0..p.fns.len() {
+        let row = match p.fns.try_get(fi) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if row.name != sym {
+            continue;
+        }
+        let mut at = row.ha;
+        let np = u64_at(in p.ops, at);
+        at = wrapping_add(at, 1);
+        for _k in 0..np {
+            out.push(n32(u64_at(in p.ops, at)));
+            let projections = u64_at(in p.ops, wrapping_add(at, PARAM_PROJECTIONS));
+            at = wrapping_add(at, wrapping_add(PARAM_WORDS, projections));
+        }
+        return out;
+    }
+    out
+}
+
+// The names clause `c`'s patterns bind.
+fn clause_binds(in ast: Ast, c: Cl) -> ChunkSeq[u32] {
+    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for k in 0..c.pattern_count {
+        let pid = ast.xs.try_get(wrapping_add(c.pattern_start, k)).unwrap_or(0);
+        let pt = ast.pt(pid);
+        if pt.kind == Pat::Bind {
+            out.push(n32(pt.a));
+        }
+    }
+    out
+}
+
+fn has_sym(in set: ChunkSeq[u32], sym: u32) -> bool {
+    for k in 0..set.len() {
+        if set.try_get(k).unwrap_or(NONE32) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+// The names clause `c`'s graph captures (`check::clause_free_names` of
+// the locals in scope): its graph's parameters besides its patterns'
+// bindings, added to `free`.
+fn clause_free(
+    in l: L,
+    c: Cl,
+    in graph: Slice[u8],
+    in skip: ChunkSeq[u32],
+    inout free: ChunkSeq[u32]
+) {
+    let binds = clause_binds(in l.ast, c);
+    let params = graph_params(in l.program, in l.ctx.names, in graph);
+    for k in 0..params.len() {
+        let sym = params.try_get(k).unwrap_or(NONE32);
+        if has_sym(in binds, sym) || has_sym(in skip, sym) {
+            continue;
+        }
+        insert_sorted(inout free, in l.ctx.names, sym);
+    }
+}
+
+fn put_pattern(inout o: ChunkSeq[u64], in l: L, pid: u64) {
+    let pt = l.ast.pt(pid);
+    if pt.kind == Pat::Wild {
+        o.push(PATTERN_WILD);
+    } else if pt.kind == Pat::Bind {
+        o.push(PATTERN_BIND);
+        put_name(inout o, in l.ctx.names, n32(pt.a));
+    } else {
+        o.push(PATTERN_OTHER);
+    }
+}
+
+// Whether a handler of effect `h` with return clause `ret` is a region
+// block (`regions::block_capacity(effect, ret).is_some()`).
+fn region_block(in l: L, h: Hd, ret: Cl) -> bool {
+    let mut effect: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    l.ctx.names.write(h.eff_name, inout effect);
+    if !same_bytes(in effect.as_slice(), in REGION_EFFECT.as_bytes()) || ret.pattern_count != 1 {
+        return false;
+    }
+    let pt = l.ast.pt(l.ast.xs.try_get(ret.pattern_start).unwrap_or(0));
+    if pt.kind != Pat::Bind {
+        return false;
+    }
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    l.ctx.names.write(n32(pt.a), inout name);
+    let marker = REGION_MARKER.as_bytes();
+    if name.len() < marker.len() || !same_bytes(in name[0..marker.len()], in marker) {
+        return false;
+    }
+    if name.len() == marker.len() {
+        return true;
+    }
+    // `:<capacity>`, a decimal number.
+    if name.try_get(marker.len()).unwrap_or(0) != CAPACITY_SEP
+        || name.len() == wrapping_add(marker.len(), 1)
+    {
+        return false;
+    }
+    for k in wrapping_add(marker.len(), 1)..name.len() {
+        let d = name.try_get(k).unwrap_or(0);
+        if d < DIGIT_ZERO || d > DIGIT_NINE {
+            return false;
+        }
+    }
+    true
+}
+
+// The facts of handler `h`.
+fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
+    put_name(inout o, in l.ctx.names, h.eff_name);
+    o.push(h.arg_ty_count);
+    for k in 0..h.arg_ty_count {
+        let t = n32(l.ast.xs.try_get(wrapping_add(h.arg_ty_start, k)).unwrap_or(0));
+        let node = l.ctx.types.node(t);
+        // A named type with no arguments, else empty.
+        if node.kind == TyKind::Named && node.n == 0 {
+            put_name(inout o, in l.ctx.names, node.name);
+        } else {
+            put_text(inout o, in "".as_bytes());
+        }
+    }
+    let ret = l.ast.clause(h.return_clause);
+    o.push(if h.label != 0 { 1 } else { 0 });
+    o.push(if h.has_state { 1 } else { 0 });
+    o.push(if region_block(in l, h, ret) { 1 } else { 0 });
+    let bx = l.ast.ex(h.body);
+    let body = nested_name(in BODY_PREFIX, bx.s0, bx.s1);
+    put_text(inout o, in body.as_slice());
+    if ret.pattern_count == 1 {
+        put_pattern(inout o, in l, l.ast.xs.try_get(ret.pattern_start).unwrap_or(0));
+    } else {
+        o.push(PATTERN_OTHER);
+    }
+    let rx = l.ast.ex(ret.body);
+    let ret_graph = nested_name(in CLAUSE_PREFIX, rx.s0, rx.s1);
+    put_text(inout o, in ret_graph.as_slice());
+    // A state's pattern binds in every clause.
+    let mut state: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if h.has_state {
+        let pt = l.ast.pt(h.state_pattern);
+        if pt.kind == Pat::Bind {
+            state.push(n32(pt.a));
+        }
+    }
+    let mut free: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    clause_free(in l, ret, in ret_graph.as_slice(), in state, inout free);
+    o.push(h.op_count);
+    for k in 0..h.op_count {
+        let c = l.ast.clause(wrapping_add(h.return_clause, wrapping_add(k, 1)));
+        put_name(inout o, in l.ctx.names, c.name);
+        o.push(c.pattern_count);
+        for j in 0..c.pattern_count {
+            put_pattern(
+                inout o,
+                in l,
+                l.ast.xs.try_get(wrapping_add(c.pattern_start, j)).unwrap_or(0)
+            );
+        }
+        let cx = l.ast.ex(c.body);
+        let graph = nested_name(in CLAUSE_PREFIX, cx.s0, cx.s1);
+        put_text(inout o, in graph.as_slice());
+        clause_free(in l, c, in graph.as_slice(), in state, inout free);
+    }
+    o.push(free.len());
+    for k in 0..free.len() {
+        put_name(inout o, in l.ctx.names, free.try_get(k).unwrap_or(NONE32));
+    }
+    // `check::free_names` of the whole expression, as far as the planner
+    // reads them (the locals a handler names): the body's captures and
+    // the clauses'.
+    let mut used: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let params = graph_params(in l.program, in l.ctx.names, in body.as_slice());
+    for k in 0..params.len() {
+        let sym = params.try_get(k).unwrap_or(NONE32);
+        if !has_sym(in state, sym) {
+            insert_sorted(inout used, in l.ctx.names, sym);
+        }
+    }
+    for k in 0..free.len() {
+        insert_sorted(inout used, in l.ctx.names, free.try_get(k).unwrap_or(NONE32));
+    }
+    o.push(used.len());
+    for k in 0..used.len() {
+        put_name(inout o, in l.ctx.names, used.try_get(k).unwrap_or(NONE32));
+    }
+}
+
+// The section, after the calls input's calls section (nothing when the
+// program has no handler).
+pub fn put_handler_facts(in l: L, inout o: ChunkSeq[u64]) {
+    let n = l.ast.hds.len();
+    if n == 0 {
+        return;
+    }
+    o.push(POOL_HANDLER_FACTS);
+    o.push(n);
+    for k in 0..n {
+        match l.ast.hds.try_get(k) {
+            Option::Some(h) => {
+                o.push(h.pool);
+                put_handler(inout o, in l, h);
+            },
+            Option::None => {},
+        }
+    }
+}

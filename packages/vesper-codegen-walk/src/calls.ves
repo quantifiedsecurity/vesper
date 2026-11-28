@@ -477,6 +477,7 @@ fn graph_calls(
     in p: Program,
     in task: Task,
     fi: u64,
+    in nested: Slice[u64],
     inout o: ChunkSeq[u64]
 ) {
     let f = p.function(fi);
@@ -507,11 +508,60 @@ fn graph_calls(
             n = inc(n);
         }
     }
-    let ok = o.try_set(at, n);
+    // Then the calls of its handlers' nested graphs (#2831), resolved with
+    // this graph's locals as the walk resolves them (`nested_calls`).
+    for j in 0..nested.len() {
+        let inst = p.inst(nested.try_get(j).unwrap_or(0));
+        o.push(plain_call(
+            inout ls,
+            inout t,
+            inout names,
+            in wd,
+            in d,
+            k,
+            b,
+            in p,
+            in task,
+            in locals,
+            inst.a
+        ));
+    }
+    let ok = o.try_set(at, n | wrapping_shl_u64(nested.len(), NESTED_CALLS_SHIFT));
 }
+
+// The nested call instructions `nested` lists for function `fi`.
+fn nested_of(in nested: Slice[u64], in nested_at: ChunkSeq[u64], fi: u64) -> ChunkSeq[u64] {
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let at = nested_at.try_get(fi).unwrap_or(NO_NESTED);
+    if at == NO_NESTED {
+        return out;
+    }
+    let count = nested.try_get(inc(at)).unwrap_or(0);
+    let start = add(at, NESTED_HEADER_WORDS);
+    out.extend(in nested[start..add(start, count)]);
+    out
+}
+
+// The count word's nested calls (@vesper/codegen-scalar-emit
+// `NESTED_CALLS_SHIFT`): above the graph's own.
+const NESTED_CALLS_SHIFT: u32 = 32;
+// A `nested` entry's function and count words, before its instructions.
+const NESTED_HEADER_WORDS: u64 = 2;
+// A function `nested` lists no calls for.
+const NO_NESTED: u64 = 18446744073709551615;
 
 // The answer: see the header.
 pub fn call_words_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    call_words_nested_bytes(in bytes, in none.as_slice())
+}
+
+// `call_words_bytes`, each instance's words followed by the calls of its
+// graph's handlers' nested graphs, which `nested` lists as
+// `[function, n, n instructions]` entries (@vesper/codegen-scalar
+// `codegen_scalar_body_plan_prefix_with`, #2831); the count word holds the
+// nested count above `NESTED_CALLS_SHIFT`.
+pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> ChunkSeq[u64] {
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in bytes);
     let p = read_program(inout r, in bytes, in c);
@@ -528,6 +578,21 @@ pub fn call_words_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
             graph_of.resize(inc(name), 0);
         }
         let ok = graph_of.try_set(name, inc(fi));
+    }
+    // program function -> where its `nested` entry starts
+    let mut nested_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut e: u64 = 0;
+    loop {
+        if inc(e) >= nested.len() {
+            break;
+        }
+        let nf = nested.try_get(e).unwrap_or(0);
+        let count = nested.try_get(inc(e)).unwrap_or(0);
+        if nf >= nested_at.len() {
+            nested_at.resize(inc(nf), NO_NESTED);
+        }
+        let ok = nested_at.try_set(nf, e);
+        e = add(add(e, NESTED_HEADER_WORDS), count);
     }
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for ti in 0..d.tasks.len() {
@@ -618,6 +683,7 @@ pub fn call_words_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
                 o.push(0);
                 continue;
             }
+            let own_nested = nested_of(in nested, in nested_at, wrapping_sub(g, 1));
             graph_calls(
                 inout ls,
                 inout c.types,
@@ -629,6 +695,7 @@ pub fn call_words_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
                 in p,
                 in task,
                 wrapping_sub(g, 1),
+                in own_nested.as_slice(),
                 inout o
             );
         }

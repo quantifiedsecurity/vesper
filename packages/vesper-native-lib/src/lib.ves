@@ -55,17 +55,18 @@ use @vesper/cranelift::{
     module_pointer_type
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
-use @vesper/codegen-scalar-emit::body::{emit_body_words};
+use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words};
 use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, pass_steps, run_steps};
 use @vesper/native-vectorize::{vectorize_script};
 use @vesper/native-cold-outline::{outline_script};
+use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY};
 use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Op, Program, Term, read_program};
 use @vesper/bounds-hoist::pass::{entry_views};
-use @vesper/native-walk::{native_walk_call_words_bytes};
+use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input_rest};
 use self::declare::{
@@ -247,9 +248,11 @@ fn define_one(
         push_instance_name(inout err, in d, index);
         return err;
     }
+    // The count word: the body's own calls, then its handlers' nested
+    // calls above `NESTED_CALLS_SHIFT` (#2831).
     let nc = at64(in calls.words, call_at);
     let mut callees: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for j in 0..nc {
+    for j in 0..call_count(nc) {
         let c = at64(in calls.words, wrapping_add(wrapping_add(call_at, 1), j));
         callees.push(
             if c == NO_CALLEE {
@@ -476,6 +479,9 @@ fn optimize_function(inout b: Builder, in m: Module) -> ChunkSeq[u8] eff [Ffi[Cr
 // entries, and for each instance the start of its function's plan words
 // (`NO_PLAN` when it has none).
 pub struct Plans {
+    // the functions' nested calls (the `NESTED_CALLS_ENTRY` entries), each
+    // `[function, n, n instructions]`
+    nested: ChunkSeq[u64],
     words: ChunkSeq[u64],
     at: ChunkSeq[u64],
     // per instance: the graph half of the plain gate (`graph_plain` of its
@@ -567,8 +573,16 @@ pub struct CallWords {
     at: ChunkSeq[u64],
 }
 
-fn call_words_of(in walk: Slice[u8], count: u64) -> CallWords {
-    let words = native_walk_call_words_bytes(in walk);
+// The calls a count word of the call words holds: its own and its
+// handlers' nested calls.
+fn call_count(word: u64) -> u64 {
+    wrapping_add(word & CALLEE_INDEX_MASK, word >> NESTED_CALLS_SHIFT)
+}
+
+// @vesper/native-walk's call words of the walk's program, each instance's
+// handlers' nested calls after its own (`nested`, `Plans::nested`).
+fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallWords {
+    let words = native_walk_call_words_nested_bytes(in walk, in nested);
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     at.resize(count, NO_PLAN);
     let n = at64(in words, 0);
@@ -581,7 +595,7 @@ fn call_words_of(in walk: Slice[u8], count: u64) -> CallWords {
             break;
         }
         let index = at64(in words, k);
-        let calls = at64(in words, wrapping_add(k, 1));
+        let calls = call_count(at64(in words, wrapping_add(k, 1)));
         let ok = at.try_set(index, wrapping_add(k, 1));
         k = wrapping_add(wrapping_add(k, CALL_HEADER_WORDS), calls);
     }
@@ -612,6 +626,7 @@ fn plans_of(
     }
     // per program function: the start of its plan words
     let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
     loop {
         if wrapping_add(k, PLAN_HEADER_WORDS) > words.len() {
@@ -619,6 +634,16 @@ fn plans_of(
         }
         let row = at64(in words, k);
         let n = at64(in words, wrapping_add(k, 1));
+        // A function's nested calls, for `call_words_of`.
+        if row >= NESTED_CALLS_ENTRY {
+            let start = wrapping_add(k, PLAN_HEADER_WORDS);
+            let end = wrapping_add(start, n);
+            nested.push(wrapping_sub(row, NESTED_CALLS_ENTRY));
+            nested.push(n);
+            nested.extend(in words[start..end]);
+            k = end;
+            continue;
+        }
         loop {
             if by_row.len() > row {
                 break;
@@ -698,6 +723,7 @@ fn plans_of(
         view_at: view_at,
         views: views,
         built: built,
+        nested: nested,
         why: why
     }
 }
@@ -871,7 +897,7 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
     };
     let plans = plans_of(in walk.as_slice(), in calls[from..calls.len()], in d, executable);
     let count = d.ids.len();
-    let callees = call_words_of(in walk.as_slice(), count);
+    let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), count);
     for index in 0..count {
         let err = define_one(inout m, index, locations, in d, in plans, in callees);
         if err.len() != 0 {

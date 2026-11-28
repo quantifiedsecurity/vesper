@@ -1,6 +1,7 @@
 // Handlers in the native walk's body plans (#2657, part of #2094): what an
 // `Op::Handle` instruction's expression holds, read from the facts the
-// input carries after the program (tests/common/handler_facts.rs), and the
+// input carries after the program (tests/common/handler_facts.rs), or that
+// Stage 2 puts after its calls input keyed by pool row (#2831), and the
 // plans of the nested graphs the walk emits for it (`ir_graph` with a join
 // block, `ir::nested_name`): the handled body and the `return` clause at
 // the handler, and the operation clause at each raise the body makes.
@@ -15,13 +16,16 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::input::{Reader};
 use @vesper/check-data::types::{TyKind, default_type};
-use @vesper/place-ir::{FnRow, InstRow};
+use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
 use super::{Gen};
 use super::body::{Header, LANE_PRODUCT, NO_LOCAL, grow_set};
 
 // The first word of the facts: "HANDLERS" in ASCII (`HANDLER_FACTS`).
 pub const HANDLER_FACTS: u64 = 6003937447104102728;
+// The first word of Stage 2's facts, keyed by pool row: "HANDPOOL" in
+// ASCII (@vesper/stage2 `POOL_HANDLER_FACTS`).
+pub const POOL_HANDLER_FACTS: u64 = 5498700876204622152;
 // A graph the program does not hold.
 const NO_GRAPH: u64 = 18446744073709551615;
 const NONE64: u64 = 18446744073709551615;
@@ -45,6 +49,7 @@ pub const HANDLER_HOME: u64 = 131072;
 
 // The `Op::Handle` operands: whether it has a state, the state value, the
 // expression's pool row, then the alias pairs and the moves.
+const HANDLE_POOL: u64 = 2;
 const HANDLE_ALIASES: u64 = 3;
 const PAIR_WORDS: u64 = 2;
 
@@ -149,68 +154,202 @@ pub fn read_handler_facts(
         let n = reader.word(in bytes);
         facts.fn_n.push(n);
         for k in 0..n {
-            let effect = read_text(inout reader, in bytes, inout names);
-            let nargs = reader.word(in bytes);
-            let mut arg: u32 = 0;
-            for j in 0..nargs {
-                let a = read_text(inout reader, in bytes, inout names);
-                if j == 0 && !names.spells(a, in "".as_bytes()) {
-                    arg = a;
-                }
-            }
-            let labelled = reader.word(in bytes) != 0;
-            let stateful = reader.word(in bytes) != 0;
-            let region = reader.word(in bytes) != 0;
-            let body = reader.word(in bytes);
-            let ret_kind = reader.word(in bytes);
-            let mut ret_name: u32 = 0;
-            if ret_kind == PATTERN_BIND {
-                ret_name = read_text(inout reader, in bytes, inout names);
-            }
-            let ret_graph = reader.word(in bytes);
-            let op_a = facts.ops.len();
-            let op_n = reader.word(in bytes);
-            for j in 0..op_n {
-                let name = read_text(inout reader, in bytes, inout names);
-                let pat_a = facts.pats.len();
-                let pat_n = reader.word(in bytes);
-                for p in 0..pat_n {
-                    read_pattern(inout reader, in bytes, inout names, inout facts.pats);
-                }
-                let graph = reader.word(in bytes);
-                facts.ops.push(HandlerOp { name: name, pat_a: pat_a, pat_n: pat_n, graph: graph });
-            }
-            let free_a = facts.names.len();
-            let free_n = reader.word(in bytes);
-            for j in 0..free_n {
-                facts.names.push(read_text(inout reader, in bytes, inout names));
-            }
-            let used_a = facts.names.len();
-            let used_n = reader.word(in bytes);
-            for j in 0..used_n {
-                facts.names.push(read_text(inout reader, in bytes, inout names));
-            }
-            facts.rows.push(HandlerRow {
-                effect: effect,
-                nargs: nargs,
-                arg: arg,
-                labelled: labelled,
-                stateful: stateful,
-                region: region,
-                body: body,
-                ret_kind: ret_kind,
-                ret_name: ret_name,
-                ret_graph: ret_graph,
-                op_a: op_a,
-                op_n: op_n,
-                free_a: free_a,
-                free_n: free_n,
-                used_a: used_a,
-                used_n: used_n
-            });
+            let row = read_row(inout reader, in bytes, inout names, inout facts, false);
+            facts.rows.push(row);
         }
     }
     facts
+}
+
+// A graph word of the facts: the program index, or with `named` (Stage 2's
+// facts) its name's symbol, which `read_pool_handler_facts` resolves.
+fn read_graph(inout reader: Reader, in bytes: Slice[u8], inout names: Names, named: bool) -> u64 {
+    if named {
+        widen_u64(read_text(inout reader, in bytes, inout names))
+    } else {
+        reader.word(in bytes)
+    }
+}
+
+// One handler's row, its operations, patterns and names going to `facts`.
+fn read_row(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout names: Names,
+    inout facts: HandlerFacts,
+    named: bool
+) -> HandlerRow {
+    let effect = read_text(inout reader, in bytes, inout names);
+    let nargs = reader.word(in bytes);
+    let mut arg: u32 = 0;
+    for j in 0..nargs {
+        let a = read_text(inout reader, in bytes, inout names);
+        if j == 0 && !names.spells(a, in "".as_bytes()) {
+            arg = a;
+        }
+    }
+    let labelled = reader.word(in bytes) != 0;
+    let stateful = reader.word(in bytes) != 0;
+    let region = reader.word(in bytes) != 0;
+    let body = read_graph(inout reader, in bytes, inout names, named);
+    let ret_kind = reader.word(in bytes);
+    let mut ret_name: u32 = 0;
+    if ret_kind == PATTERN_BIND {
+        ret_name = read_text(inout reader, in bytes, inout names);
+    }
+    let ret_graph = read_graph(inout reader, in bytes, inout names, named);
+    let op_a = facts.ops.len();
+    let op_n = reader.word(in bytes);
+    for j in 0..op_n {
+        let name = read_text(inout reader, in bytes, inout names);
+        let pat_a = facts.pats.len();
+        let pat_n = reader.word(in bytes);
+        for p in 0..pat_n {
+            read_pattern(inout reader, in bytes, inout names, inout facts.pats);
+        }
+        let graph = read_graph(inout reader, in bytes, inout names, named);
+        facts.ops.push(HandlerOp { name: name, pat_a: pat_a, pat_n: pat_n, graph: graph });
+    }
+    let free_a = facts.names.len();
+    let free_n = reader.word(in bytes);
+    for j in 0..free_n {
+        facts.names.push(read_text(inout reader, in bytes, inout names));
+    }
+    let used_a = facts.names.len();
+    let used_n = reader.word(in bytes);
+    for j in 0..used_n {
+        facts.names.push(read_text(inout reader, in bytes, inout names));
+    }
+    HandlerRow {
+        effect: effect,
+        nargs: nargs,
+        arg: arg,
+        labelled: labelled,
+        stateful: stateful,
+        region: region,
+        body: body,
+        ret_kind: ret_kind,
+        ret_name: ret_name,
+        ret_graph: ret_graph,
+        op_a: op_a,
+        op_n: op_n,
+        free_a: free_a,
+        free_n: free_n,
+        used_a: used_a,
+        used_n: used_n
+    }
+}
+
+// The program index of the graph named by symbol `name` (a `read_graph`
+// word), or NO_GRAPH.
+fn graph_of(in by_name: ChunkSeq[u64], name: u64) -> u64 {
+    if name >= by_name.len() {
+        return NO_GRAPH;
+    }
+    u64_at(in by_name, name)
+}
+
+// Stage 2's facts (@vesper/stage2 handler_facts.ves, #2831), when the
+// reader is at them (their first word is `POOL_HANDLER_FACTS`): each
+// handler keyed by its expression's pool row and naming its graphs, which
+// is what survives @vesper/library-ir's passes. They become the facts of
+// `program`: each function's `Op::Handle`s, in block and instruction
+// order, take the row of their pool row. Else none, and the reader stays
+// where it was.
+pub fn read_pool_handler_facts(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout names: Names,
+    in program: Program
+) -> HandlerFacts {
+    let mut facts = handler_facts_none();
+    let at = reader.pos;
+    if at >= bytes.len() || reader.word(in bytes) != POOL_HANDLER_FACTS {
+        reader.pos = at;
+        return facts;
+    }
+    facts.present = true;
+    let n = reader.word(in bytes);
+    let mut keyed: ChunkSeq[HandlerRow] = ChunkSeq::new[HandlerRow]();
+    let mut pools: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..n {
+        pools.push(reader.word(in bytes));
+        keyed.push(read_row(inout reader, in bytes, inout names, inout facts, true));
+    }
+    // The graphs by their names' symbols.
+    let mut by_name: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..program.fn_count() {
+        let name = widen_u64(program.function(fi).name);
+        loop {
+            if by_name.len() > name {
+                break;
+            }
+            by_name.push(NO_GRAPH);
+        }
+        let ok = by_name.try_set(name, fi);
+    }
+    for k in 0..keyed.len() {
+        let mut r = keyed.try_get(k).unwrap_or(handler_row_none());
+        r.body = graph_of(in by_name, r.body);
+        r.ret_graph = graph_of(in by_name, r.ret_graph);
+        let ok = keyed.try_set(k, r);
+    }
+    for j in 0..facts.ops.len() {
+        let mut op = facts
+            .ops
+            .try_get(j)
+            .unwrap_or(HandlerOp { name: 0, pat_a: 0, pat_n: 0, graph: NO_GRAPH });
+        op.graph = graph_of(in by_name, op.graph);
+        let ok = facts.ops.try_set(j, op);
+    }
+    for fi in 0..program.fn_count() {
+        facts.fn_a.push(facts.rows.len());
+        let f = program.function(fi);
+        let mut count: u64 = 0;
+        for bi in 0..f.bc {
+            let row = program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = program.inst(add(row.i0, ii));
+                if i.op != Op::Handle {
+                    continue;
+                }
+                let pool = program.op(add(i.a, HANDLE_POOL));
+                let mut found = handler_row_none();
+                for k in 0..pools.len() {
+                    if u64_at(in pools, k) == pool {
+                        found = keyed.try_get(k).unwrap_or(handler_row_none());
+                        break;
+                    }
+                }
+                facts.rows.push(found);
+                count = inc(count);
+            }
+        }
+        facts.fn_n.push(count);
+    }
+    facts
+}
+
+// The row of a handler the facts do not describe, which no body plan takes.
+fn handler_row_none() -> HandlerRow {
+    HandlerRow {
+        effect: 0,
+        nargs: 0,
+        arg: 0,
+        labelled: true,
+        stateful: true,
+        region: true,
+        body: NO_GRAPH,
+        ret_kind: NONE64,
+        ret_name: 0,
+        ret_graph: NO_GRAPH,
+        op_a: 0,
+        op_n: 0,
+        free_a: 0,
+        free_n: 0,
+        used_a: 0,
+        used_n: 0
+    }
 }
 
 // Where one graph's calls and handlers sit among the request's callees
@@ -257,24 +396,7 @@ impl Gen {
     fn handler(in self, r: u64) -> HandlerRow {
         match self.handlers.rows.try_get(r) {
             Option::Some(x) => x,
-            Option::None => HandlerRow {
-                effect: 0,
-                nargs: 0,
-                arg: 0,
-                labelled: true,
-                stateful: true,
-                region: true,
-                body: NO_GRAPH,
-                ret_kind: NONE64,
-                ret_name: 0,
-                ret_graph: NO_GRAPH,
-                op_a: 0,
-                op_n: 0,
-                free_a: 0,
-                free_n: 0,
-                used_a: 0,
-                used_n: 0
-            },
+            Option::None => handler_row_none(),
         }
     }
 
@@ -318,6 +440,65 @@ impl Gen {
             }
         }
         n
+    }
+
+    // The program instructions of nested graph `fi`'s calls, in the
+    // request's order (`native::graph_calls`): each `Op::Call`, and at each
+    // handler its nested graphs' calls, in instruction order.
+    fn graph_call_insts(in self, fi: u64, inout out: ChunkSeq[u64]) {
+        if fi == NO_GRAPH || fi >= self.program.fn_count() {
+            return;
+        }
+        let f = self.program.function(fi);
+        let mut hk: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let op = self.program.inst(x).op;
+                if op == Op::Call {
+                    out.push(x);
+                } else if op == Op::Handle {
+                    let r = self.handler_row(fi, hk);
+                    hk = inc(hk);
+                    self.handle_call_insts(r, inout out);
+                }
+            }
+        }
+    }
+
+    // `native::handle_calls`: the calls of handler row `r`'s handled body,
+    // `return` clause and operation clauses, in that order.
+    fn handle_call_insts(in self, r: u64, inout out: ChunkSeq[u64]) {
+        if r == NONE64 {
+            return;
+        }
+        let h = self.handler(r);
+        self.graph_call_insts(h.body, inout out);
+        self.graph_call_insts(h.ret_graph, inout out);
+        for j in 0..h.op_n {
+            self.graph_call_insts(self.handler_op(add(h.op_a, j)).graph, inout out);
+        }
+    }
+
+    // The program instructions of function body `fi`'s nested calls
+    // (`native::nested_calls`, which the request lists after the body's
+    // own calls): its handlers' nested graphs' calls, handler by handler.
+    pub fn nested_call_insts(in self, fi: u64) -> ChunkSeq[u64] {
+        let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let f = self.program.function(fi);
+        let mut hk: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).op == Op::Handle {
+                    let r = self.handler_row(fi, hk);
+                    hk = inc(hk);
+                    self.handle_call_insts(r, inout out);
+                }
+            }
+        }
+        out
     }
 
     // The call slots of nested graph `fi` whose first call is the

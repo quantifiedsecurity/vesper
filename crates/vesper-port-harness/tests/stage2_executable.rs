@@ -28,6 +28,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("structs", true),
     ("unit", false),
     ("unreached", true),
+    ("handlers", true),
 ];
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).
