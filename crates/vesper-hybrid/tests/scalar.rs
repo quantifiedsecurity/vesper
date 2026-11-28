@@ -87,14 +87,23 @@ fn sum(n: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
     t
 }
-// A generic function is not a plain frame (#2657 handlers made `main`
-// one), so the scalar hook answers its operators.
 fn scaled[T](in tag: T, a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] {
     a * b - (a ^ b)
 }
+// A call that passes a struct by value is not a plain call (#2657
+// handlers made `main` a plain frame, #2795 its generic calls plain
+// calls), so `main` stays with the walk and the scalar hook answers its
+// operators.
+copy struct Pt {
+    x: i64,
+    y: i64,
+}
+fn dot(p: Pt) -> i64 eff [Fail[ArithOverflow]] {
+    p.x * p.y
+}
 fn main() -> i64 {
     handle Fail[ArithOverflow] in {
-        mix(12, 5, 40) + sum(30) + scaled(true, 6, 7)
+        mix(12, 5, 40) + sum(30) + scaled(true, 6, 7) + dot(Pt { x: 2, y: 3 })
     } with {
         return v => v,
         raise(_, _) => -1,
