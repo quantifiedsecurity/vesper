@@ -421,6 +421,11 @@ fn a_changed_path_is_searched_in_the_child() {
     assert_eq!(agree(&checked, "path_search", &MODES), want);
 }
 
+/// How long the lifecycle fixture's children sleep (`sleep 30`) before
+/// they would end by themselves.
+#[cfg(unix)]
+const CHILD_SLEEP_SECS: u64 = 30;
+
 #[cfg(unix)]
 #[test]
 fn spawn_failures_are_typed_and_children_are_released() {
@@ -431,8 +436,14 @@ fn spawn_failures_are_typed_and_children_are_released() {
     let ok = mix(mix(mix(0, 0), 1), 1);
     let want = mix(mix(mix(mix(ok, 1007), hash(b"out")), 1), 1);
     assert_eq!(agree(&checked, "lifecycle", &MODES), want);
-    // Three runs, each killing a 30-second sleep instead of waiting for it.
-    assert!(start.elapsed().as_secs() < 25, "{:?}", start.elapsed());
+    // Three runs, each killing a 30-second sleep instead of waiting for it:
+    // a run that waited would take the sleep's whole length. A loaded CI
+    // host spent 26.6 s on the three (#2827), so the bound is the sleep.
+    assert!(
+        start.elapsed().as_secs() < CHILD_SLEEP_SECS,
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 fn exited(code: u64) -> u64 {
