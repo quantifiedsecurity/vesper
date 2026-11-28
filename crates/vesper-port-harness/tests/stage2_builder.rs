@@ -34,7 +34,7 @@ use vesper_port_harness::stage2;
 /// Libraries whose interface and binding must be identical.
 const MIN_EXPORTS: usize = 52;
 /// Libraries whose object must be identical.
-const MIN_OBJECTS: usize = 2;
+const MIN_OBJECTS: usize = 3;
 /// The `.vsys` target every library is built for (an explicit triple with
 /// no extra CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
