@@ -211,6 +211,8 @@ const SEQ_CHUNK_TRY_GET: u64 = 43;
 // `SEQ_TRY_GET` and `SEQ_CHUNK_TRY_GET` with an `Option` kept as words.
 const SEQ_TRY_GET_WORDS: u64 = 44;
 const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
+// Added to a get or `try_get` form whose read is hoisted in bounds.
+const SEQ_HOISTED: u64 = 100;
 const SEQ_MAKE: Str = "vesper_seq_make";
 // The length a request past the address space saturates to.
 const SATURATED_LEN: i64 = -1;
@@ -2588,7 +2590,14 @@ impl Body {
         z: Value,
         dest: u64
     ) -> Value eff [Ffi[Cranelift]] {
-        let form = w.next();
+        let planned = w.next();
+        // A read `bounds_hoist` proved in bounds: the access with no check.
+        let hoisted = planned >= SEQ_HOISTED;
+        let form = if hoisted {
+            wrapping_sub(planned, SEQ_HOISTED)
+        } else {
+            planned
+        };
         if form == SEQ_NEW {
             // `seq_empty_header` in an object: the runtime's header.
             let id = match module_get_data(inout m, in SEQ_EMPTY.as_bytes()) {
@@ -2689,7 +2698,7 @@ impl Body {
             return ins_uload8(inout b, ty_i64(), PLAIN, at, 0);
         }
         if form == SEQ_LAST || form == SEQ_TRY_GET_WORDS || form == SEQ_CHUNK_TRY_GET_WORDS {
-            return self.seq_last(inout b, inout w, x, y, form);
+            return self.seq_last(inout b, inout w, x, y, form, hoisted);
         }
         if form == SEQ_AS_SLICE {
             // `seq_slice_value` of the sequence's `seq_view`: the view
@@ -2714,14 +2723,18 @@ impl Body {
         if form == SEQ_GET || form == SEQ_CHUNK_GET {
             let stride = w.next();
             let lane = w.next();
-            let index = w.next();
-            let size = w.next();
-            let tag = w.next();
             let (handle, start, len) = if form == SEQ_GET {
                 self.seq_view(inout b, x)
             } else {
                 self.chunk_view(inout b, x)
             };
+            if hoisted {
+                let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
+                return load_elem(inout b, addr, stride, lane);
+            }
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
             let valid = ins_icmp(inout b, cc_ult(), y, len);
             if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
                 return Value { id: invalid() };
@@ -2753,8 +2766,12 @@ impl Body {
             } else {
                 self.chunk_view(inout b, x)
             };
-            let check = ins_icmp(inout b, cc_ult(), y, len);
-            let valid = ins_uextend(inout b, ty_i64(), check);
+            let valid = if hoisted {
+                ins_iconst(inout b, ty_i64(), 1)
+            } else {
+                let check = ins_icmp(inout b, cc_ult(), y, len);
+                ins_uextend(inout b, ty_i64(), check)
+            };
             let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
             let valid_var = declare_var(inout b, ty_i64());
             def_var(inout b, valid_var, valid);
@@ -2776,7 +2793,11 @@ impl Body {
             } else {
                 self.chunk_view(inout b, x)
             };
-            let valid = ins_icmp(inout b, cc_ult(), y, len);
+            let valid = if hoisted {
+                ins_iconst(inout b, ty_i8(), 1)
+            } else {
+                ins_icmp(inout b, cc_ult(), y, len)
+            };
             let o = self.option_open(inout b, in m, inout w, dest, valid);
             if is_invalid(o.out) {
                 return o.out;
@@ -3241,7 +3262,8 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        form: u64
+        form: u64,
+        hoisted: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let stride = w.next();
         let none_tag = w.next();
@@ -3253,6 +3275,8 @@ impl Body {
         };
         let present = if form == SEQ_LAST {
             ins_icmp_imm(inout b, cc_ne(), len, 0)
+        } else if hoisted {
+            ins_iconst(inout b, ty_i8(), 1)
         } else {
             ins_icmp(inout b, cc_ult(), y, len)
         };
