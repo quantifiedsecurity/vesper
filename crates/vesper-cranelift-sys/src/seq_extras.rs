@@ -46,7 +46,13 @@ pub unsafe extern "C" fn vcl_call_memset(
         b.fb()
             .call_memset(config, value(dst), value(val), value(count));
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::CallMemset,
+        || crate::memory_call_words(m, dst, val, count),
+        0,
+    );
 }
 
 /// `FunctionBuilder::call_memmove(config, dst, src, count)` with `m`'s
@@ -66,7 +72,13 @@ pub unsafe extern "C" fn vcl_call_memmove(
         b.fb()
             .call_memmove(config, value(dst), value(src), value(count));
         Ok(())
-    })
+    });
+    crate::note(
+        b,
+        crate::trace::Call::CallMemmove,
+        || crate::memory_call_words(m, dst, src, count),
+        0,
+    );
 }
 
 /// The module's target architecture: [`ARCH_X86_64`], [`ARCH_AARCH64`],

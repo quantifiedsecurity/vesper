@@ -1,0 +1,573 @@
+// Replays the shim's trace of one function's builder calls
+// (crates/vesper-cranelift-sys/src/trace.rs) on the Vesper builder, for
+// the differential: each call must give the answer the shim gave, and the
+// function built must be the one Cranelift built.
+//
+// The answer: `REPLAYED` and the function's words (words.ves); `DIVERGED`,
+// the call's position, its code, the shim's answer and this builder's; or
+// `REFUSED`, the call's position and the builder's error bytes.
+
+use self::builder::{Builder, new_builder, sign_extend_32};
+use self::func::{AbiParam, NONE, SigData, n32, w};
+use self::words::{function_words};
+
+pub const REPLAYED: u64 = 0;
+pub const DIVERGED: u64 = 1;
+pub const REFUSED: u64 = 2;
+pub const MALFORMED: u64 = 3;
+
+// The trace's call codes (`trace::Call`).
+const BUILDER_NEW: u64 = 1;
+const IMPORT_FUNCTION: u64 = 2;
+const IMPORT_SIGNATURE: u64 = 3;
+const IMPORT_DATA: u64 = 4;
+const CREATE_BLOCK: u64 = 5;
+const APPEND_BLOCK_PARAM: u64 = 6;
+const APPEND_FUNCTION_PARAMS: u64 = 7;
+const BLOCK_PARAM: u64 = 8;
+const SWITCH_TO_BLOCK: u64 = 9;
+const SEAL_BLOCK: u64 = 10;
+const SEAL_ALL_BLOCKS: u64 = 11;
+const DECLARE_VAR: u64 = 12;
+const DEF_VAR: u64 = 13;
+const USE_VAR: u64 = 14;
+const STACK_SLOT: u64 = 15;
+const INST_RESULT: u64 = 16;
+const VALUE_TYPE: u64 = 17;
+const ICONST: u64 = 18;
+const F32CONST: u64 = 19;
+const F64CONST: u64 = 20;
+const BINARY: u64 = 21;
+const BINARY_IMM: u64 = 22;
+const UNARY: u64 = 23;
+const CONVERT: u64 = 24;
+const TERNARY: u64 = 25;
+const OVERFLOW: u64 = 26;
+const ICMP: u64 = 27;
+const ICMP_IMM: u64 = 28;
+const FCMP: u64 = 29;
+const LOAD: u64 = 30;
+const STORE: u64 = 31;
+const STACK_ADDR: u64 = 32;
+const STACK_LOAD: u64 = 33;
+const STACK_STORE: u64 = 34;
+const EXTRACTLANE: u64 = 35;
+const INSERTLANE: u64 = 36;
+const VCONST: u64 = 37;
+const SHUFFLE: u64 = 38;
+const ATOMIC_RMW: u64 = 39;
+const ATOMIC_LOAD: u64 = 40;
+const ATOMIC_STORE: u64 = 41;
+const ATOMIC_CAS: u64 = 42;
+const ISPLIT: u64 = 43;
+const ICONCAT: u64 = 44;
+const FUNC_ADDR: u64 = 45;
+const SYMBOL_VALUE: u64 = 46;
+const GLOBAL_VALUE: u64 = 47;
+const GET_STACK_POINTER: u64 = 48;
+const CALL: u64 = 49;
+const CALL_INDIRECT: u64 = 50;
+const RETURN_CALL: u64 = 51;
+const JUMP: u64 = 52;
+const BRIF: u64 = 53;
+const RETURN: u64 = 54;
+const TRAP: u64 = 55;
+const TRAP_IF: u64 = 56;
+const EMIT: u64 = 57;
+const IMPORT_DATA_COLOCATED: u64 = 58;
+const SET_SRCLOC: u64 = 59;
+const SET_COLD_BLOCK: u64 = 60;
+const CURRENT_BLOCK: u64 = 61;
+const SET_FUNC_NAME: u64 = 62;
+const IMPORT_FUNCTION_COLOCATED: u64 = 63;
+const SWITCH: u64 = 64;
+const CALL_MEMSET: u64 = 65;
+const CALL_MEMMOVE: u64 = 66;
+
+const WORD_BYTES: u64 = 8;
+// A call with no answer to compare, a call this replay does not know, and
+// a batch whose answers differ.
+const NO_ANSWER: u64 = 18446744073709551615;
+const UNKNOWN_CALL: u64 = 18446744073709551613;
+const EMIT_OUTPUT_DIFFERS: u64 = 18446744073709551614;
+
+// The lists a call's arguments are read into.
+struct Scratch {
+    params: ChunkSeq[AbiParam],
+    returns: ChunkSeq[AbiParam],
+    vals: ChunkSeq[u32],
+    vals2: ChunkSeq[u32],
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+fn word_at(in b: Slice[u8], i: u64) -> u64 {
+    b.try_read_u64_le(wrapping_mul(i, WORD_BYTES)).unwrap_or(0)
+}
+
+fn arg(in a: ChunkSeq[u64], k: u64) -> u64 {
+    a.try_get(k).unwrap_or(0)
+}
+
+fn a32(in a: ChunkSeq[u64], k: u64) -> u32 {
+    n32(arg(in a, k))
+}
+
+// The values of a list at `at` (its length first) as u32s; the position
+// after it.
+fn list32(in a: ChunkSeq[u64], at: u64, inout out: ChunkSeq[u32]) -> u64 {
+    out.clear();
+    let n = arg(in a, at);
+    for k in 0..n {
+        out.push(n32(arg(in a, wrapping_add(wrapping_add(at, 1), k))));
+    }
+    wrapping_add(wrapping_add(at, 1), n)
+}
+
+fn list64(in a: ChunkSeq[u64], at: u64, inout out: ChunkSeq[u64]) -> u64 {
+    out.clear();
+    let n = arg(in a, at);
+    for k in 0..n {
+        out.push(arg(in a, wrapping_add(wrapping_add(at, 1), k)));
+    }
+    wrapping_add(wrapping_add(at, 1), n)
+}
+
+fn list8(in a: ChunkSeq[u64], at: u64, inout out: ChunkSeq[u8]) -> u64 {
+    out.clear();
+    let n = arg(in a, at);
+    for k in 0..n {
+        out.push(wrapping_u8(arg(in a, wrapping_add(wrapping_add(at, 1), k))));
+    }
+    wrapping_add(wrapping_add(at, 1), n)
+}
+
+// A signature at `at`: its convention, then params and returns into the
+// two lists; the position after it.
+fn sig_at(
+    in a: ChunkSeq[u64],
+    at: u64,
+    inout params: ChunkSeq[AbiParam],
+    inout returns: ChunkSeq[AbiParam]
+) -> u64 {
+    params.clear();
+    returns.clear();
+    let np = arg(in a, wrapping_add(at, 1));
+    let mut pos = wrapping_add(at, 2);
+    for k in 0..np {
+        params.push(AbiParam { ty: a32(in a, pos), ext: a32(in a, wrapping_add(pos, 1)) });
+        pos = wrapping_add(pos, 2);
+    }
+    let nr = arg(in a, pos);
+    pos = wrapping_add(pos, 1);
+    for k in 0..nr {
+        returns.push(AbiParam { ty: a32(in a, pos), ext: a32(in a, wrapping_add(pos, 1)) });
+        pos = wrapping_add(pos, 2);
+    }
+    pos
+}
+
+fn answer(got: u32) -> u64 {
+    w(got)
+}
+
+fn done(status: u64, in rest: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    out.push(status);
+    out.extend(in rest.as_slice());
+    out
+}
+
+pub fn replay(in trace: Slice[u8]) -> ChunkSeq[u64] {
+    let nwords = trace.len() / WORD_BYTES;
+    let mut pos: u64 = 0;
+    let mut args = ChunkSeq::new[u64]();
+    let mut params = ChunkSeq::new[AbiParam]();
+    let mut returns = ChunkSeq::new[AbiParam]();
+    let mut s = Scratch {
+        params: ChunkSeq::new[AbiParam](),
+        returns: ChunkSeq::new[AbiParam](),
+        vals: ChunkSeq::new[u32](),
+        vals2: ChunkSeq::new[u32](),
+        words: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8]()
+    };
+    let mut rest = ChunkSeq::new[u64]();
+    // The first call makes the builder.
+    let code0 = word_at(in trace, 0);
+    if code0 != BUILDER_NEW {
+        return done(MALFORMED, in rest);
+    }
+    let n0 = word_at(in trace, 1);
+    for k in 0..n0 {
+        args.push(word_at(in trace, wrapping_add(2, k)));
+    }
+    let after = sig_at(in args, 0, inout params, inout returns);
+    let sig = SigData {
+        cc: a32(in args, 0),
+        p0: 0,
+        pn: n32(params.len()),
+        r0: n32(params.len()),
+        rn: n32(returns.len())
+    };
+    let mut abi = ChunkSeq::new[AbiParam]();
+    for k in 0..params.len() {
+        abi.push(params.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+    }
+    for k in 0..returns.len() {
+        abi.push(returns.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+    }
+    let mut b = new_builder(sig, in abi.as_slice());
+    pos = wrapping_add(wrapping_add(2, n0), 1);
+    let mut index: u64 = 1;
+    loop {
+        if pos >= nwords {
+            break;
+        }
+        let code = word_at(in trace, pos);
+        let n = word_at(in trace, wrapping_add(pos, 1));
+        args.clear();
+        for k in 0..n {
+            args.push(word_at(in trace, wrapping_add(wrapping_add(pos, 2), k)));
+        }
+        let expected = word_at(in trace, wrapping_add(wrapping_add(pos, 2), n));
+        pos = wrapping_add(wrapping_add(pos, 3), n);
+        let mut got = UNKNOWN_CALL;
+        if got == UNKNOWN_CALL {
+            got = step_0(inout b, code, expected, in args, inout s);
+        }
+        if got == UNKNOWN_CALL {
+            got = step_1(inout b, code, expected, in args, inout s);
+        }
+        if got == UNKNOWN_CALL {
+            got = step_2(inout b, code, expected, in args, inout s);
+        }
+        if got == UNKNOWN_CALL {
+            got = step_3(inout b, code, expected, in args, inout s);
+        }
+        if got == UNKNOWN_CALL {
+            got = step_4(inout b, code, expected, in args, inout s);
+        }
+        if got == UNKNOWN_CALL {
+            got = step_5(inout b, code, expected, in args, inout s);
+        }
+        if got == UNKNOWN_CALL {
+            rest.push(index);
+            rest.push(code);
+            return done(MALFORMED, in rest);
+        }
+        if got != NO_ANSWER && got != expected {
+            rest.push(index);
+            rest.push(code);
+            rest.push(expected);
+            rest.push(got);
+            return done(DIVERGED, in rest);
+        }
+        if !b.ok() {
+            rest.push(index);
+            let e = b.error_text();
+            for k in 0..e.len() {
+                rest.push(widen_u64(e.try_get(k).unwrap_or(0)));
+            }
+            return done(REFUSED, in rest);
+        }
+        index = wrapping_add(index, 1);
+    }
+    if !b.finalize() {
+        rest.push(index);
+        let e = b.error_text();
+        for k in 0..e.len() {
+            rest.push(widen_u64(e.try_get(k).unwrap_or(0)));
+        }
+        return done(REFUSED, in rest);
+    }
+    let f = b.into_func();
+    let fw = function_words(in f);
+    done(REPLAYED, in fw)
+}
+
+fn step_0(
+    inout b: Builder,
+    code: u64,
+    expected: u64,
+    in args: ChunkSeq[u64],
+    inout s: Scratch
+) -> u64 {
+    let mut got: u64 = NO_ANSWER;
+    if code == IMPORT_FUNCTION || code == IMPORT_FUNCTION_COLOCATED {
+        let p = sig_at(in args, 2, inout s.params, inout s.returns);
+        got = answer(
+            b.import_function(
+                a32(in args, 0),
+                a32(in args, 2),
+                in s.params.as_slice(),
+                in s.returns.as_slice(),
+                arg(in args, 1) != 0
+            )
+        );
+    } else if code == IMPORT_SIGNATURE {
+        let p = sig_at(in args, 0, inout s.params, inout s.returns);
+        got = answer(
+            b.import_signature(a32(in args, 0), in s.params.as_slice(), in s.returns.as_slice())
+        );
+    } else if code == IMPORT_DATA || code == IMPORT_DATA_COLOCATED {
+        got = answer(b.import_data(a32(in args, 0), arg(in args, 1) != 0, arg(in args, 2) != 0));
+    } else if code == CREATE_BLOCK {
+        got = answer(b.create_block());
+    } else if code == APPEND_BLOCK_PARAM {
+        got = answer(b.append_block_param(a32(in args, 0), a32(in args, 1)));
+    } else if code == APPEND_FUNCTION_PARAMS {
+        got = answer(b.append_block_params_for_function_params(a32(in args, 0)));
+    } else if code == BLOCK_PARAM {
+        got = answer(b.block_param(a32(in args, 0), a32(in args, 1)));
+    } else if code == SWITCH_TO_BLOCK {
+        b.switch_to_block(a32(in args, 0));
+    } else if code == SEAL_BLOCK {
+        b.seal_block(a32(in args, 0));
+    } else if code == SEAL_ALL_BLOCKS {
+        b.seal_all_blocks();
+    } else if code == DECLARE_VAR {
+        got = answer(b.declare_var(a32(in args, 0)));
+    } else if code == DEF_VAR {
+        b.def_var(a32(in args, 0), a32(in args, 1));
+    } else {
+        return UNKNOWN_CALL;
+    }
+    got
+}
+
+fn step_1(
+    inout b: Builder,
+    code: u64,
+    expected: u64,
+    in args: ChunkSeq[u64],
+    inout s: Scratch
+) -> u64 {
+    let mut got: u64 = NO_ANSWER;
+    if code == USE_VAR {
+        got = answer(b.use_var(a32(in args, 0)));
+    } else if code == STACK_SLOT {
+        got = answer(b.stack_slot(a32(in args, 0), a32(in args, 1)));
+    } else if code == INST_RESULT {
+        got = answer(b.inst_result(a32(in args, 0)));
+    } else if code == VALUE_TYPE {
+        got = answer(b.value_type(a32(in args, 0)));
+    } else if code == ICONST {
+        got = answer(b.iconst(a32(in args, 0), arg(in args, 1)));
+    } else if code == F32CONST {
+        got = answer(b.f32const(a32(in args, 0)));
+    } else if code == F64CONST {
+        got = answer(b.f64const(arg(in args, 0)));
+    } else if code == BINARY {
+        got = answer(b.binary(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == BINARY_IMM {
+        got = answer(b.binary_imm(a32(in args, 0), a32(in args, 1), arg(in args, 2)));
+    } else if code == UNARY {
+        got = answer(b.unary(a32(in args, 0), a32(in args, 1)));
+    } else if code == CONVERT {
+        got = answer(b.convert(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == TERNARY {
+        got = answer(b.ternary(a32(in args, 0), a32(in args, 1), a32(in args, 2), a32(in args, 3)));
+    } else {
+        return UNKNOWN_CALL;
+    }
+    got
+}
+
+fn step_2(
+    inout b: Builder,
+    code: u64,
+    expected: u64,
+    in args: ChunkSeq[u64],
+    inout s: Scratch
+) -> u64 {
+    let mut got: u64 = NO_ANSWER;
+    if code == OVERFLOW {
+        got = answer(b.overflow(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == ICMP {
+        got = answer(b.icmp(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == ICMP_IMM {
+        got = answer(b.icmp_imm(a32(in args, 0), a32(in args, 1), arg(in args, 2)));
+    } else if code == FCMP {
+        got = answer(b.fcmp(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == LOAD {
+        got = answer(
+            b.load(
+                a32(in args, 0),
+                a32(in args, 1),
+                a32(in args, 2),
+                a32(in args, 3),
+                sign_extend_32(arg(in args, 4))
+            )
+        );
+    } else if code == STORE {
+        b.store(
+            a32(in args, 0),
+            a32(in args, 1),
+            a32(in args, 2),
+            a32(in args, 3),
+            sign_extend_32(arg(in args, 4))
+        );
+    } else if code == STACK_ADDR {
+        got = answer(
+            b.stack_addr(a32(in args, 0), a32(in args, 1), sign_extend_32(arg(in args, 2)))
+        );
+    } else if code == STACK_LOAD {
+        got = answer(
+            b.stack_load(a32(in args, 0), a32(in args, 1), sign_extend_32(arg(in args, 2)))
+        );
+    } else if code == STACK_STORE {
+        b.stack_store(a32(in args, 0), a32(in args, 1), sign_extend_32(arg(in args, 2)));
+    } else if code == EXTRACTLANE {
+        got = answer(b.extractlane(a32(in args, 0), a32(in args, 1)));
+    } else if code == INSERTLANE {
+        got = answer(b.insertlane(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == VCONST {
+        let p = list8(in args, 1, inout s.bytes);
+        got = answer(b.vconst(a32(in args, 0), in s.bytes.as_slice()));
+    } else {
+        return UNKNOWN_CALL;
+    }
+    got
+}
+
+fn step_3(
+    inout b: Builder,
+    code: u64,
+    expected: u64,
+    in args: ChunkSeq[u64],
+    inout s: Scratch
+) -> u64 {
+    let mut got: u64 = NO_ANSWER;
+    if code == SHUFFLE {
+        let p = list8(in args, 2, inout s.bytes);
+        got = answer(b.shuffle(a32(in args, 0), a32(in args, 1), in s.bytes.as_slice()));
+    } else if code == ATOMIC_RMW {
+        got = answer(
+            b.atomic_rmw(
+                a32(in args, 0),
+                a32(in args, 1),
+                a32(in args, 2),
+                a32(in args, 3),
+                a32(in args, 4)
+            )
+        );
+    } else if code == ATOMIC_LOAD {
+        got = answer(b.atomic_load(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
+    } else if code == ATOMIC_STORE {
+        b.atomic_store(a32(in args, 0), a32(in args, 1), a32(in args, 2));
+    } else if code == ATOMIC_CAS {
+        got = answer(
+            b.atomic_cas(a32(in args, 0), a32(in args, 1), a32(in args, 2), a32(in args, 3))
+        );
+    } else if code == ISPLIT {
+        got = answer(b.isplit(a32(in args, 0)));
+    } else if code == ICONCAT {
+        got = answer(b.iconcat(a32(in args, 0), a32(in args, 1)));
+    } else if code == FUNC_ADDR {
+        got = answer(b.func_addr(a32(in args, 0), a32(in args, 1)));
+    } else if code == SYMBOL_VALUE {
+        got = answer(b.symbol_value(a32(in args, 0), a32(in args, 1)));
+    } else if code == GLOBAL_VALUE {
+        got = answer(b.global_value(a32(in args, 0), a32(in args, 1)));
+    } else if code == GET_STACK_POINTER {
+        got = answer(b.get_stack_pointer(a32(in args, 0)));
+    } else if code == CALL {
+        let p = list32(in args, 1, inout s.vals);
+        got = answer(b.call(a32(in args, 0), in s.vals.as_slice()));
+    } else {
+        return UNKNOWN_CALL;
+    }
+    got
+}
+
+fn step_4(
+    inout b: Builder,
+    code: u64,
+    expected: u64,
+    in args: ChunkSeq[u64],
+    inout s: Scratch
+) -> u64 {
+    let mut got: u64 = NO_ANSWER;
+    if code == CALL_INDIRECT {
+        let p = list32(in args, 2, inout s.vals);
+        got = answer(b.call_indirect(a32(in args, 0), a32(in args, 1), in s.vals.as_slice()));
+    } else if code == RETURN_CALL {
+        let p = list32(in args, 1, inout s.vals);
+        b.return_call(a32(in args, 0), in s.vals.as_slice());
+    } else if code == JUMP {
+        let p = list32(in args, 1, inout s.vals);
+        b.jump(a32(in args, 0), in s.vals.as_slice());
+    } else if code == BRIF {
+        let p1 = list32(in args, 2, inout s.vals);
+        let e = a32(in args, p1);
+        let p2 = list32(in args, wrapping_add(p1, 1), inout s.vals2);
+        b.brif(a32(in args, 0), a32(in args, 1), in s.vals.as_slice(), e, in s.vals2.as_slice());
+    } else if code == RETURN {
+        let p = list32(in args, 0, inout s.vals);
+        b.return_(in s.vals.as_slice());
+    } else if code == TRAP {
+        b.trap(a32(in args, 0));
+    } else if code == TRAP_IF {
+        b.trap_if(a32(in args, 0), arg(in args, 1) != 0, a32(in args, 2));
+    } else if code == EMIT {
+        let p = list64(in args, 0, inout s.words);
+        let q = list32(in args, p, inout s.vals2);
+        s.vals.clear();
+        let count = b.emit(in s.words.as_slice(), inout s.vals);
+        got = answer(count);
+        if count == n32(expected) {
+            for k in 0..s.vals2.len() {
+                if s.vals.try_get(k).unwrap_or(NONE) != s.vals2.try_get(k).unwrap_or(NONE) {
+                    got = 18446744073709551614;
+                }
+            }
+        }
+    } else if code == SET_SRCLOC {
+        b.set_srcloc(a32(in args, 0));
+    } else if code == SET_COLD_BLOCK {
+        b.set_cold_block(a32(in args, 0));
+    } else if code == CURRENT_BLOCK {
+        got = answer(b.current_block());
+    } else if code == SET_FUNC_NAME {
+        b.set_func_name(a32(in args, 0), a32(in args, 1));
+    } else {
+        return UNKNOWN_CALL;
+    }
+    got
+}
+
+fn step_5(
+    inout b: Builder,
+    code: u64,
+    expected: u64,
+    in args: ChunkSeq[u64],
+    inout s: Scratch
+) -> u64 {
+    let mut got: u64 = NO_ANSWER;
+    if code == SWITCH {
+        let n_idx = arg(in args, 2);
+        let p1 = list64(in args, 2, inout s.words);
+        let p2 = list32(in args, p1, inout s.vals);
+        b.switch(a32(in args, 0), a32(in args, 1), in s.words.as_slice(), in s.vals.as_slice());
+    } else if code == CALL_MEMSET {
+        b.call_memset(
+            a32(in args, 0),
+            a32(in args, 1),
+            a32(in args, 2),
+            a32(in args, 3),
+            a32(in args, 4)
+        );
+    } else if code == CALL_MEMMOVE {
+        b.call_memmove(
+            a32(in args, 0),
+            a32(in args, 1),
+            a32(in args, 2),
+            a32(in args, 3),
+            a32(in args, 4)
+        );
+    } else {
+        return UNKNOWN_CALL;
+    }
+    got
+}

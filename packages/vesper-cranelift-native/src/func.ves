@@ -1,0 +1,836 @@
+// One function being built: Cranelift's data-flow graph and layout as
+// tables, with Cranelift's entity numbers. Every entity is numbered in the
+// order it is made, as `cranelift_codegen::ir::Function` numbers it, so a
+// function built here and one built through the shim name the same values,
+// instructions, blocks, signatures, external functions, global values,
+// stack slots, jump tables and constants the same.
+//
+// An instruction keeps the shim's shape (`Cat`) and the opcode code of
+// that shape (@vesper/cranelift's codes.ves): `vcl_binary`'s op 1 is
+// `iadd` here too. `words` writes the tables out for the differential.
+
+pub const NONE: u32 = 4294967295;
+// Where a user name's namespace sits in its key.
+pub const NAME_NS_SHIFT: u32 = 32;
+
+// What a value is: an instruction result, a block parameter or an alias.
+pub enum ValKind: _ {
+    Result = 0,
+    Param = 1,
+    Alias = 2,
+}
+
+// The instruction shapes: the shim function that makes each one.
+pub enum Cat: _ {
+    Iconst = 1,
+    F32const = 2,
+    F64const = 3,
+    Binary = 4,
+    BinaryImm = 5,
+    Unary = 6,
+    Convert = 7,
+    Ternary = 8,
+    Overflow = 9,
+    Icmp = 10,
+    IcmpImm = 11,
+    Fcmp = 12,
+    Load = 13,
+    Store = 14,
+    StackAddr = 15,
+    StackLoad = 16,
+    StackStore = 17,
+    Extractlane = 18,
+    Insertlane = 19,
+    Vconst = 20,
+    Shuffle = 21,
+    AtomicRmw = 22,
+    AtomicLoad = 23,
+    AtomicStore = 24,
+    AtomicCas = 25,
+    Isplit = 26,
+    Iconcat = 27,
+    FuncAddr = 28,
+    SymbolValue = 29,
+    GlobalValue = 30,
+    GetStackPointer = 31,
+    Call = 32,
+    CallIndirect = 33,
+    ReturnCall = 34,
+    Jump = 35,
+    Brif = 36,
+    BrTable = 37,
+    Return = 38,
+    Trap = 39,
+    Trapz = 40,
+    Trapnz = 41,
+}
+
+// An external name's kind (`ExternalName`).
+pub enum NameKind: _ {
+    User = 0,
+    LibCall = 1,
+}
+
+// The libcalls the frontend imports (`LibCall`).
+pub enum LibCall: _ {
+    Memset = 1,
+    Memmove = 2,
+}
+
+pub copy struct ValueData {
+    kind: u32,
+    // Result: the instruction; Param: the block; Alias: the original.
+    a: u32,
+    // Result or Param: its number.
+    b: u32,
+    ty: u32,
+}
+
+pub copy struct BlockData {
+    // params[p0..p0+pn]
+    p0: u32,
+    pn: u32,
+    first: u32,
+    last: u32,
+    prev: u32,
+    next: u32,
+    inserted: bool,
+    cold: bool,
+}
+
+pub copy struct InstData {
+    cat: u32,
+    op: u32,
+    // The controlling type: a convert's or load's result type, an iconst's
+    // type, a call's signature reference.
+    ty: u32,
+    // An immediate: iconst/binary_imm/icmp_imm (as bits), float bits, a
+    // trap code, a lane.
+    imm: u64,
+    // A memory offset (as bits).
+    offset: u64,
+    // Memory flags, a condition code or the trap-if sense.
+    flags: u32,
+    // The entity an instruction names: a slot, func ref, sig ref, global
+    // value, constant, immediate or jump table.
+    ent: u32,
+    // args[a0..a0+an], results[r0..r0+rn], dests[d0..d0+dn]
+    a0: u32,
+    an: u32,
+    r0: u32,
+    rn: u32,
+    d0: u32,
+    dn: u32,
+    block: u32,
+    prev: u32,
+    next: u32,
+    srcloc: u32,
+}
+
+// A branch destination: the block and its arguments args[a0..a0+an].
+pub copy struct Dest {
+    block: u32,
+    a0: u32,
+    an: u32,
+}
+
+pub copy struct AbiParam {
+    ty: u32,
+    ext: u32,
+}
+
+// A signature: params abi[p0..p0+pn], returns abi[r0..r0+rn].
+pub copy struct SigData {
+    cc: u32,
+    p0: u32,
+    pn: u32,
+    r0: u32,
+    rn: u32,
+}
+
+pub copy struct ExtFunc {
+    kind: u32,
+    // User: the namespace and index; LibCall: the libcall.
+    ns: u32,
+    index: u32,
+    sig: u32,
+    colocated: bool,
+}
+
+// `GlobalValueData::Symbol` (the only kind the builder makes).
+pub copy struct GlobalData {
+    ns: u32,
+    index: u32,
+    offset: u64,
+    colocated: bool,
+    tls: bool,
+}
+
+pub copy struct SlotData {
+    size: u32,
+    align_shift: u32,
+}
+
+// A jump table: dests[d0..d0+dn], the default first.
+pub copy struct TableData {
+    d0: u32,
+    dn: u32,
+}
+
+// Bytes bytes[b0..b0+bn] of a constant or an immediate.
+pub copy struct Bytes {
+    b0: u32,
+    bn: u32,
+}
+
+pub struct Func {
+    // `UserFuncName::user(ns, index)`; ns NONE for the default name.
+    name_ns: u32,
+    name_index: u32,
+    sig: SigData,
+    abi: ChunkSeq[AbiParam],
+    vals: ChunkSeq[ValueData],
+    blocks: ChunkSeq[BlockData],
+    insts: ChunkSeq[InstData],
+    params: ChunkSeq[u32],
+    args: ChunkSeq[u32],
+    results: ChunkSeq[u32],
+    dests: ChunkSeq[Dest],
+    sigs: ChunkSeq[SigData],
+    // The user external names in the order the function declared them
+    // (`declare_imported_user_function`, which keeps one of each), as
+    // `ns << 32 | index`.
+    names: ChunkSeq[u64],
+    ext_funcs: ChunkSeq[ExtFunc],
+    globals: ChunkSeq[GlobalData],
+    slots: ChunkSeq[SlotData],
+    tables: ChunkSeq[TableData],
+    constants: ChunkSeq[Bytes],
+    immediates: ChunkSeq[Bytes],
+    bytes: ChunkSeq[u8],
+    lfirst: u32,
+    llast: u32,
+}
+
+pub fn w(x: u32) -> u64 {
+    widen_u64(x)
+}
+
+pub fn n32(x: u64) -> u32 {
+    wrapping_u32(x)
+}
+
+pub fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(NONE)
+}
+
+fn no_block() -> BlockData {
+    BlockData {
+        p0: 0,
+        pn: 0,
+        first: NONE,
+        last: NONE,
+        prev: NONE,
+        next: NONE,
+        inserted: false,
+        cold: false
+    }
+}
+
+fn no_inst() -> InstData {
+    InstData {
+        cat: 0,
+        op: 0,
+        ty: 0,
+        imm: 0,
+        offset: 0,
+        flags: 0,
+        ent: NONE,
+        a0: 0,
+        an: 0,
+        r0: 0,
+        rn: 0,
+        d0: 0,
+        dn: 0,
+        block: NONE,
+        prev: NONE,
+        next: NONE,
+        srcloc: NONE
+    }
+}
+
+fn no_value() -> ValueData {
+    ValueData { kind: ValKind::Alias, a: NONE, b: 0, ty: 0 }
+}
+
+// A function with signature `sig`, whose parameters and returns are
+// abi[sig.p0..] of `abi`.
+pub fn new_func(sig: SigData, in abi: Slice[AbiParam]) -> Func {
+    let mut own = ChunkSeq::new[AbiParam]();
+    for k in 0..w(sig.pn) {
+        own.push(abi.try_get(wrapping_add(w(sig.p0), k)).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+    }
+    for k in 0..w(sig.rn) {
+        own.push(abi.try_get(wrapping_add(w(sig.r0), k)).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+    }
+    Func {
+        name_ns: NONE,
+        name_index: 0,
+        sig: SigData { cc: sig.cc, p0: 0, pn: sig.pn, r0: sig.pn, rn: sig.rn },
+        abi: own,
+        vals: ChunkSeq::new[ValueData](),
+        blocks: ChunkSeq::new[BlockData](),
+        insts: ChunkSeq::new[InstData](),
+        params: ChunkSeq::new[u32](),
+        args: ChunkSeq::new[u32](),
+        results: ChunkSeq::new[u32](),
+        dests: ChunkSeq::new[Dest](),
+        sigs: ChunkSeq::new[SigData](),
+        names: ChunkSeq::new[u64](),
+        ext_funcs: ChunkSeq::new[ExtFunc](),
+        globals: ChunkSeq::new[GlobalData](),
+        slots: ChunkSeq::new[SlotData](),
+        tables: ChunkSeq::new[TableData](),
+        constants: ChunkSeq::new[Bytes](),
+        immediates: ChunkSeq::new[Bytes](),
+        bytes: ChunkSeq::new[u8](),
+        lfirst: NONE,
+        llast: NONE
+    }
+}
+
+impl Func {
+    // ----- reading ----------------------------------------------------------
+
+    pub fn val(in self, v: u32) -> ValueData {
+        self.vals.try_get(w(v)).unwrap_or(no_value())
+    }
+
+    pub fn blk(in self, b: u32) -> BlockData {
+        self.blocks.try_get(w(b)).unwrap_or(no_block())
+    }
+
+    pub fn inst(in self, i: u32) -> InstData {
+        self.insts.try_get(w(i)).unwrap_or(no_inst())
+    }
+
+    pub fn dest(in self, d: u32) -> Dest {
+        self.dests.try_get(w(d)).unwrap_or(Dest { block: NONE, a0: 0, an: 0 })
+    }
+
+    pub fn sig_data(in self, s: u32) -> SigData {
+        self.sigs.try_get(w(s)).unwrap_or(SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 })
+    }
+
+    pub fn ext_func(in self, f: u32) -> ExtFunc {
+        self.ext_funcs
+            .try_get(w(f))
+            .unwrap_or(ExtFunc {
+                kind: NameKind::User,
+                ns: 0,
+                index: 0,
+                sig: NONE,
+                colocated: false
+            })
+    }
+
+    pub fn global(in self, g: u32) -> GlobalData {
+        self.globals
+            .try_get(w(g))
+            .unwrap_or(GlobalData { ns: 0, index: 0, offset: 0, colocated: false, tls: false })
+    }
+
+    pub fn nvalues(in self) -> u64 {
+        self.vals.len()
+    }
+
+    pub fn ninsts(in self) -> u64 {
+        self.insts.len()
+    }
+
+    pub fn nblocks(in self) -> u64 {
+        self.blocks.len()
+    }
+
+    pub fn value_type(in self, v: u32) -> u32 {
+        self.val(v).ty
+    }
+
+    // `resolve_aliases`.
+    pub fn resolve(in self, v0: u32) -> u32 {
+        let mut v = v0;
+        for _ in 0..self.vals.len() {
+            let x = self.val(v);
+            if x.kind != ValKind::Alias || x.a == NONE {
+                return v;
+            }
+            v = x.a;
+        }
+        v
+    }
+
+    pub fn nparams(in self, b: u32) -> u32 {
+        self.blk(b).pn
+    }
+
+    pub fn param(in self, b: u32, k: u32) -> u32 {
+        let row = self.blk(b);
+        if k >= row.pn {
+            return NONE;
+        }
+        u32_at(in self.params, wrapping_add(w(row.p0), w(k)))
+    }
+
+    pub fn nresults(in self, i: u32) -> u32 {
+        self.inst(i).rn
+    }
+
+    pub fn result(in self, i: u32, k: u32) -> u32 {
+        let row = self.inst(i);
+        if k >= row.rn {
+            return NONE;
+        }
+        u32_at(in self.results, wrapping_add(w(row.r0), w(k)))
+    }
+
+    pub fn arg(in self, i: u32, k: u32) -> u32 {
+        let row = self.inst(i);
+        if k >= row.an {
+            return NONE;
+        }
+        u32_at(in self.args, wrapping_add(w(row.a0), w(k)))
+    }
+
+    // The instruction that defines `v`, or NONE.
+    pub fn value_inst(in self, v: u32) -> u32 {
+        let x = self.val(v);
+        if x.kind == ValKind::Result { x.a } else { NONE }
+    }
+
+    pub fn is_inserted(in self, b: u32) -> bool {
+        self.blk(b).inserted
+    }
+
+    pub fn inst_block(in self, i: u32) -> u32 {
+        self.inst(i).block
+    }
+
+    pub fn param_abi(in self, k: u32) -> AbiParam {
+        self.abi.try_get(wrapping_add(w(self.sig.p0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+    }
+
+    pub fn sig_return_abi(in self, s: u32, k: u32) -> AbiParam {
+        let row = self.sig_data(s);
+        self.abi.try_get(wrapping_add(w(row.r0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+    }
+
+    pub fn sig_param_abi(in self, s: u32, k: u32) -> AbiParam {
+        let row = self.sig_data(s);
+        self.abi.try_get(wrapping_add(w(row.p0), w(k))).unwrap_or(AbiParam { ty: 0, ext: 0 })
+    }
+
+    // ----- making entities --------------------------------------------------
+
+    fn put_blk(inout self, b: u32, row: BlockData) {
+        let ok = self.blocks.try_set(w(b), row);
+    }
+
+    pub fn put_inst(inout self, i: u32, row: InstData) {
+        let ok = self.insts.try_set(w(i), row);
+    }
+
+    fn put_val(inout self, v: u32, row: ValueData) {
+        let ok = self.vals.try_set(w(v), row);
+    }
+
+    fn put_dest(inout self, d: u32, row: Dest) {
+        let ok = self.dests.try_set(w(d), row);
+    }
+
+    fn new_value(inout self, kind: u32, a: u32, b: u32, ty: u32) -> u32 {
+        let v = n32(self.vals.len());
+        self.vals.push(ValueData { kind: kind, a: a, b: b, ty: ty });
+        v
+    }
+
+    // `dfg.make_block`.
+    pub fn make_block(inout self) -> u32 {
+        let b = n32(self.blocks.len());
+        self.blocks.push(no_block());
+        b
+    }
+
+    // `dfg.append_block_param`.
+    pub fn append_param(inout self, b: u32, ty: u32) -> u32 {
+        let mut row = self.blk(b);
+        let end = wrapping_add(w(row.p0), w(row.pn));
+        if row.pn == 0 {
+            row.p0 = n32(self.params.len());
+        } else if end != self.params.len() {
+            // Move the parameters to the end so they can grow.
+            let p0 = self.params.len();
+            for k in 0..w(row.pn) {
+                let p = u32_at(in self.params, wrapping_add(w(row.p0), k));
+                self.params.push(p);
+            }
+            row.p0 = n32(p0);
+        }
+        let v = self.new_value(ValKind::Param, b, row.pn, ty);
+        self.params.push(v);
+        row.pn = wrapping_add(row.pn, 1);
+        self.put_blk(b, row);
+        v
+    }
+
+    // `dfg.remove_block_param`: the later parameters move down one.
+    pub fn remove_param(inout self, v: u32) {
+        let x = self.val(v);
+        if x.kind != ValKind::Param {
+            return;
+        }
+        let b = x.a;
+        let mut row = self.blk(b);
+        let num = x.b;
+        let last = wrapping_sub(row.pn, 1);
+        for k in w(num)..w(last) {
+            let next = u32_at(in self.params, wrapping_add(w(row.p0), wrapping_add(k, 1)));
+            let ok = self.params.try_set(wrapping_add(w(row.p0), k), next);
+            let mut nv = self.val(next);
+            nv.b = n32(k);
+            self.put_val(next, nv);
+        }
+        row.pn = last;
+        self.put_blk(b, row);
+    }
+
+    // `dfg.change_to_alias`.
+    // An alias keeps, in `b`, the block it was a parameter of.
+    pub fn change_to_alias(inout self, dest: u32, src: u32) {
+        let target = self.resolve(src);
+        let old = self.val(dest);
+        let block = if old.kind == ValKind::Param {
+            old.a
+        } else {
+            old.b
+        };
+        self.put_val(dest, ValueData { kind: ValKind::Alias, a: target, b: block, ty: old.ty });
+    }
+
+    // `dfg.make_inst`: an instruction outside the layout, with no results.
+    pub fn make_inst(inout self, row: InstData) -> u32 {
+        let i = n32(self.insts.len());
+        self.insts.push(row);
+        i
+    }
+
+    // The instruction's results, made in order (`make_inst_results`).
+    pub fn make_results(inout self, i: u32, in types: Slice[u32]) {
+        let mut row = self.inst(i);
+        row.r0 = n32(self.results.len());
+        row.rn = n32(types.len());
+        for k in 0..types.len() {
+            let v = self.new_value(ValKind::Result, i, n32(k), types.try_get(k).unwrap_or(0));
+            self.results.push(v);
+        }
+        self.put_inst(i, row);
+    }
+
+    // A pool range holding `vals`.
+    pub fn push_args(inout self, in vals: Slice[u32]) -> u32 {
+        let a0 = n32(self.args.len());
+        for k in 0..vals.len() {
+            self.args.push(vals.try_get(k).unwrap_or(NONE));
+        }
+        a0
+    }
+
+    pub fn push_dest(inout self, block: u32, in vals: Slice[u32]) -> u32 {
+        let d = n32(self.dests.len());
+        let a0 = self.push_args(in vals);
+        self.dests.push(Dest { block: block, a0: a0, an: n32(vals.len()) });
+        d
+    }
+
+    // Destination `k` of instruction `i`: of its jump table for a
+    // `br_table`.
+    pub fn ndests(in self, i: u32) -> u32 {
+        let row = self.inst(i);
+        if row.cat == Cat::BrTable {
+            return self.tables.try_get(w(row.ent)).unwrap_or(TableData { d0: 0, dn: 0 }).dn;
+        }
+        row.dn
+    }
+
+    pub fn dest_id(in self, i: u32, k: u32) -> u32 {
+        let row = self.inst(i);
+        if row.cat == Cat::BrTable {
+            let t = self.tables.try_get(w(row.ent)).unwrap_or(TableData { d0: 0, dn: 0 });
+            return wrapping_add(t.d0, k);
+        }
+        wrapping_add(row.d0, k)
+    }
+
+    // `append_argument` on a destination.
+    pub fn append_dest_arg(inout self, d: u32, v: u32) {
+        let mut row = self.dest(d);
+        let end = wrapping_add(w(row.a0), w(row.an));
+        if row.an == 0 {
+            row.a0 = n32(self.args.len());
+        } else if end != self.args.len() {
+            let a0 = self.args.len();
+            for k in 0..w(row.an) {
+                let p = u32_at(in self.args, wrapping_add(w(row.a0), k));
+                self.args.push(p);
+            }
+            row.a0 = n32(a0);
+        }
+        self.args.push(v);
+        row.an = wrapping_add(row.an, 1);
+        self.put_dest(d, row);
+    }
+
+    pub fn new_table(inout self, in dests: Slice[u32]) -> u32 {
+        // dests: block, then n, then args..., per destination; the
+        // default first.
+        let t = n32(self.tables.len());
+        let d0 = n32(self.dests.len());
+        let mut n: u32 = 0;
+        let mut pos: u64 = 0;
+        let mut args = ChunkSeq::new[u32]();
+        loop {
+            if pos >= dests.len() {
+                break;
+            }
+            let block = dests.try_get(pos).unwrap_or(NONE);
+            let count = w(dests.try_get(wrapping_add(pos, 1)).unwrap_or(0));
+            args.clear();
+            for k in 0..count {
+                args.push(dests.try_get(wrapping_add(wrapping_add(pos, 2), k)).unwrap_or(NONE));
+            }
+            let d = self.push_dest(block, in args.as_slice());
+            n = wrapping_add(n, 1);
+            pos = wrapping_add(wrapping_add(pos, 2), count);
+        }
+        self.tables.push(TableData { d0: d0, dn: n });
+        t
+    }
+
+    pub fn new_sig(
+        inout self,
+        cc: u32,
+        in params: Slice[AbiParam],
+        in returns: Slice[AbiParam]
+    ) -> u32 {
+        let s = n32(self.sigs.len());
+        let p0 = n32(self.abi.len());
+        for k in 0..params.len() {
+            self.abi.push(params.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+        }
+        let r0 = n32(self.abi.len());
+        for k in 0..returns.len() {
+            self.abi.push(returns.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+        }
+        self.sigs.push(SigData {
+            cc: cc,
+            p0: p0,
+            pn: n32(params.len()),
+            r0: r0,
+            rn: n32(returns.len())
+        });
+        s
+    }
+
+    // Declares the user name `ns:index` once.
+    pub fn declare_name(inout self, ns: u32, index: u32) {
+        let key = wrapping_shl_u64(w(ns), NAME_NS_SHIFT) | w(index);
+        for k in 0..self.names.len() {
+            if self.names.try_get(k).unwrap_or(0) == key {
+                return;
+            }
+        }
+        self.names.push(key);
+    }
+
+    pub fn nnames(in self) -> u64 {
+        self.names.len()
+    }
+
+    pub fn name_at(in self, k: u64) -> u64 {
+        self.names.try_get(k).unwrap_or(0)
+    }
+
+    pub fn new_ext_func(inout self, row: ExtFunc) -> u32 {
+        if row.kind == NameKind::User {
+            self.declare_name(row.ns, row.index);
+        }
+        let f = n32(self.ext_funcs.len());
+        self.ext_funcs.push(row);
+        f
+    }
+
+    pub fn set_ext_colocated(inout self, f: u32, colocated: bool) {
+        let mut row = self.ext_func(f);
+        row.colocated = colocated;
+        let ok = self.ext_funcs.try_set(w(f), row);
+    }
+
+    pub fn new_global(inout self, row: GlobalData) -> u32 {
+        self.declare_name(row.ns, row.index);
+        let g = n32(self.globals.len());
+        self.globals.push(row);
+        g
+    }
+
+    pub fn set_global_colocated(inout self, g: u32, colocated: bool) {
+        let mut row = self.global(g);
+        row.colocated = colocated;
+        let ok = self.globals.try_set(w(g), row);
+    }
+
+    pub fn new_slot(inout self, size: u32, align_shift: u32) -> u32 {
+        let s = n32(self.slots.len());
+        self.slots.push(SlotData { size: size, align_shift: align_shift });
+        s
+    }
+
+    fn same_bytes(in self, at: Bytes, in data: Slice[u8]) -> bool {
+        if w(at.bn) != data.len() {
+            return false;
+        }
+        for k in 0..data.len() {
+            if self.bytes.try_get(wrapping_add(w(at.b0), k)).unwrap_or(0)
+                != data.try_get(k).unwrap_or(0)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_bytes(inout self, in data: Slice[u8]) -> Bytes {
+        let b0 = n32(self.bytes.len());
+        for k in 0..data.len() {
+            self.bytes.push(data.try_get(k).unwrap_or(0));
+        }
+        Bytes { b0: b0, bn: n32(data.len()) }
+    }
+
+    // `dfg.constants.insert`: the same bytes get the same constant.
+    pub fn insert_constant(inout self, in data: Slice[u8]) -> u32 {
+        for c in 0..self.constants.len() {
+            let at = self.constants.try_get(c).unwrap_or(Bytes { b0: 0, bn: 0 });
+            if self.same_bytes(at, in data) {
+                return n32(c);
+            }
+        }
+        let c = n32(self.constants.len());
+        let at = self.push_bytes(in data);
+        self.constants.push(at);
+        c
+    }
+
+    // `dfg.immediates.push`.
+    pub fn push_immediate(inout self, in data: Slice[u8]) -> u32 {
+        let c = n32(self.immediates.len());
+        let at = self.push_bytes(in data);
+        self.immediates.push(at);
+        c
+    }
+
+    // ----- layout -----------------------------------------------------------
+
+    // `layout.append_block`.
+    pub fn append_block(inout self, b: u32) {
+        let mut row = self.blk(b);
+        if row.inserted {
+            return;
+        }
+        row.inserted = true;
+        row.prev = self.llast;
+        row.next = NONE;
+        if self.llast == NONE {
+            self.lfirst = b;
+        } else {
+            let mut p = self.blk(self.llast);
+            p.next = b;
+            self.put_blk(self.llast, p);
+        }
+        self.llast = b;
+        self.put_blk(b, row);
+    }
+
+    // `layout.set_cold`.
+    pub fn set_cold(inout self, b: u32) {
+        let mut row = self.blk(b);
+        row.cold = true;
+        self.put_blk(b, row);
+    }
+
+    // `layout.append_inst`.
+    pub fn append_inst(inout self, i: u32, b: u32) {
+        let mut row = self.inst(i);
+        let mut brow = self.blk(b);
+        row.block = b;
+        row.prev = brow.last;
+        row.next = NONE;
+        if brow.last == NONE {
+            brow.first = i;
+        } else {
+            let mut p = self.inst(brow.last);
+            p.next = i;
+            self.put_inst(brow.last, p);
+        }
+        brow.last = i;
+        self.put_inst(i, row);
+        self.put_blk(b, brow);
+    }
+
+    // `layout.insert_inst(i, before)`.
+    pub fn insert_inst_before(inout self, i: u32, before: u32) {
+        let at = self.inst(before);
+        let b = at.block;
+        let mut row = self.inst(i);
+        row.block = b;
+        row.next = before;
+        row.prev = at.prev;
+        if at.prev == NONE {
+            let mut brow = self.blk(b);
+            brow.first = i;
+            self.put_blk(b, brow);
+        } else {
+            let mut p = self.inst(at.prev);
+            p.next = i;
+            self.put_inst(at.prev, p);
+        }
+        let mut a = at;
+        a.prev = i;
+        self.put_inst(before, a);
+        self.put_inst(i, row);
+    }
+
+    pub fn first_block(in self) -> u32 {
+        self.lfirst
+    }
+
+    pub fn next_block(in self, b: u32) -> u32 {
+        self.blk(b).next
+    }
+
+    pub fn first_inst(in self, b: u32) -> u32 {
+        self.blk(b).first
+    }
+
+    pub fn last_inst(in self, b: u32) -> u32 {
+        self.blk(b).last
+    }
+
+    pub fn next_inst(in self, i: u32) -> u32 {
+        self.inst(i).next
+    }
+
+    pub fn set_srcloc(inout self, i: u32, loc: u32) {
+        let mut row = self.inst(i);
+        row.srcloc = loc;
+        self.put_inst(i, row);
+    }
+}
