@@ -101,7 +101,7 @@ const MIN_SAME_FUNCTIONS: usize = 77;
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option prelude parsed from its file as Rust parses it).
-const MIN_SAME_PORT_FUNCTIONS: usize = 20792;
+const MIN_SAME_PORT_FUNCTIONS: usize = 20796;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
