@@ -23,6 +23,41 @@ pub const WASMTIME_FALLBACK_ENV: &str = "WASMTIME_BIN";
 /// Set to `1` to print, as a Cargo warning, why the builder declined.
 pub const VERBOSE_ENV: &str = "VESPER_PORT_BUILDER_VERBOSE";
 
+/// crates/vesper-port-harness/stage2_objects.bzl: the libraries whose Stage 2
+/// object is byte-identical with the Rust compiler's, which
+/// tools/bazel/vesper_port.bzl builds with the builder by default (#2834).
+const DEFAULT_OBJECTS_FILE: &str = include_str!("../stage2_objects.bzl");
+/// The line that opens the list in [`DEFAULT_OBJECTS_FILE`].
+const DEFAULT_OBJECTS_OPEN: &str = "STAGE2_OBJECTS = [";
+/// The line that closes it.
+const DEFAULT_OBJECTS_CLOSE: &str = "]";
+
+/// The libraries tools/bazel/vesper_port.bzl builds with the Stage 2 port
+/// builder by default (`STAGE2_OBJECTS`), in file order. Panics if the
+/// file is not one quoted name per line.
+pub fn default_objects() -> Vec<&'static str> {
+    let mut lines = DEFAULT_OBJECTS_FILE
+        .lines()
+        .skip_while(|l| l.trim() != DEFAULT_OBJECTS_OPEN)
+        .skip(1);
+    let mut names = Vec::new();
+    for line in lines.by_ref() {
+        let line = line.trim();
+        if line == DEFAULT_OBJECTS_CLOSE {
+            return names;
+        }
+        let name = line
+            .strip_suffix(',')
+            .and_then(|l| l.strip_prefix('"'))
+            .and_then(|l| l.strip_suffix('"'))
+            .unwrap_or_else(|| {
+                panic!("stage2_objects.bzl: not one quoted name per line: {line:?}")
+            });
+        names.push(name);
+    }
+    panic!("stage2_objects.bzl: no `{DEFAULT_OBJECTS_OPEN}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
+}
+
 /// The guest directory the builder sees the shared ancestor of its inputs
 /// and outputs at.
 const GUEST_ROOT: &str = "/w";
@@ -217,6 +252,15 @@ mod tests {
         assert_eq!(parse_status("export 0\n"), None);
         assert_eq!(parse_status("export x\nobject 0\n"), None);
         assert_eq!(parse_status("other 0\nobject 0\n"), None);
+    }
+
+    #[test]
+    fn default_objects_parse() {
+        let names = default_objects();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "a library is listed twice");
     }
 
     #[test]

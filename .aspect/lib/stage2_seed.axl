@@ -1,0 +1,37 @@
+"""The committed Stage 2 seed (#2671), which is stored in Git LFS."""
+
+load("./process.axl", "check", "command")
+
+# The seed crates/vesper-stage2-gate and `//:vesper-port-builder.wasm` boot
+# from. The port objects in crates/vesper-port-harness/stage2_objects.bzl
+# (#2834) build with that builder, so any Bazel build reaching them needs it.
+SEED = "bootstrap/stage2-seed/stage2.wasm"
+
+# A Git LFS pointer file is about 130 bytes; the seed is megabytes.
+_LFS_POINTER_MAX_BYTES = 1024
+
+def seed_is_pointer(ctx: TaskContext, root: str) -> bool:
+    """True when the checkout holds only the seed's LFS pointer."""
+    metadata = ctx.std.fs.try_metadata(root + "/" + SEED)
+    return metadata != None and metadata.size <= _LFS_POINTER_MAX_BYTES
+
+def fetch_seed(ctx: TaskContext, root: str):
+    """`git lfs pull` the seed unless the checkout already has it."""
+    seed = root + "/" + SEED
+    metadata = ctx.std.fs.try_metadata(seed)
+    if metadata != None and metadata.size > _LFS_POINTER_MAX_BYTES:
+        ctx.std.io.stdout.write("== %s is present (%d bytes)\n" % (SEED, metadata.size))
+        return
+    if not command(ctx, "git", ["lfs", "version"], root).stdout("null").stderr("null").status().success:
+        check(ctx, "sudo", ["apt-get", "install", "-y", "git-lfs"], root)
+    check(ctx, "git", ["lfs", "pull", "--include", SEED], root)
+    metadata = ctx.std.fs.try_metadata(seed)
+    if metadata == None or metadata.size <= _LFS_POINTER_MAX_BYTES:
+        ctx.std.process.exit(1, "git lfs pull left no seed at " + SEED)
+    ctx.std.io.stdout.write("== Fetched %s (%d bytes)\n" % (SEED, metadata.size))
+
+def fetch_seed_if_pointer(ctx: TaskContext, root: str):
+    """Fetch the seed before a Bazel build when only its pointer is checked
+    out. A root without the file (a test fixture) is left alone."""
+    if seed_is_pointer(ctx, root):
+        fetch_seed(ctx, root)
