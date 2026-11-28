@@ -95,14 +95,15 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 93;
+const MIN_SAME_FUNCTIONS: usize = 96;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option and Beacon preludes parsed from their files as Rust parses them,
-/// handler literal joins, and `let` pattern spans compared within the body).
-const MIN_SAME_PORT_FUNCTIONS: usize = 20909;
+/// handler literal joins, `let` pattern spans compared within the body, and
+/// ebpf once or-pattern arms kept their callees).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21892;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -450,6 +451,15 @@ pub fn pick(t: [u64; 4], x: u64) -> u64 { t[lane(x)] }",
         "fn take(in s: ChunkSeq[u8]) -> u64 { s.len() }
 pub fn part(d: u64, in s: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] { if d != 0 { let n = take(in s); n / d } else { 0 } }",
         &["part", "take"],
+    ),
+    // Or-pattern arms (ebpf's `decode_slot`): each alternative calls its
+    // body's callees.
+    (
+        "or_arms",
+        "fn low(x: u64) -> u64 { x }
+fn high(x: u64) -> u64 { wrapping_add(x, 1) }
+pub fn pick(x: u64) -> u64 { match x & 7 { 4 | 7 => low(x), 5 | 6 => high(x), 0 => 1, _ => 0 } }",
+        &["high", "low", "pick"],
     ),
     // A literal handler type bound to a `let` its uses type (`failed` is
     // `u64`): the handler's span takes that kind.
@@ -858,6 +868,9 @@ fn stage2_port_calls_inputs_read_as_rust_ones() {
         "only {} port functions lowered as Rust lowers them",
         t.same_fns
     );
+    // Every port library has Rust's instances and declarations (ebpf was
+    // the last, until or-pattern arms kept their callees).
+    assert!(t.failures.is_empty(), "{}", t.failures.join("\n\n"));
 }
 
 /// The calls section's world-flags bit for element views
