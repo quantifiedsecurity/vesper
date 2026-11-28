@@ -77,10 +77,6 @@ const LIBRARY_TASK: u64 = 4;
 const MORE_ROOTS_TASK: u64 = 8;
 /// The library objects the passes must change.
 const MIN_CHANGED_BY_PASSES: usize = 2;
-/// The values built in a definition's result (`aggregates::plan`'s
-/// result homes) the identical objects must cover: the `homes` fixture's
-/// constructors, joins and calls.
-const MIN_RESULT_HOMES: usize = 4;
 /// The CLIF passes that the objects with the passes off are built without.
 const PASSES_OFF: [(&str, &str); 2] = [("VESPER_CLIF_OPT", "off"), ("VESPER_VECTORIZE", "off")];
 
@@ -181,9 +177,6 @@ struct Record {
     locations: Option<u64>,
     /// The library's interface: its 128-bit entries and v2 glue.
     interface: Option<LibraryInterface>,
-    /// The values the definitions build in their result (#2843), over
-    /// every definition.
-    result_homes: usize,
 }
 
 thread_local! {
@@ -291,11 +284,16 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         }
         let args = lent.args;
         let np = args[2] as usize;
-        let Some((callees, _, homes)) = codegen_swap::body::layout(args) else {
+        let Some((callees, sret, homes)) = codegen_swap::body::layout(args) else {
             r.refused = Some(format!("{function}: a body request without its callees"));
             return;
         };
-        r.result_homes += homes.len();
+        // @vesper/native-lib passes the frame's result (#2653) but builds
+        // no value in it, so a struct result with homes stays with the walk.
+        if sret != codegen_swap::body::NO_VALUE && !homes.is_empty() {
+            r.refused = Some(format!("{function}: builds values in its result"));
+            return;
+        }
         // @vesper/native-lib binds each parameter to its block parameter,
         // so an `inout` scalar read through its address stays with the walk.
         let pointers = codegen_swap::body::pointers(args).unwrap_or_default();
@@ -553,7 +551,6 @@ fn vesper_library_objects_match_vesper_build_lib() {
     let mut wide_entries = 0;
     let mut v2_libraries = 0;
     let mut drop_glue = 0;
-    let mut result_homes = 0;
     let mut changed_by_passes = 0;
     let mut failures = vec![];
     for (library, source) in LIBRARIES {
@@ -580,7 +577,6 @@ fn vesper_library_objects_match_vesper_build_lib() {
         let clif = String::from_utf8_lossy(read_bytes(&answer, &mut at)).into_owned();
         if object == rust {
             same += 1;
-            result_homes += record.result_homes;
             if let Some(i) = &record.interface {
                 wide_entries += i.functions.iter().filter(|f| needs_wide_entry(f)).count();
                 if i.is_v2() {
@@ -603,18 +599,13 @@ fn vesper_library_objects_match_vesper_build_lib() {
     eprintln!(
         "native-lib: {same} of {} library objects identical \
          ({wide_entries} 128-bit entries, {v2_libraries} v2 libraries, \
-         {drop_glue} drop functions, {result_homes} values built in a result); \
-         the CLIF passes change {changed_by_passes}",
+         {drop_glue} drop functions); the CLIF passes change {changed_by_passes}",
         LIBRARIES.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(
         wide_entries > 0 && v2_libraries > 0 && drop_glue > 0,
         "the libraries no longer cover 128-bit entries, v2 glue and drop glue"
-    );
-    assert!(
-        result_homes >= MIN_RESULT_HOMES,
-        "only {result_homes} values are built in a result"
     );
     assert!(
         changed_by_passes >= MIN_CHANGED_BY_PASSES,
