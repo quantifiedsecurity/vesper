@@ -2873,6 +2873,12 @@ fn rebuild_low(
     (out, next_perm)
 }
 
+// Names, type nodes and type rows `lower_all` makes room for (in the
+// tables and their hash slots) before its first batch.
+const LOWER_NAMES_HEADROOM: u64 = 32768;
+const LOWER_NODES_HEADROOM: u64 = 32768;
+const LOWER_ROWS_HEADROOM: u64 = 16384;
+
 // The region `lower_all` keeps the lowered tables in: each batch's rebuild
 // (`rebuild_low`) copies the batch's new rows there and frees the rest.
 const LOW_PERM_BYTES: u64 = 536870912;
@@ -2953,16 +2959,21 @@ pub fn lower_all(inout l: L) {
         max_pool
     );
     l.ast.reserve_lower(16384, 32768, 16384, 16384);
-    l.ctx.names.reserve_names(
-        wrapping_add(l.ctx.names.len(), 32768),
-        wrapping_add(l.ctx.names.text.len(), 524288)
-    );
+    let names_cap = wrapping_add(l.ctx.names.len(), LOWER_NAMES_HEADROOM);
+    let nodes_cap = wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM);
+    let rows_cap = wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM);
+    l.ctx.names.reserve_names(names_cap, wrapping_add(l.ctx.names.text.len(), 524288));
     l.ctx.types.reserve_types(
-        wrapping_add(l.ctx.types.nodes.len(), 32768),
+        nodes_cap,
         wrapping_add(l.ctx.types.items_len(), 32768),
-        wrapping_add(l.ctx.types.rows.len(), 16384),
+        rows_cap,
         wrapping_add(l.ctx.types.effs.len(), 8192)
     );
+    // Grown here, in the region, so no batch's interning moves a hash
+    // table into the batch's heap: a moved table keeps the batch from being
+    // rebuilt, and everything the batch allocated stays on the heap.
+    l.ctx.names.reserve_slots(names_cap);
+    l.ctx.types.reserve_slots(nodes_cap, rows_cap);
     for i in 0..l.ast.pool_count {
         l.program.pool.push(PoolRow { kind: PoolKind::Expr, label: 0 });
     }
@@ -3080,6 +3091,13 @@ pub fn lower_all(inout l: L) {
                         max_pool
                     );
                     l.ast.reserve_lower(16384, 32768, 16384, 16384);
+                    l.ctx
+                        .names
+                        .reserve_slots(wrapping_add(l.ctx.names.len(), LOWER_NAMES_HEADROOM));
+                    l.ctx.types.reserve_slots(
+                        wrapping_add(l.ctx.types.nodes.len(), LOWER_NODES_HEADROOM),
+                        wrapping_add(l.ctx.types.rows.len(), LOWER_ROWS_HEADROOM)
+                    );
                     if in_perm {
                         low_perm = stage2_heap_swap(saved_heap);
                     }

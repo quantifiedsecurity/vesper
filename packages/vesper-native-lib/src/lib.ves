@@ -59,7 +59,10 @@ use @vesper/codegen-scalar-emit::body::{emit_body_words};
 use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, pass_steps, run_steps};
 use @vesper/native-vectorize::{vectorize_script};
 use @vesper/native-cold-outline::{outline_script};
-use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_with};
+use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
+use @vesper/codegen-scalar::refusals::{
+    WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of
+};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Op, Program, Term, read_program};
@@ -133,6 +136,8 @@ const TOKEN_PAIR_WORDS: u64 = 2;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
 const NO_BODY_PLAN: Str = "no body plan for a definition: ";
+// Between the definition and why the planner gave it no plan.
+const WHY_SEPARATOR: Str = ": ";
 const RESULT_HOMES: Str = "a definition builds its result in place, which needs result homes: ";
 
 pub struct Reader {
@@ -276,6 +281,8 @@ fn define_one(
         err.extend(in NO_BODY_PLAN.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
+        err.extend(in WHY_SEPARATOR.as_bytes());
+        push_why(at64(in plans.why, index), inout err);
         return err;
     }
     let plan_end = wrapping_add(at, at64(in plans.words, wrapping_sub(at, 1)));
@@ -483,6 +490,8 @@ pub struct Plans {
     // per instance: SET when its graph may return a value that
     // `aggregates::plan` builds in the result (`result_built`)
     built: ChunkSeq[u64],
+    // per instance: why it has no plan (codegen-scalar refusals.ves)
+    why: ChunkSeq[u64],
 }
 
 impl Plans {
@@ -588,7 +597,8 @@ fn plans_of(
     in d: Declared,
     executable: bool
 ) -> Plans {
-    let mut words = codegen_scalar_body_plan_prefix_with(in program, in foreign);
+    let (plan_words, row_whys) = codegen_scalar_body_plan_prefix_why(in program, in foreign);
+    let mut words = plan_words;
     // A generic instance takes the plan of its own substituted graph
     // (generic.ves), never its generic graph's.
     let generic = instance_plans(in program, d.name_at.len(), d.optimize, executable);
@@ -620,6 +630,7 @@ fn plans_of(
     let mut view_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut built: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut why: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let count = d.name_at.len();
     for i in 0..count {
         let start = at64(in d.name_at, i);
@@ -633,8 +644,10 @@ fn plans_of(
         let mut plain: u64 = 0;
         let mut view = NO_PLAN;
         let mut builds: u64 = 0;
+        let mut reason = why_of(WHY_NO_GRAPH, 0);
         for j in 0..p.fn_count() {
             if p.function(j).name == sym {
+                reason = at64(in row_whys, j);
                 plan = match by_row.try_get(j) {
                     Option::Some(v) => v,
                     Option::None => NO_PLAN,
@@ -644,6 +657,7 @@ fn plans_of(
                 // facts (enums.ves).
                 if d.optimize && graph_enums(inout ls, inout c, in p, j) {
                     plan = NO_PLAN;
+                    reason = why_of(WHY_ENUM_FACTS, 0);
                 }
                 // The slice parameters the optimize path reads once at
                 // entry (`entry_views`); any other header hoist leaves the
@@ -653,6 +667,7 @@ fn plans_of(
                     if !graph_views(inout c, in p, j, inout views) {
                         plan = NO_PLAN;
                         view = NO_PLAN;
+                        reason = why_of(WHY_HEADER_HOIST, 0);
                     }
                 }
                 builds = if result_built(in p, j) { SET } else { 0 };
@@ -666,14 +681,24 @@ fn plans_of(
             } else {
                 wrapping_add(words.len(), own)
             };
+            reason = at64(in generic.why, i);
         }
         at.push(plan);
         graph.push(plain);
         view_at.push(view);
         built.push(builds);
+        why.push(reason);
     }
     words.extend(in generic.words.as_slice());
-    Plans { words: words, at: at, graph: graph, view_at: view_at, views: views, built: built }
+    Plans {
+        words: words,
+        at: at,
+        graph: graph,
+        view_at: view_at,
+        views: views,
+        built: built,
+        why: why
+    }
 }
 
 // `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
