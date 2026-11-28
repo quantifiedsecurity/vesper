@@ -80,7 +80,7 @@ use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load (#1986).
 use self::assemble::{assembled_words};
 // The package graph read of the package load (#1986 slice 2).
-use self::load::{read_graph};
+use self::load::{GraphRead, read_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
@@ -416,7 +416,13 @@ fn load_input(
             return error(in err.as_slice());
         }
         let target = value(in o, slot_target());
-        load_package(inout s, in input.as_slice(), has(in o, slot_target()), in target.as_slice())
+        load_package(
+            inout s,
+            in input.as_slice(),
+            has(in o, slot_target()),
+            in target.as_slice(),
+            o.json
+        )
     } else {
         let failed = handle Fail[IoError] in {
             source = read_path(in input.as_slice());
@@ -451,14 +457,26 @@ fn load_package(
     inout s: Session,
     in input: Slice[u8],
     has_target: bool,
-    in target: Slice[u8]
+    in target: Slice[u8],
+    json: bool
 ) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     match read_graph(inout s, in input, has_target, in target, os() == os_windows()) {
-        Option::Some(graph) => {
+        GraphRead::GraphReadDone(graph) => {
             let words = assembled_words(in graph.as_slice());
             return HybridDriver::hd_assembled(inout s, in words.as_slice());
         },
-        Option::None => {},
+        // `package_diagnostics` of the manifest errors.
+        GraphRead::GraphManifestErrors(n, stream, lines) => {
+            if json {
+                let mut out = package_diagnostics_json(in stream.as_slice());
+                out.push(CH_LF);
+                print(stdout_stream(), in out.as_slice());
+            } else {
+                print(stderr_stream(), in lines.as_slice());
+            }
+            return wrapping_i64(n);
+        },
+        GraphRead::GraphHandedBack => {},
     }
     let r = step(inout s, step_load_package());
     if r != 0 {
