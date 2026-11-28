@@ -273,6 +273,14 @@ pub const INST_DATA: u64 = 32;
 pub const INST_PROJECT: u64 = 33;
 pub const INST_READ_FIELD: u64 = 34;
 pub const INST_READ_COPY: u64 = 35;
+// A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
+// copies its words from the field's address into fresh zeroed storage.
+pub const INST_READ_FIELD_COPY: u64 = 36;
+// A struct field of a parameter assigned (#2811): the value stored at the
+// field's address, a struct's words copied.
+pub const INST_WRITE_FIELD: u64 = 37;
+// The byte between the parts of a dotted place name.
+const PLACE_DOT: u8 = 46;
 
 // Sub-operations of `INST_FLOAT_UNARY` and 1-arg `CB_FLOAT_UNARY`.
 const FUN_FNEG: u64 = 1;
@@ -449,8 +457,6 @@ pub const PASS_SINK: u64 = 2;
 // An `Op::Seq` pool row of a `SeqOp` (place-ir), not a hoisted header
 // read or a bounds guard.
 const POOL_SEQ: u64 = 0;
-// The `.` between a place's root and its path.
-const PLACE_DOT: u8 = 46;
 // How deep `body_pattern_end` reads nested patterns.
 const MAX_PATTERN_DEPTH: u64 = 512;
 // `INST_INOUT_CALL`'s argument tags.
@@ -2245,6 +2251,189 @@ impl Gen {
         q
     }
 
+    // The byte offset of each field of the path `fields` (symbols) from a
+    // value of type `ty` (`Codegen::address`'s `offset` per field), into
+    // `offs`; the last field's type, or NONE32 when a step is no struct
+    // field.
+    fn body_field_offsets(
+        inout self,
+        ty: u32,
+        in fields: ChunkSeq[u64],
+        inout offs: ChunkSeq[u64]
+    ) -> u32 {
+        let mut cur_ty = ty;
+        for s in 0..fields.len() {
+            let field_sym = n32(u64_at(in fields, s));
+            let mark = self.layouts.mark();
+            let d = default_type(inout self.ctx.types, cur_ty);
+            let l = layout_of(
+                inout self.layouts,
+                inout self.ctx.types,
+                inout self.ctx.names,
+                in self.ctx.world,
+                d
+            );
+            let mut found = false;
+            let mut off: u64 = 0;
+            let mut next_ty: u32 = NONE32;
+            if l != NONE32 && self.layouts.node(l).kind == L_PRODUCT {
+                let node = self.layouts.node(l);
+                for fi in 0..widen_u64(node.n) {
+                    let lf = self.layouts.lfield(add(widen_u64(node.a), fi));
+                    if lf.name == field_sym {
+                        off = wrapping_u64(widen_i64(lf.offset));
+                        next_ty = lf.ty;
+                        found = true;
+                    }
+                }
+            }
+            self.layouts.reset(mark);
+            if !found {
+                return NONE32;
+            }
+            offs.push(off);
+            cur_ty = next_ty;
+        }
+        cur_ty
+    }
+
+    // Whether place name `place` names a field (has a '.').
+    fn body_has_dot(in self, place: u32) -> bool {
+        for i in 0..self.ctx.names.size(place) {
+            if self.ctx.names.byte(place, i) == PLACE_DOT {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether value `v` of the current function is made by a constructor
+    // or a tuple.
+    fn body_built(in self, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if widen_u64(i.dest) == v && (i.op == Op::Data || i.op == Op::Tuple) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether local `k` is one of the function's parameters.
+    fn body_is_param(in self, in h: Header, k: u64) -> bool {
+        let name = u64_at(in h.lname, k);
+        for j in 0..h.params.len() {
+            if u64_at(in h.params, j) == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The symbols of dotted place name `place` (`place.split('.')`) into
+    // `out`; false when a part is no known name.
+    fn body_place_parts(in self, place: u32, inout out: ChunkSeq[u64]) -> bool {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let n = self.ctx.names.size(place);
+        for i in 0..inc(n) {
+            if i == n || self.ctx.names.byte(place, i) == PLACE_DOT {
+                let part = self.ctx.names.lookup(in text.as_slice());
+                if part == NONE32 {
+                    return false;
+                }
+                out.push(widen_u64(part));
+                text.clear();
+            } else {
+                text.push(self.ctx.names.byte(place, i));
+            }
+        }
+        true
+    }
+
+    // `Op::Write` of a struct field of a parameter (#2811, fnptrs `swap`):
+    // the value's operand, then in `extra` the parameter's local, how the
+    // field is stored (STORE_AGGREGATE plus its size for a struct, else
+    // the kind its store coerces to), the value's read kind, the
+    // statement's kind and the field offsets.
+    fn body_write_field(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout kind: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let place = n32(self.program.op(i.a));
+        let assign = n32(self.program.op(inc(i.a)));
+        let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if assign != self.ops.assign || !self.body_place_parts(place, inout parts) {
+            return false;
+        }
+        let k = self.body_local(in h, u64_at(in parts, 0));
+        // A local's fields may be split into word variables on the
+        // optimize path (`aggregates::split_locals`), which the plan does
+        // not model: only a parameter's storage is written.
+        if k == NONE64
+            || !self.body_is_param(in h, k)
+            || !self.body_operand(in h, add(i.a, 2), inout ops)
+        {
+            return false;
+        }
+        let local_ty = self.body_local_type(in h, k);
+        if self.body_lane(local_ty) != LANE_PRODUCT {
+            return false;
+        }
+        let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for s in 1..parts.len() {
+            fields.push(u64_at(in parts, s));
+        }
+        let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let field_ty = self.body_field_offsets(local_ty, in fields, inout offs);
+        if field_ty == NONE32 {
+            return false;
+        }
+        let val_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        let lane = self.body_lane(field_ty);
+        let stated = self.body_expr_kind(i.s0, i.s1);
+        if lane == 0 || self.body_lane(val_ty) != lane || stated == NONE64 {
+            return false;
+        }
+        // The optimize path may build a constructed struct in the field
+        // itself (`aggregates::placed`), which the plan does not model.
+        if lane == LANE_PRODUCT && self.body_built(self.program.op(add(i.a, 2))) {
+            return false;
+        }
+        let store = if lane == LANE_PRODUCT {
+            let size = self.body_product_size(field_ty);
+            if size == 0 || size % WORD_BYTES != 0 {
+                return false;
+            }
+            add(STORE_AGGREGATE, size)
+        } else {
+            let field_kind = self.body_kind(field_ty);
+            if field_kind == NONE64 || lane == LANE_I128 {
+                return false;
+            }
+            field_kind
+        };
+        let temp = self.body_kind(val_ty);
+        if temp == NONE64 {
+            return false;
+        }
+        kind = INST_WRITE_FIELD;
+        extra.push(k);
+        extra.push(store);
+        extra.push(temp);
+        extra.push(stated);
+        extra.push(offs.len());
+        extra.extend(in offs.as_slice());
+        true
+    }
+
     fn body_write(
         inout self,
         in h: Header,
@@ -2258,6 +2447,9 @@ impl Gen {
         if self.array_write_op(assign) != NONE64 {
             kind = INST_ARRAY_WRITE;
             return self.body_array_write(in h, i, inout ops, inout extra);
+        }
+        if self.body_has_dot(n32(place)) {
+            return self.body_write_field(in h, i, inout ops, inout kind, inout extra);
         }
         let k = self.body_local(in h, place);
         if k == NONE64 || !self.body_operand(in h, add(i.a, 2), inout ops) {
@@ -2776,52 +2968,24 @@ impl Gen {
                 // field's address (a foreign handle argument's place,
                 // #2751).
                 let place = res_lane == LANE_PRODUCT && self.array_field_place(i);
-                let lent_field = res_lane == LANE_PRODUCT
-                    && !place
-                    && self.program.op(add(i.a, 2)) == PASS_IN;
+                let field_pass = self.program.op(add(i.a, 2));
+                let lent_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_IN;
+                // A struct field read by value is copied out of its place
+                // (#2811, fnptrs `pick`).
+                let copied_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_SINK;
                 if res_lane == 0
-                    || (res_lane == LANE_PRODUCT && !place && !lent_field)
+                    || (res_lane == LANE_PRODUCT && !place && !lent_field && !copied_field)
                     || post != 0
                 {
                     return false;
                 }
-                let mut cur_ty = self.body_local_type(in h, k);
-                let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                let mut ok = true;
+                let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 for s in 0..path.n {
-                    let field_sym = self.program.path_name(path_id, s);
-                    let mark = self.layouts.mark();
-                    let d = default_type(inout self.ctx.types, cur_ty);
-                    let l = layout_of(
-                        inout self.layouts,
-                        inout self.ctx.types,
-                        inout self.ctx.names,
-                        in self.ctx.world,
-                        d
-                    );
-                    let mut found = false;
-                    let mut off: u64 = 0;
-                    let mut next_ty: u32 = NONE32;
-                    if l != NONE32 && self.layouts.node(l).kind == L_PRODUCT {
-                        let node = self.layouts.node(l);
-                        for fi in 0..widen_u64(node.n) {
-                            let lf = self.layouts.lfield(add(widen_u64(node.a), fi));
-                            if lf.name == field_sym {
-                                off = wrapping_u64(widen_i64(lf.offset));
-                                next_ty = lf.ty;
-                                found = true;
-                            }
-                        }
-                    }
-                    self.layouts.reset(mark);
-                    if !found {
-                        ok = false;
-                        break;
-                    }
-                    offs.push(off);
-                    cur_ty = next_ty;
+                    fields.push(widen_u64(self.program.path_name(path_id, s)));
                 }
-                if !ok {
+                let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let local_ty = self.body_local_type(in h, k);
+                if self.body_field_offsets(local_ty, in fields, inout offs) == NONE32 {
                     return false;
                 }
                 if self.body_kind(i.ty) != 0 && self.body_opaque_products(in h) {
@@ -2830,6 +2994,18 @@ impl Gen {
                 if place {
                     kind = INST_PLACE;
                     extra.push(k);
+                } else if copied_field {
+                    // A local's fields may be split into word variables on
+                    // the optimize path (`aggregates::split_locals`), which
+                    // the plan does not model: only a parameter's field is
+                    // copied.
+                    let size = self.body_product_size(i.ty);
+                    if !self.body_is_param(in h, k) || size == 0 || size % WORD_BYTES != 0 {
+                        return false;
+                    }
+                    kind = INST_READ_FIELD_COPY;
+                    extra.push(k);
+                    extra.push(size);
                 } else {
                     kind = INST_READ_FIELD;
                     extra.push(k);
@@ -3113,6 +3289,7 @@ impl Gen {
                 && kind != INST_READ
                 && kind != INST_READ_COPY
                 && kind != INST_READ_FIELD
+                && kind != INST_READ_FIELD_COPY
                 && kind != INST_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
@@ -3129,6 +3306,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
+                && kind != INST_WRITE_FIELD
                 && kind != INST_INDEX
                 && kind != INST_ARRAY_WRITE
                 && kind != INST_PAIR
