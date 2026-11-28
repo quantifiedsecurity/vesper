@@ -17,15 +17,19 @@
 // temporaries sorted by value id. A block's exit state is stored as words
 // (`put_state`), whose equality is the Rust state's equality.
 //
-// A lent closure's body borrows its captures (`World::lent_closures`),
-// which the calls input does not carry: a closure body with a `sink`
-// parameter that holds a `Box` is refused (`DropStatus::LentClosure`).
+// A lent closure's body borrows its captures (`World::lent_closures`):
+// the checker's rule (a closure literal passed to an `in` parameter whose
+// function type is not `copy`) is applied to the calls input's expression
+// rows (`closure_lending`), and a lent body's `sink` captures are taken as
+// `in`. A closure body with a `sink` parameter that holds a `Box` whose
+// call cannot be resolved so (a method, an effect operation, a generic
+// function parameter) is refused (`DropStatus::LentClosure`).
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, TyPass, Types, substitute, vars_new};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, substitute, vars_new};
 use @vesper/check-data::world::{World, constructor, field_step};
-use @vesper/codegen-calls::data::{Calls};
+use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
 use self::facts::{FactNames, pattern_end, scrutinees, type_contains_box};
@@ -39,9 +43,24 @@ const DROP_FIXPOINT_LIMIT: u64 = 64;
 // What `elaborate_drops` answers.
 pub enum DropStatus: _ {
     Ok = 0,
-    // A closure body's `sink` parameter holds a `Box`: it may be a lent
-    // capture, which the input does not say.
+    // A closure body's `sink` parameter holds a `Box`, and whether the
+    // closure is lent is not plain from its call.
     LentClosure = 18,
+}
+
+// Whether a closure literal is lent (`closure_lending`).
+enum Lending: _ {
+    Owned = 0,
+    Lent = 1,
+    Unknown = 2,
+}
+
+// A closure body's lending and its literal's span (the span of its
+// capture parameters, `ir::capture_params`).
+copy struct ClosureUse {
+    lending: u8,
+    s0: u64,
+    s1: u64,
 }
 
 // `FipDrop`'s kinds (the trailer's words).
@@ -53,6 +72,16 @@ pub enum DropKind: _ {
 
 // The prefix of a nested closure body's name (`ir::nested_name`).
 const CLOSURE_PREFIX: Str = "$closure_";
+// Its length in bytes, where its span numbers start.
+const CLOSURE_PREFIX_LEN: u64 = 9;
+// The separator of a nested name's span numbers.
+const UNDERSCORE: u8 = 95;
+const ASCII_ZERO: u64 = 48;
+const ASCII_NINE: u64 = 57;
+const DECIMAL_BASE: u64 = 10;
+// The calls section's `ExprKind` tag of a closure literal (the Rust
+// `ExprKind` order, codegen_calls_words.rs `expr_kind`).
+const EXPR_CLOSURE: u8 = 14;
 // A path component that is a segment loan (`seq::is_segment`) starts so.
 const SEGMENT_OPEN: u8 = 91;
 // The separator of a `Write` place's components.
@@ -706,6 +735,9 @@ pub struct Cx {
     pa: ChunkSeq[u64],
     pc: ChunkSeq[u64],
     pj: ChunkSeq[PRef],
+    // parameter spans
+    ps0: ChunkSeq[u64],
+    ps1: ChunkSeq[u64],
     ext: ChunkSeq[u32],
     // the graph: succ[sa[b]..sa[b]+sc[b]], pred likewise
     succ: ChunkSeq[u64],
@@ -737,6 +769,8 @@ fn header_words(in p: Program, f: FnRow, inout cx: Cx) {
             cx.pj.push(r);
         }
         cx.pt.push(n32(p.op(add(add(at, 3), k))));
+        cx.ps0.push(p.op(add(add(at, 4), k)));
+        cx.ps1.push(p.op(add(add(at, 5), k)));
         at = add(add(at, 3), add(k, 3));
     }
     // result, effects
@@ -2281,6 +2315,8 @@ fn cx_new(fi: u64, f: FnRow) -> Cx {
         pa: ChunkSeq::new[u64](),
         pc: ChunkSeq::new[u64](),
         pj: ChunkSeq::new[PRef](),
+        ps0: ChunkSeq::new[u64](),
+        ps1: ChunkSeq::new[u64](),
         ext: ChunkSeq::new[u32](),
         succ: ChunkSeq::new[u64](),
         sa: ChunkSeq::new[u64](),
@@ -2310,6 +2346,128 @@ fn lent_risk(inout t: Types, in names: Names, in wd: World, inout dx: Dx, in cx:
     false
 }
 
+// The decimal number of `sym`'s text from byte `at` up to a byte that is
+// no digit: (number, the byte after it); `ok` is false for no digits.
+copy struct Number {
+    ok: bool,
+    value: u64,
+    next: u64,
+}
+
+fn number_at(in names: Names, sym: u32, at: u64) -> Number {
+    let size = names.size(sym);
+    let mut value: u64 = 0;
+    let mut i = at;
+    loop {
+        if i >= size {
+            break;
+        }
+        let b = wrapping_u64(names.byte(sym, i));
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            break;
+        }
+        value = add(wrapping_mul(value, DECIMAL_BASE), wrapping_sub(b, ASCII_ZERO));
+        i = inc(i);
+    }
+    Number { ok: i > at, value: value, next: i }
+}
+
+// Whether the argument `arg` of a call whose callee is the row `callee`
+// is lent: the callee's parameter is `in` and its type a function type
+// that is not `copy` (`Checker::apply_args`).
+fn argument_lending(in t: Types, in calls: Calls, callee: u64, arg: u64) -> u8 {
+    let c = calls.expr(callee);
+    if c.kind != E_NAME {
+        return Lending::Unknown;
+    }
+    let at = calls.function(c.sym);
+    if at == NONE32 {
+        return Lending::Unknown;
+    }
+    let info = calls.fn_info(at);
+    if arg >= w(info.param_count) {
+        return Lending::Unknown;
+    }
+    let param = calls.param(add(w(info.param_start), arg));
+    let node = t.node(param.ty);
+    if node.kind == TyKind::Named {
+        for g in 0..w(info.generic_count) {
+            if calls.generic(add(w(info.generic_start), g)) == node.name {
+                return Lending::Unknown;
+            }
+        }
+    }
+    if param.pass == TyPass::In && node.kind == TyKind::Fn && node.mode != TyMode::Copy {
+        Lending::Lent
+    } else {
+        Lending::Owned
+    }
+}
+
+// Whether the closure literal whose body function is `sym`
+// (`$closure_<start>_<end>`, its body's span) is lent, from the calls
+// input's expression rows.
+fn closure_lending(in t: Types, in names: Names, in calls: Calls, sym: u32) -> ClosureUse {
+    let unknown = ClosureUse { lending: Lending::Unknown, s0: 0, s1: 0 };
+    let start = number_at(in names, sym, CLOSURE_PREFIX_LEN);
+    if !start.ok || names.byte(sym, start.next) != UNDERSCORE {
+        return unknown;
+    }
+    let end = number_at(in names, sym, inc(start.next));
+    if !end.ok || end.next != names.size(sym) {
+        return unknown;
+    }
+    let n = calls.exprs.len();
+    let mut closure = NONE64;
+    for i in 0..n {
+        let e = calls.expr(i);
+        if e.kind == EXPR_CLOSURE && e.children > 0 {
+            let body = calls.expr(inc(i));
+            if body.s0 == start.value && body.s1 == end.value {
+                closure = i;
+                break;
+            }
+        }
+    }
+    if closure == NONE64 {
+        return unknown;
+    }
+    let lit = calls.expr(closure);
+    // the call that has the literal as a direct child
+    for i in 0..closure {
+        let e = calls.expr(i);
+        if e.kind != E_CALL || add(i, w(e.size)) <= closure {
+            continue;
+        }
+        let mut k = inc(i);
+        for j in 0..w(e.children) {
+            if k == closure {
+                let lending = if j == 0 {
+                    Lending::Owned
+                } else {
+                    argument_lending(in t, in calls, inc(i), wrapping_sub(j, 1))
+                };
+                return ClosureUse { lending: lending, s0: lit.s0, s1: lit.s1 };
+            }
+            k = add(k, w(calls.expr(k).size));
+        }
+    }
+    ClosureUse { lending: Lending::Owned, s0: lit.s0, s1: lit.s1 }
+}
+
+// A lent closure body's `sink` captures (the parameters at its literal's
+// span) are borrowed: `fip::elaborate_function` takes them as `in`.
+fn lend_captures(inout cx: Cx, u: ClosureUse) {
+    for i in 0..cx.pn_.len() {
+        if u8_at(in cx.pp, i) == TyPass::Sink
+            && u64_at(in cx.ps0, i) == u.s0
+            && u64_at(in cx.ps1, i) == u.s1
+        {
+            let ok = cx.pp.try_set(i, TyPass::In);
+        }
+    }
+}
+
 // `fip::elaborate_non_fip_drops` over `p` (a world with the `Box`
 // prelude): the status.
 pub fn elaborate_drops(
@@ -2330,13 +2488,19 @@ pub fn elaborate_drops(
     };
     let nf = p.fn_count();
     // check every function first: a refusal leaves `p` unchanged
+    let mut uses: ChunkSeq[ClosureUse] = ChunkSeq::new[ClosureUse]();
     for fi in 0..nf {
         let f = p.function(fi);
         let mut cx = cx_new(fi, f);
         header_words(in p, f, inout cx);
+        let mut u = ClosureUse { lending: Lending::Owned, s0: 0, s1: 0 };
         if lent_risk(inout t, in names, in wd, inout dx, in cx) {
-            return DropStatus::LentClosure;
+            u = closure_lending(in t, in names, in calls, f.name);
+            if u.lending == Lending::Unknown {
+                return DropStatus::LentClosure;
+            }
         }
+        uses.push(u);
     }
     for fi in 0..nf {
         let f = p.function(fi);
@@ -2346,6 +2510,14 @@ pub fn elaborate_drops(
         }
         let mut cx = cx_new(fi, f);
         header_words(in p, f, inout cx);
+        match uses.try_get(fi) {
+            Option::Some(u) => {
+                if u.lending == Lending::Lent {
+                    lend_captures(inout cx, u);
+                }
+            },
+            Option::None => {},
+        }
         cx.borrowed = scrutinees(in p, fx, f, true);
         let mut plan = plan_new();
         let solved = elaborate_owned(
