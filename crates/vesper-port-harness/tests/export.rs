@@ -1,55 +1,179 @@
 //! `vesper build --lib` (export ABI `vesper.native.export-abi/1`): the
 //! pilot's committed binding is current, refusals are typed, and objects
 //! build for every hosted target with their C symbols.
-use std::path::PathBuf;
-use vesper::native::export::{
-    self, AbiType, BindingOptions, ExportError, LibraryOptions, compile_source, rust_binding,
-};
+//!
+//! The library is built by the compiler the ports are built with,
+//! [`vesper_port_harness::COMPILER_ENV`], as a process (#2836): this crate
+//! no longer links the Rust compiler. Bazel passes it. Under Cargo the
+//! test falls back to the workspace's `target/debug/vesper` and otherwise
+//! says so and passes.
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The export ABI the interface file names.
+const EXPORT_ABI: &str = "vesper.native.export-abi/1";
+/// The pilot's library name (and symbol prefix).
+const PILOT: &str = "pilot";
+/// The Rust module path the pilot's committed binding takes its types from.
+const PILOT_TYPES: &str = "crate";
 
 fn pilot() -> PathBuf {
     let here = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).expect("crate directory");
     here.parent().expect("crates/").join("vesper-port-pilot")
 }
 
-fn options(target: Option<&str>) -> LibraryOptions<'_> {
-    LibraryOptions {
-        library: "pilot",
-        target,
-        optimize: true,
+fn bazel() -> bool {
+    std::env::var_os("TEST_SRCDIR").is_some()
+}
+
+/// The compiler: [`vesper_port_harness::COMPILER_ENV`], else the
+/// workspace's debug build when it exists.
+fn compiler() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(vesper_port_harness::COMPILER_ENV) {
+        let path = PathBuf::from(path);
+        return Some(std::fs::canonicalize(&path).unwrap_or(path));
     }
+    assert!(
+        !bazel(),
+        "{} must be set under Bazel",
+        vesper_port_harness::COMPILER_ENV
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|dir| root.join(dir))
+        .unwrap_or_else(|| root.join("target"));
+    let exe = target
+        .join("debug")
+        .join(format!("vesper{}", std::env::consts::EXE_SUFFIX));
+    if exe.is_file() {
+        return Some(exe);
+    }
+    eprintln!(
+        "skipped: set {} or build the compiler (`cargo build --bin vesper`)",
+        vesper_port_harness::COMPILER_ENV
+    );
+    None
+}
+
+/// What one `vesper build --lib` produced.
+struct Library {
+    object: Vec<u8>,
+    interface: Value,
+    binding: String,
+}
+
+/// A fresh scratch directory for one build.
+fn scratch() -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "vesper-port-export-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    dir
+}
+
+/// Build `source` as library `library`, or the compiler's error output.
+fn build(
+    compiler: &Path,
+    library: &str,
+    source: &str,
+    target: Option<&str>,
+    types: Option<&str>,
+) -> Result<Library, String> {
+    let dir = scratch();
+    let input = dir.join("lib.ves");
+    std::fs::write(&input, source).expect("write the source");
+    let (object, interface, binding) = (
+        dir.join("lib.o"),
+        dir.join("lib.json"),
+        dir.join("binding.rs"),
+    );
+    let mut command = Command::new(compiler);
+    command.args(["build", "--lib", "--lib-name", library]);
+    if let Some(target) = target {
+        command.args(["--target", target]);
+    }
+    command
+        .arg(&input)
+        .arg("-o")
+        .arg(&object)
+        .arg("--interface")
+        .arg(&interface)
+        .arg("--rust-binding")
+        .arg(&binding);
+    if let Some(types) = types {
+        command.args(["--rust-types", types]);
+    }
+    let out = command
+        .output()
+        .unwrap_or_else(|e| panic!("{}: {e}", compiler.display()));
+    let result = if out.status.success() {
+        let read = |p: &Path| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        Ok(Library {
+            object: read(&object),
+            interface: serde_json::from_slice(&read(&interface)).expect("interface JSON"),
+            binding: String::from_utf8(read(&binding)).expect("UTF-8 binding"),
+        })
+    } else {
+        Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 fn pilot_source() -> String {
     std::fs::read_to_string(pilot().join("vesper/pilot.ves")).expect("pilot source")
 }
 
+fn pilot_library(compiler: &Path, target: Option<&str>) -> Library {
+    build(compiler, PILOT, &pilot_source(), target, Some(PILOT_TYPES))
+        .unwrap_or_else(|e| panic!("pilot: {e}"))
+}
+
 #[test]
 fn pilot_binding_is_current() {
-    let library = compile_source("pilot.ves", &pilot_source(), &options(None)).expect("pilot");
-    let expected = rust_binding(
-        &library.interface,
-        &BindingOptions {
-            types_path: Some("crate".into()),
-        },
-    );
-    vesper_port_harness::check_binding(&pilot().join("port/binding.rs"), &expected)
+    let Some(compiler) = compiler() else { return };
+    let library = pilot_library(&compiler, None);
+    vesper_port_harness::check_binding(&pilot().join("port/binding.rs"), &library.binding)
         .expect("regenerate with VESPER_PORT_BLESS=1 cargo test -p vesper-port-pilot --features vesper-port");
+}
+
+fn function<'a>(interface: &'a Value, name: &str) -> &'a Value {
+    interface["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .find(|f| f["name"] == name)
+        .unwrap_or_else(|| panic!("no function {name}"))
+}
+
+fn names(interface: &Value) -> Vec<&str> {
+    interface["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .map(|f| f["name"].as_str().expect("name"))
+        .collect()
 }
 
 #[test]
 fn pilot_interface_lists_every_pub_fn() {
-    let library = compile_source("pilot.ves", &pilot_source(), &options(None)).expect("pilot");
-    let i = &library.interface;
-    assert_eq!(i.abi, export::EXPORT_ABI);
-    let names = i
-        .functions
-        .iter()
-        .map(|f| f.name.as_str())
-        .collect::<Vec<_>>();
+    let Some(compiler) = compiler() else { return };
+    let i = pilot_library(&compiler, None).interface;
+    assert_eq!(i["abi"], EXPORT_ABI);
     // `collatz_from` is private: it is compiled (collatz_steps calls it)
     // but not exported.
     assert_eq!(
-        names,
+        names(&i),
         [
             "add_i8",
             "area",
@@ -64,35 +188,30 @@ fn pilot_interface_lists_every_pub_fn() {
             "sum_u16"
         ]
     );
-    let ratio = i.functions.iter().find(|f| f.name == "ratio").unwrap();
-    assert_eq!(ratio.symbol, "vesper_pilot_ratio");
-    assert_eq!(ratio.fail_record_words, Some(2));
+    let ratio = function(&i, "ratio");
+    assert_eq!(ratio["symbol"], "vesper_pilot_ratio");
+    assert_eq!(ratio["fail_record_words"], 2);
+    let named = |name: &str| serde_json::json!({"kind": "named", "name": name, "args": []});
     assert_eq!(
-        ratio.errors,
-        [
-            AbiType::Named {
-                name: "ArithOverflow".into(),
-                args: vec![]
-            },
-            AbiType::Named {
-                name: "RuntimeError".into(),
-                args: vec![]
-            }
-        ]
+        ratio["errors"],
+        Value::Array(vec![named("ArithOverflow"), named("RuntimeError")])
     );
-    let midpoint = i.functions.iter().find(|f| f.name == "midpoint").unwrap();
-    assert!(midpoint.result_pointer && midpoint.params.iter().all(|p| p.pointer));
-    assert_eq!(i.types["Shape"].words, 3);
-    assert_eq!(i.types["Point"].words, 2);
-    // The interface file round-trips.
-    let json = export::interface_json(i).unwrap();
-    let back: export::LibraryInterface = serde_json::from_str(&json).unwrap();
-    assert_eq!(&back, i);
+    let midpoint = function(&i, "midpoint");
+    assert_eq!(midpoint["result_pointer"], true);
+    assert!(
+        midpoint["params"]
+            .as_array()
+            .expect("params")
+            .iter()
+            .all(|p| p["pointer"] == true)
+    );
+    assert_eq!(i["types"]["Shape"]["words"], 3);
+    assert_eq!(i["types"]["Point"]["words"], 2);
 }
 
 #[test]
 fn objects_build_for_every_hosted_target() {
-    let source = pilot_source();
+    let Some(compiler) = compiler() else { return };
     for (target, symbol) in [
         ("x86_64-unknown-linux-gnu", "vesper_pilot_gcd"),
         ("aarch64-unknown-linux-gnu", "vesper_pilot_gcd"),
@@ -100,9 +219,8 @@ fn objects_build_for_every_hosted_target() {
         ("x86_64-apple-darwin", "_vesper_pilot_gcd"),
         ("x86_64-pc-windows-msvc", "vesper_pilot_gcd"),
     ] {
-        let a = compile_source("pilot.ves", &source, &options(Some(target)))
-            .unwrap_or_else(|e| panic!("{target}: {e}"));
-        let b = compile_source("pilot.ves", &source, &options(Some(target))).unwrap();
+        let a = pilot_library(&compiler, Some(target));
+        let b = pilot_library(&compiler, Some(target));
         assert_eq!(a.object, b.object, "{target}: objects are deterministic");
         let found = a
             .object
@@ -112,16 +230,16 @@ fn objects_build_for_every_hosted_target() {
     }
 }
 
-fn refusal(source: &str) -> String {
-    match compile_source("t.ves", source, &options(None)) {
+fn refusal(compiler: &Path, source: &str) -> String {
+    match build(compiler, "t", source, None, None) {
         Ok(_) => panic!("exported:\n{source}"),
-        Err(ExportError::Compile(message)) => message,
-        Err(other) => other.to_string(),
+        Err(message) => message,
     }
 }
 
 #[test]
 fn unexportable_functions_are_refused_with_the_reason() {
+    let Some(compiler) = compiler() else { return };
     let cases = [
         (
             "pub fn id[T](sink x: T) -> T { x }",
@@ -148,7 +266,7 @@ fn unexportable_functions_are_refused_with_the_reason() {
         ),
     ];
     for (source, expected) in cases {
-        let message = refusal(source);
+        let message = refusal(&compiler, source);
         assert!(
             message.contains(expected),
             "{source}\nexpected '{expected}', got: {message}"
@@ -158,7 +276,11 @@ fn unexportable_functions_are_refused_with_the_reason() {
 
 #[test]
 fn every_refusal_is_reported_together() {
-    let message = refusal("pub fn a[T](sink x: T) -> T { x }\npub fn b[U](sink x: U) -> U { x }");
+    let Some(compiler) = compiler() else { return };
+    let message = refusal(
+        &compiler,
+        "pub fn a[T](sink x: T) -> T { x }\npub fn b[U](sink x: U) -> U { x }",
+    );
     assert!(
         message.contains("'a'") && message.contains("'b'"),
         "{message}"
@@ -167,27 +289,25 @@ fn every_refusal_is_reported_together() {
 
 #[test]
 fn library_names_prefix_symbols() {
-    let source = "pub fn one() -> i64 { 1 }";
-    let bad = compile_source(
-        "t.ves",
-        source,
-        &LibraryOptions {
-            library: "Bad-Name",
-            target: None,
-            optimize: true,
-        },
+    let Some(compiler) = compiler() else { return };
+    let bad = build(
+        &compiler,
+        "Bad-Name",
+        "pub fn one() -> i64 { 1 }",
+        None,
+        None,
     )
-    .unwrap_err();
-    assert!(
-        bad.to_string().contains("must match [a-z][a-z0-9_]*"),
-        "{bad}"
-    );
+    .err()
+    .expect("a bad library name is refused");
+    assert!(bad.contains("must match [a-z][a-z0-9_]*"), "{bad}");
 }
 
 #[test]
 fn binding_declares_types_without_a_types_path() {
-    let library = compile_source("pilot.ves", &pilot_source(), &options(None)).unwrap();
-    let text = rust_binding(&library.interface, &BindingOptions::default());
+    let Some(compiler) = compiler() else { return };
+    let text = build(&compiler, PILOT, &pilot_source(), None, None)
+        .unwrap_or_else(|e| panic!("pilot: {e}"))
+        .binding;
     assert!(
         text.contains("pub struct Point { pub x: i64, pub y: i64 }"),
         "{text}"
@@ -199,14 +319,11 @@ fn binding_declares_types_without_a_types_path() {
 
 #[test]
 fn visibility_is_read_from_tokens() {
+    let Some(compiler) = compiler() else { return };
     // Comments between `pub` and `fn`, and `@fip pub fn`, still export.
     let source = "pub/* API */fn one() -> i64 {\n    1\n}\n\n@fip\npub fn two() -> i64 {\n    2\n}\n\nfn hidden() -> i64 {\n    3\n}\n";
-    let library = compile_source("t.ves", source, &options(None)).expect("exports");
-    let names = library
-        .interface
-        .functions
-        .iter()
-        .map(|f| f.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["one", "two"]);
+    let i = build(&compiler, "t", source, None, None)
+        .unwrap_or_else(|e| panic!("exports: {e}"))
+        .interface;
+    assert_eq!(names(&i), ["one", "two"]);
 }
