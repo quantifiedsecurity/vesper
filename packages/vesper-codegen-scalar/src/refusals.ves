@@ -6,6 +6,7 @@
 // `WHY_*` stages below, and the detail is the instruction's `Op`, the
 // terminator's `Term`, or a type id, as the stage says.
 
+use @vesper/check-data::names::{Names};
 use @vesper/check-data::util::{push_decimal};
 
 // The function has a plan (or was never asked about).
@@ -44,6 +45,102 @@ pub const WHY_INSTANCE: u64 = 15;
 pub const WHY_HEADER_HOIST: u64 = 16;
 // A local's drop slot (a sequence the body would own) is not planned.
 pub const WHY_DROP_SLOTS: u64 = 17;
+
+// An `Op::Seq` refusal's detail above its `Op`: the label's code (1 + its
+// index in `SEQ_LABELS`, then 1 + `SEQ_LABELS`' count + its index in
+// `SEQ_PREFIXES`, 0 for another label), its operand count and its
+// receiver's kind (`SEQ_RECEIVERS`).
+pub const SEQ_WHY_LABEL_SHIFT: u64 = 8;
+pub const SEQ_WHY_COUNT_SHIFT: u64 = 20;
+pub const SEQ_WHY_RECEIVER_SHIFT: u64 = 24;
+const SEQ_WHY_OP_MASK: u64 = 255;
+const SEQ_WHY_LABEL_MASK: u64 = 4095;
+const SEQ_WHY_COUNT_MASK: u64 = 15;
+const SEQ_WHY_RECEIVER_MASK: u64 = 255;
+const SEQ_LABELS: Str = "New WithCapacity Len Push Pop Get Set TryGet Last TrySet Clear Truncate Reserve Extend Finish AsSlice SubSlice SliceLen SliceGet SliceSet Fill SumBe16 Str(Len) Str(ByteAt) Str(TryByteAt) Str(AsStr) Str(AsBytes) Str(SubStr) Str(PushStr) Str(PushChar) Str(Clear) Str(Reserve) Hoisted(Get) Hoisted(Set) Hoisted(TryGet) Hoisted(TrySet)";
+const SEQ_PREFIXES: Str = "Hoisted(... Wide(... BoundsGuard... CopyFrom... AtomicLoad... AtomicStore... Str(...";
+// The receiver kinds: none, a slice, a `ChunkSeq`, a `String` or `Str`,
+// another type.
+pub const SEQ_RECEIVER_NONE: u64 = 0;
+pub const SEQ_RECEIVER_SLICE: u64 = 1;
+pub const SEQ_RECEIVER_CHUNK: u64 = 2;
+pub const SEQ_RECEIVER_TEXT: u64 = 3;
+pub const SEQ_RECEIVER_OTHER: u64 = 4;
+const SEQ_RECEIVERS: Str = "none Slice ChunkSeq text other";
+const ELLIPSIS: u64 = 3;
+const SPACE: u8 = 32;
+const UNKNOWN_LABEL: u8 = 63;
+const CLOSE_PAREN: u8 = 41;
+
+// The words of `names`, by their start and end.
+fn word_bounds(in names: Str, index: u64) -> (u64, u64) {
+    let bytes = names.as_bytes();
+    let mut word: u64 = 0;
+    let mut start: u64 = 0;
+    for k in 0..bytes.len() {
+        if bytes.try_get(k).unwrap_or(0) == SPACE {
+            if word == index {
+                return (start, k);
+            }
+            word = wrapping_add(word, 1);
+            start = wrapping_add(k, 1);
+        }
+    }
+    if word == index {
+        (start, bytes.len())
+    } else {
+        (0, 0)
+    }
+}
+
+// The code of `Op::Seq` label `label` (`SEQ_WHY_LABEL_SHIFT`).
+pub fn seq_label_code(in names: Names, label: u32) -> u64 {
+    let labels = SEQ_LABELS.as_bytes();
+    let mut k: u64 = 0;
+    loop {
+        let (start, end) = word_bounds(in SEQ_LABELS, k);
+        if end == 0 {
+            break;
+        }
+        if names.spells(label, in labels[start..end]) {
+            return wrapping_add(k, 1);
+        }
+        k = wrapping_add(k, 1);
+    }
+    let prefixes = SEQ_PREFIXES.as_bytes();
+    let mut j: u64 = 0;
+    loop {
+        let (start, end) = word_bounds(in SEQ_PREFIXES, j);
+        if end == 0 {
+            break;
+        }
+        if names.has_prefix(label, in prefixes[start..wrapping_sub(end, ELLIPSIS)]) {
+            return wrapping_add(wrapping_add(k, 1), j);
+        }
+        j = wrapping_add(j, 1);
+    }
+    0
+}
+
+// `seq_label_code`'s label: the `SEQ_LABELS` word, the `SEQ_PREFIXES`
+// one, or `?`.
+fn push_seq_label(code: u64, inout out: ChunkSeq[u8]) {
+    let mut count: u64 = 0;
+    loop {
+        let (_, end) = word_bounds(in SEQ_LABELS, count);
+        if end == 0 {
+            break;
+        }
+        count = wrapping_add(count, 1);
+    }
+    if code == 0 {
+        out.push(UNKNOWN_LABEL);
+    } else if code <= count {
+        push_nth(in SEQ_LABELS, wrapping_sub(code, 1), inout out);
+    } else {
+        push_nth(in SEQ_PREFIXES, wrapping_sub(wrapping_sub(code, count), 1), inout out);
+    }
+}
 
 pub fn why_of(stage: u64, detail: u64) -> u64 {
     (stage << WHY_STAGE_SHIFT) | (detail & WHY_DETAIL_MASK)
@@ -102,7 +199,18 @@ pub fn push_why(why: u64, inout out: ChunkSeq[u8]) {
         out.extend(in "the graph layout".as_bytes());
     } else if stage == WHY_INST_DEST || stage == WHY_INST_LANE || stage == WHY_INST_ARM {
         out.extend(in "instruction ".as_bytes());
-        push_nth(in OP_NAMES, detail, inout out);
+        push_nth(in OP_NAMES, detail & SEQ_WHY_OP_MASK, inout out);
+        let label = (detail >> SEQ_WHY_LABEL_SHIFT) & SEQ_WHY_LABEL_MASK;
+        let receiver = (detail >> SEQ_WHY_RECEIVER_SHIFT) & SEQ_WHY_RECEIVER_MASK;
+        if label != 0 || receiver != 0 {
+            out.extend(in " (".as_bytes());
+            push_seq_label(label, inout out);
+            out.extend(in " of ".as_bytes());
+            push_decimal(inout out, (detail >> SEQ_WHY_COUNT_SHIFT) & SEQ_WHY_COUNT_MASK);
+            out.extend(in " on ".as_bytes());
+            push_nth(in SEQ_RECEIVERS, receiver, inout out);
+            out.push(CLOSE_PAREN);
+        }
         if stage == WHY_INST_DEST {
             out.extend(in ": its destination has no value".as_bytes());
         } else if stage == WHY_INST_LANE {
