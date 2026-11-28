@@ -3953,3 +3953,75 @@ fn vesper_array_elements_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Unit arms and enums whose payload struct has an enum field (#2873): an
+/// arm `Option::None => ()` builds the empty tuple, which is the unit value
+/// (bbr `ack_check`); an `Option[Spec]` whose `Spec` holds an `Option[u32]`
+/// is kept in memory and copied by words like any other payload (tcp's
+/// `Tcb.pending_rst: Option[RstSpec]`).
+const UNIT_AND_NESTED_ENUMS: &str = "
+copy struct Spec {
+    port: u16,
+    seq: u32,
+    ack: Option[u32]
+}
+fn spec_new(seq: u32, has: bool) -> Option[Spec] {
+    if has {
+        Option::Some(Spec { port: 7, seq: seq, ack: Option::Some(seq) })
+    } else {
+        Option::None
+    }
+}
+fn spec_seq(s: Option[Spec]) -> u64 {
+    match s {
+        Option::Some(x) => widen_u64(x.seq),
+        Option::None => 0,
+    }
+}
+fn spec_or(s: Option[Spec], d: Option[Spec]) -> Option[Spec] {
+    match s {
+        Option::Some(x) => Option::Some(x),
+        Option::None => d,
+    }
+}
+fn unit_arm(x: Option[u64]) -> u64 {
+    let mut n: u64 = 1;
+    match x {
+        Option::Some(v) => {
+            n = v;
+        },
+        Option::None => (),
+    }
+    n
+}
+fn main() -> u64 {
+    let a = wrapping_add(spec_seq(spec_new(5, true)), spec_seq(spec_new(1, false)));
+    let b = spec_seq(spec_or(spec_new(0, false), spec_new(9, true)));
+    wrapping_add(wrapping_add(a, b), wrapping_add(unit_arm(Option::Some(3)), unit_arm(Option::None)))
+}
+";
+
+#[test]
+fn vesper_unit_arms_and_nested_enums_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(UNIT_AND_NESTED_ENUMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("unit and nested enums", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "unit and nested enums: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() { 5 } else { 10 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
