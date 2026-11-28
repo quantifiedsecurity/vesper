@@ -224,6 +224,10 @@ const TY_CODE_F64: u64 = 7;
 // A `String`'s `reserve` (`str_op`'s `Reserve`): the saturated length
 // it needs, grown through the sequence runtime when past the capacity.
 const SEQ_STR_RESERVE: u64 = 40;
+// `ChunkSeq::with_capacity` (`seq_make`): a fresh sequence from the
+// sequence runtime, with room for the capacity's elements of the stride
+// that follows.
+const SEQ_WITH_CAPACITY: u64 = 41;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -3402,6 +3406,19 @@ impl Gen {
             extra.push(SEQ_NEW);
             return true;
         }
+        if n == 1 && label == self.ops.seq_with_capacity {
+            if kept != 0 || !self.body_seq_type(i.ty) {
+                return false;
+            }
+            let seq_ty = default_type(inout self.ctx.types, i.ty);
+            let stride = self.body_seq_stride(seq_ty);
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_WITH_CAPACITY);
+            extra.push(stride);
+            return true;
+        }
         let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let node = self.ctx.types.node(receiver);
         let k = self.ctx.world.k;
@@ -3602,6 +3619,21 @@ impl Gen {
     // A slice's element as `seq_load_elem` loads it: its stride
     // (`seq::elem_bytes`) and lane, for a one-word integer, `bool` or
     // `f64`; stride 0 for any other element.
+    // The element stride of sequence type `t` as `seq_op` takes it (its
+    // element's layout size): a one-word scalar's, or a struct's. 0 for
+    // any other element.
+    fn body_seq_stride(inout self, t: u32) -> u64 {
+        let (stride, lane) = self.body_elem(t);
+        if stride != 0 {
+            return stride;
+        }
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(t, 0));
+        if self.body_lane(elem) != LANE_PRODUCT {
+            return 0;
+        }
+        self.body_product_size(elem)
+    }
+
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
         let k = self.ctx.world.k;
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
@@ -4270,6 +4302,7 @@ impl Gen {
                     || pool.label == self.ops.seq_resize
                     || pool.label == self.ops.seq_extend
                     || pool.label == self.ops.seq_str_reserve
+                    || pool.label == self.ops.seq_with_capacity
                 {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
