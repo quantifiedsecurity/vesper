@@ -13,9 +13,10 @@
 // (`ir_place_expr`), any other is a temporary of the value already
 // computed (`ir_temp`). A handle is its struct's one word, copied first as
 // `expr` copies an aggregate; a slice is its view's data and length. A
-// nullable handle result is an `Option` of its struct in fresh storage.
-// C strings, pointers, wire structs, enums and validated results stay on
-// the walk.
+// nullable handle result is an `Option` of its struct in fresh storage,
+// and an `errno` import's scalar result the pair `(value, code)` of the
+// OS error code read after the call. Pointers, wire structs, enums,
+// variadic tails and validated results stay on the walk.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::types::{TyKind, default_type};
@@ -51,6 +52,13 @@ copy struct Field {
     ty: u32,
 }
 
+// The `(value, code)` pair of an `errno` import's result (`body_pair`).
+copy struct Pair {
+    size: u64,
+    first: Field,
+    second: Field,
+}
+
 // Two variants of an in-memory enum (`body_two_variants`).
 copy struct TwoVariants {
     size: u64,
@@ -82,6 +90,9 @@ const RESULT_SCALAR: u64 = 1;
 const RESULT_OPTION_HANDLE: u64 = 2;
 // A plan form's words: the form, then its scalar word.
 const FORM_WORDS: u64 = 2;
+// The OS error word after the result's (`body_call`): none, or how an
+// `errno` import reads the code after the call (`foreign_os_error`).
+const ERRNO_NONE: u64 = 0;
 
 // An argument's source in the plan: a temporary of the next operand, or a
 // whole local read at the call.
@@ -196,9 +207,11 @@ impl Gen {
     // (`CALL_DIRECT` or `CALL_INDIRECT`) and argument count, then per argument
     // its source (`SOURCE_TEMP`, or `SOURCE_LOCAL` and the local), the
     // kind its read coerces to and its form with its scalar word, then the
-    // result's form and its words, then the refusal words of a call taking
-    // a C string (`REFUSAL`) or `NO_REFUSAL`. False for a call the plan
-    // does not cover.
+    // result's form and its words, then the OS error word and, for an
+    // `errno` import, its pair's size and the offset and kind of the value
+    // and of the code, then the refusal words of a call taking a C string
+    // (`REFUSAL`) or `NO_REFUSAL`. False for a call the plan does not
+    // cover.
     fn body_foreign(
         inout self,
         in h: Header,
@@ -307,6 +320,20 @@ impl Gen {
             }
             ty = refusal.first_ty;
         }
+        // An `errno` import returns the pair `(value, code)`
+        // (`foreign_perform`): a scalar value, then the code as a `u32`.
+        let errno = self.foreign.word(row, add(at, FORM_WORDS));
+        let mut pair = Pair {
+            size: 0,
+            first: Field { offset: NONE64, ty: NONE32 },
+            second: Field { offset: NONE64, ty: NONE32 }
+        };
+        if errno != ERRNO_NONE {
+            pair = self.body_pair(ty);
+            if pair.size == 0 || result != RESULT_SCALAR {
+                return false;
+            }
+        }
         // The size of the `Ok` payload copied into the `Result` (0 for a
         // word stored whole).
         let mut ok_size: u64 = 0;
@@ -315,7 +342,7 @@ impl Gen {
             extra.push(0);
         } else if result == RESULT_SCALAR {
             let scalar = self.foreign.word(row, inc(at));
-            if refused && (scalar & SCALAR_BITS) != widen_u64(WORD_BITS) {
+            if refused && errno == ERRNO_NONE && (scalar & SCALAR_BITS) != widen_u64(WORD_BITS) {
                 return false;
             }
             extra.push(result);
@@ -327,6 +354,15 @@ impl Gen {
             ok_size = self.body_product_size(ty);
         } else {
             return false;
+        }
+        extra.push(errno);
+        if errno != ERRNO_NONE {
+            extra.push(pair.size);
+            extra.push(pair.first.offset);
+            extra.push(self.body_kind(pair.first.ty));
+            extra.push(pair.second.offset);
+            extra.push(self.body_kind(pair.second.ty));
+            ok_size = pair.size;
         }
         if refused {
             extra.push(REFUSAL);
@@ -547,6 +583,46 @@ impl Gen {
             }
         }
         self.layouts.reset(mark);
+        out
+    }
+
+    // The two fields of the pair type `t` (an `errno` import's
+    // `(value, code)`): a size of 0 for any other type.
+    fn body_pair(inout self, t: u32) -> Pair {
+        let mut out = Pair {
+            size: 0,
+            first: Field { offset: NONE64, ty: NONE32 },
+            second: Field { offset: NONE64, ty: NONE32 }
+        };
+        if t == NONE32 || self.body_lane(t) != LANE_PRODUCT {
+            return out;
+        }
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, t);
+        let lay = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d
+        );
+        if lay != NONE32 && self.layouts.node(lay).kind == L_PRODUCT {
+            let node = self.layouts.node(lay);
+            if node.n == 2 {
+                let a = self.layouts.lfield(widen_u64(node.a));
+                let b = self.layouts.lfield(inc(widen_u64(node.a)));
+                out.size = widen_u64(node.size);
+                out.first = Field { offset: wrapping_u64(widen_i64(a.offset)), ty: a.ty };
+                out.second = Field { offset: wrapping_u64(widen_i64(b.offset)), ty: b.ty };
+            }
+        }
+        self.layouts.reset(mark);
+        if out.size != 0
+            && (self.body_lane(out.first.ty) == LANE_PRODUCT
+                || self.body_lane(out.second.ty) == LANE_PRODUCT)
+        {
+            out.size = 0;
+        }
         out
     }
 

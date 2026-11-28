@@ -1987,8 +1987,8 @@ pub mod plan_probe {
     /// alone. `None` when
     /// no plan is installed or `effect` is no imported library's.
     ///
-    /// A plain call has the `direct` handler and no `errno`, variadic tail
-    /// or mapping, a direct one no `@vesper-std/cpu` code or runtime-shared
+    /// A plain call has the `direct` handler and no variadic tail or
+    /// mapping, a direct one no `@vesper-std/cpu` code or runtime-shared
     /// symbol (an indirect one's first parameter is the pointer's handle),
     /// its parameters are scalars, `bool`s, handles, slices or C strings
     /// (a call taking one is refused, `Err`, when a string holds a NUL
@@ -2000,7 +2000,10 @@ pub mod plan_probe {
     /// scalar, the element's bytes for a slice, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,
     /// [`BODY_RESULT_SCALAR`] and its scalar word, or
-    /// [`BODY_RESULT_OPTION_HANDLE`] and 0.
+    /// [`BODY_RESULT_OPTION_HANDLE`] and 0, then how the call reads the
+    /// OS error code (`errno` imports, a `(value, code)` pair):
+    /// [`BODY_ERRNO_NONE`], [`BODY_ERRNO_LOCATION`], [`BODY_ERRNO_ERROR`]
+    /// or [`BODY_ERRNO_LAST_ERROR`] (`os_error_symbol` of `target`).
     pub fn body_call(effect: &str, op: &str, target: &str) -> Option<(String, Vec<u64>)> {
         let installed = PLAN.with(|p| p.borrow().is_some());
         if !installed {
@@ -2043,8 +2046,18 @@ pub mod plan_probe {
             }
             _ => return Some((symbol, vec![BODY_CALL_OTHER])),
         }
+        let errno = if function.reads_errno() {
+            match super::os_error_symbol(&target.parse::<target_lexicon::Triple>().ok()?) {
+                Ok((super::ERRNO_LOCATION_SYMBOL, _)) => BODY_ERRNO_LOCATION,
+                Ok((super::ERROR_SYMBOL, _)) => BODY_ERRNO_ERROR,
+                Ok(_) => BODY_ERRNO_LAST_ERROR,
+                Err(_) => return Some((symbol, vec![BODY_CALL_OTHER])),
+            }
+        } else {
+            BODY_ERRNO_NONE
+        };
+        words.push(errno);
         let plain = plan.handler == Handler::Direct
-            && !function.reads_errno()
             && function.variadic_from().is_none()
             && function.mapping_length().is_none()
             && (function.is_indirect()
@@ -2064,6 +2077,12 @@ pub mod plan_probe {
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+    /// [`body_call`]'s OS error words: none, or the code read after the
+    /// call through `__errno_location`, `__error` or `GetLastError`.
+    pub const BODY_ERRNO_NONE: u64 = 0;
+    pub const BODY_ERRNO_LOCATION: u64 = 1;
+    pub const BODY_ERRNO_ERROR: u64 = 2;
+    pub const BODY_ERRNO_LAST_ERROR: u64 = 3;
     /// The bit of a scalar word above its width: whether it is signed.
     const SIGNED_SHIFT: u32 = 8;
 
