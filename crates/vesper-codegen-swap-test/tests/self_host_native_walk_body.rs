@@ -4150,4 +4150,104 @@ fn vesper_bodies_of_the_std_driver_match() {
 }
 
 /// The std driver's bodies emitted from Vesper, both settings (of 368).
-const MIN_STD_DRIVER_BODIES: u64 = 174;
+const MIN_STD_DRIVER_BODIES: u64 = 198;
+
+/// Match arms of integer, `Bool` and wide literals whose arm `Bind`s bind
+/// nothing (#2830), the shapes of the std driver's `errno_kind`,
+/// `open_flags` and `stat_word`.
+const LITERAL_ARMS: &str = "
+const OS: u64 = 1;
+const O_WRONLY: i32 = 1;
+const O_CREAT: i32 = 64;
+const O_EXCL: i32 = 128;
+const O_APPEND: i32 = 1024;
+const O_CLOEXEC: i32 = 524288;
+struct Pair {
+    a: u64,
+    b: u64,
+}
+fn errno_kind(e: u32) -> u32 {
+    if OS == 3 {
+        return match e {
+            2 => 1,
+            5 => 2,
+            _ => 13,
+        };
+    }
+    match e {
+        2 => 3,
+        13 => 4,
+        _ => 9,
+    }
+}
+fn open_flags(mode: u32) -> i32 {
+    let f = match mode {
+        0 => 0,
+        1 => O_WRONLY | O_CREAT,
+        2 => O_WRONLY | O_CREAT | O_EXCL,
+        _ => O_WRONLY | O_APPEND | O_CREAT,
+    };
+    f | O_CLOEXEC
+}
+fn pair_word(in p: Pair, i: u64) -> u64 {
+    match i {
+        0 => p.a,
+        1 => p.b,
+        _ => 0,
+    }
+}
+fn byte_class(b: u8) -> i64 {
+    match b {
+        95 => 1,
+        48 => 2,
+        _ => 0,
+    }
+}
+fn flag_word(c: bool) -> i64 {
+    match c {
+        true => 5,
+        false => 7,
+    }
+}
+fn wide_class(x: i128) -> i64 {
+    match x {
+        0 => 1,
+        7 => 2,
+        _ => 3,
+    }
+}
+fn main() -> i64 {
+    let p = Pair { a: 3, b: 4 };
+    let k: u32 = errno_kind(2) ^ errno_kind(13) ^ errno_kind(40);
+    let f: i32 = open_flags(0) ^ open_flags(2) ^ open_flags(9);
+    let w: u64 = pair_word(in p, 1) ^ pair_word(in p, 5);
+    let c: i64 = byte_class(95) ^ byte_class(1) ^ flag_word(true) ^ wide_class(widen_i128(7));
+    widen_i64(k) ^ widen_i64(f) ^ wrapping_i64(w) ^ c
+}
+";
+
+#[test]
+fn vesper_literal_match_arms_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LITERAL_ARMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("literal_arms", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "literal_arms: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // 50 with the literal arm binds, 24 without them (#2830).
+        let min_emitted = if cross() { 24 } else { 48 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} literal-arm functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
