@@ -1,0 +1,776 @@
+// Result ranges across calls (src/check/call_facts.rs, SH3 lane 6,
+// #1245): the inclusive bounds of the values a function can return, used
+// at its call sites as the bounds of the call expression (opfacts.ves
+// `integer_bounds`: divisors, shift amounts and the ranges of `let`
+// bindings).
+//
+// A summary is modular: it depends only on the callee's own body (and on
+// the summaries of the functions that body calls), never on a call site's
+// arguments. Each value a body can produce (its tail, the arms of `if` and
+// `match`, and every `return`) must be bounded: a constant, a `const`, a
+// parameter or immutable `let` (by its kind, or by a constant comparison
+// that guards the branch), `x & m`, `x % m`, `x / m` (nonnegative), a
+// widening or narrowing conversion, or a call with a summary of its own.
+// Anything else gives no summary. Recursion gives no fact: a function
+// whose summary is being computed has none.
+//
+// The Rust checker memoizes summaries as call sites ask for them; this
+// pass computes every function's summary once, in name order, before the
+// first walk (`all_ranges`).
+
+use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::world::{constructor};
+use self::exprs::{Ck, Ex, fn_index};
+use self::methods::{conversion_of};
+use self::opfacts::{
+    B, V, arg_at, arm_at, bounds, children, kind_max, kind_min, kind_of_sym, is_u128, no_bounds,
+    place_root, spells, stmt_at, v_div, v_le, v_lt, v_max, v_min, v_of_literal, v_pred, v_small,
+    v_succ, v_zero, v_eq, valid_ty, wrapping_op
+};
+
+// Keep equal to exprs.ves.
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const LOW_WORD_MASK: u64 = 4294967295;
+// Expression kinds (keep equal to exprs.ves).
+const E_INT: u8 = 1;
+const E_NAME: u8 = 5;
+const E_BLOCK: u8 = 8;
+const E_CALL: u8 = 9;
+const E_FIELD: u8 = 10;
+const E_BINARY: u8 = 12;
+const E_IF: u8 = 13;
+const E_MATCH: u8 = 14;
+const E_RETURN: u8 = 15;
+const E_ASSIGN: u8 = 16;
+const E_FOR: u8 = 17;
+const E_BREAK: u8 = 20;
+const E_CONTINUE: u8 = 21;
+const E_HANDLE: u8 = 22;
+const E_CLOSURE: u8 = 24;
+const E_ARRAY_WRITE: u8 = 25;
+// Binary operator codes (keep equal to exprs.ves).
+const B_DIV: u32 = 4;
+const B_REM: u32 = 5;
+const B_EQ: u32 = 6;
+const B_NE: u32 = 7;
+const B_LT: u32 = 8;
+const B_LE: u32 = 9;
+const B_GT: u32 = 10;
+const B_GE: u32 = 11;
+const B_BIT_AND: u32 = 14;
+// Pattern kinds (keep equal to patterns.ves).
+const P_BIND: u8 = 1;
+const P_TUPLE: u8 = 5;
+const P_CTOR: u8 = 6;
+// Argument passing (keep equal to exprs.ves).
+const P_INOUT: u8 = 1;
+// Conversion families (keep equal to methods.ves).
+const CONV_NONE: u8 = 0;
+const CONV_WIDEN: u8 = 1;
+const CONV_NARROW: u8 = 2;
+// The rotation intrinsics (`numeric::ROTATE_INTRINSICS`).
+const ROTATE_LEFT: Str = "rotate_left";
+const ROTATE_RIGHT: Str = "rotate_right";
+
+// `Value`: what an expression produces when it completes normally.
+const VAL_NEVER: u8 = 0;
+const VAL_RANGE: u8 = 1;
+const VAL_UNKNOWN: u8 = 2;
+
+// The states of a function's summary (`ResultRanges`): not asked, being
+// computed (recursion), computed without bounds, computed with bounds.
+const RANGE_UNSEEN: u8 = 0;
+const RANGE_PENDING: u8 = 1;
+const RANGE_NONE: u8 = 2;
+const RANGE_SOME: u8 = 3;
+
+// A function's summary, by its `fns` index.
+pub copy struct CallRange {
+    state: u8,
+    lo: V,
+    hi: V,
+}
+
+copy struct Val {
+    tag: u8,
+    lo: V,
+    hi: V,
+}
+
+// A name in a summary's scope: `has` when it is bounded. An empty range
+// (`hi < lo`) is a branch no value reaches.
+copy struct Sc {
+    name: u32,
+    has: bool,
+    lo: V,
+    hi: V,
+}
+
+// The summaries, and each function's body (by `fns` index, NONE32 for
+// none).
+struct Sm {
+    memo: ChunkSeq[CallRange],
+    bodies: ChunkSeq[u32],
+}
+
+fn never() -> Val {
+    Val { tag: VAL_NEVER, lo: v_zero(), hi: v_zero() }
+}
+
+fn unknown() -> Val {
+    Val { tag: VAL_UNKNOWN, lo: v_zero(), hi: v_zero() }
+}
+
+fn range(lo: V, hi: V) -> Val {
+    Val { tag: VAL_RANGE, lo: lo, hi: hi }
+}
+
+fn unseen() -> CallRange {
+    CallRange { state: RANGE_UNSEEN, lo: v_zero(), hi: v_zero() }
+}
+
+fn join(a: Val, b: Val) -> Val {
+    if a.tag == VAL_NEVER {
+        return b;
+    }
+    if b.tag == VAL_NEVER {
+        return a;
+    }
+    if a.tag == VAL_RANGE && b.tag == VAL_RANGE {
+        return range(v_min(a.lo, b.lo), v_max(a.hi, b.hi));
+    }
+    unknown()
+}
+
+fn val_bounds(v: Val) -> B {
+    if v.tag == VAL_RANGE {
+        bounds(v.lo, v.hi)
+    } else {
+        no_bounds()
+    }
+}
+
+// `kind_bounds`: the bounds of an integer type other than `u128` (whose
+// values pass the exact `i128` domain); a literal's type has none.
+fn kind_bounds(in ck: Ck, ty: u32) -> B {
+    if !valid_ty(in ck, ty) {
+        return no_bounds();
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return no_bounds();
+    }
+    let k = kind_of_sym(in ck, node.name);
+    if k.bits == 0 || is_u128(k) {
+        return no_bounds();
+    }
+    bounds(kind_min(k), kind_max(k))
+}
+
+fn clamp(v: Val, b: B) -> Val {
+    if v.tag != VAL_RANGE || !b.has {
+        return v;
+    }
+    let lo = v_max(v.lo, b.lo);
+    let hi = v_min(v.hi, b.hi);
+    if v_le(lo, hi) { range(lo, hi) } else { never() }
+}
+
+fn find(in scope: ChunkSeq[Sc], name: u32) -> u64 {
+    let mut i = scope.len();
+    for step in 0..scope.len() {
+        i = wrapping_sub(i, 1);
+        match scope.try_get(i) {
+            Option::Some(s) => {
+                if s.name == name {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+fn push_name(inout scope: ChunkSeq[Sc], name: u32, b: B) {
+    scope.push(Sc { name: name, has: b.has, lo: b.lo, hi: b.hi });
+}
+
+fn pattern_names(in ck: Ck, pat: u32, inout out: ChunkSeq[u32]) {
+    if pat == NONE32 {
+        return;
+    }
+    let p = ck.pats.pat(pat);
+    if p.kind == P_BIND {
+        match ck.pat_extras.try_get(w(pat)) {
+            Option::Some(x) => out.push(x.name),
+            Option::None => {},
+        }
+    } else if p.kind == P_TUPLE || p.kind == P_CTOR {
+        for i in 0..w(p.kid_count) {
+            pattern_names(in ck, ck.pats.kid(add(w(p.kid_start), i)), inout out);
+        }
+    }
+}
+
+fn contains(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// `World::constructor` of a name row (exprs.ves `ctor_of`).
+fn is_constructor(in ck: Ck, callee: Ex) -> bool {
+    if callee.y == NONE32 {
+        return false;
+    }
+    let qualifier = if callee.y == 0 {
+        NONE32
+    } else {
+        wrapping_sub(callee.y, 1)
+    };
+    constructor(in ck.ctx.world, qualifier, callee.z) != NONE64
+}
+
+// The `fns` index of the user function a call of the name row `callee`
+// resolves to (`call_range`'s `Some`), or NONE32: a constructor, a wrapping
+// intrinsic and a name no function has resolve otherwise.
+fn user_function(in ck: Ck, callee: Ex) -> u32 {
+    if is_constructor(in ck, callee) || wrapping_op(in ck, callee.x) != 0 {
+        return NONE32;
+    }
+    fn_index(in ck, callee.x)
+}
+
+// `call_range` at a call site whose callee `callee` is not a local
+// binding: the user function's result range, if it has one.
+pub fn call_bounds(in ck: Ck, callee: Ex) -> B {
+    let f = user_function(in ck, callee);
+    if f == NONE32 {
+        return no_bounds();
+    }
+    match ck.facts.ranges.try_get(w(f)) {
+        Option::Some(r) => {
+            if r.state == RANGE_SOME {
+                bounds(r.lo, r.hi)
+            } else {
+                no_bounds()
+            }
+        },
+        Option::None => no_bounds(),
+    }
+}
+
+// Every function's summary, by `fns` index.
+pub fn all_ranges(in ck: Ck) -> ChunkSeq[CallRange] {
+    let mut sm = Sm { memo: ChunkSeq::new[CallRange](), bodies: ChunkSeq::new[u32]() };
+    for i in 0..ck.fns.len() {
+        sm.memo.push(unseen());
+        sm.bodies.push(NONE32);
+    }
+    for i in 0..ck.facts.body_names.len() {
+        let f = fn_index(in ck, u32_at(in ck.facts.body_names, i));
+        if f != NONE32 {
+            let _ok = sm.bodies.try_set(w(f), u32_at(in ck.facts.body_ids, i));
+        }
+    }
+    for i in 0..ck.facts.body_names.len() {
+        let f = fn_index(in ck, u32_at(in ck.facts.body_names, i));
+        if f != NONE32 {
+            let _r = callee_range(in ck, inout sm, f);
+        }
+    }
+    let mut out = ChunkSeq::new[CallRange]();
+    swap(inout out, inout sm.memo);
+    out
+}
+
+fn set_memo(inout sm: Sm, f: u32, r: CallRange) {
+    let _ok = sm.memo.try_set(w(f), r);
+}
+
+// `callee_range`: the inclusive bounds of every value function `f` can
+// return, if its body bounds them.
+fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
+    match sm.memo.try_get(w(f)) {
+        Option::Some(r) => {
+            if r.state == RANGE_SOME {
+                return bounds(r.lo, r.hi);
+            }
+            if r.state != RANGE_UNSEEN {
+                return no_bounds();
+            }
+        },
+        Option::None => return no_bounds(),
+    }
+    let sig = ck.fsig(f);
+    let result = kind_bounds(in ck, sig.result);
+    if !result.has {
+        return no_bounds();
+    }
+    let body = u32_at(in sm.bodies, w(f));
+    if body == NONE32 || sig.generic_count != 0 {
+        return no_bounds();
+    }
+    set_memo(inout sm, f, CallRange { state: RANGE_PENDING, lo: v_zero(), hi: v_zero() });
+    let mut written = ChunkSeq::new[u32]();
+    written_names(in ck, body, inout written);
+    let mut scope = ChunkSeq::new[Sc]();
+    for j in 0..w(sig.param_count) {
+        match ck.params.try_get(add(w(sig.param_start), j)) {
+            Option::Some(p) => push_name(inout scope, p.name, kind_bounds(in ck, p.ty)),
+            Option::None => {},
+        }
+    }
+    let mut value = value_of(in ck, inout sm, in written, inout scope, body);
+    // Every `return` contributes its value; a bare `return` or one whose
+    // value is unbounded gives no summary. Its value is taken with only
+    // the parameters in scope, and only names no pattern of the body
+    // rebinds keep their bounds there.
+    let mut bound = ChunkSeq::new[u32]();
+    let mut returns = ChunkSeq::new[u32]();
+    collect_returns(in ck, body, inout bound, inout returns);
+    for i in 0..bound.len() {
+        push_name(inout scope, u32_at(in bound, i), no_bounds());
+    }
+    for i in 0..returns.len() {
+        let r = u32_at(in returns, i);
+        let v = if r == NONE32 {
+            unknown()
+        } else {
+            value_of(in ck, inout sm, in written, inout scope, r)
+        };
+        value = join(value, v);
+    }
+    let out = val_bounds(clamp(value, result));
+    if out.has {
+        set_memo(inout sm, f, CallRange { state: RANGE_SOME, lo: out.lo, hi: out.hi });
+    } else {
+        set_memo(inout sm, f, CallRange { state: RANGE_NONE, lo: v_zero(), hi: v_zero() });
+    }
+    out
+}
+
+// The `return`s of a body (NONE32 for a bare one) and the names its
+// patterns bind (`let`, `match` arms, `for`, closure parameters, handler
+// state and clauses).
+fn collect_returns(in ck: Ck, id: u32, inout bound: ChunkSeq[u32], inout returns: ChunkSeq[u32]) {
+    if id == NONE32 {
+        return;
+    }
+    let e = ck.ex(id);
+    if e.kind == E_RETURN {
+        returns.push(if e.y != 0 { e.x } else { NONE32 });
+    } else if e.kind == E_BLOCK {
+        for i in 0..w(e.n) {
+            let s = stmt_at(in ck, add(w(e.a), i));
+            if s.is_let {
+                pattern_names(in ck, s.pat, inout bound);
+            }
+        }
+    } else if e.kind == E_MATCH {
+        for i in 0..w(e.n) {
+            pattern_names(in ck, arm_at(in ck, e, i).pat, inout bound);
+        }
+    } else if e.kind == E_FOR {
+        pattern_names(in ck, e.y, inout bound);
+    } else if e.kind == E_CLOSURE {
+        let sig = ck.fsig(e.a);
+        for j in 0..w(sig.param_count) {
+            match ck.params.try_get(add(w(sig.param_start), j)) {
+                Option::Some(p) => bound.push(p.name),
+                Option::None => {},
+            }
+        }
+    } else if e.kind == E_HANDLE {
+        if e.z != NONE32 {
+            pattern_names(in ck, n32(e.mag & LOW_WORD_MASK), inout bound);
+        }
+        for ci in 0..w(e.n) {
+            match ck.clauses.try_get(add(w(e.a), ci)) {
+                Option::Some(cl) => {
+                    for j in 0..w(cl.pat_count) {
+                        pattern_names(
+                            in ck,
+                            u32_at(in ck.clause_pats, add(w(cl.pat_start), j)),
+                            inout bound
+                        );
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, e, inout kids);
+    for i in 0..kids.len() {
+        collect_returns(in ck, u32_at(in kids, i), inout bound, inout returns);
+    }
+}
+
+// Whether a call of the name row `callee` takes its argument `i` by value:
+// a user function's non-`inout` parameter, a constructor field and the
+// integer conversions, wrapping and rotation builtins.
+fn by_value(in ck: Ck, callee: Ex, i: u64) -> bool {
+    let f = fn_index(in ck, callee.x);
+    if f != NONE32 {
+        let sig = ck.fsig(f);
+        if i >= w(sig.param_count) {
+            return false;
+        }
+        return match ck.params.try_get(add(w(sig.param_start), i)) {
+            Option::Some(p) => p.pass != P_INOUT,
+            Option::None => false,
+        };
+    }
+    is_constructor(in ck, callee)
+        || conversion_of(in ck, callee.x).family != CONV_NONE
+        || wrapping_op(in ck, callee.x) != 0
+        || spells(in ck, callee.x, ROTATE_LEFT)
+        || spells(in ck, callee.x, ROTATE_RIGHT)
+}
+
+// `written_names`: names assigned anywhere in the body (closures included)
+// or that a call may write: an argument it lends `inout` or passes to a
+// callee not known to take it by value, and a method receiver.
+fn written_names(in ck: Ck, id: u32, inout out: ChunkSeq[u32]) {
+    if id == NONE32 {
+        return;
+    }
+    let e = ck.ex(id);
+    if e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE {
+        let root = place_root(in ck, e.x);
+        if root != NONE32 {
+            out.push(root);
+        }
+    } else if e.kind == E_CALL {
+        let callee = ck.ex(e.x);
+        for i in 0..w(e.n) {
+            let a = arg_at(in ck, e, i);
+            if a.pass == P_INOUT || callee.kind != E_NAME || !by_value(in ck, callee, i) {
+                let root = place_root(in ck, a.expr);
+                if root != NONE32 {
+                    out.push(root);
+                }
+            }
+        }
+        if callee.kind == E_FIELD {
+            let root = place_root(in ck, callee.x);
+            if root != NONE32 {
+                out.push(root);
+            }
+        }
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    children(in ck, e, inout kids);
+    for i in 0..kids.len() {
+        written_names(in ck, u32_at(in kids, i), inout out);
+    }
+}
+
+// `Summary::value`.
+fn value_of(
+    in ck: Ck,
+    inout sm: Sm,
+    in written: ChunkSeq[u32],
+    inout scope: ChunkSeq[Sc],
+    id: u32
+) -> Val {
+    if id == NONE32 {
+        return unknown();
+    }
+    let e = ck.ex(id);
+    if e.kind == E_INT {
+        let v = v_of_literal(e.neg, e.mag, e.hi);
+        return range(v, v);
+    }
+    if e.kind == E_NAME {
+        return match scope.try_get(find(in scope, e.x)) {
+            Option::Some(s) => {
+                if !s.has {
+                    unknown()
+                } else if v_lt(s.hi, s.lo) {
+                    never()
+                } else {
+                    range(s.lo, s.hi)
+                }
+            },
+            Option::None => unknown(),
+        };
+    }
+    if e.kind == E_RETURN || e.kind == E_BREAK || e.kind == E_CONTINUE {
+        return never();
+    }
+    if e.kind == E_BLOCK {
+        let mark = scope.len();
+        let v = block_value(in ck, inout sm, in written, inout scope, e);
+        scope.truncate(mark);
+        return v;
+    }
+    if e.kind == E_IF && e.z != NONE32 {
+        let mark = scope.len();
+        refine(in ck, inout sm, in written, inout scope, e.x, true);
+        let yes = value_of(in ck, inout sm, in written, inout scope, e.y);
+        scope.truncate(mark);
+        refine(in ck, inout sm, in written, inout scope, e.x, false);
+        let no = value_of(in ck, inout sm, in written, inout scope, e.z);
+        scope.truncate(mark);
+        return join(yes, no);
+    }
+    if e.kind == E_MATCH && e.n != 0 {
+        if value_of(in ck, inout sm, in written, inout scope, e.x).tag == VAL_NEVER {
+            return never();
+        }
+        let mut acc = never();
+        for i in 0..w(e.n) {
+            let arm = arm_at(in ck, e, i);
+            let mark = scope.len();
+            let mut names = ChunkSeq::new[u32]();
+            pattern_names(in ck, arm.pat, inout names);
+            for j in 0..names.len() {
+                push_name(inout scope, u32_at(in names, j), no_bounds());
+            }
+            let v = value_of(in ck, inout sm, in written, inout scope, arm.body);
+            scope.truncate(mark);
+            acc = join(acc, v);
+        }
+        return acc;
+    }
+    if e.kind == E_BINARY && e.y == B_BIT_AND {
+        let x = val_bounds(value_of(in ck, inout sm, in written, inout scope, e.x));
+        let y = val_bounds(value_of(in ck, inout sm, in written, inout scope, e.z));
+        let mx = x.has && !x.lo.neg;
+        let my = y.has && !y.lo.neg;
+        return if mx && my {
+            range(v_zero(), v_min(x.hi, y.hi))
+        } else if mx {
+            range(v_zero(), x.hi)
+        } else if my {
+            range(v_zero(), y.hi)
+        } else {
+            unknown()
+        };
+    }
+    if e.kind == E_BINARY && (e.y == B_REM || e.y == B_DIV) {
+        let x = val_bounds(value_of(in ck, inout sm, in written, inout scope, e.x));
+        let y = val_bounds(value_of(in ck, inout sm, in written, inout scope, e.z));
+        if !x.has || !y.has || x.lo.neg || !v_lt(v_zero(), y.lo) {
+            return unknown();
+        }
+        if e.y == B_REM {
+            return range(v_zero(), v_min(x.hi, v_pred(y.hi)));
+        }
+        // Nonnegative operands only, so the quotient cannot overflow and
+        // its bounds are the corner quotients.
+        if x.lo.big || x.hi.big || y.lo.big || y.hi.big {
+            return unknown();
+        }
+        return range(v_div(x.lo, y.hi), v_div(x.hi, y.lo));
+    }
+    if e.kind == E_CALL {
+        return call_value(in ck, inout sm, in written, inout scope, e);
+    }
+    unknown()
+}
+
+fn block_value(
+    in ck: Ck,
+    inout sm: Sm,
+    in written: ChunkSeq[u32],
+    inout scope: ChunkSeq[Sc],
+    e: Ex
+) -> Val {
+    for i in 0..w(e.n) {
+        let s = stmt_at(in ck, add(w(e.a), i));
+        let v = value_of(in ck, inout sm, in written, inout scope, s.value);
+        if v.tag == VAL_NEVER {
+            return never();
+        }
+        if s.is_let {
+            let declared = kind_bounds(in ck, s.ty);
+            let simple = s.pat != NONE32 && ck.pats.pat(s.pat).kind == P_BIND;
+            let mut b = declared;
+            if simple && !s.mutable {
+                let c = val_bounds(clamp(v, declared));
+                if c.has {
+                    b = c;
+                }
+            }
+            let mut names = ChunkSeq::new[u32]();
+            pattern_names(in ck, s.pat, inout names);
+            for j in 0..names.len() {
+                push_name(inout scope, u32_at(in names, j), if simple { b } else { no_bounds() });
+            }
+        }
+    }
+    if e.x == NONE32 {
+        return unknown();
+    }
+    value_of(in ck, inout sm, in written, inout scope, e.x)
+}
+
+fn call_value(
+    in ck: Ck,
+    inout sm: Sm,
+    in written: ChunkSeq[u32],
+    inout scope: ChunkSeq[Sc],
+    e: Ex
+) -> Val {
+    let callee = ck.ex(e.x);
+    if callee.kind != E_NAME || find(in scope, callee.x) != NONE64 {
+        return unknown();
+    }
+    let f = user_function(in ck, callee);
+    if f != NONE32 {
+        let r = callee_range(in ck, inout sm, f);
+        return if r.has { range(r.lo, r.hi) } else { unknown() };
+    }
+    let conv = conversion_of(in ck, callee.x);
+    if (conv.family != CONV_WIDEN && conv.family != CONV_NARROW) || e.n != 1 {
+        return unknown();
+    }
+    let to = kind_of_sym(in ck, conv.to);
+    if to.bits == 0 || is_u128(to) {
+        return unknown();
+    }
+    let lo = kind_min(to);
+    let hi = kind_max(to);
+    // A widening keeps its operand. A narrowing keeps it only when it
+    // cannot fail: a handler that resumes the failure supplies some other
+    // value of the target kind.
+    let v = value_of(in ck, inout sm, in written, inout scope, arg_at(in ck, e, 0).expr);
+    if v.tag == VAL_RANGE && v_le(lo, v.lo) && v_le(v.hi, hi) {
+        return v;
+    }
+    if v.tag == VAL_NEVER {
+        return never();
+    }
+    range(lo, hi)
+}
+
+// The exact value of `id` with nothing in scope, if it has one.
+fn constant(in ck: Ck, inout sm: Sm, in written: ChunkSeq[u32], id: u32) -> Val {
+    let mut empty = ChunkSeq::new[Sc]();
+    let v = value_of(in ck, inout sm, in written, inout empty, id);
+    if v.tag == VAL_RANGE && v_eq(v.lo, v.hi) {
+        v
+    } else {
+        unknown()
+    }
+}
+
+fn flip(op: u32) -> u32 {
+    if op == B_LT {
+        B_GT
+    } else if op == B_LE {
+        B_GE
+    } else if op == B_GT {
+        B_LT
+    } else if op == B_GE {
+        B_LE
+    } else {
+        op
+    }
+}
+
+// The comparison that holds when `op` does not, or 0.
+fn negate(op: u32) -> u32 {
+    if op == B_LT {
+        B_GE
+    } else if op == B_LE {
+        B_GT
+    } else if op == B_GT {
+        B_LE
+    } else if op == B_GE {
+        B_LT
+    } else if op == B_EQ {
+        B_NE
+    } else if op == B_NE {
+        B_EQ
+    } else {
+        0
+    }
+}
+
+// `Summary::refine`: pushes the bounds of the name `condition` compares
+// with a constant, where `condition` is `truth`, unless some write may
+// change the name.
+fn refine(
+    in ck: Ck,
+    inout sm: Sm,
+    in written: ChunkSeq[u32],
+    inout scope: ChunkSeq[Sc],
+    condition: u32,
+    truth: bool
+) {
+    let c = ck.ex(condition);
+    if c.kind != E_BINARY {
+        return;
+    }
+    let a = ck.ex(c.x);
+    let b = ck.ex(c.z);
+    let mut name = NONE32;
+    let mut op = c.y;
+    let mut k = unknown();
+    if a.kind == E_NAME {
+        k = constant(in ck, inout sm, in written, c.z);
+        if k.tag == VAL_RANGE {
+            name = a.x;
+        }
+    }
+    if name == NONE32 && b.kind == E_NAME {
+        k = constant(in ck, inout sm, in written, c.x);
+        if k.tag == VAL_RANGE {
+            name = b.x;
+            op = flip(op);
+        }
+    }
+    if name == NONE32 || contains(in written, name) {
+        return;
+    }
+    let s = match scope.try_get(find(in scope, name)) {
+        Option::Some(s) => s,
+        Option::None => return,
+    };
+    if !s.has {
+        return;
+    }
+    if !truth {
+        op = negate(op);
+    }
+    let n = k.lo;
+    let mut lo = s.lo;
+    let mut hi = s.hi;
+    if op == B_LT {
+        hi = v_min(hi, v_pred(n));
+    } else if op == B_LE {
+        hi = v_min(hi, n);
+    } else if op == B_GT {
+        lo = v_max(lo, v_succ(n));
+    } else if op == B_GE {
+        lo = v_max(lo, n);
+    } else if op == B_EQ {
+        lo = v_max(lo, n);
+        hi = v_min(hi, n);
+    } else if op == B_NE {
+        if v_eq(lo, n) {
+            lo = v_succ(lo);
+        }
+        if v_eq(hi, n) {
+            hi = v_pred(hi);
+        }
+    } else {
+        return;
+    }
+    // An empty range is a dead branch: its value never reaches the join.
+    if v_lt(hi, lo) {
+        lo = v_small(false, 1);
+        hi = v_zero();
+    }
+    push_name(inout scope, name, bounds(lo, hi));
+}
