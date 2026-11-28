@@ -1,0 +1,656 @@
+// `kernel::prepare` of vesper_ebpf (#2833): what a loader does before
+// `BPF_PROG_LOAD`, against the running kernel's BTF
+// (/sys/kernel/btf/vmlinux). Each CO-RE relocation's target value comes
+// from @vesper/ebpf's matcher (module core.ves) and is patched into its
+// instruction; then each kfunc call's immediate becomes the BTF id of the
+// `FUNC` it names.
+//
+// A relocation whose root type has no candidate in vmlinux is resolved
+// against the kernel modules' split BTF in Rust. While the host has module
+// BTF, such a program is `declined` and loads through the Rust hook.
+
+use @vesper/ebpf::btf::{BtfKind, name_span, parse_btf};
+use @vesper/ebpf::core::{
+    CoreReloc, combine, filter_candidates, local_value, patch_insn, tf, tkind, values_over
+};
+use @vesper/ebpf::insn::{BpfClass, PseudoCall, RawInsn};
+use @vesper/ebpf-check::btf::{BtfTable, btf_error, btf_table, core_relocations};
+use @vesper/ebpf-check::prog::{Prog, word};
+use @vesper/ebpf-check::text::{put, put_bytes, put_u64, byte_at};
+use @vesper-std/fs::{IoError, error_text, read_path};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_start, entry_end, list_dir_path};
+
+// What `prepare` did.
+pub const PREPARED: u64 = 0;
+pub const PREPARE_INVALID: u64 = 1;
+pub const PREPARE_DECLINED: u64 = 2;
+
+const VMLINUX_PATH: Str = "/sys/kernel/btf/vmlinux";
+const HOST_BTF_DIR: Str = "/sys/kernel/btf";
+const VMLINUX_NAME: Str = "vmlinux";
+
+// Words of a local type tree node, a struct member and an enumerator
+// (`parse_ext`'s tree and core.ves's encoding alike).
+const NODE_WORDS: u64 = 6;
+const ENUMERATOR_WORDS: u64 = 3;
+// Local type tree tags (core.ves `LocalTag`).
+const TAG_INT: u64 = 1;
+const TAG_PTR: u64 = 2;
+const TAG_ARRAY: u64 = 3;
+const TAG_STRUCT: u64 = 4;
+const TAG_ENUM: u64 = 5;
+// Node words: tag, name, (name length in the encoding), size, flag, count.
+const NODE_NAME: u64 = 1;
+const NODE_NAME_LEN: u64 = 2;
+const NODE_SIZE: u64 = 3;
+const NODE_FLAG: u64 = 4;
+const NODE_COUNT: u64 = 5;
+// Member words: name, (name length), byte offset, has bitfield, bit
+// offset, bits.
+const MEMBER_OFFSET: u64 = 2;
+const MEMBER_HAS_BITFIELD: u64 = 3;
+const MEMBER_BIT_OFFSET: u64 = 4;
+const MEMBER_BITS: u64 = 5;
+// Enumerator words: name, (name length), value.
+const ENUMERATOR_VALUE: u64 = 2;
+// Words before a relocation's access path, and before its tree.
+const RELO_SLOT: u64 = 0;
+const RELO_KIND: u64 = 1;
+const RELO_ACCESS_LEN: u64 = 2;
+const RELO_ACCESS: u64 = 3;
+// core.ves's `local_id` for a relocation without one.
+const NO_LOCAL_ID: u64 = 18446744073709551615;
+
+// core.ves result codes (`port::result`).
+const CORE_OK: u64 = 0;
+const CORE_EMPTY_ACCESS: u64 = 1;
+const CORE_MEMBER: u64 = 2;
+const CORE_ACCESS: u64 = 3;
+const CORE_BITFIELD: u64 = 4;
+const CORE_NOT_ENUM: u64 = 5;
+const CORE_ENUMERATOR: u64 = 6;
+const CORE_NEEDS_LOCAL_ID: u64 = 7;
+const CORE_NO_MATCH: u64 = 8;
+// `values_over` and `patch_insn` result words: the status first, then
+// (failed values) the core.ves code and its detail, or (patch) the new
+// immediate or offset and the next slot's immediate, the detail or the
+// value found.
+const RESULT_STATUS: u64 = 0;
+const VALUES_CODE: u64 = 1;
+const VALUES_DETAIL: u64 = 2;
+const PATCH_VALUE: u64 = 1;
+const PATCH_NEXT_IMM: u64 = 2;
+// `parse_btf`'s first word: 1 when it refused the blob.
+const PARSE_STATUS: u64 = 0;
+const PARSE_FAILED: u64 = 1;
+const VALUES_FAILED: u64 = 1;
+const PATCH_OK: u64 = 0;
+const PATCH_BAD_INSN: u64 = 1;
+const PATCH_PAST_END: u64 = 1;
+const PATCH_IMM: u64 = 2;
+const PATCH_OFFSET: u64 = 3;
+
+const CALL: u8 = 133;
+const CLASS_MASK: u8 = 7;
+const ASCII_UNDERSCORE: u8 = 95;
+const FLAVOR_MARK_LEN: u64 = 3;
+const U16_MAX: u64 = 65535;
+const U32_MAX: u64 = 4294967295;
+const I32_MAX: u64 = 2147483647;
+
+// The prepared instructions (`status` PREPARED), or the `LoadError::Invalid`
+// message, or a decline.
+pub struct Prepared {
+    pub status: u64,
+    pub message: ChunkSeq[u8],
+    pub insns: ChunkSeq[RawInsn],
+}
+
+struct HostRead {
+    ok: bool,
+    bytes: ChunkSeq[u8],
+    error: ChunkSeq[u8],
+}
+
+fn read_host(in path: Slice[u8]) -> HostRead eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => HostRead { ok: true, bytes: v, error: ChunkSeq::new[u8]() },
+        raise(e, _) => HostRead { ok: false, bytes: ChunkSeq::new[u8](), error: error_text(e) },
+    }
+}
+
+// Whether the host exposes module BTF next to vmlinux (an unreadable
+// directory has none, as `host_modules(..).unwrap_or_default()`).
+fn host_has_modules() -> bool eff [Ffi[StdFs]] {
+    let listed = handle Fail[IoError] in {
+        list_dir_path(in HOST_BTF_DIR.as_bytes())
+    } with {
+        return v => v,
+        raise(_e, _) => Entries {
+            bytes: ChunkSeq::new[u8](),
+            ends: ChunkSeq::new[u64](),
+            kinds: ChunkSeq::new[u32]()
+        },
+    };
+    for i in 0..entry_count(in listed) {
+        let s = entry_start(in listed, i);
+        let e = entry_end(in listed, i);
+        if !same_bytes(in listed.bytes[s..e], in VMLINUX_NAME.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether type name offset `off` of `strs` names exactly `want`
+// (`Btf::by_name` never lists the empty name).
+fn name_is(in strs: Slice[u8], off: u64, in want: Slice[u8]) -> bool {
+    if want.len() == 0 {
+        return false;
+    }
+    let (s, n) = name_span(in strs, off);
+    n == want.len() && same_bytes(in strs[s..wrapping_add(s, n)], in want)
+}
+
+// `Btf::by_name(name)`: the ids of the types named `name`, ascending.
+fn named(in t: BtfTable, in name: Slice[u8]) -> ChunkSeq[u64] {
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for id in 1..wrapping_add(t.count, 1) {
+        if name_is(
+            in t.strs.as_slice(),
+            tf(in t.tab.as_slice(), in t.idx.as_slice(), id, NODE_NAME),
+            in name
+        ) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+// `essential_name`: how much of `n` is left of a `___flavor` suffix.
+fn essential_len(in n: Slice[u8]) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if wrapping_add(i, FLAVOR_MARK_LEN) > n.len() {
+            return n.len();
+        }
+        if byte_at(in n, i) == ASCII_UNDERSCORE
+            && byte_at(in n, wrapping_add(i, 1)) == ASCII_UNDERSCORE
+            && byte_at(in n, wrapping_add(i, 2)) == ASCII_UNDERSCORE
+        {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// ------------------------------------------------------- local types
+
+fn has_name(tag: u64) -> bool {
+    tag == TAG_INT || tag == TAG_STRUCT || tag == TAG_ENUM
+}
+
+fn put_name(inout out: ChunkSeq[u64], in strs: Slice[u8], off: u64) {
+    let (s, n) = name_span(in strs, off);
+    out.push(s);
+    out.push(n);
+}
+
+// `port::local` then `port::encode`: the tree at `tree[at..]` (names are
+// offsets into `strs`) in core.ves's encoding, with `strs` as its text
+// pool. Returns where the node ends.
+fn encode(in tree: Slice[u64], at: u64, in strs: Slice[u8], inout out: ChunkSeq[u64]) -> u64 {
+    let tag = word_of(in tree, at);
+    let mut next = wrapping_add(at, NODE_WORDS);
+    out.push(tag);
+    if has_name(tag) {
+        put_name(inout out, in strs, word_of(in tree, wrapping_add(at, NODE_NAME)));
+        out.push(word_of(in tree, wrapping_add(at, NODE_SIZE)));
+        out.push(
+            if tag == TAG_ENUM {
+                0
+            } else {
+                word_of(in tree, wrapping_add(at, NODE_FLAG))
+            }
+        );
+        out.push(word_of(in tree, wrapping_add(at, NODE_COUNT)));
+    } else {
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        out.push(0);
+        out.push(
+            if tag == TAG_ARRAY {
+                word_of(in tree, wrapping_add(at, NODE_COUNT))
+            } else {
+                0
+            }
+        );
+    }
+    if tag == TAG_PTR || tag == TAG_ARRAY {
+        return encode(in tree, next, in strs, inout out);
+    }
+    let count = word_of(in tree, wrapping_add(at, NODE_COUNT));
+    if tag == TAG_STRUCT {
+        for _m in 0..count {
+            put_name(inout out, in strs, word_of(in tree, next));
+            out.push(word_of(in tree, wrapping_add(next, MEMBER_OFFSET)));
+            if word_of(in tree, wrapping_add(next, MEMBER_HAS_BITFIELD)) != 0 {
+                out.push(1);
+                out.push(word_of(in tree, wrapping_add(next, MEMBER_BIT_OFFSET)));
+                out.push(word_of(in tree, wrapping_add(next, MEMBER_BITS)));
+            } else {
+                out.push(0);
+                out.push(0);
+                out.push(0);
+            }
+            next = encode(in tree, wrapping_add(next, NODE_WORDS), in strs, inout out);
+        }
+    } else if tag == TAG_ENUM {
+        for _v in 0..count {
+            put_name(inout out, in strs, word_of(in tree, next));
+            out.push(word_of(in tree, wrapping_add(next, ENUMERATOR_VALUE)));
+            next = wrapping_add(next, ENUMERATOR_WORDS);
+        }
+    }
+    next
+}
+
+fn word_of(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// ------------------------------------------------------- messages
+
+// `CoreKind`'s `Debug` name.
+fn put_kind(inout out: ChunkSeq[u8], kind: u64) {
+    if kind == CoreReloc::FieldByteOffset {
+        put(inout out, "FieldByteOffset");
+    } else if kind == CoreReloc::FieldByteSize {
+        put(inout out, "FieldByteSize");
+    } else if kind == CoreReloc::FieldExists {
+        put(inout out, "FieldExists");
+    } else if kind == CoreReloc::FieldSigned {
+        put(inout out, "FieldSigned");
+    } else if kind == CoreReloc::FieldLshiftU64 {
+        put(inout out, "FieldLshiftU64");
+    } else if kind == CoreReloc::FieldRshiftU64 {
+        put(inout out, "FieldRshiftU64");
+    } else if kind == CoreReloc::TypeIdLocal {
+        put(inout out, "TypeIdLocal");
+    } else if kind == CoreReloc::TypeIdTarget {
+        put(inout out, "TypeIdTarget");
+    } else if kind == CoreReloc::TypeExists {
+        put(inout out, "TypeExists");
+    } else if kind == CoreReloc::TypeSize {
+        put(inout out, "TypeSize");
+    } else if kind == CoreReloc::EnumvalExists {
+        put(inout out, "EnumvalExists");
+    } else if kind == CoreReloc::EnumvalValue {
+        put(inout out, "EnumvalValue");
+    } else {
+        put(inout out, "TypeMatches");
+    }
+}
+
+// `CoreSpec::access_string` ("0:1:2").
+fn put_access(inout out: ChunkSeq[u8], in access: Slice[u64]) {
+    for i in 0..access.len() {
+        if i != 0 {
+            put(inout out, ":");
+        }
+        put_u64(inout out, word_of(in access, i));
+    }
+}
+
+// One relocation, as the messages name it.
+struct Relo {
+    kind: u64,
+    root: ChunkSeq[u8],
+    access: ChunkSeq[u64],
+}
+
+// `CoreSpec::describe`: "{kind:?} {root name}:{access}".
+fn put_describe(inout out: ChunkSeq[u8], in r: Relo) {
+    put_kind(inout out, r.kind);
+    put(inout out, " ");
+    put_bytes(inout out, in r.root.as_slice());
+    put(inout out, ":");
+    put_access(inout out, in r.access.as_slice());
+}
+
+// `port::result`'s error for `code`, as `CoreError` displays it.
+fn core_error(in r: Relo, code: u64, bad: u64) -> ChunkSeq[u8] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if code == CORE_EMPTY_ACCESS {
+        put(inout m, "CO-RE: bad access: empty access");
+    } else if code == CORE_MEMBER {
+        put(inout m, "CO-RE: bad access: member ");
+        put_u64(inout m, bad);
+    } else if code == CORE_ACCESS {
+        put(inout m, "CO-RE: bad access: ");
+        put_access(inout m, in r.access.as_slice());
+    } else if code == CORE_BITFIELD {
+        put(inout m, "CO-RE: bitfield ");
+        put_describe(inout m, in r);
+        put(inout m, " cannot be loaded");
+    } else if code == CORE_NOT_ENUM {
+        put(inout m, "CO-RE: bad access: not an enum");
+    } else if code == CORE_ENUMERATOR {
+        put(inout m, "CO-RE: bad access: enumerator index");
+    } else if code == CORE_NEEDS_LOCAL_ID {
+        put(inout m, "CO-RE: bad access: ");
+        put_kind(inout m, r.kind);
+        put(inout m, " needs the local type id of the program BTF");
+    } else if code == CORE_NO_MATCH {
+        put(inout m, "CO-RE: no target type matches ");
+        put_describe(inout m, in r);
+    } else {
+        put(inout m, "CO-RE: candidates disagree for ");
+        put_describe(inout m, in r);
+    }
+    m
+}
+
+fn fail(inout p: Prepared, sink message: ChunkSeq[u8]) {
+    p.status = PREPARE_INVALID;
+    p.message = message;
+}
+
+fn fail_str(inout p: Prepared, s: Str) {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, s);
+    fail(inout p, m);
+}
+
+// ------------------------------------------------------- CO-RE
+
+// `core::patch` of `value` (the local value `expected`) into `slot`.
+fn patch(inout p: Prepared, slot: u64, expected: u64, value: u64) {
+    let n = p.insns.len();
+    let i = match p.insns.try_get(slot) {
+        Option::Some(x) => x,
+        Option::None => RawInsn { code: 0, dst: 0, src: 0, off: 0, imm: 0 },
+    };
+    let after = wrapping_add(slot, 1);
+    let (has_next, next_imm) = match p.insns.try_get(after) {
+        Option::Some(x) => (true, widen_u64(wrapping_u32(x.imm))),
+        Option::None => (false, 0),
+    };
+    let w = patch_insn(
+        slot < n,
+        widen_u64(i.code),
+        widen_u64(wrapping_u32(i.imm)),
+        widen_u64(wrapping_u16(i.off)),
+        has_next,
+        next_imm,
+        expected,
+        value
+    );
+    let status = w.try_get(RESULT_STATUS).unwrap_or(PATCH_BAD_INSN);
+    let w1 = w.try_get(PATCH_VALUE).unwrap_or(0);
+    if status == PATCH_OK {
+        let class = i.code & CLASS_MASK;
+        if class == BpfClass::Ld {
+            let w2 = w.try_get(PATCH_NEXT_IMM).unwrap_or(0);
+            let _a = p.insns.try_set(slot, with_imm(i, w1));
+            let second = match p.insns.try_get(after) {
+                Option::Some(x) => x,
+                Option::None => return,
+            };
+            let _b = p.insns.try_set(after, with_imm(second, w2));
+        } else if class == BpfClass::Ldx || class == BpfClass::St || class == BpfClass::Stx {
+            let fixed = RawInsn {
+                code: i.code,
+                dst: i.dst,
+                src: i.src,
+                off: wrapping_i16(w1 & U16_MAX),
+                imm: i.imm
+            };
+            let _c = p.insns.try_set(slot, fixed);
+        } else {
+            let _d = p.insns.try_set(slot, with_imm(i, w1));
+        }
+        return;
+    }
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, "CO-RE: instruction ");
+    put_u64(inout m, slot);
+    if status == PATCH_BAD_INSN {
+        put(inout m, ": ");
+        if w1 == PATCH_PAST_END {
+            put(inout m, "past the end");
+        } else if w1 == PATCH_IMM {
+            put(inout m, "value does not fit a 32-bit immediate");
+        } else if w1 == PATCH_OFFSET {
+            put(inout m, "offset does not fit 16 bits");
+        } else {
+            put(inout m, "unsupported instruction for a CO-RE relocation");
+        }
+    } else {
+        put(inout m, " holds ");
+        put_u64(inout m, w1);
+        put(inout m, ", the local value is ");
+        put_u64(inout m, expected);
+    }
+    fail(inout p, m);
+}
+
+fn with_imm(i: RawInsn, v: u64) -> RawInsn {
+    RawInsn { code: i.code, dst: i.dst, src: i.src, off: i.off, imm: wrapping_i32(v & U32_MAX) }
+}
+
+// `core::apply_with_modules` against vmlinux `t`.
+fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]] {
+    let core = prog.core.as_slice();
+    let strs = prog.core_strs.as_slice();
+    let relos = core_relocations(in prog.core);
+    let mut modules_known = false;
+    let mut modules = false;
+    for i in 0..relos.len() {
+        let at = word(in relos, i);
+        let slot = word_of(in core, wrapping_add(at, RELO_SLOT));
+        let kind = word_of(in core, wrapping_add(at, RELO_KIND));
+        let na = word_of(in core, wrapping_add(at, RELO_ACCESS_LEN));
+        let a0 = wrapping_add(at, RELO_ACCESS);
+        let t0 = wrapping_add(a0, na);
+        let nt = word_of(in core, t0);
+        let tree_at = wrapping_add(t0, 1);
+        let mut access: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        access.extend(in core[a0..t0]);
+        let mut lt: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let _end = encode(in core[tree_at..wrapping_add(tree_at, nt)], 0, in strs, inout lt);
+        let mut r = Relo { kind: kind, root: ChunkSeq::new[u8](), access: access };
+        let root_tag = word_of(in lt.as_slice(), 0);
+        if has_name(root_tag) {
+            let s = word_of(in lt.as_slice(), NODE_NAME);
+            let n = word_of(in lt.as_slice(), NODE_NAME_LEN);
+            r.root.extend(in strs[s..wrapping_add(s, n)]);
+        }
+        let id = match prog.core_ids.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => NO_LOCAL_ID,
+        };
+        let mut local: u64 = 0;
+        let mut bad: u64 = 0;
+        let lcode = local_value(
+            kind,
+            in lt.as_slice(),
+            in r.access.as_slice(),
+            id,
+            inout local,
+            inout bad
+        );
+        if lcode != CORE_OK {
+            fail(inout p, core_error(in r, lcode, bad));
+            return;
+        }
+        let mut value: u64 = 0;
+        if kind == CoreReloc::TypeIdLocal {
+            value = local;
+        } else {
+            let ids = named(in t, in r.root[0..essential_len(in r.root.as_slice())]);
+            let cands = filter_candidates(
+                in lt.as_slice(),
+                in t.tab.as_slice(),
+                in t.idx.as_slice(),
+                in ids.as_slice(),
+                0
+            );
+            if cands.len() == 0 {
+                if !modules_known {
+                    modules = host_has_modules();
+                    modules_known = true;
+                }
+                if modules {
+                    p.status = PREPARE_DECLINED;
+                    return;
+                }
+            }
+            let w = values_over(
+                kind,
+                in lt.as_slice(),
+                in strs,
+                in r.access.as_slice(),
+                in t.tab.as_slice(),
+                in t.idx.as_slice(),
+                in t.strs.as_slice(),
+                in cands.as_slice()
+            );
+            if w.try_get(RESULT_STATUS).unwrap_or(VALUES_FAILED) == VALUES_FAILED {
+                fail(
+                    inout p,
+                    core_error(
+                        in r,
+                        w.try_get(VALUES_CODE).unwrap_or(0),
+                        w.try_get(VALUES_DETAIL).unwrap_or(0)
+                    )
+                );
+                return;
+            }
+            let ccode = combine(kind, in w[1..w.len()], inout value);
+            if ccode != CORE_OK {
+                fail(inout p, core_error(in r, ccode, 0));
+                return;
+            }
+        }
+        patch(inout p, slot, local, value);
+        if p.status != PREPARED {
+            return;
+        }
+    }
+}
+
+// ------------------------------------------------------- kfuncs
+
+// `btf::resolve_kfuncs`: each kfunc call's immediate becomes the id of the
+// first `FUNC` of that name in vmlinux.
+fn resolve_kfuncs(in prog: Prog, in t: BtfTable, inout p: Prepared) {
+    for k in 0..prog.kfunc_count() {
+        let slot = prog.kfunc_word(k, 0);
+        let name = prog.pool[prog.kfunc_word(k, 1)..prog.kfunc_word(k, 2)];
+        let ids = named(in t, in name);
+        let mut found = false;
+        let mut id: u64 = 0;
+        for j in 0..ids.len() {
+            let c = word(in ids, j);
+            if !found && tkind(in t.tab.as_slice(), in t.idx.as_slice(), c) == BtfKind::Func {
+                found = true;
+                id = c;
+            }
+        }
+        if !found {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, "BTF: kfunc ");
+            put_bytes(inout m, in name);
+            put(inout m, " is not in the target BTF");
+            fail(inout p, m);
+            return;
+        }
+        let insn = match p.insns.try_get(slot) {
+            Option::Some(x) => x,
+            Option::None => {
+                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                put(inout m, "BTF: kfunc ");
+                put_bytes(inout m, in name);
+                put(inout m, " at missing slot ");
+                put_u64(inout m, slot);
+                fail(inout p, m);
+                return;
+            },
+        };
+        if insn.code != CALL || insn.src != PseudoCall::KfuncCall {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, "BTF: slot ");
+            put_u64(inout m, slot);
+            put(inout m, " is not a kfunc call");
+            fail(inout p, m);
+            return;
+        }
+        if id > I32_MAX {
+            fail_str(inout p, "BTF: BTF id out of range");
+            return;
+        }
+        let fixed = RawInsn {
+            code: insn.code,
+            dst: insn.dst,
+            src: insn.src,
+            off: 0,
+            imm: wrapping_i32(id)
+        };
+        let _ok = p.insns.try_set(slot, fixed);
+    }
+}
+
+// `kernel::prepare`.
+pub fn prepare(in prog: Prog) -> Prepared eff [Ffi[StdFs]] {
+    let mut p = Prepared {
+        status: PREPARED,
+        message: ChunkSeq::new[u8](),
+        insns: ChunkSeq::with_capacity[RawInsn](prog.insns.len())
+    };
+    p.insns.extend(in prog.insns.as_slice());
+    if prog.core_count == 0 && prog.kfunc_count() == 0 {
+        return p;
+    }
+    let read = read_host(in VMLINUX_PATH.as_bytes());
+    if !read.ok {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout m, "BTF: ");
+        put(inout m, VMLINUX_PATH);
+        put(inout m, ": ");
+        put_bytes(inout m, in read.error.as_slice());
+        fail(inout p, m);
+        return p;
+    }
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let words = parse_btf(in read.bytes.as_slice(), false, 1, in none.as_slice());
+    if words.try_get(PARSE_STATUS).unwrap_or(PARSE_FAILED) == PARSE_FAILED {
+        fail(inout p, btf_error(in words));
+        return p;
+    }
+    let t = btf_table(in read.bytes.as_slice(), in words);
+    apply_core(in prog, in t, inout p);
+    if p.status != PREPARED {
+        return p;
+    }
+    resolve_kfuncs(in prog, in t, inout p);
+    p
+}

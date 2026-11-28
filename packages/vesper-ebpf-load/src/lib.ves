@@ -9,14 +9,17 @@
 // Each `union bpf_attr` is a pinned buffer that Vesper lays out, with the
 // `Pinned::address()` of the other pinned buffers the command names (the
 // instructions, the license, the log) in its pointer fields; the C
-// library's `syscall` passes it to the kernel. Programs that need the running kernel's BTF
-// (CO-RE relocations, kfunc calls) or program BTF (callbacks) are
-// `declined` for now: the caller loads them through the Rust hook.
+// library's `syscall` passes it to the kernel. Module prepare.ves applies
+// CO-RE relocations and kfunc ids against the running kernel's BTF first.
+// Programs that need program BTF (callbacks), or module BTF for a CO-RE
+// root, are `declined` for now: the caller loads them through the Rust
+// hook.
 
 use @vesper/ebpf::insn::{RawInsn, slots_to_bytes};
 use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type, prog_kernel_type};
 use @vesper/ebpf-check::prog::{Prog};
 use @vesper/ebpf-check::text::{put, put_bytes, put_i64, put_u64, put_debug_str};
+use self::prepare::{PREPARE_DECLINED, PREPARE_INVALID, prepare};
 
 // `bpf(2)` commands.
 const BPF_MAP_CREATE: i64 = 0;
@@ -410,9 +413,14 @@ fn probe() -> Fault eff [Ffi[EbpfSys]] {
 }
 
 // `relocate`: the map loads of `prog` pointed at `fds`.
-fn relocate(in prog: Prog, in fds: ChunkSeq[i64], inout fault: Fault) -> ChunkSeq[RawInsn] {
-    let mut insns: ChunkSeq[RawInsn] = ChunkSeq::with_capacity[RawInsn](prog.insns.len());
-    insns.extend(in prog.insns.as_slice());
+fn relocate(
+    in prog: Prog,
+    in prepared: ChunkSeq[RawInsn],
+    in fds: ChunkSeq[i64],
+    inout fault: Fault
+) -> ChunkSeq[RawInsn] {
+    let mut insns: ChunkSeq[RawInsn] = ChunkSeq::with_capacity[RawInsn](prepared.len());
+    insns.extend(in prepared.as_slice());
     for r in 0..prog.map_reloc_count() {
         let at = prog.map_reloc_word(r, 0);
         let map = prog.map_reloc_word(r, 1);
@@ -456,7 +464,7 @@ fn relocate(in prog: Prog, in fds: ChunkSeq[i64], inout fault: Fault) -> ChunkSe
 
 // `load_inner` with `kernel_ext` false and no shared maps, for a program
 // `prepare` leaves as it is.
-fn load_prog(in prog: Prog) -> Fault eff [Ffi[EbpfSys]] {
+fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[EbpfSys]] {
     let mut fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
     for m in 0..prog.map_count() {
         let def = map_def(in prog, m);
@@ -467,7 +475,7 @@ fn load_prog(in prog: Prog) -> Fault eff [Ffi[EbpfSys]] {
         }
     }
     let mut fault = no_fault();
-    let insns = relocate(in prog, in fds, inout fault);
+    let insns = relocate(in prog, in prepared, in fds, inout fault);
     if fault.kind != FAULT_NONE {
         close_all(in fds);
         return fault;
@@ -503,15 +511,15 @@ fn has_callbacks(in prog: Prog) -> bool {
     false
 }
 
-// Whether `load` hands the program back: `prepare` would read the running
-// kernel's BTF (CO-RE relocations, kfunc calls) or the load needs program
-// BTF (callbacks). Those still load through the Rust hook.
+// Whether `load` hands the program back before probing: the load needs
+// program BTF (callbacks), which still loads through the Rust hook.
+// (`prepare` also declines a CO-RE root that only module BTF can match.)
 pub fn declines(in prog: Prog) -> bool {
-    prog.core_count != 0 || prog.kfunc_count() != 0 || has_callbacks(in prog)
+    has_callbacks(in prog)
 }
 
 // `ebpf_kernel_load` of `prog` once @vesper/ebpf-check accepted it.
-pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys]] {
+pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
     let mut out = Outcome {
         declined: false,
         print: ChunkSeq::new[u8](),
@@ -530,7 +538,16 @@ pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys]] {
     }
     let mut fault = probe();
     if fault.kind == FAULT_NONE {
-        fault = load_prog(in prog);
+        let prepared = prepare(in prog);
+        if prepared.status == PREPARE_DECLINED {
+            out.declined = true;
+            return out;
+        }
+        fault = if prepared.status == PREPARE_INVALID {
+            invalid(in prepared.message.as_slice())
+        } else {
+            load_prog(in prog, in prepared.insns)
+        };
     }
     if fault.kind == FAULT_NONE {
         put(inout out.print, "kernel: loaded and accepted by the running kernel's verifier\n");
