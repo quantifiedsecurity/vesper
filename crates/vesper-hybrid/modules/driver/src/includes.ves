@@ -1,0 +1,338 @@
+// The `include_str` expansion of the driver's package read (#2760):
+// `packages::expand_includes` of src/packages.rs in Vesper. Every
+// `include_str("path")` call of a module is replaced by a string literal
+// holding the package file at `path` (relative to the directory of the
+// package's `Loom.toml`), escaped as `serde_json::to_string` escapes it, and
+// a call over several lines keeps its line breaks after the literal, so the
+// lines after it keep their numbers.
+//
+// A call is the name (not after `.` or `::`), `(`, a string literal and
+// `)`, with any whitespace between; comments and string literals are not
+// searched. A call the Rust loader rejects (a path that leaves the
+// package, no `)` after the path, a file that cannot be read as UTF-8) is
+// `IncludeText::IncludeRejected`: the Rust loader then loads the graph and
+// reports the error exactly as before.
+
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/driver-commands::{join};
+
+// The expansion of one module's text.
+pub enum IncludeText {
+    // The text has no call to expand.
+    NoIncludes,
+    // The text with every call expanded.
+    IncludesExpanded(ChunkSeq[u8]),
+    // A call the Rust loader rejects.
+    IncludeRejected,
+}
+
+// The bytes the expansion reads.
+const SLASH: u8 = 47;
+const STAR: u8 = 42;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const SPACE: u8 = 32;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const DOT: u8 = 46;
+const COLON: u8 = 58;
+const NUL: u8 = 0;
+const UNDERSCORE: u8 = 95;
+// The first byte that is not a control character (JSON escapes those).
+const FIRST_PRINTABLE: u8 = 32;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+
+// The name of the compile-time builtin (`packages::INCLUDE_STR`).
+const INCLUDE_STR: Str = "include_str";
+
+fn at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => NUL,
+    }
+}
+
+fn is_ident(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == UNDERSCORE
+}
+
+fn is_space(c: u8) -> bool {
+    c == SPACE || c == TAB || c == CARRIAGE_RETURN || c == NEWLINE
+}
+
+fn same(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if at(in x, i) != at(in y, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn skip_spaces(in s: Slice[u8], from: u64) -> u64 {
+    let mut i = from;
+    loop {
+        if i >= s.len() || !is_space(at(in s, i)) {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The index of the newline ending the line comment at `from`, or the end.
+fn line_end(in s: Slice[u8], from: u64) -> u64 {
+    for i in from..s.len() {
+        if at(in s, i) == NEWLINE {
+            return i;
+        }
+    }
+    s.len()
+}
+
+// One past the end of the (nested) block comment opening at `from`.
+fn block_end(in s: Slice[u8], from: u64) -> u64 {
+    let n = s.len();
+    let mut depth: u64 = 1;
+    let mut i = wrapping_add(from, 2);
+    loop {
+        if depth == 0 || i >= n {
+            return i;
+        }
+        let c = at(in s, i);
+        let d = at(in s, wrapping_add(i, 1));
+        if c == SLASH && d == STAR && wrapping_add(i, 1) < n {
+            depth = wrapping_add(depth, 1);
+            i = wrapping_add(i, 2);
+        } else if c == STAR && d == SLASH && wrapping_add(i, 1) < n {
+            depth = wrapping_sub(depth, 1);
+            i = wrapping_add(i, 2);
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+}
+
+// One past the closing quote of the string literal opening at `start`
+// (`string_end`), at most the end.
+fn string_end(in s: Slice[u8], start: u64) -> u64 {
+    let n = s.len();
+    let mut i = wrapping_add(start, 1);
+    loop {
+        if i >= n {
+            return n;
+        }
+        let c = at(in s, i);
+        if c == QUOTE {
+            return wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, if c == BACKSLASH { 2 } else { 1 });
+    }
+}
+
+// Whether the last byte before `start` that is not whitespace is `.` or
+// the second `:` of `::`: a method or a path, not a call.
+fn method_or_path(in s: Slice[u8], start: u64) -> bool {
+    let mut i = start;
+    loop {
+        if i == 0 {
+            return false;
+        }
+        i = wrapping_sub(i, 1);
+        let c = at(in s, i);
+        if !is_space(c) {
+            return c == DOT || (c == COLON && i > 0 && at(in s, wrapping_sub(i, 1)) == COLON);
+        }
+    }
+}
+
+// The path of an `include_str` literal (with its quotes), as
+// `include_path` reads it: `\\` and `\"` are its only escapes, and it is
+// `/`-separated names, none empty, `.` or `..`, and none holding `\`, `:`
+// or NUL. `None` is the Rust loader's error.
+fn include_path(in lit: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let n = lit.len();
+    if n < 2 || at(in lit, 0) != QUOTE || at(in lit, wrapping_sub(n, 1)) != QUOTE {
+        return Option::None;
+    }
+    let last = wrapping_sub(n, 1);
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 1;
+    loop {
+        if i >= last {
+            break;
+        }
+        let c = at(in lit, i);
+        if c == BACKSLASH {
+            let e = at(in lit, wrapping_add(i, 1));
+            if wrapping_add(i, 1) >= last || (e != BACKSLASH && e != QUOTE) {
+                return Option::None;
+            }
+            path.push(e);
+            i = wrapping_add(i, 2);
+        } else {
+            path.push(c);
+            i = wrapping_add(i, 1);
+        }
+    }
+    if !inside_package(in path.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(path)
+}
+
+// Whether `p` is `/`-separated names, none empty, `.` or `..`, and none
+// holding `\`, `:` or NUL: a file inside the package.
+fn inside_package(in p: Slice[u8]) -> bool {
+    let mut name: u64 = 0;
+    for k in 0..wrapping_add(p.len(), 1) {
+        let c = at(in p, k);
+        if k == p.len() || c == SLASH {
+            let len = wrapping_sub(k, name);
+            let dot = len == 1 && at(in p, name) == DOT;
+            let dots = len == 2 && at(in p, name) == DOT && at(in p, wrapping_add(name, 1)) == DOT;
+            if len == 0 || dot || dots {
+                return false;
+            }
+            name = wrapping_add(k, 1);
+        } else if c == BACKSLASH || c == COLON || c == NUL {
+            return false;
+        }
+    }
+    true
+}
+
+// The UTF-8 text of the file at `path`, or `None` (an I/O error, or bytes
+// that are not UTF-8: `fs::read_to_string`'s errors).
+fn read_utf8(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let r = handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    match r {
+        Option::Some(bytes) => match String::from_utf8(in bytes.as_slice()) {
+            Option::Some(_) => Option::Some(bytes),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// `text` as a string literal, escaped as `serde_json::to_string` escapes it.
+fn push_json_string(inout out: ChunkSeq[u8], in text: Slice[u8]) {
+    let hex = HEX_DIGITS.as_bytes();
+    out.push(QUOTE);
+    for i in 0..text.len() {
+        let c = at(in text, i);
+        if c == QUOTE || c == BACKSLASH {
+            out.push(BACKSLASH);
+            out.push(c);
+        } else if c == NEWLINE {
+            out.extend(in "\\n".as_bytes());
+        } else if c == CARRIAGE_RETURN {
+            out.extend(in "\\r".as_bytes());
+        } else if c == TAB {
+            out.extend(in "\\t".as_bytes());
+        } else if c == BACKSPACE {
+            out.extend(in "\\b".as_bytes());
+        } else if c == FORM_FEED {
+            out.extend(in "\\f".as_bytes());
+        } else if c < FIRST_PRINTABLE {
+            out.extend(in "\\u00".as_bytes());
+            out.push(at(in hex, widen_u64(c >> NIBBLE_BITS)));
+            out.push(at(in hex, widen_u64(c & NIBBLE_MASK)));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(QUOTE);
+}
+
+// The text of a module of the package at `dir` with its `include_str`
+// calls expanded (`packages::expand_includes`).
+pub fn expand_includes(
+    in dir: Slice[u8],
+    in s: Slice[u8],
+    windows: bool
+) -> IncludeText eff [Ffi[StdFs]] {
+    let n = s.len();
+    let name = INCLUDE_STR.as_bytes();
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut copied: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let c = at(in s, i);
+        let d = at(in s, wrapping_add(i, 1));
+        let next = wrapping_add(i, 1) < n;
+        if c == SLASH && d == SLASH && next {
+            i = line_end(in s, i);
+        } else if c == SLASH && d == STAR && next {
+            i = block_end(in s, i);
+        } else if c == QUOTE {
+            i = string_end(in s, i);
+        } else if is_ident(c) && (i == 0 || !is_ident(at(in s, wrapping_sub(i, 1)))) {
+            let start = i;
+            loop {
+                if i >= n || !is_ident(at(in s, i)) {
+                    break;
+                }
+                i = wrapping_add(i, 1);
+            }
+            if !same(in s[start..i], in name) || method_or_path(in s, start) {
+                continue;
+            }
+            let mut j = skip_spaces(in s, i);
+            if j >= n || at(in s, j) != OPEN_PAREN {
+                continue;
+            }
+            j = skip_spaces(in s, wrapping_add(j, 1));
+            if j >= n || at(in s, j) != QUOTE {
+                continue;
+            }
+            let literal_end = string_end(in s, j);
+            let path = match include_path(in s[j..literal_end]) {
+                Option::Some(p) => p,
+                Option::None => return IncludeText::IncludeRejected,
+            };
+            j = skip_spaces(in s, literal_end);
+            if j >= n || at(in s, j) != CLOSE_PAREN {
+                return IncludeText::IncludeRejected;
+            }
+            let file = join(in dir, in path.as_slice(), windows);
+            let contents = match read_utf8(in file.as_slice()) {
+                Option::Some(t) => t,
+                Option::None => return IncludeText::IncludeRejected,
+            };
+            out.extend(in s[copied..start]);
+            push_json_string(inout out, in contents.as_slice());
+            for k in start..j {
+                if at(in s, k) == NEWLINE {
+                    out.push(NEWLINE);
+                }
+            }
+            i = wrapping_add(j, 1);
+            copied = i;
+        } else {
+            i = wrapping_add(i, 1);
+        }
+    }
+    if copied == 0 {
+        return IncludeText::NoIncludes;
+    }
+    out.extend(in s[copied..n]);
+    IncludeText::IncludesExpanded(out)
+}
