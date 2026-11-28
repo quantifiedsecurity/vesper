@@ -95,13 +95,14 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 82;
+const MIN_SAME_FUNCTIONS: usize = 93;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
-/// the option and Beacon preludes parsed from their files as Rust parses them).
-const MIN_SAME_PORT_FUNCTIONS: usize = 20812;
+/// the option and Beacon preludes parsed from their files as Rust parses them,
+/// handler literal joins, and `let` pattern spans compared within the body).
+const MIN_SAME_PORT_FUNCTIONS: usize = 20909;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -145,16 +146,36 @@ fn functions(dump: &str) -> std::collections::BTreeMap<String, Vec<String>> {
     out
 }
 
-/// The range `lo..=hi` of a body's `@a..b` spans.
+/// How far a `bind` line's pattern span sits after its `bind` word
+/// (`bind %value count start end`).
+const BIND_SPAN_OFFSET: usize = 3;
+
+/// The range `lo..=hi` of a body's `@a..b` spans and `bind` pattern spans
+/// (a `let` pattern sits before its value's first span).
 fn span_range(body: &[String]) -> Option<(u64, u64)> {
     let mut range: Option<(u64, u64)> = None;
-    for w in body.iter().flat_map(|l| l.split(' ')) {
-        let Some((a, b)) = w.strip_prefix('@').and_then(|s| s.split_once("..")) else {
-            continue;
-        };
-        if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
-            let (lo, hi) = range.unwrap_or((a, b));
-            range = Some((lo.min(a), hi.max(b)));
+    let mut widen = |a: u64, b: u64| {
+        let (lo, hi) = range.unwrap_or((a, b));
+        range = Some((lo.min(a), hi.max(b)));
+    };
+    for line in body {
+        let words: Vec<&str> = line.split(' ').collect();
+        let number = |i: usize| words.get(i).and_then(|w| w.parse::<u64>().ok());
+        if let Some(i) = words.iter().position(|w| *w == "bind")
+            && let (Some(a), Some(b)) = (
+                number(i + BIND_SPAN_OFFSET),
+                number(i + BIND_SPAN_OFFSET + 1),
+            )
+        {
+            widen(a, b);
+        }
+        for w in &words {
+            let Some((a, b)) = w.strip_prefix('@').and_then(|s| s.split_once("..")) else {
+                continue;
+            };
+            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                widen(a, b);
+            }
         }
     }
     range
@@ -435,8 +456,10 @@ pub fn part(d: u64, in s: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] { if d !
     (
         "handler_literals",
         "fn emit(x: u64) -> u64 { x }
-pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => d, }; emit(wrapping_sub(failed, 1000)) }",
-        &["code", "emit"],
+pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => d, }; emit(wrapping_sub(failed, 1000)) }
+pub fn magic(m: u64) -> u64 { let r = handle Fail[RuntimeError] in { let q = 10 / m; if q != 2 { 4 } else { 0 } } with { return x => x, raise(e, k) => 3, }; emit(r) }
+pub fn nest(d: u64) -> u64 { handle Fail[RuntimeError] in { handle Fail[ArithOverflow] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => 1, } } with { return v => v, raise(e, k) => 1, } }",
+        &["code", "emit", "magic", "nest"],
     ),
     (
         "floats",

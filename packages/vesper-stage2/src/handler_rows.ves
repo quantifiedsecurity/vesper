@@ -7,7 +7,8 @@
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
-    EffNode, TyKind, Types, Vars, default_type, push_wide_decimal, substitute, vars_new
+    EffNode, TyKind, Types, Vars, TypeNode, default_type, literal_hi, push_wide_decimal, substitute,
+    vars_new
 };
 use @vesper/check-data::util::{n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
@@ -27,6 +28,7 @@ const X_UNARY: u8 = 7;
 const X_BLOCK: u8 = 10;
 const X_FIELD: u8 = 5;
 const X_CALL: u8 = 11;
+const X_IF: u8 = 13;
 const X_TRY: u8 = 12;
 const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
@@ -723,6 +725,28 @@ fn literal_type(inout hw: Hw, in a: Ast, in world: World, eid: u64) -> u32 {
     if e.kind == X_BLOCK {
         return literal_type(inout hw, in a, in world, e.b);
     }
+    if e.kind == X_IF && e.c != NONE64 {
+        let then_ty = literal_type(inout hw, in a, in world, e.b);
+        if then_ty == NONE32 {
+            return NONE32;
+        }
+        let else_ty = literal_type(inout hw, in a, in world, e.c);
+        if else_ty == NONE32 {
+            return NONE32;
+        }
+        return join_literals(in hw, then_ty, else_ty);
+    }
+    if e.kind == X_HANDLE {
+        // A handler leaves its return clause's literal (`return v => v` over
+        // a literal body).
+        return match a.hds.try_get(e.a) {
+            Option::Some(h) => {
+                let body_ty = literal_type(inout hw, in a, in world, h.body);
+                return_literal_type(inout hw, in a, in world, h, body_ty)
+            },
+            Option::None => NONE32,
+        };
+    }
     if e.kind == X_TUPLE {
         let mut items = ChunkSeq::new[u32]();
         let mut any = false;
@@ -986,4 +1010,50 @@ pub fn infer_handler_rows(
         text_b: _text_b
     } = hw;
     (names_out, types_out)
+}
+
+// The largest i64, past which Rust's `join_types` keeps the larger
+// literal even when the other is negative.
+const I64_MAX: u64 = 9223372036854775807;
+// A literal type's `mode` when its value is negative (`Types::literal`).
+const LITERAL_NEGATIVE: u8 = 1;
+
+fn literal_negative(node: TypeNode) -> bool {
+    node.mode == LITERAL_NEGATIVE
+}
+
+// Whether literal `x` is greater than literal `y` (sign and 128-bit
+// magnitude).
+fn literal_greater(x: TypeNode, y: TypeNode) -> bool {
+    let xn = literal_negative(x);
+    let yn = literal_negative(y);
+    if xn != yn {
+        return yn;
+    }
+    let (xh, yh) = (literal_hi(x), literal_hi(y));
+    let (xl, yl) = (wrapping_u64(x.lit), wrapping_u64(y.lit));
+    let larger = xh > yh || (xh == yh && xl > yl);
+    let equal = xh == yh && xl == yl;
+    if xn { !larger && !equal } else { larger }
+}
+
+// Rust's `join_types` of two integer literals: the larger past i64, else
+// the smaller when one is negative, else the larger.
+fn join_literals(in hw: Hw, x: u32, y: u32) -> u32 {
+    let xn = hw.types.node(x);
+    let yn = hw.types.node(y);
+    let (max, min, max_node, min_node) = if literal_greater(xn, yn) {
+        (x, y, xn, yn)
+    } else {
+        (y, x, yn, xn)
+    };
+    if !literal_negative(max_node)
+        && (literal_hi(max_node) != 0 || wrapping_u64(max_node.lit) > I64_MAX)
+    {
+        max
+    } else if literal_negative(min_node) {
+        min
+    } else {
+        max
+    }
 }
