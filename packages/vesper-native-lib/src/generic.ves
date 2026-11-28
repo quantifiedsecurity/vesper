@@ -13,7 +13,7 @@
 // value or a `dyn` argument is planned here too, but the plain gate
 // (`frame_plan`) keeps it from the body hook.
 
-use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, Vars, display, substitute, substitute_row};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
@@ -28,6 +28,11 @@ use super::enums::{graph_enums};
 // The instance inputs carry no foreign-call facts (codegen-scalar's
 // `NO_FOREIGN`).
 const NO_FOREIGN_FACTS: Str = "";
+// The plan words `instance_plans` reserves for every instance's plan
+// before it plans any: an instance whose words fit frees everything its
+// planning allocated (Stage 2's heap frees nothing by itself, and
+// hybrid_parse's instances outgrew the 4 GiB memory).
+const INSTANCE_WORDS_RESERVE: u64 = 1048576;
 // The bytes of one input word.
 const WORD_BYTES: u64 = 8;
 // A body plan entry's function and word count, before its words.
@@ -131,6 +136,7 @@ pub fn instance_plans(
         }
         return out;
     }
+    out.words.reserve(INSTANCE_WORDS_RESERVE);
     for i in 0..count {
         let inst = found.inst(i);
         let vars = found.vars_of(inst);
@@ -143,9 +149,15 @@ pub fn instance_plans(
             let ok = out.why.try_set(i, why_of(WHY_NO_GRAPH, 0));
             continue;
         }
+        // The instance's name and substituted types go into `c` first, so
+        // that `instance_input` only looks them up and everything from the
+        // mark until the plan's words are copied is scratch.
+        instance_prepare(inout c, in p, fi, in vars);
+        let mark = stage2_heap_mark();
         let (input, row) = instance_input(inout c, in p, fi, in vars);
         if optimize && instance_enums(in input.as_slice(), row) {
             let ok = out.why.try_set(i, why_of(WHY_ENUM_FACTS, 0));
+            stage2_heap_reset(mark);
             continue;
         }
         let (plans, whys) = codegen_scalar_body_plan_prefix_why(
@@ -158,6 +170,7 @@ pub fn instance_plans(
             },
             Option::None => {},
         }
+        let mut fits = true;
         let mut j: u64 = 0;
         loop {
             if add(j, PLAN_HEADER_WORDS) > plans.len() {
@@ -167,6 +180,11 @@ pub fn instance_plans(
             let n = u64_of(in plans, inc(j));
             let start = add(j, PLAN_HEADER_WORDS);
             if function == row {
+                // Words past the reserve grow `out.words` in the scratch,
+                // which then stays.
+                if add(add(out.words.len(), PLAN_HEADER_WORDS), n) > INSTANCE_WORDS_RESERVE {
+                    fits = false;
+                }
                 out.words.push(function);
                 out.words.push(n);
                 let ok = out.at.try_set(i, out.words.len());
@@ -176,6 +194,9 @@ pub fn instance_plans(
                 break;
             }
             j = add(start, n);
+        }
+        if fits {
+            stage2_heap_reset(mark);
         }
     }
     out
@@ -364,6 +385,16 @@ fn put_graph(
 // (with the substituted ones), the world, then the program section of the
 // instance's graph and its callees' graphs, in name order (the
 // `BTreeMap` of `instance_program`).
+// What `instance_input` adds to `c`: the instance's name and its graph's
+// substituted types (the words it writes are dropped).
+fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
+    let text = instance_name(in c, p.function(fi).name, in vars);
+    let name = c.names.intern(in text.as_slice());
+    let subst_vars = vars.vars();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    put_graph(inout words, inout c.types, in p, fi, name, in subst_vars, true);
+}
+
 fn instance_input(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) -> (ChunkSeq[u8], u64) {
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
