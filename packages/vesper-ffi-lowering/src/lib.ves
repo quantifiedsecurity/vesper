@@ -2966,6 +2966,24 @@ pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
 pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+// How a call reads the OS error code after it (`errno` imports, a
+// `(value, code)` pair): not at all, or through `__errno_location`
+// (Linux), `__error` (Darwin, FreeBSD) or `GetLastError` (Windows).
+pub const BODY_ERRNO_NONE: u64 = 0;
+pub const BODY_ERRNO_LOCATION: u64 = 1;
+pub const BODY_ERRNO_ERROR: u64 = 2;
+pub const BODY_ERRNO_LAST_ERROR: u64 = 3;
+// A target without an OS error code (`os_error_symbol` refuses it).
+pub const BODY_ERRNO_UNSUPPORTED: u64 = 18446744073709551615;
+// The target `plan_probe::body_probe` asks `body_call` about.
+const PROBE_TARGET: Str = "x86_64-unknown-linux-gnu";
+// The target names `os_error_symbol` tells apart (a triple's OS, or
+// @vesper/stage2's OS names).
+const OS_LINUX: Str = "linux";
+const OS_DARWIN: Str = "darwin";
+const OS_MACOS: Str = "macos";
+const OS_FREEBSD: Str = "freebsd";
+const OS_WINDOWS: Str = "windows";
 // The bit of a scalar word above its width: whether it is signed.
 const BODY_SIGNED: u64 = 256;
 // A scalar word's bits.
@@ -2974,6 +2992,42 @@ const BITS_8: u64 = 8;
 const BITS_16: u64 = 16;
 const BITS_32: u64 = 32;
 const BITS_64: u64 = 64;
+
+// `os_error_symbol` of target `target` (a triple, or an OS name) as a
+// body word: BODY_ERRNO_UNSUPPORTED for a target without one.
+pub fn body_os_error(in target: Slice[u8]) -> u64 {
+    if mentions(in target, in OS_LINUX.as_bytes()) {
+        BODY_ERRNO_LOCATION
+    } else if mentions(in target, in OS_DARWIN.as_bytes())
+        || mentions(in target, in OS_MACOS.as_bytes())
+        || mentions(in target, in OS_FREEBSD.as_bytes())
+    {
+        BODY_ERRNO_ERROR
+    } else if mentions(in target, in OS_WINDOWS.as_bytes()) {
+        BODY_ERRNO_LAST_ERROR
+    } else {
+        BODY_ERRNO_UNSUPPORTED
+    }
+}
+
+// Whether `part` occurs in `text`.
+fn mentions(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(text.len(), part.len()), 1) {
+        let mut same = true;
+        for j in 0..part.len() {
+            if text.try_get(wrapping_add(i, j)).unwrap_or(0) != part.try_get(j).unwrap_or(0) {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
 
 // Whether a direct call of C symbol `symbol` is one the body plans make:
 // not a `@vesper-std/cpu` function (`cpu::code_for`), nor one the native
@@ -3043,9 +3097,17 @@ fn effect_lib(in state: S, eff_name: u32) -> u64 {
 // direct call imports (NONE when the plan has no such operation), with
 // its words in `words`: BODY_CALL_DIRECT (BODY_CALL_INDIRECT for a
 // callback type's call), the parameter count, a form and
-// a scalar word per parameter and for the result; or BODY_CALL_OTHER for
-// a call the body plans leave to the walk.
-pub fn body_call(inout state: S, eff_name: u32, op: u32, inout words: ChunkSeq[u64]) -> u32 {
+// a scalar word per parameter and for the result, then how it reads the
+// OS error code (BODY_ERRNO_NONE, or `os_error`, `body_os_error` of the
+// target, for an `errno` import); or BODY_CALL_OTHER for a call the body
+// plans leave to the walk.
+pub fn body_call(
+    inout state: S,
+    eff_name: u32,
+    op: u32,
+    os_error: u64,
+    inout words: ChunkSeq[u64]
+) -> u32 {
     let lib = effect_lib(in state, eff_name);
     if lib == NONE64 {
         return NONE;
@@ -3086,10 +3148,7 @@ pub fn body_call(inout state: S, eff_name: u32, op: u32, inout words: ChunkSeq[u
         }
     );
     words.push(func.param_count);
-    let mut plain = lib_row.handler == H_DIRECT
-        && !func.errno
-        && !func.has_variadic
-        && !func.mapped;
+    let mut plain = lib_row.handler == H_DIRECT && !func.has_variadic && !func.mapped;
     for k in 0..func.param_count {
         let p = state.par(add(func.param_start, k));
         if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
@@ -3122,6 +3181,13 @@ pub fn body_call(inout state: S, eff_name: u32, op: u32, inout words: ChunkSeq[u
         words.push(0);
     } else {
         plain = false;
+    }
+    if !func.errno {
+        words.push(BODY_ERRNO_NONE);
+    } else if os_error == BODY_ERRNO_UNSUPPORTED {
+        plain = false;
+    } else {
+        words.push(os_error);
     }
     if !func.indirect && !body_symbol_plain(in state.text[state.start(link).. state.end(link)]) {
         plain = false;
@@ -3401,7 +3467,8 @@ fn run(in bytes: Slice[u8], inout state: S) {
         state.nl();
         // The form the native walk's body plans read.
         let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let symbol = body_call(inout state, eff_name, op, inout words);
+        let os_error = body_os_error(in PROBE_TARGET.as_bytes());
+        let symbol = body_call(inout state, eff_name, op, os_error, inout words);
         state.put(in "body ");
         if symbol == NONE {
             state.put(in "-");

@@ -498,6 +498,14 @@ const REFUSAL_ERR_OFFSET: u64 = 2;
 const REFUSAL_OK: u64 = 3;
 const REFUSAL_OK_OFFSET: u64 = 4;
 const REFUSAL_OK_SIZE: u64 = 5;
+// An `errno` import's pair words: its size, then the value's offset and
+// kind and the code's.
+const PAIR_WORDS: u64 = 5;
+const PAIR_SIZE: u64 = 0;
+const PAIR_VALUE_OFFSET: u64 = 1;
+const PAIR_VALUE_KIND: u64 = 2;
+const PAIR_CODE_OFFSET: u64 = 3;
+const PAIR_CODE_KIND: u64 = 4;
 // `ffi::CSTR_ALLOC_TRAP`: `malloc` of a C string's copy failed.
 const CSTR_ALLOC_TRAP: u32 = 7;
 // The C library functions a C string argument calls (`foreign_libc`).
@@ -506,6 +514,15 @@ const MEMCPY_SYMBOL: Str = "memcpy";
 const MEMCHR_SYMBOL: Str = "memchr";
 const FREE_SYMBOL: Str = "free";
 const FOREIGN_RESULT_OPTION_HANDLE: u64 = 2;
+// How an `errno` import reads the OS error code after the call
+// (`foreign_os_error`): not at all, or through these C functions (the
+// first two return the address of `errno`, the last the code itself).
+const FOREIGN_ERRNO_NONE: u64 = 0;
+const FOREIGN_ERRNO_LOCATION: u64 = 1;
+const FOREIGN_ERRNO_ERROR: u64 = 2;
+const ERRNO_LOCATION_SYMBOL: Str = "__errno_location";
+const ERROR_SYMBOL: Str = "__error";
+const LAST_ERROR_SYMBOL: Str = "GetLastError";
 const FOREIGN_BITS_MASK: u64 = 255;
 const FOREIGN_SIGNED: u64 = 256;
 const WORD_BYTES_64: u64 = 8;
@@ -1710,6 +1727,15 @@ impl Body {
                 sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
             }
         }
+        // An `errno` import's `(value, code)` pair: its size, then the
+        // offset and kind of each half.
+        let errno = w.next();
+        let mut pair: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if errno != FOREIGN_ERRNO_NONE {
+            for _ in 0..PAIR_WORDS {
+                pair.push(w.next());
+            }
+        }
         let refusable = w.next() == FOREIGN_REFUSAL;
         let mut refusal: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if refusable {
@@ -1762,10 +1788,21 @@ impl Body {
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());
         }
+        let raw = if result == FOREIGN_RESULT_OPTION_HANDLE || result == FOREIGN_RESULT_SCALAR {
+            inst_result(inout b, 0)
+        } else {
+            Value { id: invalid() }
+        };
+        // The OS error code, read right after the call.
+        let code = if errno != FOREIGN_ERRNO_NONE {
+            self.os_error(inout b, inout m, errno)
+        } else {
+            Value { id: invalid() }
+        };
         let mut value = if result == FOREIGN_RESULT_OPTION_HANDLE {
             // `ValueType::Handle { nullable: true }`: `Some(handle)` when
             // the word is not `NULL`, else `None`, in fresh zeroed storage.
-            let word = inst_result(inout b, 0);
+            let word = raw;
             let present = ins_icmp_imm(inout b, cc_ne(), word, 0);
             let ptr = self.zeroed(inout b, in m, option_size);
             let some_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(some));
@@ -1775,7 +1812,6 @@ impl Body {
             ins_store(inout b, PLAIN, word, ptr, wrapping_i32(some_offset));
             ptr
         } else if result == FOREIGN_RESULT_SCALAR {
-            let raw = inst_result(inout b, 0);
             if foreign_bits(scalar) == WORD_BITS {
                 raw
             } else if (scalar & FOREIGN_SIGNED) != 0 {
@@ -1786,6 +1822,18 @@ impl Body {
         } else {
             ins_iconst(inout b, ty_i64(), 0)
         };
+        if errno != FOREIGN_ERRNO_NONE {
+            // The pair `(value, code)` in fresh zeroed storage, each half
+            // stored as its type (`Codegen::store`).
+            let ptr = self.zeroed(inout b, in m, at64(in pair, PAIR_SIZE));
+            let at = ins_iadd_imm(inout b, ptr, wrapping_i64(at64(in pair, PAIR_VALUE_OFFSET)));
+            let v = coerce(inout b, value, at64(in pair, PAIR_VALUE_KIND), self.optimize);
+            ins_store(inout b, PLAIN, v, at, 0);
+            let at = ins_iadd_imm(inout b, ptr, wrapping_i64(at64(in pair, PAIR_CODE_OFFSET)));
+            let c = coerce(inout b, code, at64(in pair, PAIR_CODE_KIND), self.optimize);
+            ins_store(inout b, PLAIN, c, at, 0);
+            value = ptr;
+        }
         if refusable {
             // `Ok` of the call that was made.
             let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(at64(in refusal, REFUSAL_OK)));
@@ -1819,6 +1867,37 @@ impl Body {
             let _ = ins_call(inout b, free, in one.as_slice());
         }
         value
+    }
+
+    // `foreign_os_error`: the calling thread's OS error code as a word,
+    // through the C function `errno` names.
+    fn os_error(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        errno: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let location = errno == FOREIGN_ERRNO_LOCATION || errno == FOREIGN_ERRNO_ERROR;
+        let sig = sig_new(inout m, call_conv_default());
+        sig_return_ext(inout m, sig, if location { ty_i64() } else { ty_i32() }, ext_none());
+        let name = if errno == FOREIGN_ERRNO_LOCATION {
+            ERRNO_LOCATION_SYMBOL
+        } else if errno == FOREIGN_ERRNO_ERROR {
+            ERROR_SYMBOL
+        } else {
+            LAST_ERROR_SYMBOL
+        };
+        let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
+        let fun = import_function(inout b, inout m, id);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let _ = ins_call(inout b, fun, in none.as_slice());
+        let result = inst_result(inout b, 0);
+        let code = if location {
+            ins_load(inout b, ty_i32(), PLAIN, result, 0)
+        } else {
+            result
+        };
+        ins_uextend(inout b, ty_i64(), code)
     }
 
     // `foreign_libc`: C library function `name` of `params` 64-bit word

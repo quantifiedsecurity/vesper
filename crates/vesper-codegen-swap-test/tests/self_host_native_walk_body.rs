@@ -3010,6 +3010,9 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_step() -> ForeignVal[Option[Step]];
     fn probe_name(nocapture in name: CStr) -> ForeignVal[u64];
     fn probe_find(nocapture in name: CStr) -> ForeignVal[Option[Step]];
+    fn probe_errno(x: i32) -> ForeignVal[i32] errno;
+    fn probe_errno_word(x: u64) -> ForeignVal[i64] errno;
+    fn probe_open(nocapture in name: CStr, x: i32) -> ForeignVal[i32] errno;
 }
 "#;
 
@@ -3086,7 +3089,24 @@ fn find_step(in s: Str) -> Option[Step] eff [Ffi[Probe]] {
         Result::Err(_) => Option::None,
     }
 }
+fn status(x: i32) -> u32 eff [Ffi[Probe]] {
+    let (r, e) = Probe::probe_errno(x);
+    if r < 0 { e } else { 0 }
+}
+fn moved(x: u64) -> i64 eff [Ffi[Probe]] {
+    let (n, e) = Probe::probe_errno_word(x);
+    if e == 4 { -1 } else { n }
+}
+fn opens(in s: Str, x: i32) -> u32 eff [Ffi[Probe]] {
+    match Probe::probe_open(in s.as_bytes(), x) {
+        Result::Ok((fd, e)) => if fd < 0 { e } else { 0 },
+        Result::Err(_) => 7,
+    }
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _er = status(3);
+    let _mv = moved(4);
+    let _op = opens(in \"f\", 5);
     let _st = step_once(9);
     let _nm = named(in \"name\");
     let _fs = find_step(in \"step\");
@@ -3292,8 +3312,10 @@ const MIN_FNPTRS_BODIES: u64 = 10;
 /// function), `blen`, `blen_text`, `words` and `fill` (slices) and
 /// `opened` (a nullable handle result), `stepped` (a call through a C
 /// function pointer) and `named` and `find_step` (C string arguments, a
-/// refusable call's `Result`), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 34;
+/// refusable call's `Result`) and `status`, `moved` and `opens` (`errno`
+/// imports' `(value, code)` pairs, one refusable), at both optimizer
+/// settings.
+const MIN_FOREIGN_BODIES: u64 = 40;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
