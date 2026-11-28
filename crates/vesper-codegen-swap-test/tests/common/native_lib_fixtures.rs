@@ -141,6 +141,21 @@ pub fn early(n: u64, x: u64, y: u64) -> u64 {
     acc
 }",
     ),
+    // Early returns (`Op::Exit`, #2832) of a string result, which the
+    // frame returns from its buffer in registers.
+    (
+        "early_returns",
+        "fn label(k: u32) -> Str {
+    if k == 0 {
+        return \"zero\";
+    }
+    if k == 1 {
+        return \"one\";
+    }
+    \"many\"
+}
+pub fn label_len(k: u32) -> u64 { label(k).len() }",
+    ),
     // Results built in place (#2843): constructors and calls that
     // `aggregates::plan` builds in the result, through a branch's join,
     // for a register result (`Pair`) and an `sret` one (`Quad`). (A call
