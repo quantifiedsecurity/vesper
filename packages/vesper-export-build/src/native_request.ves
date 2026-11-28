@@ -1,0 +1,146 @@
+// @vesper/native-lib's request for a library, as Stage 2's front end
+// makes it (slice 3g, #2733): the exports, 128-bit entries and v2 flag
+// from the interface (@vesper/codegen-export `native_exports`), and the
+// calls input of the library task over the exports' names
+// (`stage2_calls_input_with`), as `vesper build --lib` builds an
+// optimized library for an explicit triple. The Stage 2 port builder
+// (packages/vesper-port-builder) and the hybrid driver's `build --lib`
+// (crates/vesper-hybrid/modules/driver, #1893) both build it here.
+use @vesper/codegen-export::iface::{read_iface};
+use @vesper/codegen-export::native::{NativeExports, native_exports};
+use self::{target_os};
+use self::calls_input::{CALLS_OK, stage2_calls_input_with};
+
+// The request's header (`native_export::object` and
+// `native::isa_with_flags` for an optimized build): the ISA flags, with
+// NaN canonicalization for a program with a `DetFloat` function, the
+// object's module name, no CLIF text kept, and instructions that carry
+// their source locations.
+const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed";
+const NAN_FLAG: Str = ";enable_nan_canonicalization=true";
+const MODULE_NAME: Str = "vesper";
+const KEEP_CLIF: u64 = 0;
+const SOURCE_LOCATIONS: u64 = 1;
+// A library build is optimized.
+const OPTIMIZE: bool = true;
+// The v2 section's sequence runtime arguments after the Windows flag
+// (`codegen_swap::seq::runtime_args`: `INLINE_BYTES`, `NEW_INLINE_BYTES`,
+// `BUFFER_PREFIX`, `seq::FAULT_STATUS`, `seq::HEADER_BYTES`).
+const INLINE_BYTES: u64 = 65536;
+const NEW_INLINE_BYTES: u64 = 32;
+const BUFFER_PREFIX: u64 = 8;
+const FAULT_STATUS: u64 = 71;
+const HEADER_BYTES: u64 = 24;
+// The triples' operating system word that makes the Windows flag.
+const WINDOWS: Str = "windows";
+const WORD_BYTES: u64 = 8;
+
+fn put_word(inout out: ChunkSeq[u8], v: u64) {
+    let at = out.len();
+    out.resize(wrapping_add(at, WORD_BYTES), 0);
+    let ok = out.try_write_u64_le(at, v);
+}
+
+fn put_bytes(inout out: ChunkSeq[u8], in b: Slice[u8]) {
+    put_word(inout out, b.len());
+    out.extend(in b);
+}
+
+// Whether `word` occurs in `s`.
+fn contains(in s: Slice[u8], in word: Str) -> bool {
+    let w = word.as_bytes();
+    if w.len() > s.len() {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(s.len(), w.len()), 1) {
+        let mut same = true;
+        for i in 0..w.len() {
+            if s.try_get(wrapping_add(at, i)).unwrap_or(0) != w.try_get(i).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// @vesper/native-lib's request (packages/vesper-native-lib/src/lib.ves
+// and exports.ves) for the library whose interface is `e`, over the calls
+// input `calls`.
+fn request_of(
+    in triple: Slice[u8],
+    in e: NativeExports,
+    in interface: Slice[u8],
+    in calls: Slice[u8],
+    det_float: bool
+) -> ChunkSeq[u8] {
+    let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_bytes(inout q, in triple);
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.extend(in FLAGS.as_bytes());
+    if det_float {
+        flags.extend(in NAN_FLAG.as_bytes());
+    }
+    put_bytes(inout q, in flags.as_slice());
+    put_bytes(inout q, in MODULE_NAME.as_bytes());
+    put_word(inout q, KEEP_CLIF);
+    put_word(inout q, SOURCE_LOCATIONS);
+    q.extend(in e.exports.as_slice());
+    put_bytes(inout q, in calls);
+    q.extend(in e.wide.as_slice());
+    if e.v2 {
+        put_word(inout q, 1);
+        put_word(inout q, if contains(in triple, WINDOWS) { 1 } else { 0 });
+        put_word(inout q, INLINE_BYTES);
+        put_word(inout q, NEW_INLINE_BYTES);
+        put_word(inout q, BUFFER_PREFIX);
+        put_word(inout q, FAULT_STATUS);
+        put_word(inout q, HEADER_BYTES);
+        put_bytes(inout q, in interface);
+    } else {
+        put_word(inout q, 0);
+    }
+    q
+}
+
+// @vesper/native-lib's request for the library at `root`, whose
+// interface (`native_exports`' input, `ExportFiles.native`) is
+// `interface` and whose root module ends with the instance wrappers
+// `wrappers`, for `triple`: whether Stage 2's front end made the calls
+// input, and the request.
+pub fn native_request(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in interface: Slice[u8],
+    in wrappers: Slice[u8]
+) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let e = native_exports(in interface);
+    let os = target_os(in triple);
+    let calls = stage2_calls_input_with(
+        in root,
+        in os.as_slice(),
+        in e.roots.as_slice(),
+        OPTIMIZE,
+        in wrappers
+    );
+    if calls.declined != CALLS_OK {
+        return (false, ChunkSeq::new[u8]());
+    }
+    let req = request_of(in triple, in e, in interface, in calls.bytes.as_slice(), calls.det_float);
+    (true, req)
+}
+
+// The interface `interface` (`ExportFiles.native`)'s exported function
+// count and ABI tag, as `build --lib`'s summary line names them
+// (`native_export::write_library`).
+pub fn interface_summary(in interface: Slice[u8]) -> (u64, ChunkSeq[u8]) {
+    let i = read_iface(in interface);
+    let mut abi: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..i.names.size(i.abi) {
+        abi.push(i.names.byte(i.abi, k));
+    }
+    (i.fns.len(), abi)
+}

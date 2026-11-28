@@ -12,14 +12,11 @@
 //         <binding> <status> [--rust-types <path>] [--request <file>]
 //
 // The interface JSON and the Rust binding come from @vesper/export-build
-// (slice 1). The object comes from @vesper/native-lib, whose request is
-// built here (slice 3g, #2733): the exports, 128-bit entries and v2 flag
-// from the interface (@vesper/codegen-export `native_exports`), and the
-// calls input of the library task over the exports' names from Stage 2's
-// front end (@vesper/export-build `stage2_calls_input`), as
-// `vesper build --lib` builds an optimized library for an explicit
-// triple. `--request` names a request file to build the object from
-// instead.
+// (slice 1). The object comes from @vesper/native-lib, whose request
+// @vesper/export-build's `native_request` builds (slice 3g, #2733) over
+// Stage 2's front end, as `vesper build --lib` builds an optimized
+// library for an explicit triple. `--request` names a request file to
+// build the object from instead.
 //
 // The status file holds one line per output group, each a tag and its
 // decline reason (0 when the files were written):
@@ -30,10 +27,9 @@
 // The exit status is 0 unless an argument is missing or a file could not
 // be read or written.
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/codegen-export::native::{NativeExports, native_exports};
-use @vesper/export-build::{DECLINE_NONE, export_files_dir, target_os};
-use @vesper/export-build::calls_input::{CALLS_OK, stage2_calls_input_with};
-use @vesper/native-lib::library_object;
+use @vesper/export-build::{DECLINE_NONE, export_files_dir};
+use @vesper/export-build::native_request::{native_request};
+use @vesper/native-lib::{library_object_bytes};
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, read_path, write_path};
 
@@ -75,34 +71,8 @@ const EXIT_OK: u64 = 0;
 const EXIT_USAGE: u64 = 2;
 const EXIT_IO: u64 = 1;
 
-// @vesper/native-lib's answer: a status word, then the object (or the
-// error); a status no answer has, for one too short to hold it.
-const ANSWER_OK: u64 = 0;
-const ANSWER_MALFORMED: u64 = 18446744073709551615;
+// The bytes of a request or status word.
 const WORD_BYTES: u64 = 8;
-
-// The request's header (`native_export::object` and
-// `native::isa_with_flags` for an optimized build): the ISA flags, with
-// NaN canonicalization for a program with a `DetFloat` function, the
-// object's module name, no CLIF text kept, and instructions that carry
-// their source locations.
-const FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed";
-const NAN_FLAG: Str = ";enable_nan_canonicalization=true";
-const MODULE_NAME: Str = "vesper";
-const KEEP_CLIF: u64 = 0;
-const SOURCE_LOCATIONS: u64 = 1;
-// A library build is optimized.
-const OPTIMIZE: bool = true;
-// The v2 section's sequence runtime arguments after the Windows flag
-// (`codegen_swap::seq::runtime_args`: `INLINE_BYTES`, `NEW_INLINE_BYTES`,
-// `BUFFER_PREFIX`, `seq::FAULT_STATUS`, `seq::HEADER_BYTES`).
-const INLINE_BYTES: u64 = 65536;
-const NEW_INLINE_BYTES: u64 = 32;
-const BUFFER_PREFIX: u64 = 8;
-const FAULT_STATUS: u64 = 71;
-const HEADER_BYTES: u64 = 24;
-// The triples' operating system word that makes the Windows flag.
-const WINDOWS: Str = "windows";
 
 // Decimal digits, from ASCII `0`.
 const DECIMAL_BASE: u64 = 10;
@@ -152,96 +122,11 @@ fn put_bytes(inout out: ChunkSeq[u8], in b: Slice[u8]) {
     out.extend(in b);
 }
 
-// Whether `word` occurs in `s`.
-fn contains(in s: Slice[u8], in word: Str) -> bool {
-    let w = word.as_bytes();
-    if w.len() > s.len() {
-        return false;
-    }
-    for at in 0..wrapping_add(wrapping_sub(s.len(), w.len()), 1) {
-        let mut same = true;
-        for i in 0..w.len() {
-            if s.try_get(wrapping_add(at, i)).unwrap_or(0) != w.try_get(i).unwrap_or(0) {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return true;
-        }
-    }
-    false
-}
-
-// @vesper/native-lib's request (packages/vesper-native-lib/src/lib.ves
-// and exports.ves) for the library whose interface is `e`, over the calls
-// input `calls`.
-fn request_of(
-    in triple: Slice[u8],
-    in e: NativeExports,
-    in interface: Slice[u8],
-    in calls: Slice[u8],
-    det_float: bool
-) -> ChunkSeq[u8] {
-    let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_bytes(inout q, in triple);
-    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    flags.extend(in FLAGS.as_bytes());
-    if det_float {
-        flags.extend(in NAN_FLAG.as_bytes());
-    }
-    put_bytes(inout q, in flags.as_slice());
-    put_bytes(inout q, in MODULE_NAME.as_bytes());
-    put_word(inout q, KEEP_CLIF);
-    put_word(inout q, SOURCE_LOCATIONS);
-    q.extend(in e.exports.as_slice());
-    put_bytes(inout q, in calls);
-    q.extend(in e.wide.as_slice());
-    if e.v2 {
-        put_word(inout q, 1);
-        put_word(inout q, if contains(in triple, WINDOWS) { 1 } else { 0 });
-        put_word(inout q, INLINE_BYTES);
-        put_word(inout q, NEW_INLINE_BYTES);
-        put_word(inout q, BUFFER_PREFIX);
-        put_word(inout q, FAULT_STATUS);
-        put_word(inout q, HEADER_BYTES);
-        put_bytes(inout q, in interface);
-    } else {
-        put_word(inout q, 0);
-    }
-    q
-}
-
-// @vesper/native-lib's request for the library at `root`, whose
-// interface (`native_exports`' input) is `interface` and whose root
-// module ends with the instance wrappers `wrappers`, as Stage 2 builds
-// it; or why it was not built.
-fn stage2_request(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in interface: Slice[u8],
-    in wrappers: Slice[u8]
-) -> (u64, ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    let e = native_exports(in interface);
-    let os = target_os(in triple);
-    let calls = stage2_calls_input_with(
-        in root,
-        in os.as_slice(),
-        in e.roots.as_slice(),
-        OPTIMIZE,
-        in wrappers
-    );
-    if calls.declined != CALLS_OK {
-        return (OBJECT_NO_CALLS, ChunkSeq::new[u8]());
-    }
-    let req = request_of(in triple, in e, in interface, in calls.bytes.as_slice(), calls.det_float);
-    (OBJECT_BUILT, req)
-}
-
 // Parks the request for the library at `root` (whose interface is parked
-// at `object`) at `object`, as `stage2_request` makes it or read from the
-// `--request` file. `OBJECT_BUILT` when it was parked, else why not, or
-// `EXPORT_IO` when a file could not be read or written.
+// at `object`) at `object`, as @vesper/export-build's `native_request`
+// makes it or read from the `--request` file. `OBJECT_BUILT` when it was
+// parked, else why not, or `EXPORT_IO` when a file could not be read or
+// written.
 fn request_step(
     in root: Slice[u8],
     in triple: Slice[u8],
@@ -260,12 +145,13 @@ fn request_step(
             if end < start || end > parked.len() {
                 (OBJECT_NO_CALLS, ChunkSeq::new[u8]())
             } else {
-                stage2_request(
+                let (made, req) = native_request(
                     in root,
                     in triple,
                     in parked[start..end],
                     in parked[end..parked.len()]
-                )
+                );
+                (if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }, req)
             }
         };
         write_path(in object, in req.as_slice());
@@ -274,22 +160,6 @@ fn request_step(
         return v => v,
         raise(_e, _k) => EXPORT_IO,
     }
-}
-
-// @vesper/native-lib's answer to `req`: whether it built the object, and
-// the object or the error text.
-fn object_of(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
-    let answer = library_object(in req);
-    let status = answer.as_slice().try_read_u64_le(0).unwrap_or(ANSWER_MALFORMED);
-    let len = answer.as_slice().try_read_u64_le(WORD_BYTES).unwrap_or(0);
-    let start = wrapping_add(WORD_BYTES, WORD_BYTES);
-    let end = wrapping_add(start, len);
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if end < start || end > answer.len() {
-        return (false, text);
-    }
-    text.extend(in answer[start..end]);
-    (status == ANSWER_OK, text)
 }
 
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
@@ -385,7 +255,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
             write_path(in status.as_slice(), in pending.as_slice());
             let req = read_path(in object.as_slice());
             // A refused object's path holds native-lib's error instead.
-            let (built, bytes) = object_of(in req.as_slice());
+            let (built, bytes) = library_object_bytes(in req.as_slice());
             write_path(in object.as_slice(), in bytes.as_slice());
             reported = if built { OBJECT_BUILT } else { OBJECT_FAILED };
         } else if export_reason == widen_u64(DECLINE_NONE) {
