@@ -3842,6 +3842,101 @@ fn vesper_seq_drop_slots_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
+/// `in` string and slice views passed to plain calls (#2751): string
+/// literals, `String` and `Str` parameters, `as_str`, `as_bytes` and
+/// `as_slice` views, and a callee whose row is a capability effect only.
+/// `of_local`'s `String` local is a drop slot (`SeqDrop::Str`), which
+/// stays with the walk.
+const VIEW_ARGS: &str = "
+fn str_len(in s: Str) -> u64 {
+    wrapping_add(s.len(), 1)
+}
+fn text_len(in s: String) -> u64 {
+    wrapping_mul(s.len(), 3)
+}
+fn byte_count(in xs: Slice[u8]) -> u64 {
+    wrapping_add(xs.len(), 5)
+}
+fn word_sum(in xs: Slice[u64], d: u64) -> u64 {
+    wrapping_add(xs.len(), d)
+}
+fn timed(in s: Str, x: u64) -> u64 eff [ConstTime] {
+    wrapping_mul(x, 5)
+}
+fn of_literal() -> u64 {
+    str_len(in \"hello\")
+}
+fn of_param(in s: Str) -> u64 {
+    wrapping_add(str_len(in s), byte_count(in s.as_bytes()))
+}
+fn of_text(in s: String) -> u64 {
+    text_len(in s) ^ str_len(in s.as_str())
+}
+fn of_local(d: u64) -> u64 {
+    let s: String = \"local text\";
+    wrapping_add(text_len(in s), d)
+}
+fn of_slice(in xs: Slice[u64], d: u64) -> u64 {
+    word_sum(in xs, d)
+}
+fn of_seq(in q: ChunkSeq[u64]) -> u64 {
+    word_sum(in q.as_slice(), 2)
+}
+fn of_timed() -> u64 eff [ConstTime] {
+    timed(in \"abc\", 3)
+}
+fn accumulate(inout acc: u64, x: u64) -> Unit eff [ConstTime] {
+    acc = wrapping_add(acc, x);
+}
+fn digested(x: u64) -> u64 eff [ConstTime] {
+    let mut acc: u64 = 7;
+    accumulate(inout acc, x);
+    acc
+}
+fn main() -> i64 {
+    let mut q: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    q.push(7);
+    q.push(11);
+    let t: String = \"some text\";
+    let a = of_literal() ^ of_param(in \"view\") ^ of_text(in t) ^ of_local(4);
+    let b = of_slice(in q.as_slice(), 9) ^ of_seq(in q) ^ of_timed() ^ digested(5);
+    wrapping_i64(a ^ wrapping_mul(b, 7))
+}
+";
+
+#[test]
+fn vesper_view_arguments_to_plain_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(VIEW_ARGS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("view_args", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "view_args: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_VIEW_ARGS_EMITTED / 2
+        } else {
+            MIN_VIEW_ARGS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} view argument functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `VIEW_ARGS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_VIEW_ARGS_EMITTED: u64 = 52;
+
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
 /// a plain generic struct, a generic calling a non-generic function, and

@@ -4110,6 +4110,12 @@ impl Gen {
         for k in 0..h.lname.len() {
             let name = u64_at(in h.lname, k);
             let t = n32(u64_at(in h.lty, k));
+            if self.body_string_type(t) && !self.body_borrowed_param(in h, name) {
+                // A `String` the body owns is a drop slot of its own
+                // (`fip::seq_drop_plan`'s `SeqDrop::Str`), which stays with
+                // the walk.
+                return false;
+            }
             if !self.body_seq_type(t) {
                 continue;
             }
@@ -4333,6 +4339,23 @@ impl Gen {
         true
     }
 
+    // Whether `t` is an owned `String` (#2751).
+    fn body_string_type(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        n.kind == TyKind::Named && n.n == 0 && n.name == self.ctx.world.k.string
+    }
+
+    // Whether local `name` is a parameter the body borrows (not `sink`).
+    fn body_borrowed_param(in self, in h: Header, name: u64) -> bool {
+        for j in 0..h.params.len() {
+            if u64_at(in h.params, j) == name {
+                return u64_at(in h.ppass, j) != PASS_SINK;
+            }
+        }
+        false
+    }
+
     // The local a growing sequence operation `i` writes its grown handle
     // back to (`seq_write_back`): its receiver's place, a whole local.
     // NONE64 for any other receiver.
@@ -4546,10 +4569,28 @@ impl Gen {
         add(i, PAT_WILD_WORDS)
     }
 
+    // Whether `f`'s effect row is empty (`register_locals`' pure callee):
+    // the header's effects word after its parameters and result.
+    fn body_pure(inout self, f: FnRow) -> bool {
+        let mut i = f.ha;
+        let np = self.program.op(i);
+        i = inc(i);
+        for k in 0..np {
+            let nproj = self.program.op(add(i, 2));
+            // name, pass, projection count, projections, then type, span
+            // start, span end
+            i = add(add(add(i, 3), nproj), 3);
+        }
+        let effects = n32(self.program.op(inc(i)));
+        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
+        row.tail == 0 && row.n == 0
+    }
+
     // The locals that keep a home slot on the optimize path as well
-    // (`register_locals`): those lent `inout` or `sink` to a call that may
-    // fail, which writes through the slot before it can leave (#2614), or
-    // to `Fail::raise` (#2657), which is no function and so not pure.
+    // (`register_locals`): those lent `inout` or `sink` to a call with a
+    // non-empty effect row, which may fail or perform an effect and so
+    // writes through the slot (#2614, #2751), or to `Fail::raise` (#2657),
+    // which is no function and so not pure.
     pub fn body_homed(inout self, f: FnRow) -> ChunkSeq[u64] {
         let mut homed: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for bi in 0..f.bc {
@@ -4572,13 +4613,12 @@ impl Gen {
                 if callee == NONE64 && name != self.ops.fail_raise {
                     continue;
                 }
-                let fails = if callee == NONE64 {
-                    1
+                let pure = if callee == NONE64 {
+                    false
                 } else {
-                    let ch = self.body_header(self.program.function(callee));
-                    ch.fails.len()
+                    self.body_pure(self.program.function(callee))
                 };
-                if fails == 0 {
+                if pure {
                     continue;
                 }
                 for k in 0..n {

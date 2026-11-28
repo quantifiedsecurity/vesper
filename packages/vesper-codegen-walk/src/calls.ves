@@ -31,8 +31,8 @@ use @vesper/place-ir::{FnRow, Program, read_program};
 use @vesper/place-ir::codes::{Op};
 use @vesper/codegen-calls::data::{Calls, ParamInfo, read_calls};
 use @vesper/codegen-calls::instances::{
-    Conc, Found, IVars, Syms, concrete, contains_function, discover_roots, fail_only,
-    function_value_instance, instance_key, is_foreign, is_root, ivars_new, program_facts,
+    Conc, Found, IVars, Syms, capability_only, concrete, contains_function, discover_roots,
+    fail_only, function_value_instance, instance_key, is_root, ivars_new, program_facts,
     specialized, syms_new
 };
 use @vesper/codegen-calls::abi::{
@@ -75,13 +75,15 @@ const HEADER_PAIR_WORDS: u64 = 2;
 const ARG_ROOT: u64 = 2;
 const ARG_PATH: u64 = 3;
 // The callee names of other lowerings (src/ffi_lowering/types.rs,
-// src/integer_widths.rs, src/atomics.rs, src/arrays.rs) and the slice type
-// (src/seq.rs).
+// src/integer_widths.rs, src/atomics.rs, src/arrays.rs), the slice type
+// (src/seq.rs) and the text types (src/strings.rs).
 const PINNED_ADDRESS: Str = "Pinned::address";
 const MUL_WIDE: Str = "mul_wide";
 const PARALLEL_FOR: Str = "parallel_for";
 const TABLE_PREFIX: Str = "$table$";
 const SLICE_TYPE: Str = "Slice";
+const STRING_TYPE: Str = "String";
+const STR_TYPE: Str = "Str";
 const LEADING_ZEROS: Str = "leading_zeros_";
 const TRAILING_ZEROS: Str = "trailing_zeros_";
 const COUNT_ONES: Str = "count_ones_";
@@ -100,6 +102,9 @@ copy struct Builtins {
     parallel_for: u32,
     // `seq::SLICE_TYPE`
     slice: u32,
+    // `strings::STRING_TYPE` and `strings::STR_TYPE`
+    string: u32,
+    str_: u32,
 }
 
 fn builtins_new(inout names: Names) -> Builtins {
@@ -108,6 +113,8 @@ fn builtins_new(inout names: Names) -> Builtins {
         mul_wide: names.intern(in MUL_WIDE.as_bytes()),
         parallel_for: names.intern(in PARALLEL_FOR.as_bytes()),
         slice: names.intern(in SLICE_TYPE.as_bytes()),
+        string: names.intern(in STRING_TYPE.as_bytes()),
+        str_: names.intern(in STR_TYPE.as_bytes()),
     }
 }
 
@@ -235,6 +242,15 @@ fn handle_type(inout t: Types, k: Syms, ty: u32) -> bool {
     node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq
 }
 
+// A string or slice view (`strings::is_text`, `seq::is_slice_type`),
+// which a call passes `in` as the address of its header (#2751).
+fn view_type(in t: Types, b: Builtins, ty: u32) -> bool {
+    let node = t.node(ty);
+    node.kind == TyKind::Named
+        && ((node.n == 0 && (node.name == b.string || node.name == b.str_))
+            || (node.n == 1 && node.name == b.slice))
+}
+
 // A graph's locals (`FunctionIr::locals`): local i is `names[i]` of type
 // `tys[i]`.
 struct Locals {
@@ -344,16 +360,8 @@ fn plain_call(
     let f = concrete(inout t, inout names, in d, callee, in inst);
     let fails = fail_only(inout t, in names, in wd, k, in f);
     let row = t.row(info.row);
-    // A row of foreign-library effects only (`Ffi[Lib]`, #2751): the callee
-    // is compiled once like a pure one, its operations direct native calls.
-    let mut foreign = true;
-    for j in 0..w(row.n) {
-        if !is_foreign(in names, t.effect_at(add(w(row.a), j)).name) {
-            foreign = false;
-        }
-    }
     if capability != 0
-        || (row.n != 0 && !fails && !foreign)
+        || (!capability_only(in t, in names, k, info.row) && !fails)
         || row.tail != 0
         || intercepted(in names, k, b, callee)
         || d.is_stub(callee)
@@ -420,7 +428,8 @@ fn plain_call(
         let param = f.param(j);
         if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
             && !in_aggregate(inout ls, inout t, inout names, in wd, k, b, param)
-            && !(widen_u64(param.pass) == PASS_IN && handle_type(inout t, k, param.ty))
+            && !(widen_u64(param.pass) == PASS_IN
+                && (handle_type(inout t, k, param.ty) || view_type(in t, b, param.ty)))
         {
             return NO_CALLEE;
         }
