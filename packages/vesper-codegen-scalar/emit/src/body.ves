@@ -201,6 +201,12 @@ const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
 // `ChunkSeq::with_capacity` (`seq_make`), then its element stride.
 const SEQ_WITH_CAPACITY: u64 = 41;
+// `SEQ_FUSED_TRY_GET` and `SEQ_TRY_GET` of a `ChunkSeq` receiver.
+const SEQ_FUSED_CHUNK_TRY_GET: u64 = 42;
+const SEQ_CHUNK_TRY_GET: u64 = 43;
+// `SEQ_TRY_GET` and `SEQ_CHUNK_TRY_GET` with an `Option` kept as words.
+const SEQ_TRY_GET_WORDS: u64 = 44;
+const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
 const SEQ_MAKE: Str = "vesper_seq_make";
 // The length a request past the address space saturates to.
 const SATURATED_LEN: i64 = -1;
@@ -2678,8 +2684,8 @@ impl Body {
             let at = ins_iadd(inout b, data, y);
             return ins_uload8(inout b, ty_i64(), PLAIN, at, 0);
         }
-        if form == SEQ_LAST {
-            return self.seq_last(inout b, inout w, x);
+        if form == SEQ_LAST || form == SEQ_TRY_GET_WORDS || form == SEQ_CHUNK_TRY_GET_WORDS {
+            return self.seq_last(inout b, inout w, x, y, form);
         }
         if form == SEQ_AS_SLICE {
             // `seq_slice_value` of the sequence's `seq_view`: the view
@@ -2733,12 +2739,16 @@ impl Body {
             let value = ins_uload8(inout b, ty_i64(), PLAIN, at, 0);
             return self.option_close(inout b, inout w, in o, value);
         }
-        if form == SEQ_FUSED_TRY_GET {
+        if form == SEQ_FUSED_TRY_GET || form == SEQ_FUSED_CHUNK_TRY_GET {
             // `seq_fused_try_get`: the view, the bounds check and the
             // element address, each in a variable the arms read; the
             // walk's zero is the instruction's value.
             let stride = w.next();
-            let (handle, start, len) = self.seq_view(inout b, x);
+            let (handle, start, len) = if form == SEQ_FUSED_TRY_GET {
+                self.seq_view(inout b, x)
+            } else {
+                self.chunk_view(inout b, x)
+            };
             let check = ins_icmp(inout b, cc_ult(), y, len);
             let valid = ins_uextend(inout b, ty_i64(), check);
             let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
@@ -2751,13 +2761,17 @@ impl Body {
             self.fused.push(widen_u64(addr_var.id));
             return ins_iconst(inout b, ty_i64(), 0);
         }
-        if form == SEQ_TRY_GET {
-            // `seq_op`'s `try_get` of a slice (#2654): its view, the bound
-            // check, then `seq_option` around `seq_elem_addr` and
+        if form == SEQ_TRY_GET || form == SEQ_CHUNK_TRY_GET {
+            // `seq_op`'s `try_get` (#2654): its view, the bound check,
+            // then `seq_option` around `seq_elem_addr` and
             // `seq_load_elem`.
             let stride = w.next();
             let lane = w.next();
-            let (handle, start, len) = self.seq_view(inout b, x);
+            let (handle, start, len) = if form == SEQ_TRY_GET {
+                self.seq_view(inout b, x)
+            } else {
+                self.chunk_view(inout b, x)
+            };
             let valid = ins_icmp(inout b, cc_ult(), y, len);
             let o = self.option_open(inout b, in m, inout w, dest, valid);
             if is_invalid(o.out) {
@@ -3213,7 +3227,7 @@ impl Body {
         }
     }
 
-    // A slice's `last` (#2653) through `seq_option` with a two-word
+    // A slice's `last` or a `try_get` (#2653) through `seq_option` with a two-word
     // request: the `Option`'s tag and payload joined at a block of two
     // words, each then coerced and defined; the walk's zero is the
     // instruction's own value.
@@ -3221,13 +3235,23 @@ impl Body {
         inout self,
         inout b: Builder,
         inout w: Words,
-        x: Value
+        x: Value,
+        y: Value,
+        form: u64
     ) -> Value eff [Ffi[Cranelift]] {
         let stride = w.next();
         let none_tag = w.next();
         let some_tag = w.next();
-        let (handle, start, len) = self.seq_view(inout b, x);
-        let present = ins_icmp_imm(inout b, cc_ne(), len, 0);
+        let (handle, start, len) = if form == SEQ_CHUNK_TRY_GET_WORDS {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let present = if form == SEQ_LAST {
+            ins_icmp_imm(inout b, cc_ne(), len, 0)
+        } else {
+            ins_icmp(inout b, cc_ult(), y, len)
+        };
         let none = create_block(inout b);
         let some = create_block(inout b);
         let done = create_block(inout b);
@@ -3242,8 +3266,12 @@ impl Body {
         none_args.push(zero.id);
         ins_jump(inout b, done, in none_args.as_slice());
         switch_to_block(inout b, some);
-        let last = ins_iadd_imm(inout b, len, -1);
-        let addr = self.seq_elem_addr(inout b, handle, start, last, stride);
+        let at = if form == SEQ_LAST {
+            ins_iadd_imm(inout b, len, -1)
+        } else {
+            y
+        };
+        let addr = self.seq_elem_addr(inout b, handle, start, at, stride);
         let value = if stride == STRIDE_BYTE {
             ins_uload8(inout b, ty_i64(), PLAIN, addr, 0)
         } else if stride == STRIDE_HALF {

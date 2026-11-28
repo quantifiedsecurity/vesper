@@ -4570,3 +4570,127 @@ fn vesper_seq_capacity_matches() {
 /// `SEQ_CAPACITY`'s functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_SEQ_CAPACITY_EMITTED: u64 = 12;
+
+/// `try_get` of a `ChunkSeq` in the body hook (#2653): fused with its
+/// `match` (`byte_at`) and kept as `Option` words (`word_at`), and a
+/// slice's kept as words (`small_at`).
+const CHUNK_TRY_GET: &str = "
+fn byte_at(in s: ChunkSeq[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+fn word_at(in s: ChunkSeq[u64], i: u64) -> Option[u64] {
+    s.try_get(i)
+}
+fn small_at(in s: Slice[u16], i: u64) -> Option[u16] {
+    s.try_get(i)
+}
+fn main() -> i64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    s.push(37);
+    let mut q: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    q.push(5);
+    let mut h: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    h.push(300);
+    let w = match word_at(in q, 0) {
+        Option::Some(x) => x,
+        Option::None => 9,
+    };
+    let v = match small_at(in h.as_slice(), 1) {
+        Option::Some(x) => widen_u64(x),
+        Option::None => 11,
+    };
+    wrapping_i64(widen_u64(byte_at(in s, 0)) ^ widen_u64(byte_at(in s, 4)) ^ w ^ v)
+}
+";
+
+#[test]
+fn vesper_chunk_try_get_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CHUNK_TRY_GET);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("chunk_try_get", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "chunk_try_get: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CHUNK_TRY_GET_EMITTED / 2
+        } else {
+            MIN_CHUNK_TRY_GET_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} try_get functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CHUNK_TRY_GET`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_CHUNK_TRY_GET_EMITTED: u64 = 12;
+
+/// A sequence drop slot of copy structs (#2767, ignis's `assemble`):
+/// freeing it frees no elements, as for scalars, in the local and as a
+/// borrowed parameter.
+const STRUCT_SEQ_DROPS: &str = "
+copy struct Pos {
+    a: u32,
+    b: u32,
+}
+
+fn size_of(in ps: ChunkSeq[Pos]) -> u64 {
+    ps.len()
+}
+
+fn count_pos(n: u64) -> u64 {
+    let ps: ChunkSeq[Pos] = ChunkSeq::new[Pos]();
+    wrapping_add(size_of(in ps), n)
+}
+
+fn main() -> i64 {
+    wrapping_i64(count_pos(3))
+}
+";
+
+#[test]
+fn vesper_struct_seq_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STRUCT_SEQ_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("struct_seq_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "struct_seq_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STRUCT_SEQ_DROPS_EMITTED / 2
+        } else {
+            MIN_STRUCT_SEQ_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} struct sequence functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STRUCT_SEQ_DROPS`' functions emitted from Vesper on this test's
+/// thread, both settings, both comparisons of a JIT-running host.
+const MIN_STRUCT_SEQ_DROPS_EMITTED: u64 = 6;

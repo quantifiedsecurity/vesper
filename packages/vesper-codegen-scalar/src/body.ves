@@ -53,7 +53,9 @@ use super::blocks::{layout};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
     WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR,
-    WHY_TRAILER, WHY_VALUE_LANE, why_of
+    WHY_TRAILER, WHY_VALUE_LANE, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
+    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
+    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -228,6 +230,14 @@ const SEQ_STR_RESERVE: u64 = 40;
 // sequence runtime, with room for the capacity's elements of the stride
 // that follows.
 const SEQ_WITH_CAPACITY: u64 = 41;
+// `SEQ_FUSED_TRY_GET` and `SEQ_TRY_GET` of a `ChunkSeq` receiver, whose
+// view is the sequence itself from 0.
+const SEQ_FUSED_CHUNK_TRY_GET: u64 = 42;
+const SEQ_CHUNK_TRY_GET: u64 = 43;
+// `SEQ_TRY_GET` and `SEQ_CHUNK_TRY_GET` whose `Option` is kept as its tag
+// and payload words, as `SEQ_LAST`'s is.
+const SEQ_TRY_GET_WORDS: u64 = 44;
+const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -3433,7 +3443,7 @@ impl Gen {
         // kept for the arms' binds.
         let fused = self.body_fused_at(dest);
         if fused != NONE64 {
-            if !slice || n != 2 || label != ops_s.seq_try_get || kept != 0 {
+            if !(slice || chunk) || n != 2 || label != ops_s.seq_try_get || kept != 0 {
                 return false;
             }
             let (stride, lane) = self.body_elem(receiver);
@@ -3442,13 +3452,27 @@ impl Gen {
             }
             set(inout self.fused, add(fused, FUSED_STRIDE), stride);
             set(inout self.fused, add(fused, FUSED_LANE), lane);
-            extra.push(SEQ_FUSED_TRY_GET);
+            extra.push(
+                if chunk {
+                    SEQ_FUSED_CHUNK_TRY_GET
+                } else {
+                    SEQ_FUSED_TRY_GET
+                }
+            );
             extra.push(stride);
             return true;
         }
         // An `Option` result kept as its tag and payload words (#2653).
         if slice && n == 1 && label == ops_s.seq_last {
-            return self.body_seq_option(in h, i, dest, kept, receiver, inout extra);
+            return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_LAST, inout extra);
+        }
+        if (slice || chunk) && n == 2 && label == ops_s.seq_try_get && kept != 0 {
+            let form = if chunk {
+                SEQ_CHUNK_TRY_GET_WORDS
+            } else {
+                SEQ_TRY_GET_WORDS
+            };
+            return self.body_seq_option(in h, i, dest, kept, receiver, form, inout extra);
         }
         if kept != 0 {
             return false;
@@ -3580,18 +3604,57 @@ impl Gen {
             extra.push(SEQ_TRY_BYTE_AT);
             return self.body_option(in h, i, self.ctx.world.k.u8_, inout extra);
         }
-        if slice && n == 2 && label == ops_s.seq_try_get {
+        if (slice || chunk) && n == 2 && label == ops_s.seq_try_get {
             let (stride, lane) = self.body_elem(receiver);
             if stride == 0 {
                 return false;
             }
-            extra.push(SEQ_TRY_GET);
+            extra.push(
+                if chunk {
+                    SEQ_CHUNK_TRY_GET
+                } else {
+                    SEQ_TRY_GET
+                }
+            );
             extra.push(stride);
             extra.push(lane);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
         false
+    }
+
+    // An `Op::Seq` refusal's detail (refusals.ves `SEQ_WHY_*`): its
+    // label's code, operand count and receiver's kind.
+    fn body_seq_why(inout self, in h: Header, i: InstRow) -> u64 {
+        let label = self.program.pool_row(self.program.op(i.a)).label;
+        let n = self.program.op(inc(i.a));
+        let mut receiver = SEQ_RECEIVER_NONE;
+        let v = if n == 0 {
+            NONE64
+        } else {
+            self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))))
+        };
+        if v != NONE64 {
+            let t = default_type(inout self.ctx.types, n32(u64_at(in h.vty, v)));
+            let node = self.ctx.types.node(t);
+            let k = self.ctx.world.k;
+            receiver = if node.kind != TyKind::Named {
+                SEQ_RECEIVER_OTHER
+            } else if node.name == k.slice {
+                SEQ_RECEIVER_SLICE
+            } else if node.name == k.chunk_seq {
+                SEQ_RECEIVER_CHUNK
+            } else if node.name == k.string || node.name == k.str_ {
+                SEQ_RECEIVER_TEXT
+            } else {
+                SEQ_RECEIVER_OTHER
+            };
+        }
+        widen_u64(Op::Seq)
+            | (seq_label_code(in self.ctx.names, label) << SEQ_WHY_LABEL_SHIFT)
+            | (n << SEQ_WHY_COUNT_SHIFT)
+            | (receiver << SEQ_WHY_RECEIVER_SHIFT)
     }
 
     // Whether value `v` is the receiver a string operation borrows
@@ -3761,6 +3824,7 @@ impl Gen {
         dest: u64,
         kept: u64,
         receiver: u32,
+        form: u64,
         inout extra: ChunkSeq[u64]
     ) -> bool {
         if kept != OPTION_WORDS {
@@ -3771,7 +3835,7 @@ impl Gen {
         if stride == 0 || lane != LANE_I64 {
             return false;
         }
-        extra.push(SEQ_LAST);
+        extra.push(form);
         extra.push(stride);
         // The tags of `Option`'s variants (`Layout::variant`).
         let mark = self.layouts.mark();
@@ -4049,9 +4113,11 @@ impl Gen {
             if !self.body_seq_type(t) {
                 continue;
             }
-            // Only sequences of scalars: freeing one frees no elements.
+            // Only sequences of scalars or of elements that need no drop:
+            // freeing one frees no elements.
             let seq = default_type(inout self.ctx.types, t);
-            if !self.body_register(self.ctx.types.arg(seq, 0)) {
+            let elem = self.ctx.types.arg(seq, 0);
+            if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
                 return false;
             }
             let mut param = false;
@@ -4764,7 +4830,12 @@ impl Gen {
                     inout block_words
                 ) {
                     if self.why == WHY_NONE {
-                        self.why = why_of(WHY_INST_ARM, widen_u64(inst.op));
+                        let detail = if inst.op == Op::Seq {
+                            self.body_seq_why(in h, inst)
+                        } else {
+                            widen_u64(inst.op)
+                        };
+                        self.why = why_of(WHY_INST_ARM, detail);
                     }
                     return false;
                 }
