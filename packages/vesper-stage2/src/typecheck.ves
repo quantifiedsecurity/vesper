@@ -1720,6 +1720,29 @@ fn diverges_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     }
 }
 
+// Whether `body` (through blocks without statements) names the binding
+// pattern `pid` makes.
+fn passes_binding(in a: Ast, pid: u64, body: u64) -> bool {
+    let p = match a.pts.try_get(pid) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let mut tail = body;
+    loop {
+        match a.exs.try_get(tail) {
+            Option::Some(b) => {
+                if b.kind == X_BLOCK && b.n == 0 && b.b != NONE64 {
+                    tail = b.b;
+                } else {
+                    return p.kind == Pat::Bind && b.kind == X_NAME && b.a == p.a;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    false
+}
+
 fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
         Option::Some(ex) => {
@@ -1734,6 +1757,27 @@ fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
                 // A block, `if` or `match` of literals joins them into a
                 // literal (`IntLiteral`).
                 ex.b != NONE64 && is_int_lit_expr(in tc, in a, ex.b)
+            } else if ex.kind == X_HANDLE {
+                // A handler has its return clause's type: a literal's when
+                // that clause's body is one, or passes on a literal handled
+                // body (`return v => v`).
+                match a.hds.try_get(ex.a) {
+                    Option::Some(h) => match a.cls.try_get(h.return_clause) {
+                        Option::Some(rc) => {
+                            is_int_lit_expr(in tc, in a, rc.body)
+                                || (!h.has_state
+                                    && rc.pattern_count > 0
+                                    && is_int_lit_expr(in tc, in a, h.body)
+                                    && passes_binding(
+                                        in a,
+                                        u64_at(in a.xs, rc.pattern_start),
+                                        rc.body
+                                    ))
+                        },
+                        Option::None => false,
+                    },
+                    Option::None => false,
+                }
             } else if ex.kind == X_IF {
                 // A diverging branch joins as `Never`, which the literal
                 // branch's `IntLiteral` absorbs.
@@ -2303,9 +2347,26 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             if hint != NONE32 {
                 exp = hint;
             }
-            let vt = check_owned_expr(inout tc, in a, val, exp);
+            let mut vt = check_owned_expr(inout tc, in a, val, exp);
             // Checked first: a diverging branch of `val` joins as `Never`.
             let open = may_open && is_int_lit_expr(in tc, in a, val);
+            // A literal handler (`IntLiteral`) bound with a kind takes it
+            // (`refine_annotation` of the handler's span).
+            if is_let != 0
+                && is_int_ty(in tc, exp)
+                && vt != exp
+                && is_int_lit_expr(in tc, in a, val)
+            {
+                match a.exs.try_get(val) {
+                    Option::Some(ve) => {
+                        if ve.kind == X_HANDLE {
+                            retype_span(inout tc, ve.s0, ve.s1, exp);
+                            vt = exp;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
             if is_let != 0 {
                 if tc.types.kind(exp) != TyKind::Infer && vt != exp && is_join(in a, val) {
                     constrain_literals(inout tc, in a, val, exp);

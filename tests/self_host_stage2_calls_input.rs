@@ -95,13 +95,13 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 77;
+const MIN_SAME_FUNCTIONS: usize = 82;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option prelude parsed from its file as Rust parses it).
-const MIN_SAME_PORT_FUNCTIONS: usize = 20796;
+const MIN_SAME_PORT_FUNCTIONS: usize = 20798;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -429,6 +429,14 @@ pub fn pick(t: [u64; 4], x: u64) -> u64 { t[lane(x)] }",
         "fn take(in s: ChunkSeq[u8]) -> u64 { s.len() }
 pub fn part(d: u64, in s: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] { if d != 0 { let n = take(in s); n / d } else { 0 } }",
         &["part", "take"],
+    ),
+    // A literal handler type bound to a `let` its uses type (`failed` is
+    // `u64`): the handler's span takes that kind.
+    (
+        "handler_literals",
+        "fn emit(x: u64) -> u64 { x }
+pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => d, }; emit(wrapping_sub(failed, 1000)) }",
+        &["code", "emit"],
     ),
     (
         "floats",
