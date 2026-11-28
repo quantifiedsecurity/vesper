@@ -60,9 +60,7 @@ use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, pass_steps, run_steps
 use @vesper/native-vectorize::{vectorize_script};
 use @vesper/native-cold-outline::{outline_script};
 use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
-use @vesper/codegen-scalar::refusals::{
-    WHY_ENUM_FACTS, WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of
-};
+use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Op, Program, Term, read_program};
@@ -75,8 +73,6 @@ use self::declare::{
     declared_new, exports_new
 };
 use self::generic::{NO_INSTANCE_PLAN, instance_plans};
-use self::enums::{graph_enums};
-use @vesper/check-layout::{layouts_new};
 
 // The answer's status words.
 const OK: u64 = 0;
@@ -600,11 +596,20 @@ fn plans_of(
     in d: Declared,
     executable: bool
 ) -> Plans {
-    let (plan_words, row_whys) = codegen_scalar_body_plan_prefix_why(in program, in foreign);
-    let mut words = plan_words;
     // A generic instance takes the plan of its own substituted graph
-    // (generic.ves), never its generic graph's.
-    let generic = instance_plans(in program, d.name_at.len(), d.optimize, executable);
+    // (generic.ves), never its generic graph's. On the optimize path every
+    // graph is planned with the small-enum facts (facts.ves).
+    let generic = instance_plans(in program, in foreign, d.name_at.len(), d.optimize, executable);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut row_whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if d.optimize {
+        words.extend(in generic.main.as_slice());
+        row_whys.extend(in generic.main_why.as_slice());
+    } else {
+        let (plan_words, whys) = codegen_scalar_body_plan_prefix_why(in program, in foreign);
+        words = plan_words;
+        row_whys = whys;
+    }
     // per program function: the start of its plan words
     let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
@@ -627,7 +632,6 @@ fn plans_of(
     let mut r = IrReader { pos: 0 };
     let mut c = read_ctx(inout r, in program);
     let p = read_program(inout r, in program, in c);
-    let mut ls = layouts_new();
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut graph: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut view_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -656,12 +660,6 @@ fn plans_of(
                     Option::None => NO_PLAN,
                 };
                 plain = if graph_plain(in p, j) { SET } else { 0 };
-                // An enum on the optimize path waits on the small-enum
-                // facts (enums.ves).
-                if d.optimize && graph_enums(inout ls, inout c, in p, j) {
-                    plan = NO_PLAN;
-                    reason = why_of(WHY_ENUM_FACTS, 0);
-                }
                 // The slice parameters the optimize path reads once at
                 // entry (`entry_views`); any other header hoist leaves the
                 // graph to the walk.
