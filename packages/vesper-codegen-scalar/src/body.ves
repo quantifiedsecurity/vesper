@@ -290,8 +290,8 @@ pub const INST_READ_COPY: u64 = 35;
 // A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
 // copies its words from the field's address into fresh zeroed storage.
 pub const INST_READ_FIELD_COPY: u64 = 36;
-// A struct field of a parameter assigned (#2811): the value stored at the
-// field's address, a struct's words copied.
+// A struct field of a parameter or local assigned (#2811, #2895): the
+// value stored at the field's address, a struct's words copied.
 pub const INST_WRITE_FIELD: u64 = 37;
 // The byte between the parts of a dotted place name.
 const PLACE_DOT: u8 = 46;
@@ -2337,17 +2337,6 @@ impl Gen {
         false
     }
 
-    // Whether local `k` is one of the function's parameters.
-    fn body_is_param(in self, in h: Header, k: u64) -> bool {
-        let name = u64_at(in h.lname, k);
-        for j in 0..h.params.len() {
-            if u64_at(in h.params, j) == name {
-                return true;
-            }
-        }
-        false
-    }
-
     // The symbols of dotted place name `place` (`place.split('.')`) into
     // `out`; false when a part is no known name.
     fn body_place_parts(in self, place: u32, inout out: ChunkSeq[u64]) -> bool {
@@ -2368,8 +2357,8 @@ impl Gen {
         true
     }
 
-    // `Op::Write` of a struct field of a parameter (#2811, fnptrs `swap`):
-    // the value's operand, then in `extra` the parameter's local, how the
+    // `Op::Write` of a struct field of a parameter or local (#2811, fnptrs
+    // `swap`): the value's operand, then in `extra` the root's local, how the
     // field is stored (STORE_AGGREGATE plus its size for a struct, else
     // the kind its store coerces to), the value's read kind, the
     // statement's kind and the field offsets.
@@ -2388,13 +2377,10 @@ impl Gen {
             return false;
         }
         let k = self.body_local(in h, u64_at(in parts, 0));
-        // A local's fields may be split into word variables on the
-        // optimize path (`aggregates::split_locals`), which the plan does
-        // not model: only a parameter's storage is written.
-        if k == NONE64
-            || !self.body_is_param(in h, k)
-            || !self.body_operand(in h, add(i.a, 2), inout ops)
-        {
+        // A local the optimize path splits into word variables
+        // (`aggregates::split_locals`) never gets here: the walk keeps such
+        // a graph for itself (`body_hook`), so the root is in memory.
+        if k == NONE64 || !self.body_operand(in h, add(i.a, 2), inout ops) {
             return false;
         }
         let local_ty = self.body_local_type(in h, k);
@@ -3009,12 +2995,10 @@ impl Gen {
                     kind = INST_PLACE;
                     extra.push(k);
                 } else if copied_field {
-                    // A local's fields may be split into word variables on
-                    // the optimize path (`aggregates::split_locals`), which
-                    // the plan does not model: only a parameter's field is
-                    // copied.
+                    // A split local's graph stays on the walk (see
+                    // `body_write_field`), so the field is in memory.
                     let size = self.body_product_size(i.ty);
-                    if !self.body_is_param(in h, k) || size == 0 || size % WORD_BYTES != 0 {
+                    if size == 0 || size % WORD_BYTES != 0 {
                         return false;
                     }
                     kind = INST_READ_FIELD_COPY;
