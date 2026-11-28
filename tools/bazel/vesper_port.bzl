@@ -17,16 +17,23 @@ Two ways to link the object:
 - A test links it directly with `-Clink-arg=$(location ...)`, as
   crates/vesper-port-pilot/BUILD.bazel does.
 
-Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag), the object,
-interface and binding come from the Stage 2 port builder
-(`//:vesper-port-builder.wasm`, run by the pinned wasmtime CLI) through
-`vesper-port-build`, which runs `//:bin/vesper` instead for each port the
-builder declines (#2666). The builder itself is built with the flag off.
+The object, interface and binding of each library in `STAGE2_OBJECTS`
+(crates/vesper-port-harness/stage2_objects.bzl: the ports whose Stage 2
+object is byte-identical with the Rust compiler's) come from the Stage 2
+port builder (`//:vesper-port-builder.wasm`, run by the pinned wasmtime CLI)
+on x86_64 Linux, through `vesper-port-build`, which runs `//:bin/vesper`
+instead if the builder declines (Rust retirement R1, #2834). A port with
+`edits` (a deliberately divergent object) stays with `//:bin/vesper`.
+Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
+every port tries the builder first the same way (#2666). The builder itself
+is built with the flag off.
 
 Port objects must never be dependencies of `//:vesper` or of
 `//crates/vesper-codegen-verified`; crates/vesper-port-harness/BUILD.bazel
 checks that with a query. See docs/maintenance/porting-a-crate.md.
 """
+
+load("//crates/vesper-port-harness:stage2_objects.bzl", "STAGE2_OBJECTS")
 
 # The object targets the configured platform, never the build machine's
 # CPU features (remote executors may have more than the test machine).
@@ -101,6 +108,17 @@ Stage2PortToolsInfo = provider(
 
 _STAGE2_PORTS = "//tools/bazel:stage2_ports"
 _NO_STAGE2_PORTS = "//tools/bazel:no_stage2_ports"
+
+# The builder on the platform the differential checks STAGE2_OBJECTS on
+# (x86_64 Linux), and `_STAGE2_PORTS` elsewhere.
+_STAGE2_OBJECT_TOOLS = "//tools/bazel:stage2_object_tools"
+
+def _stage2_tools(library, edits):
+    """The Stage 2 tools a port object uses: the builder by default for a
+    library in STAGE2_OBJECTS built from unedited source, else the flag."""
+    if library in STAGE2_OBJECTS and not edits:
+        return Label(_STAGE2_OBJECT_TOOLS)
+    return Label(_STAGE2_PORTS)
 
 def _without_stage2_ports_impl(_settings, _attr):
     return {_STAGE2_PORTS: _NO_STAGE2_PORTS}
@@ -263,7 +281,7 @@ vesper_port_object = rule(
             cfg = "target",
         ),
         "_stage2_ports": attr.label(
-            default = _STAGE2_PORTS,
+            default = _stage2_tools,
             providers = [Stage2PortToolsInfo],
         ),
     },

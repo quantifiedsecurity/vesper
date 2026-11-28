@@ -9,7 +9,11 @@
 //! binding of [`MIN_EXPORTS`] libraries must come out identical. The port
 //! builder makes @vesper/native-lib's request itself (slice 3g of #2659,
 //! #2733); [`MIN_OBJECTS`] is the progress meter for the objects: raise it
-//! as more of them come out identical.
+//! as more of them come out identical. Every library in
+//! [`stage2::default_objects`] (crates/vesper-port-harness/stage2_objects.bzl,
+//! which tools/bazel/vesper_port.bzl builds with the builder by default,
+//! #2834) must have an identical object; the test prints the identical
+//! libraries the list leaves out, to add there.
 //!
 //! Inputs: [`stage2::BUILDER_ENV`] (the composed component, from
 //! `//:vesper-port-builder.wasm`), the wasmtime CLI ([`stage2::wasmtime`])
@@ -130,6 +134,7 @@ fn rust_build(compiler: &Path, port: &Port, input: &Path, out: &Outputs) -> Resu
 #[derive(Default)]
 struct Tally {
     same: usize,
+    identical: Vec<&'static str>,
     differ: Vec<&'static str>,
     declined: BTreeMap<&'static str, Vec<&'static str>>,
 }
@@ -138,6 +143,7 @@ impl Tally {
     fn compare(&mut self, library: &'static str, rust: &Path, stage2: &Path) {
         if std::fs::read(rust).ok() == std::fs::read(stage2).ok() {
             self.same += 1;
+            self.identical.push(library);
         } else {
             self.differ.push(library);
         }
@@ -247,6 +253,25 @@ fn stage2_port_builder_matches_rust() {
         interface.differ.is_empty() && binding.differ.is_empty() && object.differ.is_empty(),
         "the port builder wrote outputs that differ from the Rust compiler's"
     );
+    let listed = stage2::default_objects();
+    let unlisted: Vec<_> = object
+        .identical
+        .iter()
+        .filter(|l| !listed.contains(l))
+        .collect();
+    if !unlisted.is_empty() {
+        eprintln!("  identical objects not in stage2_objects.bzl yet: {unlisted:?}");
+    }
+    let lost: Vec<_> = ports
+        .iter()
+        .map(|p| p.1)
+        .filter(|l| listed.contains(l) && !object.identical.contains(l))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "stage2_objects.bzl lists libraries whose Stage 2 object is no longer identical \
+         (Bazel builds them with the Stage 2 port builder by default): {lost:?}"
+    );
     if ports.len() == PORTS.len() {
         let exports = interface.same.min(binding.same);
         assert!(
@@ -257,6 +282,18 @@ fn stage2_port_builder_matches_rust() {
             object.same >= MIN_OBJECTS,
             "only {} objects identical",
             object.same
+        );
+    }
+}
+
+/// Every library tools/bazel/vesper_port.bzl builds with the builder by
+/// default is a port library, so a typo cannot leave a port on Rust.
+#[test]
+fn default_objects_are_port_libraries() {
+    for library in stage2::default_objects() {
+        assert!(
+            PORTS.iter().any(|p| p.1 == library),
+            "stage2_objects.bzl lists {library}, which no port links"
         );
     }
 }
