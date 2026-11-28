@@ -3015,6 +3015,11 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_open(nocapture in name: CStr, x: i32) -> ForeignVal[i32] errno;
     fn probe_vary(a: u32, ..., b: u64) -> ForeignVal[u32];
     fn probe_control(fd: i32, cmd: i32, ..., arg: i64) -> ForeignVal[i32] errno;
+    wire struct Words {
+        w0: u64, w1: u64, w2: u64
+    }
+    fn probe_stat(fd: i32, nocapture inout st: Words) -> ForeignVal[i32] errno;
+    fn probe_look(nocapture in st: Words) -> ForeignVal[u64];
 }
 "#;
 
@@ -3112,7 +3117,24 @@ fn controlled(fd: i32, arg: i64) -> i32 eff [Ffi[Probe]] {
     let (r, e) = Probe::probe_control(fd, 4, arg);
     if e == 4 { -1 } else { r }
 }
+fn new_words() -> Words {
+    Words { w0: 0, w1: 0, w2: 0 }
+}
+fn stat_of(fd: i32) -> u64 eff [Ffi[Probe]] {
+    let mut st = new_words();
+    let (r, _) = Probe::probe_stat(fd, inout st);
+    if r < 0 {
+        return 0;
+    }
+    st.w1
+}
+fn looked() -> u64 eff [Ffi[Probe]] {
+    let st = new_words();
+    Probe::probe_look(in st)
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _sa = stat_of(5);
+    let _lk = looked();
     let _va = varied(1, 2);
     let _ct = controlled(3, 4);
     let _er = status(3);
@@ -3325,8 +3347,10 @@ const MIN_FNPTRS_BODIES: u64 = 10;
 /// function pointer) and `named` and `find_step` (C string arguments, a
 /// refusable call's `Result`) and `status`, `moved` and `opens` (`errno`
 /// imports' `(value, code)` pairs, one refusable) and `varied` and
-/// `controlled` (variadic calls), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 44;
+/// `controlled` (variadic calls) and `new_words`, `stat_of` and `looked`
+/// (a struct in its C layout lent `inout` and `in` to a pointer), at both
+/// optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 50;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).

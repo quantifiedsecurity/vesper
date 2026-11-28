@@ -493,6 +493,9 @@ const FOREIGN_SOURCE_HANDLE_FIELD: u64 = 8;
 const FOREIGN_RESULT_SCALAR: u64 = 1;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 const FOREIGN_PARAM_CSTR: u64 = 4;
+const FOREIGN_PARAM_POINTER: u64 = 5;
+const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
+const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -1626,6 +1629,31 @@ impl Body {
                     self.use_local(inout b, l)
                 };
                 ins_load(inout b, ty_i64(), PLAIN, ptr, 0)
+            } else if source == FOREIGN_SOURCE_STRUCT_IN || source == FOREIGN_SOURCE_STRUCT_INOUT {
+                // `expr` copies the struct (`copy_bytes`, a word at a
+                // time); the call passes the copy (`in`) or the local's
+                // own storage (`inout`, `address`).
+                let l = w.next();
+                let size = w.next();
+                if l >= self.locals.len() {
+                    return Value { id: invalid() };
+                }
+                let from = self.use_local(inout b, l);
+                let copy = self.storage(inout b, in m, size);
+                let mut offset: u64 = 0;
+                loop {
+                    if offset >= size {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
+                    ins_store(inout b, PLAIN, word, copy, wrapping_i32(offset));
+                    offset = wrapping_add(offset, WORD_BYTES_64);
+                }
+                if source == FOREIGN_SOURCE_STRUCT_IN {
+                    copy
+                } else {
+                    self.use_local(inout b, l)
+                }
             } else if source == FOREIGN_SOURCE_FIELD || source == FOREIGN_SOURCE_HANDLE_FIELD {
                 // `ir_place_expr` of a field: the local's storage plus the
                 // field's offset, read at the call; a handle field's word
@@ -1695,6 +1723,11 @@ impl Body {
                 }
             } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
                 pointer = value;
+            } else if form == FOREIGN_PARAM_POINTER {
+                // `ParameterType::Pointer` of a struct in its C layout:
+                // its address.
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(value.id);
             } else if form == FOREIGN_PARAM_HANDLE {
                 // `ParameterType::Handle`: the word, as a C pointer.
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
