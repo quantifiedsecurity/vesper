@@ -316,3 +316,42 @@ fn loops_pass_through_the_package_loader() {
     assert_eq!(evaluate(&c), "134");
     assert_eq!(native::jit(&c.world, "main").unwrap().to_string(), "134");
 }
+
+#[test]
+fn let_else_evaluates_once_and_exposes_mutable_bindings() {
+    let output = differential(
+        "fn pull(inout calls: u64, present: bool) -> Option[u64] {
+             calls = calls +% 1;
+             if present { Some(20) } else { None }
+         }
+         fn use_value(inout calls: u64, present: bool) -> u64 {
+             let n: u64 = 3;
+             let mut Some(n): Option[u64] = pull(inout calls, present) else { return n; };
+             n = n +% 1;
+             n
+         }
+         fn main() -> (u64, u64, u64) {
+             let mut calls: u64 = 0;
+             let yes = use_value(inout calls, true);
+             let no = use_value(inout calls, false);
+             (yes, no, calls)
+         }",
+    );
+    assert_eq!(output, "(21, 3, 2)");
+}
+
+#[test]
+fn let_else_rejects_fallthrough() {
+    let source = "fn f(o: Option[u64]) -> u64 { let Some(x) = o else { 17 }; x }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0200" && d.message.contains("Never")),
+        "{:?}",
+        checked.diagnostics
+    );
+}

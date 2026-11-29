@@ -301,6 +301,10 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             (
+                "fn f(x: Option[u64]) -> u64 { let mut Some(y): Option[u64] = x else { return 0; }; y }",
+                Expect::Seed,
+            ),
+            (
                 "fn f() { handle Ask in { 1 } with { ask(k) => k(2), } }",
                 Expect::Seed,
             ),

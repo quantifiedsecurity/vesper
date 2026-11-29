@@ -376,6 +376,17 @@ fn result_try_returns_from_a_pure_function() {
     );
 }
 
+#[test]
+fn let_else_returns_when_the_pattern_does_not_match() {
+    differential(
+        "fn get(x: Option[u64]) -> u64 {
+             let Some(value) = x else { return 7; };
+             value
+         }
+         fn main() -> u64 { wrapping_add(get(Some(13)), get(None)) }",
+    );
+}
+
 // ---- aggregates ----------------------------------------------------------
 
 #[test]
