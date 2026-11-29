@@ -6396,3 +6396,79 @@ fn vesper_clear_seqs_match() {
 /// both settings, both comparisons of a JIT-running host (7 locally,
 /// none before `SEQ_CLEAR`).
 const MIN_CLEAR_SEQS_EMITTED: u64 = 6;
+
+/// `try_get` of struct elements fused with its `match` (#2653): the arm's
+/// bind copies the element, as prism connection's `chunk_at` reads, and a
+/// loop over a slice of structs whose read `bounds_hoist` proves in
+/// bounds on the optimize path (`Hoisted(TryGet)`, warp's
+/// `frame_check_ranges`).
+const STRUCT_TRY_GETS: &str = "
+copy struct Chunk {
+    id: bool,
+    sequence: u64,
+    len: u64,
+}
+
+fn chunk_at(in c: ChunkSeq[Chunk], i: u64) -> Chunk {
+    match c.try_get(i) {
+        Option::Some(k) => k,
+        Option::None => Chunk { id: false, sequence: 0, len: 0 },
+    }
+}
+
+fn total(in s: Slice[Chunk]) -> u64 {
+    let mut acc: u64 = 0;
+    for i in 0..s.len() {
+        match s.try_get(i) {
+            Option::Some(k) => {
+                acc = wrapping_add(acc, wrapping_add(k.sequence, k.len));
+            },
+            Option::None => (),
+        }
+    }
+    acc
+}
+
+fn main() -> i64 {
+    let mut c: ChunkSeq[Chunk] = ChunkSeq::new[Chunk]();
+    c.push(Chunk { id: true, sequence: 3, len: 4 });
+    c.push(Chunk { id: false, sequence: 5, len: 6 });
+    let k = chunk_at(in c, 1);
+    let none = chunk_at(in c, 9);
+    wrapping_i64(k.sequence ^ none.len ^ total(in c.as_slice()))
+}
+";
+
+#[test]
+fn vesper_struct_try_gets_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STRUCT_TRY_GETS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("struct_try_gets", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "struct_try_gets: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STRUCT_TRY_GETS_EMITTED / 2
+        } else {
+            MIN_STRUCT_TRY_GETS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} struct-read functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STRUCT_TRY_GETS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host (6 locally, none
+/// before struct elements fused).
+const MIN_STRUCT_TRY_GETS_EMITTED: u64 = 6;
