@@ -564,6 +564,10 @@ const FOREIGN_PARAM_CSTR: u64 = 4;
 const FOREIGN_PARAM_POINTER: u64 = 5;
 const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
 const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
+// An integer local lent `inout` through a C pointer (#2909): its address,
+// a word of scratch copied back after the call, the local restored.
+const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
+const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -1559,6 +1563,11 @@ impl Body {
         // Each C string argument's `malloc` copy and first NUL offset.
         let mut buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut nuls: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        // Each scalar lent through a pointer: its local, its address and
+        // its C scratch word (`copies` and `restores`).
+        let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut lent_ptrs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut lent_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut ti: u64 = 0;
@@ -1668,6 +1677,29 @@ impl Body {
                     ins_store(inout b, PLAIN, word, copy, 0);
                     ins_load(inout b, ty_i64(), PLAIN, copy, 0)
                 }
+            } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
+                // `expr` of the local, then its address
+                // (`Codegen::address`: its own, or a scratch word holding
+                // the register's value), restored after the call.
+                let l = w.next();
+                let _lane = w.next();
+                if l >= self.locals.len() {
+                    return Value { id: invalid() };
+                }
+                let _read = self.use_local(inout b, l);
+                let address = at32(in self.addresses, l);
+                let ptr = if address != invalid() {
+                    use_var(inout b, Var { id: address })
+                } else {
+                    let v = self.use_local(inout b, l);
+                    let slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+                    let scratch = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+                    ins_store(inout b, PLAIN, v, scratch, 0);
+                    scratch
+                };
+                lent.push(l);
+                lent_ptrs.push(ptr.id);
+                ptr
             } else if source == FOREIGN_SOURCE_TEMP {
                 let read = w.next();
                 if ti >= temps.len() {
@@ -1717,6 +1749,15 @@ impl Body {
                 }
             } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
                 pointer = value;
+            } else if form == FOREIGN_PARAM_SCALAR_POINTER {
+                // `foreign_pointee` of a 64-bit scalar: the place's word in
+                // a zeroed word of scratch, whose address C gets.
+                let buffer = self.zeroed_word(inout b, in m);
+                let word = ins_load(inout b, ty_i64(), PLAIN, value, 0);
+                ins_store(inout b, PLAIN, word, buffer, 0);
+                lent_buffers.push(buffer.id);
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(buffer.id);
             } else if form == FOREIGN_PARAM_POINTER {
                 // `ParameterType::Pointer` of a struct in its C layout:
                 // its address.
@@ -1831,6 +1872,25 @@ impl Body {
         } else {
             Value { id: invalid() }
         };
+        // Each scratch word copied back to its place (`foreign_copy_back`),
+        // then each lent local loaded back and defined (`restores`).
+        for k in 0..lent_buffers.len() {
+            let buffer = Value { id: at32(in lent_buffers, k) };
+            let ptr = Value { id: at32(in lent_ptrs, k) };
+            let word = ins_load(inout b, ty_i64(), PLAIN, buffer, 0);
+            ins_store(inout b, PLAIN, word, ptr, 0);
+        }
+        for k in 0..lent.len() {
+            let l = at64(in lent, k);
+            let ptr = Value { id: at32(in lent_ptrs, k) };
+            let restored = ins_load(inout b, ty_i64(), PLAIN, ptr, 0);
+            self.def_local(inout b, l, restored);
+            let address = at32(in self.addresses, l);
+            if address != invalid() {
+                let destination = use_var(inout b, Var { id: address });
+                ins_store(inout b, PLAIN, restored, destination, 0);
+            }
+        }
         let mut value = if result == FOREIGN_RESULT_OPTION_HANDLE {
             // `ValueType::Handle { nullable: true }`: `Some(handle)` when
             // the word is not `NULL`, else `None`, in fresh zeroed storage.
