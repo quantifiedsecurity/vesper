@@ -12,7 +12,8 @@
 //! stderr.
 //!
 //! The cases are every single-file `.ves` source under the corpus roots
-//! (outside a package), as `check`, `check --json` and `emit --emit cst`,
+//! (outside a package), as `check`, `check --json`, `emit --emit cst` and
+//! `emit --emit interface` (with and without `--package`),
 //! and each one with a syntax error appended. The reference compiler is
 //! [`REFERENCE_ENV`]; without it the test says so and passes, unless it
 //! runs under Bazel.
@@ -42,7 +43,9 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// The progress meter: at least this many cases must be answered (not
 /// declined), all of them as the shipped compiler answers. Raise it as the
 /// front end grows.
-const MIN_ANSWERED: usize = 2224;
+const MIN_ANSWERED: usize = 3440;
+/// The package an `emit --emit interface` case exports under.
+const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 
@@ -53,6 +56,15 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["check", path]),
         s(&["check", path, "--json"]),
         s(&["emit", path, "--emit", "cst"]),
+        s(&["emit", path, "--emit", "interface"]),
+        s(&[
+            "emit",
+            path,
+            "--emit",
+            "interface",
+            "--package",
+            INTERFACE_PACKAGE,
+        ]),
     ]
 }
 
