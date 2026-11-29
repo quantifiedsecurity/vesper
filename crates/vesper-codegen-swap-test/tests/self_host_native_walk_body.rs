@@ -6850,6 +6850,156 @@ fn vesper_failing_sret_calls_match() {
 /// both comparisons of a JIT-running host.
 const MIN_FAILING_SRET_EMITTED: u64 = 8;
 
+/// A sequence local lent `inout` to a call (#2909), as flux's `cdc_ingest`
+/// lends its cursor and stats to `cdc_decode`: the handle word goes through
+/// a slot and is read back after the call.
+const LENT_SEQ_CALLS: &str = "
+fn fill(inout out: ChunkSeq[u64], n: u64) {
+    for i in 0..n {
+        out.push(i);
+    }
+}
+fn ingest(inout next: ChunkSeq[u64], inout stats: ChunkSeq[i64], n: u64) {
+    fill(inout next, n);
+    stats.push(wrapping_i64(n));
+}
+fn total(n: u64) -> u64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    fill(inout s, n);
+    s.len()
+}
+fn main() -> i64 {
+    let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stats: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    ingest(inout next, inout stats, 3);
+    wrapping_i64(wrapping_add(wrapping_add(next.len(), total(4)), stats.len()))
+}
+";
+
+#[test]
+fn vesper_lent_seq_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LENT_SEQ_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("lent seq calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "lent seq calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_LENT_SEQ_EMITTED / 2
+        } else {
+            MIN_LENT_SEQ_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} lent seq call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `LENT_SEQ_CALLS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_LENT_SEQ_EMITTED: u64 = 10;
+
+/// Calls whose struct or sequence result owns a sequence (#2909), as
+/// semver's `compare`, aura's `audit_tree` and the hybrid modules'
+/// `*_input_new` hand on their helpers' results: written through the
+/// caller's own result pointer, a field of it, or zeroed fresh storage. A
+/// local bound to such a result (`class_of`, `classify`) needs its fields
+/// dropped, so those functions stay with the walk.
+const OWNED_RESULT_CALLS: &str = "
+struct Q {
+    class: u64,
+    issues: ChunkSeq[u64],
+    pool: ChunkSeq[u8],
+}
+struct Input {
+    q: Q,
+    tag: u64,
+}
+fn q_new(class: u64) -> Q {
+    let mut issues: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    issues.push(class);
+    Q { class: class, issues: issues, pool: ChunkSeq::new[u8]() }
+}
+fn compare(class: u64) -> Q {
+    q_new(class)
+}
+fn input_new() -> Input {
+    Input { q: q_new(3), tag: 7 }
+}
+fn bytes_of(in input: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in input);
+    out
+}
+fn interface_file(in input: Slice[u8]) -> ChunkSeq[u8] {
+    bytes_of(in input)
+}
+fn q_class(in q: Q) -> u64 {
+    wrapping_add(q.class, q.issues.len())
+}
+fn class_of(class: u64) -> u64 {
+    let q = q_new(class);
+    q.class
+}
+fn classify(class: u64) -> u64 {
+    let q = q_new(class);
+    q_class(in q)
+}
+fn main() -> i64 {
+    let q = compare(2);
+    let c = wrapping_add(classify(4), class_of(5));
+    let i = input_new();
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.push(5);
+    text.push(6);
+    let f = interface_file(in text.as_slice());
+    wrapping_i64(wrapping_add(wrapping_add(q.class, i.tag), wrapping_add(i.q.class, wrapping_add(f.len(), c))))
+}
+";
+
+#[test]
+fn vesper_owned_result_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(OWNED_RESULT_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("owned result calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "owned result calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_OWNED_RESULT_EMITTED / 2
+        } else {
+            MIN_OWNED_RESULT_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} owned result call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `OWNED_RESULT_CALLS`' functions emitted from Vesper, both settings,
+/// both comparisons of a JIT-running host.
+const MIN_OWNED_RESULT_EMITTED: u64 = 17;
+
 /// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
 /// parameter, as forge's `delimiters` clears its stack, and of a local.
 const CLEAR_SEQS: &str = "

@@ -51,6 +51,8 @@ pub const FAIL_CALL: u64 = 4294967296;
 pub const STATUS_CALL: u64 = 8589934592;
 pub const WORDS_CALL: u64 = 17179869184;
 pub const SRET_CALL: u64 = 34359738368;
+// `codegen_swap::body::ZEROED_CALL`.
+pub const ZEROED_CALL: u64 = 68719476736;
 // A task the Rust compile refuses before the walk (discovery or a
 // convention failed): no instances.
 pub const REFUSED: u64 = 18446744073709551615;
@@ -479,12 +481,20 @@ fn plain_call(
         || (abi.result_words != 0 && shape_words == w(abi.result_words));
     // A struct or enum result written through the result pointer (#2654):
     // the caller passes storage that needs no zeroing on the optimize path
-    // (`aggregates::plain_data`).
+    // when it is plain data (`aggregates::plain_data`), and zeroed storage
+    // when it owns a sequence, string or handle (#2909, `ZEROED_CALL`).
     // A `fail_only` callee (#2873) takes the storage first and its failure
     // record last.
     let sret_result = abi.result_words == 0
         && !contains_function(inout t, in wd, result_type)
-        && plain_aggregate(inout ls, inout t, inout names, in wd, result_type);
+        && aggregate_type(inout ls, inout t, inout names, in wd, result_type);
+    let zeroed = if sret_result
+        && !plain_aggregate(inout ls, inout t, inout names, in wd, result_type)
+    {
+        ZEROED_CALL
+    } else {
+        0
+    };
     if specialized(inout t, in names, in wd, k, in f)
         || uses_caller_slot(in d, info)
         || function_value_instance(inout t, in names, in wd, in d, k, info)
@@ -498,6 +508,8 @@ fn plain_call(
     {
         return NO_CALLEE;
     }
+    // A sequence local lent `inout` (#2909) is its handle word, lent as a
+    // scalar local is.
     for j in 0..f.params.len() {
         let param = f.param(j);
         if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
@@ -524,11 +536,11 @@ fn plain_call(
     if words_result {
         id | WORDS_CALL
     } else if sret_result && !fails {
-        id | SRET_CALL
+        id | SRET_CALL | zeroed
     } else if sret_result && abi.status {
-        id | SRET_CALL | FAIL_CALL | STATUS_CALL
+        id | SRET_CALL | FAIL_CALL | STATUS_CALL | zeroed
     } else if sret_result {
-        id | SRET_CALL | FAIL_CALL
+        id | SRET_CALL | FAIL_CALL | zeroed
     } else if !fails {
         id
     } else if abi.status {
@@ -562,6 +574,21 @@ fn in_aggregate(
         return false;
     }
     plain_aggregate(inout ls, inout t, inout names, in wd, param.ty)
+}
+
+// Whether `ty`'s layout is an aggregate, plain data or not.
+fn aggregate_type(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32
+) -> bool {
+    let mark = ls.mark();
+    let l = layout_of(inout ls, inout t, inout names, in wd, ty);
+    let aggregate = l != NONE32 && ls.aggregate(l);
+    ls.reset(mark);
+    aggregate
 }
 
 // Whether `ty`'s layout is an aggregate whose every word is plain data
