@@ -2579,6 +2579,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            let let_keyword = self.span();
             if self.eat(K::Let) {
                 // `let mut` (manuscript `LetStmt`); `mut` is a contextual word.
                 let mutable = self.at_word(0, "mut") && self.nth(1) != K::Colon;
@@ -2593,12 +2594,19 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(K::Eq);
                 let value = self.expr();
+                let else_keyword = self.span();
+                let failure = self.eat(K::Else).then(|| self.block());
                 let missing_semi = self.editor && !self.at(K::Semi);
                 self.expect(K::Semi);
                 if missing_semi {
                     self.recover_statement();
                 }
                 pattern_bindings(&pat, &mut self.bound_values);
+                let (pat, ty, value) = if let Some(failure) = failure {
+                    self.let_else(pat, ty, value, failure, let_keyword, else_keyword)
+                } else {
+                    (pat, ty, value)
+                };
                 statements.push(Statement::Let {
                     pat,
                     ty,
@@ -2657,6 +2665,106 @@ impl<'a> Parser<'a> {
             span,
         }
     }
+    /// Extract the successful bindings as a tuple. The enclosing let still
+    /// owns their lifetimes and handles shadowing exactly like any other let.
+    fn let_else(
+        &mut self,
+        pat: Pattern,
+        ty: Type,
+        value: Expr,
+        failure: Expr,
+        let_keyword: Span,
+        else_keyword: Span,
+    ) -> (Pattern, Type, Expr) {
+        let mut binders = vec![];
+        let_else_binders(&pat, &mut binders);
+        let success_values = binders
+            .iter()
+            .map(|p| {
+                let PatternKind::Bind(name) = &p.kind else {
+                    unreachable!()
+                };
+                Expr {
+                    kind: ExprKind::Name(name.clone()),
+                    span: p.span.clone(),
+                }
+            })
+            .collect();
+        let success = self.record_expr(Expr {
+            kind: ExprKind::Tuple(success_values),
+            span: let_keyword.clone(),
+        });
+        let outer_pat = Pattern {
+            integer_kind: None,
+            span: pat.span.clone(),
+            kind: PatternKind::Tuple(binders),
+        };
+
+        let value = if ty == Type::Infer {
+            value
+        } else {
+            let span = let_keyword.end..value.span.end;
+            let point = let_keyword.end..let_keyword.end;
+            let name = "$let_else_value".to_string();
+            self.record_expr(Expr {
+                kind: ExprKind::Block {
+                    statements: vec![Statement::Let {
+                        pat: Pattern {
+                            integer_kind: None,
+                            span: point.clone(),
+                            kind: PatternKind::Bind(name.clone()),
+                        },
+                        ty,
+                        value,
+                        mutable: false,
+                    }],
+                    tail: Some(Box::new(Expr {
+                        kind: ExprKind::Name(name),
+                        span: point,
+                    })),
+                },
+                span,
+            })
+        };
+
+        let wildcard = Pattern {
+            integer_kind: None,
+            kind: PatternKind::Wild,
+            span: else_keyword.clone(),
+        };
+        let end = failure.span.end;
+        let point = end..end;
+        let name = "$let_else_never".to_string();
+        // Binding the failure to Never requires it to leave this branch.
+        let fallback = self.record_expr(Expr {
+            kind: ExprKind::Block {
+                statements: vec![Statement::Let {
+                    pat: Pattern {
+                        integer_kind: None,
+                        span: point.clone(),
+                        kind: PatternKind::Bind(name.clone()),
+                    },
+                    ty: Type::named("Never"),
+                    value: failure,
+                    mutable: false,
+                }],
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::Name(name),
+                    span: point,
+                })),
+            },
+            span: else_keyword.start..end,
+        });
+        let desugared = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(value),
+                arms: vec![(pat, success), (wildcard, fallback)],
+            },
+            span: let_keyword.start..end,
+        });
+        (outer_pat, Type::Infer, desugared)
+    }
+
     fn expr(&mut self) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -3972,6 +4080,23 @@ fn multiline_string_value(token: &str) -> Option<String> {
         result.push_str(&cooked_string_value(line, true)?);
     }
     Some(result)
+}
+
+fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {
+    match &pattern.kind {
+        PatternKind::Bind(_) => binders.push(pattern.clone()),
+        PatternKind::Tuple(children) => {
+            for child in children {
+                let_else_binders(child, binders);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, child) in fields {
+                let_else_binders(child, binders);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn pattern_bindings(p: &Pattern, names: &mut scope::ScopedNames) {

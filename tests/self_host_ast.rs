@@ -1183,6 +1183,8 @@ fn pattern_conditions_match_rust_parse() {
     for source in [
         "fn f() { if let Some(x) = a { x } else if let Some(y) = b { y } else { 1 } }",
         "fn f() { if let Some(x) = a { x; } while let Some(x) = next() { use_x(x); } }",
+        "fn f(a: Option[u64]) -> u64 { let mut Some(x): Option[u64] = a else { return 0; }; x }",
+        "fn f(a: Option[u64]) -> u64 { let Some(x): _ = a else { return 0; }; x }",
     ] {
         assert_eq!(compare(source), None);
     }

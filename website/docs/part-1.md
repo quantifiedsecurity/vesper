@@ -181,7 +181,7 @@ Use `|=`, `&=`, `^=`, `<<=` or `>>=` to update a mutable integer place. Shift as
 
 A handler can omit its `return` clause to forward its body's normal result. A handler that owns linear state still needs an explicit clause to account for that state.
 
-Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block.
+Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block. With `let pat = value else { ... };`, a successful match binds names for the rest of the enclosing block. The failure block must leave that continuation.
 
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Bit reinterpretation lets a program inspect a representation directly. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 

@@ -2633,25 +2633,46 @@ fn block(inout l: L) -> u32 {
             }
             continue;
         }
+        let let_start = cur_start(in l);
         if eat(inout l, k_let()) {
+            let let_end = l.last;
             let mutable = at_word(in l, 0, w_mut()) && nth(in l, 1) != k_colon();
             if mutable {
                 bump(inout l);
             }
             let pat = pattern(inout l);
-            let t = if eat(inout l, k_colon()) {
+            let annotated = eat(inout l, k_colon());
+            let t = if annotated {
                 ty(inout l)
             } else {
                 infer(inout l)
             };
             expect(inout l, k_eq());
             let value = expr(inout l);
+            let else_start = cur_start(in l);
+            let (binding, annotation, initializer) = if eat(inout l, k_else()) {
+                let else_end = l.last;
+                let fallback = block(inout l);
+                lower_let_else(
+                    inout l,
+                    pat,
+                    if type_at(in l.ast, t).kind == 5 {
+                        none()
+                    } else {
+                        t
+                    },
+                    value,
+                    fallback,
+                    (let_start, let_end),
+                    (else_start, else_end)
+                )
+            } else {
+                (pat, t, value)
+            };
             expect(inout l, k_semi());
             bind_pattern(inout l, pat);
-            let s = l.ast
-                .stmts
-                .alloc(StmtNode { kind: 1, pat: pat, ty: t, value: value, mutable: mutable });
-            push(inout l, s.raw());
+            let s = let_stmt(inout l, binding, annotation, initializer, mutable);
+            push(inout l, s);
         } else {
             let e = expr(inout l);
             if eat(inout l, k_semi()) {
@@ -2696,6 +2717,93 @@ fn block(inout l: L) -> u32 {
         }
     }
     mk(inout l, 5, start, end, stmts, tail, none())
+}
+
+fn let_stmt(inout l: L, pat: u32, annotation: u32, value: u32, mutable: bool) -> u32 {
+    let node = l.ast
+        .stmts
+        .alloc(StmtNode { kind: 1, pat: pat, ty: annotation, value: value, mutable: mutable });
+    node.raw()
+}
+
+fn let_else_binders(inout l: L, pat: u32) {
+    let p = pat_at(in l.ast, pat);
+    if p.kind == 2 {
+        push(inout l, pat);
+    } else if p.kind == 4 {
+        for i in 0..list_len(in l.ast, p.a) {
+            let child = list_at(in l.ast, p.a, i);
+            let_else_binders(inout l, child);
+        }
+    } else if p.kind == 5 {
+        for i in 0..(list_len(in l.ast, p.b) >> 1) {
+            let child = list_at(in l.ast, p.b, wrapping_add(wrapping_mul(i, 2), 1));
+            let_else_binders(inout l, child);
+        }
+    }
+}
+
+fn lower_let_else(
+    inout l: L,
+    pat: u32,
+    annotation: u32,
+    value: u32,
+    failure: u32,
+    keyword: (u64, u64),
+    otherwise: (u64, u64)
+) -> (u32, u32, u32) {
+    let (start, let_end) = keyword;
+    let (else_start, else_end) = otherwise;
+    let binding_mark = mark(in l);
+    let_else_binders(inout l, pat);
+    let binders = list_from(inout l, binding_mark);
+    let pattern = pat_at(in l.ast, pat);
+    let outer = mkp(inout l, 4, w(pattern.start), w(pattern.end), binders, none(), none());
+
+    let success_mark = mark(in l);
+    for i in 0..list_len(in l.ast, binders) {
+        let binder = pat_at(in l.ast, list_at(in l.ast, binders, i));
+        let name = mk(inout l, 2, w(binder.start), w(binder.end), binder.a, none(), none());
+        push(inout l, name);
+    }
+    let payloads = list_from(inout l, success_mark);
+    let success = mk(inout l, 3, start, let_end, payloads, none(), none());
+
+    let scrutinee = if annotation == none() {
+        value
+    } else {
+        let name = l.ast.names.intern(in "$let_else_value").id();
+        let binder = mkp(inout l, 2, let_end, let_end, name, none(), none());
+        let bind = let_stmt(inout l, binder, annotation, value, false);
+        let body_mark = mark(in l);
+        push(inout l, bind);
+        let statements = list_from(inout l, body_mark);
+        let tail = mk(inout l, 2, let_end, let_end, name, none(), none());
+        let value_end = espan_end(in l, value);
+        mk(inout l, 5, let_end, value_end, statements, tail, none())
+    };
+
+    let wild = mkp(inout l, 1, else_start, else_end, none(), none(), none());
+    let never_name = l.ast.names.intern(in "Never").id();
+    let never = named(inout l, never_name, 0);
+    let end = espan_end(in l, failure);
+    let name = l.ast.names.intern(in "$let_else_never").id();
+    let binder = mkp(inout l, 2, end, end, name, none(), none());
+    let ensure_never = let_stmt(inout l, binder, never, failure, false);
+    let failure_mark = mark(in l);
+    push(inout l, ensure_never);
+    let failure_statements = list_from(inout l, failure_mark);
+    let unreachable = mk(inout l, 2, end, end, name, none(), none());
+    let fallback = mk(inout l, 5, else_start, end, failure_statements, unreachable, none());
+
+    let arms_mark = mark(in l);
+    push(inout l, pat);
+    push(inout l, success);
+    push(inout l, wild);
+    push(inout l, fallback);
+    let arms = list_from(inout l, arms_mark);
+    let initializer = mk(inout l, 14, start, end, scrutinee, arms, none());
+    (outer, infer(inout l), initializer)
 }
 
 fn push_stmt(inout l: L, e: u32) {

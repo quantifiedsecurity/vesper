@@ -423,7 +423,7 @@ GradeExpr      ::= ( '<=' | '==' ) RefineExpr | 'exact' ;
 (* ==================== 6. STATEMENTS, EXPRESSIONS & HANDLERS ============ *)
 Block          ::= '{' Stmt* Expr? '}' ;
 Stmt           ::= LetStmt | UseModelStmt | TailSugarStmt | Expr ';' ;
-LetStmt        ::= 'let' GhostMod? 'mut'? Pat ( ':' Type )? '=' Expr ';' ;
+LetStmt        ::= 'let' GhostMod? 'mut'? Pat ( ':' Type )? '=' Expr ( 'else' Block )? ';' ;
 TailSugarStmt  ::= GhostMod? LowerIdent PhraseHead* ( SugarGroup ';'? | ';' ) ;
 UseModelStmt   ::= 'use' 'model' Path ';' ;
 
@@ -543,6 +543,8 @@ An omitted handler `return` clause forwards the body's normal result. With expli
 
 `if let pat = value { ... } else { ... }` evaluates `value` once and evaluates only the branch selected by the match. The bindings introduced by `pat` are visible in the success block. An omitted `else` evaluates to `()` on failure. `while let pat = value { ... }` evaluates `value` once per iteration test and exits when the pattern fails to match. Both forms use the ordinary match rules for borrowed places and discarded values.
 
+`let pat = value else { ... };` evaluates the initializer once. On success it binds the pattern names for the rest of the enclosing block. The failure block sees bindings from before the statement and must have type `Never`. The same ownership checks govern both paths, including destruction and the discharge of linear values. An optional annotation types the initializer, and `let mut` makes the successful bindings assignable.
+
 A top-level `test { ... }` block contributes its declarations and imports to
 the enclosing module when tests are enabled. These declarations can use that
 module's private items. Ordinary builds skip the contents of test blocks
@@ -610,8 +612,6 @@ Use leading mode qualifiers in item, function type and field declarations, and w
 `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
 ==== Control flow, patterns and updates
-
-`let pat = value else { ... };` evaluates the scrutinee once and exposes bindings after a successful match. Its failure block must leave the continuation. Every path is subject to the existing rules for dropping affine values and discharging linear obligations.
 
 `option ?? fallback` evaluates the fallback only on `None`. `option !? error` evaluates the error only on `None`, then uses the same failure dispatch as `Result` propagation. `s[?i]` evaluates the slice and index once and yields `Option` without a bounds effect. A non-copy element is lent under the ordinary element-view rules. A checked-index write updates an in-bounds mutable element and reports success as a Boolean. On an out-of-bounds index the store is skipped and the right operand is not evaluated.
 
