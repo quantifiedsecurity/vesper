@@ -187,10 +187,11 @@ fn lend_codegen_op(
     } else {
         vesper_cranelift_sys::ModuleKind::Object
     };
-    let (answer, crossing) = vesper_cranelift_sys::lend_as(
+    let (answer, crossing) = vesper_cranelift_sys::lend_with_readonly_data(
         kind,
         lent.builder,
         &mut *lent.module,
+        lent.readonly_data,
         lent.op,
         lent.args,
         entry,

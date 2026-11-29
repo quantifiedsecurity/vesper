@@ -241,10 +241,11 @@ pub fn vesper_hook(
     lent: &mut Lent<'_, '_>,
     f: &vesper::native::WordFunction,
 ) -> Result<bool, String> {
-    let (answer, crossing) = vesper_cranelift_sys::lend_as(
+    let (answer, crossing) = vesper_cranelift_sys::lend_with_readonly_data(
         kind(lent),
         lent.builder,
         &mut *lent.module,
+        lent.readonly_data,
         lent.op,
         lent.args,
         // SAFETY: `f` takes one word, the lent call's address, which is

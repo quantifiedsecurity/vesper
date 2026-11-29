@@ -7,7 +7,7 @@
 use super::*;
 use crate::strings::StrOp;
 use cranelift_codegen::ir::{self, InstBuilder, MemFlags, condcodes::IntCC, types};
-use cranelift_module::{DataDescription, Module};
+use cranelift_module::Module;
 
 const LEN: i32 = 0;
 const CAP: i32 = 8;
@@ -60,16 +60,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         if bytes.is_empty() {
             return Ok(self.str_value(len, zero, zero));
         }
-        let id = self
-            .m
-            .declare_anonymous_data(false, false)
-            .map_err(|e| e.to_string())?;
-        let mut data = DataDescription::new();
-        data.define(bytes.to_vec().into_boxed_slice());
         // Only the header contains words. The payload is accessed as bytes.
         const STRING_ALIGNMENT: u64 = 1;
-        data.set_align(STRING_ALIGNMENT);
-        self.m.define_data(id, &data).map_err(|e| e.to_string())?;
+        let id = crate::codegen_swap::intern_readonly_data(self.m, bytes, STRING_ALIGNMENT)?;
         let global = self.m.declare_data_in_func(id, self.b.func);
         let pointer = self.m.target_config().pointer_type();
         let address = self.b.ins().symbol_value(pointer, global);

@@ -79,9 +79,9 @@ use crate::check::World;
 use crate::ir::{Op, Program};
 use cranelift_codegen::ir;
 use cranelift_frontend::FunctionBuilder;
-use cranelift_module::Module;
+use cranelift_module::{DataDescription, DataId, Module};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,6 +145,53 @@ pub struct Lent<'a, 'f> {
     /// locals and the internal calling conventions). A hook must emit what
     /// the Rust code emits for the same setting.
     pub optimize: bool,
+    /// Shared literal pool for the module being emitted.
+    pub readonly_data: Option<&'a RefCell<ReadOnlyData>>,
+}
+
+/// Immutable, relocation-free payloads indexed by their required alignment.
+pub type ReadOnlyData = HashMap<u64, HashMap<Box<[u8]>, DataId>>;
+
+thread_local! {
+    static READ_ONLY_DATA: RefCell<Option<Rc<RefCell<ReadOnlyData>>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ReadOnlyDataScope(Option<Rc<RefCell<ReadOnlyData>>>);
+
+pub(crate) fn readonly_data_scope() -> ReadOnlyDataScope {
+    ReadOnlyDataScope(READ_ONLY_DATA.replace(Some(Rc::default())))
+}
+
+impl Drop for ReadOnlyDataScope {
+    fn drop(&mut self) {
+        READ_ONLY_DATA.replace(self.0.take());
+    }
+}
+
+pub(crate) fn intern_readonly_data(
+    module: &mut dyn Module,
+    bytes: &[u8],
+    alignment: u64,
+) -> Result<DataId, String> {
+    READ_ONLY_DATA.with_borrow(|scope| {
+        let mut pool = scope.as_ref().expect("native codegen scope").borrow_mut();
+        let payloads = pool.entry(alignment).or_default();
+        if let Some(&id) = payloads.get(bytes) {
+            return Ok(id);
+        }
+        let id = module
+            .declare_anonymous_data(false, false)
+            .map_err(|error| error.to_string())?;
+        let bytes: Box<[u8]> = bytes.into();
+        let mut description = DataDescription::new();
+        description.define(bytes.clone());
+        description.set_align(alignment);
+        module
+            .define_data(id, &description)
+            .map_err(|error| error.to_string())?;
+        payloads.insert(bytes, id);
+        Ok(id)
+    })
 }
 
 /// A family hook (see the module documentation for the protocol).
@@ -491,6 +538,7 @@ pub fn body_request(
     let site = if instance.is_some() { key } else { function };
     let previous = LENT_INSTANCE.replace(instance);
     let mut results = Vec::new();
+    let readonly_data = READ_ONLY_DATA.with_borrow(Clone::clone);
     let handled = hook(&mut Lent {
         builder,
         module,
@@ -506,6 +554,7 @@ pub fn body_request(
         results: &mut results,
         jit: JIT.with(Cell::get),
         optimize: OPTIMIZE.with(Cell::get),
+        readonly_data: readonly_data.as_deref(),
     });
     LENT_INSTANCE.set(previous);
     handled
@@ -573,6 +622,7 @@ pub fn request(
         return Ok(None);
     };
     let mut results = Vec::new();
+    let readonly_data = READ_ONLY_DATA.with_borrow(Clone::clone);
     let handled = hook(&mut Lent {
         builder,
         module,
@@ -585,6 +635,7 @@ pub fn request(
         results: &mut results,
         jit: JIT.with(Cell::get),
         optimize: OPTIMIZE.with(Cell::get),
+        readonly_data: readonly_data.as_deref(),
     })?;
     Ok(handled.then_some(results))
 }

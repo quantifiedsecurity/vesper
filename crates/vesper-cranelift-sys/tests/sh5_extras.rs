@@ -308,6 +308,26 @@ fn vector_float_conversions_match_the_rust_builder() {
 // 3. Declaration listing.
 
 #[test]
+fn immutable_data_is_interned_by_bytes_and_alignment() {
+    let _serial = serial();
+    let m = shim_module(TRIPLES[0]);
+    // SAFETY: a live module and byte slices valid for each call.
+    unsafe {
+        let intern = |bytes: &[u8], alignment| {
+            vcl_intern_readonly_data(m, bytes.as_ptr(), bytes.len(), alignment)
+        };
+        let first = intern(b"sample", 1);
+        assert_ne!(first, INVALID);
+        assert_eq!(first, intern(b"sample", 1));
+        assert_ne!(first, intern(b"sample", 8));
+        assert_ne!(first, intern(b"samplE", 1));
+        assert_eq!(vcl_module_data_count(m), 3);
+        assert_eq!(intern(b"sample", 3), INVALID);
+        vcl_module_free(m);
+    }
+}
+
+#[test]
 fn declarations_are_listed_with_their_names_linkage_and_signatures() {
     let _serial = serial();
     let m = shim_module(TRIPLES[0]);

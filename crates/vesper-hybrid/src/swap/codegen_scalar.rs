@@ -155,10 +155,11 @@ fn vesper_scalar(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, 
     } else {
         vesper_cranelift_sys::ModuleKind::Object
     };
-    let (answer, crossing) = vesper_cranelift_sys::lend_as(
+    let (answer, crossing) = vesper_cranelift_sys::lend_with_readonly_data(
         kind,
         lent.builder,
         &mut *lent.module,
+        lent.readonly_data,
         request,
         &args,
         codegen_scalar_binding::scalar,
@@ -286,10 +287,11 @@ fn vesper_body(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, St
     } else {
         vesper_cranelift_sys::ModuleKind::Object
     };
-    let (answer, crossing) = vesper_cranelift_sys::lend_as(
+    let (answer, crossing) = vesper_cranelift_sys::lend_with_readonly_data(
         kind,
         lent.builder,
         &mut *lent.module,
+        lent.readonly_data,
         vesper::codegen_swap::body::FUNCTION,
         &args,
         codegen_scalar_binding::body,
