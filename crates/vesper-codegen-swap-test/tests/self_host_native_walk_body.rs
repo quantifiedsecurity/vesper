@@ -4554,7 +4554,8 @@ fn vesper_chunk_seq_bodies_match() {
 /// comparisons of a JIT-running host.
 const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
-/// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
+/// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls or from
+/// an `if` or `match` that joins several (a block parameter, #2909), freed
 /// when bound again and at each return, left empty when moved out; and
 /// temporary sequences, freed after the call that borrows them or where
 /// they are discarded.
@@ -4614,10 +4615,25 @@ fn discarded(n: u64) -> u64 {
     fresh(n);
     wrapping_add(n, 1)
 }
+fn chosen(n: u64) -> u64 {
+    let s = if n > 3 { fresh(n) } else { ChunkSeq::new[u64]() };
+    s.len()
+}
+fn matched(n: u64) -> u64 {
+    let mut s = match n {
+        0 => ChunkSeq::new[u64](),
+        1 => fresh(1),
+        _ => fresh(wrapping_add(n, 4)),
+    };
+    let first = s.len();
+    s = if n > 2 { fresh(n) } else { fresh(wrapping_add(n, 9)) };
+    wrapping_add(first, s.len())
+}
 fn main() -> i64 {
     let h = handed(4);
     let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
-        ^ temp_len(2) ^ temp_pair(5) ^ discarded(6);
+        ^ temp_len(2) ^ temp_pair(5) ^ discarded(6) ^ chosen(2) ^ chosen(8) ^ matched(0)
+        ^ matched(1) ^ matched(6);
     handle Fail[RuntimeError] in {
         wrapping_i64(total ^ first_of(11))
     } with {
@@ -4658,7 +4674,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 22;
+const MIN_SEQ_DROPS_EMITTED: u64 = 28;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
