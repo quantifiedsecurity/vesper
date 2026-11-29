@@ -4123,6 +4123,73 @@ fn vesper_seq_drop_slots_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
+/// `sink` sequence parameters as drop slots (#2909, the hybrid doc
+/// module's `divergent`): the parameter's variable is the slot, freed at
+/// each return unless a move out left it empty.
+const SINK_SEQ_PARAMS: &str = "
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn divergent(sink page: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    page
+}
+fn sunk_len(sink s: ChunkSeq[u64]) -> u64 {
+    wrapping_add(s.len(), 1)
+}
+fn kept_or_fresh(sink s: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
+    if n > 3 {
+        s
+    } else {
+        fresh(n)
+    }
+}
+fn main() -> i64 {
+    let a = divergent(fresh(2));
+    let b = kept_or_fresh(fresh(3), 5);
+    let c = kept_or_fresh(fresh(4), 1);
+    wrapping_i64(a.len() ^ sunk_len(fresh(6)) ^ b.len() ^ c.len())
+}
+";
+
+#[test]
+fn vesper_sink_seq_params_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SINK_SEQ_PARAMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("sink_seq_params", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "sink_seq_params: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SINK_SEQ_EMITTED / 2
+        } else {
+            MIN_SINK_SEQ_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} sink sequence functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SINK_SEQ_PARAMS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_SINK_SEQ_EMITTED: u64 = 12;
+
 /// `in` string and slice views passed to plain calls (#2751): string
 /// literals, `String` and `Str` parameters, `as_str`, `as_bytes` and
 /// `as_slice` views, and a callee whose row is a capability effect only.

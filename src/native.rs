@@ -4656,7 +4656,8 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
     /// Whether the body hook emits the drop slots of graph `f`
     /// (`fip::seq_drop_plan`, #2653): none, or one for each `ChunkSeq`
-    /// local of scalars that is not a parameter, in a hosted image (a
+    /// local of scalars that is not a borrowed parameter (a `sink` one's
+    /// variable holds it, #2909), in a hosted image (a
     /// freestanding one has no allocator to free into). The hook frees
     /// them as `seq_drop_free` does and refuses a graph whose uses of them
     /// it does not carry.
@@ -4672,7 +4673,11 @@ impl<M: Module> Codegen<'_, '_, M> {
             .locals
             .iter()
             .filter(|(name, ty)| {
-                crate::seq::is_seq_type(ty) && !f.params.iter().any(|p| &p.name == *name)
+                crate::seq::is_seq_type(ty)
+                    && !f
+                        .params
+                        .iter()
+                        .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
         plan.len() == seqs.len()
