@@ -1,0 +1,140 @@
+// Rebuilding a program's rows in kept memory, for a caller that frees
+// Stage 2's heap past a mark after adding rows (#2837).
+
+use @vesper/check-data::util::{add, inc};
+use super::{BlockRow, FnRow, InstRow, PathRow, PoolRow, Program};
+
+// The lengths of a program's tables whose rows are records.
+pub copy struct RecordRows {
+    fns: u64,
+    blocks: u64,
+    insts: u64,
+    paths: u64,
+    pool: u64,
+}
+
+impl Program {
+    // The lengths of the tables whose rows are records.
+    pub fn record_rows(in self) -> RecordRows {
+        RecordRows {
+            fns: self.fns.len(),
+            blocks: self.blocks.len(),
+            insts: self.insts.len(),
+            paths: self.paths.len(),
+            pool: self.pool.len(),
+        }
+    }
+
+    // How many rows `rehome` rebuilds: those past `since` and one function.
+    pub fn records_since(in self, since: RecordRows) -> u64 {
+        let graphs = add(
+            wrapping_sub(self.fns.len(), since.fns),
+            add(
+                wrapping_sub(self.blocks.len(), since.blocks),
+                wrapping_sub(self.insts.len(), since.insts)
+            )
+        );
+        let rest = add(
+            wrapping_sub(self.paths.len(), since.paths),
+            wrapping_sub(self.pool.len(), since.pool)
+        );
+        inc(add(graphs, rest))
+    }
+
+    // Rebuilds the records of the rows past `since`, and function `fi`'s,
+    // where the heap is now. Stage 2 keeps a table's rows as pointers to
+    // records, so a caller that frees the heap past a mark after adding
+    // rows (or setting function `fi`'s) first rebuilds them in kept memory.
+    // The tables are swapped out so that each write moves no other record.
+    pub fn rehome(inout self, since: RecordRows, fi: u64) {
+        let mut fns: ChunkSeq[FnRow] = ChunkSeq::new[FnRow]();
+        swap(inout fns, inout self.fns);
+        rehome_fn(inout fns, fi);
+        for i in since.fns..fns.len() {
+            rehome_fn(inout fns, i);
+        }
+        swap(inout fns, inout self.fns);
+        let mut blocks: ChunkSeq[BlockRow] = ChunkSeq::new[BlockRow]();
+        swap(inout blocks, inout self.blocks);
+        for i in since.blocks..blocks.len() {
+            match blocks.try_get(i) {
+                Option::Some(x) => {
+                    let _ = blocks.try_set(
+                        i,
+                        BlockRow {
+                            ha: x.ha,
+                            hn: x.hn,
+                            i0: x.i0,
+                            ic: x.ic,
+                            term: x.term,
+                            ta: x.ta,
+                            tn: x.tn
+                        }
+                    );
+                },
+                Option::None => {},
+            }
+        }
+        swap(inout blocks, inout self.blocks);
+        let mut insts: ChunkSeq[InstRow] = ChunkSeq::new[InstRow]();
+        swap(inout insts, inout self.insts);
+        for i in since.insts..insts.len() {
+            match insts.try_get(i) {
+                Option::Some(x) => {
+                    let _ = insts.try_set(
+                        i,
+                        InstRow {
+                            dest: x.dest,
+                            ty: x.ty,
+                            s0: x.s0,
+                            s1: x.s1,
+                            has_token: x.has_token,
+                            tin: x.tin,
+                            tout: x.tout,
+                            fallible: x.fallible,
+                            op: x.op,
+                            a: x.a,
+                            n: x.n
+                        }
+                    );
+                },
+                Option::None => {},
+            }
+        }
+        swap(inout insts, inout self.insts);
+        let mut paths: ChunkSeq[PathRow] = ChunkSeq::new[PathRow]();
+        swap(inout paths, inout self.paths);
+        for i in since.paths..paths.len() {
+            match paths.try_get(i) {
+                Option::Some(x) => {
+                    let _ = paths.try_set(i, PathRow { a: x.a, n: x.n });
+                },
+                Option::None => {},
+            }
+        }
+        swap(inout paths, inout self.paths);
+        let mut pool: ChunkSeq[PoolRow] = ChunkSeq::new[PoolRow]();
+        swap(inout pool, inout self.pool);
+        for i in since.pool..pool.len() {
+            match pool.try_get(i) {
+                Option::Some(x) => {
+                    let _ = pool.try_set(i, PoolRow { kind: x.kind, label: x.label });
+                },
+                Option::None => {},
+            }
+        }
+        swap(inout pool, inout self.pool);
+    }
+}
+
+fn rehome_fn(inout fns: ChunkSeq[FnRow], i: u64) {
+    match fns.try_get(i) {
+        Option::Some(x) => {
+            let _ = fns.try_set(
+                i,
+                FnRow { name: x.name, ha: x.ha, hn: x.hn, b0: x.b0, bc: x.bc, ta: x.ta, tn: x.tn }
+            );
+        },
+        Option::None => {},
+    }
+}

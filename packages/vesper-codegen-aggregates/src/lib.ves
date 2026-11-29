@@ -36,6 +36,10 @@ use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, vector
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, put_program, read_program};
+use self::room::{
+    HALF, ROOM_ROWS, arena_fits, before_graph, enter, keep_arena, keep_room, leave, rehome_rows,
+    respine_pass, room_new, scratch
+};
 use self::temps::{graph_temporaries, mark_memory};
 pub use self::temps::{enum_words_none, type_needs_drop};
 
@@ -1055,6 +1059,9 @@ pub struct Syms {
     // `S_*` bits
     flags: ChunkSeq[u32],
     touched: ChunkSeq[u32],
+    // The most entries `touched` held before a reset since the room was
+    // last reserved (room.ves `Syms::peak`).
+    high: u64,
 }
 
 pub fn syms_new() -> Syms {
@@ -1062,6 +1069,7 @@ pub fn syms_new() -> Syms {
         local: ChunkSeq::new[u32](),
         flags: ChunkSeq::new[u32](),
         touched: ChunkSeq::new[u32](),
+        high: 0,
     }
 }
 
@@ -1096,6 +1104,7 @@ impl Syms {
             set32(inout self.local, w(sym), 0);
             set32(inout self.flags, w(sym), 0);
         }
+        self.high = self.peak();
         self.touched.clear();
     }
 }
@@ -5738,55 +5747,97 @@ pub fn scalar_enum_words(
     let mut syms = syms_new();
     let mut sh = shapes_new();
     let mut out = enum_words_none();
+    out.reserve_rows(ROOM_ROWS);
+    p.reserve_rows(ROOM_ROWS);
+    sh.reserve_rows(ROOM_ROWS);
+    let mut room = room_new(inout e, inout syms, add(out.rows(), p.rows()));
+    room.shapes_at = sh.rows();
     for fi in 0..p.fn_count() {
-        out.base.push(out.start.len());
-        let name = p.function(fi).name;
-        if (e.fn_bits(name) & FN_FIP) != 0 {
-            out.nv.push(0);
-            out.ret.push(0);
-            continue;
+        let b = before_graph(in c, in e, in syms, sh.rows());
+        let since = p.record_rows();
+        enum_words_of(inout e, inout c, inout p, inout syms, inout sh, inout out, fi);
+        // Freed here, not in a callee: see room.ves `respine_pass`.
+        let kept = add(out.rows(), p.rows());
+        if scratch(in room, b, in c, in e, in syms, sh.rows(), kept)
+            && arena_fits(in room, p.records_since(since))
+        {
+            let outside = enter(in room);
+            rehome_rows(inout room, inout p, since, fi);
+            respine_pass(inout c, inout e, inout syms);
+            sh.respine();
+            out.respine();
+            p.respine();
+            leave(inout room, outside, b.mark);
         }
-        let g = graph_of(in p, inout c, inout syms, fi);
-        if graph_wide(inout e, in c, in g) {
-            out.nv.push(0);
-            out.ret.push(0);
-            syms.reset();
-            continue;
+        keep_arena(inout room);
+        if keep_room(inout room, inout e, inout syms, kept) {
+            out.reserve_rows(ROOM_ROWS);
+            p.reserve_rows(ROOM_ROWS);
         }
-        let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
-        if !plan.ok {
-            out.nv.push(0);
-            out.ret.push(0);
-            syms.reset();
-            continue;
+        if sh.rows() > add(room.shapes_at, ROOM_ROWS / HALF) {
+            sh.reserve_rows(ROOM_ROWS);
+            room.shapes_at = sh.rows();
         }
-        out.nv.push(g.nv);
-        for v in 0..g.nv {
-            let shape1 = u64_at(in plan.cv, v);
-            if shape1 == 0 {
-                out.start.push(0);
-                out.count.push(0);
-            } else {
-                let n = sh.words(wrapping_sub(shape1, 1));
-                out.start.push(inc(out.words.len()));
-                out.count.push(n);
-                let at = u64_at(in plan.wa, v);
-                for k in 0..n {
-                    out.words.push(u64_at(in plan.ws, add(at, k)));
-                }
-            }
-        }
-        let mut ret: u64 = 0;
-        if u8_at(in e.ret, fi) != 0 {
-            let shape = enum_shape(inout e, inout c, inout sh, g.result);
-            if shape != NONE32_64 {
-                ret = sh.words(shape);
-            }
-        }
-        out.ret.push(ret);
-        rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
-        syms.reset();
     }
     graph_temporaries(inout e, inout c, in p, inout syms, inout out);
     out
+}
+
+// One graph's entry of `scalar_enum_words`.
+fn enum_words_of(
+    inout e: Env,
+    inout c: Ctx,
+    inout p: Program,
+    inout syms: Syms,
+    inout sh: Shapes,
+    inout out: EnumWords,
+    fi: u64
+) {
+    out.base.push(out.start.len());
+    let name = p.function(fi).name;
+    if (e.fn_bits(name) & FN_FIP) != 0 {
+        out.nv.push(0);
+        out.ret.push(0);
+        return;
+    }
+    let g = graph_of(in p, inout c, inout syms, fi);
+    if graph_wide(inout e, in c, in g) {
+        out.nv.push(0);
+        out.ret.push(0);
+        syms.reset();
+        return;
+    }
+    let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
+    if !plan.ok {
+        out.nv.push(0);
+        out.ret.push(0);
+        syms.reset();
+        return;
+    }
+    out.nv.push(g.nv);
+    for v in 0..g.nv {
+        let shape1 = u64_at(in plan.cv, v);
+        if shape1 == 0 {
+            out.start.push(0);
+            out.count.push(0);
+        } else {
+            let n = sh.words(wrapping_sub(shape1, 1));
+            out.start.push(inc(out.words.len()));
+            out.count.push(n);
+            let at = u64_at(in plan.wa, v);
+            for k in 0..n {
+                out.words.push(u64_at(in plan.ws, add(at, k)));
+            }
+        }
+    }
+    let mut ret: u64 = 0;
+    if u8_at(in e.ret, fi) != 0 {
+        let shape = enum_shape(inout e, inout c, inout sh, g.result);
+        if shape != NONE32_64 {
+            ret = sh.words(shape);
+        }
+    }
+    out.ret.push(ret);
+    rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
+    syms.reset();
 }
