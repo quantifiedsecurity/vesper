@@ -214,6 +214,8 @@ fn lowered_len(w: &World, span: &vesper::ast::Span) -> bool {
 struct Src<'a> {
     world: &'a World,
     lens: BTreeMap<(usize, usize), &'a Expr>,
+    /// Whether closures are encoded (see [`encode_expr`]).
+    closures: bool,
 }
 
 impl std::ops::Deref for Src<'_> {
@@ -224,7 +226,7 @@ impl std::ops::Deref for Src<'_> {
 }
 
 impl<'a> Src<'a> {
-    fn new(world: &'a World, module: &'a Module) -> Self {
+    fn new(world: &'a World, module: &'a Module, closures: bool) -> Self {
         let mut lens = BTreeMap::new();
         let mut visit = |body: &'a Expr| {
             vesper::lean::visit_exprs(body, &mut |x: &'a Expr| {
@@ -245,7 +247,11 @@ impl<'a> Src<'a> {
                 _ => {}
             }
         }
-        Src { world, lens }
+        Src {
+            world,
+            lens,
+            closures,
+        }
     }
 
     /// The call a lowered `len()` literal at `span` replaced.
@@ -457,7 +463,9 @@ fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
         }
         // A closure infers its effect row from its body, which needs the
         // checked world's partial and overflow operations: before
-        // inference (no inferred results yet) it is not encoded.
+        // inference (no inferred results yet) it is not encoded, unless the
+        // world is `World::collect`'s (`collected_exprs_input`: core typing
+        // finds the operations itself, as over @vesper/check-world's input).
         ExprKind::Closure {
             params,
             mode,
@@ -465,7 +473,7 @@ fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
             effects,
             infer_effects,
             body,
-        } if !w.function_results.is_empty() => {
+        } if w.closures || !w.function_results.is_empty() => {
             out.extend([E_CLOSURE, s, t, params.len() as u64]);
             for p in params {
                 out.push(pass_code(p.pass));
@@ -557,7 +565,17 @@ pub fn checked_functions(w: &World) -> Vec<&Function> {
 /// method names the module's traits declare, and the checked functions'
 /// bodies.
 pub fn exprs_input(w: &World, module: &Module) -> Vec<u8> {
-    let src = Src::new(w, module);
+    exprs_input_with(w, module, false)
+}
+
+/// [`exprs_input`] of `World::collect`'s world, closures encoded.
+#[allow(dead_code)]
+pub fn collected_exprs_input(w: &World, module: &Module) -> Vec<u8> {
+    exprs_input_with(w, module, true)
+}
+
+fn exprs_input_with(w: &World, module: &Module, closures: bool) -> Vec<u8> {
+    let src = Src::new(w, module, closures);
     encode(w, |e, tail| {
         tail.push(w.functions.len() as u64);
         for f in w.functions.values() {

@@ -1,0 +1,262 @@
+// The names a closure body may capture (`check::free_names` of src/check.rs,
+// less the closure's parameters), sorted by text as the Rust encoder's
+// `BTreeSet<String>` writes them.
+
+use @vesper/ast::{
+    ArgNode, Ast, ClauseNode, ParamNode, StmtNode, expr_at, list_at, list_len, none, pat_at
+};
+use @vesper/check-collect::{name_text};
+use @vesper-std/arena::{idx_from_raw};
+
+// Expression kinds (`ExprNode`; keep equal to lib.ves).
+const X_NAME: u8 = 2;
+const X_TUPLE: u8 = 3;
+const X_STRUCT: u8 = 4;
+const X_BLOCK: u8 = 5;
+const X_CALL: u8 = 6;
+const X_FIELD: u8 = 7;
+const X_INDEX: u8 = 8;
+const X_TRY: u8 = 9;
+const X_UNARY: u8 = 10;
+const X_BINARY: u8 = 11;
+const X_ASSIGN: u8 = 12;
+const X_IF: u8 = 13;
+const X_MATCH: u8 = 14;
+const X_CLOSURE: u8 = 15;
+const X_HANDLE: u8 = 16;
+const X_LOOP: u8 = 17;
+const X_FOR: u8 = 18;
+const X_RANGE: u8 = 19;
+const X_BREAK: u8 = 20;
+const X_RETURN: u8 = 21;
+
+// Pattern kinds (`PatNode`).
+const AP_BIND: u8 = 2;
+const AP_TUPLE: u8 = 4;
+const AP_CTOR: u8 = 5;
+
+// Statement kinds (`StmtNode`).
+const ST_LET: u8 = 1;
+
+// A list of (name, node) pairs holds the node second.
+const PAIR: u64 = 2;
+
+fn stmt_node(in a: Ast, i: u32) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn arg_node(in a: Ast, i: u32) -> ArgNode {
+    a.args.get_or(idx_from_raw[ArgNode](i), ArgNode { pass: 0, explicit: false, expr: none() })
+}
+
+fn clause_node(in a: Ast, i: u32) -> ClauseNode {
+    a.clauses.get_or(
+        idx_from_raw[ClauseNode](i),
+        ClauseNode { name: none(), pats: none(), body: none() }
+    )
+}
+
+fn param_node(in a: Ast, i: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode { name: none(), pass: 0, projections: none(), ty: none(), start: 0, end: 0 }
+    )
+}
+
+fn word(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => none(),
+    }
+}
+
+fn holds(in s: ChunkSeq[u32], x: u32) -> bool {
+    for i in 0..s.len() {
+        if word(in s, i) == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn put(inout s: ChunkSeq[u32], x: u32) {
+    if !holds(in s, x) {
+        s.push(x);
+    }
+}
+
+// `out.extend(used.difference(bound))`.
+fn put_unbound(inout out: ChunkSeq[u32], in used: ChunkSeq[u32], in bound: ChunkSeq[u32]) {
+    for i in 0..used.len() {
+        let x = word(in used, i);
+        if !holds(in bound, x) {
+            put(inout out, x);
+        }
+    }
+}
+
+// The second node of pair `i` of `list`.
+fn second(in a: Ast, list: u32, i: u64) -> u32 {
+    list_at(in a, list, wrapping_add(wrapping_mul(i, PAIR), 1))
+}
+
+// The names a pattern binds.
+fn pattern_names(in a: Ast, p: u32, inout out: ChunkSeq[u32]) {
+    let n = pat_at(in a, p);
+    if n.kind == AP_BIND {
+        put(inout out, n.a);
+    } else if n.kind == AP_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            pattern_names(in a, list_at(in a, n.a, i), inout out);
+        }
+    } else if n.kind == AP_CTOR {
+        for i in 0..list_len(in a, n.b) / PAIR {
+            pattern_names(in a, second(in a, n.b, i), inout out);
+        }
+    }
+}
+
+// The names `x` uses that `bound` does not bind, into `out`.
+fn walk_scoped(in a: Ast, x: u32, in bound: ChunkSeq[u32], inout out: ChunkSeq[u32]) {
+    let mut used = ChunkSeq::new[u32]();
+    walk(in a, x, inout used);
+    put_unbound(inout out, in used, in bound);
+}
+
+fn walk_opt(in a: Ast, x: u32, inout out: ChunkSeq[u32]) {
+    if x != none() {
+        walk(in a, x, inout out);
+    }
+}
+
+// `free_names`' `walk`.
+fn walk(in a: Ast, x: u32, inout out: ChunkSeq[u32]) {
+    let n = expr_at(in a, x);
+    if n.kind == X_NAME {
+        put(inout out, n.a);
+    } else if n.kind == X_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            walk(in a, list_at(in a, n.a, i), inout out);
+        }
+    } else if n.kind == X_STRUCT {
+        for i in 0..list_len(in a, n.b) / PAIR {
+            walk(in a, second(in a, n.b, i), inout out);
+        }
+    } else if n.kind == X_BLOCK {
+        let mut local = ChunkSeq::new[u32]();
+        for i in 0..list_len(in a, n.a) {
+            let st = stmt_node(in a, list_at(in a, n.a, i));
+            walk_scoped(in a, st.value, in local, inout out);
+            if st.kind == ST_LET {
+                pattern_names(in a, st.pat, inout local);
+            }
+        }
+        if n.b != none() {
+            walk_scoped(in a, n.b, in local, inout out);
+        }
+    } else if n.kind == X_CALL {
+        walk(in a, n.a, inout out);
+        for i in 0..list_len(in a, n.c) {
+            walk(in a, arg_node(in a, list_at(in a, n.c, i)).expr, inout out);
+        }
+    } else if n.kind == X_FIELD || n.kind == X_TRY || n.kind == X_LOOP {
+        walk(in a, n.a, inout out);
+    } else if n.kind == X_UNARY {
+        walk(in a, n.b, inout out);
+    } else if n.kind == X_INDEX || n.kind == X_RANGE {
+        walk(in a, n.a, inout out);
+        walk(in a, n.b, inout out);
+    } else if n.kind == X_BINARY || n.kind == X_ASSIGN {
+        walk(in a, n.b, inout out);
+        walk(in a, n.c, inout out);
+    } else if n.kind == X_IF {
+        walk(in a, n.a, inout out);
+        walk(in a, n.b, inout out);
+        walk_opt(in a, n.c, inout out);
+    } else if n.kind == X_MATCH {
+        walk(in a, n.a, inout out);
+        for i in 0..list_len(in a, n.b) / PAIR {
+            let mut bound = ChunkSeq::new[u32]();
+            pattern_names(in a, list_at(in a, n.b, wrapping_mul(i, PAIR)), inout bound);
+            walk_scoped(in a, second(in a, n.b, i), in bound, inout out);
+        }
+    } else if n.kind == X_CLOSURE {
+        walk_scoped(in a, n.e, in param_names(in a, n.a), inout out);
+    } else if n.kind == X_HANDLE {
+        if n.b != none() {
+            walk(in a, n.c, inout out);
+        }
+        walk(in a, n.d, inout out);
+        for i in 0..list_len(in a, n.e) {
+            let c = clause_node(in a, list_at(in a, n.e, i));
+            let mut bound = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, c.pats) {
+                pattern_names(in a, list_at(in a, c.pats, j), inout bound);
+            }
+            walk_scoped(in a, c.body, in bound, inout out);
+        }
+    } else if n.kind == X_FOR {
+        walk(in a, n.b, inout out);
+        let mut bound = ChunkSeq::new[u32]();
+        pattern_names(in a, n.a, inout bound);
+        walk_scoped(in a, n.c, in bound, inout out);
+    } else if n.kind == X_BREAK || n.kind == X_RETURN {
+        walk_opt(in a, n.a, inout out);
+    }
+}
+
+fn param_names(in a: Ast, params: u32) -> ChunkSeq[u32] {
+    let mut out = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, params) {
+        put(inout out, param_node(in a, list_at(in a, params, i)).name);
+    }
+    out
+}
+
+// Whether name `x` sorts before name `y` (byte order, a prefix first).
+fn before(in a: Ast, x: u32, y: u32) -> bool {
+    let s = name_text(in a, x);
+    let t = name_text(in a, y);
+    let p = s.as_bytes();
+    let q = t.as_bytes();
+    let n = if p.len() < q.len() { p.len() } else { q.len() };
+    for i in 0..n {
+        let b = match p.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        let c = match q.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => 0,
+        };
+        if b != c {
+            return b < c;
+        }
+    }
+    p.len() < q.len()
+}
+
+// The names closure `body` may capture: its free names less `params`,
+// sorted by text.
+pub fn closure_free(in a: Ast, params: u32, body: u32) -> ChunkSeq[u32] {
+    let mut free = ChunkSeq::new[u32]();
+    walk_scoped(in a, body, in param_names(in a, params), inout free);
+    let mut out = ChunkSeq::new[u32]();
+    for i in 0..free.len() {
+        let x = word(in free, i);
+        let mut j = out.len();
+        out.push(x);
+        for _ in 0..out.len() {
+            if j == 0 || !before(in a, x, word(in out, wrapping_sub(j, 1))) {
+                break;
+            }
+            let ok = out.try_set(j, word(in out, wrapping_sub(j, 1)));
+            j = wrapping_sub(j, 1);
+        }
+        let ok = out.try_set(j, x);
+    }
+    out
+}

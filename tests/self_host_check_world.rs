@@ -52,11 +52,13 @@ fn vesper_input(source: &str) -> Option<Vec<u8>> {
     Some(words[1..].iter().flat_map(|w| w.to_le_bytes()).collect())
 }
 
-/// The Rust stream over `World::collect`'s world of the parsed module (no
-/// expression types or inferred results yet).
+/// The Rust stream over `World::collect`'s world of the module the checker
+/// collects (the parsed one, with the Beacon prelude when it asks for it;
+/// no expression types or inferred results yet).
 fn rust_input(module: &vesper::ast::Module) -> Vec<u8> {
-    let (world, _) = World::collect(module);
-    exprs_input(&world, module)
+    let beacon = vesper::trace_effects::with_prelude(module);
+    let (world, _) = World::collect(beacon.module());
+    collected_exprs_input(&world, beacon.module())
 }
 
 /// The names table of a stream.
@@ -137,6 +139,16 @@ fn small_sources_match_rust() {
         "enum E { A, B(u8) } fn h(e: E) -> u8 { match e { E::A => 0, E::B(v) => v } }",
         "effect Log { fn log(x: u64) -> u64; } fn k() -> u64 eff [Log] { Log::log(1) + 2 }",
         "fn m() -> u64 { let mut s: u64 = 0; for i in 0..10 { s += i; } s }",
+        // A variant named like a builtin trait is no path call of it.
+        "enum K { Hash, Lru } fn n(k: K) -> u64 { match k { K::Hash => 1, K::Lru => 2 } }",
+        // An escape outside a string literal spells nothing.
+        "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
+        // The Beacon prelude's declarations come first, at their own spans.
+        "fn t() -> u64 eff [Trace] { let s = Trace::start_span(1, \"t\"); Trace::emit_ok(s, 0); 1 }",
+        // A module declaring a prelude name keeps its own.
+        "struct SpanContext { id: u64 } fn u(c: SpanContext) -> u64 { c.id }",
+        // A closure, with the names its body may capture.
+        "fn q(y: u64) -> u64 { let f = |x: u64| { let z = x; z + y }; f(2) }",
     ];
     for source in sources {
         let module = vesper::parser::parse(source).module;
@@ -144,6 +156,37 @@ fn small_sources_match_rust() {
         let rust = rust_input(&module);
         assert_eq!(stream_difference(&rust, &vesper), None, "{source}");
     }
+}
+
+/// Sources the checker elaborates before collecting (the builtin traits):
+/// the package declines them.
+#[test]
+fn elaborated_sources_decline() {
+    let sources = [
+        "fn f(a: u64, b: u64) -> bool { Eq::eq(a, b) }",
+        // An escape spells a path call's needle in a decoded literal.
+        "fn g() -> u64 { let s = \"\\u0045q::eq\"; 1 }",
+        "fn h() -> u64 { let s = \"\\u004frdering\"; 1 }",
+        // The Beacon prelude's `Telemetrable` trait.
+        "fn r(x: u64) -> u64 eff [Trace] { Telemetrable::attr(x); 1 }",
+    ];
+    for source in sources {
+        assert_eq!(vesper_input(source), None, "{source}");
+    }
+}
+
+/// The corpus files the package declines (the checker elaborates them
+/// first): bounded generics, traits and conformances, `dyn`, the
+/// `Telemetrable` trait and the tensor prelude.
+const MAX_DECLINED: usize = 20;
+
+/// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floors
+/// count the whole corpus.
+fn sampled() -> bool {
+    std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > 1)
 }
 
 #[test]
@@ -171,7 +214,15 @@ fn typing_input_matches_rust() {
     }
     assert!(differ.is_empty());
     assert!(matched > declined);
+    if !sampled() {
+        assert!(declined <= MAX_DECLINED, "{declined} declined");
+    }
 }
+
+/// The functions core typing checks over the Vesper input. The Rust input
+/// of the checked world checks more: it carries the inferred results and
+/// handler effects.
+const MIN_CHECKED: usize = 956;
 
 #[test]
 fn typing_over_vesper_input_matches_rust() {
@@ -231,5 +282,7 @@ fn typing_over_vesper_input_matches_rust() {
          checked (over the Rust input {over_rust})"
     );
     assert_eq!(bad, 0);
-    assert!(over_vesper > 0);
+    if !sampled() {
+        assert!(over_vesper >= MIN_CHECKED, "{over_vesper} checked");
+    }
 }
