@@ -14,14 +14,13 @@
 //!
 //! Canonical conformances exist for `u8`, `u32`, `u64`, `i64`, `bool` and
 //! `()` and for tuples of two to four conforming elements. A struct conforms
-//! only when the package asks: an empty canonical impl (`impl Ord for Point
-//! {}`, or `impl[T] Ord for Pair[T] {}` for a generic struct) derives the
-//! conformance, lexicographic in field order like tuples. Every field must
+//! only when the package asks: `@derive(Ord)` on the struct requests
+//! conformance over all its parameters, lexicographic in field order like
+//! tuples. The parser represents this as an empty canonical impl. Every field must
 //! conform (a field of another package struct needs that struct's own
 //! derived or written impl). A struct parameter that a field mentions gets a
 //! where-bound, so `impl[T] Ord for Pair[T] {}` derives
-//! `impl[T] Ord for Pair[T] where T: Ord`. The empty-impl spelling needs no
-//! new syntax, so every front end (the self-hosted one included) parses it.
+//! `impl[T] Ord for Pair[T] where T: Ord`.
 //!
 //! `bool` orders `false` before `true`. `Hash` is a deterministic
 //! multiplicative fold over 64-bit words with the FNV-1a constants
@@ -91,14 +90,8 @@ pub(super) fn wanted(module: &Module) -> bool {
 /// opt-in.
 pub(super) fn derive_hint(t: &str, receiver: &Type) -> String {
     match receiver {
-        Type::Named(n, args) if TRAITS.contains(&t) && !SCALARS.contains(&n.as_str()) => {
-            if args.is_empty() {
-                format!("; to derive it, write `impl {t} for {n} {{}}`")
-            } else {
-                format!(
-                    "; to derive it, write an empty impl over all of the struct's parameters, such as `impl[T] {t} for {n}[T] {{}}`"
-                )
-            }
+        Type::Named(n, _) if TRAITS.contains(&t) && !SCALARS.contains(&n.as_str()) => {
+            format!("; to derive it, annotate {n} with `@derive({t})`")
         }
         _ => String::new(),
     }
