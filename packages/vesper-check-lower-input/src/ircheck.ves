@@ -1,0 +1,832 @@
+// @vesper/ir-check's program section written straight from the lowered
+// program (@vesper/place-ir tables) and the Vesper world, in place of the
+// Rust re-encode of the decoded program (`ir_body` of
+// tests/common/check_words.rs, whose format this follows word for word).
+//
+// Names are the context's symbols and types its type ids, so the IR check
+// reads the section with identity name and type maps. Functions are written
+// in name order (the Rust program's `BTreeMap`), and each name's rank is its
+// place in byte order over every symbol of the context.
+//
+// The world facts the Rust encoder reads off `World` are instruction flags:
+// whether an instruction can abort (fallible, or a partial or overflowing
+// operation), whether a call or handler is effectful, state actions, state
+// tokens and `Never` results. A call of a function whose effect row is open
+// (a row generic) depends on the call site's substitution (`world.calls`),
+// which the Vesper world does not hold: such a call is counted, and the
+// caller declines the program.
+
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::world::{effectful_row};
+use @vesper/place-ir::{Lit, Op, Pat, Program, Term};
+use @vesper/place-ir-lower::lower::{L};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+
+// IR check instruction codes (`ir_body`'s operand layouts).
+const IC_PLAIN: u64 = 0;
+const IC_READ: u64 = 1;
+const IC_BIND: u64 = 2;
+const IC_WRITE: u64 = 3;
+const IC_CONSUME1: u64 = 4;
+const IC_BINARY: u64 = 5;
+const IC_CONSUME_N: u64 = 6;
+const IC_VECTOR: u64 = 7;
+const IC_SEQ: u64 = 8;
+const IC_PROJECT: u64 = 9;
+const IC_INDEX: u64 = 10;
+const IC_CALL: u64 = 11;
+const IC_INDIRECT: u64 = 12;
+const IC_TRY: u64 = 13;
+const IC_CLOSURE: u64 = 14;
+const IC_HANDLE: u64 = 15;
+
+// IR check terminator codes.
+const IT_RETURN: u64 = 0;
+const IT_JUMP: u64 = 1;
+const IT_BRANCH: u64 = 2;
+const IT_MATCH: u64 = 3;
+const IT_UNREACHABLE: u64 = 4;
+
+// IR check pattern kinds: a constructor whose path has more than one
+// component never resolves (`IP_UNRESOLVED`); literals are `IP_OTHER`.
+const IP_WILD: u64 = 0;
+const IP_BIND: u64 = 1;
+const IP_TUPLE: u64 = 2;
+const IP_UNRESOLVED: u64 = 3;
+const IP_CTOR: u64 = 4;
+const IP_OTHER: u64 = 5;
+
+// Instruction flags.
+const F_ABORT: u64 = 1;
+const F_EFFECTFUL: u64 = 2;
+const F_ACTION: u64 = 4;
+const F_TOKEN: u64 = 8;
+const F_NEVER: u64 = 16;
+
+// Place IR operand widths: a literal (kind and two words), an argument
+// (pass, value, place root, place path) and a name pair.
+const LITERAL_WORDS: u64 = 3;
+const ARG_WORDS: u64 = 4;
+const PAIR_WORDS: u64 = 2;
+// The second word of a pair.
+const PAIR_SECOND: u64 = 1;
+
+// Operand offsets of the Place IR rows (@vesper/place-ir's `operands`,
+// `terminator`, `pattern`, `header` and `read_block`).
+// A pattern: kind, start, end, then its kind's words; a constructor's are
+// its name, whether named, the field count, then (field, pattern) pairs.
+const PAT_START: u64 = 1;
+const PAT_END: u64 = 2;
+const PAT_WORDS: u64 = 3;
+const CTOR_COUNT: u64 = 2;
+const CTOR_FIELDS: u64 = 3;
+// `read`: root, path, pass, projection count, projections.
+const READ_PATH: u64 = 1;
+const READ_PASS: u64 = 2;
+const READ_COUNT: u64 = 3;
+const READ_PROJECTIONS: u64 = 4;
+// `write`: place, operator, value.
+const WRITE_OP: u64 = 1;
+const WRITE_VALUE: u64 = 2;
+// `unary` and `binary`: the operator first.
+const UNARY_VALUE: u64 = 1;
+const BINARY_LHS: u64 = 1;
+const BINARY_RHS: u64 = 2;
+// `data`: name, field count, (field, value) pairs.
+const DATA_COUNT: u64 = 1;
+const DATA_FIELDS: u64 = 2;
+// The operands after a call's callee, a bind's value, or a closure's or
+// payload operation's pool entry.
+const AFTER_HEAD: u64 = 1;
+// `index`: base, index.
+const INDEX_AT: u64 = 1;
+// `handle`: whether it has state, the state value, the pool entry, then
+// aliases and moves.
+const HANDLE_VALUE: u64 = 1;
+const HANDLE_POOL: u64 = 2;
+const HANDLE_ALIASES: u64 = 3;
+// Terminators: `jump` block and arguments; `branch` value, yes, no;
+// `match` value, arm count, (pattern, block) arms.
+const JUMP_ARGS: u64 = 1;
+const BRANCH_YES: u64 = 1;
+const BRANCH_NO: u64 = 2;
+const MATCH_COUNT: u64 = 1;
+const MATCH_ARMS: u64 = 2;
+// A function header's parameter: name, pass, projection count, the
+// projections, then type, start, end.
+const PARAM_PASS: u64 = 1;
+const PARAM_COUNT: u64 = 2;
+const PARAM_PROJECTIONS: u64 = 3;
+const PARAM_TAIL_START: u64 = 1;
+const PARAM_TAIL_END: u64 = 2;
+const PARAM_TAIL_WORDS: u64 = 3;
+// The header's result and effect types after the parameters.
+const RESULT_AND_EFFECTS: u64 = 2;
+// A block header: entry, incoming count, incoming pairs, outgoing token,
+// then the parameters (a count and values).
+const BLOCK_INCOMING_COUNT: u64 = 1;
+const BLOCK_HEADER_WORDS: u64 = 3;
+
+// The names the flags compare against: the `Never` type, plain assignment,
+// the comparisons (`strings::is_comparison`) and the operators a state
+// action may fail at (`ir::state_action`).
+const NEVER_TYPE: Str = "Never";
+const ASSIGN_OP: Str = "=";
+const EQ_OP: Str = "==";
+const NE_OP: Str = "!=";
+const LT_OP: Str = "<";
+const LE_OP: Str = "<=";
+const GT_OP: Str = ">";
+const GE_OP: Str = ">=";
+const DIV_OP: Str = "/";
+const REM_OP: Str = "%";
+const SHL_OP: Str = "<<";
+const SHR_OP: Str = ">>";
+
+// Bottom-up merge sort: widths double past any table length.
+const MERGE_PASSES: u64 = 64;
+
+// Separators of a qualified name (`::`) and of a written place.
+const COLON: u8 = 58;
+const PATH_SEPARATOR_LEN: u64 = 2;
+const DOT: u8 = 46;
+
+pub struct IrBody {
+    words: ChunkSeq[u64],
+    // Calls whose effects hang on the call site's row substitution.
+    open_calls: u64,
+}
+
+// The symbols the flags compare against, looked up once.
+struct Syms {
+    never: u32,
+    assign: u32,
+    eq: u32,
+    ne: u32,
+    lt: u32,
+    le: u32,
+    gt: u32,
+    ge: u32,
+    div: u32,
+    rem: u32,
+    shl: u32,
+    shr: u32,
+}
+
+fn lookup(in names: Names, in s: Str) -> u32 {
+    names.lookup(in s.as_bytes())
+}
+
+// Whether symbol `a` sorts before symbol `b` (byte order, as `String`).
+fn sym_less(in names: Names, a: u32, b: u32) -> bool {
+    let a0 = names.start(a);
+    let b0 = names.start(b);
+    let an = wrapping_sub(names.end(a), a0);
+    let bn = wrapping_sub(names.end(b), b0);
+    let n = if an < bn { an } else { bn };
+    for i in 0..n {
+        let x = u8_at(in names.text, add(a0, i));
+        let y = u8_at(in names.text, add(b0, i));
+        if x != y {
+            return x < y;
+        }
+    }
+    an < bn
+}
+
+// `keys` (symbols) in byte order of their text, by a bottom-up merge sort.
+fn sorted_syms(in names: Names, in keys: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let n = keys.len();
+    let mut order = ChunkSeq::with_capacity[u32](n);
+    order.extend(in keys.as_slice());
+    let mut width: u64 = 1;
+    // Widths double: 64 passes cover any table.
+    for pass in 0..MERGE_PASSES {
+        if width >= n {
+            break;
+        }
+        let mut next = ChunkSeq::with_capacity[u32](n);
+        let mut lo: u64 = 0;
+        for chunk in 0..n {
+            if lo >= n {
+                break;
+            }
+            let mid = if add(lo, width) < n {
+                add(lo, width)
+            } else {
+                n
+            };
+            let hi = if add(lo, wrapping_mul(width, 2)) < n {
+                add(lo, wrapping_mul(width, 2))
+            } else {
+                n
+            };
+            let mut i = lo;
+            let mut j = mid;
+            for k in lo..hi {
+                let take_left = i < mid
+                    && (j >= hi || !sym_less(in names, u32_at(in order, j), u32_at(in order, i)));
+                if take_left {
+                    next.push(u32_at(in order, i));
+                    i = inc(i);
+                } else {
+                    next.push(u32_at(in order, j));
+                    j = inc(j);
+                }
+            }
+            lo = hi;
+        }
+        order = next;
+        width = wrapping_mul(width, 2);
+    }
+    order
+}
+
+// Each symbol's rank in byte order of the names (`name_ranks`).
+pub fn name_ranks(in names: Names) -> ChunkSeq[u64] {
+    let n = names.len();
+    let mut all = ChunkSeq::with_capacity[u32](n);
+    for s in 0..n {
+        all.push(n32(s));
+    }
+    let order = sorted_syms(in names, in all);
+    let mut rank = ChunkSeq::with_capacity[u64](n);
+    rank.resize(n, 0);
+    for r in 0..order.len() {
+        let ok = rank.try_set(w(u32_at(in order, r)), r);
+    }
+    rank
+}
+
+// The symbol of bytes `a..b` of symbol `s`'s text.
+fn sub_name(inout names: Names, s: u32, a: u64, b: u64) -> u32 {
+    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_sub(b, a));
+    let start = names.start(s);
+    for i in a..b {
+        bytes.push(u8_at(in names.text, add(start, i)));
+    }
+    names.intern(in bytes.as_slice())
+}
+
+// The positions of `::` in symbol `s`'s text: the first, and how many.
+fn colons(in names: Names, s: u32) -> (u64, u64) {
+    let start = names.start(s);
+    let n = wrapping_sub(names.end(s), start);
+    let mut first = NONE64;
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    for k in 0..n {
+        if inc(i) < n
+            && u8_at(in names.text, add(start, i)) == COLON
+            && u8_at(in names.text, add(start, inc(i))) == COLON
+        {
+            if first == NONE64 {
+                first = i;
+            }
+            count = inc(count);
+            i = add(i, PATH_SEPARATOR_LEN);
+        } else {
+            i = inc(i);
+        }
+        if i >= n {
+            break;
+        }
+    }
+    (first, count)
+}
+
+// A written place `root.a.b` as its root and path words (`place.split('.')`).
+fn place_words(inout names: Names, s: u32, inout out: ChunkSeq[u64]) {
+    let start = names.start(s);
+    let n = wrapping_sub(names.end(s), start);
+    let mut parts = ChunkSeq::new[u32]();
+    let mut from: u64 = 0;
+    for i in 0..n {
+        if u8_at(in names.text, add(start, i)) == DOT {
+            parts.push(sub_name(inout names, s, from, i));
+            from = inc(i);
+        }
+    }
+    parts.push(sub_name(inout names, s, from, n));
+    out.push(w(u32_at(in parts, 0)));
+    out.push(wrapping_sub(parts.len(), 1));
+    for k in 1..parts.len() {
+        out.push(w(u32_at(in parts, k)));
+    }
+}
+
+// Path `p` of the program as `path_words`: its length and names.
+fn path_words(in p: Program, path: u64, inout out: ChunkSeq[u64]) {
+    let row = p.path(path);
+    out.push(row.n);
+    for k in 0..row.n {
+        out.push(w(p.path_name(path, k)));
+    }
+}
+
+// The pattern at `pos` of the program's operands as `pattern_words`;
+// returns the position after it.
+fn pattern_at(inout names: Names, in p: Program, pos: u64, inout out: ChunkSeq[u64]) -> u64 {
+    let kind = p.op(pos);
+    let s0 = p.op(add(pos, PAT_START));
+    let s1 = p.op(add(pos, PAT_END));
+    let mut at = add(pos, PAT_WORDS);
+    if kind == widen_u64(Pat::Wild) {
+        out.push(IP_WILD);
+        out.push(s0);
+        out.push(s1);
+    } else if kind == widen_u64(Pat::Bind) {
+        out.push(IP_BIND);
+        out.push(s0);
+        out.push(s1);
+        out.push(p.op(at));
+        at = inc(at);
+    } else if kind == widen_u64(Pat::Literal) {
+        out.push(IP_OTHER);
+        out.push(s0);
+        out.push(s1);
+        at = add(at, LITERAL_WORDS);
+    } else if kind == widen_u64(Pat::Tuple) {
+        let n = p.op(at);
+        at = inc(at);
+        out.push(IP_TUPLE);
+        out.push(s0);
+        out.push(s1);
+        out.push(n);
+        for i in 0..n {
+            at = pattern_at(inout names, in p, at, inout out);
+        }
+    } else {
+        let name = n32(p.op(at));
+        let n = p.op(add(at, CTOR_COUNT));
+        at = add(at, CTOR_FIELDS);
+        let (first, count) = colons(in names, name);
+        if count > 1 {
+            out.push(IP_UNRESOLVED);
+            out.push(s0);
+            out.push(s1);
+            out.push(0);
+            out.push(0);
+        } else if count == 1 {
+            let size = wrapping_sub(names.end(name), names.start(name));
+            let qual = sub_name(inout names, name, 0, first);
+            let short = sub_name(inout names, name, add(first, PATH_SEPARATOR_LEN), size);
+            out.push(IP_CTOR);
+            out.push(s0);
+            out.push(s1);
+            out.push(inc(w(qual)));
+            out.push(w(short));
+        } else {
+            out.push(IP_CTOR);
+            out.push(s0);
+            out.push(s1);
+            out.push(0);
+            out.push(w(name));
+        }
+        out.push(n);
+        for i in 0..n {
+            out.push(p.op(at));
+            at = pattern_at(inout names, in p, inc(at), inout out);
+        }
+    }
+    at
+}
+
+// Arguments at `pos` (n, then pass, value, root, path each) as
+// `args_words` (n, then pass and value each).
+fn args_at(in p: Program, pos: u64, inout out: ChunkSeq[u64]) -> u64 {
+    let n = p.op(pos);
+    out.push(n);
+    for i in 0..n {
+        let at = add(inc(pos), wrapping_mul(i, ARG_WORDS));
+        out.push(p.op(at));
+        out.push(p.op(add(at, PAIR_SECOND)));
+    }
+    add(inc(pos), wrapping_mul(n, ARG_WORDS))
+}
+
+// Values at `pos` (n, then n values) copied.
+fn values_at(in p: Program, pos: u64, inout out: ChunkSeq[u64]) {
+    let n = p.op(pos);
+    out.push(n);
+    for i in 0..n {
+        out.push(p.op(add(inc(pos), i)));
+    }
+}
+
+// Moves (n, then root and path each) after aliases at `pos` (n pairs).
+fn moves_at(in p: Program, pos: u64, inout out: ChunkSeq[u64]) {
+    let aliases = p.op(pos);
+    let at = add(inc(pos), wrapping_mul(aliases, PAIR_WORDS));
+    let n = p.op(at);
+    out.push(n);
+    for i in 0..n {
+        let m = add(inc(at), wrapping_mul(i, PAIR_WORDS));
+        out.push(p.op(m));
+        path_words(in p, p.op(add(m, PAIR_SECOND)), inout out);
+    }
+}
+
+// Whether the world function at `index` (a call's callee) has an effect
+// row that is effectful; `open` is set when it hangs on a row generic.
+fn callee_effectful(in l: L, callee: u32, world_fns: u64, inout open: u64) -> bool {
+    let index = l.ast.fn_index(callee);
+    if index != NONE64 && index < world_fns {
+        let f = l.ast.function(index);
+        let row_id = l.ctx.types.node(f.effects).r2;
+        let row = l.ctx.types.row(row_id);
+        if row.tail == 0 {
+            return effectful_row(in l.ctx.types, in l.ctx.world, row_id);
+        }
+        // An open row: effectful whatever the substitution when a
+        // non-linear instance is named; otherwise it hangs on it.
+        for i in 0..w(row.n) {
+            let eff = l.ctx.types.effect_at(add(w(row.a), i));
+            let decl = l.ctx.world.effect_index(eff.name);
+            if decl != NONE32 && !l.ctx.world.effect_row(decl).linear {
+                return true;
+            }
+        }
+        open = inc(open);
+        return true;
+    }
+    // `Eff::op`: an operation of a non-linear effect.
+    let (first, count) = colons(in l.ctx.names, callee);
+    if count == 0 {
+        return false;
+    }
+    let start = l.ctx.names.start(callee);
+    let mut prefix = ChunkSeq::with_capacity[u8](first);
+    for i in 0..first {
+        prefix.push(u8_at(in l.ctx.names.text, add(start, i)));
+    }
+    let effect = l.ctx.names.lookup(in prefix.as_slice());
+    if effect == NONE32 {
+        return false;
+    }
+    let decl = l.ctx.world.effect_index(effect);
+    decl != NONE32 && !l.ctx.world.effect_row(decl).linear
+}
+
+// Whether the handler of payload `pool` has effectful outgoing effects.
+fn handler_effectful(in l: L, pool: u64) -> bool {
+    for i in 0..l.ast.hds.len() {
+        let h = l.ast.handler(i);
+        if h.pool == pool {
+            let row_id = l.ctx.types.node(h.outgoing).r2;
+            return effectful_row(in l.ctx.types, in l.ctx.world, row_id);
+        }
+    }
+    false
+}
+
+// The type of value `id` in the function header's values (`f.values`), or
+// `Infer`.
+fn value_type(in l: L, values_at: u64, id: u64) -> u64 {
+    let n = l.program.op(values_at);
+    for i in 0..n {
+        let at = add(inc(values_at), wrapping_mul(i, PAIR_WORDS));
+        if l.program.op(at) == id {
+            return l.program.op(add(at, PAIR_SECOND));
+        }
+    }
+    w(l.ctx.types.infer)
+}
+
+fn syms(in names: Names) -> Syms {
+    Syms {
+        never: lookup(in names, NEVER_TYPE),
+        assign: lookup(in names, ASSIGN_OP),
+        eq: lookup(in names, EQ_OP),
+        ne: lookup(in names, NE_OP),
+        lt: lookup(in names, LT_OP),
+        le: lookup(in names, LE_OP),
+        gt: lookup(in names, GT_OP),
+        ge: lookup(in names, GE_OP),
+        div: lookup(in names, DIV_OP),
+        rem: lookup(in names, REM_OP),
+        shl: lookup(in names, SHL_OP),
+        shr: lookup(in names, SHR_OP),
+    }
+}
+
+fn is_comparison(in s: Syms, op: u32) -> bool {
+    op == s.eq || op == s.ne || op == s.lt || op == s.le || op == s.gt || op == s.ge
+}
+
+// `ir::state_action`.
+fn state_action(in l: L, in s: Syms, op: u8, a: u64, fallible: bool) -> bool {
+    if fallible {
+        return true;
+    }
+    if op == Op::Binary {
+        let o = n32(l.program.op(a));
+        return o == s.div || o == s.rem || o == s.shl || o == s.shr;
+    }
+    op == Op::Bind
+        || op == Op::Write
+        || op == Op::Call
+        || op == Op::Indirect
+        || op == Op::Try
+        || op == Op::Handle
+        || op == Op::Closure
+        || op == Op::Index
+        || op == Op::Tiled
+        || op == Op::Seq
+        || op == Op::Fip
+        || op == Op::Exit
+}
+
+// One instruction's code and operands (`ir_body`'s `match &i.op`).
+fn operands(inout l: L, world_fns: u64, op: u8, a: u64, inout ops: ChunkSeq[u64]) -> u64 {
+    if op == Op::Read {
+        let root = n32(l.program.op(a));
+        let index = l.ast.fn_index(root);
+        ops.push(w(root));
+        ops.push(l.program.op(add(a, READ_PASS)));
+        ops.push(
+            if index != NONE64 && index < world_fns {
+                1
+            } else {
+                0
+            }
+        );
+        path_words(in l.program, l.program.op(add(a, READ_PATH)), inout ops);
+        let n = l.program.op(add(a, READ_COUNT));
+        ops.push(n);
+        for i in 0..n {
+            path_words(in l.program, l.program.op(add(add(a, READ_PROJECTIONS), i)), inout ops);
+        }
+        return IC_READ;
+    }
+    if op == Op::Bind {
+        ops.push(l.program.op(a));
+        let end = pattern_at(inout l.ctx.names, in l.program, add(a, AFTER_HEAD), inout ops);
+        return IC_BIND;
+    }
+    if op == Op::Write {
+        ops.push(l.program.op(add(a, WRITE_VALUE)));
+        place_words(inout l.ctx.names, n32(l.program.op(a)), inout ops);
+        let assign = lookup(in l.ctx.names, ASSIGN_OP);
+        ops.push(
+            if n32(l.program.op(add(a, WRITE_OP))) == assign {
+                1
+            } else {
+                0
+            }
+        );
+        return IC_WRITE;
+    }
+    if op == Op::Unary {
+        ops.push(l.program.op(add(a, UNARY_VALUE)));
+        return IC_CONSUME1;
+    }
+    if op == Op::Exit {
+        ops.push(l.program.op(a));
+        return IC_CONSUME1;
+    }
+    if op == Op::Binary {
+        let s = syms(in l.ctx.names);
+        ops.push(
+            if is_comparison(in s, n32(l.program.op(a))) {
+                1
+            } else {
+                0
+            }
+        );
+        ops.push(l.program.op(add(a, BINARY_LHS)));
+        ops.push(l.program.op(add(a, BINARY_RHS)));
+        return IC_BINARY;
+    }
+    if op == Op::Tuple {
+        values_at(in l.program, a, inout ops);
+        return IC_CONSUME_N;
+    }
+    if op == Op::Data {
+        let n = l.program.op(add(a, DATA_COUNT));
+        ops.push(n);
+        for i in 0..n {
+            let field = add(add(a, DATA_FIELDS), wrapping_mul(i, PAIR_WORDS));
+            ops.push(l.program.op(add(field, PAIR_SECOND)));
+        }
+        return IC_CONSUME_N;
+    }
+    if op == Op::Vector {
+        values_at(in l.program, add(a, AFTER_HEAD), inout ops);
+        return IC_VECTOR;
+    }
+    if op == Op::Tiled || op == Op::Seq || op == Op::Fip {
+        let end = args_at(in l.program, add(a, AFTER_HEAD), inout ops);
+        return IC_SEQ;
+    }
+    if op == Op::Project {
+        ops.push(l.program.op(a));
+        return IC_PROJECT;
+    }
+    if op == Op::Index {
+        ops.push(l.program.op(a));
+        ops.push(l.program.op(add(a, INDEX_AT)));
+        return IC_INDEX;
+    }
+    if op == Op::Call {
+        let end = args_at(in l.program, add(a, AFTER_HEAD), inout ops);
+        return IC_CALL;
+    }
+    if op == Op::Indirect {
+        ops.push(l.program.op(a));
+        let end = args_at(in l.program, add(a, AFTER_HEAD), inout ops);
+        return IC_INDIRECT;
+    }
+    if op == Op::Try {
+        ops.push(l.program.op(a));
+        return IC_TRY;
+    }
+    if op == Op::Closure {
+        moves_at(in l.program, add(a, AFTER_HEAD), inout ops);
+        ops.push(0);
+        ops.push(0);
+        return IC_CLOSURE;
+    }
+    if op == Op::Handle {
+        moves_at(in l.program, add(a, HANDLE_ALIASES), inout ops);
+        ops.push(l.program.op(a));
+        ops.push(l.program.op(add(a, HANDLE_VALUE)));
+        return IC_HANDLE;
+    }
+    IC_PLAIN
+}
+
+// The terminator of block `bk` at its operands.
+fn terminator(inout l: L, term: u8, ta: u64, inout out: ChunkSeq[u64]) {
+    if term == Term::Return {
+        out.push(IT_RETURN);
+        out.push(l.program.op(ta));
+    } else if term == Term::Jump {
+        out.push(IT_JUMP);
+        out.push(l.program.op(ta));
+        values_at(in l.program, add(ta, JUMP_ARGS), inout out);
+    } else if term == Term::Branch {
+        out.push(IT_BRANCH);
+        out.push(l.program.op(add(ta, BRANCH_YES)));
+        out.push(l.program.op(add(ta, BRANCH_NO)));
+    } else if term == Term::Match {
+        out.push(IT_MATCH);
+        let n = l.program.op(add(ta, MATCH_COUNT));
+        out.push(n);
+        let mut at = add(ta, MATCH_ARMS);
+        let mut skipped = ChunkSeq::new[u64]();
+        for i in 0..n {
+            at = pattern_at(inout l.ctx.names, in l.program, at, inout skipped);
+            out.push(l.program.op(at));
+            at = inc(at);
+        }
+        out.push(l.program.op(ta));
+    } else {
+        out.push(IT_UNREACHABLE);
+    }
+}
+
+// One function (`ir_body`'s loop body).
+fn function(inout l: L, world_fns: u64, fi: u64, inout body: IrBody) {
+    let f = l.program.function(fi);
+    let mut pos = f.ha;
+    let np = l.program.op(pos);
+    pos = inc(pos);
+    body.words.push(np);
+    for i in 0..np {
+        let name = l.program.op(pos);
+        let pass = l.program.op(add(pos, PARAM_PASS));
+        let k = l.program.op(add(pos, PARAM_COUNT));
+        let tail = add(add(pos, PARAM_PROJECTIONS), k);
+        body.words.push(name);
+        body.words.push(pass);
+        body.words.push(l.program.op(tail));
+        body.words.push(l.program.op(add(tail, PARAM_TAIL_START)));
+        body.words.push(l.program.op(add(tail, PARAM_TAIL_END)));
+        pos = add(tail, PARAM_TAIL_WORDS);
+    }
+    pos = add(pos, RESULT_AND_EFFECTS);
+    let nb = l.program.op(pos);
+    body.words.push(nb);
+    for i in 0..wrapping_mul(nb, PAIR_WORDS) {
+        body.words.push(l.program.op(add(inc(pos), i)));
+    }
+    pos = add(inc(pos), wrapping_mul(nb, PAIR_WORDS));
+    let nc = l.program.op(pos);
+    body.words.push(nc);
+    for i in 0..nc {
+        body.words.push(l.program.op(add(inc(pos), i)));
+    }
+    let values = add(inc(pos), nc);
+    // Every block's parameters with their types.
+    let mut params = ChunkSeq::new[u64]();
+    for bi in 0..f.bc {
+        let bk = l.program.block(add(f.b0, bi));
+        let ni = l.program.op(add(bk.ha, BLOCK_INCOMING_COUNT));
+        let at = add(add(bk.ha, BLOCK_HEADER_WORDS), wrapping_mul(ni, PAIR_WORDS));
+        let n = l.program.op(at);
+        for i in 0..n {
+            params.push(l.program.op(add(inc(at), i)));
+        }
+    }
+    body.words.push(params.len());
+    for i in 0..params.len() {
+        let id = u64_at(in params, i);
+        body.words.push(id);
+        body.words.push(value_type(in l, values, id));
+    }
+    let s = syms(in l.ctx.names);
+    body.words.push(f.bc);
+    for bi in 0..f.bc {
+        let bk = l.program.block(add(f.b0, bi));
+        // entry, incoming pairs, outgoing, parameters: as the Place IR has them.
+        for i in 0..bk.hn {
+            body.words.push(l.program.op(add(bk.ha, i)));
+        }
+        body.words.push(bk.ic);
+        for k in 0..bk.ic {
+            let i = l.program.inst(add(bk.i0, k));
+            let fallible = i.fallible != 0;
+            let mut flags: u64 = 0;
+            if fallible
+                || l.ctx.world.is_partial(i.s0, i.s1)
+                || l.ctx.world.may_overflow(i.s0, i.s1)
+            {
+                flags = flags | F_ABORT;
+            }
+            if i.op == Op::Call {
+                if callee_effectful(
+                    in l,
+                    n32(l.program.op(i.a)),
+                    world_fns,
+                    inout body.open_calls
+                ) {
+                    flags = flags | F_EFFECTFUL;
+                }
+            } else if i.op == Op::Handle {
+                if handler_effectful(in l, l.program.op(add(i.a, HANDLE_POOL))) {
+                    flags = flags | F_EFFECTFUL;
+                }
+            }
+            if state_action(in l, in s, i.op, i.a, fallible) {
+                flags = flags | F_ACTION;
+            }
+            if i.has_token != 0 {
+                flags = flags | F_TOKEN;
+            }
+            let node = l.ctx.types.node(i.ty);
+            if node.kind == TyKind::Named && node.name == s.never {
+                flags = flags | F_NEVER;
+            }
+            body.words.push(w(i.dest));
+            body.words.push(w(i.ty));
+            body.words.push(i.s0);
+            body.words.push(i.s1);
+            body.words.push(flags);
+            body.words.push(if i.has_token != 0 { i.tin } else { 0 });
+            body.words.push(if i.has_token != 0 { i.tout } else { 0 });
+            let mut ops = ChunkSeq::new[u64]();
+            let code = operands(inout l, world_fns, i.op, i.a, inout ops);
+            body.words.push(code);
+            body.words.extend(in ops.as_slice());
+        }
+        terminator(inout l, bk.term, bk.ta, inout body.words);
+    }
+}
+
+// The program part of the IR check's input after the name ranks: the
+// non-linear effects and each function in name order. `world_fns` is the
+// number of world functions (lowering appends closure bodies after them).
+pub fn ir_body(inout l: L, world_fns: u64) -> IrBody {
+    let mut body = IrBody { words: ChunkSeq::new[u64](), open_calls: 0 };
+    let mut nonlinear = ChunkSeq::new[u64]();
+    for i in 0..l.ctx.world.effects.len() {
+        let e = l.ctx.world.effect_row(n32(i));
+        if !e.linear {
+            nonlinear.push(w(e.name));
+        }
+    }
+    body.words.push(nonlinear.len());
+    body.words.extend(in nonlinear.as_slice());
+    let n = l.program.fn_count();
+    let mut names = ChunkSeq::with_capacity[u32](n);
+    for fi in 0..n {
+        names.push(l.program.function(fi).name);
+    }
+    let order = sorted_syms(in l.ctx.names, in names);
+    body.words.push(n);
+    for k in 0..order.len() {
+        let name = u32_at(in order, k);
+        for fi in 0..n {
+            if l.program.function(fi).name == name {
+                function(inout l, world_fns, fi, inout body);
+                break;
+            }
+        }
+    }
+    body
+}
