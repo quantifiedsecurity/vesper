@@ -7,6 +7,7 @@ use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 // Place IR JSON rendering for `vesper emit --format ir` (#2245, #1894).
 use @vesper/place-ir::{place_ir_json_bytes};
+use @vesper/native-lib::{executable_object_publish};
 // `vesper emit --format ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
 // The executable's native object in Vesper (#1894).
@@ -24,11 +25,15 @@ pub fn write_object(
     in path: Slice[u8]
 ) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let r = native_code(inout s, in o, step_native_object(), inout object);
+    let mut publication: Option[u64] = Option::None;
+    let r = native_code(inout s, in o, step_native_object(), inout object, inout publication);
     if r != 0 {
         return r;
     }
-    write_file(inout s, in path, in object.as_slice())
+    match publication {
+        Option::Some(id) => write_published_object(inout s, id, in path),
+        Option::None => write_file(inout s, in path, in object.as_slice()),
+    }
 }
 
 // The ops of a native code request `[op, has_policy, policy..]` to
@@ -56,6 +61,40 @@ fn native_exe_request() -> u8 {
 
 fn native_exe_made() -> i64 {
     1
+}
+
+// Negotiated on the existing executable request's second byte. Hosts
+// without publication support can still return `native_exe_made()`.
+fn native_exe_accepts_publication() -> u8 {
+    1
+}
+
+fn native_exe_publish() -> i64 {
+    2
+}
+
+fn native_write_published() -> u8 {
+    4
+}
+
+const PUBLICATION_ID_BYTES: u64 = 8;
+
+fn write_published_object(
+    inout s: HostSession,
+    id: u64,
+    in path: Slice[u8]
+) -> i64 eff [Ffi[HybridDriver]] {
+    let mut req = native_request(native_write_published());
+    req.push(0);
+    let at = req.len();
+    req.resize(wrapping_add(at, PUBLICATION_ID_BYTES), 0);
+    let ok = req.try_write_u64_le(at, id);
+    req.extend(in path);
+    let r = step_with(inout s, step_native_object(), in req.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    r
 }
 
 fn native_request(op: u8) -> ChunkSeq[u8] {
@@ -92,7 +131,8 @@ fn native_code(
     inout s: HostSession,
     in o: Options,
     which: u32,
-    inout out: ChunkSeq[u8]
+    inout out: ChunkSeq[u8],
+    inout publication: Option[u64]
 ) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
     let mut ask = native_request(native_needs_verify());
     ask.push(0);
@@ -105,12 +145,21 @@ fn native_code(
         // #1894) when the session makes a request it accepts.
         if which == step_native_object() {
             let mut ask_exe = native_request(native_exe_request());
-            ask_exe.push(0);
+            ask_exe.push(native_exe_accepts_publication());
             let made = step_with(inout s, which, in ask_exe.as_slice());
             if is_failure(made) {
                 return pass_failed(in s, made);
             }
-            if made == native_exe_made() {
+            if made == native_exe_publish() {
+                let exe = text(in s);
+                match executable_object_publish(in exe.as_slice(), o.command == cmd_build()) {
+                    Option::Some(id) => {
+                        publication = Option::Some(id);
+                        return 0;
+                    },
+                    Option::None => {},
+                }
+            } else if made == native_exe_made() {
                 let exe = text(in s);
                 match native_exe_object(in exe.as_slice(), o.command == cmd_build()) {
                     Option::Some(object) => {
@@ -219,7 +268,8 @@ pub fn emit(
     }
     if is(in o, slot_format(), in "clif") {
         let mut clif: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let r = native_code(inout s, in o, step_emit_clif(), inout clif);
+        let mut publication: Option[u64] = Option::None;
+        let r = native_code(inout s, in o, step_emit_clif(), inout clif, inout publication);
         if r != 0 {
             return r;
         }

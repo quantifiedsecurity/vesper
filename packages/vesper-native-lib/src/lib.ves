@@ -50,9 +50,9 @@ use @vesper/cranelift::{
     arch_aarch64, arch_x86_64, block_param, builder_finalize, builder_free, builder_new,
     create_block, declare_var, def_var, define_with_cold_helpers, function_words, invalid,
     isa_triple_arch, module_clif, module_error_text, module_finish, module_free, module_keep_clif,
-    module_new, new_error_text, object_bytes, outline_cold, seal_all_blocks, switch_to_block,
-    ty_i64, value_type, words_shapes, words_simd, create_stack_slot, ins_stack_addr,
-    module_pointer_type
+    module_new, new_error_text, object_bytes, object_publish, outline_cold, seal_all_blocks,
+    switch_to_block, ty_i64, value_type, words_shapes, words_simd, create_stack_slot,
+    ins_stack_addr, module_pointer_type
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
@@ -920,7 +920,8 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
         true,
         PHASE_ALL,
         in NO_WALK.as_bytes(),
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        false
     );
     (ok, bytes)
 }
@@ -940,10 +941,34 @@ pub fn executable_object_bytes(
         split_sections,
         PHASE_ALL,
         in NO_WALK.as_bytes(),
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        false
     );
     if ok {
         Option::Some(bytes)
+    } else {
+        Option::None
+    }
+}
+
+// The native host collects the finished object by ID instead of reading
+// the entire object into a Vesper sequence.
+pub fn executable_object_publish(
+    in req: Slice[u8],
+    split_sections: bool
+) -> Option[u64] eff [Ffi[Cranelift]] {
+    let (ok, reply, _) = object_of(
+        in req,
+        true,
+        false,
+        split_sections,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+        true
+    );
+    if ok {
+        reply.as_slice().try_read_u64_le(0)
     } else {
         Option::None
     }
@@ -957,7 +982,8 @@ fn serialized_object(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [F
         !executable,
         PHASE_ALL,
         in NO_WALK.as_bytes(),
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        false
     );
     serialized(ok, in bytes, in clif)
 }
@@ -1012,7 +1038,8 @@ pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
         false,
         PHASE_WALK,
         in NO_WALK.as_bytes(),
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        false
     );
     phase_answer(ok, bytes)
 }
@@ -1091,7 +1118,16 @@ pub fn executable_object_walked(
     in walk: Slice[u8],
     in main: Slice[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    let (ok, bytes, clif) = object_of(in req, true, true, false, PHASE_DEFINE, in walk, in main);
+    let (ok, bytes, clif) = object_of(
+        in req,
+        true,
+        true,
+        false,
+        PHASE_DEFINE,
+        in walk,
+        in main,
+        false
+    );
     serialized(ok, in bytes, in clif)
 }
 
@@ -1113,7 +1149,8 @@ pub fn executable_facts(
         false,
         PHASE_FACTS,
         in walk,
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        false
     );
     phase_answer(ok, bytes)
 }
@@ -1338,7 +1375,8 @@ fn object_of(
     split_sections: bool,
     phase: u64,
     in walk_in: Slice[u8],
-    in main_in: Slice[u8]
+    in main_in: Slice[u8],
+    publish: bool
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -1443,7 +1481,8 @@ fn object_of(
             locations,
             executable,
             keep,
-            in main_in
+            in main_in,
+            publish
         );
     }
     if phase == PHASE_WALK {
@@ -1479,7 +1518,8 @@ fn object_of(
         locations,
         executable,
         keep,
-        in NO_WALK.as_bytes()
+        in NO_WALK.as_bytes(),
+        publish
     )
 }
 
@@ -1500,7 +1540,8 @@ fn define_walked(
     locations: u64,
     executable: bool,
     keep: bool,
-    in main: Slice[u8]
+    in main: Slice[u8],
+    publish: bool
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
         calls.len()
@@ -1583,7 +1624,16 @@ fn define_walked(
         ChunkSeq::new[u8]()
     };
     match module_finish(m) {
-        Option::Some(product) => (true, object_bytes(product), clif),
+        Option::Some(product) => {
+            if publish {
+                let id = object_publish(product);
+                let mut reply = ChunkSeq::with_capacity[u8](WORD_BYTES);
+                push64(inout reply, id);
+                (true, reply, clif)
+            } else {
+                (true, object_bytes(product), clif)
+            }
+        },
         Option::None => {
             let message = new_error_text();
             failure(message)
