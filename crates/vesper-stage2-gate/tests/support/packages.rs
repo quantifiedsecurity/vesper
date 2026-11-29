@@ -550,6 +550,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --lib`'s interface and binding from Stage 2's front end (#2270) as a native executable beside the Rust CLI (tests/self_host_codegen_export.rs); Stage 2 builds it inside @vesper/port-builder (//:vesper-port-builder.wasm, #2666)",
     ),
     (
+        "vesper-driver-passes",
+        "the compile commands' pass sequence over its host seam (src/host.ves, #2919): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
+    ),
+    (
         "vesper-cli",
         "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links (the exe builder's front end traps on it since its `build` carries the compiler, #2931); `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
     ),

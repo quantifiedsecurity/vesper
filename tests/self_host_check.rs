@@ -354,6 +354,10 @@ fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
             || path.ends_with("packages/vesper-front")
             // The AST package (#1152) imports with `use` too.
             || path.ends_with("packages/vesper-ast")
+            // The hybrid driver (#2919) moved here from crates/vesper-hybrid,
+            // outside this corpus; its `fmt` sugar hides its loops from the
+            // default parse, so it would otherwise join as a loop-free source.
+            || path.ends_with("packages/vesper-driver-passes")
         {
             continue;
         }

@@ -2,7 +2,7 @@
 //! #1893): the driver module runs the Stage 2 port builder's pipeline
 //! (@vesper/export-build, its native-lib request, @vesper/native-lib) and
 //! leaves a build it declines to the Rust `LibBuild` pass
-//! (modules/driver/src/lib_build.ves).
+//! (packages/vesper-driver-passes/src/lib_build.ves).
 //!
 //! Every library a port crate links whose source is a package
 //! (tests/self_host_codegen_export/ports.rs) is built by the default

@@ -90,10 +90,14 @@ fn sum(n: i64) -> i64 eff [Fail[ArithOverflow]] {
 fn scaled[T](in tag: T, a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] {
     a * b - (a ^ b)
 }
-// A call that passes a struct by value is not a plain call (#2657
-// handlers made `main` a plain frame, #2795 its generic calls plain
-// calls), so `main` stays with the walk and the scalar hook answers its
-// operators.
+// The body planner takes every function above and `main` (#2657 made
+// handlers plain frames, #2795 generic calls plain calls, #2873 calls
+// that pass a struct by value). A closure has no planned arm, so `lifted`
+// stays with the walk and the scalar hook answers its operators.
+fn lifted(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] {
+    let f = |x: i64| wrapping_add(x, b);
+    f(a) * b - (a ^ b)
+}
 copy struct Pt {
     x: i64,
     y: i64,
@@ -103,7 +107,7 @@ fn dot(p: Pt) -> i64 eff [Fail[ArithOverflow]] {
 }
 fn main() -> i64 {
     handle Fail[ArithOverflow] in {
-        mix(12, 5, 40) + sum(30) + scaled(true, 6, 7) + dot(Pt { x: 2, y: 3 })
+        mix(12, 5, 40) + sum(30) + scaled(true, 6, 7) + dot(Pt { x: 2, y: 3 }) + lifted(6, 7)
     } with {
         return v => v,
         raise(_, _) => -1,

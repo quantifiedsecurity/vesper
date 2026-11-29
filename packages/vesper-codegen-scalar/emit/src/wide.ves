@@ -1,0 +1,341 @@
+// 128-bit (`I128`) arithmetic for the `body` hook's emission (body.ves), moved here
+// to keep body.ves under the lexer's token limit: `Codegen::wide_divide`
+// and the helpers it calls, and the other `I128` operations
+// (`Codegen::wide_binary`, `Codegen::wide_unary`; src/native.rs).
+
+use @vesper/cranelift::codes::{BinImm};
+use @vesper/cranelift::{
+    Value, append_block_param, cc_eq, cc_ne, cc_sge, cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule,
+    cc_ult, create_block, ins_band, ins_band_imm, ins_binary_imm, ins_bnot, ins_bor, ins_brif0,
+    ins_bxor, ins_clz, ins_ctz, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul,
+    ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub, ins_jump, ins_popcnt,
+    ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr, ins_ushr_imm,
+    inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, vals2
+};
+use super::body::{
+    BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
+    WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB, WBIN_NE, WBIN_SDIV,
+    WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR, WBIN_UDIV, WBIN_UGE,
+    WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WORD_BITS, WORD_TOP_BIT, WUN_BIT, WUN_BNOT,
+    WUN_CONVERT, WUN_INEG, is_wide_kind
+};
+use super::{coerce, kind_unsigned};
+
+// `Codegen::wide_negative`: whether the `I128` `v` is negative.
+fn wide_negative(inout b: Builder, v: Value) -> Value eff [Ffi[Cranelift]] {
+    let lo = ins_isplit(inout b, v);
+    let hi = inst_result(inout b, 1);
+    ins_icmp_imm(inout b, cc_slt(), hi, 0)
+}
+
+// `Codegen::wide_magnitude`: `|v|` of a signed `I128` as an unsigned one.
+fn wide_magnitude(inout b: Builder, v: Value, negative: Value) -> Value eff [Ffi[Cranelift]] {
+    let minus = ins_ineg(inout b, v);
+    ins_select(inout b, negative, minus, v)
+}
+
+// `Codegen::word_divrem`: one-word quotient and remainder, `d != 0`.
+fn word_divrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let q = ins_udiv(inout b, n, d);
+    let p = ins_imul(inout b, q, d);
+    let r = ins_isub(inout b, n, p);
+    (q, r)
+}
+
+// `Codegen::shr_complement`: `x >> (64 - s)`, 0 when `s` is 0.
+fn shr_complement(inout b: Builder, x: Value, s: Value) -> Value eff [Ffi[Cranelift]] {
+    let amount = ins_binary_imm(inout b, BinImm::IrsubImm, s, wrapping_i64(WORD_BITS));
+    let shifted = ins_ushr(inout b, x, amount);
+    let neg = ins_ineg(inout b, s);
+    let mask = ins_sshr_imm(inout b, neg, WORD_TOP_BIT);
+    ins_band(inout b, shifted, mask)
+}
+
+// `Codegen::quotient_digit`: one quotient digit of `wide_div_words`.
+fn quotient_digit(
+    inout b: Builder,
+    top: Value,
+    next: Value,
+    vn1: Value,
+    vn0: Value
+) -> Value eff [Ffi[Cranelift]] {
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    let (q0, r0) = word_divrem(inout b, top, vn1);
+    let mut q = q0;
+    let mut rhat = r0;
+    let mut live = Value { id: invalid() };
+    for _ in 0..2 {
+        let full = ins_icmp_imm(inout b, cc_uge(), q, DIGIT_BASE);
+        let lhs = ins_imul(inout b, q, vn0);
+        let shifted = ins_ishl_imm(inout b, rhat, DIGIT_BITS);
+        let rhs = ins_bor(inout b, shifted, next);
+        let big = ins_icmp(inout b, cc_ugt(), lhs, rhs);
+        let mut step = ins_bor(inout b, full, big);
+        if !is_invalid(live) {
+            step = ins_band(inout b, step, live);
+        }
+        let by = ins_uextend(inout b, ty_i64(), step);
+        q = ins_isub(inout b, q, by);
+        let add = ins_select(inout b, step, vn1, zero);
+        rhat = ins_iadd(inout b, rhat, add);
+        let small = ins_icmp_imm(inout b, cc_ult(), rhat, DIGIT_BASE);
+        live = ins_band(inout b, step, small);
+    }
+    q
+}
+
+// `Codegen::wide_div_words`: the two-word `(u1, u0)` by the one-word `v`
+// when `u1 < v` (Hacker's Delight `divlu`).
+fn wide_div_words(
+    inout b: Builder,
+    u1: Value,
+    u0: Value,
+    v0: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let s = ins_clz(inout b, v0);
+    let v = ins_ishl(inout b, v0, s);
+    let vn1 = ins_ushr_imm(inout b, v, DIGIT_BITS);
+    let vn0 = ins_band_imm(inout b, v, DIGIT_MASK);
+    let up = ins_ishl(inout b, u1, s);
+    let down = shr_complement(inout b, u0, s);
+    let un32 = ins_bor(inout b, up, down);
+    let un10 = ins_ishl(inout b, u0, s);
+    let un1 = ins_ushr_imm(inout b, un10, DIGIT_BITS);
+    let un0 = ins_band_imm(inout b, un10, DIGIT_MASK);
+    let q1 = quotient_digit(inout b, un32, un1, vn1, vn0);
+    let high0 = ins_ishl_imm(inout b, un32, DIGIT_BITS);
+    let high = ins_bor(inout b, high0, un1);
+    let qv1 = ins_imul(inout b, q1, v);
+    let un21 = ins_isub(inout b, high, qv1);
+    let q0 = quotient_digit(inout b, un21, un0, vn1, vn0);
+    let low0 = ins_ishl_imm(inout b, un21, DIGIT_BITS);
+    let low = ins_bor(inout b, low0, un0);
+    let qv0 = ins_imul(inout b, q0, v);
+    let r0 = ins_isub(inout b, low, qv0);
+    let r = ins_ushr(inout b, r0, s);
+    let qh = ins_ishl_imm(inout b, q1, DIGIT_BITS);
+    let q = ins_bor(inout b, qh, q0);
+    (q, r)
+}
+
+// `Codegen::wide_udivrem`: the unsigned quotient and remainder of two
+// `I128` values, `d != 0`, by the word algorithm on 64-bit `udiv`.
+fn wide_udivrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let nl = ins_isplit(inout b, n);
+    let nh = inst_result(inout b, 1);
+    let dl = ins_isplit(inout b, d);
+    let dh = inst_result(inout b, 1);
+    let one_word = create_block(inout b);
+    let fast = create_block(inout b);
+    let by_word = create_block(inout b);
+    let by_wide = create_block(inout b);
+    let join = create_block(inout b);
+    let q_param = append_block_param(inout b, join, ty_i128());
+    let r_param = append_block_param(inout b, join, ty_i128());
+    let wide_divisor = ins_icmp_imm(inout b, cc_ne(), dh, 0);
+    ins_brif0(inout b, wide_divisor, by_wide, one_word);
+    switch_to_block(inout b, one_word);
+    let wide_dividend = ins_icmp_imm(inout b, cc_ne(), nh, 0);
+    ins_brif0(inout b, wide_dividend, by_word, fast);
+    // Both operands fit in 64 bits: one `udiv`.
+    switch_to_block(inout b, fast);
+    let (fq, fr) = word_divrem(inout b, nl, dl);
+    let fq_wide = ins_uextend(inout b, ty_i128(), fq);
+    let fr_wide = ins_uextend(inout b, ty_i128(), fr);
+    let fast_args = vals2(fq_wide, fr_wide);
+    ins_jump(inout b, join, in fast_args.as_slice());
+    // A one-word divisor: the high word, then the rest by 32-bit digits
+    // below 2^32, else by `wide_div_words`.
+    switch_to_block(inout b, by_word);
+    let (qh, rh) = word_divrem(inout b, nh, dl);
+    let short = create_block(inout b);
+    let long = create_block(inout b);
+    let small = ins_icmp_imm(inout b, cc_ult(), dl, DIGIT_BASE);
+    ins_brif0(inout b, small, short, long);
+    switch_to_block(inout b, short);
+    let digit1 = ins_ushr_imm(inout b, nl, DIGIT_BITS);
+    let top0 = ins_ishl_imm(inout b, rh, DIGIT_BITS);
+    let top = ins_bor(inout b, top0, digit1);
+    let (q1, r1) = word_divrem(inout b, top, dl);
+    let digit0 = ins_band_imm(inout b, nl, DIGIT_MASK);
+    let next0 = ins_ishl_imm(inout b, r1, DIGIT_BITS);
+    let next = ins_bor(inout b, next0, digit0);
+    let (q0, sr) = word_divrem(inout b, next, dl);
+    let ql0 = ins_ishl_imm(inout b, q1, DIGIT_BITS);
+    let ql = ins_bor(inout b, ql0, q0);
+    let sq = ins_iconcat(inout b, ql, qh);
+    let sr_wide = ins_uextend(inout b, ty_i128(), sr);
+    let short_args = vals2(sq, sr_wide);
+    ins_jump(inout b, join, in short_args.as_slice());
+    switch_to_block(inout b, long);
+    let (lql, lr) = wide_div_words(inout b, rh, nl, dl);
+    let lq = ins_iconcat(inout b, lql, qh);
+    let lr_wide = ins_uextend(inout b, ty_i128(), lr);
+    let long_args = vals2(lq, lr_wide);
+    ins_jump(inout b, join, in long_args.as_slice());
+    // A two-word divisor: estimate the one-word quotient from the
+    // normalized divisor's high word (Hacker's Delight 9-5).
+    switch_to_block(inout b, by_wide);
+    let s = ins_clz(inout b, dh);
+    let up = ins_ishl(inout b, dh, s);
+    let down = shr_complement(inout b, dl, s);
+    let v1 = ins_bor(inout b, up, down);
+    let half = ins_ushr_imm(inout b, n, 1);
+    let hl = ins_isplit(inout b, half);
+    let hh = inst_result(inout b, 1);
+    let (wq1, _) = wide_div_words(inout b, hh, hl, v1);
+    let back = ins_binary_imm(inout b, BinImm::IrsubImm, s, WORD_TOP_BIT);
+    let wq0 = ins_ushr(inout b, wq1, back);
+    let nonzero_b = ins_icmp_imm(inout b, cc_ne(), wq0, 0);
+    let nonzero = ins_uextend(inout b, ty_i64(), nonzero_b);
+    let est = ins_isub(inout b, wq0, nonzero);
+    let est_wide = ins_uextend(inout b, ty_i128(), est);
+    let p = ins_imul(inout b, est_wide, d);
+    let r0 = ins_isub(inout b, n, p);
+    let over_b = ins_icmp(inout b, cc_uge(), r0, d);
+    let less = ins_isub(inout b, r0, d);
+    let wr = ins_select(inout b, over_b, less, r0);
+    let over = ins_uextend(inout b, ty_i64(), over_b);
+    let wq = ins_iadd(inout b, est, over);
+    let wq_wide = ins_uextend(inout b, ty_i128(), wq);
+    let wide_args = vals2(wq_wide, wr);
+    ins_jump(inout b, join, in wide_args.as_slice());
+    switch_to_block(inout b, join);
+    (q_param, r_param)
+}
+
+// `Codegen::wide_divide`: `/` or `%` of two `I128` values with a nonzero
+// divisor, truncating toward zero; the remainder has the dividend's sign.
+pub fn emit_wide_divide(
+    inout b: Builder,
+    wb: u64,
+    lhs: Value,
+    rhs: Value
+) -> Value eff [Ffi[Cranelift]] {
+    if wb == WBIN_UDIV || wb == WBIN_UREM {
+        let (q, r) = wide_udivrem(inout b, lhs, rhs);
+        return if wb == WBIN_UDIV { q } else { r };
+    }
+    let na = wide_negative(inout b, lhs);
+    let nb = wide_negative(inout b, rhs);
+    let ua = wide_magnitude(inout b, lhs, na);
+    let ub = wide_magnitude(inout b, rhs, nb);
+    let (q, r) = wide_udivrem(inout b, ua, ub);
+    if wb == WBIN_SDIV {
+        let negative = ins_bxor(inout b, na, nb);
+        wide_magnitude(inout b, q, negative)
+    } else {
+        wide_magnitude(inout b, r, na)
+    }
+}
+
+pub fn emit_wide_unary(
+    inout b: Builder,
+    wun: u64,
+    a: u64,
+    c: u64,
+    src: Value,
+    optimize: bool
+) -> Value eff [Ffi[Cranelift]] {
+    if wun == WUN_BNOT {
+        return ins_bnot(inout b, src);
+    }
+    if wun == WUN_INEG {
+        return ins_ineg(inout b, src);
+    }
+    if wun == WUN_CONVERT {
+        let x = if is_wide_kind(a) {
+            src
+        } else if !kind_unsigned(a) {
+            ins_sextend(inout b, ty_i128(), src)
+        } else {
+            ins_uextend(inout b, ty_i128(), src)
+        };
+        if is_wide_kind(c) {
+            return x;
+        }
+        let low = ins_ireduce(inout b, ty_i64(), x);
+        return coerce(inout b, low, c, optimize);
+    }
+    if wun == WUN_BIT {
+        if a == BIT_OP_CLZ {
+            let r = ins_clz(inout b, src);
+            return ins_ireduce(inout b, ty_i64(), r);
+        }
+        if a == BIT_OP_CTZ {
+            let r = ins_ctz(inout b, src);
+            return ins_ireduce(inout b, ty_i64(), r);
+        }
+        if a == BIT_OP_POPCNT {
+            let r = ins_popcnt(inout b, src);
+            return ins_ireduce(inout b, ty_i64(), r);
+        }
+        if a == BIT_OP_WRAPPING_NEG {
+            return ins_ineg(inout b, src);
+        }
+    }
+    Value { id: invalid() }
+}
+
+pub fn emit_wide_binary(
+    inout b: Builder,
+    wb: u64,
+    lhs: Value,
+    rhs: Value
+) -> Value eff [Ffi[Cranelift]] {
+    if wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM {
+        return emit_wide_divide(inout b, wb, lhs, rhs);
+    }
+    if wb == WBIN_IADD {
+        return ins_iadd(inout b, lhs, rhs);
+    }
+    if wb == WBIN_ISUB {
+        return ins_isub(inout b, lhs, rhs);
+    }
+    if wb == WBIN_IMUL {
+        return ins_imul(inout b, lhs, rhs);
+    }
+    if wb == WBIN_BAND {
+        return ins_band(inout b, lhs, rhs);
+    }
+    if wb == WBIN_BOR {
+        return ins_bor(inout b, lhs, rhs);
+    }
+    if wb == WBIN_BXOR {
+        return ins_bxor(inout b, lhs, rhs);
+    }
+    if wb == WBIN_SHL {
+        return ins_ishl(inout b, lhs, rhs);
+    }
+    if wb == WBIN_USHR {
+        return ins_ushr(inout b, lhs, rhs);
+    }
+    if wb == WBIN_SSHR {
+        return ins_sshr(inout b, lhs, rhs);
+    }
+    let cc = if wb == WBIN_EQ {
+        cc_eq()
+    } else if wb == WBIN_NE {
+        cc_ne()
+    } else if wb == WBIN_SLT {
+        cc_slt()
+    } else if wb == WBIN_SLE {
+        cc_sle()
+    } else if wb == WBIN_SGT {
+        cc_sgt()
+    } else if wb == WBIN_SGE {
+        cc_sge()
+    } else if wb == WBIN_ULT {
+        cc_ult()
+    } else if wb == WBIN_ULE {
+        cc_ule()
+    } else if wb == WBIN_UGT {
+        cc_ugt()
+    } else if wb == WBIN_UGE {
+        cc_uge()
+    } else {
+        return Value { id: invalid() };
+    };
+    let cmp = ins_icmp(inout b, cc, lhs, rhs);
+    ins_uextend(inout b, ty_i64(), cmp)
+}

@@ -53,7 +53,7 @@ const VESPER_SUGAR: vesper_syntax::sugar_expand::SugarExpandTable =
     };
 
 /// The sugar expansion the Vesper driver ran itself (`expand_words` of
-/// `@vesper/sugar`, modules/driver/src/front.ves, #1893), read back like
+/// `@vesper/sugar`, packages/vesper-driver-passes/src/front.ves, #1893), read back like
 /// this swap's.
 pub(crate) fn driver_expansion(words: &[u64]) -> vesper_syntax::sugar_expand::Expansion {
     SUGAR_CALLS.fetch_add(1, Relaxed);

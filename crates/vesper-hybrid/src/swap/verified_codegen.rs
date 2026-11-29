@@ -48,12 +48,12 @@ const VESPER_VERIFIED_BUILD: verified::VerifiedBuildTable = verified::VerifiedBu
 /// The first word of [`verified_build_input`]'s text: the code
 /// generator's input follows, or the artifact Rust's code generator built
 /// (`VERIFIED_PORT_INPUT`/`VERIFIED_RUST_BUILT` in
-/// modules/driver/src/lib.ves).
+/// packages/vesper-driver-passes/src/lib.ves).
 const VERIFIED_PORT_INPUT: u64 = 0;
 const VERIFIED_RUST_BUILT: u64 = 1;
 
 /// The target of the Vesper driver's `[arch, os]` codes (`VERIFIED_*` in
-/// modules/driver/src/lib.ves).
+/// packages/vesper-driver-passes/src/lib.ves).
 fn driver_target(arch: u8, os: u8) -> Result<verified::Target, String> {
     const X86_64: u8 = 1;
     const AARCH64: u8 = 2;
