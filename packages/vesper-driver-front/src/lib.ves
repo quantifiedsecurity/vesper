@@ -7,8 +7,8 @@
 // session answers it. @vesper/cli's Stage 2 build replaces that module
 // (`stage2-override`), so the Rust-free vesper links no hybrid symbols.
 use self::host::{
-    HostSession, host_session_new, dh_assembled, dh_commands_answered, dh_front_begin, dh_help,
-    dh_open, dh_parsed, dh_parsed_sugar, dh_print, dh_step, dh_text, dh_write
+    HostSession, host_session_new, dh_assembled, dh_front_begin, dh_help, dh_open, dh_parsed,
+    dh_parsed_sugar, dh_print, dh_step, dh_text, dh_write
 };
 use @vesper/driver::{
     Args, Options, args_new, args_push, parse, parsed_ok, parsed_help, command_code, cmd_none,
@@ -19,8 +19,8 @@ use @vesper/driver::{
 use @vesper-std/env::{arg_count, arg_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path, replace_path};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
-// SH5 lane 13 (#1336): the layers of the commands off the compile path.
-use @vesper/driver-commands::{run as run_command, io_error_text as commands_io_error_text, join};
+// Rust's I/O error text and path joins (@vesper/cli-commands, #1996).
+use @vesper/cli-commands::{io_error_text as commands_io_error_text, join};
 // Package diagnostic JSON (#2458, #1893).
 use @vesper/driver::{package_diagnostics_json};
 // `--package` validation for `vesper emit --emit interface` (#2339, #1893).
@@ -252,26 +252,6 @@ pub fn value(in o: Options, k: u64) -> ChunkSeq[u8] {
         v.extend(in o.text[a..b]);
     }
     v
-}
-
-// A command off the compile path, in its Vesper layer; the hybrid counts
-// the ones it answers (`VESPER_HYBRID_STATS=1`).
-pub fn commands(
-    in args: Args
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdProcess],
-    Ffi[StdEnv],
-    Ffi[Blake3],
-    Ffi[HybridDriver],
-    Ffi[HybridCommands],
-    Ffi[EbpfSys]
-] {
-    let code = run_command(in args);
-    if code != delegate() {
-        dh_commands_answered();
-    }
-    code
 }
 
 // A package is assembled by the package loader. For a standalone file, pass
@@ -536,41 +516,32 @@ pub fn record_format() -> u64 {
     driver_record_format()
 }
 
-// A compile command's arguments read and its session opened, or the
-// command's exit code (`delegate()` for the Rust CLI).
+// A compile command's arguments read and its session opened, a command
+// off the compile path (with its arguments) for the caller's command
+// layers, or the command's exit code (`delegate()` for the Rust CLI).
 pub enum Opened {
+    OpenedCommand(Args),
     OpenedDone(i64),
     OpenedSession(HostSession, Options),
 }
 
 // `main` for the compile commands up to the session: the arguments read
-// and parsed, a command off the compile path run in its Vesper layer, and
-// the host session opened over the options record.
-pub fn open_compile()
-    -> Opened eff [
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Ffi[StdEnv],
-        Ffi[Blake3],
-        Ffi[HybridDriver],
-        Ffi[HybridCommands],
-        Ffi[EbpfSys]
-    ] {
+// and parsed, and the host session opened over the options record.
+pub fn open_compile() -> Opened eff [Ffi[StdEnv], Ffi[HybridDriver]] {
     let args = match read_args() {
         Option::Some(a) => a,
         Option::None => return Opened::OpenedDone(delegate()),
     };
     if args.ends.len() == 0 {
-        return Opened::OpenedDone(commands(in args));
+        return Opened::OpenedCommand(args);
     }
     let first = match args.ends.try_get(0) {
         Option::Some(e) => e,
         Option::None => 0,
     };
-    // Every other command: its Vesper layer (SH5 lane 13, #1336), which
-    // hands back (`delegate()`) the commands it does not port yet.
+    // Every other command goes to the caller's command layers.
     if command_code(in args.bytes[0..first]) == cmd_none() {
-        return Opened::OpenedDone(commands(in args));
+        return Opened::OpenedCommand(args);
     }
     let p = parse(in args);
     if p.status == parsed_help() {

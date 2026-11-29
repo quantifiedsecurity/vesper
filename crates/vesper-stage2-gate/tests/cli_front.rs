@@ -1,0 +1,212 @@
+//! The Rust-free `vesper` (packages/vesper-cli) against the shipped
+//! compiler on the front-end commands, `check` and `emit` (hybrid deletion
+//! E2, #2922, part of #1397).
+//!
+//! Stage B (today's Stage 2 built by itself, as `//:vesper-cli.wasm` is
+//! built) builds `@vesper/cli` into a component, which runs in process under Wasmtime
+//! until Stage 2 links it natively (crates/vesper-port-harness/tests/
+//! stage2_executable.rs). Each case runs both compilers with the same
+//! arguments in the repository root. An answer that says the command is
+//! not in the Rust-free `vesper` yet is a decline; every other answer must
+//! equal the shipped compiler's byte for byte: exit status, stdout and
+//! stderr.
+//!
+//! The cases are every single-file `.ves` source under the corpus roots
+//! (outside a package), as `check`, `check --json` and `emit --emit cst`,
+//! and each one with a syntax error appended. The reference compiler is
+//! [`REFERENCE_ENV`]; without it the test says so and passes, unless it
+//! runs under Bazel.
+mod support;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use support::cli::Answer;
+use support::*;
+
+/// The shipped `vesper` to compare with.
+const REFERENCE_ENV: &str = "VESPER";
+/// The Rust-free `vesper`, relative to the repository.
+const CLI_PACKAGE: &str = "packages/vesper-cli";
+/// What the Rust-free `vesper` says for a command it does not have yet
+/// (`NOT_YET` of packages/vesper-cli/src/main.ves).
+const NOT_YET: &str = "not yet in the Rust-free vesper";
+/// The directories whose single-file sources are cases.
+const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
+/// Sources past this size are left out (the front end's display profile
+/// prints them raw, which the syntax cases already cover).
+const MAX_SOURCE_BYTES: u64 = 256 * 1024;
+/// Appended to a source for its syntax-error case: an item that does not
+/// parse.
+const SYNTAX_ERROR: &str = "\nfn broken( {\n";
+/// The progress meter: at least this many cases must be answered (not
+/// declined), all of them as the shipped compiler answers. Raise it as the
+/// front end grows.
+const MIN_ANSWERED: usize = 2224;
+/// Differing answers printed in full before the rest are only counted.
+const MAX_SHOWN: usize = 8;
+
+/// The arguments of each case over one source path.
+fn commands(path: &str) -> Vec<Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect();
+    vec![
+        s(&["check", path]),
+        s(&["check", path, "--json"]),
+        s(&["emit", path, "--emit", "cst"]),
+    ]
+}
+
+fn bazel() -> bool {
+    std::env::var_os("TEST_SRCDIR").is_some()
+}
+
+/// Whether `path` sits inside a package (a directory with a Loom.toml at
+/// or above it, below the repository).
+fn in_package(repo: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(repo) && *d != repo)
+        .any(|d| d.join("Loom.toml").is_file())
+}
+
+/// Every single-file source under the corpus roots, relative to `repo`, in
+/// path order.
+fn corpus(repo: &Path) -> Vec<String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "ves") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for root in CORPUS_ROOTS {
+        walk(&repo.join(root), &mut files);
+    }
+    files.sort();
+    files
+        .into_iter()
+        .filter(|p| !in_package(repo, p))
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_SOURCE_BYTES))
+        .filter_map(|p| {
+            p.strip_prefix(repo)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
+    let out = Command::new(exe)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
+    Answer {
+        code: out.status.code().map_or(u64::MAX, |c| c as u64),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
+fn show(answer: &Answer) -> String {
+    format!(
+        "exit {}\n--- stdout\n{}--- stderr\n{}",
+        answer.code,
+        String::from_utf8_lossy(&answer.stdout),
+        String::from_utf8_lossy(&answer.stderr)
+    )
+}
+
+#[test]
+fn cli_front_answers_as_the_shipped_compiler() {
+    with_large_stack(|| {
+        let Some(exe) = std::env::var_os(REFERENCE_ENV).map(PathBuf::from) else {
+            assert!(!bazel(), "{REFERENCE_ENV} must be set under Bazel");
+            eprintln!("skipped: set {REFERENCE_ENV} to the shipped vesper");
+            return;
+        };
+        let exe = std::path::absolute(&exe).unwrap();
+        let repo = repo();
+        let dir = fresh("cli-front");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+
+        let mut sources: Vec<String> = corpus(&repo);
+        let broken = dir.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        for (i, rel) in corpus(&repo).iter().enumerate() {
+            let mut text = std::fs::read(repo.join(rel)).unwrap();
+            text.extend_from_slice(SYNTAX_ERROR.as_bytes());
+            let path = broken.join(format!("{i}.ves"));
+            std::fs::write(&path, text).unwrap();
+            sources.push(path.to_string_lossy().into_owned());
+        }
+
+        let (mut answered, mut declined, mut differ) = (0usize, 0usize, Vec::new());
+        let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for source in &sources {
+            for args in commands(source) {
+                let mut argv = vec!["vesper".to_string()];
+                argv.extend(args.iter().cloned());
+                let ours = cli
+                    .prepared
+                    .answer(&argv, &repo)
+                    .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+                let key = args
+                    .iter()
+                    .filter(|a| a.starts_with('-') || !a.contains(".ves"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let row = by_command.entry(key).or_default();
+                if ours.code == 1 && String::from_utf8_lossy(&ours.stderr).contains(NOT_YET) {
+                    declined += 1;
+                    row.1 += 1;
+                    continue;
+                }
+                answered += 1;
+                row.0 += 1;
+                let theirs = reference(&exe, &args, &repo);
+                if ours != theirs {
+                    differ.push(format!(
+                        "vesper {}\n=== ours\n{}=== shipped\n{}",
+                        args.join(" "),
+                        show(&ours),
+                        show(&theirs)
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for (command, (yes, no)) in &by_command {
+            eprintln!("{command}: {yes} answered, {no} declined");
+        }
+        eprintln!(
+            "{answered} answered ({} differ), {declined} declined, over {} sources",
+            differ.len(),
+            sources.len()
+        );
+        let shown: Vec<_> = differ.iter().take(MAX_SHOWN).cloned().collect();
+        assert!(
+            differ.is_empty(),
+            "{} answers differ from the shipped compiler:\n{}",
+            differ.len(),
+            shown.join("\n")
+        );
+        assert!(
+            answered - differ.len() >= MIN_ANSWERED,
+            "{answered} cases answered, fewer than {MIN_ANSWERED}"
+        );
+    });
+}
