@@ -67,7 +67,8 @@ pub fn facts(world: &World, program: &Program, target: &str) -> Vec<u8> {
             ) && rows.iter().all(|(_, s, w)| {
                 s != symbol
                     || w == words
-                    || signature(w).is_some_and(|k| Some(k) == signature(words))
+                    || plan_probe::body_signature(w)
+                        .is_some_and(|k| Some(k) == plan_probe::body_signature(words))
             })
         })
         .collect();
@@ -86,58 +87,4 @@ pub fn facts(world: &World, program: &Program, target: &str) -> Vec<u8> {
         }
     }
     out
-}
-
-/// `signature`'s mark between the parameters' carriers and the result's.
-const SIGNATURE_RESULT: u64 = u64::MAX;
-/// A 64-bit word's carrier, and a `u8`'s (a `bool`'s).
-const WORD_CARRIER: u64 = 64;
-const BOOL_CARRIER: u64 = 8;
-/// A scalar word's bits (`bits | signed << 8`).
-const SCALAR_BITS: u64 = 0xff;
-
-/// The C signature of a direct call's `body_call` words, as the carriers
-/// it declares its symbol with (@vesper/ffi-lowering `body_signature`):
-/// each parameter's, then [`SIGNATURE_RESULT`] and the result's. A 64-bit
-/// scalar, a handle, a C string and a struct pointer are all one 64-bit
-/// word (every native target has 64-bit pointers), a slice is two and a
-/// `bool` is a `u8`; a narrower scalar keeps its signedness, which picks
-/// its extension. `None` for words that are no direct call's.
-fn signature(words: &[u64]) -> Option<Vec<u64>> {
-    let carrier = |w: u64| {
-        if w & SCALAR_BITS == WORD_CARRIER {
-            WORD_CARRIER
-        } else {
-            w
-        }
-    };
-    let (&call, rest) = words.split_first()?;
-    if call != plan_probe::BODY_CALL_DIRECT {
-        return None;
-    }
-    let (&n, mut rest) = rest.split_first()?;
-    let mut key = vec![];
-    for _ in 0..n {
-        let [form, word, tail @ ..] = rest else {
-            return None;
-        };
-        rest = tail;
-        match *form {
-            plan_probe::BODY_PARAM_SCALAR => key.push(carrier(*word)),
-            plan_probe::BODY_PARAM_BOOL => key.push(BOOL_CARRIER),
-            plan_probe::BODY_PARAM_SLICE => key.extend([WORD_CARRIER, WORD_CARRIER]),
-            plan_probe::BODY_PARAM_HANDLE
-            | plan_probe::BODY_PARAM_CSTR
-            | plan_probe::BODY_PARAM_POINTER => key.push(WORD_CARRIER),
-            _ => return None,
-        }
-    }
-    key.push(SIGNATURE_RESULT);
-    match rest {
-        [plan_probe::BODY_RESULT_UNIT, ..] => {}
-        [plan_probe::BODY_RESULT_SCALAR, word, ..] => key.push(carrier(*word)),
-        [plan_probe::BODY_RESULT_OPTION_HANDLE, ..] => key.push(WORD_CARRIER),
-        _ => return None,
-    }
-    Some(key)
 }
