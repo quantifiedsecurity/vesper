@@ -25,8 +25,8 @@
 //! attests "the GTK main thread", not "the OS main thread".
 //!
 //! The pure helpers in this module are always compiled so the crate builds on
-//! hosts without GTK (macOS, Windows, hermetic Bazel); the backend itself needs
-//! the `gtk` feature and a system GTK 4.
+//! hosts without GTK (macOS, Windows); the backend itself needs the `gtk`
+//! feature. Linux Bazel builds supply GTK hermetically; Cargo uses system GTK.
 //!
 //! With the `gtk` feature, [`GtkHost`] adds keyed layouts ([`Layout`]), CSS
 //! classes, virtual lists and the close-button-to-`request_close` wiring;
@@ -179,6 +179,14 @@ pub struct EventBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gtk")]
+    #[test]
+    fn gtk_native_library_links_without_a_display() {
+        const REQUIRED_GTK_VERSION: (u32, u32, u32) = (4, 12, 0);
+        let (major, minor, micro) = REQUIRED_GTK_VERSION;
+        assert!(gtk4::check_version(major, minor, micro).is_none());
+    }
 
     #[test]
     fn width_conversion_is_checked() {

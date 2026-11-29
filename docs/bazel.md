@@ -86,6 +86,25 @@ Edit the crate's `BUILD.bazel` (see existing ones for examples):
   for `//:test/format_proof_cli`, whose real Lean audits run serially. Unlisted
   tests keep their size's default; this setting does not skip any test.
 
+### GTK builds on Linux
+
+On Linux, `//crates/vesper-aura-gtk` enables the crate's `gtk` feature and
+builds GTK 4's X11 backend and its native dependencies from pinned Bazel
+Central Registry sources. The sys crates use those C libraries directly,
+with their `pkg-config` build scripts disabled. macOS and Windows keep the
+portable helpers without the GTK feature.
+
+To build and test native linking without host GTK development packages:
+
+```sh
+bazel test //crates/vesper-aura-gtk:vesper-aura-gtk_unit_test
+```
+
+The Cargo/Xvfb workflow still tests widgets and accessibility against the
+distribution's GTK. Cargo builds with `--features gtk` continue to require
+system GTK development libraries; the hermetic dependency wiring is in
+`MODULE.bazel`.
+
 ### How tests see their environment
 
 Tests run through a small launcher (`tools/bazel/test_launcher`) that does

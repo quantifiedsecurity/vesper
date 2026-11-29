@@ -1,4 +1,4 @@
-# 25 Silicon device registers and DMA
+# 26 Silicon device registers and DMA
 
 A driver shares memory with a device that can keep running after a CPU function returns. Silicon uses permissions and explicit state transitions to describe when the CPU may read, write, or release a device buffer. This matters for direct memory access (DMA), where the device reads or writes memory itself.
 
@@ -8,7 +8,7 @@ A driver shares memory with a peripheral that keeps running after a CPU function
 
 Silicon spans `@vesper-hw/silicon` and host verifier crate `crates/vesper-silicon` alongside its Vesper port `@vesper/silicon` in `crates/vesper-silicon/vesper/`, audited via `vesper build --verify-stack` and `vesper doc --wcsd-stack`. Mechanized protocol and interrupt-delivery models live in `lean/SiliconFrames.lean`, `lean/SiliconAia.lean`, `lean/OrderedContexts.lean`, and `lean/ResourceGrades.lean`. Per `REVIEW-STATUS.md` (`TYPE-09` and `SYS-01–06`), source-level `Order::Lifo` event emission into diagnostic `E0306` remains partially wired (`E0306` currently diagnoses moving a field out of a linear aggregate), external DMA cancellation and fiber stack-relocation lifetimes across native pointers remain open obligations, and the Lean theorems cover discrete register and frame models rather than physical silicon or bus caches.
 
-## 25.1 Specify the hardware available to a driver
+## 26.1 Specify the hardware available to a driver
 
 A freestanding program may have only a fixed amount of static RAM (SRAM), interrupt handlers, and device registers. It may have no heap or operating system. Function effects describe which facilities it needs. Static stack budgeting matters because an interrupt can add a frame while another frame is still active.
 
@@ -27,7 +27,7 @@ Static SRAM fibers declare `@stack_limit(bytes = N)`, while hardware interrupt s
     RISC-V PLIC & CLINT/ACLINT riscv,plic0 + sifive,clint0 + riscv,aclint-mtimer crates/vesper-silicon/src/intc.rs (port parity)
     DMA Windows & Cache Ops    dma-ranges + Zicbom CBO.INVAL + SiFive FLUSH64    crates/vesper-silicon/src/dma.rs, ccache.rs
 
-## 25.2 Respect register semantics and device ownership
+## 26.2 Respect register semantics and device ownership
 
 A write-one-to-clear (W1C) register clears a flag when software writes a one to the corresponding bit. An ordinary read-modify-write sequence can acknowledge unrelated flags. Generated register types distinguish permitted operations. Interrupt guards record release order. A DMA transfer changes who may access the buffer and may require cache maintenance.
 
@@ -83,7 +83,7 @@ linear effect DmaEngine {
 }
 ~~~
 
-## 25.3 Follow a frame through a page mapping
+## 26.3 Follow a frame through a page mapping
 
 A physical frame token represents the right to manage a page. Mapping the page transfers that responsibility into a mapping, and unmapping it must recover the appropriate frame. In a driver, the analogous handoff is from a CPU-owned descriptor to the device and back on completion. Track the identity of the transferred page or descriptor until the corresponding unmap or completion.
 
@@ -130,7 +130,7 @@ fn unmap_and_recycle_user_page(
 }
 ~~~
 
-## 25.4 Prove a register or frame property
+## 26.4 Prove a register or frame property
 
 For a W1C model, check that acknowledging one flag leaves unrelated flags alone. For frame management, count identities before and after each transition to detect duplication and loss. The peripheral’s real register semantics and cache-coherence behavior still need to match the model.
 
@@ -147,7 +147,7 @@ Four Lean 4 modules mechanize Silicon's discrete models. In `lean/SiliconFrames.
       cases h : hw i <;> simp [w1cWrite, h]
     -- Frame & AIA isolation: SiliconFrames.no_reuse_without_shootdown, SiliconAia.vsclaim_isolated
 
-## 25.5 Bound stack use along call paths
+## 26.5 Bound stack use along call paths
 
 A stack-depth analysis combines the frames that can be active together. Interrupt nesting and indirect calls need bounds too. A register verifier can separately check a requested operation against the peripheral description. A small stack bound says nothing about whether a register write has the intended hardware effect.
 
@@ -167,7 +167,7 @@ At Stage 5 (`vesper build --verify-stack` and `vesper doc --wcsd-stack`), `crate
         cg: &FxHashMap<FnSym, MachineFrameInfo>,
     ) -> Result<u32, SiliconCheckError> { /* DFS over frame_bytes + max(callees) */ }
 
-# 26 eBPF packet programs and verifier checks
+# 27 eBPF packet programs and verifier checks
 
 An extended Berkeley Packet Filter (eBPF) program runs under the kernel’s verifier. Vesper’s proposed pre-flight checks examine packet bounds and resource lifetimes before submission. The target kernel decides whether to admit the program.
 
@@ -177,7 +177,7 @@ An extended Berkeley Packet Filter (eBPF) program runs inside the operating syst
 
 The subsystem pairs `@vesper-kernel/ebpf` with `crates/vesper-ebpf` (and its Vesper port in `crates/vesper-ebpf/vesper/`), compiled via `vesper build --target bpfel-unknown-none` and inspected via `vesper ebpf check <obj|bin|hex> [--load --stack-budget 512 --disassemble]`. Packet-filter and straight-line bounds models reside in `lean/EbpfFirewall.lean`. Per `REVIEW-STATUS.md` (`SYS-01–06` and `TYPE-01`), Theorem 2 covers only its core linear calculus rather than full kernel helper semantics, `lean/EbpfFirewall.lean` models per-source counters as unbounded `Nat` values (ignoring `2^64` wraparound), and pre-flight verification never substitutes for `BPF_PROG_LOAD` on the target kernel.
 
-## 26.1 Track the kernel’s constraints
+## 27.1 Track the kernel’s constraints
 
 A kernel program has limits on stack use, loops, helper calls, and the references those helpers return. A packet view must stay inside the current packet. Kernel type metadata and relocations let a program refer to fields across supported kernel layouts. A pre-flight check can flag an unbounded loop before the program reaches the target kernel.
 
@@ -197,7 +197,7 @@ In C and Rust eBPF toolchains, LLVM middle-end passes frequently hoist or algebr
       ▲ r_data (offset 0)                                              ▲ r_data + 54              ▲ r_data_end
       └─────────── validated_bytes = 54 after guard: if (r_data + 54 > r_data_end) goto pass ─────┘
 
-## 26.2 Reserve and finish a ring slot
+## 27.2 Reserve and finish a ring slot
 
 A ring-buffer reservation represents exclusive space for an event. Every path after a successful reservation must submit or discard the slot. Before decoding a header with a wire view, establish that the packet contains the entire header. Even when the packet is too short to decode, any slot already reserved still needs a submit or discard.
 
@@ -251,7 +251,7 @@ linear effect BpfMaps {
 }
 ~~~
 
-## 26.3 Pass a decision to userspace
+## 27.3 Pass a decision to userspace
 
 In the packet-filter example, an Express Data Path (XDP) hook examines traffic near the start of the receive path. It can record a compact event for a userspace consumer through the ring. Producer and consumer agree on the wire layout. A short packet needs a defined outcome even when the requested header is absent.
 
@@ -290,7 +290,7 @@ fn mitigate_syn_flood(in pkt: XdpPacketCtx, pps_threshold: u64, emit_alerts: boo
 }
 ~~~
 
-## 26.4 Scope a filter proof
+## 27.4 Scope a filter proof
 
 One modeled property is that a selected policy classifies packets according to its rule. A separate check establishes bounds for the inspected fields. Both depend on the packet representation and the policy assumptions. The kernel decides whether it can safely run the program. To verify the filtering decision, check it against the intended policy.
 
@@ -305,7 +305,7 @@ The repository model `lean/EbpfFirewall.lean` formalizes `crates/vesper-ebpf/src
         (mitigateSynFlood pkt counts thresh).action = Action.pass := by
       exact Vesper.EbpfFirewall.syn_mitigator_never_drops_ack_packets pkt counts thresh h_ack
 
-## 26.5 Approximate possible machine states
+## 27.5 Approximate possible machine states
 
 An abstract verifier tracks facts such as “this register points into a packet” or “this offset is in this range.” It checks both successors of a branch and joins their facts. If one path lacks a sufficient bound, a safe pre-flight analysis must decline to certify the access.
 
@@ -327,7 +327,7 @@ Before ELF emission or `vesper ebpf check --load`, `crates/vesper-ebpf` runs an 
         stack_frame_bytes: u32, insts: &[BpfAbstractInst],
     ) -> Result<(), EbpfPreFlightError> { /* R1 = ContextPtr; tracks validated_bytes & live_refs */ }
 
-# 27 Aether virtual machines and snapshots
+# 28 Aether virtual machines and snapshots
 
 Cloning a paused machine also clones its memory and unfinished state. Two copies can therefore begin with the same random generator, device state, and pending identifiers. Aether treats resuming a clone as an explicit transition.
 
@@ -337,7 +337,7 @@ Cloning a paused virtual machine duplicates its guest RAM, entropy pool, open vi
 
 Aether spans `@vesper-cloud/aether` and host monitor crate `crates/vesper-aether` (with Vesper port modules in `crates/vesper-aether/vesper/` covering PVH boot structures, packed virtqueues, slot planning, and hotsets), while `vesper build --unikernel` remains a proposed CLI compilation target rather than a shipped subcommand flag. Checked guest-interval theorems reside in `lean/AetherMemory.lean`. Per `REVIEW-STATUS.md` (`SYS-01–06` and `REPO-04`), image-size and latency figures (1.6 MiB image, sub-1.2 ms cold boot, 400-microsecond fork) are design targets awaiting reproducible benchmarks, and reseeding a local `AeadSealer` via `VMGENID` does not rotate peer-negotiated QUIC or TLS session keys.
 
-## 27.1 Decide what a snapshot can share
+## 28.1 Decide what a snapshot can share
 
 A unikernel packages an application with the small set of services it needs. A guest may share immutable backing pages across clones while keeping private writes separate. The snapshot contract must account for network sessions, device work, and entropy as well as RAM.
 
@@ -358,7 +358,7 @@ To avoid duplicating read-only memory across thousands of concurrent sandboxes, 
                       │ Untouched VirtualArena Pages       │ ──► UFFDIO_ZEROPAGE (ZeroPage4K, dirty bitmap=0)
                       └────────────────────────────────────┘
 
-## 27.2 Own the descriptor and the resume ticket
+## 28.2 Own the descriptor and the resume ticket
 
 PVH describes a boot interface. VirtIO queues describe buffers passed between guest and virtual device. A descriptor lease records which side may reuse a queue entry. A separate resume ticket records the steps a restored clone must complete before performing identity-sensitive work.
 
@@ -395,15 +395,15 @@ linear effect AetherVm {
 }
 ~~~
 
-## 27.3 Quiesce, clone, and reseed
+## 28.3 Quiesce, clone, and reseed
 
 Quiescing brings outstanding operations to a defined boundary. Restoring a clone requires fresh entropy and a policy for old transport state. A lazy page resolver may supply missing pages from a content-addressed snapshot on demand. Restore or retire the saved transport state before letting either clone send on that session.
 
 <!-- technical-detail -->
 
-A critical security boundary documented in manuscript §27.3 and `REVIEW-STATUS.md` (`SYS-01–06`) governs snapshot cloning: consuming `sink active_sealer` and reseeding `AeadSealer` from `VMGENID` rotates only the guest's local epoch sealer and CSPRNG—it does NOT rotate negotiated QUIC or TLS peer traffic keys, session tickets, or packet-number counters held inside a live `conn_table`! If a worker forks one-to-many while `conn_table` retains established sessions, sibling clones wake with identical peer traffic keys and sequence numbers, causing catastrophic AEAD `(Key, Nonce)` reuse on the first egress packet. Every one-to-many CoW snapshot must close all TCP and QUIC sessions, drain all in-flight `VirtqDescLease` VirtIO queues to idle, and assert an empty `conn_table` before calling `AetherVm::quiesce_and_fork_snapshot`, establishing fresh handshakes only after `AetherVm::reseed_after_fork`.
+A critical security boundary documented in manuscript §28.3 and `REVIEW-STATUS.md` (`SYS-01–06`) governs snapshot cloning: consuming `sink active_sealer` and reseeding `AeadSealer` from `VMGENID` rotates only the guest's local epoch sealer and CSPRNG—it does NOT rotate negotiated QUIC or TLS peer traffic keys, session tickets, or packet-number counters held inside a live `conn_table`! If a worker forks one-to-many while `conn_table` retains established sessions, sibling clones wake with identical peer traffic keys and sequence numbers, causing catastrophic AEAD `(Key, Nonce)` reuse on the first egress packet. Every one-to-many CoW snapshot must close all TCP and QUIC sessions, drain all in-flight `VirtqDescLease` VirtIO queues to idle, and assert an empty `conn_table` before calling `AetherVm::quiesce_and_fork_snapshot`, establishing fresh handshakes only after `AetherVm::reseed_after_fork`.
 
-    Safe One-to-Many CoW Snapshot-Fork Lifecycle (§27.3 / SYS-01–06):
+    Safe One-to-Many CoW Snapshot-Fork Lifecycle (§28.3 / SYS-01–06):
       [Active Guest] ──► close_all_sessions (conn_table = ∅) & drain VirtqDescLease rings
                      ──► quiesce_and_fork_snapshot(sink active_sealer)
                      ──► [Golden Snapshot] ──┬──► Clone A (VMGENID_A) ──► reseed_after_fork ──► fresh QUIC/TLS handshake
@@ -435,7 +435,7 @@ fn unikernel_quiesce_and_fork_loop[Alg: AeadCipher, P: IsaProfile](
 }
 ~~~
 
-## 27.4 State the isolation and uniqueness assumptions
+## 28.4 State the isolation and uniqueness assumptions
 
 A model of extended page tables (EPT) can show that two guest mappings obey the stated separation policy. A nonce uniqueness argument needs independent post-fork identities and correct reseeding. Duplicating a snapshot without changing its entropy state violates that premise.
 
@@ -443,13 +443,13 @@ A model of extended page tables (EPT) can show that two guest mappings obey the 
 
 The checked repository module `lean/AetherMemory.lean` proves `checked_interval_sound`, `checked_endpoint_exact` (exact `UInt64` endpoint addition below `maxU64`), `separated_no_common_address`, and `fault_page_contained` (every in-range fault has its entire 4096-byte page inside the aligned slot), while explicitly noting that it is a host numeric model rather than a hardware EPT proof and that no axiom asserting unconditional HKDF injectivity is valid. In contrast, the manuscript's illustrative theorems `ept_slots_disjoint_host_phys` and `snapshot_fork_vmgenid_separates_epochs` summarize the intended security reduction: disjoint host physical slots share no frame, and distinct 128-bit `VMGENID` inputs yield distinct fork epochs only under standard cryptographic collision-resistance assumptions for HKDF combined with hypervisor enforcement of unique `VMGENID` injection and transport teardown.
 
-    -- lean/AetherMemory.lean (checked numeric interval model) & §27.4 illustrative spec
+    -- lean/AetherMemory.lean (checked numeric interval model) & §28.4 illustrative spec
     theorem separated_no_common_address (aStart aEnd bStart bEnd p : Nat)
         (sep : aEnd ≤ bStart ∨ bEnd ≤ aStart) (inA : aStart ≤ p ∧ p < aEnd) :
         ¬ (bStart ≤ p ∧ p < bEnd) := by omega
-    -- Illustrative reductions (§27.4): ept_slots_disjoint_host_phys, snapshot_fork_vmgenid_separates_epochs
+    -- Illustrative reductions (§28.4): ept_slots_disjoint_host_phys, snapshot_fork_vmgenid_separates_epochs
 
-## 27.5 Validate mappings and resolve missing pages
+## 28.5 Validate mappings and resolve missing pages
 
 The host checks which guest ranges may back each mapping. A userfaultfd (UFFD) resolver handles a missing-page request by finding the expected content and installing it under the proper sharing policy. Page identity, guest identity, and write permissions all matter at installation.
 
@@ -468,7 +468,7 @@ On the host side, `crates/vesper-aether` runs `verify_kvm_ept_layout` before reg
         fault_gpa: u64, cas_ro_end_gpa: u64, dirty_cow_bitmap: &[u64],
     ) -> UffdPageAction { /* ContinueSharedCasMemfd | CopyPrivateCowPage | ZeroPage4K */ }
 
-# 28 Vault secrets, timing, and nonces
+# 29 Vault secrets, timing, and nonces
 
 A key must stay out of public outputs, including logs. Encryption also needs a fresh nonce for each use under the same key, and secret-dependent operations can reveal information through timing. Vault treats each as a distinct obligation.
 
@@ -476,9 +476,9 @@ A key must stay out of public outputs, including logs. Encryption also needs a f
 
 Cryptographic implementations fail not only when ciphertexts are computed incorrectly, but whenever secret keys leak into telemetry, nonces repeat under the same key, or execution timing varies with secret bits. Vesper Vault separates opaque secret scalars, linear single-use nonce tickets, locked key slabs, and backend static single assignment (SSA) taint checks into distinct compile-time obligations. Because register allocation, stack spilling, and silicon microarchitecture sit below SSA, these checks bound specific bug classes rather than proving physical side-channel immunity.
 
-Vault comprises `@vesper-crypto/vault` and `crates/vesper-vault`, invoked at Stage 5 via `vesper build --verify-const-time` (or `--verify=const-time`) and paired with mechanized models in `lean/VaultConstantTime.lean`. Per `REVIEW-STATUS.md` (`SYS-01–06`) and §28.1, three concrete limitations apply: x86 `IA32_UARCH_MISC_CTL` (`DOITM`) is a privileged ring-0 MSR unavailable directly to user space, `verify_constant_time_ssa` `CtAuditedInst::Load` from a public address must propagate taint when loading secret memory, and SSA taint checking executes before register allocation, instruction selection, and stack-slot spills.
+Vault comprises `@vesper-crypto/vault` and `crates/vesper-vault`, invoked at Stage 5 via `vesper build --verify-const-time` (or `--verify=const-time`) and paired with mechanized models in `lean/VaultConstantTime.lean`. Per `REVIEW-STATUS.md` (`SYS-01–06`) and §29.1, three concrete limitations apply: x86 `IA32_UARCH_MISC_CTL` (`DOITM`) is a privileged ring-0 MSR unavailable directly to user space, `verify_constant_time_ssa` `CtAuditedInst::Load` from a public address must propagate taint when loading secret memory, and SSA taint checking executes before register allocation, instruction selection, and stack-slot spills.
 
-## 28.1 Track a secret beyond its type
+## 29.1 Track a secret beyond its type
 
 Secret-marked data should stay out of public outputs, including logs. Temporary copies, allocator behavior, and generated instructions also influence exposure. The chapter presents constant-time execution and zeroization as design goals whose end-to-end behavior requires target-specific evidence.
 
@@ -486,9 +486,9 @@ Secret-marked data should stay out of public outputs, including logs. Temporary 
 
 Vault wraps secret values in opaque scalars `SecU8`, `SecU32`, `SecU64`, and comparison masks `SecMask64` that intentionally omit `Eq`, `Ord`, `/`, `%`, `Telemetrable`, and `Encode`, statically preventing accidental `if`/`match` branching, variable-latency hardware division, wire serialization, or structured log emission. Long-lived keys reside in `SecretSlab` pages pinned with `mlock` and excluded from core dumps via `MADV_DONTDUMP`, referenced by linear `AeadKeySlot[Alg]` handles that must terminate in `AeadKeySlot::shred` (`volatile_zero_and_fence`), while hybrid post-quantum key establishment pairs FIPS 203 ML-KEM-768 with X25519 in zero-allocation `X25519MLKEM768`.
 
-Three §28.1 / `SYS-01–06` review limitations bound what `eff [ConstTime]` and `SecretSlab` establish today. First, while Armv8.4+ exposes `PSTATE.DIT` (`MSR DIT, #1`) to user space, `x86_64` `IA32_UARCH_MISC_CTL` (`DOITM`) is a ring-0 MSR that user-space processes cannot write directly without OS kernel mediation, and hardware DIT modes do not close all microarchitectural channels. Second, in `verify_constant_time_ssa`, `CtAuditedInst::Load { dst, addr }` rejects tainted addresses (`SecretDependentMemoryAddress`) yet leaves `dst` untainted when `addr` is public—secret-bearing memory loads from public base pointers must propagate taint into `dst` so loaded key words cannot feed unflagged branches. Third, SSA verification runs prior to register allocation, target instruction selection, and stack-frame spilling, meaning compiler-introduced `cmov`-to-branch rewrites or unzeroed stack spills require post-lowering machine-code auditing.
+Three §29.1 / `SYS-01–06` review limitations bound what `eff [ConstTime]` and `SecretSlab` establish today. First, while Armv8.4+ exposes `PSTATE.DIT` (`MSR DIT, #1`) to user space, `x86_64` `IA32_UARCH_MISC_CTL` (`DOITM`) is a ring-0 MSR that user-space processes cannot write directly without OS kernel mediation, and hardware DIT modes do not close all microarchitectural channels. Second, in `verify_constant_time_ssa`, `CtAuditedInst::Load { dst, addr }` rejects tainted addresses (`SecretDependentMemoryAddress`) yet leaves `dst` untainted when `addr` is public—secret-bearing memory loads from public base pointers must propagate taint into `dst` so loaded key words cannot feed unflagged branches. Third, SSA verification runs prior to register allocation, target instruction selection, and stack-frame spilling, meaning compiler-introduced `cmov`-to-branch rewrites or unzeroed stack spills require post-lowering machine-code auditing.
 
-## 28.2 Bound observable behavior
+## 29.2 Bound observable behavior
 
 A constant-time scope restricts operations whose control flow or memory addresses depend on a secret. Data-independent timing (DIT) features have a hardware-defined scope. Fenced zeroization is intended to keep a cleanup write from disappearing during optimization. Copies in other buffers, registers, or spill slots require separate accounting.
 
@@ -525,7 +525,7 @@ fn verify_tag_16_ct(in expected: ByteArray[16], in computed: ByteArray[16]) -> b
 }
 ~~~
 
-## 28.3 Consume a nonce ticket when sealing
+## 29.3 Consume a nonce ticket when sealing
 
 Authenticated encryption with associated data (AEAD) authenticates a message and accompanying metadata. A linear nonce ticket represents one permitted sealing operation under a key. The proposed session combines classical and post-quantum key establishment. On decryption, quarantine plaintext until authentication succeeds.
 
@@ -587,15 +587,15 @@ fn open_authenticated_frame[Alg: AeadCipher, P: IsaProfile](
 }
 ~~~
 
-## 28.4 Distinguish correctness from leakage
+## 29.4 Distinguish correctness from leakage
 
 A functional proof can relate the output to the encryption specification. A leakage proof compares modeled observations from runs with different secrets. Two implementations can produce identical ciphertext while taking different observable branches. Read the leakage model to see which observations it covers.
 
 <!-- technical-detail -->
 
-Functional equivalence and side-channel non-interference are proved separately in `lean/VaultConstantTime.lean`. First, `VaultSpec.verify_tag_16_ct_sound` uses SAT bit-blasting (`bv_decide`) to prove across all `2^256` pairs of 128-bit tags that XOR-folding two 64-bit halves into `((c ||| (0 - c)) >>> 63) == 0` matches `decide (expected = computed)`. Second, `VaultCt.trace_independent` (instantiated by `tagKernel_ct`, alongside manuscript §28.4's `chacha20_seal_constant_time_trace`) models an abstract `LeakageTrace` emitting program counters, memory addresses, divide operands, and branch conditions, proving that `WellTyped` kernels produce identical traces across arbitrary secret inputs of equal public length. Both theorems hold over their Lean models excluding `declassify_bool` and native backend lowering.
+Functional equivalence and side-channel non-interference are proved separately in `lean/VaultConstantTime.lean`. First, `VaultSpec.verify_tag_16_ct_sound` uses SAT bit-blasting (`bv_decide`) to prove across all `2^256` pairs of 128-bit tags that XOR-folding two 64-bit halves into `((c ||| (0 - c)) >>> 63) == 0` matches `decide (expected = computed)`. Second, `VaultCt.trace_independent` (instantiated by `tagKernel_ct`, alongside manuscript §29.4's `chacha20_seal_constant_time_trace`) models an abstract `LeakageTrace` emitting program counters, memory addresses, divide operands, and branch conditions, proving that `WellTyped` kernels produce identical traces across arbitrary secret inputs of equal public length. Both theorems hold over their Lean models excluding `declassify_bool` and native backend lowering.
 
-    -- lean/VaultConstantTime.lean & §28.4 LeakageTrace non-interference
+    -- lean/VaultConstantTime.lean & §29.4 LeakageTrace non-interference
     theorem verify_tag_16_ct_sound (expected computed : BitVec 128) :
         verifyTag16Ct expected computed = decide (expected = computed) := by
       unfold verifyTag16Ct; bv_decide
@@ -606,13 +606,13 @@ Functional equivalence and side-channel non-interference are proved separately i
         LeakageTrace (VaultSpec.chacha20Blocks k2 nonce plain2) := by
       simp [VaultSpec.chacha20Blocks, LeakageTrace, h_len]
 
-## 28.5 Inspect lowered instructions for secret dependencies
+## 29.5 Inspect lowered instructions for secret dependencies
 
 A taint analysis marks secret-derived values and follows them through intermediate instructions. A marked branch condition or memory index calls for inspection under the timing policy. Validating intermediate representation leaves the final machine code and hardware as additional parts of the timing argument.
 
 <!-- technical-detail -->
 
-When `vesper build --verify-const-time` compiles a `ConstTime` function, `crates/vesper-vault` runs `verify_constant_time_ssa` over `CtAuditedInst` nodes (`PureAlu`, `BitwiseSelect`, `ExplicitDeclassify`, `Load`, `Store`, `VariableLatencyDiv`, `CondBranch`). It propagates `FxHashSet<SsaVal>` taint through `PureAlu` and `BitwiseSelect`, clears taint only at `ExplicitDeclassify`, and returns `ConstantTimeViolation` on any tainted branch (`SecretDependentBranch`), tainted load/store pointer (`SecretDependentMemoryAddress`), or tainted `udiv`/`sdiv` operand (`SecretTaintedVariableLatencyDiv`)—subject to the §28.1 caveats that secret-memory `Load` results from public pointers must also be seeded as tainted and post-regalloc machine instructions still require inspection.
+When `vesper build --verify-const-time` compiles a `ConstTime` function, `crates/vesper-vault` runs `verify_constant_time_ssa` over `CtAuditedInst` nodes (`PureAlu`, `BitwiseSelect`, `ExplicitDeclassify`, `Load`, `Store`, `VariableLatencyDiv`, `CondBranch`). It propagates `FxHashSet<SsaVal>` taint through `PureAlu` and `BitwiseSelect`, clears taint only at `ExplicitDeclassify`, and returns `ConstantTimeViolation` on any tainted branch (`SecretDependentBranch`), tainted load/store pointer (`SecretDependentMemoryAddress`), or tainted `udiv`/`sdiv` operand (`SecretTaintedVariableLatencyDiv`)—subject to the §29.1 caveats that secret-memory `Load` results from public pointers must also be seeded as tainted and post-regalloc machine instructions still require inspection.
 
     $ vesper build crypto_service.ves --verify-const-time -o crypto_service
     ----
@@ -624,9 +624,9 @@ When `vesper build --verify-const-time` compiles a `ConstTime` function, `crates
     }
     pub fn verify_constant_time_ssa(
         initial_secret_vals: &[SsaVal], insts: &[CtAuditedInst],
-    ) -> Result<(), ConstantTimeViolation> { /* forward taint pass; see §28.1 Load & regalloc caveats */ }
+    ) -> Result<(), ConstantTimeViolation> { /* forward taint pass; see §29.1 Load & regalloc caveats */ }
 
-# 29 Aegis confidential computing
+# 30 Aegis confidential computing
 
 A confidential guest can protect its private memory and still receive false data from the host. Aegis describes how the guest validates that input and how a remote party checks evidence about the guest before releasing a secret.
 
@@ -636,7 +636,7 @@ Hardware memory encryption shields a confidential virtual machine's private RAM 
 
 Aegis spans `@vesper-tee/aegis` and `crates/vesper-aegis`—whose quote, report, timestamp, CBOR/CoRIM, CCA token, and policy parsers are ported to Vesper in `crates/vesper-aegis/vesper/` under `crates/vesper-aegis/flip-gate.json` (`SH6-8` differential and ABBA gates)—alongside `vesper build --tee` and `vesper attest`. Mechanized models live in `lean/AegisToctou.lean` and `lean/AegisCollateral.lean`. Per `REVIEW-STATUS.md` (`SYS-05` and `SYS-01–06`), the 128-byte `AegisAttestationClaimsWire` header carries only an 8-byte `chan_binding_prefix` whereas `verify_attestation_claims` extracts and compares the full authenticated 48-byte `SHA-384` `X25519MLKEM768` transcript binding from hardware quote evidence via `ct_eq`, while Intel TDX `#VE` private-memory policy caveats remain open.
 
-## 29.1 Separate private pages from shared input
+## 30.1 Separate private pages from shared input
 
 Private guest pages and shared transfer buffers have different trust assumptions. Copy host-provided input into private storage, validate that snapshot, and use the validated copy. Rereading shared input after checking it could observe a different value.
 
@@ -656,7 +656,7 @@ At build time, `vesper build --tee` runs offline measurement (`vesper.tee-measur
     │ Dynamic GPA:   UnacceptedGpaRange         │ ──TDG.MEM.PAGE.ACCEPT / PVALIDATE──────► │ GpaAcceptanceTracker -> PrivatePageSlab         │
     └───────────────────────────────────────────┘ ◄─2. flush_ciphertext_and_release────────┴─────────────────────────────────────────────────┘
 
-## 29.2 Interpret a grant and an attestation claim
+## 30.2 Interpret a grant and an attestation claim
 
 A bounce-buffer grant bounds a host-visible memory transfer. Page acceptance records the transition of a page into guest use. Attestation claims describe the measured guest and its configuration in a common representation. A policy must still authenticate the evidence and verify the expected identity and freshness.
 
@@ -699,7 +699,7 @@ linear effect TeeHardware {
 }
 ~~~
 
-## 29.3 Admit an inference request
+## 30.3 Admit an inference request
 
 The chapter’s inference example stages input, validates it, checks the authorization evidence, then permits computation over private state. The relying-party policy binds `mr_enclave_sha384`, `loom_lock_blake3` in RTMR[2], and `olean_spec_mif` in RTMR[3]. The channel check uses the complete 48-byte SHA-384 binding. Keep host-provided lengths and offsets tied to the validated snapshot.
 
@@ -752,7 +752,7 @@ fn process_attested_enclave_req[Alg: AeadCipher, P: IsaProfile](
 }
 ~~~
 
-## 29.4 Bind the full claim to the checked request
+## 30.4 Bind the full claim to the checked request
 
 An attestation binding connects evidence to the specific code, artifacts, or session under review. A display prefix can identify a record for a human, while policy verification needs the complete authenticated binding. A single-fetch proof addresses changes after copying. Validating the content of that first copy remains the guest’s responsibility.
 
@@ -769,7 +769,7 @@ Two Lean 4 developments formalize Aegis's host-boundary and appraisal logic. Fir
     -- TDX module -> platform -> QE convergence monotonicity & anti-rollback floor:
     -- AegisCollateral.evaluate_monotone, AegisCollateral.evaluate_revoked_module
 
-## 29.5 Check policy and page transitions separately
+## 30.5 Check policy and page transitions separately
 
 The attestation policy verifier evaluates claims against expected measurements. The guest physical address tracker accounts for accepted pages and allowed state changes. A valid quote does not make a malformed memory range valid. Check the guest address range and its current state before accepting the pages.
 

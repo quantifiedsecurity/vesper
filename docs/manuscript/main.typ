@@ -9,9 +9,9 @@
 #set document(
   title: "Vesper: Language Design and Formal Specification",
   author: "Vesper",
-  description: "An under-review Vesper language and platform design: Parts I–VIII (Chapters 1–42), selected Lean 4 models, and the official brand specification.",
+  description: "An under-review Vesper language and platform design: Parts I–VIII (Chapters 1–43), selected Lean 4 models, and the official brand specification.",
   keywords: ("Vesper", "systems programming", "linear types", "lexical effects", "refinement types", "Lean 4"),
-  date: datetime(year: 2026, month: 11, day: 16),
+  date: datetime(year: 2026, month: 11, day: 28),
 )
 #set text(font: "Libertinus Serif", size: 10.5pt, fill: ink, lang: "en", hyphenate: true)
 #set par(justify: true, leading: 0.58em, spacing: 0.7em)
@@ -61,9 +61,9 @@
 #v(10mm)
 #line(length: 100%, stroke: 0.6pt + rule)
 #v(7mm)
-#text(size: 12pt)[Parts I–VIII · Chapters 1–42 · Appendices A and B]
+#text(size: 12pt)[Parts I–VIII · Chapters 1–43 · Appendices A and B]
 #v(1fr)
-#text(size: 10.5pt, fill: muted)[Manuscript edition\ 16 November 2026]
+#text(size: 10.5pt, fill: muted)[Manuscript edition\ 28 November 2026]
 #v(8mm)
 #link("https://vesper-lang.org")[vesper-lang.org]
 
@@ -96,7 +96,10 @@ Linked contents, cross-references, and PDF bookmarks connect the parts, chapters
 #text(size: 9pt, fill: muted)[Typeset with Typst 0.15.1. Libertinus Serif, DejaVu Sans Mono, and New Computer Modern Math are embedded using Typst's bundled fonts.]
 
 #pagebreak()
-#outline(title: [Contents], depth: 2, indent: auto)
+#{
+  show outline.entry: set text(size: 10pt)
+  outline(title: [Contents], depth: 2, indent: auto)
+}
 
 #pagebreak()
 #set page(
