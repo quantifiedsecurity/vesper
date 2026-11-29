@@ -1017,6 +1017,16 @@ impl Lower<'_> {
                             .cloned()
                             .unwrap_or(Type::Infer);
                         let method_name = format!("{}::{method}", t.name());
+                        if method == "to_bits"
+                            && let Some(kind) = crate::numeric::FloatKind::from_type(&t)
+                        {
+                            let value = self.expr(base);
+                            return self.emit(
+                                Op::Unary(kind.to_bits_intrinsic().into(), value),
+                                e,
+                                false,
+                            );
+                        }
                         if crate::tiled::is_seq_type(&t)
                             || self.world.functions.contains_key(&method_name)
                         {
@@ -1159,6 +1169,10 @@ impl Lower<'_> {
                                 .is_none_or(|op| op.arity() == 1);
                             if unary && args.len() == 1 {
                                 let a = self.expr(&args[0].expr);
+                                let name = match crate::numeric::float::bits_intrinsic(&name) {
+                                    Some((false, kind)) => kind.from_bits_intrinsic().into(),
+                                    _ => name,
+                                };
                                 return self.emit(Op::Unary(name, a), e, false);
                             }
                             if args.len() == 2 {

@@ -154,6 +154,26 @@ fn vesper_lower(entry: &Entry, w: &World, reference: &Program) -> Option<(Progra
 }
 
 #[test]
+fn floating_bit_method_lowering_matches_rust() {
+    let parsed = vesper::parser::parse(
+        "fn a(x: u32) -> u32 { f32::from_bits(x).to_bits() }
+         fn b(x: u64) -> u64 { f64::from_bits(x).to_bits() }",
+    );
+    assert!(parsed.diagnostics.is_empty());
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty());
+    let world = &checked.world;
+    let rust = vesper::ir::lower_world(world);
+    let entry = package().entry("ir_lower_words", false);
+    let (port, _, _) = vesper_lower(&entry, world, &rust).expect("lower bit methods");
+    for name in ["a", "b"] {
+        let expected = format!("{:#?}", rust.functions[name]);
+        let actual = format!("{:#?}", port.functions[name]);
+        assert_eq!(first_difference(&expected, &actual), None);
+    }
+}
+
+#[test]
 fn vesper_lowering_matches_rust() {
     let entry = package().entry("ir_lower_words", true);
     let (mut bad, mut worlds, mut skipped_worlds) = (0, 0, 0);

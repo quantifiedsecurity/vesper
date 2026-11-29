@@ -104,6 +104,27 @@ fn nested_break_keeps_the_inner_result() {
 }
 
 #[test]
+fn floating_bit_method_types_match_rust() {
+    let source = "fn f(x: u32) -> u32 { f32::from_bits(x).to_bits() }
+                  fn g(x: u64) -> u64 { f64::from_bits(x).to_bits() }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty());
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (2, 0), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
 fn expression_types_match_rust() {
     let f = package().entry("core_typing_exprs", true);
     let (mut total, mut skipped, mut rows) = (0, 0, 0);

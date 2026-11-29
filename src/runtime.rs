@@ -1899,6 +1899,23 @@ impl<'a> Runtime<'a> {
                         }
                         ExprKind::Call { callee, args, .. } => {
                             if let ExprKind::Field(base, method) = &callee.kind
+                                && method == "to_bits"
+                                && let Some(kind) = self
+                                    .world
+                                    .types
+                                    .get(&(base.span.start, base.span.end))
+                                    .and_then(crate::numeric::FloatKind::from_type)
+                            {
+                                let flush = self.float_mode(&operation_site);
+                                self.stack.push(Frame::Unary(
+                                    kind.to_bits_intrinsic().into(),
+                                    flush,
+                                    evidence_environment(&env),
+                                ));
+                                control = Control::Eval(*base.clone(), env);
+                                continue;
+                            }
+                            if let ExprKind::Field(base, method) = &callee.kind
                                 && let Ok(slot) = place_slot(base, &env)
                                 && let Value::Data { ty, .. } = slot.get()?
                             {
