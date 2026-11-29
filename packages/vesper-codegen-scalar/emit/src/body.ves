@@ -2261,12 +2261,14 @@ impl Body {
     // `Codegen::fail_exit` of `Fail` instance `index` (#2425): its tag
     // (stored in the record unless the status goes back in a register),
     // the `size` bytes of the error at `error` copied to the record's
-    // payload a word at a time (`copy_bytes`), then a zero result returned
-    // beside the tag. Emission goes on in a fresh block no edge reaches,
-    // after the zero the walk answers for the raise.
+    // payload a word at a time (`copy_bytes`), every drop slot freed
+    // (`seq_drop_exit`, #2909), then a zero result returned beside the tag.
+    // Emission goes on in a fresh block no edge reaches, after the zero the
+    // walk answers for the raise.
     fn fail_exit(
         inout self,
         inout b: Builder,
+        inout m: Module,
         index: u64,
         error: Value,
         size: u64
@@ -2282,6 +2284,7 @@ impl Body {
             ins_store(inout b, PLAIN, word, payload, wrapping_i32(offset));
             offset = wrapping_add(offset, widen_u64(WORD_BYTES));
         }
+        self.drop_exit(inout b, inout m);
         self.fail_return(inout b, tag)
     }
 
@@ -2290,6 +2293,7 @@ impl Body {
     fn fail_exit_scalar(
         inout self,
         inout b: Builder,
+        inout m: Module,
         index: u64,
         error: Value,
         kind: u64
@@ -2298,6 +2302,7 @@ impl Body {
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let value = coerce(inout b, error, kind, self.optimize);
         ins_store(inout b, PLAIN, value, payload, 0);
+        self.drop_exit(inout b, inout m);
         self.fail_return(inout b, tag)
     }
 
@@ -2367,7 +2372,7 @@ impl Body {
             let depth = wrapping_sub(index, HANDLER_BASE);
             return !is_invalid(self.perform(inout b, inout m, inout w, depth, ptr));
         }
-        let _ = self.fail_exit(inout b, index, ptr, size);
+        let _ = self.fail_exit(inout b, inout m, index, ptr, size);
         true
     }
 
@@ -2449,10 +2454,10 @@ impl Body {
                     return false;
                 }
             } else if scalar_kind == AGGREGATE_ERROR {
-                let _ = self.fail_exit(inout b, index, payload, size);
+                let _ = self.fail_exit(inout b, inout m, index, payload, size);
             } else {
                 let error = ins_load(inout b, ty_i64(), PLAIN, payload, 0);
-                let _ = self.fail_exit_scalar(inout b, index, error, scalar_kind);
+                let _ = self.fail_exit_scalar(inout b, inout m, index, error, scalar_kind);
             }
             ins_jump(inout b, good, in no_args.as_slice());
             switch_to_block(inout b, good);
@@ -4380,9 +4385,9 @@ impl Body {
                 }
                 resumed
             } else if scalar_kind == AGGREGATE_ERROR {
-                self.fail_exit(inout b, index, error, size)
+                self.fail_exit(inout b, inout m, index, error, size)
             } else {
-                self.fail_exit_scalar(inout b, index, error, scalar_kind)
+                self.fail_exit_scalar(inout b, inout m, index, error, scalar_kind)
             }
         } else if kind == INST_INOUT_CALL {
             // A pure callee that borrows scalar locals `inout` (#2563):
