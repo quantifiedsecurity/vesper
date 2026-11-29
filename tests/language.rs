@@ -804,6 +804,64 @@ fn equality_cannot_discard_linear_instances() {
 }
 
 #[test]
+fn named_pattern_rests_cover_omitted_fields() {
+    let source = "copy struct Inner { value: u64, ignored: u64 }
+                  copy struct Packet { header: Inner, body: u64 }
+                  fn main() -> u64 {
+                      let packet = Packet { header: Inner { value: 42, ignored: 1 }, body: 2 };
+                      let Packet { header: Inner { value, .. }, .. } = packet;
+                      match packet { Packet { .. } => value }
+                  }";
+    assert_eq!(run(source), "42");
+}
+
+#[test]
+fn named_pattern_rests_borrow_linear_fields_and_drop_affine_fields() {
+    let source = "linear struct Ticket { id: u64 }
+                  struct Packet { ticket: Ticket, note: String, value: u64 }
+                  fn read(in packet: Packet) -> u64 {
+                      match packet { Packet { value, .. } => value }
+                  }
+                  fn main() -> u64 {
+                      let packet = Packet { ticket: Ticket { id: 0 }, note: String::new(), value: 42 };
+                      let n = read(packet);
+                      let Packet { ticket, .. } = packet;
+                      let Ticket { id } = ticket;
+                      wrapping_add(n, id)
+                  }";
+    assert_eq!(run(source), "42");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "42"
+    );
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        vesper::native::object_for_target(&world, "main", Some(target)).unwrap();
+    }
+}
+
+#[test]
+fn named_pattern_rests_cannot_drop_linear_fields() {
+    rejects(
+        "linear struct Ticket { id: u64 }
+         struct Packet { ticket: Ticket, value: u64 }
+         fn main() -> u64 {
+             let packet = Packet { ticket: Ticket { id: 1 }, value: 42 };
+             match packet { Packet { value, .. } => value }
+         }",
+        "E0302",
+    );
+    rejects(
+        "struct Packet { linear id: u64, value: u64 }
+         fn main() -> u64 {
+             let packet = Packet { id: 1, value: 42 };
+             match packet { Packet { value, .. } => value }
+         }",
+        "E0302",
+    );
+}
+
+#[test]
 fn type_prefixed_call_supplies_the_owner_arguments() {
     assert_eq!(
         run(

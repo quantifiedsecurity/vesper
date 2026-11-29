@@ -280,6 +280,10 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             (
+                "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,
             ),

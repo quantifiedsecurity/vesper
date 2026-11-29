@@ -516,7 +516,8 @@ PatternSugar   ::= LowerIdent ( PatternHead+ SugarGroup? | SugarGroup ) ;
 PatternHead    ::= LowerIdent | Literal | '(' PatList? ')' | Path
                  ( '(' PatList? ')' | '{' FieldPatList? '}' )? ;
 PatList        ::= Pat ( ',' Pat )* ','? ;
-FieldPatList   ::= ( LowerIdent ( ':' Pat )? ) ( ',' FieldPatList )? ;
+FieldPatList   ::= '..' ','?
+                 | LowerIdent ( ':' Pat )? ( ',' FieldPatList? )? ;
 
 UpperIdent     ::= /[A-Z][A-Za-z0-9_]*/ ;
 LowerIdent     ::= /[a-z_][A-Za-z0-9_]*/ ;
@@ -620,6 +621,8 @@ With these rules every slot is chosen from at most two tokens after the head wor
 
 *Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. A value argument uses `@` with an integer or a symbolic name, for example `Vec[u8, @16]` or `tiles.col_get[@weight](i)`. Existing member-suffix type arguments and labeled effect rows remain accepted. A bare lowercase index is always an index even when an effect row has that name. Use `eff r` to pass the effect row.
 
+*Named-field pattern rests.* `Packet { header, .. }` binds `header` and supplies a wildcard for each omitted field. Use `Packet { .. }` to test the constructor without naming any fields. For an owned match, a wildcard may discard a copy or affine value and is rejected for a linear field. In a borrowed match, omitted fields remain with the original value. The standalone Stage 2 driver currently requires its field ownership checks before accepting the rest form.
+
 *Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
 
 ```ebnf
@@ -648,7 +651,7 @@ Evaluate pattern constants before constructor resolution, with the same folding 
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
 
-A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
+In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
 
 ==== Names, generics, macros and FFI
 

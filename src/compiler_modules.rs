@@ -80,6 +80,7 @@ pub mod pact_frontend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod proof_commands;
 pub mod regions;
+mod rest_patterns;
 pub mod runtime;
 pub mod seq;
 mod source_analysis;
