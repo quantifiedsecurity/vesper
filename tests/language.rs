@@ -190,6 +190,7 @@ fn pattern_conditions_bind_only_on_success() {
     let source = "fn choose(x: Option[u64], fallback: u64) -> u64 {
     if let Option::Some(fallback) = x { fallback } else { fallback }
 }
+
 fn main() -> (u64, u64, u64) {
     let mut next: Option[u64] = Option::Some(0);
     let mut visits: u64 = 0;
@@ -206,6 +207,30 @@ fn main() -> (u64, u64, u64) {
     assert_eq!(
         vesper::native::jit(&world, "main").unwrap().to_string(),
         "(4, 6, 3)"
+    );
+}
+
+#[test]
+fn conditional_patterns_can_bind_mutable_locals() {
+    let source = "fn choose(value: Option[u64], fallback: u64) -> u64 {
+                      if let Some(mut n) = value { n = wrapping_add(n, 1); n } else { fallback }
+                  }
+                  fn main() -> (u64, u64, u64) {
+                      let n: u64 = 7;
+                      let mut state: Option[u64] = Some(39);
+                      let mut score: u64 = 0;
+                      while let Some(mut n) = state {
+                          n = wrapping_add(n, 3);
+                          score = n;
+                          state = None;
+                      }
+                      (choose(Some(41), 0), choose(None, n), score)
+                  }";
+    assert_eq!(run(source), "(42, 7, 42)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(42, 7, 42)"
     );
 }
 
