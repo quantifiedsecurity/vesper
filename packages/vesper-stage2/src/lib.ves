@@ -535,6 +535,7 @@ pub fn stage2_lower_dir_with(
     let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match front_with_traits(
         in mods,
         inout foreign,
+        in "",
         inout err
     ) {
         Option::Some(front) => front,
@@ -665,6 +666,7 @@ fn rows_of_nested(inout low: L, top_fns: u64) {
 fn front_with_traits(
     in mods: ChunkSeq[AssembledModule],
     inout foreign: Foreign,
+    in entry_name: Str,
     inout err: ChunkSeq[u8]
 ) -> Option[(IrAst, Names, Types, World, DynOut)] {
     // The heap mark before the first pass (0 without Stage 2's heap).
@@ -678,7 +680,7 @@ fn front_with_traits(
     }
     if first.tr.traits.len() == 0 && first.tr.confs.len() == 0 {
         add_foreign_decls(inout first, inout foreign);
-        let (ir, n, t, wd) = build_ir_ast_for_entry(sink first, in mods, in "");
+        let (ir, n, t, wd) = build_ir_ast_for_entry(sink first, in mods, in entry_name);
         return Option::Some((ir, n, t, wd, dyn_out_new()));
     }
     let (ir1, names1, types1, world1, tr1) = build_ir_ast_traits(sink first, in mods, in "");
@@ -707,7 +709,7 @@ fn front_with_traits(
     );
     let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
     add_foreign_decls(inout second, inout foreign);
-    let (ir, n, t, wd) = build_ir_ast_for_entry(sink second, in mods, in "");
+    let (ir, n, t, wd) = build_ir_ast_for_entry(sink second, in mods, in entry_name);
     Option::Some((ir, n, t, wd, dyn_k))
 }
 
@@ -804,7 +806,7 @@ pub fn stage2_lower_entry(
     inout fault: (u64, u64)
 ) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false) {
+    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), true) {
         Option::Some(b) => b,
         Option::None => {
             let mut d = ChunkSeq::new[u8]();
@@ -855,20 +857,27 @@ pub fn stage2_lower_entry(
         },
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
-    let mut collected = collect_program(in mods);
     let mut detail = ChunkSeq::new[u8]();
-    check_region_signatures(inout collected, inout detail);
-    if detail.len() != 0 {
-        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
-        fault = (2, detail.len());
+    let mut foreign = foreign_none();
+    let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
+        in mods,
+        inout foreign,
+        in entry_name,
+        inout detail
+    ) {
+        Option::Some(front) => front,
+        Option::None => {
+            write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+            fault = (2, detail.len());
+            return Option::None;
+        },
+    };
+    if objects.vtabs.len() != 0 || objects.stubs.len() != 0 {
+        let message = "boxed trait objects require a backend with vtable support";
+        write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
+        fault = (2, message.len());
         return Option::None;
     }
-    write_stage(want_syms, in out_wasm, in "build_ir_ast", inout stage_log);
-    let (ir_ast0, names_seed, types_seed, world0_in) = build_ir_ast_for_entry(
-        sink collected,
-        in mods,
-        in entry_name
-    );
     if contains_byte_strings(in ir_ast0) {
         write_err_header(in out_wasm, in "typecheck", in BYTE_STRING_CHECK.as_bytes());
         fault = (2, BYTE_STRING_CHECK.len());

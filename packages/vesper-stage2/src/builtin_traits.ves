@@ -2,13 +2,18 @@
 // (src/pact_frontend/builtin_traits.rs) as source text for Stage 2's
 // loader: the fixed prelude (`Ordering`, the three traits, the hash
 // helpers and the scalar, unit and tuple conformances) and the derived
-// conformance an empty `impl Ord for Point {}` asks for.
+// conformance requested by `@derive(Ord)` or `impl Ord for Point {}`.
 //
 // The Rust frontend parses the same text (`items`), so the generated
 // functions (`impl$Ord.Point$cmp`, ...) have the bodies Rust's have. The
 // prelude goes into the loader's generated module; a derived conformance
 // is appended to the text of the module that asks for it, where the
 // struct's name resolves as it does there.
+
+use @vesper/ast::{ConfNode, TraitRefNode, TypeNode, none as ast_none};
+use @vesper/ast::lower::{lower_source};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
 
 const FNV_OFFSET: Str = "14695981039346656037";
 const FNV_PRIME: Str = "1099511628211";
@@ -33,6 +38,7 @@ const B_PLUS: u8 = 43;
 const B_COMMA: u8 = 44;
 const B_SLASH: u8 = 47;
 const B_COLON: u8 = 58;
+const B_AT: u8 = 64;
 const B_L_BRACKET: u8 = 91;
 const B_BACKSLASH: u8 = 92;
 const B_R_BRACKET: u8 = 93;
@@ -290,6 +296,12 @@ fn names_builtin(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
         && (tok_is(in src, in t, next, "for") || tok_byte(in src, in t, next) == B_L_BRACKET)
 }
 
+fn derive_at(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
+    tok_byte(in src, in t, i) == B_AT
+        && tok_is(in src, in t, wrapping_add(i, 1), "derive")
+        && tok_byte(in src, in t, wrapping_add(i, 2)) == B_L_PAREN
+}
+
 // `builtin_traits::wanted` over source text: whether a module's code names
 // `Eq`, `Ord`, `Hash` or `Ordering` as a builtin, and none declares one of
 // those names.
@@ -300,6 +312,9 @@ pub fn builtin_traits_wanted(in texts: ChunkSeq[ChunkSeq[u8]]) -> bool {
             Option::Some(src) => {
                 let t = tokens(in src.as_slice());
                 for i in 0..tok_len(in t) {
+                    if derive_at(in src.as_slice(), in t, i) {
+                        named = true;
+                    }
                     if !is_builtin_name(in src.as_slice(), in t, i) {
                         continue;
                     }
@@ -800,65 +815,136 @@ pub fn append_derived(in src: Slice[u8], inout out: ChunkSeq[u8]) {
         {
             continue;
         }
-        let d = find_struct(in src, in t, name_i);
-        if !d.found {
+        emit_struct_derivation(in src, in t, name_i, tr, inout out);
+    }
+    append_attribute_derivations(in src, in t, inout out);
+}
+
+// The AST lowers each attribute request to an empty conformance whose
+// span begins at the trait name inside the attribute.
+fn append_attribute_derivations(in src: Slice[u8], in t: Tokens, inout out: ChunkSeq[u8]) {
+    let n = tok_len(in t);
+    let mut has_attribute = false;
+    for i in 0..n {
+        if derive_at(in src, in t, i) {
+            has_attribute = true;
+            break;
+        }
+    }
+    if !has_attribute {
+        return;
+    }
+    let text = match String::from_utf8(in src) {
+        Option::Some(text) => text,
+        Option::None => return,
+    };
+    let parsed = lower_source(in text.as_str());
+    let mut name = String::new();
+    for ci in 0..parsed.ast.confs.len() {
+        let conf = match parsed.ast.confs.get(idx_from_raw[ConfNode](wrapping_u32(ci))) {
+            Option::Some(conf) => conf,
+            Option::None => continue,
+        };
+        let tref = match parsed.ast.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) {
+            Option::Some(tref) => tref,
+            Option::None => continue,
+        };
+        if conf.model != ast_none() || conf.start != tref.start {
             continue;
         }
-        let gens = generic_names(in src, in t, d.gen_lo, d.gen_hi);
-        let mut ty = ChunkSeq::new[u8]();
-        tok_push(in src, in t, name_i, inout ty);
-        let mut head = ChunkSeq::new[u8]();
-        if gens.len() > 0 {
-            ty.push(B_L_BRACKET);
-            for gi in 0..gens.len() {
-                if gi > 0 {
-                    put(inout ty, ", ");
-                }
-                tok_push(in src, in t, u64_of(in gens, gi), inout ty);
-            }
-            ty.push(B_R_BRACKET);
-            head.push(B_L_BRACKET);
-            for g in d.gen_lo..d.gen_hi {
-                let b = tok_byte(in src, in t, g);
-                if g > d.gen_lo && b != B_COMMA && b != B_COLON {
-                    head.push(B_SPACE);
-                }
-                tok_push(in src, in t, g, inout head);
-            }
-            head.push(B_R_BRACKET);
+        let owner = match parsed.ast.types.get(idx_from_raw[TypeNode](conf.self_ty)) {
+            Option::Some(owner) => owner,
+            Option::None => continue,
+        };
+        name.clear();
+        if owner.kind != 1 || !parsed.ast.names.resolve_into(symbol_from_id(owner.a), inout name) {
+            continue;
         }
-        let mut wheres = ChunkSeq::new[u8]();
-        for gi in 0..gens.len() {
-            let g = u64_of(in gens, gi);
-            let mut mentioned = false;
-            for f in 0..d.ty_lo.len() {
-                for tk in u64_of(in d.ty_lo, f)..u64_of(in d.ty_hi, f) {
-                    if tok_same(in src, in t, tk, g) {
-                        mentioned = true;
-                    }
-                }
-            }
-            if mentioned {
-                if wheres.len() > 0 {
-                    put(inout wheres, ", ");
-                }
-                tok_push(in src, in t, g, inout wheres);
-                put(inout wheres, ": ");
-                put_trait(inout wheres, tr);
+        let mut tr = TRAIT_NONE;
+        for i in 0..n {
+            if tok_start(in t, i) == widen_u64(tref.start) {
+                tr = trait_of(in src, in t, i);
+                break;
             }
         }
-        let mut lhs = ChunkSeq::new[u8]();
-        let mut rhs = ChunkSeq::new[u8]();
-        for f in 0..d.fields.len() {
-            if f > 0 {
-                lhs.push(B_SEP);
-                rhs.push(B_SEP);
-            }
-            put(inout lhs, "self.");
-            tok_push(in src, in t, u64_of(in d.fields, f), inout lhs);
-            put(inout rhs, "other.");
-            tok_push(in src, in t, u64_of(in d.fields, f), inout rhs);
+        if tr == TRAIT_NONE {
+            continue;
         }
-        conformance(inout out, tr, in head, in wheres, in ty, in lhs, in rhs, false);
+        for i in 0..n {
+            let next = wrapping_add(i, 1);
+            if tok_is(in src, in t, i, "struct") && tok_is(in src, in t, next, in name.as_str()) {
+                emit_struct_derivation(in src, in t, next, tr, inout out);
+                break;
+            }
+        }
     }
+}
+
+fn emit_struct_derivation(
+    in src: Slice[u8],
+    in t: Tokens,
+    name_i: u64,
+    tr: u64,
+    inout out: ChunkSeq[u8]
+) {
+    let d = find_struct(in src, in t, name_i);
+    if !d.found {
+        return;
+    }
+    let gens = generic_names(in src, in t, d.gen_lo, d.gen_hi);
+    let mut ty = ChunkSeq::new[u8]();
+    tok_push(in src, in t, name_i, inout ty);
+    let mut head = ChunkSeq::new[u8]();
+    if gens.len() > 0 {
+        ty.push(B_L_BRACKET);
+        for gi in 0..gens.len() {
+            if gi > 0 {
+                put(inout ty, ", ");
+            }
+            tok_push(in src, in t, u64_of(in gens, gi), inout ty);
+        }
+        ty.push(B_R_BRACKET);
+        head.push(B_L_BRACKET);
+        for g in d.gen_lo..d.gen_hi {
+            let b = tok_byte(in src, in t, g);
+            if g > d.gen_lo && b != B_COMMA && b != B_COLON {
+                head.push(B_SPACE);
+            }
+            tok_push(in src, in t, g, inout head);
+        }
+        head.push(B_R_BRACKET);
+    }
+    let mut wheres = ChunkSeq::new[u8]();
+    for gi in 0..gens.len() {
+        let g = u64_of(in gens, gi);
+        let mut mentioned = false;
+        for f in 0..d.ty_lo.len() {
+            for tk in u64_of(in d.ty_lo, f)..u64_of(in d.ty_hi, f) {
+                if tok_same(in src, in t, tk, g) {
+                    mentioned = true;
+                }
+            }
+        }
+        if mentioned {
+            if wheres.len() > 0 {
+                put(inout wheres, ", ");
+            }
+            tok_push(in src, in t, g, inout wheres);
+            put(inout wheres, ": ");
+            put_trait(inout wheres, tr);
+        }
+    }
+    let mut lhs = ChunkSeq::new[u8]();
+    let mut rhs = ChunkSeq::new[u8]();
+    for f in 0..d.fields.len() {
+        if f > 0 {
+            lhs.push(B_SEP);
+            rhs.push(B_SEP);
+        }
+        put(inout lhs, "self.");
+        tok_push(in src, in t, u64_of(in d.fields, f), inout lhs);
+        put(inout rhs, "other.");
+        tok_push(in src, in t, u64_of(in d.fields, f), inout rhs);
+    }
+    conformance(inout out, tr, in head, in wheres, in ty, in lhs, in rhs, false);
 }
