@@ -1,0 +1,1161 @@
+// A deterministic storage model with one directory. Names are caller-assigned
+// identifiers. File handles are invalidated by restart or power loss.
+pub const PAGE_BYTES: u64 = 4096;
+pub const SECTOR_BYTES: u64 = 512;
+const SECTORS_PER_PAGE: u64 = 8;
+const ALL_SECTORS: u8 = 255;
+const ABSENT: u64 = 18446744073709551615;
+
+pub copy enum FsyncEioPolicy {
+    KeepClean,
+    RevertClean
+}
+pub copy enum PowerCut {
+    NoCut,
+    PreApply,
+    MidApply(u8, u16),
+    // Sectors and the length of an additional durable byte prefix.
+    PostApplyPreReturn,
+}
+
+pub copy enum StorageError {
+    Eio,
+    Enospc,
+    Enoent,
+    Eexist,
+    InvalidPage,
+    PowerLost
+}
+copy enum CacheState {
+    CleanDurable,
+    DirtyVolatile,
+    PoisonedClean
+}
+
+copy struct Inode {
+    id: u64,
+    visible_len: u64,
+    durable_len: u64,
+}
+
+copy struct Page {
+    inode: u64,
+    index: u64,
+    state: CacheState,
+    on_disk: bool,
+}
+
+copy struct Dentry {
+    name: u64,
+    visible: u64,
+    durable: u64,
+}
+
+copy struct Descriptor {
+    id: u64,
+    inode: u64
+}
+
+pub struct NightmareFs {
+    inodes: ChunkSeq[Inode],
+    pages: ChunkSeq[Page],
+    visible: ChunkSeq[u8],
+    durable: ChunkSeq[u8],
+    directory: ChunkSeq[Dentry],
+    descriptors: ChunkSeq[Descriptor],
+    next_inode: u64,
+    next_fd: u64,
+    dir_dirty: bool,
+    max_pages: u64,
+    max_inodes: u64,
+    policy: FsyncEioPolicy,
+}
+
+pub fn new(max_pages: u64, max_inodes: u64, policy: FsyncEioPolicy) -> NightmareFs {
+    NightmareFs {
+        inodes: ChunkSeq::new[Inode](),
+        pages: ChunkSeq::new[Page](),
+        visible: ChunkSeq::new[u8](),
+        durable: ChunkSeq::new[u8](),
+        directory: ChunkSeq::new[Dentry](),
+        descriptors: ChunkSeq::new[Descriptor](),
+        next_inode: 1,
+        next_fd: 1,
+        dir_dirty: false,
+        max_pages: max_pages,
+        max_inodes: max_inodes,
+        policy: policy,
+    }
+}
+
+impl NightmareFs {
+    pub fn open(inout self, name: u64) -> Result[u64, StorageError] {
+        self.open_inode(self.dentry(name).visible)
+    }
+
+    pub fn create_or_open(inout self, name: u64) -> Result[u64, StorageError] {
+        let entry = self.dentry(name);
+        if entry.visible != ABSENT {
+            return self.open_inode(entry.visible);
+        }
+        if self.next_inode == ABSENT || self.next_fd == ABSENT {
+            return Result::Err(StorageError::Enospc);
+        }
+        let mut active: u64 = 0;
+        let mut slot = ABSENT;
+        let mut index: u64 = 0;
+        for inode in self.inodes.as_slice() {
+            if inode.id != ABSENT {
+                active = wrapping_add(active, 1);
+            } else {
+                slot = index;
+            }
+            index = wrapping_add(index, 1);
+        }
+        if active >= self.max_inodes {
+            return Result::Err(StorageError::Enospc);
+        }
+        let id = self.next_inode;
+        self.next_inode = wrapping_add(id, 1);
+        let inode = Inode {
+            id: id,
+            visible_len: 0,
+            durable_len: 0
+        };
+        if slot == ABSENT {
+            self.inodes.push(inode);
+        } else {
+            self.inodes.try_set(slot, inode);
+        }
+        self.set_name(name, id);
+        self.open_inode(id)
+    }
+
+    pub fn close(inout self, fd: u64) -> bool {
+        let mut index: u64 = 0;
+        for desc in self.descriptors.as_slice() {
+            if desc.id == fd && desc.inode != ABSENT {
+                break;
+            }
+            index = wrapping_add(index, 1);
+        }
+        if index == self.descriptors.len() {
+            return false;
+        }
+        self
+            .descriptors
+            .try_set(
+                index,
+                Descriptor {
+                    id: ABSENT,
+                    inode: ABSENT
+                }
+            );
+        self.collect_unlinked();
+        true
+    }
+
+    pub fn hard_link(inout self, from: u64, to: u64) -> Result[Unit, StorageError] {
+        let src = self.dentry(from);
+        if src.visible == ABSENT {
+            return Result::Err(StorageError::Enoent);
+        }
+        if self.dentry(to).visible != ABSENT {
+            return Result::Err(StorageError::Eexist);
+        }
+        self.set_name(to, src.visible);
+        Result::Ok(())
+    }
+
+    pub fn rename(inout self, from: u64, to: u64) -> Result[Unit, StorageError] {
+        let src = self.dentry(from);
+        if src.visible == ABSENT {
+            return Result::Err(StorageError::Enoent);
+        }
+        if self.dentry(to).visible != src.visible {
+            self.set_name(to, src.visible);
+            self.set_name(from, ABSENT);
+            self.collect_unlinked();
+        }
+        Result::Ok(())
+    }
+
+    pub fn unlink(inout self, name: u64) -> Result[Unit, StorageError] {
+        if self.dentry(name).visible == ABSENT {
+            return Result::Err(StorageError::Enoent);
+        }
+        self.set_name(name, ABSENT);
+        self.collect_unlinked();
+        Result::Ok(())
+    }
+
+    pub fn fsync_dir(inout self, inject_eio: bool) -> Result[Unit, StorageError] {
+        if !self.dir_dirty {
+            return Result::Ok(());
+        }
+        self.dir_dirty = false;
+        if inject_eio {
+            return Result::Err(StorageError::Eio);
+        }
+        let mut index: u64 = 0;
+        loop {
+            match self.directory.try_get(index) {
+                Option::Some(entry) => {
+                    self
+                        .directory
+                        .try_set(
+                            index,
+                            Dentry {
+                                name: entry.name,
+                                visible: entry.visible,
+                                durable: entry.visible,
+                            }
+                        );
+                },
+                Option::None => {
+                    break;
+                },
+            }
+            index = wrapping_add(index, 1);
+        }
+        self.collect_unlinked();
+        Result::Ok(())
+    }
+
+    pub fn read_byte(in self, fd: u64, offset: u64) -> Option[u8] {
+        let id = self.descriptor_inode(fd);
+        if id == ABSENT {
+            return Option::None;
+        }
+        match self.inodes.try_get(self.inode_slot(id)) {
+            Option::Some(inode) => {
+                if offset >= inode.visible_len {
+                    return Option::None;
+                }
+                let slot = self.page_slot(id, offset / PAGE_BYTES);
+                if slot == ABSENT {
+                    Option::Some(0)
+                } else {
+                    self
+                        .visible
+                        .try_get(wrapping_add(wrapping_mul(slot, PAGE_BYTES), offset % PAGE_BYTES))
+                }
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    // Each call applies a selectable subset of one page's sectors. Interleave
+    // writes with reads to model partially completed or reordered page I/O.
+    pub fn pwrite_page(inout self, fd: u64, page: u64, in data: Slice[u8], mask: u8, cut: PowerCut)
+        -> Result[Unit, StorageError] {
+        let id = self.descriptor_inode(fd);
+        let inode_slot = self.inode_slot(id);
+        let mut inode = match self.inodes.try_get(inode_slot) {
+            Option::Some(row) => row,
+            Option::None => {
+                return Result::Err(StorageError::Enoent);
+            },
+        };
+        if data.len() != PAGE_BYTES || page >= ABSENT / PAGE_BYTES {
+            return Result::Err(StorageError::InvalidPage);
+        }
+        if cut == PowerCut::PreApply {
+            self.power_cut();
+            return Result::Err(StorageError::PowerLost);
+        }
+        let (durable, selected, torn) = match cut {
+            PowerCut::MidApply(sectors, bytes) => {
+                if widen_u64(bytes) > PAGE_BYTES {
+                    return Result::Err(StorageError::InvalidPage);
+                }
+                (true, sectors, widen_u64(bytes))
+            },
+            PowerCut::PostApplyPreReturn => (true, mask, 0),
+            _ => (false, mask, 0),
+        };
+        if selected != 0 || torn != 0 {
+            let slot = match self.allocate_page(id, page) {
+                Option::Some(row) => row,
+                Option::None => {
+                    return Result::Err(StorageError::Enospc);
+                },
+            };
+            let start = wrapping_mul(slot, PAGE_BYTES);
+            let end = wrapping_mul(wrapping_add(page, 1), PAGE_BYTES);
+            if end > inode.visible_len {
+                inode.visible_len = end;
+            }
+            if durable {
+                match cut {
+                    PowerCut::PostApplyPreReturn => {
+                        apply_sectors(inout self.visible, start, in data, selected);
+                        self.persist_page(slot);
+                    },
+                    _ => {
+                        apply_sectors(inout self.durable, start, in data, selected);
+                        self.durable.try_copy_from(start, in data[0..torn]);
+                    },
+                }
+                if end > inode.durable_len {
+                    inode.durable_len = end;
+                }
+                self
+                    .pages
+                    .try_set(
+                        slot,
+                        Page {
+                            inode: id,
+                            index: page,
+                            state: CacheState::DirtyVolatile,
+                            on_disk: true
+                        }
+                    );
+            } else {
+                apply_sectors(inout self.visible, start, in data, selected);
+                match self.pages.try_get(slot) {
+                    Option::Some(row) => {
+                        self
+                            .pages
+                            .try_set(
+                                slot,
+                                Page {
+                                    inode: id,
+                                    index: page,
+                                    state: CacheState::DirtyVolatile,
+                                    on_disk: row.on_disk,
+                                }
+                            );
+                    },
+                    Option::None => {},
+                }
+            }
+            self.inodes.try_set(inode_slot, inode);
+        }
+        if durable {
+            self.power_cut();
+            Result::Err(StorageError::PowerLost)
+        } else {
+            Result::Ok(())
+        }
+    }
+
+    pub fn fsync(inout self, fd: u64, inject_eio: bool) -> Result[Unit, StorageError] {
+        let id = self.descriptor_inode(fd);
+        let inode_slot = self.inode_slot(id);
+        let mut inode = match self.inodes.try_get(inode_slot) {
+            Option::Some(row) => row,
+            Option::None => {
+                return Result::Err(StorageError::Enoent);
+            },
+        };
+        let mut dirty = false;
+        let mut index: u64 = 0;
+        loop {
+            let mut page = match self.pages.try_get(index) {
+                Option::Some(row) => row,
+                Option::None => {
+                    break;
+                },
+            };
+            if page.inode == id && page.state == CacheState::DirtyVolatile {
+                dirty = true;
+                if inject_eio {
+                    match self.policy {
+                        FsyncEioPolicy::KeepClean => {
+                            page.state = CacheState::PoisonedClean;
+                            self.pages.try_set(index, page);
+                        },
+                        FsyncEioPolicy::RevertClean => {
+                            self.restore_page(index, page);
+                        },
+                    }
+                } else {
+                    self.persist_page(index);
+                    page.state = CacheState::CleanDurable;
+                    page.on_disk = true;
+                    self.pages.try_set(index, page);
+                    let end = wrapping_mul(wrapping_add(page.index, 1), PAGE_BYTES);
+                    if end > inode.durable_len {
+                        inode.durable_len = end;
+                    }
+                }
+            }
+            index = wrapping_add(index, 1);
+        }
+        if dirty && inject_eio {
+            return Result::Err(StorageError::Eio);
+        }
+        self.inodes.try_set(inode_slot, inode);
+        Result::Ok(())
+    }
+
+    pub fn warm_restart(inout self) {
+        self.descriptors = ChunkSeq::new[Descriptor]();
+        self.collect_unlinked();
+    }
+
+    pub fn evict_clean_pages(inout self) {
+        let mut index: u64 = 0;
+        loop {
+            match self.pages.try_get(index) {
+                Option::Some(page) => {
+                    if page.inode != ABSENT && page.state == CacheState::PoisonedClean {
+                        self.restore_page(index, page);
+                    }
+                },
+                Option::None => {
+                    break;
+                },
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+
+    pub fn power_cut(inout self) {
+        self.descriptors = ChunkSeq::new[Descriptor]();
+        self.dir_dirty = false;
+        let mut index: u64 = 0;
+        loop {
+            match self.directory.try_get(index) {
+                Option::Some(entry) => {
+                    self
+                        .directory
+                        .try_set(
+                            index,
+                            Dentry {
+                                name: entry.name,
+                                visible: entry.durable,
+                                durable: entry.durable,
+                            }
+                        );
+                },
+                Option::None => {
+                    break;
+                },
+            }
+            index = wrapping_add(index, 1);
+        }
+        self.collect_unlinked();
+        index = 0;
+        loop {
+            match self.inodes.try_get(index) {
+                Option::Some(inode) => {
+                    if inode.id != ABSENT {
+                        self
+                            .inodes
+                            .try_set(
+                                index,
+                                Inode {
+                                    id: inode.id,
+                                    visible_len: inode.durable_len,
+                                    durable_len: inode.durable_len,
+                                }
+                            );
+                    }
+                },
+                Option::None => {
+                    break;
+                },
+            }
+            index = wrapping_add(index, 1);
+        }
+        index = 0;
+        loop {
+            match self.pages.try_get(index) {
+                Option::Some(page) => {
+                    if page.inode != ABSENT && page.state != CacheState::CleanDurable {
+                        self.restore_page(index, page);
+                    }
+                },
+                Option::None => {
+                    break;
+                },
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+
+    fn dentry(in self, name: u64) -> Dentry {
+        for entry in self.directory.as_slice() {
+            if entry.name == name {
+                return entry;
+            }
+        }
+        Dentry {
+            name: name,
+            visible: ABSENT,
+            durable: ABSENT
+        }
+    }
+
+    fn set_name(inout self, name: u64, inode: u64) {
+        let mut index: u64 = 0;
+        let mut free = ABSENT;
+        for entry in self.directory.as_slice() {
+            if entry.name == name {
+                break;
+            }
+            if entry.visible == ABSENT && entry.durable == ABSENT {
+                free = index;
+            }
+            index = wrapping_add(index, 1);
+        }
+        let current = self.dentry(name);
+        let entry = Dentry {
+            name: name,
+            visible: inode,
+            durable: current.durable
+        };
+        if index < self.directory.len() {
+            self.directory.try_set(index, entry);
+        } else if free != ABSENT {
+            self.directory.try_set(free, entry);
+        } else {
+            self.directory.push(entry);
+        }
+        self.dir_dirty = true;
+    }
+
+    fn open_inode(inout self, id: u64) -> Result[u64, StorageError] {
+        if id == ABSENT {
+            return Result::Err(StorageError::Enoent);
+        }
+        if self.next_fd == ABSENT {
+            return Result::Err(StorageError::Enospc);
+        }
+        let fd = self.next_fd;
+        self.next_fd = wrapping_add(fd, 1);
+        let desc = Descriptor {
+            id: fd,
+            inode: id
+        };
+        let mut index: u64 = 0;
+        for old in self.descriptors.as_slice() {
+            if old.inode == ABSENT {
+                break;
+            }
+            index = wrapping_add(index, 1);
+        }
+        if index == self.descriptors.len() {
+            self.descriptors.push(desc);
+        } else {
+            self.descriptors.try_set(index, desc);
+        }
+        Result::Ok(fd)
+    }
+
+    fn descriptor_inode(in self, fd: u64) -> u64 {
+        for desc in self.descriptors.as_slice() {
+            if desc.id == fd {
+                return desc.inode;
+            }
+        }
+        ABSENT
+    }
+
+    fn inode_slot(in self, id: u64) -> u64 {
+        if id == ABSENT {
+            return ABSENT;
+        }
+        let mut index: u64 = 0;
+        for inode in self.inodes.as_slice() {
+            if inode.id == id {
+                return index;
+            }
+            index = wrapping_add(index, 1);
+        }
+        ABSENT
+    }
+
+    fn referenced(in self, id: u64) -> bool {
+        for entry in self.directory.as_slice() {
+            if entry.visible == id || entry.durable == id {
+                return true;
+            }
+        }
+        for desc in self.descriptors.as_slice() {
+            if desc.inode == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_unlinked(inout self) {
+        let mut index: u64 = 0;
+        loop {
+            let inode = match self.inodes.try_get(index) {
+                Option::Some(row) => row,
+                Option::None => {
+                    break;
+                },
+            };
+            if inode.id != ABSENT && !self.referenced(inode.id) {
+                self
+                    .inodes
+                    .try_set(
+                        index,
+                        Inode {
+                            id: ABSENT,
+                            visible_len: 0,
+                            durable_len: 0
+                        }
+                    );
+                let mut page_slot: u64 = 0;
+                loop {
+                    match self.pages.try_get(page_slot) {
+                        Option::Some(page) => {
+                            if page.inode == inode.id {
+                                self.pages.try_set(page_slot, empty_page());
+                            }
+                        },
+                        Option::None => {
+                            break;
+                        },
+                    }
+                    page_slot = wrapping_add(page_slot, 1);
+                }
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+
+    fn page_slot(in self, id: u64, page: u64) -> u64 {
+        let mut index: u64 = 0;
+        for row in self.pages.as_slice() {
+            if row.inode == id && row.index == page {
+                return index;
+            }
+            index = wrapping_add(index, 1);
+        }
+        ABSENT
+    }
+
+    fn allocate_page(inout self, id: u64, page: u64) -> Option[u64] {
+        let mut index: u64 = 0;
+        let mut free = ABSENT;
+        for row in self.pages.as_slice() {
+            if row.inode == id && row.index == page {
+                return Option::Some(index);
+            }
+            if row.inode == ABSENT {
+                free = index;
+            }
+            index = wrapping_add(index, 1);
+        }
+        let fresh = Page {
+            inode: id,
+            index: page,
+            state: CacheState::CleanDurable,
+            on_disk: false
+        };
+        if free != ABSENT {
+            self.pages.try_set(free, fresh);
+            let start = wrapping_mul(free, PAGE_BYTES);
+            let end = wrapping_add(start, PAGE_BYTES);
+            let mut offset = start;
+            loop {
+                if offset == end {
+                    break;
+                }
+                self.visible.try_set(offset, 0);
+                self.durable.try_set(offset, 0);
+                offset = wrapping_add(offset, 1);
+            }
+            return Option::Some(free);
+        }
+        if index >= self.max_pages || index >= ABSENT / PAGE_BYTES {
+            return Option::None;
+        }
+        let end = wrapping_mul(wrapping_add(index, 1), PAGE_BYTES);
+        self.visible.resize(end, 0);
+        self.durable.resize(end, 0);
+        self.pages.push(fresh);
+        Option::Some(index)
+    }
+
+    fn persist_page(inout self, slot: u64) {
+        let start = wrapping_mul(slot, PAGE_BYTES);
+        let end = wrapping_add(start, PAGE_BYTES);
+        self.durable.try_copy_from(start, in self.visible[start..end]);
+    }
+
+    fn restore_page(inout self, slot: u64, page: Page) {
+        if page.on_disk {
+            let start = wrapping_mul(slot, PAGE_BYTES);
+            let end = wrapping_add(start, PAGE_BYTES);
+            self.visible.try_copy_from(start, in self.durable[start..end]);
+            self
+                .pages
+                .try_set(
+                    slot,
+                    Page {
+                        inode: page.inode,
+                        index: page.index,
+                        state: CacheState::CleanDurable,
+                        on_disk: true,
+                    }
+                );
+        } else {
+            self.pages.try_set(slot, empty_page());
+        }
+    }
+}
+
+fn empty_page() -> Page {
+    Page {
+        inode: ABSENT,
+        index: 0,
+        state: CacheState::CleanDurable,
+        on_disk: false
+    }
+}
+
+fn apply_sectors(inout target: ChunkSeq[u8], start: u64, in data: Slice[u8], mask: u8) {
+    let mut sector: u64 = 0;
+    loop {
+        if sector == SECTORS_PER_PAGE {
+            break;
+        }
+        if (mask & wrapping_shl_u8(1, wrapping_u32(sector))) != 0 {
+            let offset = wrapping_mul(sector, SECTOR_BYTES);
+            target
+                .try_copy_from(
+                    wrapping_add(start, offset),
+                    in data[offset..wrapping_add(offset, SECTOR_BYTES)]
+                );
+        }
+        sector = wrapping_add(sector, 1);
+    }
+}
+
+// The harness owns parked writes and may interleave reads between advances.
+// At the deadline, a fault-free advance applies every remaining sector.
+pub struct ParkedWrite {
+    fd: u64,
+    page: u64,
+    data: ChunkSeq[u8],
+    remaining: u8,
+    deadline_ns: u64,
+    terminal_error: Option[StorageError],
+}
+
+pub copy enum WriteProgress {
+    WriteParked,
+    WriteComplete
+}
+
+pub fn park_write(in fs: NightmareFs, fd: u64, page: u64, in data: Slice[u8], deadline_ns: u64)
+    -> Result[ParkedWrite, StorageError] {
+    if fs.descriptor_inode(fd) == ABSENT {
+        return Result::Err(StorageError::Enoent);
+    }
+    if data.len() != PAGE_BYTES || page >= ABSENT / PAGE_BYTES {
+        return Result::Err(StorageError::InvalidPage);
+    }
+    let mut snapshot = ChunkSeq::new[u8]();
+    snapshot.resize(PAGE_BYTES, 0);
+    snapshot.try_copy_from(0, in data);
+    Result::Ok(
+        ParkedWrite {
+            fd: fd,
+            page: page,
+            data: snapshot,
+            remaining: ALL_SECTORS,
+            deadline_ns: deadline_ns,
+            terminal_error: Option::None
+        }
+    )
+}
+
+pub fn advance_write(
+    inout fs: NightmareFs,
+    inout pending: ParkedWrite,
+    now_ns: u64,
+    sectors: u8,
+    cut: PowerCut
+) -> Result[WriteProgress, StorageError] {
+    match pending.terminal_error {
+        Option::Some(error) => {
+            return Result::Err(error);
+        },
+        Option::None => {},
+    }
+    if pending.remaining == 0 {
+        return Result::Ok(WriteProgress::WriteComplete);
+    }
+    let selected = if now_ns >= pending.deadline_ns {
+        pending.remaining
+    } else {
+        sectors & pending.remaining
+    };
+    if selected == 0 && cut == PowerCut::NoCut {
+        return Result::Ok(WriteProgress::WriteParked);
+    }
+    match fs.pwrite_page(pending.fd, pending.page, in pending.data.as_slice(), selected, cut) {
+        Result::Ok(_) => {
+            pending.remaining = pending.remaining ^ selected;
+            if pending.remaining == 0 {
+                Result::Ok(WriteProgress::WriteComplete)
+            } else {
+                Result::Ok(WriteProgress::WriteParked)
+            }
+        },
+        Result::Err(error) => {
+            if error == StorageError::PowerLost || error == StorageError::Enoent {
+                pending.terminal_error = Option::Some(error);
+            }
+            Result::Err(error)
+        },
+    }
+}
+
+// The raw descriptor API deliberately permits an unsafe retry for modeling
+// existing software. The fenced API hides descriptors and consumes each lease
+// on transition, so a failed sync cannot be retried with the same lease.
+pub linear struct WritableInode {
+    fd: u64
+}
+pub linear struct DirtyInodeLease {
+    fd: u64
+}
+pub linear struct SyncedInodeLease {
+    fd: u64
+}
+pub linear struct PoisonedInodeToken {
+    fd: u64
+}
+pub linear struct RecoveryEpoch {
+    inode: u64
+}
+
+pub fn open_fenced(inout fs: NightmareFs, name: u64) -> Result[WritableInode, StorageError] {
+    match fs.create_or_open(name) {
+        Result::Ok(fd) => Result::Ok(
+            WritableInode {
+                fd: fd
+            }
+        ),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn write_fenced(
+    inout fs: NightmareFs,
+    sink file: WritableInode,
+    page: u64,
+    in data: Slice[u8],
+    cut: PowerCut
+) -> Result[DirtyInodeLease, StorageError] {
+    let WritableInode {
+        fd: fd
+    } = file;
+    match fs.pwrite_page(fd, page, in data, ALL_SECTORS, cut) {
+        Result::Ok(_) => Result::Ok(
+            DirtyInodeLease {
+                fd: fd
+            }
+        ),
+        Result::Err(error) => {
+            fs.close(fd);
+            Result::Err(error)
+        },
+    }
+}
+
+pub fn sync_fenced(inout fs: NightmareFs, sink file: DirtyInodeLease, inject_eio: bool)
+    -> Result[SyncedInodeLease, PoisonedInodeToken] {
+    let DirtyInodeLease {
+        fd: fd
+    } = file;
+    match fs.fsync(fd, inject_eio) {
+        Result::Ok(_) => Result::Ok(
+            SyncedInodeLease {
+                fd: fd
+            }
+        ),
+        Result::Err(_) => Result::Err(
+            PoisonedInodeToken {
+                fd: fd
+            }
+        ),
+    }
+}
+
+pub fn close_fenced(inout fs: NightmareFs, sink file: WritableInode) -> bool {
+    let WritableInode {
+        fd: fd
+    } = file;
+    fs.close(fd)
+}
+
+pub fn retire_synced(inout fs: NightmareFs, sink file: SyncedInodeLease) -> bool {
+    let SyncedInodeLease {
+        fd: fd
+    } = file;
+    fs.close(fd)
+}
+
+pub fn quarantine(inout fs: NightmareFs, sink token: PoisonedInodeToken) -> RecoveryEpoch {
+    let PoisonedInodeToken {
+        fd: fd
+    } = token;
+    let inode = fs.descriptor_inode(fd);
+    if inode != ABSENT {
+        fs.close(fd);
+        match fs.inodes.try_get(fs.inode_slot(inode)) {
+            Option::Some(row) => {
+                fs
+                    .inodes
+                    .try_set(
+                        fs.inode_slot(inode),
+                        Inode {
+                            id: inode,
+                            visible_len: row.durable_len,
+                            durable_len: row.durable_len,
+                        }
+                    );
+            },
+            Option::None => {},
+        }
+        let mut index: u64 = 0;
+        loop {
+            match fs.pages.try_get(index) {
+                Option::Some(page) => {
+                    if page.inode == inode {
+                        fs.restore_page(index, page);
+                    }
+                },
+                Option::None => {
+                    break;
+                },
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+    RecoveryEpoch {
+        inode: inode
+    }
+}
+
+pub fn abandon_recovery(sink epoch: RecoveryEpoch) {
+    let RecoveryEpoch {
+        inode: _
+    } = epoch;
+}
+
+pub fn reopen_after_recovery(inout fs: NightmareFs, sink epoch: RecoveryEpoch)
+    -> Result[WritableInode, StorageError] {
+    let RecoveryEpoch {
+        inode: inode
+    } = epoch;
+    if fs.inode_slot(inode) == ABSENT {
+        return Result::Err(StorageError::Enoent);
+    }
+    match fs.open_inode(inode) {
+        Result::Ok(fd) => Result::Ok(
+            WritableInode {
+                fd: fd
+            }
+        ),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+test {
+    fn page_filled(value: u8) -> ChunkSeq[u8] {
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(PAGE_BYTES, value);
+        data
+    }
+
+    fn fd_of(opened: Result[u64, StorageError]) -> u64 {
+        match opened {
+            Result::Ok(fd) => fd,
+            Result::Err(_) => 0,
+        }
+    }
+
+    // A failed sync clears the dirty bit. A warm process sees the new meta
+    // page, and a retry reports success. Later eviction restores old bytes.
+    fn test_fsyncgate_after_warm_restart_and_eviction() -> bool {
+        let mut fs = new(4, 2, FsyncEioPolicy::KeepClean);
+        let name: u64 = 10;
+        let fd = fd_of(fs.create_or_open(name));
+        let old = page_filled(3);
+        let new = page_filled(9);
+        let created = fs.fsync_dir(false) == Result::Ok(())
+            && fs.pwrite_page(fd, 0, in old.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+                == Result::Ok(())
+            && fs.fsync(fd, false) == Result::Ok(());
+        if !created {
+            return false;
+        }
+        let wrote = fs.pwrite_page(fd, 0, in new.as_slice(), ALL_SECTORS, PowerCut::NoCut);
+        if wrote != Result::Ok(()) || fs.fsync(fd, true) != Result::Err(StorageError::Eio) {
+            return false;
+        }
+        fs.warm_restart();
+        let reopen = fd_of(fs.open(name));
+        let false_success = fs.read_byte(fd, 0) == Option::None
+            && fs.read_byte(reopen, 0) == Option::Some(9)
+            && fs.fsync(reopen, false) == Result::Ok(());
+        fs.evict_clean_pages();
+        false_success && fs.read_byte(reopen, 0) == Option::Some(3)
+    }
+
+    // @case before(0, 5, 5, 5)
+    // @case torn(1, 8, 5, 8)
+    // @case after(2, 5, 5, 8)
+    fn test_correlated_cut_restores_selected_durable_bytes(
+        phase: u64,
+        first: u8,
+        second: u8,
+        sector: u8
+    ) -> bool {
+        let mut fs = new(2, 1, FsyncEioPolicy::KeepClean);
+        let fd = fd_of(fs.create_or_open(10));
+        if fs.fsync_dir(false) != Result::Ok(()) {
+            return false;
+        }
+        let old = page_filled(5);
+        let new = page_filled(8);
+        if fs.pwrite_page(fd, 0, in old.as_slice(), ALL_SECTORS, PowerCut::NoCut) != Result::Ok(())
+            || fs.fsync(fd, false) != Result::Ok(()) {
+            return false;
+        }
+        let cut = if phase == 0 {
+            PowerCut::PreApply
+        } else if phase == 1 {
+            PowerCut::MidApply(2, 1)
+        } else {
+            PowerCut::PostApplyPreReturn
+        };
+        if fs.pwrite_page(fd, 0, in new.as_slice(), 2, cut)
+            != Result::Err(StorageError::PowerLost) {
+            return false;
+        }
+        let recovered = fd_of(fs.open(10));
+        fs.read_byte(fd, 0) == Option::None
+            && fs.read_byte(recovered, 0) == Option::Some(first)
+            && fs.read_byte(recovered, 1) == Option::Some(second)
+            && fs.read_byte(recovered, SECTOR_BYTES) == Option::Some(sector)
+    }
+
+    fn test_aliasing_and_unsynced_rename() -> bool {
+        let mut fs = new(1, 1, FsyncEioPolicy::KeepClean);
+        let fd = fd_of(fs.create_or_open(10));
+        let bytes = page_filled(1);
+        if fs.pwrite_page(fd, 0, in bytes.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+            != Result::Ok(())
+            || fs.fsync(fd, false) != Result::Ok(())
+            || fs.fsync_dir(false) != Result::Ok(()) {
+            return false;
+        }
+        if fs.hard_link(10, 11) != Result::Ok(()) || fs.rename(10, 11) != Result::Ok(()) {
+            return false;
+        }
+        let alias = fd_of(fs.open(11));
+        if fd_of(fs.open(10)) == 0
+            || fs.read_byte(alias, 0) != Option::Some(1)
+            || fs.rename(10, 12) != Result::Ok(()) {
+            return false;
+        }
+        fs.power_cut();
+        let restored = fd_of(fs.open(10));
+        fs.read_byte(restored, 0) == Option::Some(1)
+            && fs.open(11) == Result::Err(StorageError::Enoent)
+            && fs.open(12) == Result::Err(StorageError::Enoent)
+    }
+
+    fn test_unlink_keeps_open_inode_and_releases_quotas() -> bool {
+        let mut fs = new(1, 1, FsyncEioPolicy::KeepClean);
+        let fd = fd_of(fs.create_or_open(10));
+        let bytes = page_filled(1);
+        if fs.fsync_dir(false) != Result::Ok(())
+            || fs.pwrite_page(fd, 0, in bytes.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+                != Result::Ok(())
+            || fs.pwrite_page(fd, 1, in bytes.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+                != Result::Err(StorageError::Enospc)
+            || fs.unlink(10) != Result::Ok(())
+            || fs.fsync_dir(false) != Result::Ok(())
+            || fs.read_byte(fd, 0) != Option::Some(1)
+            || fs.create_or_open(11) != Result::Err(StorageError::Enospc) {
+            return false;
+        }
+        if !fs.close(fd) {
+            return false;
+        }
+        let next = fd_of(fs.create_or_open(11));
+        fs.pwrite_page(next, 0, in bytes.as_slice(), 2, PowerCut::NoCut) == Result::Ok(())
+            && fs.read_byte(next, 0) == Option::Some(0)
+            && fs.read_byte(next, SECTOR_BYTES) == Option::Some(1)
+    }
+
+    fn test_parked_write_is_patchwork_before_deadline() -> bool {
+        let mut fs = new(1, 1, FsyncEioPolicy::KeepClean);
+        let fd = fd_of(fs.create_or_open(10));
+        let old = page_filled(1);
+        let new = page_filled(9);
+        if fs.pwrite_page(fd, 0, in old.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+            != Result::Ok(()) {
+            return false;
+        }
+        let mut ticket = match park_write(in fs, fd, 0, in new.as_slice(), 100) {
+            Result::Ok(write) => write,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        if advance_write(inout fs, inout ticket, 45, 2, PowerCut::NoCut)
+            != Result::Ok(WriteProgress::WriteParked) {
+            return false;
+        }
+        fs.read_byte(fd, 0) == Option::Some(1)
+            && fs.read_byte(fd, SECTOR_BYTES) == Option::Some(9)
+            && advance_write(inout fs, inout ticket, 100, 0, PowerCut::NoCut)
+                == Result::Ok(WriteProgress::WriteComplete)
+            && fs.read_byte(fd, 0) == Option::Some(9)
+    }
+
+    fn test_poisoned_lease_goes_through_quarantine() -> bool {
+        let mut fs = new(1, 1, FsyncEioPolicy::KeepClean);
+        let bytes = page_filled(1);
+        let file = match open_fenced(inout fs, 10) {
+            Result::Ok(lease) => lease,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let dirty = match write_fenced(
+            inout fs,
+            sink file,
+            0,
+            in bytes.as_slice(),
+            PowerCut::NoCut
+        ) {
+            Result::Ok(lease) => lease,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        match sync_fenced(inout fs, sink dirty, true) {
+            Result::Ok(clean) => {
+                retire_synced(inout fs, sink clean);
+                false
+            },
+            Result::Err(poison) => {
+                let epoch = quarantine(inout fs, sink poison);
+                match reopen_after_recovery(inout fs, sink epoch) {
+                    Result::Ok(recovered) => {
+                        close_fenced(inout fs, sink recovered);
+                        let fd = fd_of(fs.open(10));
+                        fs.read_byte(fd, 0) == Option::None
+                    },
+                    Result::Err(_) => false,
+                }
+            },
+        }
+    }
+}

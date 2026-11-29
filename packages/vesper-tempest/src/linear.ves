@@ -1,0 +1,282 @@
+pub const DEFAULT_WGL_STEP_BUDGET: u64 = 250000;
+pub const MAX_WGL_INLINE_OPS: u64 = 128;
+
+pub copy enum Completion[R] {
+    Ok(u64, R),
+    Rejected(u64),
+    Open,
+}
+
+pub copy struct Operation[O, R] {
+    pub invoke_ns: u64,
+    pub op: O,
+    pub completion: Completion[R],
+}
+
+pub copy enum LinearVerdict {
+    Linearizable,
+    NotLinearizable(u64),
+    UnknownBudget,
+    TooManyOperations,
+    InvalidInterval(u64),
+}
+
+// A completed response at t precedes invocations after t. Tied timestamps
+// leave the operations concurrent. Open operations may be included or omitted.
+pub fn check[S: mod copy + Eq, O: mod copy, R: mod copy + Eq](
+    in ops: Slice[Operation[O, R]],
+    initial: S,
+    apply: fn(S, O) -> (S, R),
+    budget: u64,
+) -> LinearVerdict {
+    if ops.len() > MAX_WGL_INLINE_OPS {
+        return LinearVerdict::TooManyOperations;
+    }
+    let mut required: u128 = 0;
+    let mut ignored: u128 = 0;
+    let mut index: u64 = 0;
+    for operation in ops {
+        match operation.completion {
+            Completion::Ok(end, _) => {
+                if end < operation.invoke_ns {
+                    return LinearVerdict::InvalidInterval(index);
+                }
+                required = required | bit(index);
+            },
+            Completion::Rejected(end) => {
+                if end < operation.invoke_ns {
+                    return LinearVerdict::InvalidInterval(index);
+                }
+                ignored = ignored | bit(index);
+            },
+            Completion::Open => {},
+        }
+        index = wrapping_add(index, 1);
+    }
+    let mut search: Search[S] = Search {
+        failed: ChunkSeq::new[Memo[S]](),
+        required: required,
+        budget: budget,
+        deepest: 0,
+    };
+    match search.visit(in ops, apply, initial, ignored, 0) {
+        Decision::Found => LinearVerdict::Linearizable,
+        Decision::DeadEnd => LinearVerdict::NotLinearizable(search.deepest),
+        Decision::Budget => LinearVerdict::UnknownBudget,
+    }
+}
+
+fn bit(index: u64) -> u128 {
+    wrapping_shl_u128(widen_u128(1), wrapping_u32(index))
+}
+
+copy enum Decision {
+    Found,
+    DeadEnd,
+    Budget
+}
+
+copy struct Memo[S] {
+    mask: u128,
+    state: S
+}
+
+struct Search[S] {
+    failed: ChunkSeq[Memo[S]],
+    required: u128,
+    budget: u64,
+    deepest: u64,
+}
+
+impl [S: mod copy + Eq] Search[S] {
+    fn visit[O: mod copy, R: mod copy + Eq](
+        inout self,
+        in ops: Slice[Operation[O, R]],
+        apply: fn(S, O) -> (S, R),
+        state: S,
+        done: u128,
+        committed: u64,
+    ) -> Decision {
+        if done & self.required == self.required {
+            return Decision::Found;
+        }
+        if committed > self.deepest {
+            self.deepest = committed;
+        }
+        for entry in self.failed.as_slice() {
+            if entry.mask == done && entry.state.eq(state) {
+                return Decision::DeadEnd;
+            }
+        }
+        if self.budget == 0 {
+            return Decision::Budget;
+        }
+        self.budget = wrapping_sub(self.budget, 1);
+
+        let mut earliest: u64 = 18446744073709551615;
+        let mut index: u64 = 0;
+        for operation in ops {
+            if done & bit(index) == 0 {
+                match operation.completion {
+                    Completion::Ok(end, _) => {
+                        if end < earliest {
+                            earliest = end;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            index = wrapping_add(index, 1);
+        }
+        index = 0;
+        for operation in ops {
+            let mask = bit(index);
+            if done & mask == 0 && operation.invoke_ns <= earliest {
+                let (next, actual) = apply(state, operation.op);
+                let (matches, count) = match operation.completion {
+                    Completion::Ok(_, expected) => (
+                        actual.eq(expected),
+                        wrapping_add(committed, 1)
+                    ),
+                    _ => (true, committed),
+                };
+                if matches {
+                    match self.visit(in ops, apply, next, done | mask, count) {
+                        Decision::DeadEnd => {},
+                        other => {
+                            return other;
+                        },
+                    }
+                }
+            }
+            index = wrapping_add(index, 1);
+        }
+        self
+            .failed
+            .push(
+                Memo {
+                    mask: done,
+                    state: state
+                }
+            );
+        Decision::DeadEnd
+    }
+}
+
+test {
+    fn test_open_write_can_explain_a_read() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 0,
+                    op: 5,
+                    completion: Completion::Open
+                }
+            );
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 1,
+                    op: 0,
+                    completion: Completion::Ok(2, 5)
+                }
+            );
+        let apply = | state: u64,
+        op: u64 | -> (u64, u64) {
+            if op == 0 {
+                (state, state)
+            } else {
+                (op, 0)
+            }
+        };
+        match check(in ops.as_slice(), 0, apply, 100) {
+            LinearVerdict::Linearizable => true,
+            _ => false,
+        }
+    }
+
+    fn test_definite_fail_never_changes_state() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 0,
+                    op: 5,
+                    completion: Completion::Rejected(1)
+                }
+            );
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 2,
+                    op: 0,
+                    completion: Completion::Ok(3, 5)
+                }
+            );
+        let apply = | state: u64,
+        op: u64 | -> (u64, u64) {
+            if op == 0 {
+                (state, state)
+            } else {
+                (op, 0)
+            }
+        };
+        match check(in ops.as_slice(), 0, apply, 100) {
+            LinearVerdict::NotLinearizable(0) => true,
+            _ => false,
+        }
+    }
+
+    fn test_real_time_cannot_be_reversed() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 0,
+                    op: 0,
+                    completion: Completion::Ok(1, 5)
+                }
+            );
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 2,
+                    op: 5,
+                    completion: Completion::Ok(3, 0)
+                }
+            );
+        let apply = | state: u64,
+        op: u64 | -> (u64, u64) {
+            if op == 0 {
+                (state, state)
+            } else {
+                (op, 0)
+            }
+        };
+        match check(in ops.as_slice(), 0, apply, 100) {
+            LinearVerdict::NotLinearizable(0) => true,
+            _ => false,
+        }
+    }
+
+    fn test_wgl_budget_is_unknown() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops
+            .push(
+                Operation {
+                    invoke_ns: 0,
+                    op: 5,
+                    completion: Completion::Ok(1, 0)
+                }
+            );
+        let apply = | ignored: u64,
+        op: u64 | -> (u64, u64) {
+            (op, 0)
+        };
+        match check(in ops.as_slice(), 0, apply, 0) {
+            LinearVerdict::UnknownBudget => true,
+            _ => false,
+        }
+    }
+}

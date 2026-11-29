@@ -1146,3 +1146,31 @@ In continuous integration, `aspect ci flip-gate --` and per-crate `flip-gate.jso
     pub fn evaluate_paired_benchmark_gate(
         spec: &BenchGateSpec, samples: &[PairedEpochSample],
     ) -> Result<i64, BenchGateFailure>;
+
+# 25 Check distributed protocols with Tempest
+
+Tempest explores bounded protocol models and checks client histories. Its Vesper package also includes Nightmare Mode for testing storage behavior under faults.
+
+## 25.1 Choose a check
+
+Use state exploration when you can supply transitions and invariants. Use a history checker when you can record client operations. The history checker needs a sequential specification or append-only transactions with unique values per key.
+
+## 25.2 Explore canonical states and classify errors
+
+A model can supply a canonicalization function for interchangeable replicas. It must preserve transitions, predicates, and fairness classes. Record a timeout as indeterminate when an operation might still commit.
+
+## 25.3 Exercise partition and recovery schedules
+
+The manuscript illustrates a Chorus and Quarry workload that combines network partitions, torn writes, and a final recovery phase. The native nemesis module produces deterministic virtual-time fault plans for a harness to apply.
+
+## 25.4 Read the proof assumptions
+
+The illustrative Lean listing relates safety to symmetry-invariant predicates and cycles to strictly increasing ranks. A complete quotient proof also needs reachability and transition correspondence.
+
+## 25.5 Run the Vesper checkers
+
+Import the explorer, history, linearizability, transaction, or nemesis module from `@vesper-test/tempest`. From the repository root, run `vesper test packages/vesper-tempest` to exercise the native package.
+
+## 25.6 Reproduce storage failures in Nightmare Mode
+
+The in-memory model separates visible bytes, durable bytes, and directory durability. Inject a failed sync, restart with a warm cache, and evict the poisoned page to observe a false-success retry. The model also supports parked writes, torn sectors, correlated power cuts, and inode and page quotas.

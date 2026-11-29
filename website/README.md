@@ -57,6 +57,6 @@ GitHub Pages provisions the TLS certificate; HTTPS is enforced for the configure
 
 ## Language manuscript
 
-The Specification and Read the design links open `/vesper-specification.pdf`. This is the complete, searchable Typst manuscript spanning Parts I–VIII (Chapters 1–42 and Appendices A and B), with linked contents, PDF bookmarks, and internal cross-references. Editable sources and provenance are in `docs/manuscript/`.
+The Specification and Read the design links open `/vesper-specification.pdf`. This is the complete, searchable Typst manuscript spanning Parts I–VIII (Chapters 1–43 and Appendices A and B), with linked contents, PDF bookmarks, and internal cross-references. Editable sources and provenance are in `docs/manuscript/`.
 
 GitHub Pages CI rebuilds the PDF with Typst 0.15.1 and the bundled fonts. Local builds use the checked-in PDF. The site build generates `/docs/reference.html` from the same source using `docs/manuscript/web.typ`. It validates the manuscript links, listings, and inference rules. See `docs/manuscript/README.md` for PDF verification.

@@ -6,6 +6,12 @@ The checked-in PDF was regenerated from the under-review manuscript using Typst 
 
 These are publication checks, not an audit of language rules, examples, proofs, implementations, security claims, or the completeness of spill-page detection.
 
+## Tempest insertion: 28 November 2026
+
+Chapter 25 adds Tempest to Part IV, including the Nightmare Mode storage model in Section 25.6. The original code listings and anchors remain in place. Typst 0.15.1 produced a 265-page PDF with 43 chapters, 329 bookmarks, 670 links, and 182 preserved code blocks. The verifier reported no layout errors. The HTML reference and all 45 guide pages also generated successfully with existing guide URLs and PDF destinations preserved.
+
+The Tempest package suite passed 29 tests on the Vesper evaluator. A separate consumer package ran the Section 25.5 example, and the compiler rejected a second sync using the same consumed dirty lease with `E0303`.
+
 ## Editorial revision: 16 November 2026
 
 The revision clarifies the audience and reading paths, shortens part and chapter summaries, and revises selected dense body explanations. It distinguishes proposed contracts and performance targets from implementation evidence and model proofs. The continuation-fission comparison now states its assumptions and proposal status. These edits do not resolve the open technical findings in `REVIEW-STATUS.md`.
