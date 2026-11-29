@@ -800,8 +800,26 @@ fn set_insert(inout set: ChunkSeq[u32], value: u32) -> bool {
     true
 }
 
+// A predecessor entry is two wire words, with the source in the upper
+// half of the packed comparison key.
+const PHI_PAIR_WORDS: u64 = 2;
+const PHI_TOKEN_RADIX: u64 = 4294967296;
+const PHI_UNMATCHED: u64 = 18446744073709551615;
+
+fn phi_edge(source: u64, token: u64) -> u64 {
+    wrapping_add(wrapping_mul(source, PHI_TOKEN_RADIX), token)
+}
+
+fn phi_at(in program: Program, block: Blk, index: u64) -> u64 {
+    let at = add(w(block.in_start), wrapping_mul(index, PHI_PAIR_WORDS));
+    phi_edge(program.op(at), program.op(inc(at)))
+}
+
 pub fn evidence(in program: Program, inout diags: Diags) {
     let mut successors: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut outgoing: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..program.fns.len() {
         let func = match program.fns.try_get(fi) {
             Option::Some(func) => func,
@@ -819,10 +837,10 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                     block_count: 0
                 },
         };
-        let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        // incoming edges per block: (source << 32 | token), sorted later
-        let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut edge_block: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        defs.clear();
+        outgoing.clear();
+        matched.clear();
+        matched.resize(w(func.block_count), 0);
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
             if !set_insert(inout defs, block.entry) {
@@ -869,49 +887,88 @@ pub fn evidence(in program: Program, inout diags: Diags) {
             if current != block.out_tok {
                 e0411(inout diags, "block returns stale state evidence", 0, 0);
             }
+            outgoing.push(current);
             targets(in program, block, inout successors);
             for k in 0..successors.len() {
-                let target = u32_at(in successors, k);
-                if w(target) < w(func.block_count) {
-                    edge_block.push(target);
-                    edges.push(wrapping_add(wrapping_mul(bi, 4294967296), w(current)));
+                let target = w(u32_at(in successors, k));
+                if target < w(func.block_count) {
+                    let cursor = u64_at(in matched, target);
+                    let successor = program.block(add(w(func.block_start), target));
+                    let next = if cursor < w(successor.in_count)
+                        && phi_at(in program, successor, cursor) == phi_edge(bi, w(current))
+                    {
+                        inc(cursor)
+                    } else {
+                        PHI_UNMATCHED
+                    };
+                    let ok = matched.try_set(target, next);
                 } else {
                     e0411(inout diags, "control-flow edge targets a missing block", 0, 0);
                 }
             }
         }
-        let mut actual: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut expect: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
-            actual.clear();
-            expect.clear();
-            for k in 0..w(block.in_count) {
-                let pair_at = add(w(block.in_start), wrapping_mul(k, 2));
-                sorted_insert(
-                    inout actual,
-                    wrapping_add(
-                        wrapping_mul(program.op(pair_at), 4294967296),
-                        program.op(inc(pair_at))
-                    )
+            if u64_at(in matched, bi) != w(block.in_count) {
+                check_unordered_phis(
+                    in program,
+                    func,
+                    in matched,
+                    in outgoing,
+                    inout successors,
+                    inout diags
                 );
+                break;
             }
-            for k in 0..edges.len() {
-                if w(u32_at(in edge_block, k)) == bi {
-                    sorted_insert(inout expect, u64_at(in edges, k));
+        }
+    }
+}
+
+// Token threading emits predecessors in source order. Other producers may
+// reorder them, so compare the complete multiset for unmatched blocks.
+fn check_unordered_phis(
+    in program: Program,
+    func: FnRow,
+    in matched: ChunkSeq[u64],
+    in outgoing: ChunkSeq[u32],
+    inout successors: ChunkSeq[u32],
+    inout diags: Diags
+) {
+    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut edge_blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for source in 0..w(func.block_count) {
+        let block = program.block(add(w(func.block_start), source));
+        let edge = phi_edge(source, w(u32_at(in outgoing, source)));
+        targets(in program, block, inout successors);
+        for k in 0..successors.len() {
+            edge_blocks.push(u32_at(in successors, k));
+            edges.push(edge);
+        }
+    }
+    let mut actual: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for bi in 0..w(func.block_count) {
+        let block = program.block(add(w(func.block_start), bi));
+        if u64_at(in matched, bi) == w(block.in_count) {
+            continue;
+        }
+        actual.clear();
+        for k in 0..w(block.in_count) {
+            sorted_insert(inout actual, phi_at(in program, block, k));
+        }
+        let mut seen: u64 = 0;
+        let mut same = true;
+        // `edges` is already sorted by source and each source has one token.
+        for k in 0..edges.len() {
+            if w(u32_at(in edge_blocks, k)) == bi {
+                if seen >= actual.len() || u64_at(in actual, seen) != u64_at(in edges, k) {
+                    same = false;
+                    break;
                 }
+                seen = inc(seen);
             }
-            let mut same = actual.len() == expect.len();
-            if same {
-                for k in 0..actual.len() {
-                    if u64_at(in actual, k) != u64_at(in expect, k) {
-                        same = false;
-                    }
-                }
-            }
-            if !same {
-                e0411(inout diags, "state-token phi does not match predecessor evidence", 0, 0);
-            }
+        }
+        if !same || seen != actual.len() {
+            e0411(inout diags, "state-token phi does not match predecessor evidence", 0, 0);
         }
     }
 }
