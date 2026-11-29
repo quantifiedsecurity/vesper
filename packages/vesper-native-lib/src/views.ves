@@ -2,7 +2,7 @@
 // graph reads once at entry, and the sequence fields of its `in` struct
 // parameters, as the request words `NativeCodegen::entry_views` makes.
 
-use @vesper/bounds-hoist::hoists::{VIEW_STEPS_SHIFT};
+use @vesper/bounds-hoist::hoists::{HOIST_NONE, VIEW_STEPS_SHIFT};
 use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::types::{default_type};
@@ -31,16 +31,22 @@ const HEADER_PARAM_COUNT_WORDS: u64 = 1;
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
 const VIEW_PARAM_MASK: u64 = 4294967295;
+// A hoist whose reads or field types this program does not map (after the
+// bounds-hoist `HOIST_*` reasons).
+pub const VIEW_UNMAPPED: u64 = 4;
+// Where a refused graph's reason is in `entry_views`' words.
+const VIEWS_WHY_AT: u64 = 1;
 
 // `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
 // as the request words that `NativeCodegen::entry_views` makes: the view
 // count, then per view its parameter word (the index, with the field count
 // above `VIEW_STEPS_SHIFT`), read count, the reads' value indexes and its
-// fields' byte offsets. False when a header hoist is not such a view.
-pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64]) -> bool {
+// fields' byte offsets. `HOIST_NONE`, or why a header hoist is not such a
+// view (a bounds-hoist `HOIST_*` reason or `VIEW_UNMAPPED`).
+pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64]) -> u64 {
     let rows = entry_views(in p, inout c.types, in c.names, fi);
     if at64(in rows, 0) != SET {
-        return false;
+        return at64(in rows, VIEWS_WHY_AT);
     }
     let ids = value_ids(in p, fi);
     let count_at = out.len();
@@ -60,7 +66,7 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64
         for _ in 0..nr {
             let index = position(in ids, at64(in rows, k));
             if index == NONE64 {
-                return false;
+                return VIEW_UNMAPPED;
             }
             out.push(index);
             k = wrapping_add(k, 1);
@@ -77,19 +83,20 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64
                 k = wrapping_add(k, 1);
             }
             if ty == NONE32 {
-                return false;
+                return VIEW_UNMAPPED;
             }
             let sym = c.names.lookup(in name.as_slice());
             let (off, next) = field_of(inout c, ty, sym);
             if off == NONE64 {
-                return false;
+                return VIEW_UNMAPPED;
             }
             out.push(off);
             ty = next;
         }
         nviews = wrapping_add(nviews, 1);
     }
-    out.try_set(count_at, nviews)
+    let ok = out.try_set(count_at, nviews);
+    HOIST_NONE
 }
 
 // The byte offset and type of field `sym` of struct type `ty`, or NONE64.
