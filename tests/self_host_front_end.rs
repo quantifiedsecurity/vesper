@@ -317,6 +317,10 @@ fn edge_cases_and_typed_errors() {
             ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
+                "copy struct S { copy f: copy fn() -> u64 } fn g[T: copy + Ord](x: T) -> T { x }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
                 Expect::Seed,
             ),

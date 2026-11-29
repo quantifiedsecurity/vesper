@@ -308,7 +308,7 @@ fn native_function_value() {
 #[test]
 fn native_closure_in_record() {
     differential(
-        "copy struct Callback { f: fn@copy() -> i64 } fn invoke(in c: Callback) -> i64 { c.f() } fn main() -> i64 { let x = 42; let c = Callback { f: || x }; invoke(in c) }",
+        "copy struct Callback { copy f: copy fn() -> i64 } fn invoke(in c: Callback) -> i64 { c.f() } fn main() -> i64 { let x = 42; let c = Callback { f: || x }; invoke(in c) }",
     );
 }
 
