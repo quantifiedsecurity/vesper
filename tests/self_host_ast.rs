@@ -582,6 +582,16 @@ fn dump_module(m: &Module) -> String {
     for item in &m.items {
         d.item(item, 1);
     }
+    for alias in &m.type_aliases {
+        d.line(
+            1,
+            &format!("type_alias {}{}", q(&alias.name), sp(&alias.span)),
+        );
+        for param in &alias.params {
+            d.line(2, &format!("param {}", q(param)));
+        }
+        d.ty(&alias.ty, 2);
+    }
     for u in &m.model_uses {
         d.line(
             1,
@@ -1524,6 +1534,43 @@ fn compare_crossed(m: &Module) -> Option<String> {
     let rust = dump_module(m);
     let vesper = crossed_dump(m);
     (rust != vesper).then(|| first_difference(&rust, &vesper))
+}
+
+#[test]
+fn transparent_type_aliases_cross_into_vesper() {
+    let source = "
+pub type Pair[T] = (T, T);
+type Count = u64;
+fn main() -> Pair[Count] { (1, 2) }
+";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(compare(source), None);
+    assert_eq!(compare_crossed(&parsed.module), None);
+}
+
+#[test]
+fn transparent_aliases_check_unused_arguments() {
+    for (argument, expected) in [("Missing", "unknown type"), ("u64[u8]", "expects 0")] {
+        let source = format!("type Ignore[T] = u64; fn main() -> Ignore[{argument}] {{ 42 }}");
+        let parsed = parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = check::check(&parsed.module);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(expected)),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
+    let valid = parser::parse(
+        "type Ignore[T] = u64; fn value[T: copy]() -> Ignore[T] { 42 } fn main() -> u64 { value[u8]() }",
+    );
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    let checked = check::check(&valid.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
 }
 
 /// Every repository source's module crosses into `@vesper/ast` unchanged,

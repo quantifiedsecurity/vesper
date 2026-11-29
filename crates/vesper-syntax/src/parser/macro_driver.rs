@@ -38,6 +38,7 @@ fn parser<'a>(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        type_aliases: vec![],
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
@@ -100,14 +101,15 @@ pub(crate) fn parse_source_item(
     if p.halted || !p.diagnostics.is_empty() || !p.at(K::Eof) {
         return Err(failure(&p));
     }
-    let Some(item) = item else {
+    if item.is_none() && p.type_aliases.is_empty() {
         return Err(Error::new(ErrorKind::Unsupported, None));
-    };
+    }
     // A value enum is one item per member.
-    let mut items = vec![item];
+    let mut items: Vec<_> = item.into_iter().collect();
     items.append(&mut p.extra_items);
     Ok(Module {
         items,
+        type_aliases: p.type_aliases,
         model_uses: p.model_uses,
         trait_bounds: p.trait_bounds,
         public_items: p.public_items,

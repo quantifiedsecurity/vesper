@@ -749,6 +749,16 @@ pub struct Checked {
 /// [`crate::pact_frontend`] into ordinary core functions and calls first;
 /// the returned World then contains only the existing core schema.
 pub fn check(module: &Module) -> Checked {
+    if !module.type_aliases.is_empty() {
+        return match crate::type_aliases::expand(module) {
+            Ok(expanded) => check(&expanded),
+            Err(diagnostic) => Checked {
+                world: World::default(),
+                diagnostics: vec![diagnostic],
+                expression_types: TypeMap::new(),
+            },
+        };
+    }
     // Untyped value enum members are literals at every use (§2.2).
     if let Some((module, diagnostics)) = crate::arrays::untyped_members(module) {
         let mut checked = check(&module);
@@ -824,6 +834,16 @@ pub(crate) struct TraitCall<'a> {
     /// Name of the function containing the call.
     pub function: &'a str,
     pub span: Span,
+}
+
+pub(crate) fn nominal_type_arity(world: &World, name: &str, generic: bool) -> Option<usize> {
+    world.adts.get(name).map(|a| a.generics.len()).or_else(|| {
+        (generic
+            || crate::numeric::is_scalar_name(name)
+            || name == crate::strings::STRING_TYPE
+            || name == crate::strings::STR_TYPE)
+            .then_some(0)
+    })
 }
 
 /// The core checker. With `traits`, unresolved trait calls are resolved
@@ -1381,22 +1401,8 @@ impl Checker<'_> {
                 }
             }
             Type::Named(n, args) => {
-                let expected = self
-                    .world
-                    .adts
-                    .get(n)
-                    .map(|a| a.generics.len())
-                    .or_else(|| {
-                        if crate::numeric::is_scalar_name(n)
-                            || n == "String"
-                            || n == crate::strings::STR_TYPE
-                            || g.iter().any(|p| &p.name == n && !p.row)
-                        {
-                            Some(0)
-                        } else {
-                            None
-                        }
-                    });
+                let generic = g.iter().any(|p| &p.name == n && !p.row);
+                let expected = nominal_type_arity(self.world, n, generic);
                 if let Some(arity) = expected {
                     if args.len() != arity {
                         self.error(

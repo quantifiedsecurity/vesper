@@ -10,9 +10,12 @@ use self::{
     Ast, ast_new, Lit, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode,
     EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode,
     ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode,
-    ModelUseNode, BoundNode, UseNode, UseNameNode, ListRef
+    ModelUseNode, BoundNode, UseNode, UseNameNode, ListRef, TypeAliasNode
 };
 use self::dump::{dump_ast};
+
+// An optional alias arena before the pool count. Older ASTs have no marker.
+const TYPE_ALIAS_ARENA: u64 = 18446744073709551615;
 
 pub struct WordReader {
     pos: u64,
@@ -36,6 +39,10 @@ impl WordReader {
 
 fn read_u32s(inout r: WordReader, in b: Slice[u8], inout s: ChunkSeq[u32]) {
     let n = r.word(in b);
+    read_u32s_count(inout r, in b, inout s, n);
+}
+
+fn read_u32s_count(inout r: WordReader, in b: Slice[u8], inout s: ChunkSeq[u32], n: u64) {
     s.reserve(n);
     for i in 0..n {
         s.push(wrapping_u32(r.word(in b)));
@@ -556,7 +563,21 @@ pub fn read_ast_words(inout r: WordReader, in b: Slice[u8]) -> Ast {
     read_uses(inout r, inout a, in b);
     read_use_names(inout r, inout a, in b);
     read_lists(inout r, inout a, in b);
-    read_u32s(inout r, in b, inout a.pool);
+    let mut pool_words = r.word(in b);
+    if pool_words == TYPE_ALIAS_ARENA {
+        let count = r.word(in b);
+        for i in 0..count {
+            let _ = a.type_aliases.alloc(TypeAliasNode {
+                name: wrapping_u32(r.word(in b)),
+                params: wrapping_u32(r.word(in b)),
+                ty: wrapping_u32(r.word(in b)),
+                start: wrapping_u32(r.word(in b)),
+                end: wrapping_u32(r.word(in b)),
+            });
+        }
+        pool_words = r.word(in b);
+    }
+    read_u32s_count(inout r, in b, inout a.pool, pool_words);
     read_u32s(inout r, in b, inout a.m_items);
     read_u32s(inout r, in b, inout a.m_model_uses);
     read_u32s(inout r, in b, inout a.m_bounds);
@@ -674,6 +695,22 @@ pub fn put_ast_words(inout o: ChunkSeq[u64], in a: Ast) {
     put_exprs_and_pats(inout o, in a);
     put_decls(inout o, in a);
     put_items(inout o, in a);
+    if a.type_aliases.len() != 0 {
+        o.push(TYPE_ALIAS_ARENA);
+        o.push(a.type_aliases.len());
+        for i in 0..a.type_aliases.len() {
+            match a.type_aliases.at(i) {
+                Option::Some(alias) => {
+                    o.push(w(alias.name));
+                    o.push(w(alias.params));
+                    o.push(w(alias.ty));
+                    o.push(w(alias.start));
+                    o.push(w(alias.end));
+                },
+                Option::None => {},
+            }
+        }
+    }
     put_u32s(inout o, in a.pool);
     put_u32s(inout o, in a.m_items);
     put_u32s(inout o, in a.m_model_uses);

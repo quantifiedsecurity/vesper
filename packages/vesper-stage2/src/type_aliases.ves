@@ -1,0 +1,220 @@
+// Transparent aliases operate on the same type IDs used by Stage 2.
+// Parameter bindings are local to the alias body. An argument has
+// already been resolved in the caller's scope when substituted there.
+
+use @vesper/check-data::types::{EffNode, TyKind, Types, Vars, vars_new};
+use @vesper/check-data::util::{u32_at, w};
+use @vesper/check-data::world::{set_by_symbol};
+
+const NONE32: u32 = 4294967295;
+const MAX_DEPTH: u64 = 128;
+const MAX_WORK: u64 = 1048576;
+
+pub copy struct TypeAliasRow {
+    name: u32,
+    ty: u32,
+    first_param: u64,
+    param_count: u64,
+}
+
+pub struct Aliases {
+    rows: ChunkSeq[TypeAliasRow],
+    params: ChunkSeq[u32],
+    by_name: ChunkSeq[u32],
+    invalid: bool,
+}
+
+pub fn aliases_new() -> Aliases {
+    Aliases {
+        rows: ChunkSeq::new[TypeAliasRow](),
+        params: ChunkSeq::new[u32](),
+        by_name: ChunkSeq::new[u32](),
+        invalid: false
+    }
+}
+
+pub fn add_alias(inout aliases: Aliases, name: u32, ty: u32, in params: ChunkSeq[u32]) {
+    if u32_at(in aliases.by_name, w(name)) != 0 {
+        aliases.invalid = true;
+        return;
+    }
+    let first = aliases.params.len();
+    aliases.params.extend(in params.as_slice());
+    aliases
+        .rows
+        .push(TypeAliasRow { name: name, ty: ty, first_param: first, param_count: params.len() });
+    set_by_symbol(inout aliases.by_name, name, wrapping_u32(aliases.rows.len()));
+}
+
+pub fn alias_type(in aliases: Aliases, inout types: Types, ty: u32, in bound: Vars) -> Option[u32] {
+    if aliases.rows.len() == 0 {
+        return Option::Some(ty);
+    }
+    let mut work = MAX_WORK;
+    expand_type(in aliases, inout types, ty, in bound, 0, inout work)
+}
+
+pub fn aliases_valid(in aliases: Aliases, inout types: Types) -> bool {
+    if aliases.invalid {
+        return false;
+    }
+    for i in 0..aliases.rows.len() {
+        let alias = match aliases.rows.try_get(i) {
+            Option::Some(alias) => alias,
+            Option::None => continue,
+        };
+        let mut bound = vars_new();
+        for pi in 0..alias.param_count {
+            let name = u32_at(in aliases.params, wrapping_add(alias.first_param, pi));
+            if bound.get(name) != NONE32 {
+                return false;
+            }
+            bound.set(name, types.infer);
+        }
+        if alias_type(in aliases, inout types, alias.ty, in bound).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn alias_type_or_mark(
+    in aliases: Aliases,
+    inout types: Types,
+    ty: u32,
+    in bound: Vars,
+    inout invalid: bool
+) -> u32 {
+    match alias_type(in aliases, inout types, ty, in bound) {
+        Option::Some(expanded) => expanded,
+        Option::None => {
+            invalid = true;
+            ty
+        },
+    }
+}
+
+fn expand_type(
+    in aliases: Aliases,
+    inout types: Types,
+    ty: u32,
+    in bound: Vars,
+    depth: u64,
+    inout work: u64
+) -> Option[u32] {
+    if depth == MAX_DEPTH || work == 0 {
+        return Option::None;
+    }
+    work = wrapping_sub(work, 1);
+    let next = wrapping_add(depth, 1);
+    let node = types.node(ty);
+    let alias: Option[TypeAliasRow] = if node.kind == TyKind::Named {
+        let local = bound.get(node.name);
+        if local != NONE32 {
+            if node.n != 0 {
+                return Option::None;
+            }
+            return Option::Some(if local == types.infer { ty } else { local });
+        }
+        let index = u32_at(in aliases.by_name, w(node.name));
+        if index == 0 {
+            Option::None
+        } else {
+            aliases.rows.try_get(w(wrapping_sub(index, 1)))
+        }
+    } else {
+        Option::None
+    };
+    if node.kind == TyKind::Lit || node.kind == TyKind::Infer {
+        return Option::Some(ty);
+    }
+    let mut args = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let arg = types.arg(ty, i);
+        let expanded = match expand_type(in aliases, inout types, arg, in bound, next, inout work) {
+            Option::Some(t) => t,
+            Option::None => return Option::None,
+        };
+        changed = changed || arg != expanded;
+        args.push(expanded);
+        if node.kind == TyKind::Fn {
+            passes.push(types.param_pass(ty, i));
+        }
+    }
+    match alias {
+        Option::Some(alias) => {
+            if args.len() != alias.param_count {
+                return Option::None;
+            }
+            let mut bindings = vars_new();
+            for i in 0..alias.param_count {
+                let name = u32_at(in aliases.params, wrapping_add(alias.first_param, i));
+                let arg = u32_at(in args, i);
+                bindings.set(name, arg);
+            }
+            return expand_type(in aliases, inout types, alias.ty, in bindings, next, inout work);
+        },
+        Option::None => {},
+    }
+    let result = if node.kind == TyKind::Fn {
+        match expand_type(in aliases, inout types, node.r, in bound, next, inout work) {
+            Option::Some(t) => t,
+            Option::None => return Option::None,
+        }
+    } else {
+        node.r
+    };
+    let row = if node.kind == TyKind::Fn || node.kind == TyKind::Row {
+        match expand_row(in aliases, inout types, node.r2, in bound, next, inout work) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        }
+    } else {
+        node.r2
+    };
+    if !changed && result == node.r && row == node.r2 {
+        return Option::Some(ty);
+    }
+    Option::Some(
+        types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, row, node.lit)
+    )
+}
+
+fn expand_row(
+    in aliases: Aliases,
+    inout types: Types,
+    row_id: u32,
+    in bound: Vars,
+    depth: u64,
+    inout work: u64
+) -> Option[u32] {
+    let row = types.row(row_id);
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for i in 0..w(row.n) {
+        let mut effect = types.effect_at(wrapping_add(w(row.a), i));
+        let first = wrapping_u32(args.len());
+        for j in 0..w(effect.n) {
+            let item = u32_at(in types.items, wrapping_add(w(effect.a), j));
+            match expand_type(in aliases, inout types, item, in bound, depth, inout work) {
+                Option::Some(t) => {
+                    changed = changed || t != item;
+                    args.push(t);
+                },
+                Option::None => return Option::None,
+            }
+        }
+        effect.a = first;
+        effects.push(effect);
+    }
+    Option::Some(
+        if changed {
+            types.mk_row(in effects, in args, row.tail)
+        } else {
+            row_id
+        }
+    )
+}

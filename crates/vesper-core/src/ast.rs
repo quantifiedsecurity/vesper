@@ -291,6 +291,9 @@ pub struct SugarEffectRegion {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
+    /// Transparent type definitions, resolved before collecting checked types.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_aliases: Vec<TypeAlias>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sugar_origins: Vec<SugarEffectRegion>,
     /// Frontend-only lexical `use model M;` declarations.
@@ -310,6 +313,15 @@ pub struct Module {
     /// module, in source order. Other modules may import only these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_items: Vec<String>,
+}
+
+/// `type Name[T] = T;` at module scope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TypeAlias {
+    pub name: String,
+    pub params: Vec<String>,
+    pub ty: Type,
+    pub span: Span,
 }
 
 /// `use @scope/pkg::module::item;`, `use self::module::{a, b as c};`,

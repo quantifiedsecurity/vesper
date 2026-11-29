@@ -16,6 +16,13 @@ use vesper_syntax::parser::Parse;
 pub const FORMAT: u64 = 1;
 
 const NONE: u32 = u32::MAX;
+const TYPE_ALIAS_ARENA: u64 = u64::MAX;
+const TYPE_ALIAS_WORDS: usize = 5;
+const ALIAS_NAME: usize = 0;
+const ALIAS_PARAMS: usize = 1;
+const ALIAS_TARGET: usize = 2;
+const ALIAS_START: usize = 3;
+const ALIAS_END: usize = 4;
 const TAG_SHIFT: u32 = 62;
 const TAG_TOKEN: u64 = 0;
 const TAG_START: u64 = 1;
@@ -191,6 +198,7 @@ struct Ast<'a> {
     uses: Arena<'a>,
     use_names: Arena<'a>,
     lists: Arena<'a>,
+    type_aliases: Arena<'a>,
     pool: &'a [u64],
     m_items: &'a [u64],
     m_model_uses: &'a [u64],
@@ -270,6 +278,15 @@ impl<'a> Ast<'a> {
         let uses = r.arena(7);
         let use_names = r.arena(4);
         let lists = r.arena(2);
+        let type_aliases = if r.w.get(r.at) == Some(&TYPE_ALIAS_ARENA) {
+            r.next();
+            r.arena(TYPE_ALIAS_WORDS)
+        } else {
+            Arena {
+                rows: &[],
+                width: TYPE_ALIAS_WORDS,
+            }
+        };
         let mut seq = || {
             let n = r.count();
             r.take(n)
@@ -312,6 +329,7 @@ impl<'a> Ast<'a> {
             uses,
             use_names,
             lists,
+            type_aliases,
             pool,
             m_items,
             m_model_uses,
@@ -775,6 +793,21 @@ impl<'a> Ast<'a> {
         Module {
             sugar_origins: Vec::new(),
             items: self.m_items.iter().map(|&i| self.item(i)).collect(),
+            type_aliases: self
+                .type_aliases
+                .rows
+                .chunks_exact(TYPE_ALIAS_WORDS)
+                .map(|r| TypeAlias {
+                    name: self.name(r[ALIAS_NAME]),
+                    params: self
+                        .list(r[ALIAS_PARAMS])
+                        .iter()
+                        .map(|&name| self.name(name))
+                        .collect(),
+                    ty: self.ty(r[ALIAS_TARGET]),
+                    span: span(r[ALIAS_START], r[ALIAS_END]),
+                })
+                .collect(),
             model_uses: self
                 .m_model_uses
                 .iter()

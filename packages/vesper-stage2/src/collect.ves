@@ -5,8 +5,8 @@
 use @vesper/ast::{
     AdtNode, AssocBindNode, AssocDeclNode, Ast, BoundNode, ConfNode, EffectDeclNode, EffectNode,
     EffectsNode, FieldNode, FnNode, GenericNode, ImplNode, ItemNode, ModelUseNode, ParamNode,
-    TraitNode, TraitRefNode, TypeNode as AstTypeNode, VariantNode, WhereNode, list_at, list_len,
-    none as ast_none
+    TraitNode, TraitRefNode, TypeAliasNode, TypeNode as AstTypeNode, VariantNode, WhereNode,
+    list_at, list_len, none as ast_none
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::names::{Names, names_new};
@@ -56,6 +56,7 @@ use @vesper/preludes::{regions_source};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
+use self::type_aliases::{Aliases, add_alias, alias_type_or_mark, aliases_new, aliases_valid};
 use self::traits::{
     AssociatedBinding, AssociatedDecl, BoundRow, ConfRow, ModelUseRow, MonoPlan, ProjectionSite,
     TraitInfo, TraitRow, generated_name, inst_at, inst_vars, is_dropped, key_segment, mark_bounded,
@@ -136,6 +137,8 @@ pub struct CollectedProgram {
     // The trait frontend's tables (traits.ves), inactive unless
     // `collect_program_traits` collected them.
     tr: TraitInfo,
+    aliases: Aliases,
+    alias_error: bool,
     // The instances of the second pass, inactive in the first.
     mono: MonoPlan,
 }
@@ -1188,7 +1191,6 @@ fn collect_program_with(
         );
         add_instances(in plan, inout types, inout params, inout fns);
     }
-    normalize_function_types(in tr, in plan, in names, inout types, inout fns, inout params);
     let opt_sym = names.intern(in "Option".as_bytes());
     let has_opt = match world.by_name.try_get(w(opt_sym)) {
         Option::Some(v) => v != 0,
@@ -1778,7 +1780,8 @@ fn collect_program_with(
             on: n32(vcl_decl_count())
         });
     }
-    CollectedProgram {
+    let aliases = collect_aliases(in mods, inout names, inout types);
+    let mut program = CollectedProgram {
         adt_sites: adt_sites,
         region_declarations: region_declarations,
         region_active: with_region,
@@ -1792,7 +1795,232 @@ fn collect_program_with(
         eff_ops: eff_ops,
         eff_gens: eff_gens,
         tr: tr,
+        aliases: aliases,
+        alias_error: false,
         mono: plan
+    };
+    normalize_collected_aliases(inout program);
+    normalize_function_types(
+        in program.tr,
+        in program.mono,
+        in program.names,
+        inout program.types,
+        inout program.fns,
+        inout program.params
+    );
+    program
+}
+
+fn collect_aliases(
+    in mods: ChunkSeq[AssembledModule],
+    inout names: Names,
+    inout types: Types
+) -> Aliases {
+    let mut aliases = aliases_new();
+    let mut tmp = String::new();
+    for i in 0..mods.len() {
+        match mods.try_get(i) {
+            Option::Some(m) => {
+                let mut cache = ChunkSeq::new[u32]();
+                for ai in 0..m.ast.type_aliases.len() {
+                    let id = idx_from_raw[TypeAliasNode](n32(ai));
+                    match m.ast.type_aliases.get(id) {
+                        Option::Some(alias) => {
+                            let source_name = alias.name;
+                            if w(source_name) >= m.ast.names.len() {
+                                aliases.invalid = true;
+                                continue;
+                            }
+                            let name = translate_sym(
+                                in m.ast,
+                                source_name,
+                                inout names,
+                                inout cache,
+                                inout tmp
+                            );
+                            let ty = lower_ty(
+                                in m.ast,
+                                alias.ty,
+                                inout names,
+                                inout types,
+                                inout cache,
+                                inout tmp
+                            );
+                            let mut params = ChunkSeq::new[u32]();
+                            for pi in 0..list_len(in m.ast, alias.params) {
+                                let param = list_at(in m.ast, alias.params, pi);
+                                params.push(translate_sym(
+                                    in m.ast,
+                                    param,
+                                    inout names,
+                                    inout cache,
+                                    inout tmp
+                                ));
+                            }
+                            add_alias(inout aliases, name, ty, in params);
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    aliases
+}
+
+fn normalize_collected_aliases(inout program: CollectedProgram) {
+    if program.aliases.rows.len() == 0 {
+        return;
+    }
+    if !aliases_valid(in program.aliases, inout program.types) {
+        program.alias_error = true;
+        return;
+    }
+    for ci in 0..program.tr.confs.len() {
+        match program.tr.confs.try_get(ci) {
+            Option::Some(conf) => {
+                let mut bound = vars_new();
+                for gi in 0..w(conf.gn) {
+                    let name = u32_at(in program.tr.conf_gens, wrapping_add(w(conf.g0), gi));
+                    bound.set(name, program.types.infer);
+                }
+                let mut normalized = conf;
+                normalized
+                    .self_ty = alias_type_or_mark(
+                        in program.aliases,
+                        inout program.types,
+                        conf.self_ty,
+                        in bound,
+                        inout program.alias_error
+                    );
+                let _ = program.tr.confs.try_set(ci, normalized);
+            },
+            Option::None => {},
+        }
+    }
+    // Concrete associated bindings have no conformance generic parameters.
+    let unbound = vars_new();
+    for ai in 0..program.tr.associated.len() {
+        match program.tr.associated.try_get(ai) {
+            Option::Some(binding) => {
+                let mut normalized = binding;
+                normalized
+                    .ty = alias_type_or_mark(
+                        in program.aliases,
+                        inout program.types,
+                        binding.ty,
+                        in unbound,
+                        inout program.alias_error
+                    );
+                let _ = program.tr.associated.try_set(ai, normalized);
+            },
+            Option::None => {},
+        }
+    }
+    for fi in 0..program.fns.len() {
+        let mut f = match program.fns.try_get(fi) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let bound = alias_bound(in program.fn_generics, f.ga, f.gn, program.types.infer);
+        f.result = alias_type_or_mark(
+            in program.aliases,
+            inout program.types,
+            f.result,
+            in bound,
+            inout program.alias_error
+        );
+        let eff = program.types.row_type(f.effects);
+        let expanded = alias_type_or_mark(
+            in program.aliases,
+            inout program.types,
+            eff,
+            in bound,
+            inout program.alias_error
+        );
+        f.effects = program.types.node(expanded).r2;
+        let _ = program.fns.try_set(fi, f);
+        normalize_alias_params(inout program, f.pa, f.pn, in bound);
+    }
+    for ai in 0..program.world.adts.len() {
+        let adt = program.world.adt(n32(ai));
+        let bound = alias_bound(in program.world.generics, adt.ga, adt.gn, program.types.infer);
+        for vi in 0..w(adt.vn) {
+            let variant = program.world.variant(wrapping_add(w(adt.va), vi));
+            for fi in 0..w(variant.fc) {
+                let index = wrapping_add(w(variant.fa), fi);
+                let mut field = program.world.field(index);
+                field
+                    .ty = alias_type_or_mark(
+                        in program.aliases,
+                        inout program.types,
+                        field.ty,
+                        in bound,
+                        inout program.alias_error
+                    );
+                let _ = program.world.fields.try_set(index, field);
+            }
+        }
+    }
+    for di in 0..program.eff_decls.len() {
+        match program.eff_decls.try_get(di) {
+            Option::Some(decl) => {
+                let bound = alias_bound(in program.eff_gens, decl.ga, decl.gn, program.types.infer);
+                for oi in 0..w(decl.on) {
+                    let index = wrapping_add(w(decl.oa), oi);
+                    match program.eff_ops.try_get(index) {
+                        Option::Some(op) => {
+                            let mut normalized = op;
+                            normalized
+                                .result = alias_type_or_mark(
+                                    in program.aliases,
+                                    inout program.types,
+                                    op.result,
+                                    in bound,
+                                    inout program.alias_error
+                                );
+                            let _ = program.eff_ops.try_set(index, normalized);
+                            normalize_alias_params(inout program, op.pa, op.pn, in bound);
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+pub fn alias_bound(in generics: ChunkSeq[Generic], first: u32, count: u32, infer: u32) -> Vars {
+    let mut bound = vars_new();
+    for i in 0..w(count) {
+        match generics.try_get(wrapping_add(w(first), i)) {
+            Option::Some(generic) => bound.set(generic.name, infer),
+            Option::None => {},
+        }
+    }
+    bound
+}
+
+fn normalize_alias_params(inout program: CollectedProgram, first: u32, count: u32, in bound: Vars) {
+    for pi in 0..w(count) {
+        let index = wrapping_add(w(first), pi);
+        match program.params.try_get(index) {
+            Option::Some(param) => {
+                let mut normalized = param;
+                normalized
+                    .ty = alias_type_or_mark(
+                        in program.aliases,
+                        inout program.types,
+                        param.ty,
+                        in bound,
+                        inout program.alias_error
+                    );
+                let _ = program.params.try_set(index, normalized);
+            },
+            Option::None => {},
+        }
     }
 }
 
