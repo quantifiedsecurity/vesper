@@ -623,6 +623,8 @@ Standalone Stage 2 resolves projections in function types and local annotations 
 
 *Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. A value argument uses `@` with an integer or a symbolic name, for example `Vec[u8, @16]` or `tiles.col_get[@weight](i)`. Existing member-suffix type arguments and labeled effect rows remain accepted. A bare lowercase index is always an index even when an effect row has that name. Use `eff r` to pass the effect row.
 
+*Transparent type aliases.* Declare `type Pair[T] = (T, T);` at module scope and use `Pair[u64]` wherever the corresponding tuple type is accepted. An alias can name other aliases. Its parameters are local to its right-hand side, and each use supplies one type argument per parameter. Alias expansion rejects cycles, including unused cycles. A declaration is private to its module unless it begins with `pub`.
+
 *Named-field pattern rests.* `Packet { header, .. }` binds `header` and supplies a wildcard for each omitted field. Use `Packet { .. }` to test the constructor without naming any fields. For an owned match, a wildcard may discard a copy or affine value and is rejected for a linear field. In a borrowed match, omitted fields remain with the original value. The standalone Stage 2 driver accepts rests whose omitted fields are known to be copy.
 
 *Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
@@ -657,7 +659,7 @@ In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, 
 
 ==== Names, generics, macros and FFI
 
-Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies before lowering, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles.
+Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies before lowering, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution.
 
 Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`. Resolve traits and models in their declaring modules.
 

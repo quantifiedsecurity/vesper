@@ -47,6 +47,9 @@ pub(super) fn expand(
     for name in resolver.definitions.keys().cloned().collect::<Vec<_>>() {
         resolver.resolve(&name)?;
     }
+    for alias in &mut module.type_aliases {
+        resolver.ty(&mut alias.ty, &alias.span)?;
+    }
     for item in &mut module.items {
         match item {
             Item::Adt(adt) => {

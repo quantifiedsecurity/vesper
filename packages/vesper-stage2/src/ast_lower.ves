@@ -16,7 +16,9 @@ use @vesper/place-ir-lower::ast::{
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
 use @vesper-std/arena::{idx_from_raw};
-use self::collect::{CollectedProgram, ParamInfo, lower_effects, lower_ty, translate_sym};
+use self::collect::{
+    CollectedProgram, ParamInfo, alias_bound, lower_effects, lower_ty, translate_sym
+};
 use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
@@ -25,6 +27,7 @@ use self::traits::{
     normalize_associated, projection_owner, thunk_at
 };
 use self::typecheck::{split_last_colon};
+use self::type_aliases::{Aliases, alias_type_or_mark};
 
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
@@ -269,6 +272,9 @@ struct LowerCtx {
     mono: MonoPlan,
     traits: TraitInfo,
     projection_conf: u64,
+    aliases: Aliases,
+    alias_bound: Vars,
+    alias_error: bool,
     inst: u32,
     inst_vars: Vars,
     inst_off: u64,
@@ -293,6 +299,13 @@ fn inst_ty(inout lc: LowerCtx, ty: u32, mod_idx: u64, start: u32) -> u32 {
     } else {
         substitute(inout lc.types, ty, in lc.inst_vars)
     };
+    let instantiated = alias_type_or_mark(
+        in lc.aliases,
+        inout lc.types,
+        instantiated,
+        in lc.alias_bound,
+        inout lc.alias_error
+    );
     let span = wrapping_shl_u64(mod_idx, 32) | w(start);
     normalize_associated(
         in lc.traits,
@@ -1476,7 +1489,11 @@ pub fn build_ir_ast_for_entry(
     in mods: ChunkSeq[AssembledModule],
     in entry_name: Str
 ) -> (IrAst, Names, Types, World) {
-    let (ir, names, types, world, _tr) = build_ir_ast_traits(sink prog, in mods, in entry_name);
+    let (ir, names, types, world, _tr, _alias_error) = build_ir_ast_traits(
+        sink prog,
+        in mods,
+        in entry_name
+    );
     (ir, names, types, world)
 }
 
@@ -1485,7 +1502,7 @@ pub fn build_ir_ast_traits(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
     in entry_name: Str
-) -> (IrAst, Names, Types, World, TraitInfo) {
+) -> (IrAst, Names, Types, World, TraitInfo, bool) {
     let CollectedProgram {
         names: prog_names,
         types: prog_types,
@@ -1500,6 +1517,8 @@ pub fn build_ir_ast_traits(
         region_declarations: _,
         region_active: _,
         tr: prog_tr,
+        aliases: prog_aliases,
+        alias_error: prog_alias_error,
         mono: prog_mono,
     } = prog;
     let mut caches = ChunkSeq::new[ChunkSeq[u32]]();
@@ -1538,6 +1557,9 @@ pub fn build_ir_ast_traits(
         mono: prog_mono,
         traits: prog_tr,
         projection_conf: NONE64,
+        aliases: prog_aliases,
+        alias_bound: vars_new(),
+        alias_error: prog_alias_error,
         inst: 0,
         inst_vars: vars_new(),
         inst_off: 0,
@@ -1557,6 +1579,9 @@ pub fn build_ir_ast_traits(
             inst_at(in lc.mono, w(wrapping_sub(f.inst, 1))).origin
         };
         lc.projection_conf = projection_owner(in lc.traits, origin);
+        if lc.aliases.rows.len() > 0 {
+            lc.alias_bound = alias_bound(in prog_fn_generics, f.ga, f.gn, lc.types.infer);
+        }
         lc.inst_vars = inst_vars(in lc.mono, f.inst);
         lc.inst_off = wrapping_shl_u64(wrapping_add(mods.len(), widen_u64(f.inst)), 32);
         let pa = lc.ir.pms.len();
@@ -1794,5 +1819,5 @@ pub fn build_ir_ast_traits(
         }
     }
     expand_copy_pattern_rests(inout lc, in prog_world);
-    (lc.ir, lc.names, lc.types, prog_world, lc.traits)
+    (lc.ir, lc.names, lc.types, prog_world, lc.traits, lc.alias_error)
 }

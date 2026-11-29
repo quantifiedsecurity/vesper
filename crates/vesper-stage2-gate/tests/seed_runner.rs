@@ -224,6 +224,52 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_expands_transparent_type_aliases() {
+    with_large_stack(|| {
+        let dir = fresh("transparent-type-aliases");
+        let compiler = stage_a(&dir);
+        let source = r#"
+use self::types::Counts;
+type Answer = Counts[u64];
+fn identity[Answer: copy](in n: Answer) -> Answer { n }
+copy struct Point { value: u64 }
+type PointAlias = Point;
+trait Score { fn score(in self) -> u64; }
+impl Score for PointAlias { fn score(in self) -> u64 { self.value } }
+fn main() -> u64 {
+    let pair: Answer = (20, 22);
+    let (a, b) = pair;
+    let point = Point { value: identity(a) +% b };
+    point.score()
+}"#;
+        let package = dir.join("wrap");
+        write_probe(&package, &manifest("type-aliases"), source);
+        std::fs::write(
+            package.join("src/types.ves"),
+            "type Word = u64; pub type Counts[T] = (T, Word);",
+        )
+        .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            ("cycle", "type A = B; type B = A; fn main() -> u64 { 42 }"),
+            ("wrong-arity", "type A[T] = T; fn main() -> A { 42 }"),
+            (
+                "duplicate-parameter",
+                "type A[T, T] = T; fn main() -> u64 { 42 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0221"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");

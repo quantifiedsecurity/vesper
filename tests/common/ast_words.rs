@@ -24,6 +24,7 @@ use vesper::ast::*;
 pub const AST_WORDS_FORMAT: u64 = 1;
 
 const NONE: u64 = u32::MAX as u64;
+const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 
 fn mode(m: Mode) -> u64 {
     match m {
@@ -110,6 +111,7 @@ struct Writer<'m> {
     uses: Arena<7>,
     use_names: Arena<4>,
     lists: Arena<2>,
+    type_aliases: Arena<5>,
     pool: Vec<u64>,
 }
 
@@ -150,6 +152,7 @@ impl<'m> Writer<'m> {
             uses: Arena::new(),
             use_names: Arena::new(),
             lists,
+            type_aliases: Arena::new(),
             pool: Vec::new(),
         }
     }
@@ -689,6 +692,7 @@ impl<'m> Writer<'m> {
     fn module(&mut self, m: &'m Module) -> [Vec<u64>; 5] {
         let Module {
             items,
+            type_aliases,
             sugar_origins: _,
             model_uses,
             trait_bounds,
@@ -748,6 +752,19 @@ impl<'m> Writer<'m> {
                 ])
             })
             .collect();
+        for alias in type_aliases {
+            let name = self.name(&alias.name);
+            let params: Vec<u64> = alias.params.iter().map(|name| self.name(name)).collect();
+            let params = self.list(&params);
+            let ty = self.ty(&alias.ty);
+            self.type_aliases.push([
+                name,
+                params,
+                ty,
+                alias.span.start as u64,
+                alias.span.end as u64,
+            ]);
+        }
         let public = public_items.iter().map(|p| self.name(p)).collect();
         [items, model_uses, bounds, uses, public]
     }
@@ -820,6 +837,10 @@ pub fn put_module(out: &mut Vec<u64>, m: &Module) {
     w.uses.write(out);
     w.use_names.write(out);
     w.lists.write(out);
+    if !w.type_aliases.rows.is_empty() {
+        out.push(TYPE_ALIAS_ARENA);
+        w.type_aliases.write(out);
+    }
     seq(out, &w.pool);
     for l in &lists {
         seq(out, l);

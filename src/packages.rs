@@ -1895,6 +1895,16 @@ impl Loader<'_> {
                     region.call = call_base + region.call.start..call_base + region.call.end;
                     out.sugar_origins.push(region);
                 }
+                for alias in &m.parsed.type_aliases {
+                    let mut alias = alias.clone();
+                    let mark = renamer.types.len();
+                    renamer.types.extend(alias.params.iter().cloned());
+                    renamer.ty(&mut alias.ty, &alias.span);
+                    renamer.types.truncate(mark);
+                    renamer.type_name(&mut alias.name, &alias.span);
+                    renamer.span(&mut alias.span);
+                    out.type_aliases.push(alias);
+                }
                 for item in &m.parsed.items {
                     let mut item = item.clone();
                     renamer.auditing =
@@ -2045,6 +2055,12 @@ impl<'a> Resolver<'a> {
                             .items
                             .iter()
                             .filter_map(Kind::of)
+                            .chain(
+                                m.parsed
+                                    .type_aliases
+                                    .iter()
+                                    .map(|alias| (alias.name.clone(), Kind::Type)),
+                            )
                             .chain(
                                 m.sugar
                                     .declarations
@@ -2603,7 +2619,7 @@ fn is_qualified(name: &str) -> bool {
 /// keyed as the parser writes `TraitBoundSyntax::owner`: a function `f`, an
 /// inherent method `Type::m` (the impl's parameters, then the method's) or a
 /// type `Type`.
-fn generic_scopes(items: &[Item]) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn generic_scopes(items: &[Item]) -> BTreeMap<String, Vec<String>> {
     let names = |gs: &[Generic]| gs.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
     let mut out = BTreeMap::new();
     for item in items {

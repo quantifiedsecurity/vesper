@@ -97,6 +97,7 @@ pub mod test_report;
 pub mod tiled;
 pub mod tooling;
 pub mod trace_effects;
+mod type_aliases;
 pub mod vector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod verified_codegen;

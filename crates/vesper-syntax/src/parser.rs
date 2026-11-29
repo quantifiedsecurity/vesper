@@ -465,6 +465,7 @@ fn parse_module_profile(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        type_aliases: vec![],
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
@@ -506,6 +507,7 @@ fn parse_module_profile(
     module.trait_bounds = std::mem::take(&mut p.trait_bounds);
     module.uses = std::mem::take(&mut p.uses);
     module.public_items = std::mem::take(&mut p.public_items);
+    module.type_aliases = std::mem::take(&mut p.type_aliases);
     if p.halted {
         module = Module::default();
     }
@@ -566,6 +568,7 @@ struct Parser<'a> {
     uses: Vec<UseDecl>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
+    type_aliases: Vec<TypeAlias>,
     effect_aliases: Vec<effect_aliases::Alias>,
     conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
@@ -1331,7 +1334,7 @@ impl<'a> Parser<'a> {
             && self.at_sugar_phrase()
             && !matches!(
                 self.text(0),
-                "pub" | "use" | "const" | "tiled" | "wire" | "macro" | "trait" | "model"
+                "pub" | "use" | "const" | "type" | "tiled" | "wire" | "macro" | "trait" | "model"
             )
         {
             self.sugar_phrase(SUGAR_ITEM);
@@ -1414,6 +1417,7 @@ impl<'a> Parser<'a> {
                 && self.at_word(0, "pub")
                 && (self.at_word(1, "trait")
                     || (self.at_word(1, "const") && self.nth(2) == K::Upper)
+                    || (self.at_word(1, "type") && self.nth(2) == K::Upper)
                     || self.at_word(1, "model")
                     || matches!(self.nth(1), K::Fn | K::Struct | K::Enum | K::Effect)
                     || (matches!(self.nth(1), K::Copy | K::Affine | K::Linear)
@@ -1455,6 +1459,14 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
+        }
+        if self.at_word(0, "type") {
+            let alias = self.type_alias(start);
+            if public {
+                self.public_items.push(alias.name.clone());
+            }
+            self.type_aliases.push(alias);
+            return None;
         }
         if self.at(K::Effect) && self.at_word(1, "alias") {
             if public {
@@ -1773,6 +1785,30 @@ impl<'a> Parser<'a> {
             result,
             effects,
             span: start..self.start(),
+        }
+    }
+
+    fn type_alias(&mut self, start: usize) -> TypeAlias {
+        self.bump_token();
+        let name = self.upper();
+        let mut params = vec![];
+        if self.eat(K::LBracket) {
+            while !self.at(K::RBracket) && !self.at(K::Eof) {
+                params.push(self.upper());
+                if !self.eat(K::Comma) {
+                    break;
+                }
+            }
+            self.expect(K::RBracket);
+        }
+        self.expect(K::Eq);
+        let ty = self.ty();
+        self.expect(K::Semi);
+        TypeAlias {
+            name,
+            params,
+            ty,
+            span: start..self.end(),
         }
     }
     fn at_method(&self) -> bool {
