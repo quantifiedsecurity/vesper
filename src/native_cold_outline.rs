@@ -165,6 +165,7 @@ fn find_candidate(
     loops.compute(func, &cfg, &domtree);
 
     let reachable = bfs_reachable(entry, |b| block_succs(func, b));
+    let preds = block_preds(func);
 
     let blocks: Vec<ir::Block> = func.layout.blocks().collect();
     for &root in &blocks {
@@ -175,10 +176,11 @@ fn find_candidate(
         {
             continue;
         }
-        let Some(kind) = classify_root(func, entry, root, &domtree, &loops, &reachable) else {
+        let Some(kind) = classify_root(func, entry, root, &domtree, &loops, &reachable, &preds)
+        else {
             continue;
         };
-        let Some(mut region) = build_closed_region(func, root, &domtree, &loops) else {
+        let Some(mut region) = build_closed_region(func, root, &domtree, &loops, &preds) else {
             continue;
         };
         if let Some(max_live_ins) = region_worth_outlining(func, &region, kind, &loops) {
@@ -196,24 +198,20 @@ fn classify_root(
     domtree: &DominatorTree,
     loops: &LoopAnalysis,
     reachable: &BTreeSet<ir::Block>,
+    preds: &Preds,
 ) -> Option<OutlineKind> {
     if func.layout.is_cold(root) {
         return Some(OutlineKind::ExplicitCold);
     }
     // Single reachable predecessor `pred` with a `brif` to `(fast_blk, root)`.
-    let mut preds = Vec::new();
-    for b in func.layout.blocks() {
-        if !reachable.contains(&b) {
-            continue;
-        }
-        if block_succs(func, b).contains(&root) {
-            preds.push(b);
-        }
-    }
-    if preds.len() != 1 {
+    let mut reachable_preds = preds
+        .get(&root)
+        .into_iter()
+        .flatten()
+        .filter(|b| reachable.contains(b));
+    let (Some(&pred), None) = (reachable_preds.next(), reachable_preds.next()) else {
         return None;
-    }
-    let pred = preds[0];
+    };
     if !domtree.dominates(pred, root, &func.layout) {
         return None;
     }
@@ -306,6 +304,7 @@ fn build_closed_region(
     root: ir::Block,
     domtree: &DominatorTree,
     loops: &LoopAnalysis,
+    preds: &Preds,
 ) -> Option<CandidateRegion> {
     let reach = bfs_reachable(root, |b| block_succs(func, b));
     for &b in &reach {
@@ -337,16 +336,14 @@ fn build_closed_region(
     }
     // Owned blocks are deleted from the parent: no block outside the region
     // (reachable or not) may branch into one of them except into `root`.
-    for b in func.layout.blocks() {
-        if owned.contains(&b) {
-            continue;
-        }
-        if block_succs(func, b)
-            .iter()
-            .any(|s| *s != root && owned.contains(s))
-        {
-            return None;
-        }
+    if owned.iter().filter(|&&s| s != root).any(|s| {
+        preds
+            .get(s)
+            .into_iter()
+            .flatten()
+            .any(|b| !owned.contains(b))
+    }) {
+        return None;
     }
     // Shared tails stay in the parent too, so they must only flow to other
     // shared tails or exit.
@@ -1379,6 +1376,26 @@ fn rpo_order(func: &ir::Function, root: ir::Block, region: &BTreeSet<ir::Block>)
     visit(func, root, region, &mut seen, &mut post);
     post.reverse();
     post
+}
+
+/// Per block, the blocks (reachable or not) that branch to it, each once,
+/// in layout order.
+type Preds = BTreeMap<ir::Block, Vec<ir::Block>>;
+
+/// [`Preds`] for every block of `func`, built in one pass over the layout so
+/// that each candidate root's predecessor checks do not rescan the function
+/// (the scans made the pass quadratic in a function's block count).
+fn block_preds(func: &ir::Function) -> Preds {
+    let mut preds = Preds::new();
+    for b in func.layout.blocks() {
+        for s in block_succs(func, b) {
+            let from = preds.entry(s).or_default();
+            if from.last() != Some(&b) {
+                from.push(b);
+            }
+        }
+    }
+    preds
 }
 
 fn block_succs(func: &ir::Function, block: ir::Block) -> Vec<ir::Block> {

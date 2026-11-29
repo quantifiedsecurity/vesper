@@ -46,6 +46,7 @@
 //!     .rust_types("crate")
 //!     .build();
 //! ```
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -109,6 +110,23 @@ pub struct Port {
     binding: Option<PathBuf>,
     types_path: Option<String>,
     edits: Vec<(String, String)>,
+    prebuilt: Option<Prebuilt>,
+}
+
+/// The prebuilt inputs of one port, given by the build script instead of
+/// read from [`OBJECT_ENV`], [`GENERATED_BINDING_ENV`] and
+/// [`OBJECT_PACKAGES_ENV`]. A crate with several ports passes each its own,
+/// so its build script can build the ports on several threads without
+/// setting process-wide environment variables between them.
+#[derive(Debug, Clone, Default)]
+pub struct Prebuilt {
+    /// The object to link instead of compiling the port ([`OBJECT_ENV`]).
+    pub object: Option<OsString>,
+    /// The binding generated with `object` ([`GENERATED_BINDING_ENV`]).
+    pub binding: Option<OsString>,
+    /// Extra `Loom.toml` paths whose `[package] objects` are linked
+    /// ([`OBJECT_PACKAGES_ENV`]).
+    pub object_packages: Option<OsString>,
 }
 
 impl Port {
@@ -122,7 +140,15 @@ impl Port {
             binding: None,
             types_path: None,
             edits: Vec::new(),
+            prebuilt: None,
         }
+    }
+
+    /// Take the prebuilt inputs from `prebuilt` instead of the environment
+    /// (a `None` field means none, whatever the environment says).
+    pub fn prebuilt(mut self, prebuilt: Prebuilt) -> Self {
+        self.prebuilt = Some(prebuilt);
+        self
     }
 
     /// The committed binding module to check (relative to the crate).
@@ -185,8 +211,12 @@ impl Port {
         ] {
             println!("cargo:rerun-if-env-changed={name}");
         }
-        let prebuilt_env =
-            |own: &str, shared: &str| std::env::var_os(own).or_else(|| std::env::var_os(shared));
+        let prebuilt_env = |own: &str, shared: &str| match &self.prebuilt {
+            Some(given) if shared == OBJECT_ENV => given.object.clone(),
+            Some(given) if shared == GENERATED_BINDING_ENV => given.binding.clone(),
+            Some(_) => None,
+            None => std::env::var_os(own).or_else(|| std::env::var_os(shared)),
+        };
         if std::env::var_os(IN_COMPILER_BUILD_ENV).is_some() {
             return Err(format!(
                 "{} is port-backed but is being built inside the vesper compiler's own \
@@ -347,7 +377,11 @@ impl Port {
             .cargo_metadata(true)
             .opt_level(2)
             .warnings(false);
-        for file in package_objects(source, target)? {
+        let object_packages = match &self.prebuilt {
+            Some(given) => given.object_packages.clone(),
+            None => std::env::var_os(OBJECT_PACKAGES_ENV),
+        };
+        for file in closure_objects(source, target, object_packages.unwrap_or_default())? {
             println!("cargo:rerun-if-changed={}", file.display());
             // MSVC `cl.exe` rejects `\\?\` verbatim prefixes from `canonicalize`.
             let cc_file = strip_verbatim_prefix(&file);
@@ -436,13 +470,24 @@ fn expand(entry: &str, (triple, os, arch): (&str, &str, &str)) -> String {
 /// [`OBJECT_PACKAGES_ENV`] names come after the closure. The compiler
 /// checks the entries themselves when it loads the packages.
 pub fn package_objects(source: &Path, target: &str) -> Result<Vec<PathBuf>, String> {
+    closure_objects(
+        source,
+        target,
+        std::env::var_os(OBJECT_PACKAGES_ENV).unwrap_or_default(),
+    )
+}
+
+/// [`package_objects`] with the [`OBJECT_PACKAGES_ENV`] value given.
+fn closure_objects(
+    source: &Path,
+    target: &str,
+    object_packages: OsString,
+) -> Result<Vec<PathBuf>, String> {
     if !is_package(source) {
         return Ok(Vec::new());
     }
     let mut packages = package_closure(source)?;
-    for manifest in
-        std::env::split_paths(&std::env::var_os(OBJECT_PACKAGES_ENV).unwrap_or_default())
-    {
+    for manifest in std::env::split_paths(&object_packages) {
         // An empty value (or entry) names nothing.
         if manifest.as_os_str().is_empty() {
             continue;

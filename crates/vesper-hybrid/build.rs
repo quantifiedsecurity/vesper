@@ -5,10 +5,15 @@
 //!
 //! Bazel builds every module object with `vesper_port_object` and passes it
 //! as `VESPER_HYBRID_OBJECT_<MODULE>` (and the generated binding as
-//! `VESPER_HYBRID_BINDING_<MODULE>`), tools/bazel/vesper_hybrid.bzl. The
-//! harness takes one prebuilt object per build script, so each module's is
-//! handed to it in turn.
-use vesper_port_harness::{GENERATED_BINDING_ENV, OBJECT_ENV, OBJECT_PACKAGES_ENV, Port};
+//! `VESPER_HYBRID_BINDING_<MODULE>`), tools/bazel/vesper_hybrid.bzl. Each
+//! module's are handed to the harness as its [`Prebuilt`], so the modules
+//! Cargo compiles build on several threads ([`build_ports`]).
+use std::sync::Mutex;
+use vesper_port_harness::{Port, Prebuilt};
+
+/// Cargo's job count (`-j`, the CPU count by default), given to build
+/// scripts: how many modules [`build_ports`] compiles at once.
+const JOBS_ENV: &str = "NUM_JOBS";
 
 /// This package's directory.
 fn manifest_dir() -> std::path::PathBuf {
@@ -234,6 +239,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=modules");
     swap_registry();
+    let mut ports = Vec::new();
     for (library, package, binding) in &modules() {
         let library = library.as_str();
         let key = library.to_ascii_uppercase();
@@ -245,23 +251,13 @@ fn main() {
         println!("cargo:rerun-if-env-changed={object}");
         println!("cargo:rerun-if-env-changed={generated}");
         println!("cargo:rerun-if-env-changed={objects}");
-        // SAFETY: build scripts are single-threaded; the harness reads
-        // these right after.
-        unsafe {
-            match std::env::var_os(&object) {
-                Some(path) => std::env::set_var(OBJECT_ENV, path),
-                None => std::env::remove_var(OBJECT_ENV),
-            }
-            match std::env::var_os(&generated) {
-                Some(path) => std::env::set_var(GENERATED_BINDING_ENV, path),
-                None => std::env::remove_var(GENERATED_BINDING_ENV),
-            }
-            match std::env::var_os(&objects) {
-                Some(paths) => std::env::set_var(OBJECT_PACKAGES_ENV, paths),
-                None => std::env::remove_var(OBJECT_PACKAGES_ENV),
-            }
-        }
-        let port = Port::new(library, package).binding(binding);
+        let port = Port::new(library, package)
+            .binding(binding)
+            .prebuilt(Prebuilt {
+                object: std::env::var_os(&object),
+                binding: std::env::var_os(&generated),
+                object_packages: std::env::var_os(&objects),
+            });
         #[cfg(feature = "divergent")]
         let port = if library == "hybrid_layout" {
             port.edit(DIVERGENT_EDIT.0, DIVERGENT_EDIT.1)
@@ -378,6 +374,42 @@ fn main() {
         } else {
             port
         };
-        port.build();
+        ports.push((library.to_owned(), port));
+    }
+    build_ports(ports);
+}
+
+/// Builds every port, [`JOBS_ENV`] at a time: each module is a separate
+/// single-threaded compile, and the driver's alone takes minutes. Panics
+/// after all have run, naming each that failed.
+fn build_ports(ports: Vec<(String, Port)>) {
+    let jobs = std::env::var(JOBS_ENV)
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, ports.len().max(1));
+    let queue = Mutex::new(ports.into_iter());
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().expect("port queue").next();
+                    let Some((library, port)) = next else {
+                        break;
+                    };
+                    if let Err(e) = port.try_build() {
+                        failures
+                            .lock()
+                            .expect("port failures")
+                            .push(format!("{library}: {e}"));
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().expect("port failures");
+    if !failures.is_empty() {
+        panic!("vesper-port: {}", failures.join("\n"));
     }
 }
