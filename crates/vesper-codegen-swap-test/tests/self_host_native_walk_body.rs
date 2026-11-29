@@ -7205,6 +7205,90 @@ fn vesper_wide_write_matches() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_WIDE_WRITE_EMITTED: u64 = 20;
 
+/// A sub-slice lent `inout` to a direct call (#2653): tensor's `attend`
+/// (`softmax(inout scores[s0..s0 + tokens])`), here a recursive `bump`
+/// (so the inliner leaves the call) lending its own tail, and a caller
+/// lending a view of its `inout` slice parameter.
+const SUB_SLICE_LENT: &str = "
+fn get(in xs: Slice[u32], k: u64) -> u32 {
+    match xs.try_get(k) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn bump(inout xs: Slice[u32], d: u64) {
+    let n = xs.len();
+    let _s = xs.try_set(0, wrapping_add(wrapping_mul(get(in xs, 0), 3), wrapping_u32(d)));
+    if d > 0 && n > 1 {
+        bump(inout xs[1..n], wrapping_sub(d, 1));
+    }
+}
+
+fn attend(inout scores: Slice[u32], s0: u64, tokens: u64) -> u64 {
+    bump(inout scores[s0..wrapping_add(s0, tokens)], tokens);
+    wrapping_add(s0, tokens)
+}
+
+fn sum(in xs: Slice[u32]) -> u64 {
+    let mut t: u64 = 0;
+    for i in 0..xs.len() {
+        t = wrapping_add(t, widen_u64(get(in xs, i)));
+    }
+    t
+}
+
+fn grown(n: u64) -> u64 {
+    let mut s: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    s.resize(n, 3);
+    let t = attend(inout s.as_slice_mut(), 2, 3);
+    let u = attend(inout s.as_slice_mut(), 1, 2);
+    bump(inout s.as_slice_mut(), 4);
+    wrapping_add(wrapping_add(t, u), sum(in s.as_slice()))
+}
+
+fn main() -> i64 {
+    wrapping_i64(grown(7))
+}
+";
+
+#[test]
+fn vesper_sub_slice_lent_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(SUB_SLICE_LENT);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("sub_slice_lent", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "sub_slice_lent (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_SUB_SLICE_LENT_EMITTED / 2
+            } else {
+                MIN_SUB_SLICE_LENT_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} sub_slice_lent functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `SUB_SLICE_LENT`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_SUB_SLICE_LENT_EMITTED: u64 = 17;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
