@@ -91,6 +91,10 @@ pub fn wrapping_name(op: &str) -> Option<&'static str> {
         .find(|(_, o)| *o == op)
         .map(|(n, _)| *n)
 }
+/// The existing wrapping intrinsic used to implement a surface infix operator.
+pub fn wrapping_operator(op: &str) -> Option<&'static str> {
+    op.strip_suffix('%').and_then(wrapping_name)
+}
 /// Whether an operator may raise `Fail[ArithOverflow]` on integer operands.
 pub fn may_overflow(op: &str, kind: IntegerKind) -> bool {
     matches!(op, "+" | "-" | "*" | "+=" | "-=" | "*=")

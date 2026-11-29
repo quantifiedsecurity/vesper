@@ -263,6 +263,10 @@ fn edge_cases_and_typed_errors() {
     on_big_stack(|| {
         let front_end = read_front_end();
         let cases: &[(&str, Expect)] = &[
+            (
+                "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+                Expect::Seed,
+            ),
             // Longest-match numbers: floats, exponents, radices and separators.
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),

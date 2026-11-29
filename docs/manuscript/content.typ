@@ -465,7 +465,8 @@ PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= UnaryExpr ( ( BinOp | DottedBinOp ) UnaryExpr )* ;
 BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
                  | '|' | '^' | '&' | '<<' | '>>'      (* loosest to tightest, *)
-                 | '+' | '-' | '*' | '/' | '%' ;      (* left-associative    *)
+                 | '+' | '-' | '+%' | '-%'             (* additive           *)
+                 | '*' | '/' | '%' | '*%' ;            (* multiplicative, all left-associative *)
 DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
@@ -516,6 +517,8 @@ Cooked multiline strings open with three quotes and a line break. The closing tr
 Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN`, and `\u{H}`. In a text literal, `\xNN` inserts the scalar U+00NN and `\u{H}` takes one to six hexadecimal digits. Surrogates and values above U+10FFFF are invalid in braced escapes. For example, migrate a JSON surrogate pair for U+1F600 to `\u{1f600}`.
 
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
+
+`+%`, `-%` and `*%` compute addition, subtraction and multiplication modulo $2^w$ for integers of one kind with width $w$. A signed result interprets those bits as two’s complement. These operations are total and share the corresponding checked operator’s precedence and left associativity. The operands evaluate left to right. For example, `250 +% 3 *% 4 -% 1` gives `5` when the result is `u8`. The named wrapping intrinsics continue to use the same arithmetic.
 
 `<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
 
@@ -579,7 +582,7 @@ Byte literals use `\xNN` to insert the byte itself. Unicode escapes are for text
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 
-Retain checked arithmetic as the default. Give `+%`, `-%`, `*%`, `<<%` and `>>%` the precedence of their checked counterparts and the semantics of their wrapping intrinsics. `+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
+Give `<<%` and `>>%` the precedence of checked shifts and the semantics of their wrapping intrinsics. `+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
 
 ==== Parameter modes, projections and effects
 

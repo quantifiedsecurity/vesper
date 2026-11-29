@@ -8035,6 +8035,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let bv = self.expr(b)?;
                 self.bit_builtin(op, av, Some(bv))?
             }
+            ExprKind::Binary(op, a, b) if crate::numeric::wrapping_operator(op).is_some() => {
+                let av = self.expr(a)?;
+                let bv = self.expr(b)?;
+                let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                let value = self.binary(op, av, bv, false)?;
+                self.coerce(value, Some(&self.ty(e)))
+            }
             ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => {
                 let lit = Expr {
                     kind: ExprKind::Literal(Literal::Bool(op == "||")),

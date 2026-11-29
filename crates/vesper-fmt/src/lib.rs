@@ -858,8 +858,8 @@ fn infix_precedence(kind: K) -> Option<u8> {
         K::Caret => 7,
         K::Amp => 8,
         K::Shl | K::Shr => 9,
-        K::Plus | K::Minus => 10,
-        K::Star | K::Slash | K::Percent => 11,
+        K::Plus | K::Minus | K::WrapAdd | K::WrapSub => 10,
+        K::Star | K::Slash | K::Percent | K::WrapMul => 11,
         _ => return None,
     })
 }

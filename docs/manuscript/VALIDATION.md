@@ -28,6 +28,8 @@ The `.vsys` target-condition revision kept those publication counts and reported
 
 The shared escape grammar kept the same publication counts and reported no layout errors.
 
+The wrapping addition, subtraction and multiplication grammar passed publication checks with the same counts.
+
 ## Tempest insertion: 28 November 2026
 
 Chapter 25 adds Tempest to Part IV, including the Nightmare Mode storage model in Section 25.6. The original code listings and anchors remain in place. Typst 0.15.1 produced a 265-page PDF with 43 chapters, 329 bookmarks, 670 links, and 182 preserved code blocks. The verifier reported no layout errors. The HTML reference and all 45 guide pages also generated successfully with existing guide URLs and PDF destinations preserved.

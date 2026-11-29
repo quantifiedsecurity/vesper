@@ -3088,6 +3088,11 @@ impl Generator<'_> {
                     .and_then(crate::numeric::IntegerKind::from_type);
                 let vs = self.operands(&[a, b], out)?;
                 let (a, b) = (vs[0].clone(), vs[1].clone());
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    return arith_term(op, None, a, b);
+                }
                 let key = (e.span.start, e.span.end);
                 if self.world.partial_ops.contains(&key) || self.world.overflow_ops.contains(&key) {
                     self.sync_abort(out)?;
