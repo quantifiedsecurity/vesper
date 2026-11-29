@@ -897,6 +897,196 @@ pub fn decode_mono_plan(
     (session_diags, true, errors, clones, rewrites)
 }
 
+/// The JSON string tokens of `value` as `serde_json` writes them (keys and
+/// values, with their quotes and escapes), each distinct token once, joined
+/// by commas. A token's quotes are its only unescaped ones and commas sit
+/// between tokens, so a needle of the form `"text` or `"text"` (text without
+/// quotes or backslashes) occurs in this text exactly when it occurs in
+/// `serde_json::to_string(value)`, at a fraction of its size.
+fn json_string_tokens(value: &impl serde::Serialize) -> Vec<u8> {
+    let mut tokens = Tokens {
+        out: Vec::new(),
+        table: vec![0; 1 << 10],
+        entries: Vec::new(),
+        recent: vec![(0, 0, 0); 1 << 12],
+        token: Vec::new(),
+        mode: Mode::Empty,
+    };
+    let mut ser = serde_json::Serializer::with_formatter(std::io::sink(), &mut tokens);
+    if value.serialize(&mut ser).is_err() {
+        return Vec::new();
+    }
+    tokens.out
+}
+
+/// What the string being written is so far.
+enum Mode {
+    /// No fragment yet.
+    Empty,
+    /// One fragment, the content of this entry.
+    Known(u32),
+    /// One fragment, a new token (in `token`) cached at this `recent` slot.
+    New(usize, usize, usize),
+    /// Several fragments or escapes, in `token`.
+    Built,
+}
+
+struct Tokens {
+    out: Vec<u8>,
+    /// Open addressing over `entries`: entry index + 1, or 0.
+    table: Vec<u32>,
+    /// Each distinct token: its hash and its content's place in `out`.
+    entries: Vec<(u64, u32, u32)>,
+    /// The entry last seen for a fragment's address and length (direct
+    /// mapped; a hit is confirmed by content, so a reused buffer is safe).
+    recent: Vec<(usize, usize, u32)>,
+    token: Vec<u8>,
+    mode: Mode,
+}
+
+impl Tokens {
+    fn hash(bytes: &[u8]) -> u64 {
+        let mut h = bytes.len() as u64;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap()))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        let mut last = [0u8; 8];
+        last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        (h.rotate_left(5) ^ u64::from_le_bytes(last)).wrapping_mul(0x517c_c1b7_2722_0a95)
+    }
+    fn content(&self, e: u32) -> &[u8] {
+        let (_, at, len) = self.entries[e as usize];
+        &self.out[at as usize..(at + len) as usize]
+    }
+    fn find(&self, bytes: &[u8], h: u64) -> Result<u32, usize> {
+        let mask = self.table.len() - 1;
+        let mut i = (h >> 32) as usize & mask;
+        loop {
+            match self.table[i] {
+                0 => return Err(i),
+                e => {
+                    let e = e - 1;
+                    if self.entries[e as usize].0 == h && self.content(e) == bytes {
+                        return Ok(e);
+                    }
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    /// The entry of `bytes`, written to `out` if new.
+    fn intern(&mut self, bytes: &[u8]) -> u32 {
+        let h = Self::hash(bytes);
+        match self.find(bytes, h) {
+            Ok(e) => e,
+            Err(slot) => self.insert(bytes, h, slot),
+        }
+    }
+    fn insert(&mut self, bytes: &[u8], h: u64, slot: usize) -> u32 {
+        if !self.out.is_empty() {
+            self.out.push(b',');
+        }
+        self.out.push(b'"');
+        let at = self.out.len() as u32;
+        self.out.extend_from_slice(bytes);
+        self.out.push(b'"');
+        let e = self.entries.len() as u32;
+        self.entries.push((h, at, bytes.len() as u32));
+        self.table[slot] = e + 1;
+        if self.entries.len() * 2 > self.table.len() {
+            let mut table = vec![0; self.table.len() * 2];
+            let mask = table.len() - 1;
+            for (k, &(h, _, _)) in self.entries.iter().enumerate() {
+                let mut i = (h >> 32) as usize & mask;
+                while table[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                table[i] = k as u32 + 1;
+            }
+            self.table = table;
+        }
+        e
+    }
+    /// Move a one-fragment string into `token` before more is written.
+    fn build(&mut self) {
+        match std::mem::replace(&mut self.mode, Mode::Built) {
+            Mode::Known(e) => {
+                self.token.clear();
+                let (_, at, len) = self.entries[e as usize];
+                self.token
+                    .extend_from_slice(&self.out[at as usize..(at + len) as usize]);
+            }
+            Mode::Empty | Mode::New(..) | Mode::Built => {}
+        }
+    }
+}
+
+impl serde_json::ser::Formatter for &mut Tokens {
+    fn begin_string<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        self.token.clear();
+        self.mode = Mode::Empty;
+        Ok(())
+    }
+    fn end_string<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        match std::mem::replace(&mut self.mode, Mode::Empty) {
+            Mode::Known(_) => {}
+            Mode::New(k, at, len) => {
+                let token = std::mem::take(&mut self.token);
+                let e = self.intern(&token);
+                self.token = token;
+                self.recent[k] = (at, len, e + 1);
+            }
+            Mode::Empty | Mode::Built => {
+                let token = std::mem::take(&mut self.token);
+                self.intern(&token);
+                self.token = token;
+            }
+        }
+        Ok(())
+    }
+    fn write_string_fragment<W: ?Sized + std::io::Write>(
+        &mut self,
+        _: &mut W,
+        fragment: &str,
+    ) -> std::io::Result<()> {
+        let bytes = fragment.as_bytes();
+        if !matches!(self.mode, Mode::Empty) {
+            self.build();
+            self.token.extend_from_slice(bytes);
+            return Ok(());
+        }
+        let (at, len) = (bytes.as_ptr() as usize, bytes.len());
+        let k = ((at ^ len.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) & 0xfff;
+        let (a, l, e) = self.recent[k];
+        if (a, l) == (at, len) && e != 0 && self.content(e - 1) == bytes {
+            self.mode = Mode::Known(e - 1);
+            return Ok(());
+        }
+        let h = Tokens::hash(bytes);
+        match self.find(bytes, h) {
+            Ok(e) => {
+                self.recent[k] = (at, len, e + 1);
+                self.mode = Mode::Known(e);
+            }
+            Err(_) => {
+                self.token.extend_from_slice(bytes);
+                self.mode = Mode::New(k, at, len);
+            }
+        }
+        Ok(())
+    }
+    fn write_char_escape<W: ?Sized + std::io::Write>(
+        &mut self,
+        _: &mut W,
+        escape: serde_json::ser::CharEscape,
+    ) -> std::io::Result<()> {
+        self.build();
+        serde_json::ser::CompactFormatter.write_char_escape(&mut self.token, escape)
+    }
+}
+
 pub fn encode_builtin_wanted(m: &Module) -> Vec<u8> {
     let mut e = Enc::default();
     let mut decls = vec![];
@@ -934,7 +1124,7 @@ pub fn encode_builtin_wanted(m: &Module) -> Vec<u8> {
             }
         }
     }
-    let json = serde_json::to_vec(&m.items).unwrap_or_default();
+    let json = json_string_tokens(&m.items);
     let mut t = vec![];
     t.push(decls.len() as u64);
     t.extend(decls);

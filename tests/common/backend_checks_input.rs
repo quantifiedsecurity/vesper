@@ -561,6 +561,30 @@ pub fn encode(
             e.str(msg);
         }
     }
+    // What `verify_emitted` (mode 0) never reaches is left out: a
+    // const-time entry naming a function that was not emitted fails before
+    // the stack verifier compiles anything, the stack verifier stops at the
+    // first function that does not compile, and the detfloat verifier runs
+    // `verify_function` only on the functions it audits.
+    let emitted_mode = kind == 0;
+    let fails_early = emitted_mode
+        && requested.contains(&NativeVerifier::ConstTime)
+        && base
+            .const_time
+            .keys()
+            .any(|k| !functions.iter().any(|f| f.key == *k));
+    let mut compile = !emitted_mode || (requested.contains(&NativeVerifier::Stack) && !fails_early);
+    let audited = |key: &str| {
+        !emitted_mode
+            || (!fails_early
+                && requested.contains(&NativeVerifier::DetFloat)
+                && base.det_float.functions.as_ref().is_none_or(|list| {
+                    list.iter().any(|n| {
+                        key.strip_prefix(n.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::cold#"))
+                    })
+                }))
+    };
     // The emitted functions.
     e.put(functions.len() as u64);
     for f in functions {
@@ -616,20 +640,30 @@ pub fn encode(
                 }
             }
         }
-        // Cranelift's verdict on the function (Kinetic's audit runs it).
-        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
-        match cranelift_codegen::verify_function(&f.function, &flags) {
-            Ok(()) => {
-                e.put(0);
-                e.str("");
+        // Cranelift's verdict on the function (Kinetic's audit runs it): 0,
+        // 1 and its error, or 2 when the detfloat verifier does not audit it.
+        if audited(&f.key) {
+            let flags =
+                cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+            match cranelift_codegen::verify_function(&f.function, &flags) {
+                Ok(()) => {
+                    e.put(0);
+                    e.str("");
+                }
+                Err(err) => {
+                    e.put(1);
+                    e.str(&err.to_string());
+                }
             }
-            Err(err) => {
-                e.put(1);
-                e.str(&err.to_string());
-            }
+        } else {
+            e.put(2);
+            e.str("");
         }
         // The machine code the stack verifier measures.
+        // 0 and the code, 1 and its error, 2 when the ISA failed, 3 when the
+        // stack verifier does not reach it.
         match &isa {
+            Ok(_) if !compile => e.put(3),
             Ok(isa) => {
                 let mut ctx = Context::for_function(f.function.clone());
                 match ctx.compile(&**isa, &mut ControlPlane::default()) {
@@ -660,6 +694,7 @@ pub fn encode(
                     Err(err) => {
                         e.put(1);
                         e.str(&format!("{:?}", err.inner));
+                        compile = !emitted_mode;
                     }
                 }
             }
