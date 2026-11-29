@@ -29,6 +29,29 @@ fn limited(source: &str) {
     );
     assert!(parsed.diagnostics.len() <= ParseLimits::default().max_diagnostics);
 }
+
+#[test]
+fn compilation_parse_keeps_the_ast_and_errors_without_a_tree() {
+    for source in [
+        "// contents survive in the lossless parse\nfn main() -> u64 { 42 }",
+        "fn main() -> u64 { let value = ; value }",
+        "fn main() -> u64 { 42 } test { fn test_answer() -> bool { true } }",
+    ] {
+        for include_tests in [false, true] {
+            let full = if include_tests {
+                parser::parse_for_tests(source)
+            } else {
+                parser::rust_parse(source)
+            };
+            let compiler = parser::parse_for_compilation(source, include_tests);
+            assert_eq!(compiler.module, full.module);
+            assert_eq!(compiler.diagnostics, full.diagnostics);
+            assert!(compiler.syntax().text().is_empty());
+            assert_eq!(full.syntax().text().to_string(), source);
+        }
+    }
+}
+
 #[test]
 fn hostile_non_delimiter_recursive_shapes_fail_losslessly() {
     let count = 4000;

@@ -29,7 +29,7 @@ fn parser<'a>(
         source,
         tokens: owned,
         pos: 0,
-        builder: GreenNodeBuilder::new(),
+        builder: SyntaxBuilder::new(SyntaxMode::Lossless),
         diagnostics: vec![],
         no_struct: false,
         row_names: Default::default(),
