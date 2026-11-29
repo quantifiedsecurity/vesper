@@ -1369,6 +1369,9 @@ fn parse_kind_suffix(in s: Slice[u8], start: u64) -> u64 {
     99
 }
 
+// The intrinsic slots `match_intrinsic_token` answers (`mul_wide` is the last).
+const INTRINSIC_SLOTS: u64 = 109;
+
 fn match_intrinsic_token(in tok: Slice[u8]) -> u64 {
     if eq_bytes(in tok, in "mul_wide".as_bytes()) {
         return 108;
@@ -1720,7 +1723,7 @@ fn scan_mod_intrinsics(in src: Slice[u8], inout need: ChunkSeq[bool], inout skip
                 pos = wrapping_add(pos, 1);
             }
             let slot = match_intrinsic_token(in src[start..pos]);
-            if slot < 109 {
+            if slot < INTRINSIC_SLOTS {
                 if prev_was_fn {
                     let _ = skip.try_set(slot, true);
                 } else {
@@ -1737,16 +1740,34 @@ fn scan_mod_intrinsics(in src: Slice[u8], inout need: ChunkSeq[bool], inout skip
     }
 }
 
+// Marks in `need` each intrinsic `src` calls without defining it.
+fn need_unshadowed(in src: Slice[u8], inout need: ChunkSeq[bool]) {
+    let mut used = ChunkSeq::new[bool]();
+    let mut defined = ChunkSeq::new[bool]();
+    for _i in 0..INTRINSIC_SLOTS {
+        used.push(false);
+        defined.push(false);
+    }
+    scan_mod_intrinsics(in src, inout used, inout defined);
+    for slot in 0..INTRINSIC_SLOTS {
+        if used.try_get(slot).unwrap_or(false) && !defined.try_get(slot).unwrap_or(false) {
+            let _ = need.try_set(slot, true);
+        }
+    }
+}
+
 fn append_extra_intrinsics(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
     let mut need = ChunkSeq::new[bool]();
     let mut skip = ChunkSeq::new[bool]();
-    for _i in 0..109 {
+    for _i in 0..INTRINSIC_SLOTS {
         need.push(false);
         skip.push(false);
     }
+    // A module that defines an intrinsic's name shadows it only in itself:
+    // another module that calls it still gets the prelude's.
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
-            Option::Some(m) => scan_mod_intrinsics(in m.text.as_slice(), inout need, inout skip),
+            Option::Some(m) => need_unshadowed(in m.text.as_slice(), inout need),
             Option::None => {},
         }
     }
@@ -3897,6 +3918,49 @@ test {
         let (a, _) = option_scan(in "let s = \"x.unwrap_or(0)\"; // y.is_some()\n".as_bytes());
         let (b, _) = option_scan(in "/* x.or(y) */ or(x)".as_bytes());
         a == 0 && b == 0
+    }
+
+    fn intrinsic_module(in text: Str) -> ModEntry {
+        ModEntry {
+            pkg: 0,
+            file: 0,
+            segs: ChunkSeq::new[ChunkSeq[u8]](),
+            text: fixture_bytes(in text)
+        }
+    }
+
+    fn mentions(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > hay.len() {
+            return false;
+        }
+        for i in 0..wrapping_add(wrapping_sub(hay.len(), needle.len()), 1) {
+            if eq_bytes(in hay[i..wrapping_add(i, needle.len())], in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn intrinsics_of(in texts: ChunkSeq[ModEntry]) -> ChunkSeq[u8] {
+        let mut out = ChunkSeq::new[u8]();
+        append_extra_intrinsics(in texts, inout out);
+        out
+    }
+
+    // A module's own `checked_sub_i64` (@vesper/ebpf's) shadows the
+    // intrinsic in that module only: another module that calls it still
+    // gets the prelude's definition.
+    fn test_an_intrinsic_defined_elsewhere_stays_in_the_prelude() -> bool {
+        let own = "pub fn checked_sub_i64(a: i64, b: i64) -> Option[i64] { Option::None } fn f() { let _ = checked_sub_i64(1, 2); }";
+        let mut alone = ChunkSeq::new[ModEntry]();
+        alone.push(sink intrinsic_module(in own));
+        let mut both = ChunkSeq::new[ModEntry]();
+        both.push(sink intrinsic_module(in own));
+        both.push(sink intrinsic_module(in "fn g() -> bool { checked_sub_i64(3, 4).is_none() }"));
+        let name = "fn checked_sub_i64(".as_bytes();
+        let shadowed = intrinsics_of(in alone);
+        let kept = intrinsics_of(in both);
+        !mentions(in shadowed.as_slice(), in name) && mentions(in kept.as_slice(), in name)
     }
 
     fn test_only_an_option_impl_defines() -> bool {
