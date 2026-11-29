@@ -44,6 +44,7 @@ const OBJECT_DECLINES: &[&str] = &[
     "native-lib ran out of Stage 2's memory",
     "the program needs capability verifiers",
     "the program has foreign operations",
+    "a phase parked its result (the next phase did not run)",
 ];
 
 fn fixtures() -> PathBuf {
