@@ -181,6 +181,25 @@ fn region_expr(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+fn numeric_cast(k: i64) -> bool {
+    k == cast_widen_kind() || k == cast_wrap_kind() || k == cast_check_kind()
+}
+
+fn cast_target(t: Tok, kind: i64) -> bool eff [Fail[ArithOverflow]] {
+    if t.kind != 4 {
+        return false;
+    }
+    match word(t.start, t.end) {
+        // u8/u16/u32/u64/u128 and i8/i16/i32/i64/i128. The final pair is usize/isize.
+        0x7538 | 0x753136 | 0x753332 | 0x753634 | 0x75313238 | 0x6938 | 0x693136 | 0x693332
+        | 0x693634 | 0x69313238 | 0x7573697a65 | 0x6973697a65 =>
+            true,
+        // f32/f64 are lossless cast targets only.
+        0x663332 | 0x663634 => kind == cast_widen_kind(),
+        _ => false,
+    }
+}
+
 fn precedence(k: i64) -> i64 {
     if k == 48
         || k == 49
@@ -209,6 +228,8 @@ fn precedence(k: i64) -> i64 {
         7
     } else if k == 56 || k == 57 || k == 58 || k == wrap_mul_kind() {
         8
+    } else if numeric_cast(k) {
+        10
     } else {
         0
     }
@@ -226,9 +247,17 @@ fn binary(p: P, min: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
 }
 
 fn binary_rest(p: P, min: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
-    let prec = precedence(kind(p));
+    let k = kind(p);
+    let prec = precedence(k);
     if prec == 0 || prec < min {
         p
+    } else if numeric_cast(k) {
+        let q = bump(enter(p));
+        if cast_target(q.cur, k) {
+            binary_rest(bump(q), min)
+        } else {
+            fail_p(Diag::Invalid(q.cur.start))
+        }
     } else {
         let q = bump(enter(p));
         let r = if prec == 1 {

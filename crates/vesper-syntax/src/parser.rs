@@ -3160,6 +3160,7 @@ impl<'a> Parser<'a> {
         self.record_expr(result)
     }
     fn binary_inner(&mut self, min: u8, pipeline_rhs: bool) -> Expr {
+        const CAST_PRECEDENCE: u8 = 23;
         let checkpoint = self.builder.checkpoint();
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
             let start = self.start();
@@ -3189,9 +3190,16 @@ impl<'a> Parser<'a> {
             self.postfix(pipeline_rhs)
         };
         loop {
+            let cast = match self.kind() {
+                K::CastWiden => Some(vesper_core::numeric::Conversion::Widen),
+                K::CastWrap => Some(vesper_core::numeric::Conversion::Wrapping),
+                K::CastCheck => Some(vesper_core::numeric::Conversion::Narrow),
+                _ => None,
+            };
             let custom = self.surface_operator();
             let operator = custom
                 .map(|(level, _)| (level, false))
+                .or_else(|| cast.map(|_| (CAST_PRECEDENCE, false)))
                 .or_else(|| sugar_ops::core_operator(self.kind()));
             let Some((prec, right)) = operator.filter(|(level, _)| *level >= min) else {
                 break;
@@ -3202,6 +3210,28 @@ impl<'a> Parser<'a> {
             }
             if !self.enter() {
                 break;
+            }
+            if let Some(conversion) = cast {
+                self.bump_token();
+                let target = self.text(0);
+                let valid = vesper_core::numeric::IntegerKind::from_name(target).is_some()
+                    || conversion == vesper_core::numeric::Conversion::Widen
+                        && vesper_core::numeric::FloatKind::from_name(target).is_some();
+                let op = if valid {
+                    format!("{}{}", conversion.prefix(), self.bump())
+                } else {
+                    self.error("expected a numeric cast target type");
+                    if matches!(self.kind(), K::Lower | K::Upper) {
+                        self.bump_token();
+                    }
+                    conversion.name(vesper_core::numeric::IntegerKind::I64)
+                };
+                let span = lhs.span.start..self.end();
+                lhs = self.record_expr(Expr {
+                    kind: ExprKind::Unary(op, Box::new(lhs)),
+                    span,
+                });
+                continue;
             }
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)

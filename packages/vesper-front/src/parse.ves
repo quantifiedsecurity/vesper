@@ -17,13 +17,13 @@ use self::kinds::{
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
     k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
     kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_wrap_shl,
-    k_wrap_shr
+    k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check
 };
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
     w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word,
-    w_while
+    is_cast_target_word, w_while
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -2613,6 +2613,8 @@ fn precedence(k: u8) -> u64 {
     PRECEDENCE[k & 127]
 }
 
+const CAST_PRECEDENCE: u64 = 23;
+
 fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     let checkpoint = p.ev.len();
     let k0 = kind(in p);
@@ -2633,10 +2635,14 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     loop {
         // A surface operator (`|>`, `|?>`, `.+` ..): its level and end.
         let (custom, custom_end) = surface_operator(in p);
+        let k = kind(in p);
+        let cast = k == k_cast_widen() || k == k_cast_wrap() || k == k_cast_check();
         let prec = if custom != 0 {
             custom
+        } else if cast {
+            CAST_PRECEDENCE
         } else {
-            shl(precedence(kind(in p)), 1)
+            shl(precedence(k), 1)
         };
         if prec == 0 || prec < min {
             break;
@@ -2647,6 +2653,22 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
         }
         if !enter(inout p) {
             break;
+        }
+        if cast {
+            bump(inout p);
+            let valid = is_cast_target_word(tword(in p, idx(in p, 0)), k == k_cast_widen());
+            if valid {
+                bump(inout p);
+            } else {
+                err(inout p, in "expected a numeric cast target type");
+                if at(in p, k_lower()) || at(in p, k_upper()) {
+                    bump(inout p);
+                }
+            }
+            let mut e = ex(x_unary(), widen_u64(lhs.start), last_end(in p), lhs.h);
+            e.pure = lhs.pure;
+            lhs = record(inout p, e);
+            continue;
         }
         if custom != 0 {
             consume_sugar_operator(inout p, custom_end);
