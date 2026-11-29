@@ -454,6 +454,18 @@ fn structural_equality() {
         "fn main() -> (bool, bool, bool) { let a: Option[i64] = Some(1); let b: Option[i64] = None; (a == a, a == b, b == None) }",
     );
     differential("fn main() -> bool { (1, true) == (1, true) }");
+    differential(
+        r#"fn select(word: String) -> i64 {
+              match word { "é" => 42, _ => 0, }
+           }
+           fn main() -> (i64, i64, bool, bool) {
+              let a: Option[(String, f64)] = Some(("é", -0.0));
+              let b: Option[(String, f64)] = Some(("é", 0.0));
+              let c: Option[(String, f64)] = Some(("è", 0.0));
+              let d: Option[(String, f64)] = Some(("é", 0.0));
+              (select("é"), select("è"), a == b, d != c)
+           }"#,
+    );
 }
 
 // ---- calls, mutation, loops ----------------------------------------------
