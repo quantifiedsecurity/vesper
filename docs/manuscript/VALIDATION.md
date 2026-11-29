@@ -145,3 +145,5 @@ Option fallback operators passed evaluator, JIT and Wasm checks for lazy branchi
 Checked indexing passed all 11 element-borrow tests and the Vesper Wasm execution comparison. The self-hosted frontend, AST and checker agreed with Rust. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The checked-index grammar and borrowing rules are flagged for manuscript owner review.
 
 Scoped package paths passed all 14 package-path tests and the self-hosted AST comparison. TextMate reported zero mismatches across 1,703 files. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The package-root grammar and examples are flagged for manuscript owner review.
+
+The optimized Stage 2 driver matched the host checker on the element-view flag for a checked read of a copy value and for a checked write. The Stage 2 package also passed source checking.
