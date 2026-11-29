@@ -36,13 +36,14 @@ use self::methods::{
     is_seq_or_slice, seq_elem
 };
 use self::vectors::{vector_call};
+use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
+use self::report::{bound_error, ctor_word, error, fail, literal_range, mismatch};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::opfacts::{
     OpFacts, begin_run, facts_new, finish_run, note_body, note_pattern, op_fails, write_ops
 };
 use self::regions::{
-    contains_capability, region_active, region_annotation, region_capability, region_cross,
-    region_op, row_label
+    contains_capability, region_active, region_annotation, region_capability, region_op, row_label
 };
 
 const NONE32: u32 = 4294967295;
@@ -156,9 +157,6 @@ const BIT_SHR: Str = "bit_shr";
 const ROTATE_LEFT: Str = "rotate_left";
 const ROTATE_RIGHT: Str = "rotate_right";
 
-// The operand count of a rotation.
-const ROTATE_OPERANDS: u32 = 2;
-
 // Entries of the literal-typing pair tables (`lt_uses`, `lt_hints`).
 const LT_PAIR: u64 = 2;
 
@@ -184,7 +182,6 @@ const BOX_NEW_IN_CALLER: Str = "Box::new_in_caller";
 // The prefix of a `dyn` parameter's hidden type parameter
 // (`dyn_trait::DYN_GENERIC`).
 const DYN_GENERIC: Str = "__dyn__";
-const PLACE_PRIMITIVE_OPERANDS: u32 = 2;
 
 // The length of `::` in an `Eff::op` name.
 const PATH_SEPARATOR_LEN: u64 = 2;
@@ -1247,17 +1244,6 @@ pub fn fn_index(in ck: Ck, name: u32) -> u32 {
 
 // ----- checker state ---------------------------------------------------------
 
-pub fn error(inout ck: Ck, in code: Str, start: u64, end: u64) {
-    ck.errors = inc(ck.errors);
-    put(inout ck.out, "D ");
-    put(inout ck.out, code);
-    ck.out.push(32);
-    put_u64(inout ck.out, start);
-    ck.out.push(32);
-    put_u64(inout ck.out, end);
-    ck.out.push(10);
-}
-
 // Whether `ty` belongs to another lane's rules (tiled sequences,
 // vectors, boxes, regions, atomics, function types, effect rows).
 fn foreign(in ck: Ck, ty: u32) -> bool {
@@ -1396,11 +1382,7 @@ pub fn is_named(in ck: Ck, ty: u32, name: u32) -> bool {
 
 pub fn expect_type(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u64) {
     if !compatible(in ck.ctx.types, ck.ctx.world.k, expected, actual) {
-        if region_cross(in ck, expected, actual) {
-            error(inout ck, "E0792", start, end);
-        } else {
-            error(inout ck, "E0200", start, end);
-        }
+        mismatch(inout ck, expected, actual, start, end);
     }
 }
 
@@ -1409,7 +1391,7 @@ pub fn join(inout ck: Ck, a: u32, b: u32, start: u64, end: u64) -> u32 {
     let known = ck.ctx.world.k;
     let joined = join_types(inout ck.ctx.types, known, a, b, inout errors);
     for i in 0..errors {
-        error(inout ck, "E0200", start, end);
+        error(inout ck, "E0200 branches have no common integer type", start, end);
     }
     joined
 }
@@ -1571,12 +1553,12 @@ fn int_literal(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let kind = int_kind(in ck, expected);
     if kind != NONE32 {
         if !fits(known, kind, value) {
-            error(inout ck, "E0209", ex.start, ex.end);
+            literal_range(inout ck, value, kind, ex.start, ex.end);
         }
         return named(inout ck, kind);
     }
     if !default_fits(known, value, value) {
-        error(inout ck, "E0209", ex.start, ex.end);
+        error(inout ck, "E0209 integer literal is outside the supported ranges", ex.start, ex.end);
     }
     mk_lit(inout ck.ctx.types, value)
 }
@@ -2189,7 +2171,7 @@ fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
             let args = infer_args(inout ck, adt);
             return ck.ctx.types.named(adt.name, in args);
         }
-        error(inout ck, "E0203", ex.start, ex.end);
+        error(inout ck, "E0203 constructor requires arguments", ex.start, ex.end);
         return hole;
     }
     // Qualified paths outside a package and unknown names: the package
@@ -2259,7 +2241,15 @@ fn construct(
     let hole = ck.ctx.types.infer;
     let ctor = ctor_of(in ck, qualifier, short_name);
     if ctor == NONE64 {
-        error(inout ck, "E0201", start, end);
+        fail(
+            inout ck,
+            "E0201 unknown constructor '$c'",
+            ctor_word(qualifier, short_name),
+            0,
+            0,
+            start,
+            end
+        );
         return hole;
     }
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
@@ -2298,7 +2288,7 @@ fn construct(
             }
         }
         if dup {
-            error(inout ck, "E0204", ex.start, ex.end);
+            error(inout ck, "E0204 duplicate constructor field", ex.start, ex.end);
         } else {
             seen.push(field_name);
         }
@@ -2309,11 +2299,19 @@ fn construct(
             let want = substitute(inout ck.ctx.types, field.ty, in vars);
             expect_type(inout ck, want, value_ty, ex.start, ex.end);
         } else {
-            error(inout ck, "E0202", ex.start, ex.end);
+            fail(inout ck, "E0202 unknown field '$n'", w(field_name), 0, 0, ex.start, ex.end);
         }
     }
     if seen.len() != w(variant.fc) {
-        error(inout ck, "E0204", start, end);
+        fail(
+            inout ck,
+            "E0204 constructor '$c' requires $d fields",
+            ctor_word(qualifier, short_name),
+            w(variant.fc),
+            0,
+            start,
+            end
+        );
     }
     adt_bounds(inout ck, adt, in vars, start, end);
     let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -2343,10 +2341,15 @@ fn check_bound(inout ck: Ck, generic: Generic, in vars: Vars, start: u64, end: u
     }
     let hole = ck.ctx.types.infer;
     if arg_ty != hole && generic.row != (ck.ctx.types.kind(arg_ty) == TyKind::Row) {
-        error(inout ck, "E0205", start, end);
+        error(
+            inout ck,
+            "E0205 generic type and effect-row arguments have different kinds",
+            start,
+            end
+        );
     }
     if !generic.row && mode(inout ck, arg_ty) > generic.bound {
-        error(inout ck, "E0205", start, end);
+        bound_error(inout ck, generic, arg_ty, start, end);
     }
 }
 
@@ -2403,7 +2406,7 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         note(inout ck, root_ty);
         let path_ty = field_path(inout ck, root_ty, in path);
         if path_ty == NONE32 {
-            error(inout ck, "E0202", ex.start, ex.end);
+            fail(inout ck, "E0202 unknown field in '$x'", w(e), 0, 0, ex.start, ex.end);
             return hole;
         }
         return path_ty;
@@ -2413,13 +2416,18 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         return hole;
     }
     if mode(inout ck, base_ty) == TyMode::Linear {
-        error(inout ck, "E0306", ex.start, ex.end);
+        error(
+            inout ck,
+            "E0306 destructure a temporary linear aggregate before projecting its fields",
+            ex.start,
+            ex.end
+        );
     }
     let mut step: ChunkSeq[u32] = ChunkSeq::new[u32]();
     step.push(ex.y);
     let field_ty = field_path(inout ck, base_ty, in step);
     if field_ty == NONE32 {
-        error(inout ck, "E0202", ex.start, ex.end);
+        error(inout ck, "E0202 unknown field", ex.start, ex.end);
         return hole;
     }
     field_ty
@@ -2473,7 +2481,12 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 open_literal_bindings(inout ck, stmt.pat, actual);
             }
             if unresolved(in ck.ctx.types, let_ty) {
-                error(inout ck, "E0208", value_ex.start, value_ex.end);
+                error(
+                    inout ck,
+                    "E0208 cannot infer an ownership-relevant type; add a type annotation",
+                    value_ex.start,
+                    value_ex.end
+                );
             }
             let pat_extra = ck.patx(stmt.pat);
             if !irrefutable(
@@ -2484,7 +2497,12 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 stmt.pat,
                 let_ty
             ) {
-                error(inout ck, "E0210", pat_extra.start, pat_extra.end);
+                error(
+                    inout ck,
+                    "E0210 let pattern must be irrefutable; use match",
+                    pat_extra.start,
+                    pat_extra.end
+                );
             }
             bind_mode(inout ck, stmt.pat, let_ty, P_SINK);
         } else {
@@ -2494,7 +2512,12 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             }
             if mode(inout ck, stmt_ty) == TyMode::Linear {
                 let value_ex = ck.ex(stmt.value);
-                error(inout ck, "E0302", value_ex.start, value_ex.end);
+                error(
+                    inout ck,
+                    "E0302 unused linear result must be consumed",
+                    value_ex.start,
+                    value_ex.end
+                );
             }
             if ck.ctx.types.name(stmt_ty) == known.never {
                 result = stmt_ty;
@@ -2738,7 +2761,7 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         let ty_node = ck.ctx.types.node(ty);
         if ty_node.kind == TyKind::Tuple {
             if pat.kid_count != ty_node.n {
-                error(inout ck, "E0211", extra.start, extra.end);
+                error(inout ck, "E0211 tuple pattern arity mismatch", extra.start, extra.end);
             }
             let mut zip_len = w(pat.kid_count);
             if w(ty_node.n) < zip_len {
@@ -2753,14 +2776,22 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
                 );
             }
         } else {
-            error(inout ck, "E0211", extra.start, extra.end);
+            error(inout ck, "E0211 tuple pattern requires tuple type", extra.start, extra.end);
         }
         return;
     }
     // A constructor pattern.
     let ctor = ctor_of(in ck, extra.qualifier, pat.name);
     if ctor == NONE64 {
-        error(inout ck, "E0211", extra.start, extra.end);
+        fail(
+            inout ck,
+            "E0211 unknown pattern constructor '$c'",
+            ctor_word(extra.qualifier, pat.name),
+            0,
+            0,
+            extra.start,
+            extra.end
+        );
         return;
     }
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
@@ -2770,7 +2801,15 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
     let mut vars = vars_new();
     if ty_node.kind == TyKind::Named {
         if ty_node.name != adt.name {
-            error(inout ck, "E0211", extra.start, extra.end);
+            fail(
+                inout ck,
+                "E0211 pattern '$c' does not match $t",
+                ctor_word(extra.qualifier, pat.name),
+                w(ty),
+                0,
+                extra.start,
+                extra.end
+            );
         }
         for i in 0..generics.len() {
             if i >= w(ty_node.n) {
@@ -2779,7 +2818,12 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
             vars.set(u32_at(in generics, i), item(in ck.ctx.types, add(w(ty_node.a), i)));
         }
     } else {
-        error(inout ck, "E0211", extra.start, extra.end);
+        error(
+            inout ck,
+            "E0211 constructor pattern requires an algebraic data type",
+            extra.start,
+            extra.end
+        );
     }
     let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..w(pat.kid_count) {
@@ -2793,7 +2837,7 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         }
         let sub_extra = ck.patx(sub_pat);
         if dup {
-            error(inout ck, "E0211", sub_extra.start, sub_extra.end);
+            error(inout ck, "E0211 duplicate pattern field", sub_extra.start, sub_extra.end);
         } else {
             seen.push(fname);
         }
@@ -2803,11 +2847,11 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
             let field_ty = substitute(inout ck.ctx.types, field.ty, in vars);
             bind_mode(inout ck, sub_pat, field_ty, pass);
         } else {
-            error(inout ck, "E0211", sub_extra.start, sub_extra.end);
+            error(inout ck, "E0211 unknown pattern field", sub_extra.start, sub_extra.end);
         }
     }
     if seen.len() != w(variant.fc) {
-        error(inout ck, "E0211", extra.start, extra.end);
+        error(inout ck, "E0211 pattern must name every field", extra.start, extra.end);
     }
 }
 
@@ -2818,7 +2862,15 @@ fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if ex.y == U_COMPLEMENT {
         // `check_complement`.
         if !integer_named(in ck, operand_ty) && operand_ty != ck.ctx.types.infer {
-            error(inout ck, "E0200", ex.start, ex.end);
+            fail(
+                inout ck,
+                "E0200 prefix '~' requires an integer operand, found $t",
+                w(operand_ty),
+                0,
+                0,
+                ex.start,
+                ex.end
+            );
         }
         return operand_ty;
     }
@@ -2832,7 +2884,7 @@ fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return bool_ty;
     }
     if !numeric(in ck, operand_ty) {
-        error(inout ck, "E0200", ex.start, ex.end);
+        error(inout ck, "E0200 negation requires a number", ex.start, ex.end);
     }
     // Overflow of a negation raises `Fail` (lane 8's effect rows).
     operand_ty
@@ -2853,34 +2905,9 @@ pub fn float_literal_tree(in ck: Ck, e: u32) -> bool {
     false
 }
 
-fn integer_named(in ck: Ck, ty: u32) -> bool {
+pub fn integer_named(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     node.kind == TyKind::Named && ck.ctx.world.k.is_integer(node.name)
-}
-
-// `Checker::shift_amount`: any integer kind, an unsuffixed literal being a
-// `u32`.
-fn shift_amount(inout ck: Ck, e: u32) {
-    let hole = ck.ctx.types.infer;
-    let known = ck.ctx.world.k;
-    let raw = expr_expected(inout ck, e, hole);
-    if ck.skip {
-        return;
-    }
-    let amount_ex = ck.ex(e);
-    let amount = if ck.ctx.types.kind(raw) == TyKind::Lit {
-        if !fits(known, known.u32_, lit_of(ck.ctx.types.node(raw))) {
-            error(inout ck, "E0209", amount_ex.start, amount_ex.end);
-        }
-        let u32_ty = named(inout ck, known.u32_);
-        record(inout ck, e, u32_ty);
-        u32_ty
-    } else {
-        raw
-    };
-    if !integer_named(in ck, amount) && amount != hole {
-        error(inout ck, "E0200", amount_ex.start, amount_ex.end);
-    }
 }
 
 // `Checker::shift_expr`: `a << n` and `a >> n` are `a`'s integer kind
@@ -2901,13 +2928,21 @@ fn shift_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if ck.ctx.types.kind(raw) == TyKind::Lit {
         record(inout ck, ex.x, ty);
     }
-    shift_amount(inout ck, ex.z);
+    shift_amount(inout ck, ex.z, ex.y, NONE32);
     if ck.skip {
         return hole;
     }
     if !integer_named(in ck, ty) && ty != hole {
         let left_ex = ck.ex(ex.x);
-        error(inout ck, "E0200", left_ex.start, left_ex.end);
+        fail(
+            inout ck,
+            "E0200 '$o' requires an integer operand, found $t",
+            w(ex.y),
+            w(ty),
+            0,
+            left_ex.start,
+            left_ex.end
+        );
     }
     ty
 }
@@ -2987,13 +3022,26 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let common_node = ck.ctx.types.node(common);
         let integer_kind = common_node.kind == TyKind::Named && known.is_integer(common_node.name);
         if !integer_kind && common != hole {
-            error(inout ck, "E0200", ex.start, ex.end);
+            fail(
+                inout ck,
+                "E0200 '$o' requires integer operands of one kind, found $t",
+                w(op),
+                w(common),
+                0,
+                ex.start,
+                ex.end
+            );
         }
     } else if (arithmetic || ordered) && !numeric(in ck, common) {
-        error(inout ck, "E0200", ex.start, ex.end);
+        error(inout ck, "E0200 this operator requires numeric operands", ex.start, ex.end);
     }
     if (op == B_EQ || op == B_NE) && mode(inout ck, common) == TyMode::Linear {
-        error(inout ck, "E0302", ex.start, ex.end);
+        error(
+            inout ck,
+            "E0302 equality cannot discharge linear obligations; compare copy fields and explicitly consume their owners",
+            ex.start,
+            ex.end
+        );
     }
     // Division by zero and overflow raise `Fail` (lane 8's effect rows).
     if logic || op == B_EQ || op == B_NE || ordered {
@@ -3053,7 +3101,12 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         in arm_pats,
         scrutinee_ty
     ) {
-        error(inout ck, "E0212", ex.start, ex.end);
+        error(
+            inout ck,
+            "E0212 non-exhaustive match; cover every variant and payload or add a wildcard",
+            ex.start,
+            ex.end
+        );
     }
     let mut result = named(inout ck, known.never);
     for i in 0..w(ex.n) {
@@ -3115,7 +3168,12 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let expected_node = ck.ctx.types.node(expected);
     let expects_fn = expected_node.kind == TyKind::Fn;
     if expects_fn && expected_node.n != sig.param_count {
-        error(inout ck, "E0207", ex.start, ex.end);
+        error(
+            inout ck,
+            "E0207 closure parameter count differs from expected function type",
+            ex.start,
+            ex.end
+        );
     }
     let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3124,14 +3182,24 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let mut ty = param.ty;
         if expects_fn && i < w(expected_node.n) {
             if param.pass != ck.ctx.types.param_pass(expected, i) {
-                error(inout ck, "E0308", param.start, param.end);
+                error(
+                    inout ck,
+                    "E0308 closure parameter passing mode differs from expected function type",
+                    param.start,
+                    param.end
+                );
             }
             if ty == hole {
                 ty = item(in ck.ctx.types, add(w(expected_node.a), i));
             }
         }
         if unresolved(in ck.ctx.types, ty) {
-            error(inout ck, "E0102", param.start, param.end);
+            error(
+                inout ck,
+                "E0102 closure parameters need a type annotation when no expected type is available",
+                param.start,
+                param.end
+            );
         }
         params.push(ty);
         passes.push(param.pass);
@@ -3163,7 +3231,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         wrapping_u8(w(wrapping_sub(ex.m, 1)))
     };
     if inferred_mode > closure_mode {
-        error(inout ck, "E0310", ex.start, ex.end);
+        error(inout ck, "E0310 closure mode cannot weaken its captured values", ex.start, ex.end);
     }
     // The declared instances, labeled by the capability in scope or else
     // latently (`$latent:c<start>::<Eff>`).
@@ -3603,7 +3671,12 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return try_option(inout ck, ex, ck.ctx.types.arg(ty, 0));
     }
     if node.kind != TyKind::Named || node.name != result_sym || node.n != 2 {
-        error(inout ck, "E0200", ex.start, ex.end);
+        error(
+            inout ck,
+            "E0200 '?' requires Result[T, E], or Option[T] in a function returning Option",
+            ex.start,
+            ex.end
+        );
         return hole;
     }
     if ck.frames.len() != 0 || handler_observing(in ck) {
@@ -3635,7 +3708,12 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
         && result_node.name == option_sym
         && result_node.n == 1;
     if !returns_option && result != hole {
-        error(inout ck, "E0200", ex.start, ex.end);
+        error(
+            inout ck,
+            "E0200 '?' on Option[T] requires a function returning Option",
+            ex.start,
+            ex.end
+        );
         return hole;
     }
     payload
@@ -3896,7 +3974,12 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
     }
     if mode(inout ck, body_ty) == TyMode::Linear {
         let body_ex = ck.ex(body);
-        error(inout ck, "E0302", body_ex.start, body_ex.end);
+        error(
+            inout ck,
+            "E0302 unused linear loop body value must be consumed",
+            body_ex.start,
+            body_ex.end
+        );
     }
     let result = if frame.result == NONE32 {
         named(inout ck, known.never)
@@ -3962,7 +4045,15 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
         expect_type(inout ck, element, a, start_ex.start, start_ex.end);
         expect_type(inout ck, element, b, end_ex.start, end_ex.end);
     } else if !unresolved(in ck.ctx.types, element) {
-        error(inout ck, "E0200", iter.start, iter.end);
+        fail(
+            inout ck,
+            "E0200 'for' range bounds must be integers, found $t",
+            w(element),
+            0,
+            0,
+            iter.start,
+            iter.end
+        );
     }
     constrain_literals(inout ck, iter.x, element);
     constrain_literals(inout ck, iter.z, element);
@@ -3983,7 +4074,7 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
         ex.y,
         element
     ) {
-        error(inout ck, "E0210", pat_extra.start, pat_extra.end);
+        error(inout ck, "E0210 'for' pattern must be irrefutable", pat_extra.start, pat_extra.end);
     }
     let unit = ck.ctx.types.unit;
     loop_body(inout ck, ex.z, unit, false, ex.y, element)
@@ -4026,7 +4117,12 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     let actual = if ex.y != 0 {
         if !outer.value {
             let value_ex = ck.ex(ex.x);
-            error(inout ck, "E0213", value_ex.start, value_ex.end);
+            error(
+                inout ck,
+                "E0213 'break' in a 'for' loop takes no value",
+                value_ex.start,
+                value_ex.end
+            );
         }
         expr_expected(inout ck, ex.x, outer.expected)
     } else {
@@ -4090,10 +4186,20 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
     let target_ex = ck.ex(ex.x);
     if mode(inout ck, expected) == TyMode::Linear {
-        error(inout ck, "E0302", target_ex.start, target_ex.end);
+        error(
+            inout ck,
+            "E0302 assignment cannot discard an existing linear value",
+            target_ex.start,
+            target_ex.end
+        );
     }
     if ex.y != 0 && !numeric(in ck, expected) {
-        error(inout ck, "E0200", target_ex.start, target_ex.end);
+        error(
+            inout ck,
+            "E0200 compound assignment requires numeric operands",
+            target_ex.start,
+            target_ex.end
+        );
     }
     ck.ctx.types.unit
 }
@@ -4149,7 +4255,7 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
     } else {
         let t = expr(inout ck, index);
         if !ck.skip && !integer(in ck, t) {
-            error(inout ck, "E0200", index_ex.start, index_ex.end);
+            error(inout ck, "E0200 index must be an integer", index_ex.start, index_ex.end);
         }
         t
     };
@@ -4160,10 +4266,15 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
     let value_ex = ck.ex(value);
     expect_type(inout ck, element, actual, value_ex.start, value_ex.end);
     if mode(inout ck, element) != TyMode::Copy {
-        error(inout ck, "E0311", value_ex.start, value_ex.end);
+        error(
+            inout ck,
+            "E0311 array element writes need copy elements",
+            value_ex.start,
+            value_ex.end
+        );
     }
     if ex.y != 0 && !numeric(in ck, element) {
-        error(inout ck, "E0200", ex.start, ex.end);
+        error(inout ck, "E0200 compound assignment requires numeric operands", ex.start, ex.end);
     }
     let recorded_index = u32_at(in ck.ex_types, w(index));
     let pair_index = if recorded_index == NONE32 {
@@ -4212,67 +4323,6 @@ fn is_wrapping(in ck: Ck, name: u32) -> bool {
         || is_qualified(in ck, name, WRAPPING_MUL)
 }
 
-// `Checker::wrapping_call`: two operands of one integer kind, the goal's
-// when it is an integer kind; literal operands settle at the common kind.
-fn wrapping_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
-    let hole = ck.ctx.types.infer;
-    if ex.m != 0 {
-        error(inout ck, "E0207", ex.start, ex.end);
-    }
-    if ex.n != 2 {
-        error(inout ck, "E0207", ex.start, ex.end);
-    }
-    for i in 0..w(ex.n) {
-        let arg = ck.arg(add(w(ex.a), i));
-        if arg.pass != P_IN || arg.explicit {
-            let arg_ex = ck.ex(arg.expr);
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
-        }
-    }
-    let goal = if integer_named(in ck, expected) {
-        expected
-    } else {
-        hole
-    };
-    let mut common = goal;
-    let mut actuals: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..w(ex.n) {
-        let arg = ck.arg(add(w(ex.a), i));
-        let common_lit = ck.ctx.types.kind(common) == TyKind::Lit;
-        let arg_goal = if common_lit { hole } else { common };
-        let t = expr_expected(inout ck, arg.expr, arg_goal);
-        if ck.skip {
-            return hole;
-        }
-        if common == hole || common_lit {
-            let both_lit = common_lit && ck.ctx.types.kind(t) == TyKind::Lit;
-            common = if both_lit {
-                let a = lit_of(ck.ctx.types.node(common));
-                let b = lit_of(ck.ctx.types.node(t));
-                mk_lit(inout ck.ctx.types, lit_max(a, b))
-            } else {
-                t
-            };
-        }
-        actuals.push(t);
-    }
-    let settled = default_type(inout ck.ctx.types, common);
-    if !integer_named(in ck, settled) {
-        error(inout ck, "E0200", ex.start, ex.end);
-        return hole;
-    }
-    for i in 0..w(ex.n) {
-        let arg = ck.arg(add(w(ex.a), i));
-        let arg_ex = ck.ex(arg.expr);
-        let t = u32_at(in actuals, i);
-        expect_type(inout ck, settled, t, arg_ex.start, arg_ex.end);
-        if ck.ctx.types.kind(t) == TyKind::Lit {
-            record(inout ck, arg.expr, settled);
-        }
-    }
-    settled
-}
-
 fn is_bit_intrinsic(in ck: Ck, name: u32) -> bool {
     is_qualified(in ck, name, BIT_AND)
         || is_qualified(in ck, name, BIT_OR)
@@ -4283,48 +4333,6 @@ fn is_bit_intrinsic(in ck: Ck, name: u32) -> bool {
 
 fn is_rotate(in ck: Ck, name: u32) -> bool {
     is_qualified(in ck, name, ROTATE_LEFT) || is_qualified(in ck, name, ROTATE_RIGHT)
-}
-
-// `Checker::rotate_call`: `rotate_left(a, n)` and `rotate_right(a, n)` are
-// `a`'s integer kind (a literal `a` defaults); `n` is a shift amount.
-fn rotate_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
-    let hole = ck.ctx.types.infer;
-    if ex.m != 0 || ex.n != ROTATE_OPERANDS {
-        error(inout ck, "E0207", ex.start, ex.end);
-    }
-    for i in 0..w(ex.n) {
-        let arg = ck.arg(add(w(ex.a), i));
-        if arg.pass != P_IN || arg.explicit {
-            let arg_ex = ck.ex(arg.expr);
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
-        }
-    }
-    if ex.n == 0 {
-        return hole;
-    }
-    let first = ck.arg(w(ex.a)).expr;
-    let goal = if integer_named(in ck, expected) {
-        expected
-    } else {
-        hole
-    };
-    let raw = expr_expected(inout ck, first, goal);
-    if ck.skip {
-        return hole;
-    }
-    let ty = default_type(inout ck.ctx.types, raw);
-    if ck.ctx.types.kind(raw) == TyKind::Lit {
-        record(inout ck, first, ty);
-    }
-    if !integer_named(in ck, ty) && ty != hole {
-        let first_ex = ck.ex(first);
-        error(inout ck, "E0200", first_ex.start, first_ex.end);
-    }
-    if ex.n > 1 {
-        let amount = ck.arg(add(w(ex.a), 1)).expr;
-        shift_amount(inout ck, amount);
-    }
-    ty
 }
 
 // The end of `Checker::call`: a callee of a function type (a function
@@ -4338,7 +4346,7 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let node = ck.ctx.types.node(t);
     if node.kind != TyKind::Fn {
-        error(inout ck, "E0206", ex.start, ex.end);
+        fail(inout ck, "E0206 $t is not callable", w(t), 0, 0, ex.start, ex.end);
         return hole;
     }
     let param_start = ck.params.len();
@@ -4423,108 +4431,6 @@ fn table_function(inout ck: Ck, name: u32) -> u32 {
         return NONE32;
     }
     fn_index(in ck, constant)
-}
-
-// Whether `ty` mentions `Slice` anywhere (`seq::mentions_slice`).
-fn mentions_slice(in ck: Ck, ty: u32) -> bool {
-    let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice {
-        return true;
-    }
-    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
-        for i in 0..w(node.n) {
-            if mentions_slice(in ck, item(in ck.ctx.types, add(w(node.a), i))) {
-                return true;
-            }
-        }
-    }
-    node.kind == TyKind::Fn && mentions_slice(in ck, node.r)
-}
-
-// Whether one field path is a prefix of the other (`Place::overlaps` for
-// places of one root).
-fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
-    let mut shared = a.len();
-    if b.len() < shared {
-        shared = b.len();
-    }
-    for i in 0..shared {
-        if u32_at(in a, i) != u32_at(in b, i) {
-            return false;
-        }
-    }
-    true
-}
-
-// `Checker::place_primitive_call`: `swap(inout a, inout b)` and
-// `replace(inout a, v)` exchange values of one type between disjoint
-// places. Element places (`swap(inout xs[i], inout xs[j])`) are not ported.
-fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
-    let hole = ck.ctx.types.infer;
-    let known = ck.ctx.world.k;
-    if ex.m != 0 {
-        error(inout ck, "E0207", ex.start, ex.end);
-    }
-    if ex.n != PLACE_PRIMITIVE_OPERANDS {
-        error(inout ck, "E0207", ex.start, ex.end);
-    }
-    let mut first = hole;
-    let mut first_root = NONE32;
-    let mut first_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..w(ex.n) {
-        let arg = actual_arg(in ck, ex, i);
-        let arg_ex = ck.ex(arg.expr);
-        if i >= w(PLACE_PRIMITIVE_OPERANDS) {
-            let extra = expr(inout ck, arg.expr);
-        } else if i == 1 && !swap {
-            if arg.explicit && arg.pass != P_SINK {
-                error(inout ck, "E0308", arg_ex.start, arg_ex.end);
-            }
-            let t = expr_expected(inout ck, arg.expr, first);
-            expect_type(inout ck, first, t, arg_ex.start, arg_ex.end);
-        } else {
-            if !(arg.explicit && arg.pass == P_INOUT) {
-                error(inout ck, "E0308", arg_ex.start, arg_ex.end);
-            }
-            if arg_ex.kind == E_INDEX {
-                ck.skip = true;
-                return hole;
-            }
-            let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let root = place_of(in ck, arg.expr, inout path);
-            if root == NONE32 {
-                error(inout ck, "E0300", arg_ex.start, arg_ex.end);
-                let value = expr(inout ck, arg.expr);
-            } else {
-                let t = expr(inout ck, arg.expr);
-                if ck.skip {
-                    return hole;
-                }
-                if mentions_slice(in ck, t) || is_str(in ck, t) {
-                    error(inout ck, "E1520", arg_ex.start, arg_ex.end);
-                }
-                if i == 0 {
-                    first = t;
-                    first_root = root;
-                    first_path = path;
-                } else {
-                    expect_type(inout ck, first, t, arg_ex.start, arg_ex.end);
-                    let interchangeable = compatible(in ck.ctx.types, known, first, t)
-                        && compatible(in ck.ctx.types, known, t, first);
-                    if first != hole && t != hole && !interchangeable {
-                        error(inout ck, "E0403", arg_ex.start, arg_ex.end);
-                    }
-                    if first_root == root && paths_overlap(in first_path, in path) {
-                        error(inout ck, "E0301", arg_ex.start, arg_ex.end);
-                    }
-                }
-            }
-        }
-        if ck.skip {
-            return hole;
-        }
-    }
-    if swap { ck.ctx.types.unit } else { first }
 }
 
 // Whether the path `name` has `REGION_EFFECT` before its first `::`.
@@ -4647,7 +4553,12 @@ fn call_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
         if is_region_path(inout ck, callee.x) && region_active(inout ck) {
             // Region operations go through their capability (`r.box(v)`).
-            error(inout ck, "E0790", ex.start, ex.end);
+            error(
+                inout ck,
+                "E0790 region operations are called through their capability, as in `r.box(value)`",
+                ex.start,
+                ex.end
+            );
             for i in 0..w(ex.n) {
                 let arg = actual_arg(in ck, ex, i);
                 let t = expr(inout ck, arg.expr);
@@ -4683,10 +4594,26 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let box_sym = ck.ctx.world.k.box_;
     if ex.m > 1 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E0207 '$e' expects at most 1 type argument, found $d",
+            w(ex.x),
+            w(ex.m),
+            0,
+            ex.start,
+            ex.end
+        );
     }
     if ex.n != 1 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E0207 '$e' expects 1 argument, found $d",
+            w(ex.x),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end
+        );
         for i in 0..w(ex.n) {
             let t = expr(inout ck, actual_arg(in ck, ex, i).expr);
         }
@@ -4697,7 +4624,15 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let arg = actual_arg(in ck, ex, 0);
     let arg_ex = ck.ex(arg.expr);
     if arg.explicit && arg.pass != P_SINK {
-        error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+        fail(
+            inout ck,
+            "E0308 argument mode $p does not match Sink parameter",
+            widen_u64(arg.pass),
+            0,
+            0,
+            arg_ex.start,
+            arg_ex.end
+        );
     }
     let inner_expected = if ex.m != 0 {
         u32_at(in ck.targs, w(ex.b))
@@ -5173,11 +5108,19 @@ fn apply_args(
         vars.set(generic.name, targ);
     }
     if explicit < types.len() {
-        error(inout ck, "E0205", ex.start, ex.end);
+        error(inout ck, "E0205 too many type arguments", ex.start, ex.end);
     }
     let call_args = actuals_of(in ck, ex, receiver);
     if call_args.len() != w(sig.param_count) {
-        error(inout ck, "E0207", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E0207 '$n' expects $d arguments, found $d",
+            w(sig.name),
+            w(sig.param_count),
+            call_args.len(),
+            ex.start,
+            ex.end
+        );
     }
     let mut zip_len = call_args.len();
     if w(sig.param_count) < zip_len {
@@ -5189,7 +5132,15 @@ fn apply_args(
         let param = ck.param(add(w(sig.param_start), i));
         let arg_ex = ck.ex(arg.expr);
         if arg.explicit && arg.pass != param.pass {
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0308 argument mode $p does not match $p parameter",
+                widen_u64(arg.pass),
+                widen_u64(param.pass),
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         }
         let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut place = place_of(in ck, arg.expr, inout path);
@@ -5208,7 +5159,7 @@ fn apply_args(
             place = 0;
         }
         if param.pass == P_INOUT && place == NONE32 {
-            error(inout ck, "E0300", arg_ex.start, arg_ex.end);
+            error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
         }
         let context = with_infer(in ck, in vars, in generics);
         let target = capability_target(inout ck, sig, param.ty, in context);
@@ -5262,10 +5213,20 @@ fn apply_args(
             checked
         };
         if param.pass != P_SINK && place == NONE32 && mode(inout ck, actual) == TyMode::Linear {
-            error(inout ck, "E0302", arg_ex.start, arg_ex.end);
+            error(
+                inout ck,
+                "E0302 bind a temporary linear value before borrowing it, then consume it explicitly",
+                arg_ex.start,
+                arg_ex.end
+            );
         }
         if param.pass == P_INOUT && !compatible(in ck.ctx.types, known, actual, target) {
-            error(inout ck, "E0403", arg_ex.start, arg_ex.end);
+            error(
+                inout ck,
+                "E0403 inout arguments must preserve the place's capability scope and value type",
+                arg_ex.start,
+                arg_ex.end
+            );
         }
         infer(inout ck.ctx.types, known, param.ty, actual, in generics, inout vars);
         actuals.push(actual);
@@ -5535,7 +5496,10 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
         }
         if round > add(fn_count, INFERENCE_SLACK_ROUNDS) {
             // E0408: inference did not converge.
-            put(inout ck.out, "D E0408 0 0\n");
+            put(
+                inout ck.out,
+                "D E0408 0 0 capability and continuation effect inference did not converge; add explicit type/effect annotations\n"
+            );
             break;
         }
         for u in 0..updates.len() / 2 {

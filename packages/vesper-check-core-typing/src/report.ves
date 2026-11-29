@@ -1,0 +1,512 @@
+// The diagnostics of core typing as text rows, with Rust's messages
+// (`Checker::error`, `Checker::related` and `Checker::help` of
+// src/check.rs):
+//
+//   D code start end message   a diagnostic
+//   L start end label          a related label of the diagnostic before
+//   N help                     the help of the diagnostic before
+//
+// A `D` row without a message is a diagnostic whose message is not ported
+// yet (or one whose types this module cannot print as Rust does).
+//
+// A call site names the code and the message in one key, `"CODE message"`.
+// The message of `fail` is a template: each `$` directive prints the next
+// argument, as
+//
+//   $t  a type (`impl Display for Type`)
+//   $n  a symbol
+//   $d  a decimal number
+//   $m  a mode (`{:?}` of `Mode`)
+//   $p  a pass (`{:?}` of `Pass`)
+//   $x  the place an expression names (`Place::display`)
+//   $e  the name an expression spells (a callee's)
+//   $o  a binary operator, by its `B_*` code
+//   $c  a constructor name, `ctor_word(qualifier, name)`
+
+use @vesper/check-data::types::{display, TyKind};
+use @vesper/check-data::world::{Generic};
+use self::exprs::{Ck, mode, named, place_of};
+use self::ints::{Lit};
+use self::relations::{item, mk_lit};
+use self::regions::{region_cross, row_label};
+
+const NONE32: u32 = 4294967295;
+
+// Row tags.
+const ROW_DIAGNOSTIC: Str = "D ";
+const ROW_RELATED: Str = "L ";
+const ROW_HELP: Str = "N ";
+
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const DOT: u8 = 46;
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+
+// The directive sigil and its kinds.
+const SIGIL: u8 = 36;
+const ARG_TYPE: u8 = 116;
+const ARG_SYMBOL: u8 = 110;
+const ARG_DECIMAL: u8 = 100;
+const ARG_MODE: u8 = 109;
+const ARG_PASS: u8 = 112;
+const ARG_PLACE: u8 = 120;
+const ARG_NAME: u8 = 101;
+const ARG_OPERATOR: u8 = 111;
+const ARG_CONSTRUCTOR: u8 = 99;
+
+// `ctor_word`: the qualifier (symbol + 1, 0 for none, NONE32 for a path
+// of more than two segments) above the name.
+const HALF_BITS: u64 = 32;
+const LOW_HALF: u64 = 4294967295;
+const PATH_SEPARATOR: Str = "::";
+// `TiledSeq[T, r]`: the arity of a region-allocated tiled sequence.
+const TILED_REGION_ARITY: u64 = 2;
+
+// The operators by their `B_*` codes (exprs.ves), from 1.
+const OPERATORS: Str = "+ - * / % == != < <= > >= && || & | ^ << >>";
+
+// `regions::source_label`'s capability prefixes, and `regions::display`'s
+// punctuation.
+const CAP_PREFIX: Str = "$cap";
+const FNCAP_PREFIX: Str = "$fncap:";
+const COLON: u8 = 58;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const LIST_SEPARATOR: Str = ", ";
+// The label E0791 names when the block has none.
+const DEFAULT_REGION_LABEL: Str = "r";
+
+// How many arguments a template takes at most.
+const MAX_ARGS: u64 = 3;
+
+// `{:?}` of `Mode` and `Pass`, by their words.
+const MODE_COPY: u64 = 0;
+const MODE_AFFINE: u64 = 1;
+const PASS_IN: u64 = 0;
+const PASS_INOUT: u64 = 1;
+
+fn put(inout out: ChunkSeq[u8], in text: Str) {
+    out.extend(in text.as_bytes());
+}
+
+fn put_decimal(inout out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_decimal(inout out, value / DECIMAL);
+    }
+    out.push(wrapping_u8(wrapping_add(value % DECIMAL, DIGIT_ZERO)));
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// The index of the first space of `key`, or its length.
+fn code_end(in key: Slice[u8]) -> u64 {
+    for i in 0..key.len() {
+        if byte_at(in key, i) == SPACE {
+            return i;
+        }
+    }
+    key.len()
+}
+
+// Whether `ty` mentions a region handle (`regions::mismatch`'s
+// `mentions`): Rust prints those with `regions::display`.
+pub fn mentions_region(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    let known = ck.ctx.world.k;
+    if node.kind == TyKind::Named {
+        if node.name == known.region_box || node.name == known.watermark {
+            return true;
+        }
+        if node.name == known.tiled_seq && widen_u64(node.n) == TILED_REGION_ARITY {
+            return true;
+        }
+    } else if node.kind != TyKind::Tuple {
+        return false;
+    }
+    for i in 0..widen_u64(node.n) {
+        if mentions_region(in ck, item(in ck.ctx.types, wrapping_add(widen_u64(node.a), i))) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the type prints as Rust prints it: no region handle, no
+// effect row and no inference hole.
+fn printable(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 || mentions_region(in ck, ty) {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Row || ty == ck.ctx.types.infer {
+        return false;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..widen_u64(node.n) {
+            if !printable(in ck, item(in ck.ctx.types, wrapping_add(widen_u64(node.a), i))) {
+                return false;
+            }
+        }
+    }
+    if node.kind == TyKind::Fn && !printable(in ck, node.r) {
+        return false;
+    }
+    true
+}
+
+// The place an expression names, `root.field.field`; false when it names
+// none.
+fn put_place(in ck: Ck, e: u32, inout out: ChunkSeq[u8]) -> bool {
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, e, inout path);
+    if root == NONE32 {
+        return false;
+    }
+    ck.ctx.names.write(root, inout out);
+    for i in 0..path.len() {
+        out.push(DOT);
+        match path.try_get(i) {
+            Option::Some(sym) => ck.ctx.names.write(sym, inout out),
+            Option::None => {},
+        }
+    }
+    true
+}
+
+// A constructor name as one word: the qualifier above the name.
+pub fn ctor_word(qualifier: u32, name: u32) -> u64 {
+    (widen_u64(qualifier) << HALF_BITS) | widen_u64(name)
+}
+
+fn put_constructor(in ck: Ck, word: u64, inout out: ChunkSeq[u8]) -> bool {
+    let qualifier = wrapping_u32(word >> HALF_BITS);
+    if qualifier == NONE32 {
+        return false;
+    }
+    if qualifier != 0 {
+        ck.ctx.names.write(wrapping_sub(qualifier, 1), inout out);
+        put(inout out, PATH_SEPARATOR);
+    }
+    ck.ctx.names.write(wrapping_u32(word & LOW_HALF), inout out);
+    true
+}
+
+// The `code`th operator of OPERATORS (from 1).
+fn put_operator(code: u64, inout out: ChunkSeq[u8]) -> bool {
+    let table = OPERATORS.as_bytes();
+    let mut at: u64 = 1;
+    let mut found = false;
+    for i in 0..table.len() {
+        let ch = byte_at(in table, i);
+        if ch == SPACE {
+            at = wrapping_add(at, 1);
+        } else if at == code {
+            out.push(ch);
+            found = true;
+        }
+    }
+    found
+}
+
+fn arg_of(i: u64, a: u64, b: u64, c: u64) -> u64 {
+    if i == 0 {
+        a
+    } else if i == 1 {
+        b
+    } else {
+        c
+    }
+}
+
+// The message of `template` with its arguments; false when one of them
+// does not print as Rust prints it.
+fn render(
+    in ck: Ck,
+    in template: Slice[u8],
+    a: u64,
+    b: u64,
+    c: u64,
+    inout out: ChunkSeq[u8]
+) -> bool {
+    let mut next: u64 = 0;
+    let mut directive = false;
+    for i in 0..template.len() {
+        let ch = byte_at(in template, i);
+        if !directive {
+            if ch == SIGIL {
+                directive = true;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        directive = false;
+        if next >= MAX_ARGS {
+            return false;
+        }
+        let value = arg_of(next, a, b, c);
+        next = wrapping_add(next, 1);
+        if ch == ARG_TYPE {
+            let ty = wrapping_u32(value);
+            if !printable(in ck, ty) {
+                return false;
+            }
+            display(in ck.ctx.types, in ck.ctx.names, ty, inout out);
+        } else if ch == ARG_SYMBOL {
+            ck.ctx.names.write(wrapping_u32(value), inout out);
+        } else if ch == ARG_DECIMAL {
+            put_decimal(inout out, value);
+        } else if ch == ARG_MODE {
+            if value == MODE_COPY {
+                put(inout out, "Copy");
+            } else if value == MODE_AFFINE {
+                put(inout out, "Affine");
+            } else {
+                put(inout out, "Linear");
+            }
+        } else if ch == ARG_PASS {
+            if value == PASS_IN {
+                put(inout out, "In");
+            } else if value == PASS_INOUT {
+                put(inout out, "Inout");
+            } else {
+                put(inout out, "Sink");
+            }
+        } else if ch == ARG_PLACE {
+            if !put_place(in ck, wrapping_u32(value), inout out) {
+                return false;
+            }
+        } else if ch == ARG_NAME {
+            ck.ctx.names.write(ck.ex(wrapping_u32(value)).x, inout out);
+        } else if ch == ARG_OPERATOR {
+            if !put_operator(value, inout out) {
+                return false;
+            }
+        } else if ch == ARG_CONSTRUCTOR {
+            if !put_constructor(in ck, value, inout out) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// A `D` row: the key's code, the span and, when it renders, the message.
+fn row(inout ck: Ck, in bytes: Slice[u8], a: u64, b: u64, c: u64, start: u64, end: u64) {
+    ck.errors = wrapping_add(ck.errors, 1);
+    let code = code_end(in bytes);
+    let mut message = ChunkSeq::new[u8]();
+    let rendered = code < bytes.len()
+        && render(in ck, in bytes[wrapping_add(code, 1)..bytes.len()], a, b, c, inout message);
+    put(inout ck.out, ROW_DIAGNOSTIC);
+    ck.out.extend(in bytes[0..code]);
+    ck.out.push(SPACE);
+    put_decimal(inout ck.out, start);
+    ck.out.push(SPACE);
+    put_decimal(inout ck.out, end);
+    if rendered {
+        ck.out.push(SPACE);
+        ck.out.extend(in message.as_slice());
+    }
+    ck.out.push(NEWLINE);
+}
+
+// `Checker::error` with a fixed message (`key` is `"CODE message"`, or
+// the code alone for a message not ported yet).
+pub fn error(inout ck: Ck, in key: Str, start: u64, end: u64) {
+    row(inout ck, in key.as_bytes(), 0, 0, 0, start, end);
+}
+
+// `Checker::error` with a message template and its arguments.
+pub fn fail(inout ck: Ck, in key: Str, a: u64, b: u64, c: u64, start: u64, end: u64) {
+    row(inout ck, in key.as_bytes(), a, b, c, start, end);
+}
+
+// `Checker::related`: a label of the diagnostic before.
+pub fn related(inout ck: Ck, start: u64, end: u64, in label: Str) {
+    put(inout ck.out, ROW_RELATED);
+    put_decimal(inout ck.out, start);
+    ck.out.push(SPACE);
+    put_decimal(inout ck.out, end);
+    ck.out.push(SPACE);
+    put(inout ck.out, label);
+    ck.out.push(NEWLINE);
+}
+
+// `Checker::help`: the help of the diagnostic before.
+pub fn help(inout ck: Ck, in text: Str) {
+    put(inout ck.out, ROW_HELP);
+    put(inout ck.out, text);
+    ck.out.push(NEWLINE);
+}
+
+// `Checker::expect_type`'s diagnostic: `regions::mismatch` for types
+// with region handles (not ported), else E0200.
+pub fn mismatch(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u64) {
+    if mentions_region(in ck, expected) || mentions_region(in ck, actual) {
+        if region_cross(in ck, expected, actual) {
+            error(inout ck, "E0792", start, end);
+        } else {
+            error(inout ck, "E0200", start, end);
+        }
+        return;
+    }
+    fail(
+        inout ck,
+        "E0200 expected $t, found $t",
+        widen_u64(expected),
+        widen_u64(actual),
+        0,
+        start,
+        end
+    );
+}
+
+// E0209 for a literal outside its contextual integer kind.
+pub fn literal_range(inout ck: Ck, value: Lit, kind: u32, start: u64, end: u64) {
+    let literal = mk_lit(inout ck.ctx.types, value);
+    let kind_ty = named(inout ck, kind);
+    fail(
+        inout ck,
+        "E0209 $t is outside the range of $t",
+        widen_u64(literal),
+        widen_u64(kind_ty),
+        0,
+        start,
+        end
+    );
+}
+
+// `generic_bounds`' E0205 for a type above its generic's mode bound.
+pub fn bound_error(inout ck: Ck, generic: Generic, ty: u32, start: u64, end: u64) {
+    let ty_mode = mode(inout ck, ty);
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, "E0205 type $t has mode $m, exceeding $m bound for ");
+    ck.ctx.names.write(generic.name, inout message);
+    row(
+        inout ck,
+        in message.as_slice(),
+        widen_u64(ty),
+        widen_u64(ty_mode),
+        widen_u64(generic.bound),
+        start,
+        end
+    );
+}
+
+// Whether `text` starts with `prefix`.
+fn has_prefix(in text: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if p.len() > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_at(in text, i) != byte_at(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `regions::source_label`: the readable name of a capability label
+// (symbol + 1).
+fn put_source_label(in ck: Ck, label: u32, inout out: ChunkSeq[u8]) {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(wrapping_sub(label, 1), inout text);
+    let t = text.as_slice();
+    let fncap = FNCAP_PREFIX.len();
+    let cap = CAP_PREFIX.len();
+    if has_prefix(in t, FNCAP_PREFIX) {
+        // `$fncap:<function>:<index>`: the function.
+        let mut cut = t.len();
+        for i in fncap..t.len() {
+            if byte_at(in t, i) == COLON {
+                cut = i;
+            }
+        }
+        put(inout out, "region of ");
+        out.extend(in t[fncap..cut]);
+    } else if has_prefix(in t, CAP_PREFIX) {
+        put(inout out, "region@");
+        out.extend(in t[cap..t.len()]);
+    } else if byte_at(in t, 0) == SIGIL {
+        put(inout out, "region");
+    } else {
+        out.extend(in t);
+    }
+}
+
+// `regions::display`: a type with its region capabilities readable;
+// false for one this module does not print as Rust does.
+fn region_display(in ck: Ck, ty: u32, inout out: ChunkSeq[u8]) -> bool {
+    let label = row_label(in ck, ty);
+    if label != 0 {
+        put_source_label(in ck, label, inout out);
+        return true;
+    }
+    let node = ck.ctx.types.node(ty);
+    let tuple = node.kind == TyKind::Tuple;
+    if (node.kind == TyKind::Named && node.n != 0) || tuple {
+        if tuple {
+            out.push(OPEN_PAREN);
+        } else {
+            ck.ctx.names.write(node.name, inout out);
+            out.push(OPEN_BRACKET);
+        }
+        for i in 0..widen_u64(node.n) {
+            if i > 0 {
+                put(inout out, LIST_SEPARATOR);
+            }
+            let arg = item(in ck.ctx.types, wrapping_add(widen_u64(node.a), i));
+            if !region_display(in ck, arg, inout out) {
+                return false;
+            }
+        }
+        if tuple {
+            out.push(CLOSE_PAREN);
+        } else {
+            out.push(CLOSE_BRACKET);
+        }
+        return true;
+    }
+    if !printable(in ck, ty) {
+        return false;
+    }
+    display(in ck.ctx.types, in ck.ctx.names, ty, inout out);
+    true
+}
+
+// E0791: a region block's result holds a reference into the region
+// (`label` is the block's label, symbol + 1, or 0).
+pub fn escape_error(inout ck: Ck, label: u32, ty: u32, start: u64, end: u64) {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, "E0791 a reference into region '");
+    if label == 0 {
+        put(inout message, DEFAULT_REGION_LABEL);
+    } else {
+        ck.ctx.names.write(wrapping_sub(label, 1), inout message);
+    }
+    put(inout message, "' escapes its block as ");
+    if region_display(in ck, ty, inout message) {
+        row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+        help(
+            inout ck,
+            "[T-RegionScope] requires r not to occur in the block's result type; copy the payload out with get or take"
+        );
+    } else {
+        error(inout ck, "E0791", start, end);
+    }
+}

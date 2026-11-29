@@ -7,10 +7,10 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
     Bind, Ck, Ex, HandlerObs, Inst, bind_mode, cap_label, clause_at, constrain_literals,
-    effect_decl, error, expect_type, expr, expr_expected, handler_label, handler_observing,
-    holds_wide, inc32w, is_named, join, note, observe_handled, put, put_u64, region_block,
-    same_inst_args
+    effect_decl, expect_type, expr, expr_expected, handler_label, handler_observing, holds_wide,
+    inc32w, is_named, join, note, observe_handled, put, put_u64, region_block, same_inst_args
 };
+use self::report::{error, escape_error, fail, help};
 use self::relations::{item, unresolved};
 use self::patterns::{irrefutable};
 use self::methods::{is_qualified};
@@ -340,7 +340,13 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let mut region = false;
     if is_qualified(in ck, ex.y, REGION_EFFECT) && region_active(inout ck) {
         if !region_block(inout ck, ex) {
-            error(inout ck, "E0797", ex.start, ex.end);
+            error(
+                inout ck,
+                "E0797 the built-in Region effect cannot be handled by hand",
+                ex.start,
+                ex.end
+            );
+            help(inout ck, "open a lexical region with `region r { ... }`");
             return hole;
         }
         region = true;
@@ -351,7 +357,15 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     if ex.m != decl.generic_count {
-        error(inout ck, "E0400", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E0400 handler for '$n' requires $d type arguments",
+            w(ex.y),
+            w(decl.generic_count),
+            0,
+            ex.start,
+            ex.end
+        );
     }
     for i in 0..w(ex.m) {
         note(inout ck, u32_at(in ck.targs, add(w(ex.b), i)));
@@ -408,9 +422,14 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     if contains_capability(in ck, body_ty, cap_label) {
         if region {
-            error(inout ck, "E0791", ex.start, ex.end);
+            escape_error(inout ck, label, body_ty, ex.start, ex.end);
         } else {
-            error(inout ck, "E0403", ex.start, ex.end);
+            error(
+                inout ck,
+                "E0403 lexical effect capability escapes its handler",
+                ex.start,
+                ex.end
+            );
         }
     }
     let return_ty = if ex.z != NONE32 {
@@ -425,7 +444,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let ret_pat = u32_at(in ck.clause_pats, w(ret.pat_start));
     if !clause_pattern(inout ck, ret_pat, return_ty) {
         let extra = ck.patx(ret_pat);
-        error(inout ck, "E0210", extra.start, extra.end);
+        error(inout ck, "E0210 handler return pattern must be irrefutable", extra.start, extra.end);
     }
     bind_mode(inout ck, ret_pat, return_ty, P_SINK);
     ck.no_return = inc(ck.no_return);
@@ -458,7 +477,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let body_ex = ck.ex(clause.body);
         for i in 0..seen.len() {
             if u32_at(in seen, i) == clause.name {
-                error(inout ck, "E0405", body_ex.start, body_ex.end);
+                error(inout ck, "E0405 duplicate handler clause", body_ex.start, body_ex.end);
             }
         }
         seen.push(clause.name);
@@ -470,7 +489,15 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             }
         }
         if op == NONE32 {
-            error(inout ck, "E0405", body_ex.start, body_ex.end);
+            fail(
+                inout ck,
+                "E0405 unknown operation '$n'",
+                w(clause.name),
+                0,
+                0,
+                body_ex.start,
+                body_ex.end
+            );
             continue;
         }
         let sig = ck.fsig(op);
@@ -521,7 +548,15 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         ts.push(continuation);
         passes.push(P_SINK);
         if w(clause.pat_count) != ts.len() {
-            error(inout ck, "E0405", body_ex.start, body_ex.end);
+            fail(
+                inout ck,
+                "E0405 operation '$n' clause expects $d patterns (arguments, optional state, continuation)",
+                w(clause.name),
+                ts.len(),
+                0,
+                body_ex.start,
+                body_ex.end
+            );
         }
         let mut pat_len = w(clause.pat_count);
         if ts.len() < pat_len {
@@ -532,7 +567,12 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             let ty = u32_at(in ts, i);
             if !clause_pattern(inout ck, pat, ty) {
                 let extra = ck.patx(pat);
-                error(inout ck, "E0210", extra.start, extra.end);
+                error(
+                    inout ck,
+                    "E0210 handler operation patterns must be irrefutable",
+                    extra.start,
+                    extra.end
+                );
             }
             if ck.ctx.types.kind(ty) == TyKind::Fn && resume_effects == NONE32 {
                 bind_continuation(inout ck, pat, ty);
@@ -570,7 +610,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             }
         }
         if !handled {
-            error(inout ck, "E0405", ex.start, ex.end);
+            fail(inout ck, "E0405 missing handler clause '$n'", w(short), 0, 0, ex.start, ex.end);
         }
     }
     ck.handlers = wrapping_sub(ck.handlers, 1);
