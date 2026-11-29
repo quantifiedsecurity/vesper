@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use vesper::ast::{Diagnostic, Module};
+use vesper::ast::{Diagnostic, Effects, Item, Module, Span, SugarEffectRegion, SugarPass};
 use vesper::packages::{
     Assembled, Loading, PackageDiagnostic, PackageObject, PackageVsys, SourceFile, SourceMap,
     VSYS_TARGETS,
@@ -22,7 +22,7 @@ use super::{Registry, Swap, env_off, on, open, stats};
 
 /// The layout version this reader understands (`assembled_format()` in
 /// modules/driver/src/assemble.ves).
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 /// Package graphs the Vesper driver assembled.
 static ASSEMBLED: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +98,10 @@ impl Words<'_> {
     }
     fn count(&mut self) -> usize {
         self.next() as usize
+    }
+    fn span(&mut self) -> Span {
+        let start = self.count();
+        start..self.count()
     }
     /// A text: its byte length, then its bytes eight per word.
     fn text(&mut self) -> String {
@@ -177,6 +181,9 @@ fn assembled_from(
         module.trait_bounds.extend(m.trait_bounds);
         module.model_uses.extend(m.model_uses);
     }
+    for _ in 0..r.count() {
+        module.sugar_origins.push(sugar_region(words, &mut r));
+    }
     module.public_items = (0..r.count()).map(|_| r.text()).collect();
     let mut qualified = BTreeMap::new();
     for _ in 0..r.count() {
@@ -211,6 +218,62 @@ fn assembled_from(
         })
     });
     Ok(assembled)
+}
+
+/// The passes of a sugar place in the `sugar` section (the expander's
+/// `expand_words` numbering, which modules/driver/src/assemble.ves passes
+/// through); any other word is `Sink`.
+const PASS_IN: u64 = 1;
+const PASS_INOUT: u64 = 2;
+const PASS_OUT: u64 = 3;
+/// A region without an `emits` row (else the row's `ast` section follows).
+const NO_ROW: u64 = 0;
+
+/// The pass of a sugar place.
+fn sugar_pass(word: u64) -> SugarPass {
+    match word {
+        PASS_IN => SugarPass::In,
+        PASS_INOUT => SugarPass::Inout,
+        PASS_OUT => SugarPass::Out,
+        _ => SugarPass::Sink,
+    }
+}
+
+/// One expanded sugar region of the assembled module, its spans already
+/// in the joined sources and its `emits` row renamed where the sugar is
+/// defined (the `sugar` section of modules/driver/src/assemble.ves).
+fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
+    let expanded = r.span();
+    let holes = (0..r.count()).map(|_| r.span()).collect();
+    let places = (0..r.count())
+        .map(|_| {
+            let span = r.span();
+            (span, sugar_pass(r.next()))
+        })
+        .collect();
+    let emits = if r.next() == NO_ROW {
+        Effects::default()
+    } else {
+        match parse_words::read_ast_section(words, &mut r.at)
+            .module
+            .items
+            .into_iter()
+            .next()
+        {
+            Some(Item::Function(f)) => f.effects,
+            _ => panic!("vesper-hybrid: an assembled sugar row is no function"),
+        }
+    };
+    let call = r.span();
+    let rule = r.span();
+    SugarEffectRegion {
+        expanded,
+        holes,
+        places,
+        emits,
+        call,
+        rule,
+    }
 }
 
 /// Whether two loads of one package agree on everything but the module,
@@ -268,6 +331,9 @@ pub(crate) fn driver_read_fallback() {
 /// sources come, and the `.vsys` libraries and objects.
 pub(crate) struct DriverGraph {
     input: Vec<u8>,
+    /// The original texts of the modules whose sugar the driver expanded,
+    /// by file (files without a module, as `Loader::expand_sugars` adds).
+    originals: Vec<(usize, String)>,
     vsys: Vec<PackageVsys>,
     objects: Vec<PackageObject>,
 }
@@ -343,12 +409,18 @@ pub(crate) fn driver_graph(arg: &[u8]) -> Result<DriverGraph, String> {
             files,
         });
     }
+    let mut originals = vec![];
+    for _ in 0..r.n()? {
+        let file = r.n()?;
+        originals.push((file, r.s()?.to_owned()));
+    }
     if r.at != arg.len() {
         return Err("vesper-hybrid: trailing package graph bytes".into());
     }
     READ.fetch_add(1, Relaxed);
     Ok(DriverGraph {
         input,
+        originals,
         vsys,
         objects,
     })
@@ -409,6 +481,9 @@ impl DriverGraph {
                 }
                 root_package_files.push(file);
             }
+        }
+        for (file, text) in self.originals {
+            files[file].text = text;
         }
         Assembled {
             module,

@@ -40,8 +40,16 @@ use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
 use self::includes::{IncludeText, expand_includes};
-// The parse errors of a graph with manifest errors.
-use self::assemble::{graph_parse_errors};
+// The parse errors of a graph with manifest errors, and the sugar regions
+// of an expanded graph.
+use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
+// The sugar of a graph whose modules do not all parse (#2529).
+use @vesper/check-names-packages::{
+    Assembly, assembly_begin_bytes, assembly_failed_modules, assembly_parse_errors,
+    resolve_sugar_imports_bytes
+};
+use @vesper/sugar::{sugar_expand_scoped_words};
+use @vesper/sugar::driver::{inspect_module_sugars};
 use @vesper/loom-calculus::loader::{
     LoadedManifest, DEP_WORDS, DEP_NAME_START, DEP_NAME_END, DEP_REQ_START, DEP_REQ_END,
     DEP_OPTIONAL, DEP_HAS_PATH, DEP_PATH_START, DEP_PATH_END, parse_manifest, version_matches
@@ -124,6 +132,9 @@ struct Ld {
     manifest_errors: u64,
     manifest_json: ChunkSeq[u8],
     manifest_text: ChunkSeq[u8],
+    // The files holding the original texts of the modules whose sugar was
+    // expanded.
+    originals: ChunkSeq[u64],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -1576,6 +1587,16 @@ fn object_extension(in path: Slice[u8]) -> bool {
 
 // The assembler's input (`Loading::assembly_input`) of the graph read.
 fn assembly_input(in l: Ld) -> ChunkSeq[u8] {
+    let mut o = assembly_envelope(in l, in ChunkSeq::new[u64]());
+    // No sugar declarations: a graph whose modules all parse has none.
+    put(inout o, 0);
+    o
+}
+
+// The assembler's input up to the sugar declarations. With `texts` (per
+// module a range of the arena) the modules' texts are those instead of
+// their files'.
+fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let t = l.t.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let np = l.pkgs.len() / PKG;
@@ -1669,6 +1690,14 @@ fn assembly_input(in l: Ld) -> ChunkSeq[u8] {
         let file = w(in l.mods.as_slice(), wrapping_add(a, MOD_FILE));
         put(inout o, file);
         let fa = wrapping_mul(file, FILE);
+        if texts.len() != 0 {
+            let r = wrapping_mul(m, RANGE);
+            put_str(
+                inout o,
+                in t[w(in texts.as_slice(), r)..w(in texts.as_slice(), wrapping_add(r, 1))]
+            );
+            continue;
+        }
         put_str(
             inout o,
             in t[
@@ -1745,14 +1774,11 @@ fn assembly_input(in l: Ld) -> ChunkSeq[u8] {
             ]
         );
     }
-    // No sugar declarations: a module with sugar does not parse, and the
-    // Rust loader loads a graph with a parse error.
-    put(inout o, 0);
     o
 }
 
-// The `Graph` step's argument: the input, then the `.vsys` libraries and
-// the objects.
+// The `Graph` step's argument: the input, then the `.vsys` libraries, the
+// objects and the original texts of the modules whose sugar was expanded.
 fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
     let t = l.t.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1812,7 +1838,879 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
             );
         }
     }
+    put(inout o, l.originals.len());
+    for k in 0..l.originals.len() {
+        let f = w(in l.originals.as_slice(), k);
+        put(inout o, f);
+        put_str(
+            inout o,
+            in t[
+                w(in l.files.as_slice(), wrapping_add(wrapping_mul(f, FILE), FILE_TEXT))..w(
+                    in l.files.as_slice(),
+                    wrapping_add(wrapping_mul(f, FILE), FILE_TEXT_END)
+                )
+            ]
+        );
+    }
     o
+}
+
+// ---------------------------------------------------------- sugar (#2529)
+
+// The sugar of a graph whose modules do not all parse: `ModuleSugar::
+// discover`, `SugarGraph` and `Loader::expand_sugars` of src/packages/
+// sugar.rs. A module whose parse has diagnostics and whose surface has
+// sugar is expanded with its imported sugars and their authors' scopes
+// (`SugarGraph::plan`) by @vesper/sugar (`sugar_expand_scoped_words`,
+// what the hybrid's sugar swap runs for `expand_sugar_with_scopes_for_
+// execution`); its text becomes the expansion and its original text a
+// file of its own after every other, and the files are rebased. The
+// assembler then gets the sugar declarations and the regions
+// (`Loading::sugar_assembly_input`), and `assembled_words` the regions'
+// spans in the joined sources. Anything else goes back to the Rust
+// loader: a module with parse diagnostics and no sugar, a surface the
+// sugar parser refuses, an expansion that reports a diagnostic or expands
+// nothing, an expansion with a `macro` (Forge parses those), a length the
+// expander's input cannot hold.
+
+// A row of `Sg.sm`, one per module with sugar, in module order.
+const SM: u64 = 14;
+const SM_TEXT: u64 = 1;
+const SM_TEXT_END: u64 = 2;
+const SM_IMPORTS: u64 = 3;
+const SM_IMPORTS_END: u64 = 4;
+const SM_FIRST_DECL: u64 = 5;
+const SM_DECLS: u64 = 6;
+const SM_EXPANDED: u64 = 7;
+const SM_EXPANDED_END: u64 = 8;
+const SM_PREFIX: u64 = 9;
+const SM_PREFIX_END: u64 = 10;
+const SM_FIRST_REGION: u64 = 11;
+const SM_REGIONS: u64 = 12;
+const SM_ORIGINAL: u64 = 13;
+// A row of `Sg.decls`: module, name (start, end), 1 when `pub`, the
+// declaration's text (start, end) and its start in its module's text.
+const DECL: u64 = 7;
+const DECL_NAME: u64 = 1;
+const DECL_NAME_END: u64 = 2;
+const DECL_PUBLIC: u64 = 3;
+const DECL_TEXT: u64 = 4;
+const DECL_TEXT_END: u64 = 5;
+const DECL_START: u64 = 6;
+// A row of `Sg.uses` and of a module's names: module, alias (start, end),
+// declaration.
+const NAME: u64 = 4;
+const NAME_ALIAS: u64 = 1;
+const NAME_ALIAS_END: u64 = 2;
+const NAME_DECL: u64 = 3;
+// A row of `Sg.regions`: expanded (start, end), first hole, holes, first
+// place, places, emits row (start, end), call (start, end), author module,
+// rule (start, end) in the author's original text.
+const RG: u64 = 13;
+const RG_END: u64 = 1;
+const RG_FIRST_HOLE: u64 = 2;
+const RG_HOLES: u64 = 3;
+const RG_FIRST_PLACE: u64 = 4;
+const RG_PLACES: u64 = 5;
+const RG_EMITS: u64 = 6;
+const RG_EMITS_END: u64 = 7;
+const RG_CALL: u64 = 8;
+const RG_CALL_END: u64 = 9;
+const RG_AUTHOR: u64 = 10;
+const RG_RULE: u64 = 11;
+const RG_RULE_END: u64 = 12;
+// A plan's import row: alias (start, end), declaration; and its scope rows:
+// module, name (start, end), import.
+const IMP: u64 = 3;
+const IMP_ALIAS_END: u64 = 1;
+const IMP_DECL: u64 = 2;
+const SCOPE: u64 = 4;
+const SCOPE_NAME: u64 = 1;
+const SCOPE_NAME_END: u64 = 2;
+const SCOPE_IMPORT: u64 = 3;
+
+const NO_ROW: u64 = 18446744073709551615;
+// `expand_words`' first word for an expansion, and the `import` of a
+// region whose rule the module declares itself.
+const EXPANDED: u64 = 1;
+const OWN_RULE: u64 = 18446744073709551615;
+// The expander's input numbers: four base-128 digits each.
+const DIGITS: u64 = 4;
+const DIGIT_BITS: u64 = 7;
+const DIGIT_MASK: u64 = 127;
+const MAX_NUMBER: u64 = 268435455;
+const EXPANDER_HEADER_NUMBERS: u64 = 6;
+// The word that makes the Rust loader take an expanded module (Forge).
+const MACRO: Str = "macro";
+const LF: u8 = 10;
+
+struct Sg {
+    sm: ChunkSeq[u64],
+    // Per module, its `sm` row or `NO_ROW`.
+    row_of: ChunkSeq[u64],
+    decls: ChunkSeq[u64],
+    uses: ChunkSeq[u64],
+    regions: ChunkSeq[u64],
+    // Holes (start, end) and places (start, end, pass) of the regions.
+    holes: ChunkSeq[u64],
+    places: ChunkSeq[u64],
+    // Whether the expander's input numbers all fit.
+    fits: bool,
+}
+
+fn file_of(in l: Ld, m: u64) -> u64 {
+    w(in l.mods.as_slice(), wrapping_add(wrapping_mul(m, MODULE), MOD_FILE))
+}
+
+fn file_field(in l: Ld, f: u64, k: u64) -> u64 {
+    w(in l.files.as_slice(), wrapping_add(wrapping_mul(f, FILE), k))
+}
+
+fn sm_field(in g: Sg, r: u64, k: u64) -> u64 {
+    w(in g.sm.as_slice(), wrapping_add(wrapping_mul(r, SM), k))
+}
+
+fn set_sm(inout g: Sg, r: u64, k: u64, v: u64) {
+    let _ = g.sm.try_set(wrapping_add(wrapping_mul(r, SM), k), v);
+}
+
+fn decl_field(in g: Sg, d: u64, k: u64) -> u64 {
+    w(in g.decls.as_slice(), wrapping_add(wrapping_mul(d, DECL), k))
+}
+
+fn row_field(in rows: ChunkSeq[u64], width: u64, r: u64, k: u64) -> u64 {
+    w(in rows.as_slice(), wrapping_add(wrapping_mul(r, width), k))
+}
+
+// Inserts a name row (module, alias, declaration) into the rows of `rows`
+// from `first` on, which are sorted by alias: in order, a later row of the
+// same alias replacing the earlier (a `BTreeMap` insert).
+fn insert_name(inout rows: ChunkSeq[u64], in t: Slice[u8], first: u64, row: (u64, u64, u64, u64)) {
+    let (module, s, e, decl) = row;
+    let mut i = first;
+    loop {
+        if i >= rows.len() {
+            break;
+        }
+        let rs = w(in rows.as_slice(), wrapping_add(i, NAME_ALIAS));
+        let re = w(in rows.as_slice(), wrapping_add(i, NAME_ALIAS_END));
+        if eq(in t[rs..re], in t[s..e]) {
+            let _ = rows.try_set(wrapping_add(i, NAME_DECL), decl);
+            return;
+        }
+        if less(in t[s..e], in t[rs..re]) {
+            break;
+        }
+        i = wrapping_add(i, NAME);
+    }
+    for _k in 0..NAME {
+        rows.push(0);
+    }
+    let mut j = wrapping_sub(rows.len(), NAME);
+    loop {
+        if j <= i {
+            break;
+        }
+        for c in 0..NAME {
+            let v = w(in rows.as_slice(), wrapping_add(wrapping_sub(j, NAME), c));
+            let _ = rows.try_set(wrapping_add(j, c), v);
+        }
+        j = wrapping_sub(j, NAME);
+    }
+    let _ = rows.try_set(i, module);
+    let _ = rows.try_set(wrapping_add(i, NAME_ALIAS), s);
+    let _ = rows.try_set(wrapping_add(i, NAME_ALIAS_END), e);
+    let _ = rows.try_set(wrapping_add(i, NAME_DECL), decl);
+}
+
+// Reads the sugar surface of the modules in `failed` (`ModuleSugar::
+// discover`): their declarations, sorted by name with the last of a name
+// kept, and their `use` items' text. `false` when a module has no sugar
+// or its surface does not parse.
+fn discover_sugar(inout l: Ld, inout g: Sg, in failed: ChunkSeq[u32]) -> bool {
+    for i in 0..failed.len() {
+        let m = match failed.try_get(i) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => return false,
+        };
+        let f = file_of(in l, m);
+        let ts = file_field(in l, f, FILE_TEXT);
+        let te = file_field(in l, f, FILE_TEXT_END);
+        let source = tx(in l, ts, te);
+        let surface = match inspect_module_sugars(in source, false) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !surface.has_sugar {
+            return false;
+        }
+        let first_decl = g.decls.len() / DECL;
+        let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..surface.declarations.len() {
+            match surface.declarations.try_get(k) {
+                Option::Some(d) => {
+                    // The name's rows index `kept`, the declarations' spans.
+                    insert_name(
+                        inout names,
+                        in l.t.as_slice(),
+                        0,
+                        (
+                            m,
+                            wrapping_add(ts, d.name_start),
+                            wrapping_add(ts, d.name_end),
+                            kept.len()
+                        )
+                    );
+                    kept.push(d.declaration_start);
+                    kept.push(d.declaration_end);
+                    kept.push(if d.public { 1 } else { 0 });
+                },
+                Option::None => return false,
+            }
+        }
+        for k in 0..names.len() / NAME {
+            let at = row_field(in names, NAME, k, NAME_DECL);
+            let ds = w(in kept.as_slice(), at);
+            let de = w(in kept.as_slice(), wrapping_add(at, 1));
+            g.decls.push(m);
+            g.decls.push(row_field(in names, NAME, k, NAME_ALIAS));
+            g.decls.push(row_field(in names, NAME, k, NAME_ALIAS_END));
+            g.decls.push(w(in kept.as_slice(), wrapping_add(at, 2)));
+            g.decls.push(wrapping_add(ts, ds));
+            g.decls.push(wrapping_add(ts, de));
+            g.decls.push(ds);
+        }
+        let mut imports: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let sb = source.as_slice();
+        for k in 0..surface.imports.len() {
+            match surface.imports.try_get(k) {
+                Option::Some(span) => {
+                    imports.extend(in sb[span.start..span.end]);
+                    imports.push(LF);
+                },
+                Option::None => return false,
+            }
+        }
+        let (is, ie) = keep(inout l, in imports.as_slice());
+        let _ = g.row_of.try_set(m, g.sm.len() / SM);
+        g.sm.push(m);
+        g.sm.push(ts);
+        g.sm.push(te);
+        g.sm.push(is);
+        g.sm.push(ie);
+        g.sm.push(first_decl);
+        g.sm.push(wrapping_sub(g.decls.len() / DECL, first_decl));
+        for _k in SM_EXPANDED..SM {
+            g.sm.push(0);
+        }
+    }
+    true
+}
+
+// The declaration module `m` declares under the name `[s, e)`, or `NO_ROW`.
+fn declared(in l: Ld, in g: Sg, m: u64, in name: Slice[u8]) -> u64 {
+    let r = w(in g.row_of.as_slice(), m);
+    if r == NO_ROW {
+        return NO_ROW;
+    }
+    let first = sm_field(in g, r, SM_FIRST_DECL);
+    for d in first..wrapping_add(first, sm_field(in g, r, SM_DECLS)) {
+        let s = decl_field(in g, d, DECL_NAME);
+        let e = decl_field(in g, d, DECL_NAME_END);
+        if same_text(in l, s, e, in name) {
+            return d;
+        }
+    }
+    NO_ROW
+}
+
+// The sugar suffix of the assembler's input: per declaration its module,
+// name and 1 when `pub`.
+fn put_sugar_declarations(inout o: ChunkSeq[u8], in l: Ld, in g: Sg) {
+    let t = l.t.as_slice();
+    let n = g.decls.len() / DECL;
+    put(inout o, n);
+    for d in 0..n {
+        put(inout o, decl_field(in g, d, 0));
+        put_str(inout o, in t[decl_field(in g, d, DECL_NAME)..decl_field(in g, d, DECL_NAME_END)]);
+        put(inout o, decl_field(in g, d, DECL_PUBLIC));
+    }
+}
+
+// The sugars each module imports (`SugarGraph::new`'s `uses`), resolved
+// by @vesper/check-names-packages over the modules' `use` items.
+fn resolve_sugar_uses(inout l: Ld, inout g: Sg) {
+    let nm = l.mods.len() / MODULE;
+    let mut texts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for m in 0..nm {
+        let r = w(in g.row_of.as_slice(), m);
+        if r == NO_ROW {
+            texts.push(0);
+            texts.push(0);
+        } else {
+            texts.push(sm_field(in g, r, SM_IMPORTS));
+            texts.push(sm_field(in g, r, SM_IMPORTS_END));
+        }
+    }
+    let mut input = assembly_envelope(in l, in texts);
+    put_sugar_declarations(inout input, in l, in g);
+    let resolved = resolve_sugar_imports_bytes(in input.as_slice());
+    for i in 0..resolved.len() {
+        match resolved.try_get(i) {
+            Option::Some(edge) => {
+                let caller = widen_u64(edge.caller_module);
+                let d = declared(
+                    in l,
+                    in g,
+                    widen_u64(edge.definition_module),
+                    in edge.definition_name.as_bytes()
+                );
+                if d == NO_ROW {
+                    continue;
+                }
+                let (s, e) = keep(inout l, in edge.local_name.as_bytes());
+                // Per caller, its rows are sorted by alias.
+                let mut first: u64 = 0;
+                loop {
+                    if first >= g.uses.len() || w(in g.uses.as_slice(), first) >= caller {
+                        break;
+                    }
+                    first = wrapping_add(first, NAME);
+                }
+                let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let mut k = first;
+                loop {
+                    if k >= g.uses.len() || w(in g.uses.as_slice(), k) != caller {
+                        break;
+                    }
+                    k = wrapping_add(k, NAME);
+                }
+                // Rows of later callers move to `tail` while this caller's
+                // rows take the new one.
+                for c in k..g.uses.len() {
+                    tail.push(w(in g.uses.as_slice(), c));
+                }
+                g.uses.truncate(k);
+                insert_name(inout g.uses, in l.t.as_slice(), first, (caller, s, e, d));
+                g.uses.extend(in tail.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Module `m`'s sugar names (`SugarGraph::new`'s `names`): its imports,
+// then its own declarations over them, sorted by name.
+fn module_names(in l: Ld, in g: Sg, m: u64) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..g.uses.len() / NAME {
+        if row_field(in g.uses, NAME, k, 0) == m {
+            for c in 0..NAME {
+                rows.push(row_field(in g.uses, NAME, k, c));
+            }
+        }
+    }
+    let r = w(in g.row_of.as_slice(), m);
+    if r != NO_ROW {
+        let first = sm_field(in g, r, SM_FIRST_DECL);
+        for d in first..wrapping_add(first, sm_field(in g, r, SM_DECLS)) {
+            insert_name(
+                inout rows,
+                in l.t.as_slice(),
+                0,
+                (m, decl_field(in g, d, DECL_NAME), decl_field(in g, d, DECL_NAME_END), d)
+            );
+        }
+    }
+    rows
+}
+
+// `bind` of `SugarGraph::plan`: the import of declaration `d` under the
+// alias `[s, e)`, added once.
+fn bind_import(inout imp: ChunkSeq[u64], in t: Slice[u8], s: u64, e: u64, d: u64) -> u64 {
+    for i in 0..imp.len() / IMP {
+        let a = wrapping_mul(i, IMP);
+        let rs = w(in imp.as_slice(), a);
+        let re = w(in imp.as_slice(), wrapping_add(a, IMP_ALIAS_END));
+        if w(in imp.as_slice(), wrapping_add(a, IMP_DECL)) == d && eq(in t[rs..re], in t[s..e]) {
+            return i;
+        }
+    }
+    imp.push(s);
+    imp.push(e);
+    imp.push(d);
+    wrapping_sub(imp.len() / IMP, 1)
+}
+
+// One of the expander's input numbers.
+fn put_number(inout o: ChunkSeq[u8], inout fits: bool, n: u64) {
+    if n > MAX_NUMBER {
+        fits = false;
+    }
+    for k in 0..DIGITS {
+        o.push(wrapping_u8(
+            wrapping_shr_u64(n, wrapping_u32(wrapping_mul(k, DIGIT_BITS))) & DIGIT_MASK
+        ));
+    }
+}
+
+// The expander's input for the module of `sm` row `r`: its imports, their
+// authors' scopes and the imports it sees (`SugarGraph::plan`), in
+// `sugar_expand_scoped_words`' layout, and each import's declaration.
+// `Plan::expand` binds the scopes of one author once.
+fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]) {
+    let m = sm_field(in g, r, 0);
+    let mut imp: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut visible: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..g.uses.len() / NAME {
+        if row_field(in g.uses, NAME, k, 0) == m {
+            let i = bind_import(
+                inout imp,
+                in l.t.as_slice(),
+                row_field(in g.uses, NAME, k, NAME_ALIAS),
+                row_field(in g.uses, NAME, k, NAME_ALIAS_END),
+                row_field(in g.uses, NAME, k, NAME_DECL)
+            );
+            visible.push(i);
+        }
+    }
+    // The scopes, by author module in the order the plan meets them.
+    let mut scopes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut scoped: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut next: u64 = 0;
+    loop {
+        if next >= imp.len() / IMP {
+            break;
+        }
+        let author = decl_field(
+            in g,
+            w(in imp.as_slice(), wrapping_add(wrapping_mul(next, IMP), IMP_DECL)),
+            0
+        );
+        next = wrapping_add(next, 1);
+        let mut seen = false;
+        for k in 0..scoped.len() {
+            if w(in scoped.as_slice(), k) == author {
+                seen = true;
+            }
+        }
+        if seen {
+            continue;
+        }
+        scoped.push(author);
+        let names = module_names(in l, in g, author);
+        for k in 0..names.len() / NAME {
+            let s = row_field(in names, NAME, k, NAME_ALIAS);
+            let e = row_field(in names, NAME, k, NAME_ALIAS_END);
+            let i = bind_import(
+                inout imp,
+                in l.t.as_slice(),
+                s,
+                e,
+                row_field(in names, NAME, k, NAME_DECL)
+            );
+            scopes.push(author);
+            scopes.push(s);
+            scopes.push(e);
+            scopes.push(i);
+        }
+    }
+    let n_imp = imp.len() / IMP;
+    // Each import's scope: its author's, numbered as the imports first
+    // meet them.
+    let mut groups: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut scope_of: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n_imp {
+        let author = decl_field(
+            in g,
+            w(in imp.as_slice(), wrapping_add(wrapping_mul(i, IMP), IMP_DECL)),
+            0
+        );
+        let mut id = groups.len();
+        for k in 0..groups.len() {
+            if w(in groups.as_slice(), k) == author {
+                id = k;
+            }
+        }
+        if id == groups.len() {
+            groups.push(author);
+        }
+        scope_of.push(id);
+    }
+    let mut group_sizes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut names_total: u64 = 0;
+    for k in 0..groups.len() {
+        let author = w(in groups.as_slice(), k);
+        let mut n: u64 = 0;
+        for c in 0..scopes.len() / SCOPE {
+            if row_field(in scopes, SCOPE, c, 0) == author {
+                n = wrapping_add(n, 1);
+            }
+        }
+        group_sizes.push(n);
+        names_total = wrapping_add(names_total, n);
+    }
+    let t = l.t.as_slice();
+    let source_start = sm_field(in g, r, SM_TEXT);
+    let source_end = sm_field(in g, r, SM_TEXT_END);
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut fits = true;
+    put_number(inout o, inout fits, wrapping_sub(source_end, source_start));
+    put_number(inout o, inout fits, n_imp);
+    put_number(inout o, inout fits, n_imp);
+    put_number(inout o, inout fits, groups.len());
+    put_number(inout o, inout fits, names_total);
+    put_number(inout o, inout fits, visible.len());
+    for i in 0..n_imp {
+        let a = wrapping_mul(i, IMP);
+        let d = w(in imp.as_slice(), wrapping_add(a, IMP_DECL));
+        put_number(
+            inout o,
+            inout fits,
+            wrapping_sub(
+                w(in imp.as_slice(), wrapping_add(a, IMP_ALIAS_END)),
+                w(in imp.as_slice(), a)
+            )
+        );
+        put_number(
+            inout o,
+            inout fits,
+            wrapping_sub(decl_field(in g, d, DECL_TEXT_END), decl_field(in g, d, DECL_TEXT))
+        );
+    }
+    for i in 0..n_imp {
+        put_number(inout o, inout fits, w(in scope_of.as_slice(), i));
+    }
+    for k in 0..groups.len() {
+        put_number(inout o, inout fits, w(in group_sizes.as_slice(), k));
+    }
+    for k in 0..groups.len() {
+        let author = w(in groups.as_slice(), k);
+        for c in 0..scopes.len() / SCOPE {
+            if row_field(in scopes, SCOPE, c, 0) == author {
+                put_number(
+                    inout o,
+                    inout fits,
+                    wrapping_sub(
+                        row_field(in scopes, SCOPE, c, SCOPE_NAME_END),
+                        row_field(in scopes, SCOPE, c, SCOPE_NAME)
+                    )
+                );
+                put_number(inout o, inout fits, row_field(in scopes, SCOPE, c, SCOPE_IMPORT));
+            }
+        }
+    }
+    for k in 0..visible.len() {
+        put_number(inout o, inout fits, w(in visible.as_slice(), k));
+    }
+    o.extend(in t[source_start..source_end]);
+    for i in 0..n_imp {
+        let a = wrapping_mul(i, IMP);
+        let d = w(in imp.as_slice(), wrapping_add(a, IMP_DECL));
+        o.extend(
+            in t[w(in imp.as_slice(), a)..w(in imp.as_slice(), wrapping_add(a, IMP_ALIAS_END))]
+        );
+        o.extend(in t[decl_field(in g, d, DECL_TEXT)..decl_field(in g, d, DECL_TEXT_END)]);
+    }
+    for k in 0..groups.len() {
+        let author = w(in groups.as_slice(), k);
+        for c in 0..scopes.len() / SCOPE {
+            if row_field(in scopes, SCOPE, c, 0) == author {
+                o.extend(
+                    in t[
+                        row_field(in scopes, SCOPE, c, SCOPE_NAME)..row_field(
+                            in scopes,
+                            SCOPE,
+                            c,
+                            SCOPE_NAME_END
+                        )
+                    ]
+                );
+            }
+        }
+    }
+    if !fits {
+        g.fits = false;
+    }
+    let mut decls: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n_imp {
+        decls.push(w(in imp.as_slice(), wrapping_add(wrapping_mul(i, IMP), IMP_DECL)));
+    }
+    (o, decls)
+}
+
+// Whether text `[s, e)` of the arena contains `part`.
+fn text_contains(in l: Ld, s: u64, e: u64, in part: Slice[u8]) -> bool {
+    let t = l.t.as_slice();
+    contains(in t[s..e], in part)
+}
+
+// A text of `expand_words` at word `at` (its length, then a byte a word),
+// kept in the arena; `at` moves past it.
+fn keep_words_text(inout l: Ld, in words: Slice[u64], inout at: u64) -> (u64, u64) {
+    let n = w(in words, at);
+    at = inc(at);
+    let s = l.t.len();
+    for _k in 0..n {
+        l.t.push(wrapping_u8(w(in words, at)));
+        at = inc(at);
+    }
+    (s, l.t.len())
+}
+
+// The next word of `words` at `at`; `at` moves past it.
+fn next_word(in words: Slice[u64], inout at: u64) -> u64 {
+    let v = w(in words, at);
+    at = inc(at);
+    v
+}
+
+// Expands the module of `sm` row `r` (`Plan::expand`): its expanded text,
+// fresh prefix and regions. `false` when the expansion reports a
+// diagnostic, expands nothing or has a `macro`.
+fn expand_module(inout l: Ld, inout g: Sg, r: u64) -> bool {
+    let (input, decls) = expander_input(in l, inout g, r);
+    if !g.fits {
+        return false;
+    }
+    let text = match String::from_utf8(in input.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let words = sugar_expand_scoped_words(in text.as_str(), 0, 0);
+    let ws = words.as_slice();
+    let mut at: u64 = 0;
+    if next_word(in ws, inout at) != EXPANDED {
+        return false;
+    }
+    let (es, ee) = keep_words_text(inout l, in ws, inout at);
+    if wrapping_sub(ee, es) > l.max_src || text_contains(in l, es, ee, in MACRO.as_bytes()) {
+        return false;
+    }
+    let (ps, pe) = keep_words_text(inout l, in ws, inout at);
+    set_sm(inout g, r, SM_EXPANDED, es);
+    set_sm(inout g, r, SM_EXPANDED_END, ee);
+    set_sm(inout g, r, SM_PREFIX, ps);
+    set_sm(inout g, r, SM_PREFIX_END, pe);
+    set_sm(inout g, r, SM_FIRST_REGION, g.regions.len() / RG);
+    let n = next_word(in ws, inout at);
+    set_sm(inout g, r, SM_REGIONS, n);
+    let m = sm_field(in g, r, 0);
+    for _k in 0..n {
+        let xs = next_word(in ws, inout at);
+        let xe = next_word(in ws, inout at);
+        let first_hole = g.holes.len() / HOLE;
+        let holes = next_word(in ws, inout at);
+        for _h in 0..wrapping_mul(holes, HOLE) {
+            g.holes.push(next_word(in ws, inout at));
+        }
+        let first_place = g.places.len() / PLACE;
+        let places = next_word(in ws, inout at);
+        for _p in 0..wrapping_mul(places, PLACE) {
+            g.places.push(next_word(in ws, inout at));
+        }
+        let (rs, re) = keep_words_text(inout l, in ws, inout at);
+        let cs = next_word(in ws, inout at);
+        let ce = next_word(in ws, inout at);
+        let us = next_word(in ws, inout at);
+        let ue = next_word(in ws, inout at);
+        let import = next_word(in ws, inout at);
+        // A rule's span is in its author's original text: an imported
+        // rule's from its declaration's start (`Plan::expand`).
+        let (author, base) = if import == OWN_RULE {
+            (m, 0)
+        } else {
+            let d = w(in decls.as_slice(), import);
+            if import >= decls.len() {
+                return false;
+            }
+            (decl_field(in g, d, 0), decl_field(in g, d, DECL_START))
+        };
+        g.regions.push(xs);
+        g.regions.push(xe);
+        g.regions.push(first_hole);
+        g.regions.push(holes);
+        g.regions.push(first_place);
+        g.regions.push(places);
+        g.regions.push(rs);
+        g.regions.push(re);
+        g.regions.push(cs);
+        g.regions.push(ce);
+        g.regions.push(author);
+        g.regions.push(wrapping_add(base, us));
+        g.regions.push(wrapping_add(base, ue));
+    }
+    true
+}
+
+// `Loader::expand_sugars`' sources: each expanded module's file takes its
+// expansion and its original text becomes a file after every other, in
+// module order, and every file is rebased.
+fn rebase_sugar_files(inout l: Ld, inout g: Sg) {
+    for r in 0..g.sm.len() / SM {
+        let f = file_of(in l, sm_field(in g, r, 0));
+        let at = wrapping_mul(f, FILE);
+        let ds = file_field(in l, f, 0);
+        let de = file_field(in l, f, FILE_DISPLAY_END);
+        let _ = l.files.try_set(wrapping_add(at, FILE_TEXT), sm_field(in g, r, SM_EXPANDED));
+        let _ = l.files
+            .try_set(wrapping_add(at, FILE_TEXT_END), sm_field(in g, r, SM_EXPANDED_END));
+        set_sm(inout g, r, SM_ORIGINAL, l.files.len() / FILE);
+        l.originals.push(l.files.len() / FILE);
+        l.files.push(ds);
+        l.files.push(de);
+        l.files.push(sm_field(in g, r, SM_TEXT));
+        l.files.push(sm_field(in g, r, SM_TEXT_END));
+        l.files.push(0);
+    }
+    let mut base: u64 = 0;
+    for f in 0..l.files.len() / FILE {
+        let _ = l.files.try_set(wrapping_add(wrapping_mul(f, FILE), FILE_BASE), base);
+        let len = wrapping_sub(file_field(in l, f, FILE_TEXT_END), file_field(in l, f, FILE_TEXT));
+        base = wrapping_add(base, inc(len));
+    }
+}
+
+// The assembler's input for the expanded graph (`Loading::
+// sugar_assembly_input`): the sugar declarations, no source maps, an empty
+// policy and the regions suffix.
+fn sugar_assembly_input(in l: Ld, in g: Sg) -> ChunkSeq[u8] {
+    let t = l.t.as_slice();
+    let mut o = assembly_envelope(in l, in ChunkSeq::new[u64]());
+    put_sugar_declarations(inout o, in l, in g);
+    put(inout o, 0);
+    put(inout o, 0);
+    let mut n: u64 = 0;
+    for r in 0..g.sm.len() / SM {
+        if sm_field(in g, r, SM_REGIONS) != 0 {
+            n = inc(n);
+        }
+    }
+    put(inout o, n);
+    for r in 0..g.sm.len() / SM {
+        let count = sm_field(in g, r, SM_REGIONS);
+        if count == 0 {
+            continue;
+        }
+        put(inout o, sm_field(in g, r, 0));
+        put_str(inout o, in t[sm_field(in g, r, SM_PREFIX)..sm_field(in g, r, SM_PREFIX_END)]);
+        put(inout o, count);
+        let first = sm_field(in g, r, SM_FIRST_REGION);
+        for k in first..wrapping_add(first, count) {
+            put(inout o, row_field(in g.regions, RG, k, 0));
+            put(inout o, row_field(in g.regions, RG, k, RG_END));
+            put(inout o, row_field(in g.regions, RG, k, RG_AUTHOR));
+            let holes = row_field(in g.regions, RG, k, RG_HOLES);
+            put(inout o, holes);
+            let h = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
+            for j in h..wrapping_add(h, holes) {
+                put(inout o, w(in g.holes.as_slice(), wrapping_mul(j, HOLE)));
+                put(inout o, w(in g.holes.as_slice(), inc(wrapping_mul(j, HOLE))));
+            }
+        }
+    }
+    o
+}
+
+// The regions as `assembled_words` writes them (the Renamer's sugar part
+// of `Loader::assemble`): expanded, hole and place spans shifted by their
+// module's file, a call into its module's original text and a rule into
+// its author's. `Option::None` when an author was not expanded.
+fn sugar_origins(in l: Ld, in g: Sg) -> Option[SugarOrigins] {
+    let lt = l.t.as_slice();
+    let mut out = no_sugar_origins();
+    for r in 0..g.sm.len() / SM {
+        let m = sm_field(in g, r, 0);
+        let base = file_field(in l, file_of(in l, m), FILE_BASE);
+        let call_base = file_field(in l, sm_field(in g, r, SM_ORIGINAL), FILE_BASE);
+        let first = sm_field(in g, r, SM_FIRST_REGION);
+        for k in first..wrapping_add(first, sm_field(in g, r, SM_REGIONS)) {
+            let author = row_field(in g.regions, RG, k, RG_AUTHOR);
+            let ar = w(in g.row_of.as_slice(), author);
+            if ar == NO_ROW {
+                return Option::None;
+            }
+            let rule_base = file_field(in l, sm_field(in g, ar, SM_ORIGINAL), FILE_BASE);
+            let holes = row_field(in g.regions, RG, k, RG_HOLES);
+            let places = row_field(in g.regions, RG, k, RG_PLACES);
+            out.rows.push(author);
+            out.rows.push(wrapping_add(base, row_field(in g.regions, RG, k, 0)));
+            out.rows.push(wrapping_add(base, row_field(in g.regions, RG, k, RG_END)));
+            out.rows.push(holes);
+            out.rows.push(places);
+            let es = out.text.len();
+            out.text.extend(
+                in lt[
+                    row_field(in g.regions, RG, k, RG_EMITS)..row_field(
+                        in g.regions,
+                        RG,
+                        k,
+                        RG_EMITS_END
+                    )
+                ]
+            );
+            out.rows.push(es);
+            out.rows.push(out.text.len());
+            out.rows.push(wrapping_add(call_base, row_field(in g.regions, RG, k, RG_CALL)));
+            out.rows.push(wrapping_add(call_base, row_field(in g.regions, RG, k, RG_CALL_END)));
+            out.rows.push(wrapping_add(rule_base, row_field(in g.regions, RG, k, RG_RULE)));
+            out.rows.push(wrapping_add(rule_base, row_field(in g.regions, RG, k, RG_RULE_END)));
+            let h = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
+            for j in h..wrapping_add(h, holes) {
+                out.spans.push(wrapping_add(base, w(in g.holes.as_slice(), wrapping_mul(j, HOLE))));
+                out.spans.push(wrapping_add(
+                    base,
+                    w(in g.holes.as_slice(), inc(wrapping_mul(j, HOLE)))
+                ));
+            }
+            let p = row_field(in g.regions, RG, k, RG_FIRST_PLACE);
+            for j in p..wrapping_add(p, places) {
+                let a = wrapping_mul(j, PLACE);
+                out.spans.push(wrapping_add(base, w(in g.places.as_slice(), a)));
+                out.spans.push(wrapping_add(base, w(in g.places.as_slice(), inc(a))));
+                out.spans.push(w(in g.places.as_slice(), wrapping_add(a, 2)));
+            }
+        }
+    }
+    Option::Some(out)
+}
+
+// The sugar of a graph whose modules in `failed` do not parse, expanded
+// (see above): the assembler's input and the regions, or `Option::None`
+// for the Rust loader.
+fn expand_graph_sugar(
+    inout l: Ld,
+    in failed: ChunkSeq[u32]
+) -> Option[(ChunkSeq[u8], SugarOrigins)] {
+    let mut g = Sg {
+        sm: ChunkSeq::new[u64](),
+        row_of: ChunkSeq::new[u64](),
+        decls: ChunkSeq::new[u64](),
+        uses: ChunkSeq::new[u64](),
+        regions: ChunkSeq::new[u64](),
+        holes: ChunkSeq::new[u64](),
+        places: ChunkSeq::new[u64](),
+        fits: true
+    };
+    for _m in 0..l.mods.len() / MODULE {
+        g.row_of.push(NO_ROW);
+    }
+    if !discover_sugar(inout l, inout g, in failed) {
+        return Option::None;
+    }
+    resolve_sugar_uses(inout l, inout g);
+    for r in 0..g.sm.len() / SM {
+        if !expand_module(inout l, inout g, r) {
+            return Option::None;
+        }
+    }
+    rebase_sugar_files(inout l, inout g);
+    let origins = match sugar_origins(in l, in g) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some((sugar_assembly_input(in l, in g), origins))
 }
 
 // ---------------------------------------------------------- entry
@@ -1876,8 +2774,9 @@ fn host_vsys_target() -> u64 {
 
 // The driver's read of a package graph.
 pub enum GraphRead {
-    // The assembler's input; the session holds the rest of the graph.
-    GraphReadDone(ChunkSeq[u8]),
+    // The assembler's input, begun, and its modules' expanded sugar
+    // regions; the session holds the rest of the graph.
+    GraphReadDone(ChunkSeq[u8], Assembly, SugarOrigins),
     // The graph's manifest errors, which end the load: their count, their
     // `package_diagnostics_json` stream and their stderr lines.
     GraphManifestErrors(u64, ChunkSeq[u8], ChunkSeq[u8]),
@@ -1924,7 +2823,8 @@ pub fn read_graph(
         of: ChunkSeq::new[u64](),
         manifest_errors: 0,
         manifest_json: ChunkSeq::new[u8](),
-        manifest_text: ChunkSeq::new[u8]()
+        manifest_text: ChunkSeq::new[u8](),
+        originals: ChunkSeq::new[u64]()
     };
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_path(inout l, inout shown, in input);
@@ -1946,9 +2846,26 @@ pub fn read_graph(
         json.extend(in l.manifest_json.as_slice());
         return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
     }
-    let arg = graph_arg(in l, in graph.as_slice());
+    let mut assembly = assembly_begin_bytes(in graph.as_slice());
+    let mut input = graph;
+    let mut origins = no_sugar_origins();
+    if assembly_parse_errors(in assembly) != 0 {
+        let failed = assembly_failed_modules(in assembly);
+        match expand_graph_sugar(inout l, in failed) {
+            Option::Some((expanded, regions)) => {
+                assembly = assembly_begin_bytes(in expanded.as_slice());
+                if assembly_parse_errors(in assembly) != 0 {
+                    return GraphRead::GraphHandedBack;
+                }
+                input = expanded;
+                origins = regions;
+            },
+            Option::None => return GraphRead::GraphHandedBack,
+        }
+    }
+    let arg = graph_arg(in l, in input.as_slice());
     if HybridDriver::hd_step(inout s, step_graph(), in arg.as_slice()) != 0 {
         return GraphRead::GraphHandedBack;
     }
-    GraphRead::GraphReadDone(graph)
+    GraphRead::GraphReadDone(input, assembly, origins)
 }
