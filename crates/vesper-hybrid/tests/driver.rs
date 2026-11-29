@@ -680,6 +680,43 @@ fn compile_commands_run_in_the_vesper_driver() {
     assert_eq!(passes(&["fmt", "--help"]), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_driver_writes_the_published_object_and_reports_write_errors() {
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-published-object-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let source = scratch.join("main.ves");
+    let output = scratch.join("main.o");
+    std::fs::write(&source, "fn main() -> i64 { 42 }").unwrap();
+
+    let emit = |path: &Path| {
+        Command::new(hybrid())
+            .env("VESPER_HYBRID_DRIVER_NATIVE", "1")
+            .env("VESPER_HYBRID_STATS", "1")
+            .args(["emit", "--emit", "object", "-o"])
+            .arg(path)
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let written = emit(&output);
+    let stderr = String::from_utf8_lossy(&written.stderr);
+    assert!(written.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("driver built 1 native objects with @vesper/native-lib"),
+        "{stderr}"
+    );
+    let bytes = std::fs::read(output).unwrap();
+    assert!(object::File::parse(bytes.as_slice()).is_ok());
+
+    let failed = emit(&scratch);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(stderr.contains("Is a directory"), "{stderr}");
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
 /// Help, the version banner, no arguments and an unknown command: the
 /// driver's help path and the commands it hands back to the Rust CLI.
 #[test]
