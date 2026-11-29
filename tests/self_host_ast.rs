@@ -980,7 +980,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         // Open intervals copy their base with synthetic spans.
         "fn f(s: S) { s[..]; s[a..]; s[..b]; s.a.b[..]; s.a.b[c..]; (s)[1..]; f()[..]; s[..][..]; s[1 + 2..]; s[a..b] }",
         // Regions are handlers of `Region`.
-        "fn f() { region r { 1 } region r(16) { x } region r(0) { } region r(1073741825) {} region r(x) {} region r() {} }",
+        "fn f() { region r { 1 } region r(16) { x } region r(cap = 17) { x } region r(cap = 0) { } region r(0) { } region r(1073741825) {} region r(x) {} region r() {} }",
         // Projections, dyn and shapes.
         "fn f(x: <T as Tr[u8]>::A, y: T::B, z: dyn Show[u8], w: dyn FnMut(in u8) -> u8 eff [e], v: [M, N * K * 2, 128], u: A[u8, 16]) {}",
         "fn f(a: fn(in i64, inout u8, sink S) -> i64 eff [Io], b: fn @copy () -> (), c: fn @ () -> u8, d: fn @linear (u8)) {}",

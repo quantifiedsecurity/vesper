@@ -170,7 +170,7 @@ fn main() -> i64 { region r { let t = r.box(Token { v: 5 }); let Token { v } = r
 
 #[test]
 fn region_bounds_are_enforced_at_run_time() {
-    let source = "fn main() -> i64 { region r(16) { let a = r.box(1); let b = r.box(2); let c = r.box(3); wrapping_add(r.get(a), r.get(c)) } }";
+    let source = "fn main() -> i64 { region r(cap = 16) { let a = r.box(1); let b = r.box(2); let c = r.box(3); wrapping_add(r.get(a), r.get(c)) } }";
     let world = accepted(source);
     let e = Runtime::new(&world).run("main", vec![]).unwrap_err();
     assert!(e.contains("region bound exhausted"), "{e}");
@@ -201,7 +201,11 @@ fn region_syntax_round_trips_and_is_contextual() {
         ),
         "42"
     );
-    let p = parser::parse("fn main() -> i64 { region r(0) { 1 } }");
+    assert_eq!(
+        both("fn main() -> i64 { region r(cap = 16) { let x = r.box(2); r.get(x) } }"),
+        "2"
+    );
+    let p = parser::parse("fn main() -> i64 { region r(cap = 0) { 1 } }");
     assert!(!p.diagnostics.is_empty(), "zero capacity is rejected");
     let p = parser::parse("fn main() -> i64 { region r(2000000000) { 1 } }");
     assert!(

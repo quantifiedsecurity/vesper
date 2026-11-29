@@ -3101,7 +3101,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `region r { body }` or `region r(capacity) { body }` (design §15.2):
+    /// `region r { body }` or `region r(cap = capacity) { body }` (design §15.2):
     /// a lexical region capability `r`, encoded as a handler of the built-in
     /// [`REGION_EFFECT`] with a reserved return binder and no clauses.
     fn region(&mut self) -> Expr {
@@ -3110,6 +3110,10 @@ impl<'a> Parser<'a> {
         let label = self.lower();
         let mut marker = REGION_MARKER.to_owned();
         if self.eat(K::LParen) {
+            if self.at_word(0, "cap") {
+                self.bump_token();
+                self.expect(K::Eq);
+            }
             let capacity = if self.at(K::Int) {
                 match self.literal() {
                     Some(Literal::Int(n)) if n > 0 && n <= MAX_REGION_CAPACITY as i128 => n,
