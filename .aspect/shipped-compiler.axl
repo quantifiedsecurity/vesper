@@ -1,0 +1,75 @@
+"""Provide the shipped compiler to a workflow that only runs it (#2743).
+
+The shipped compiler is the hybrid under its shipped name: it runs only the
+swaps whose flip gate passed (crates/vesper-hybrid/src/swaps.rs), and finds
+the CLI tools (`vesper highlight` and the rest) beside it. Building it takes
+about 45 minutes, so `.github/actions/shipped-compiler` restores a build of
+the same sources from the Actions cache and runs this task only on a miss:
+the first workflow on a source revision builds the compiler, the others
+reuse that build.
+"""
+
+load("./lib/process.axl", "check", "root_path")
+
+_HYBRID = "vesper-hybrid"
+_COMPILER = "vesper"
+_TOOL_PREFIX = "vesper-"
+_PACKAGES = ["vesper-hybrid", "vesper-tools"]
+_DEFAULT_TARGET = "target"
+_PROFILE = "debug"
+
+# The environment the workflow's later steps read: the CLI suites of
+# crates/vesper-cli-tests run $VESPER, the website and the Logos sweep run
+# $VESPER_BIN.
+_COMPILER_VARIABLES = ["VESPER", "VESPER_BIN"]
+_GITHUB_ENV = "GITHUB_ENV"
+
+def _is_tool(name: str) -> bool:
+    return name.startswith(_TOOL_PREFIX) and "." not in name and name != _HYBRID
+
+def install(ctx: TaskContext, built: str, destination: str) -> str:
+    """Copy the built hybrid as `vesper`, and the tools beside it."""
+    ctx.std.fs.create_dir_all(destination)
+    compiler = destination + "/" + _COMPILER
+    ctx.std.fs.copy(built + "/" + _HYBRID, compiler)
+    for entry in ctx.std.fs.try_read_dir(built) or []:
+        name = entry.path.rpartition("/")[2]
+        if entry.is_file and _is_tool(name):
+            ctx.std.fs.copy(built + "/" + name, destination + "/" + name)
+    return compiler
+
+def export_environment(ctx: TaskContext, path: str | None, compiler: str):
+    """Name the compiler to the later steps of a GitHub Actions job."""
+    if not path:
+        return
+    lines = ctx.std.fs.try_read_to_string(path) or ""
+    for variable in _COMPILER_VARIABLES:
+        lines += "%s=%s\n" % (variable, compiler)
+    ctx.std.fs.write(path, lines)
+
+def _provide(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if len(ctx.args.tool_args) != 1:
+        ctx.std.process.exit(2, "usage: aspect ci shipped-compiler -- DIRECTORY")
+    destination = root_path(root, ctx.args.tool_args[0])
+    compiler = destination + "/" + _COMPILER
+    if not ctx.std.fs.exists(compiler):
+        # One command for both packages, so Cargo builds the hybrid and its
+        # build script once (#2395).
+        packages = []
+        for package in _PACKAGES:
+            packages.extend(["-p", package])
+        check(ctx, "cargo", ["build", "--locked"] + packages, root)
+        built = root_path(root, ctx.std.env.var("CARGO_TARGET_DIR") or _DEFAULT_TARGET) + "/" + _PROFILE
+        install(ctx, built, destination)
+    export_environment(ctx, ctx.std.env.var(_GITHUB_ENV), compiler)
+    ctx.std.io.stdout.write("Shipped compiler: " + compiler + "\n")
+    return 0
+
+provide_shipped_compiler = task(
+    kind = "shipped-compiler",
+    group = ["ci"],
+    summary = "Build the shipped compiler and its tools into a directory unless it is already there",
+    implementation = _provide,
+    args = {"tool_args": args.trailing_var_args(description = "The directory that holds, or will hold, the compiler.")},
+)
