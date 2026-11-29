@@ -5926,6 +5926,85 @@ fn vesper_field_push_matches() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FIELD_PUSH_EMITTED: u64 = 4;
 
+/// `extend` on a `ChunkSeq` field (`j.msg.extend(in m.as_slice())`, as
+/// loom_calculus's JSON writer does, #2653): of an `inout` struct, of a
+/// struct local, from a sequence and from a slice; the grown header is
+/// written back to the field.
+const FIELD_EXTEND: &str = "
+struct Json {
+    tag: u64,
+    out: ChunkSeq[u8],
+    msg: ChunkSeq[u8],
+}
+
+fn note(inout j: Json, in m: ChunkSeq[u8]) {
+    j.msg.extend(in m.as_slice());
+}
+
+fn copy(inout j: Json, in s: Slice[u8]) {
+    j.out.extend(in s);
+    j.out.extend(in s);
+}
+
+fn local_extend(n: u64) -> u64 {
+    let mut j = Json { tag: 1, out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.push(7);
+    m.push(9);
+    for _ in 0..n {
+        j.out.extend(in m.as_slice());
+        j.msg.extend(in m[0..1]);
+    }
+    wrapping_add(j.out.len(), j.msg.len())
+}
+
+fn main() -> i64 {
+    let mut j = Json { tag: 3, out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..30 {
+        m.push(wrapping_u8(i));
+    }
+    for _ in 0..5 {
+        note(inout j, in m);
+        copy(inout j, in m.as_slice());
+    }
+    wrapping_i64(j.out.len() ^ j.msg.len() ^ local_extend(20) ^ j.tag)
+}
+";
+
+#[test]
+fn vesper_field_extend_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIELD_EXTEND);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("field_extend", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "field_extend: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FIELD_EXTEND_EMITTED / 2
+        } else {
+            MIN_FIELD_EXTEND_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} field-extend functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FIELD_EXTEND`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_FIELD_EXTEND_EMITTED: u64 = 6;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
@@ -5942,6 +6021,7 @@ fn vesper_made_pool_rows_match() {
             ),
             ("made_wide_reads", WIDE_READS, MIN_WIDE_READS_EMITTED),
             ("made_field_push", FIELD_PUSH, MIN_FIELD_PUSH_EMITTED),
+            ("made_field_extend", FIELD_EXTEND, MIN_FIELD_EXTEND_EMITTED),
         ] {
             let parsed = vesper::parser::parse(source);
             assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
