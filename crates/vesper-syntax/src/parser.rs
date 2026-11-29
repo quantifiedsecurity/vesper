@@ -2069,13 +2069,28 @@ impl<'a> Parser<'a> {
             self.ty()
         }
     }
-    /// `@scope/name` at `@`: the adjacent tokens of a package name.
+    /// Adjacent tokens of `@scope::name` or the package ID `@scope/name`.
     fn package_name(&mut self) -> String {
         let mut package = self.bump();
-        while matches!(self.kind(), K::Lower | K::Minus | K::Slash | K::Int)
-            && self.tokens[self.index(0)].span.start == self.end()
-        {
-            package.push_str(&self.bump());
+        let mut separated = false;
+        while self.start() == self.end() {
+            match self.kind() {
+                K::Lower | K::Minus | K::Slash | K::Int => {
+                    separated |= self.at(K::Slash);
+                    package.push_str(&self.bump());
+                }
+                K::ColonColon
+                    if !separated
+                        && package.len() > 1
+                        && self.nth(1) == K::Lower
+                        && self.span().end == self.tokens[self.index(1)].span.start =>
+                {
+                    separated = true;
+                    self.bump_token();
+                    package.push('/');
+                }
+                _ => break,
+            }
         }
         package
     }

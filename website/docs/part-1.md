@@ -189,6 +189,8 @@ Use `option ?? fallback` to take the payload of `Some` or evaluate a fallback on
 
 Use `bytes[?i] ?? 0u8` to read a byte with a default for an out-of-bounds index. A checked write such as `out[?i] = next_byte()` returns a Boolean and calls `next_byte()` only when the index is in bounds.
 
+In source, `use @demo::geometry::shapes::Shape;` imports `Shape` from the dependency named `@demo/geometry` in `Loom.toml`. The slash spelling also works in source.
+
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Use `x.to_bits()` to read an `f32` as `u32` or an `f64` as `u64`. Use `f32::from_bits(bits)` or `f64::from_bits(bits)` to reinterpret the corresponding unsigned kind. These operations preserve every bit, including the sign of zero and NaN payloads. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
 <!-- technical-detail -->
