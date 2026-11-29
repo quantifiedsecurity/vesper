@@ -2588,7 +2588,7 @@ impl<'a> Parser<'a> {
     fn statement_anchor(&self) -> bool {
         matches!(self.kind(), K::Let | K::Match | K::Return | K::If)
             || (self.at(K::Handle) && self.handle_starts())
-            || self.at_word(0, "while")
+            || (self.at_word(0, "while") && self.core_while())
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
@@ -2889,7 +2889,7 @@ impl<'a> Parser<'a> {
             K::Match => self.match_expr(),
             K::If => self.if_expr(),
             K::Lower if self.at_word(0, "loop") && self.nth(1) == K::LBrace => self.loop_expr(),
-            K::Lower if self.at_word(0, "while") => self.while_expr(),
+            K::Lower if self.at_word(0, "while") && self.core_while() => self.while_expr(),
             K::Lower if self.at_word(0, "for") && self.for_header() => self.for_expr(),
             K::Lower if self.at_word(0, "break") && !self.bound_values.contains("break") => {
                 self.jump_expr(false)
@@ -2932,6 +2932,48 @@ impl<'a> Parser<'a> {
             kind: ExprKind::Loop(body),
             span: start..self.end(),
         }
+    }
+
+    /// Whether `while` starts a core `while` loop: its header runs to a `{`
+    /// with no head word after a complete operand. A word there continues a
+    /// clause sugar such as std/verify's
+    /// `while c invariant phi decreases d { ... }`, which parses as a phrase.
+    fn core_while(&self) -> bool {
+        let mut depth = 0usize;
+        let mut after_operand = false;
+        let header = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !t.kind.trivia())
+            .skip(1);
+        for token in header {
+            match token.kind {
+                K::Eof => return true,
+                K::LBrace if depth == 0 => return true,
+                K::LParen | K::LBracket | K::LBrace => depth += 1,
+                K::RParen | K::RBracket | K::RBrace => depth = depth.saturating_sub(1),
+                K::Lower if depth == 0 && after_operand => return false,
+                _ => {}
+            }
+            after_operand = matches!(
+                token.kind,
+                K::Lower
+                    | K::Upper
+                    | K::Int
+                    | K::Float
+                    | K::SuffixedInt
+                    | K::SuffixedFloat
+                    | K::String
+                    | K::ByteString
+                    | K::Character
+                    | K::Byte
+                    | K::True
+                    | K::False
+                    | K::SelfKw
+                    | K::RParen
+                    | K::RBracket
+            );
+        }
+        true
     }
 
     fn while_expr(&mut self) -> Expr {
