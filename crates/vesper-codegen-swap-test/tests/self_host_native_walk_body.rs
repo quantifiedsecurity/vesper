@@ -6272,7 +6272,8 @@ const MIN_FIELD_PUSH_EMITTED: u64 = 4;
 /// `extend` on a `ChunkSeq` field (`j.msg.extend(in m.as_slice())`, as
 /// loom_calculus's JSON writer does, #2653): of an `inout` struct, of a
 /// struct local, from a sequence and from a slice; the grown header is
-/// written back to the field.
+/// written back to the field; and `extend` of struct and enum elements
+/// with nothing to drop (aura's `out.extend(in p.ops.as_slice())`).
 const FIELD_EXTEND: &str = "
 struct Json {
     tag: u64,
@@ -6301,6 +6302,34 @@ fn local_extend(n: u64) -> u64 {
     wrapping_add(j.out.len(), j.msg.len())
 }
 
+copy struct Pair {
+    a: u64,
+    b: u32,
+}
+
+struct Batch {
+    tag: u64,
+    pairs: ChunkSeq[Pair],
+}
+
+copy enum Step {
+    Go(u64),
+    Stop,
+}
+
+fn batch_pairs(in p: Batch) -> ChunkSeq[Pair] {
+    let mut out: ChunkSeq[Pair] = ChunkSeq::with_capacity[Pair](p.pairs.len());
+    out.extend(in p.pairs.as_slice());
+    out
+}
+
+fn steps_twice(in s: Slice[Step]) -> u64 {
+    let mut v: ChunkSeq[Step] = ChunkSeq::new[Step]();
+    v.extend(in s);
+    v.extend(in s);
+    v.len()
+}
+
 fn main() -> i64 {
     let mut j = Json { tag: 3, out: ChunkSeq::new[u8](), msg: ChunkSeq::new[u8]() };
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -6311,7 +6340,22 @@ fn main() -> i64 {
         note(inout j, in m);
         copy(inout j, in m.as_slice());
     }
-    wrapping_i64(j.out.len() ^ j.msg.len() ^ local_extend(20) ^ j.tag)
+    let mut b = Batch { tag: 2, pairs: ChunkSeq::new[Pair]() };
+    let mut steps: ChunkSeq[Step] = ChunkSeq::new[Step]();
+    for i in 0..4 {
+        b.pairs.push(Pair { a: i, b: 7 });
+        steps.push(if i == 2 { Step::Stop } else { Step::Go(i) });
+    }
+    let pairs = batch_pairs(in b);
+    let mut sum: u64 = 0;
+    for k in 0..pairs.len() {
+        match pairs.try_get(k) {
+            Option::Some(p) => sum = wrapping_add(sum, wrapping_add(p.a, widen_u64(p.b))),
+            Option::None => {},
+        }
+    }
+    let n = steps_twice(in steps.as_slice());
+    wrapping_i64(j.out.len() ^ j.msg.len() ^ local_extend(20) ^ j.tag ^ sum ^ n ^ b.tag)
 }
 ";
 
@@ -6346,7 +6390,7 @@ fn vesper_field_extend_matches() {
 
 /// `FIELD_EXTEND`'s functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_FIELD_EXTEND_EMITTED: u64 = 6;
+const MIN_FIELD_EXTEND_EMITTED: u64 = 14;
 
 /// Counted loops `bounds_hoist` guards (#2653): a bound that is not the
 /// sequence's own length gets a `BoundsGuard` before the loop and
