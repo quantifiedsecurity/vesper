@@ -257,6 +257,38 @@ plan_integration = task(
     args = {"tool_args": args.trailing_var_args(description = _PLAN_USAGE)},
 )
 
+_PREWARM_USAGE = "aspect ci prewarm-integration -- [--compiler COMPILER] PROJECT..."
+
+def _run_prewarm(ctx):
+    options = _options(ctx, _PREWARM_USAGE, True)
+    if options == None:
+        return 0
+    _require(options.junit_dir == None, _PREWARM_USAGE)
+    root = ctx.std.env.aspect_root_dir()
+    compiler = _compiler(ctx, root, options.compiler)
+    scratch = scratch_dir(ctx, "vesper-anvil-prewarm-")
+    runner = scratch + "/" + _binary(ctx, "vesper-anvil")
+    _build(ctx, root, compiler, _RUNNER, runner)
+    environment = {}
+    if ctx.std.env.os() == "linux" and ctx.std.env.var("ANVIL_OCI_LAYOUT") and not ctx.std.env.var("ANVIL_POD_RUNNER"):
+        helper = scratch + "/vesper-anvil-pod"
+        _build(ctx, root, compiler, _POD_RUNNER, helper)
+        environment["ANVIL_POD_RUNNER"] = helper
+    for project in options.projects:
+        path = root_path(ctx.std.env.current_dir(), project)
+        status = command(ctx, runner, ["--prewarm", path], root, environment).status()
+        if not status.success:
+            return exit_code(status)
+    return 0
+
+prewarm_integration = task(
+    kind = "prewarm-integration",
+    group = ["ci"],
+    summary = "Prepare pinned Anvil service images before integration tests",
+    implementation = _run_prewarm,
+    args = {"tool_args": args.trailing_var_args(description = _PREWARM_USAGE)},
+)
+
 def _fixture(ctx, work, root):
     ctx.std.fs.create_dir_all(work + "/src")
     ctx.std.fs.create_dir_all(work + "/tests")
@@ -340,6 +372,261 @@ def _check_watchdog(ctx, runner, compiler, work, mock, watchdog):
             return
         check(ctx, "/usr/bin/sleep", ["0.1"], work)
     fail("Watchdog did not remove the killed runner's lease")
+
+def _prewarm_runtime(ctx, runner, work, mock, expected):
+    log = work + "/" + _RUNTIME_LOG
+    ctx.std.fs.write(log, "")
+    result = command(ctx, runner, ["--prewarm", work], work, {
+        "ANVIL_PODMAN": mock, "HOME": work, "XDG_RUNTIME_DIR": work,
+    }).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(result.status) == expected, "Unexpected prewarm result: " + result.stderr)
+    calls = ctx.std.fs.read_to_string(log).splitlines()
+    _require(not any([verb in calls for verb in ["create", "start", "wait", "rm"]]),
+             "Image prewarming acquired a service")
+    return calls
+
+def _check_prewarm_podman(ctx, runner, work, root, mock):
+    _fixture(ctx, work, root)
+    cold = _prewarm_runtime(ctx, runner, work, mock, 0)
+    _require(len([arg for arg in cold if arg == "inspect"]) == 2
+             and "pull" in cold and cold[cold.index("pull") + 1:] == [
+                 "--quiet", "--", _PIN, "image", "inspect", "--format", "{{.Digest}}", "--", _PIN,
+             ], "A cold cache did not pull exactly the pinned image and verify it")
+    warm = _prewarm_runtime(ctx, runner, work, mock, 0)
+    _require("inspect" in warm and "pull" not in warm, "A cached pin was downloaded again")
+
+    ctx.std.fs.write(work + "/image-wrong-digest", "")
+    wrong = _prewarm_runtime(ctx, runner, work, mock, _FAILURE)
+    _require("pull" in wrong, "A mismatched digest was treated as cached")
+    ctx.std.fs.remove_file(work + "/image-wrong-digest")
+
+    ctx.std.fs.remove_file(work + "/image-cached")
+    ctx.std.fs.write(work + "/pull-denied", "")
+    denied = _prewarm_runtime(ctx, runner, work, mock, _FAILURE)
+    _require("pull" in denied, "The fixture did not exercise a failed pull")
+    ctx.std.fs.remove_file(work + "/pull-denied")
+
+    ctx.std.fs.write(work + "/rootful", "")
+    rootful = _prewarm_runtime(ctx, runner, work, mock, _FAILURE)
+    _require(rootful == ["info", "--format", "{{.Host.Security.Rootless}}"],
+             "A rootful runtime reached image operations")
+    ctx.std.fs.remove_file(work + "/rootful")
+
+    config = work + "/tests/Anvil.toml"
+    ctx.std.fs.write(config, ctx.std.fs.read_to_string(config) + """
+[test-containers.bad]
+oci_image = "%s"
+manifest_file = "bad.json"
+memory_limit_mib = 16
+readiness_probe = { kind = "healthcheck", timeout_ms = 1000 }
+""" % _PIN)
+    ctx.std.fs.write(work + "/bad.json", "bad")
+    invalid = _prewarm_runtime(ctx, runner, work, mock, _FAILURE)
+    _require(not invalid, "A later digest mismatch allowed a partial runtime prewarm")
+
+def _check_fresh_podman(ctx, runner, compiler, work, root, reports, mock, watchdog):
+    _fixture(ctx, work, root)
+    config = work + "/tests/Anvil.toml"
+    overlay = ctx.std.fs.read_to_string(config).replace("[test-containers.demo]", '''[test-containers.demo]
+backend_preference = ["oci_socket"]
+reuse_scope = "per_test_fresh"''')
+    ctx.std.fs.write(config, overlay)
+    source = work + "/tests/endpoint.ves"
+    ctx.std.fs.write(source, _FIXTURE_SOURCE % "49152" + """
+test {
+    fn test_endpoint_extra() -> bool { false }
+    fn test_cleanup_continues() { () }
+}
+""")
+    fresh = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                       reports + "/fresh-podman.xml", strict = True, watchdog = watchdog)
+    lease_events = [event for event in fresh.log if event in ["create", "start", "rm"]]
+    _require(lease_events == ["create", "start", "rm"] * 3,
+             "Podman did not release each container before starting the next test")
+    _require('tests="3" failures="1"' in fresh.xml
+             and 'name="tests/endpoint.ves::test_endpoint"/>' in fresh.xml
+             and 'name="tests/endpoint.ves::test_cleanup_continues"/>' in fresh.xml
+             and 'name="tests/endpoint.ves::test_endpoint_extra"><failure' in fresh.xml
+             and "mock broker boot log" in fresh.service_log,
+             "Per-test Podman leases lost verdicts, endpoint bindings, or failure logs")
+
+    ctx.std.fs.write(work + "/remove-denied", "")
+    blocked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                         reports + "/fresh-podman-release-failed.xml", strict = True, watchdog = watchdog)
+    ctx.std.fs.remove_file(work + "/remove-denied")
+    _require(len([event for event in blocked.log if event == "create"]) == 1
+             and "readiness, or cleanup failed" in blocked.output,
+             "Podman started another fresh service after cleanup failed")
+
+    unsupported = work + "/tests/unsupported.ves"
+    ctx.std.fs.write(unsupported, "fn test_requires_arg(value: u64) -> bool { value == 1 }")
+    rejected = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                          reports + "/fresh-podman-unsupported.xml", strict = True, watchdog = watchdog)
+    _require("requires ordinary nullary tests" in rejected.output and "create" not in rejected.log,
+             "Podman started a fresh service before rejecting an unsupported test declaration")
+    ctx.std.fs.remove_file(unsupported)
+
+    ctx.std.fs.write(source, """// @case store(1)
+@case(store_extra(0))
+@case(nested((1 + 2)))
+fn test_rows(value: u64) -> bool { value > 0 }
+
+test {
+    @case(store(1))
+    fn rows(value: u64) -> bool { value > 0 }
+}
+""")
+    rows = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                      reports + "/fresh-podman-rows.xml", strict = True, watchdog = watchdog)
+    _require([event for event in rows.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 4
+             and 'tests="4" failures="1"' in rows.xml
+             and 'name="tests/endpoint.ves::test_rows::store"/>' in rows.xml
+             and 'name="tests/endpoint.ves::test_rows::store_extra"><failure' in rows.xml
+             and 'name="tests/endpoint.ves::rows::store"/>' in rows.xml,
+             "Named cases did not keep separate service leases and compiler verdicts")
+    ctx.std.fs.write(source, """// @case duplicate(1)
+@case(duplicate(2))
+fn test_rows(value: u64) -> bool { value > 0 }
+""")
+    duplicate = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                           reports + "/fresh-podman-duplicate.xml", strict = True, watchdog = watchdog)
+    _require("requires ordinary nullary tests" in duplicate.output and "create" not in duplicate.log,
+             "Renaming a case label hid a duplicate from preflight")
+
+    ctx.std.fs.write(source, """// @test
+fn legacy() -> bool { true }
+
+@test()
+fn ordinary() { () }
+
+test {
+    @test
+    fn nested() -> bool { false }
+}
+""")
+    marked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                        reports + "/fresh-podman-markers.xml", strict = True, watchdog = watchdog)
+    _require([event for event in marked.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 3
+             and 'tests="3" failures="1"' in marked.xml
+             and 'name="tests/endpoint.ves::legacy"/>' in marked.xml
+             and 'name="tests/endpoint.ves::ordinary"/>' in marked.xml
+             and 'name="tests/endpoint.ves::nested"><failure' in marked.xml,
+             "Explicitly marked nullary tests lost distinct lifecycles or verdicts")
+    ctx.std.fs.write(unsupported, "@test(cases = 1) fn property() -> bool { true }")
+    options = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                         reports + "/fresh-podman-marker-options.xml", strict = True, watchdog = watchdog)
+    _require("requires ordinary nullary tests" in options.output and "create" not in options.log,
+             "A test with options reached the ordinary fresh-case runner")
+
+def _check_manifested_test_ceiling(ctx, runner, compiler, work, reports):
+    ctx.std.fs.create_dir_all(work + "/src")
+    ctx.std.fs.write(work + "/Loom.toml", _FIXTURE_PACKAGE)
+    ctx.std.fs.write(work + "/src/lib.ves", "pub fn fixture() -> bool { true }\n")
+    for directory, name in [("tests", "manifested-root"), ("tests/child", "manifested-child")]:
+        suite = work + "/" + directory
+        ctx.std.fs.create_dir_all(suite + "/src")
+        manifest = _FIXTURE_PACKAGE.replace("anvil-ci-fixture", name)
+        if directory == "tests/child":
+            manifest = manifest.replace('capability_ceiling = ["Fail", "Alloc"]\n', "")
+        ctx.std.fs.write(suite + "/Loom.toml", manifest)
+        ctx.std.fs.write(suite + "/src/lib.ves", "test { fn test_manifested_ceiling() -> bool { true } }\n")
+
+    config = work + "/tests/Anvil.toml"
+    ctx.std.fs.write(config, '[test-sandbox]\ntest_capability_ceiling = []\n')
+    limited = _check_run(ctx, runner, compiler, work, "", _FAILURE, reports + "/manifested-ceiling.xml", strict = True)
+    _require('name="tests"><failure message="Anvil consumer capability ceiling exceeds test_capability_ceiling"' in limited.xml
+             and 'name="tests/child"/>' in limited.xml
+             and 'tests="2" failures="1"' in limited.xml,
+             "A manifested suite exceeded its parent ceiling or an omitted ceiling did not default to empty")
+
+    suite_manifest = work + "/tests/Loom.toml"
+    original = ctx.std.fs.read_to_string(suite_manifest)
+    ctx.std.fs.write(suite_manifest, original.replace('"Fail", "Alloc"', '"Ffi[StdEnv]"'))
+    ctx.std.fs.write(config, '[test-sandbox]\ntest_capability_ceiling = ["Ffi[StdFs]"]\n')
+    distinct = _check_run(ctx, runner, compiler, work, "", _FAILURE, reports + "/manifested-ceiling-ffi.xml", strict = True)
+    _require('name="tests"><failure' in distinct.xml and 'name="tests/child"/>' in distinct.xml,
+             "The parent ceiling granted one foreign interface in place of another")
+
+    ctx.std.fs.write(suite_manifest, original)
+    ctx.std.fs.write(config, '[test-sandbox]\ntest_capability_ceiling = ["Alloc", "Fail"]\n')
+    allowed = _check_run(ctx, runner, compiler, work, "", 0, reports + "/manifested-ceiling-allowed.xml", strict = True)
+    _require('tests="2" failures="0"' in allowed.xml, "The parent rejected a compatible manifested suite")
+    ctx.std.fs.write(config, "")
+    legacy = _check_run(ctx, runner, compiler, work, "", 0, reports + "/manifested-ceiling-default.xml", strict = True)
+    _require('tests="2" failures="0"' in legacy.xml, "An omitted test ceiling changed manifested suite defaults")
+
+    ctx.std.fs.write(config, '[test-sandbox]\ntest_capability_ceiling = [42]\n')
+    invalid = _check_run(ctx, runner, compiler, work, "", _USAGE_ERROR, reports + "/manifested-ceiling-invalid.xml", strict = True)
+    _require("Anvil suite" not in invalid.output, "A malformed test ceiling reached a consumer suite")
+
+def _check_fresh_manifested(ctx, runner, compiler, work, root, reports, mock, watchdog):
+    _fixture(ctx, work, root)
+    tests = work + "/tests"
+    overlay = tests + "/Anvil.toml"
+    ctx.std.fs.write(overlay, ctx.std.fs.read_to_string(overlay).replace(
+        "[test-containers.demo]", '[test-containers.demo]\nreuse_scope = "per_test_fresh"',
+    ))
+    for directory in ["src", "nested/src", "nested/src-linux", "fixtures/helper/src"]:
+        ctx.std.fs.create_dir_all(tests + "/" + directory)
+    manifest = _FIXTURE_PACKAGE.replace("anvil-ci-fixture", "fresh-root")
+    ctx.std.fs.write(tests + "/Loom.toml", manifest + """
+[dependencies]
+"@vesper-test/fresh-helper" = { version = "^0.1", path = "fixtures/helper" }
+""")
+    ctx.std.fs.write(tests + "/fixtures/helper/Loom.toml", manifest.replace("fresh-root", "fresh-helper"))
+    ctx.std.fs.write(tests + "/fixtures/helper/src/lib.ves", "pub fn helper() -> bool { true }\n")
+    ctx.std.fs.write(tests + "/data.txt", "fixture")
+    ctx.std.fs.write(tests + "/src/lib.ves", """use @vesper-test/fresh-helper::{helper};
+
+fn matches(in text: Str) -> bool { text == "fixture" }
+
+test {
+    fn test_dependency_and_asset() -> bool { helper() && matches(in include_str("data.txt")) }
+    fn test_anvil_fresh_case() -> bool { true }
+}
+""")
+    ctx.std.fs.write(tests + "/src/rows.ves", """// @case pass(1)
+@case(fail(0))
+fn run_row(value: u64) -> bool { value > 0 }
+""")
+    nested = manifest.replace("fresh-root", "fresh-nested") + """
+[dependencies]
+"@vesper-test/anvil-ci-fixture" = { version = "^0.1", path = "../.." }
+"""
+    nested_path = tests + "/nested/Loom.toml"
+    ctx.std.fs.write(nested_path, nested)
+    ctx.std.fs.write(tests + "/nested/src/lib.ves", "test { fn test_inactive() -> bool { false } }\n")
+    ctx.std.fs.write(tests + "/nested/src-linux/lib.ves", """use @vesper-test/anvil-ci-fixture::{fixture};
+test { @test fn active() -> bool { fixture() } }
+""")
+    result = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                        reports + "/fresh-manifested.xml", strict = True, watchdog = watchdog)
+    _require([event for event in result.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 6
+             and len([line for line in result.output.splitlines() if line == "tests: 1 passed, 0 failed (0 file error(s))"]) == 5
+             and len([line for line in result.output.splitlines() if line == "tests: 0 passed, 1 failed (0 file error(s))"]) == 1
+             and 'tests="6" failures="1"' in result.xml
+             and 'name="tests/src/lib.ves::test_dependency_and_asset"/>' in result.xml
+             and 'name="tests/src/rows.ves::run_row::fail"><failure' in result.xml
+             and 'name="tests/nested/src-linux/lib.ves::active"/>' in result.xml
+             and 'name="tests/endpoint.ves::test_endpoint"/>' in result.xml,
+             "Manifested cases did not preserve package-relative inputs, platform sources, and independent verdicts")
+    _require(ctx.std.fs.read_to_string(nested_path) == nested
+             and not any([entry.path.rsplit("/", 1)[-1].startswith(".anvil-suite-") for entry in ctx.std.fs.read_dir(tests)]),
+             "A manifested case changed its source manifest or left a nested stage")
+    ctx.std.fs.write(nested_path, nested.replace('"Fail", "Alloc"', '"Fail", "Alloc", "Ffi[StdFs]"'))
+    blocked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                         reports + "/fresh-manifested-ceiling.xml", strict = True, watchdog = watchdog)
+    _require("exceeds test_capability_ceiling" in blocked.output and "create" not in blocked.log,
+             "A manifested case exceeded the project ceiling before service preflight")
+    ctx.std.fs.write(nested_path, nested)
+
+    link = tests + "/linked.txt"
+    check(ctx, "ln", ["-s", "data.txt", link], work)
+    linked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                        reports + "/fresh-manifested-linked.xml", strict = True, watchdog = watchdog)
+    _require("could not stage the consumer suite" in linked.output and "create" not in linked.log,
+             "A linked package input reached a fresh service")
+    ctx.std.fs.remove_file(link)
 
 def _check_selection(ctx, runner, work):
     root_manifest = work + "/project/Loom.toml"
@@ -431,9 +718,11 @@ def _check_netns(ctx, runner, compiler, work, reports, mock, netns):
     planned = json.decode(capture(ctx, runner, ["--plan", work], work))
     _require(planned["service_count"] == 1 and planned["memory_mib"] == 320,
              "Per-test service isolation prevented resource planning")
-    unavailable = _check_run(ctx, runner, compiler, work, mock, _FAILURE, reports + "/fresh-unavailable.xml", strict = True)
-    _require(not unavailable.log and "requires services that are unavailable" in unavailable.xml,
-             "Anvil shared a host-loopback service after per-test isolation was requested")
+    selected = _check_run(ctx, runner, compiler, work, mock, 0, reports + "/fresh-fallback.xml", strict = True)
+    _require('name="tests/endpoint.ves::test_endpoint"/>' in selected.xml
+             and len([event for event in selected.log if event == "create"]) == 1
+             and "rm" in selected.log,
+             "Anvil did not fall back to a fresh rootless Podman service")
     ctx.std.fs.write(overlay, fresh.replace("per_test_fresh", "unknown"))
     invalid = _check_run(ctx, runner, compiler, work, mock, _USAGE_ERROR, reports + "/reuse-invalid.xml", strict = True)
     _require(not invalid.log and "requires a valid Loom manifest" in invalid.xml,
@@ -1166,6 +1455,14 @@ readiness_probe = { kind = "tcp_banner", port = "http", timeout_ms = 5000 }
         "ANVIL_CGROUP_ROOT": "",
     }
     command_line = [_STRICT, work, compiler]
+    check(ctx, runner, ["--prewarm", work], root, {
+        "ANVIL_OCI_LAYOUT": layout, "ANVIL_POD_RUNNER": pod_runner,
+    })
+    missing_layout = command(ctx, runner, ["--prewarm", work], root, {
+        "ANVIL_OCI_LAYOUT": work + "/missing-layout", "ANVIL_POD_RUNNER": pod_runner,
+    }).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(missing_layout.status) == _FAILURE and "could not verify OCI image" in missing_layout.stderr,
+             "Anvil accepted an incomplete native OCI layout")
     result = capture(ctx, runner, command_line, root, environment)
     _require("Anvil Linux pod network namespace ready" in result and "PASS test_named_ports" in result,
              "The runner did not run the suite on its native pod")
@@ -1181,24 +1478,39 @@ readiness_probe = { kind = "tcp_banner", port = "http", timeout_ms = 5000 }
     ctx.std.fs.write(config_path, config)
     ctx.std.fs.write(config_path, config.replace("per_suite_isolated_topic", "per_test_fresh"))
     ctx.std.fs.write(work + "/tests/endpoint.ves", source + """
+copy enum VerdictFixture { DeliberateFailure }
+
 test {
+    fn test_anvil_fresh_case() { () }
+    fn test_result() -> Result[Unit, VerdictFixture] { Result::Ok(()) }
+    fn test_result_extra() -> Result[Unit, VerdictFixture] { Result::Err(VerdictFixture::DeliberateFailure) }
     fn test_overlap() -> bool { true }
     fn test_overlap_extra() -> bool { false }
 }
+
+// @case native_pass(1)
+@case(native_fail(0))
+fn native_row(value: u64) -> bool { value > 0 }
 """)
     fresh = command(ctx, runner, command_line, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     case_report = ctx.std.fs.read_to_string(environment["ANVIL_JUNIT"])
     launches = [line for line in fresh.stdout.splitlines() if line == "Anvil Linux pod network namespace ready"]
-    _require(exit_code(fresh.status) == _FAILURE and len(launches) == 3
-             and 'tests="3" failures="1"' in case_report
+    single_passes = [line for line in fresh.stdout.splitlines() if line == "tests: 1 passed, 0 failed (0 file error(s))"]
+    single_failures = [line for line in fresh.stdout.splitlines() if line == "tests: 0 passed, 1 failed (0 file error(s))"]
+    _require(exit_code(fresh.status) == _FAILURE and len(launches) == 8
+             and len(single_passes) == 5 and len(single_failures) == 3
+             and 'tests="8" failures="3"' in case_report
              and 'name="tests/endpoint.ves::test_overlap"/>' in case_report
-             and 'name="tests/endpoint.ves::test_overlap_extra"><failure' in case_report,
-             "Per-test Linux pods did not isolate overlapping names and record the false Boolean")
+             and 'name="tests/endpoint.ves::test_overlap_extra"><failure' in case_report
+             and 'name="tests/endpoint.ves::test_result_extra"><failure' in case_report
+             and 'name="tests/endpoint.ves::native_row::native_pass"/>' in case_report
+             and 'name="tests/endpoint.ves::native_row::native_fail"><failure' in case_report,
+             "Per-test Linux pods did not isolate overlapping names and preserve compiler verdicts")
     ineligible = work + "/tests/unsupported.ves"
     ctx.std.fs.write(ineligible, '// @case sample: 1\nfn test_parameter(value: u64) -> bool { value == 1 }\n')
     rejected = command(ctx, runner, command_line, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     ctx.std.fs.remove_file(ineligible)
-    _require(exit_code(rejected.status) == _FAILURE and "requires loose nullary Boolean tests" in rejected.stderr
+    _require(exit_code(rejected.status) == _FAILURE and "requires ordinary nullary tests" in rejected.stderr
              and "Anvil Linux pod network namespace ready" not in rejected.stdout,
              "Anvil launched a pod for a project with an unsupported per-test profile")
     pure_config = """[test-sandbox]
@@ -1725,8 +2037,12 @@ def _test(ctx):
         "ANVIL_CACHE_TEST": scratch + "/verdict-cache",
     })
     _build(ctx, root, compiler, _MOCK, mock)
+    _check_prewarm_podman(ctx, runner, scratch + "/prewarm-podman", root, mock)
     watchdog = scratch + "/vesper-anvil-watchdog"
     _build(ctx, root, compiler, _WATCHDOG, watchdog)
+    _check_fresh_podman(ctx, runner, compiler, scratch + "/fresh-podman", root, reports, mock, watchdog)
+    _check_fresh_manifested(ctx, runner, compiler, scratch + "/fresh-manifested", root, reports, mock, watchdog)
+    _check_manifested_test_ceiling(ctx, runner, compiler, scratch + "/manifested-ceiling", reports)
     check(ctx, runner, [_STRICT, root + "/" + _PACKAGE, compiler], root, {
         "ANVIL_JUNIT": reports + "/consumer-suites.xml",
         "ANVIL_MEMORY_BUDGET_MIB": _CI_MEMORY_MIB,

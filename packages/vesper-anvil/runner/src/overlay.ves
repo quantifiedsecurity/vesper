@@ -1,8 +1,10 @@
 use self::filesystem::{FS_INPUTS};
-use @vesper-test/anvil::{NetworkPolicy};
+use @vesper-test/anvil::{CapabilitySet, NetworkPolicy, capability_set, verify_capability_isolation};
 use @vesper-std/toml::{Doc, parse};
 
 const CONSUMER_NAME: Str = "@vesper-test/anvil-consumer";
+const TEST_CEILING: Str = "test_capability_ceiling";
+const PACKAGE_CEILING: Str = "capability_ceiling";
 
 enum TextByte: _ {
     Space = 32,
@@ -18,6 +20,7 @@ pub copy enum OverlayError {
     InvalidTestManifest,
     InvalidTestCeiling,
     InvalidDevelopmentDependency,
+    TestCeilingExceeded,
 }
 
 fn put(inout out: ChunkSeq[u8], in text: Str) {
@@ -123,6 +126,93 @@ pub fn network_policy(in source: Slice[u8]) -> Option[NetworkPolicy] {
     }
 }
 
+fn read_ceiling(in doc: Doc, field: u32) -> Option[CapabilitySet] {
+    let names = match doc.array_values(field) {
+        Option::Some(names) => names,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let mut capabilities = capability_set();
+    for name in names {
+        match doc.string_bytes(name) {
+            Option::Some(bytes) => {
+                if bytes.len() == 0 {
+                    return Option::None;
+                }
+                capabilities.add_bytes(in bytes.as_slice());
+            },
+            Option::None => {
+                return Option::None;
+            },
+        }
+    }
+    Option::Some(capabilities)
+}
+
+pub fn configured_test_ceiling(
+    in source: Slice[u8]
+) -> Result[Option[CapabilitySet], OverlayError] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidTestManifest);
+        },
+    };
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(sandbox) => sandbox,
+        Option::None => {
+            return Result::Ok(Option::None);
+        },
+    };
+    if !doc.is_table(sandbox) {
+        return Result::Err(OverlayError::InvalidTestManifest);
+    }
+    match doc.field(sandbox, in TEST_CEILING) {
+        Option::Some(field) => match read_ceiling(in doc, field) {
+            Option::Some(allowed) => Result::Ok(Option::Some(allowed)),
+            Option::None => Result::Err(OverlayError::InvalidTestCeiling),
+        },
+        Option::None => Result::Ok(Option::None),
+    }
+}
+
+pub fn check_suite_ceiling(
+    in source: Slice[u8],
+    in allowed: CapabilitySet
+) -> Result[Unit, OverlayError] {
+    let doc = parse(in source);
+    let package = match doc.root_id() {
+        Option::Some(root) => match doc.field(root, in "package") {
+            Option::Some(package) => package,
+            Option::None => {
+                return Result::Err(OverlayError::InvalidProductionManifest);
+            },
+        },
+        Option::None => {
+            return Result::Err(OverlayError::InvalidProductionManifest);
+        },
+    };
+    if !doc.is_table(package) {
+        return Result::Err(OverlayError::InvalidProductionManifest);
+    }
+    let field = match doc.field(package, in PACKAGE_CEILING) {
+        Option::Some(field) => field,
+        // Loom defaults an omitted package ceiling to the empty set.
+        Option::None => {
+            return Result::Ok(());
+        },
+    };
+    match read_ceiling(in doc, field) {
+        Option::Some(declared) => match verify_capability_isolation(in allowed, in declared) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(_) => Result::Err(OverlayError::TestCeilingExceeded),
+        },
+        Option::None => Result::Err(OverlayError::InvalidProductionManifest),
+    }
+}
+
 fn ceiling(
     inout out: ChunkSeq[u8],
     in production: Doc,
@@ -141,7 +231,7 @@ fn ceiling(
             };
             for field in fields {
                 let name = field.name.as_slice();
-                if !same(in name, in "test_capability_ceiling")
+                if !same(in name, in TEST_CEILING)
                     && !same(in name, in "ci_missing_service")
                     && !same(in name, in "network_policy")
                     && !same(in name, in "scratch_quota_mib")
@@ -150,7 +240,7 @@ fn ceiling(
                     return false;
                 }
             }
-            match config.field(sandbox, in "test_capability_ceiling") {
+            match config.field(sandbox, in TEST_CEILING) {
                 Option::Some(id) => {
                     return write_string_array(inout out, in config, id);
                 },
@@ -159,7 +249,7 @@ fn ceiling(
         },
         Option::None => {},
     }
-    match production.field(package, in "capability_ceiling") {
+    match production.field(package, in PACKAGE_CEILING) {
         Option::Some(id) => write_string_array(inout out, in production, id),
         Option::None => {
             put(inout out, in "[]");

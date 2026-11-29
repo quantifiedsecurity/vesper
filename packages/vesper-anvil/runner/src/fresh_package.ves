@@ -1,0 +1,331 @@
+use @vesper-std/env::{os_name};
+use @vesper-std/fs::{invalid_input, raise_kind};
+use @vesper-std/fs::{
+    IoError, create_dir_all_path, kind_dir, kind_file, read_nofollow_limit, set_permissions,
+    write_path
+};
+use @vesper-std/fs::walk::{
+    Entries, entry_count, entry_end, entry_join, entry_kind, entry_start, list_dir_path
+};
+use @vesper-test/anvil::{FRESH_CASE_PREFIX};
+use self::fresh::{FILTER_ATTEMPTS, FreshEntry, FreshPlan, package_entries, selector_absent, wrap};
+use self::report::{SuiteResult};
+
+const MANIFEST: Str = "Loom.toml";
+const SOURCES: Str = "src";
+const LOOSE_SOURCE: Str = "src/lib.ves";
+const SOURCE_SUFFIX: Str = ".ves";
+pub const STAGE_PREFIX: Str = ".anvil-suite-";
+const MAX_PACKAGE_ENTRIES: u64 = 4096;
+const MAX_PACKAGE_DEPTH: u64 = 32;
+const MAX_SNAPSHOT_BYTES: u64 = 33554432;
+pub const SOURCE_LIMIT_BYTES: u64 = 1048576;
+const FILE_PERMISSION_BITS: u32 = 511;
+
+enum PathByte: _ {
+    Dot = 46,
+    Slash = 47,
+}
+
+pub struct SnapshotBudget {
+    entries: u64,
+    bytes: u64,
+}
+
+pub fn snapshot_budget() -> SnapshotBudget {
+    SnapshotBudget { entries: MAX_PACKAGE_ENTRIES, bytes: MAX_SNAPSHOT_BYTES }
+}
+
+pub fn reserve_manifest(inout budget: SnapshotBudget, bytes: u64) -> bool {
+    if budget.entries == 0 || bytes > budget.bytes {
+        return false;
+    }
+    budget.entries = wrapping_sub(budget.entries, 1);
+    budget.bytes = wrapping_sub(budget.bytes, bytes);
+    true
+}
+
+pub struct SnapshotFile {
+    pub path: String,
+    pub cases: ChunkSeq[FreshEntry],
+    contents: ChunkSeq[u8],
+    mode: Option[u32],
+    compiler_source: bool,
+}
+
+pub struct Snapshot {
+    pub files: ChunkSeq[SnapshotFile],
+    pub filter: String,
+    directories: ChunkSeq[String],
+}
+
+fn starts_with(in value: Slice[u8], in prefix: Slice[u8]) -> bool {
+    value.len() >= prefix.len() && value[0..prefix.len()].eq(in prefix)
+}
+
+fn source_file(in path: Slice[u8], in root: Slice[u8]) -> bool {
+    if path.len() <= root.len()
+        || !starts_with(in path, in root)
+        || path.try_get(root.len()) != Option::Some(PathByte::Slash)
+    {
+        return false;
+    }
+    let suffix = SOURCE_SUFFIX.as_bytes();
+    if path.len() <= wrapping_add(root.len(), suffix.len())
+        || !path[wrapping_sub(path.len(), suffix.len())..path.len()].eq(in suffix)
+    {
+        return false;
+    }
+    // The compiler ignores hidden source files and subdirectories.
+    let mut beginning = true;
+    for byte in path[wrapping_add(root.len(), 1)..path.len()] {
+        if beginning && byte == PathByte::Dot {
+            return false;
+        }
+        beginning = byte == PathByte::Slash;
+    }
+    true
+}
+
+fn join(in base: Slice[u8], in leaf: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in base);
+    if base.len() != 0 {
+        path.push(PathByte::Slash);
+    }
+    path.extend(in leaf);
+    path
+}
+
+fn source_root(in entries: Entries) -> String {
+    let mut platform = String::new();
+    platform.push_str(in "src-");
+    platform.push_str(in os_name());
+    for index in 0..entry_count(in entries) {
+        let first = entry_start(in entries, index);
+        let last = entry_end(in entries, index);
+        if entry_kind(in entries, index) == kind_dir()
+            && entries.bytes[first..last].eq(in platform.as_bytes())
+        {
+            return platform;
+        }
+    }
+    let mut native = String::new();
+    native.push_str(in SOURCES);
+    native
+}
+
+fn read_file(
+    in path: Slice[u8],
+    in relative: Slice[u8],
+    compiler_source: bool,
+    inout budget: SnapshotBudget
+) -> Result[SnapshotFile, SuiteResult] eff [Ffi[StdFs], Fail[IoError]] {
+    let name = match String::from_utf8(in relative) {
+        Option::Some(name) => name,
+        Option::None => {
+            return Result::Err(SuiteResult::StageFailed);
+        },
+    };
+    let limit = if compiler_source && budget.bytes > SOURCE_LIMIT_BYTES {
+        SOURCE_LIMIT_BYTES
+    } else {
+        budget.bytes
+    };
+    let file = read_nofollow_limit(in path, wrapping_add(limit, 1));
+    if !file.id.regular || file.id.size > limit || file.bytes.len() > limit {
+        return Result::Err(SuiteResult::StageFailed);
+    }
+    budget.bytes = wrapping_sub(budget.bytes, file.bytes.len());
+    let cases = if compiler_source {
+        match package_entries(in file.bytes.as_slice()) {
+            Option::Some(cases) => cases,
+            Option::None => {
+                return Result::Err(SuiteResult::FreshCasesUnsupported);
+            },
+        }
+    } else {
+        ChunkSeq::new[FreshEntry]()
+    };
+    Result::Ok(SnapshotFile {
+        path: name,
+        cases: cases,
+        contents: file.bytes,
+        mode: Option::Some(file.id.perm & FILE_PERMISSION_BITS),
+        compiler_source: compiler_source,
+    })
+}
+
+fn collect_directory(
+    in base: Slice[u8],
+    in relative: Slice[u8],
+    in selected_root: Slice[u8],
+    in entries: Entries,
+    depth: u64,
+    inout budget: SnapshotBudget,
+    inout snapshot: Snapshot
+) -> SuiteResult eff [Ffi[StdFs], Fail[IoError]] {
+    for index in 0..entry_count(in entries) {
+        let first = entry_start(in entries, index);
+        let last = entry_end(in entries, index);
+        let leaf = entries.bytes[first..last];
+        let kind = entry_kind(in entries, index);
+        if (kind == kind_dir() && starts_with(in leaf, in STAGE_PREFIX.as_bytes()))
+            || (depth == 0 && leaf.eq(in MANIFEST.as_bytes()))
+        {
+            continue;
+        }
+        if budget.entries == 0 {
+            return SuiteResult::StageFailed;
+        }
+        budget.entries = wrapping_sub(budget.entries, 1);
+        let rel = join(in relative, in leaf);
+        let path = entry_join(in base, in entries, index);
+        if kind == kind_file() {
+            let is_source = source_file(in rel.as_slice(), in selected_root);
+            match read_file(in path.as_slice(), in rel.as_slice(), is_source, inout budget) {
+                Result::Ok(file) => snapshot.files.push(file),
+                Result::Err(error) => {
+                    return error;
+                },
+            }
+        } else if kind == kind_dir() && depth < MAX_PACKAGE_DEPTH {
+            match String::from_utf8(in rel.as_slice()) {
+                Option::Some(dir) => snapshot.directories.push(dir),
+                Option::None => {
+                    return SuiteResult::StageFailed;
+                },
+            }
+            let nested = list_dir_path(in path.as_slice());
+            let result = collect_directory(
+                in path.as_slice(),
+                in rel.as_slice(),
+                in selected_root,
+                in nested,
+                wrapping_add(depth, 1),
+                inout budget,
+                inout snapshot
+            );
+            if result != SuiteResult::AllPassed {
+                return result;
+            }
+        } else {
+            return SuiteResult::StageFailed;
+        }
+    }
+    SuiteResult::AllPassed
+}
+
+fn package_filter(in files: ChunkSeq[SnapshotFile]) -> Option[String] {
+    let mut candidate = String::new();
+    candidate.push_str(in FRESH_CASE_PREFIX);
+    for _ in 0..FILTER_ATTEMPTS {
+        let mut available = true;
+        for file in files {
+            if file.compiler_source
+                && !selector_absent(in file.contents.as_slice(), in candidate.as_str())
+            {
+                available = false;
+                break;
+            }
+        }
+        if available {
+            return Option::Some(candidate);
+        }
+        candidate.push_str(in "_");
+    }
+    Option::None
+}
+
+pub fn read_package(
+    in root: Slice[u8],
+    in members: Entries,
+    inout budget: SnapshotBudget
+) -> Result[Snapshot, SuiteResult] eff [Ffi[StdFs], Fail[IoError]] {
+    let native_root = source_root(in members);
+    let mut snapshot = Snapshot {
+        files: ChunkSeq::new[SnapshotFile](),
+        filter: String::new(),
+        directories: ChunkSeq::new[String](),
+    };
+    let empty = ChunkSeq::new[u8]();
+    let outcome = collect_directory(
+        in root,
+        in empty.as_slice(),
+        in native_root.as_bytes(),
+        in members,
+        0,
+        inout budget,
+        inout snapshot
+    );
+    if outcome != SuiteResult::AllPassed {
+        return Result::Err(outcome);
+    }
+    let mut has_cases = false;
+    for file in snapshot.files {
+        if file.cases.len() != 0 {
+            has_cases = true;
+            break;
+        }
+    }
+    if !has_cases {
+        return Result::Err(SuiteResult::NoSuites);
+    }
+    match package_filter(in snapshot.files) {
+        Option::Some(filter) => replace(inout snapshot.filter, filter),
+        Option::None => {
+            return Result::Err(SuiteResult::FreshCasesUnsupported);
+        },
+    };
+    Result::Ok(snapshot)
+}
+
+pub fn loose(sink contents: ChunkSeq[u8], sink plan: FreshPlan) -> Snapshot {
+    let mut path = String::new();
+    path.push_str(in LOOSE_SOURCE);
+    let mut sources = String::new();
+    sources.push_str(in SOURCES);
+    let mut directories = ChunkSeq::new[String]();
+    directories.push(sources);
+    let mut files = ChunkSeq::new[SnapshotFile]();
+    files.push(SnapshotFile {
+        path: path,
+        contents: contents,
+        cases: plan.entries,
+        mode: Option::None,
+        compiler_source: true,
+    });
+    Snapshot { files: files, filter: plan.filter, directories: directories }
+}
+
+pub fn stage(
+    in snapshot: Snapshot,
+    in destination: Str,
+    in manifest: Slice[u8],
+    selected: u64,
+    in entry: FreshEntry
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let loom = join(in destination.as_bytes(), in MANIFEST.as_bytes());
+    write_path(in loom.as_slice(), in manifest);
+    for directory in snapshot.directories {
+        let path = join(in destination.as_bytes(), in directory.as_bytes());
+        create_dir_all_path(in path.as_slice());
+    }
+    let mut index: u64 = 0;
+    for file in snapshot.files {
+        let path = join(in destination.as_bytes(), in file.path.as_bytes());
+        if index == selected {
+            let source = wrap(in file.contents.as_slice(), in entry, in snapshot.filter.as_str());
+            write_path(in path.as_slice(), in source.as_slice());
+        } else {
+            write_path(in path.as_slice(), in file.contents.as_slice());
+        }
+        if let Option::Some(mode) = file.mode {
+            match String::from_utf8(in path.as_slice()) {
+                Option::Some(text) => set_permissions(in text.as_str(), mode),
+                Option::None => raise_kind[Unit](invalid_input()),
+            }
+        }
+        index = wrapping_add(index, 1);
+    }
+}
