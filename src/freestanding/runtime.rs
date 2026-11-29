@@ -128,6 +128,8 @@ fn codegen<E: std::fmt::Display>(e: E) -> FreestandingError {
 
 struct Gen {
     m: ObjectModule,
+    ctx: cranelift_codegen::Context,
+    builder_context: FunctionBuilderContext,
     strings: Vec<(Vec<u8>, DataId)>,
     defined: Vec<(String, FuncId, ir::Function)>,
     traps: Vec<(String, u64, ir::TrapCode)>,
@@ -161,12 +163,11 @@ impl Gen {
             &[ir::Value],
         ) -> Result<(), FreestandingError>,
     ) -> Result<(), FreestandingError> {
-        let mut ctx = self.m.make_context();
+        let ctx = &mut self.ctx;
         ctx.func.signature = signature;
         ctx.func.name = ir::UserFuncName::user(BACKEND_NAMESPACE, id.as_u32());
-        let mut fctx = FunctionBuilderContext::new();
         {
-            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut self.builder_context);
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
@@ -177,7 +178,7 @@ impl Gen {
         }
         let func = ctx.func.clone();
         self.m
-            .define_function(id, &mut ctx)
+            .define_function(id, ctx)
             .map_err(|e| FreestandingError::Codegen(format!("runtime {name}: {e:?}")))?;
         let compiled = ctx.compiled_code().expect("runtime function was compiled");
         self.traps.extend(
@@ -188,6 +189,7 @@ impl Gen {
                 .map(|site| (name.to_owned(), u64::from(site.offset), site.code)),
         );
         self.defined.push((name.to_string(), id, func));
+        self.m.clear_context(ctx);
         Ok(())
     }
 
@@ -230,8 +232,11 @@ pub fn build(spec: &RuntimeSpec) -> Result<Runtime, FreestandingError> {
         cranelift_module::default_libcall_names(),
     )
     .map_err(codegen)?;
+    let m = ObjectModule::new(builder);
     let mut g = Gen {
-        m: ObjectModule::new(builder),
+        ctx: m.make_context(),
+        m,
+        builder_context: FunctionBuilderContext::new(),
         strings: Vec::new(),
         defined: Vec::new(),
         traps: Vec::new(),

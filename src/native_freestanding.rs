@@ -734,9 +734,9 @@ fn build_image_with_rust_patch(
     )?;
 
     let objects = vec![
-        (STUB_OBJECT.to_string(), stub.clone()),
+        (STUB_OBJECT.to_string(), stub),
         (USER_OBJECT.to_string(), user_object),
-        (RUNTIME_OBJECT.to_string(), runtime.object.clone()),
+        (RUNTIME_OBJECT.to_string(), runtime.object),
     ];
     let link_options = link::LinkOptions {
         machine: target,
