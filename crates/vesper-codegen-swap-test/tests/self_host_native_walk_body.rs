@@ -4023,7 +4023,9 @@ fn vesper_bodies_of_the_fnptrs_port_match() {
 /// Each is a direct call of the one declaration, so all come from Vesper.
 /// `probe_narrow` imports the symbol with another signature (an `i32`
 /// result), which the walk calls through the first one's address: its
-/// callers stay on the walk.
+/// callers stay on the walk. `read_word` and `write_word` are `memcpy`
+/// with the runtime's word signature, each lending a `u64` through a
+/// pointer.
 const SHARED_SYMBOL_VSYS: &str = r#"sys library Shared (
     target = "@TARGET@", abi = "@ABI@",
     link = "static", name = "shared", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
@@ -4035,6 +4037,10 @@ const SHARED_SYMBOL_VSYS: &str = r#"sys library Shared (
     fn shared_other(x: u64) -> ForeignVal[u64];
     #[link_name = "shared_other"]
     fn shared_narrow(x: u64) -> ForeignVal[i32];
+    #[link_name = "memcpy"]
+    fn read_word(nocapture inout word: u64, address: u64, size: u64) -> ForeignVal[u64];
+    #[link_name = "memcpy"]
+    fn write_word(address: u64, nocapture inout word: u64, size: u64) -> ForeignVal[u64];
 }
 "#;
 
@@ -4057,8 +4063,23 @@ fn other(x: u64) -> u64 eff [Ffi[Shared]] {
 fn narrow(x: u64) -> i32 eff [Ffi[Shared]] {
     Shared::shared_narrow(x)
 }
+fn word(address: u64, size: u64) -> u64 eff [Ffi[Shared]] {
+    if address == 0 {
+        return 0;
+    }
+    let mut w: u64 = 0;
+    let _ = Shared::read_word(inout w, address, size);
+    w
+}
+fn put(address: u64, v: u64) -> u64 eff [Ffi[Shared]] {
+    let mut w = v;
+    let _ = Shared::write_word(address, inout w, 8);
+    w
+}
 fn main() -> u64 eff [Ffi[Shared]] {
     let mut n = address(in \"a\");
+    n = wrapping_add(n, word(n, 8));
+    n = wrapping_add(n, put(n, 3));
     match step(in \"b\") {
         Option::Some(_) => n = wrapping_add(n, 1),
         Option::None => {},
@@ -4068,9 +4089,10 @@ fn main() -> u64 eff [Ffi[Shared]] {
 }
 ";
 
-/// `address` and `step` (one signature for `shared_find`) at both
-/// optimizer settings.
-const MIN_SHARED_SYMBOL_BODIES: u64 = 4;
+/// `address` and `step` (one signature for `shared_find`) and `word` and
+/// `put` (`memcpy`, which the runtime also imports, with a `u64` lent
+/// through a pointer) at both optimizer settings.
+const MIN_SHARED_SYMBOL_BODIES: u64 = 8;
 
 #[test]
 fn vesper_bodies_sharing_a_symbol_match() {
