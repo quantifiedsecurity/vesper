@@ -20,7 +20,7 @@ Two ways to link the object:
 The object, interface and binding of each library in `STAGE2_OBJECTS`
 (crates/vesper-port-harness/stage2_objects.bzl: the ports whose Stage 2
 object is byte-identical with the Rust compiler's) come from the Stage 2
-port builder (`//:vesper-port-builder.wasm`, run by the pinned wasmtime CLI)
+port builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI)
 on x86_64 Linux, through `vesper-port-build`, which runs `//:bin/vesper`
 instead if the builder declines (Rust retirement R1, #2834). A port with
 `edits` (a deliberately divergent object) stays with `//:bin/vesper`.
@@ -100,7 +100,7 @@ vesper_package = rule(
 Stage2PortToolsInfo = provider(
     doc = "What vesper_port_object needs to try the Stage 2 port builder; all None when off.",
     fields = {
-        "builder": "`vesper-port-builder.wasm` (a File), or None.",
+        "builder": "The Wasm or precompiled port builder (a File), or None.",
         "tool": "`vesper-port-build` (FilesToRunProvider), or None.",
         "wasmtime": "The pinned wasmtime CLI (FilesToRunProvider), or None.",
     },
@@ -150,9 +150,9 @@ names one of these. Its default names one without a builder, so a query of
 a port object's dependencies never reaches the builder.""",
     attrs = {
         "builder": attr.label(
-            allow_single_file = [".wasm"],
+            allow_single_file = [".wasm", ".cwasm"],
             cfg = _without_stage2_ports,
-            doc = "`//:vesper-port-builder.wasm`.",
+            doc = "`//:vesper-port-builder.cwasm` or the raw Wasm component.",
         ),
         "tool": attr.label(
             executable = True,
@@ -217,7 +217,7 @@ def _vesper_port_object_impl(ctx):
         builder = stage2.builder
         wasmtime = stage2.wasmtime.executable
         args = ctx.actions.args()
-        args.add("--builder", builder)
+        args.add("--precompiled-builder" if builder.extension == "cwasm" else "--builder", builder)
         args.add("--wasmtime", wasmtime)
         args.add("--vesper", ctx.executable._vesper)
         args.add("--library", ctx.attr.library)
