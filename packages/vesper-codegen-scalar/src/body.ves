@@ -87,6 +87,9 @@ pub const LOCAL_PARAM_PRODUCT: u64 = 65536;
 // Added to a local's entry when it keeps a home slot on the optimize path
 // too (`body_homed`, #2614).
 pub const LOCAL_HOME: u64 = 4294967296;
+// `aggregates::LOOP_WEIGHT`: a use inside a loop counts this many times
+// (`body_homed`).
+const LOOP_WEIGHT: u64 = 8;
 
 // The instruction kinds of the plan.
 pub const INST_PLANNED: u64 = 1;
@@ -2322,8 +2325,10 @@ impl Gen {
 
     // Whether the function being planned has a struct or enum it knows
     // nothing of the words of (#2654): a call's result, or one joined at a
-    // block parameter. The walk coerces a narrow field read from such
-    // storage once more where it is used, which the plan does not model.
+    // block parameter. The walk coerces a narrow field projected out of
+    // such a value once more where it is used, which the plan does not
+    // model. A narrow field read from a local is coerced twice already
+    // (`INST_READ_FIELD`, #2829).
     fn body_opaque_products(inout self, in h: Header) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
@@ -3417,9 +3422,6 @@ impl Gen {
                 let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 let local_ty = self.body_local_type(in h, k);
                 if self.body_field_offsets(local_ty, in fields, inout offs) == NONE32 {
-                    return false;
-                }
-                if self.body_kind(i.ty) != 0 && self.body_opaque_products(in h) {
                     return false;
                 }
                 if place {
@@ -5556,39 +5558,77 @@ impl Gen {
     // non-empty effect row, which may fail or perform an effect and so
     // writes through the slot (#2614, #2751), or to `Fail::raise` (#2657),
     // which is no function and so not pure.
+    //
+    // A local lent `in` to calls that are not pure keeps its home by
+    // `keeps_in_home`'s cost rule too (#1330): lent in a loop and also
+    // read or written apart from those loans.
     pub fn body_homed(inout self, f: FnRow) -> ChunkSeq[u64] {
         let mut homed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut cyclic: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let l = layout(in self.program, f);
+        for k in 0..l.cyclic.len() {
+            set(inout cyclic, u64_at(in l.cyclic, k), 1);
+        }
+        // Loop-weighted counts: each local's `in` loans to calls that are
+        // not pure, and its reads and writes (a loan's own read included).
+        let mut loaned: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut loans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut used: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut uses: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for bi in 0..f.bc {
+            let weight = if at(in cyclic, bi) != 0 {
+                LOOP_WEIGHT
+            } else {
+                1
+            };
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Read {
+                    count_name(inout used, inout uses, self.program.op(i.a), weight);
+                    continue;
+                }
+                if i.op == Op::Write {
+                    let root = self.body_place_root(n32(self.program.op(i.a)));
+                    count_name(inout used, inout uses, widen_u64(root), weight);
+                    continue;
+                }
                 if i.op != Op::Call {
                     continue;
                 }
                 let n = self.program.op(inc(i.a));
-                if !self.body_has_inout(i, n) {
-                    continue;
-                }
                 let name = n32(self.program.op(i.a));
                 let callee = if name == self.ops.fail_raise {
                     NONE64
                 } else {
                     self.body_function(name)
                 };
-                // A foreign operation is no function and so not pure
-                // either (#2909).
-                if callee == NONE64
-                    && name != self.ops.fail_raise
-                    && self.foreign.row(name) == NONE64
-                {
-                    continue;
-                }
                 let pure = if callee == NONE64 {
                     false
                 } else {
                     self.body_pure(self.program.function(callee))
                 };
                 if pure {
+                    continue;
+                }
+                // `register_locals` counts a loan to any call it finds no
+                // pure function for.
+                for k in 0..n {
+                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+                    if self.program.op(at) == PASS_IN && root != 0 {
+                        count_name(inout loaned, inout loans, wrapping_sub(root, 1), weight);
+                    }
+                }
+                if !self.body_has_inout(i, n) {
+                    continue;
+                }
+                // A foreign operation is no function and so not pure
+                // either (#2909).
+                if callee == NONE64
+                    && name != self.ops.fail_raise
+                    && self.foreign.row(name) == NONE64
+                {
                     continue;
                 }
                 for k in 0..n {
@@ -5598,6 +5638,24 @@ impl Gen {
                         homed.push(wrapping_sub(root, 1));
                     }
                 }
+            }
+        }
+        for k in 0..loaned.len() {
+            let name = u64_at(in loaned, k);
+            let lent = u64_at(in loans, k);
+            let mut all = 0;
+            for j in 0..used.len() {
+                if u64_at(in used, j) == name {
+                    all = u64_at(in uses, j);
+                }
+            }
+            let others = if all > lent {
+                wrapping_sub(all, lent)
+            } else {
+                0
+            };
+            if lent >= LOOP_WEIGHT && others > 0 {
+                homed.push(name);
             }
         }
         homed
@@ -6176,4 +6234,17 @@ pub fn fused_try_gets(inout names: Names, in program: Program, fi: u64) -> Chunk
         }
     }
     out
+}
+
+// Adds `weight` to `name`'s count in the parallel lists `names` and
+// `counts` (`body_homed`).
+fn count_name(inout names: ChunkSeq[u64], inout counts: ChunkSeq[u64], name: u64, weight: u64) {
+    for k in 0..names.len() {
+        if u64_at(in names, k) == name {
+            set(inout counts, k, add(u64_at(in counts, k), weight));
+            return;
+        }
+    }
+    names.push(name);
+    counts.push(weight);
 }
