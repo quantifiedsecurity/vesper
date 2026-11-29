@@ -53,6 +53,8 @@ pub mod machine;
 /// Cranelift SIMD lowering of `Op::Vector` (lane 28).
 #[path = "native_vector.rs"]
 mod native_vector;
+#[path = "native_parallel.rs"]
+mod parallel;
 pub(crate) use native_vector::registers as vector_registers;
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
@@ -2065,6 +2067,15 @@ fn define_instances_observed_with_trace<M: Module>(
     }
     // Lowering can declare runtime helpers. Outline only after it has done
     // so for every instance, keeping function IDs in declaration order.
+    let mut parallel = if try_machine
+        && !machine::has_encoder()
+        && trace_entry.is_none()
+        && m.isa().triple().operating_system == target_lexicon::OperatingSystem::Linux
+    {
+        parallel::Batch::new(deferred_defs.len())
+    } else {
+        None
+    };
     for (define_id, key, name, generic_vars, is_const_time, function, frame, body_gate) in
         deferred_defs
     {
@@ -2140,6 +2151,18 @@ fn define_instances_observed_with_trace<M: Module>(
                 });
             }
         }
+        if let Some(batch) = &mut parallel {
+            batch.push(
+                m,
+                define_id,
+                name.as_str(),
+                std::mem::replace(&mut ctx.func, ir::Function::new()),
+            )?;
+            for (cold_id, cold_key, cold_func) in cold_helpers {
+                batch.push(m, cold_id, cold_key, cold_func)?;
+            }
+            continue;
+        }
         machine::define(m, define_id, &mut ctx, try_machine)
             .map_err(|e| format!("native codegen '{name}': {e}"))?;
         m.clear_context(&mut ctx);
@@ -2149,6 +2172,9 @@ fn define_instances_observed_with_trace<M: Module>(
                 .map_err(|e| format!("native codegen '{cold_key}': {e}"))?;
             m.clear_context(&mut ctx);
         }
+    }
+    if let Some(batch) = &mut parallel {
+        batch.flush(m)?;
     }
     if let Some((entry_name, internal_id)) = trace_entry {
         let f = world.functions.get(entry_name).ok_or("unknown entry")?;
