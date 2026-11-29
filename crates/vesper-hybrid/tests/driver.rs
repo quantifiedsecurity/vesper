@@ -1068,6 +1068,19 @@ fn ebpf_build_matches_the_rust_pass() {
         let copy = scratch.join(format!("fixture{i}.ves"));
         std::fs::write(&copy, &text).unwrap();
         cases.push((copy.clone(), "main".into(), true));
+        if f.file_name().is_some_and(|name| name == "firewall.ves") {
+            let out_of_range_line = scratch.join("btf-line-column.ves");
+            let mut source = String::new();
+            for line in text.lines() {
+                if line.contains("Packet::load_u8") {
+                    source.push_str(&" ".repeat(1100));
+                }
+                source.push_str(line);
+                source.push('\n');
+            }
+            std::fs::write(&out_of_range_line, source).unwrap();
+            cases.push((out_of_range_line, "main".into(), false));
+        }
         for line in text.lines() {
             let Some(rest) = line.trim_start().strip_prefix("fn ") else {
                 continue;
