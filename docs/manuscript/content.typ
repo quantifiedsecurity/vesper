@@ -445,9 +445,10 @@ ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
 
 MatchExpr      ::= 'match' HeaderExpr '{' ( Pat ( '|' Pat )* '=>' Expr ','? )* '}' ;
-IfExpr         ::= 'if' HeaderExpr Block ( 'else' ( IfExpr | Block ) )? ;
+IfExpr         ::= 'if' CondHead Block ( 'else' ( IfExpr | Block ) )? ;
+CondHead       ::= HeaderExpr | 'let' Pat '=' HeaderExpr ;
 LoopExpr       ::= 'loop' Block ;
-WhileExpr      ::= 'while' HeaderExpr Block ;
+WhileExpr      ::= 'while' CondHead Block ;
 ForExpr        ::= 'for' Pat 'in' (RangeExpr | Expr) Block ;
 RangeExpr      ::= BinaryExpr ( '..' | '..=' ) BinaryExpr ;
 ReturnExpr     ::= 'return' Expr? ;
@@ -512,6 +513,8 @@ Within a numeric token, `_` is a separator and contributes no digit. Each decima
 
 An omitted handler `return` clause forwards the body's normal result. With explicit handler state, the implicit pattern matches the result and discards the final state, subject to the ordinary discardability rules. A handler with linear state therefore needs an explicit clause that accounts for that state.
 
+`if let pat = value { ... } else { ... }` evaluates `value` once and evaluates only the branch selected by the match. The bindings introduced by `pat` are visible in the success block. An omitted `else` evaluates to `()` on failure. `while let pat = value { ... }` evaluates `value` once per iteration test and exits when the pattern fails to match. Both forms use the ordinary match rules for borrowed places and discarded values.
+
 A top-level `test { ... }` block contributes its declarations and imports to
 the enclosing module when tests are enabled. These declarations can use that
 module's private items. Ordinary builds skip the contents of test blocks
@@ -571,7 +574,7 @@ Use leading mode qualifiers in item, function type and field declarations, and w
 
 ==== Control flow, patterns and updates
 
-`if let`, `while let` and `let pat = value else { ... };` evaluate the scrutinee once per test and expose bindings only on a successful match. A `let-else` failure block must leave the continuation. Every path is subject to the existing rules for dropping affine values and discharging linear obligations.
+`let pat = value else { ... };` evaluates the scrutinee once and exposes bindings after a successful match. Its failure block must leave the continuation. Every path is subject to the existing rules for dropping affine values and discharging linear obligations.
 
 On `Result[T, E]`, postfix `?` unwraps `Ok`, performs `Fail[E]` if the enclosing effect context admits it, and otherwise returns `Err` from an enclosing function or closure returning `Result[U, E]`. Without either exit, it is a type error. On `Option[T]`, postfix `?` keeps its existing `None` return behavior. `option ?? fallback` evaluates the fallback only on `None`. `option !? error` evaluates the error only on `None`, then uses the same failure dispatch as `Result` propagation. `s[?i]` evaluates the slice and index once and yields `Option` without a bounds effect. A non-copy element is lent under the ordinary element-view rules. A checked-index write updates an in-bounds mutable element and reports success as a Boolean. On an out-of-bounds index the store is skipped and the right operand is not evaluated.
 
