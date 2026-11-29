@@ -1316,6 +1316,17 @@ impl<'a> Parser<'a> {
             self.skip_test_block();
             return None;
         }
+        if self.at(K::At) && self.at_word(1, "export") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+                self.eat(K::Semi);
+            } else {
+                self.error("@export requires an argument list in parentheses");
+            }
+            return None;
+        }
         if self.surface
             && self.at_sugar_phrase()
             && !matches!(

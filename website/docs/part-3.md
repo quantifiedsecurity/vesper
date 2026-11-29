@@ -706,7 +706,7 @@ A package can declare `.vsys` imports in its manifest. A signature can describe 
 
 <!-- technical-detail -->
 
-Packages declare foreign C or Rust bindings in `.vsys` files listed under `[package] vsys = ["sys/lz4.vsys"]` in `Loom.toml` (slash-separated relative package paths with no `..`, each named once). Loading a package graph brings every dependency's `.vsys` declarations into scope across `vesper check`, `vesper jit`, `vesper build`, and `vesper build --lib` without consumers repeating `.vsys` text: modules call `LibLz4::f(..)` under `eff [Ffi[LibLz4]]` (confined by `capability_ceiling` in `Loom.toml`, and duplicate library names across packages are rejected), while nominal `.vsys` types keep global names and can also be imported from the declaring package's root module (`use @demo/lz4::{Lz4DecompressCtx}`). Executables link referenced libraries by link name; library roots configure linking via `// @export vsys LibLz4 [direct|isolated(mpk)] [rust=<path>]`; and `vesper jit` / `vesper run` bind each library from the shared library its link name names, refusing one that does not load before execution.
+Packages declare foreign C or Rust bindings in `.vsys` files listed under `[package] vsys = ["sys/lz4.vsys"]` in `Loom.toml` (slash-separated relative package paths with no `..`, each named once). Loading a package graph brings every dependency's `.vsys` declarations into scope across `vesper check`, `vesper jit`, `vesper build`, and `vesper build --lib` without consumers repeating `.vsys` text: modules call `LibLz4::f(..)` under `eff [Ffi[LibLz4]]` (confined by `capability_ceiling` in `Loom.toml`, and duplicate library names across packages are rejected), while nominal `.vsys` types keep global names and can also be imported from the declaring package's root module (`use @demo/lz4::{Lz4DecompressCtx}`). Executables link referenced libraries by link name; library roots configure linking with attributes such as `@export(vsys LibLz4 direct rust=crate::shim)`; and `vesper jit` / `vesper run` bind each library from the shared library its link name names, refusing one that does not load before execution.
 
     // sys/lz4.vsys — Declarative C ABI contract verified by Loom and Bridge
     sys library LibLz4 (pkg_config = "liblz4 ^1.9.4", header = "lz4frame.h") {
@@ -811,7 +811,7 @@ Before projecting a byte slice onto a `wire struct`, `crates/vesper-ffi` statica
 
 <!-- technical-detail -->
 
-In the reverse direction (`content.typ` lines 4270–4282), `vesper build --lib` compiles a module or package root (including `pub use` re-exports) into a C-ABI object exporting `vesper_<library>_<fn>` symbols alongside optional JSON interface metadata and safe generated Rust bindings used to port compiler crates incrementally (`--lib-name`, `--interface`, `--rust-binding`, `--rust-types`, and repeatable `--instance f[T]` or `// @export instance` for monomorphized generic exports). Three export ABI levels govern marshaling and ownership across the boundary:
+In the reverse direction (`content.typ` lines 4270–4282), `vesper build --lib` compiles a module or package root (including `pub use` re-exports) into a C-ABI object exporting `vesper_<library>_<fn>` symbols alongside optional JSON interface metadata and safe generated Rust bindings used to port compiler crates incrementally (`--lib-name`, `--interface`, `--rust-binding`, `--rust-types`, and repeatable `--instance f[T]` or `@export(instance exported = f[T])` for monomorphized generic exports). Three export ABI levels govern marshaling and ownership across the boundary:
 
     $ vesper build --lib --lib-name vesper_fmt --interface fmt.iface.json \
         --rust-binding port/binding.rs --rust-types crate::types --instance clamp[u64] packages/vesper-std/fmt -o libfmt.o
@@ -822,14 +822,14 @@ In the reverse direction (`content.typ` lines 4270–4282), `vesper build --lib`
                                     of aggregate words), structs in field order, enums as tag + active variant words
                                     (inactive payload words unspecified & ignored); aggregates via scratch/out ptrs;
                                     Fail[E1..En] via trailing status+payload record; no non-Fail effects or closures
-    vesper.native.export-abi/3      // @export abi 3 [options]: generates compile-time size/align/offset-checked
+    vesper.native.export-abi/3      with @export(abi 3) or @export(abi 3 options): generates compile-time size/align/offset-checked
                                     #[repr(C)] Rust struct mirrors; in/inout mirrored copy structs & Slice[T] pass
                                     zero-copy caller pointers (abi 3 options adds copy Option/Result mirrors); opaque
                                     host handles pass in by ptr and own ChunkSeq of handles/Strings/Boxes & Box[dyn]
-    vesper.native.export-abi/4      // @export abi 4 [options]: adds bidirectional compiler trees: owned <Type>Tree
+    vesper.native.export-abi/4      with @export(abi 4) or @export(abi 4 options): adds bidirectional compiler trees: owned <Type>Tree
                                     with single-pass encode/decode (vesper_<lib>_box_new + seq_new), zero-copy lent
                                     <Elem>Seq / <Elem>Ref sequence views, and unsafe { H::lend(&val) } passing Rust
-                                    references as in .vsys extern handles to // @export vsys direct rust=<path> shims
+                                    references as in .vsys extern handles to @export(vsys direct rust=crate::shim) shims
 
 Under `export-abi/3`, dropping an opaque handle from Rust drops every owned `ChunkSeq` element and invokes the vtable drop word for any `Box[dyn Trait]` slot while keeping non-copy sequences opaque. Under `export-abi/4`, Vesper walks encoded `<Type>Tree` values via `in` borrowed matching without copying, Rust traverses Vesper handle sequences in place via `<Elem>Seq`/`<Elem>Ref`, and `H::lend(&value)` lets Vesper pass borrowed Rust context pointers solely back into the linking crate's own `.vsys` callbacks without reading, storing, or freeing them.
 

@@ -344,6 +344,8 @@ fn test_blocks_match_the_rust_parser() {
         "@case fn missing() {} @case(wrong()) struct Wrong {}",
         "pub @derive(Eq, Hash,) @derive(Ord) copy struct Key[T] { value: T }",
         "@derive() struct Empty {} @derive(Eq, Eq, Other) enum Wrong { A }",
+        "@export(abi 3 options) @export(vsys Lib isolated(mpk)); pub fn read() {}",
+        "@export fn missing() {}",
         "test { fn open() {",
     ] {
         if let Some(difference) = compare(source) {

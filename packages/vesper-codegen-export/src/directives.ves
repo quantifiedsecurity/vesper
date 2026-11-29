@@ -1,4 +1,4 @@
-// `@export` directives (src/native_export/directives.rs): the line
+// `@export` directives (src/native_export/directives.rs): the attributes and
 // comments of a library's root module that name the export ABI version,
 // generic instances and `.vsys` imports.
 //
@@ -22,6 +22,7 @@ use @vesper-std/bytes::ascii::{
     UPPER_A, UPPER_Z, VERTICAL_TAB
 };
 use self::iface::{ABI_V3, ABI_V4, NONE32};
+use self::attributes::{export_attributes};
 use self::text::{CASE_BIT, WORD_BYTES, WORD_ROUND_UP, copy_of, nl, put, put_seq, put_u64, same_str};
 
 // `split_whitespace` words as (start, end) pairs.
@@ -620,6 +621,93 @@ pub fn parse_directives(in input: Str) -> ChunkSeq[u64] {
     pack_text(in directives_text(in source, in triple, in abi_value, in target_error))
 }
 
+copy struct DirectiveRow {
+    start: u64,
+    end: u64,
+    next_line: u64,
+    attribute: bool
+}
+
+fn normalize_vsys_attribute(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut normalized = ChunkSeq::new[u8]();
+    let mut after_space = false;
+    let mut previous: u8 = 0;
+    for i in 0..text.len() {
+        let c = u8_at(in text, i);
+        if is_space(c) {
+            after_space = true;
+            continue;
+        }
+        if after_space
+            && normalized.len() != 0
+            && previous != EQUALS
+            && previous != COLON
+            && previous != OPEN_PAREN
+            && c != EQUALS
+            && c != COLON
+            && c != OPEN_PAREN
+            && c != CLOSE_PAREN
+        {
+            normalized.push(SPACE);
+        }
+        normalized.push(c);
+        previous = c;
+        after_space = false;
+    }
+    normalized
+}
+
+// Export attributes and comment rows, in source order. The optional inline
+// manifest body starts on the first line after the directive's closing token.
+fn source_directives(
+    in source: ChunkSeq[u8],
+    in starts: ChunkSeq[u64],
+    in ends: ChunkSeq[u64]
+) -> ChunkSeq[DirectiveRow] {
+    let attrs = export_attributes(in source.as_slice());
+    let mut rows = ChunkSeq::new[DirectiveRow]();
+    let mut cursor: u64 = 0;
+    let mut covered_until: u64 = 0;
+    for line in 0..starts.len() {
+        let start = u64_at(in starts, line);
+        let end = u64_at(in ends, line);
+        loop {
+            let attr = match attrs.try_get(cursor) {
+                Option::Some(attr) => attr,
+                Option::None => break,
+            };
+            if attr.start >= end {
+                break;
+            }
+            let mut last = line;
+            while last < ends.len() && u64_at(in ends, last) < attr.end {
+                last = inc(last);
+            }
+            rows.push(DirectiveRow {
+                start: attr.argument_start,
+                end: attr.argument_end,
+                next_line: inc(last),
+                attribute: true
+            });
+            covered_until = attr.end;
+            cursor = inc(cursor);
+        }
+        if start >= covered_until {
+            let line_text = trim_start(in sub(in source, start, end));
+            if starts_with(in line_text, EXPORT_MARKER) {
+                let marker = wrapping_sub(end, line_text.len());
+                rows.push(DirectiveRow {
+                    start: wrapping_add(marker, EXPORT_MARKER.len()),
+                    end,
+                    next_line: inc(line),
+                    attribute: false
+                });
+            }
+        }
+    }
+    rows
+}
+
 // The dump of `parse_directives` as text, from the source and the target
 // values (the triple, the ABI value and the target error, which only a
 // `vsys` body reads).
@@ -654,22 +742,19 @@ pub fn directives_text(
         ends.push(source.len());
     }
     let count = starts.len();
-    let mut li: u64 = 0;
-    loop {
-        if li >= count || err.len() > 0 {
+    let directives = source_directives(in source, in starts, in ends);
+    for i in 0..directives.len() {
+        if err.len() > 0 {
             break;
         }
-        let la = u64_at(in starts, li);
-        let mut le = u64_at(in ends, li);
-        if le > la && u8_at(in source, wrapping_sub(le, 1)) == CARRIAGE_RETURN {
-            le = wrapping_sub(le, 1);
+        let row = match directives.try_get(i) {
+            Option::Some(row) => row,
+            Option::None => break,
+        };
+        let mut rest = trim(in sub(in source, row.start, row.end));
+        if row.attribute && starts_with(in rest, VSYS_DIRECTIVE) {
+            rest = normalize_vsys_attribute(in rest);
         }
-        li = inc(li);
-        let line = trim_start(in sub(in source, la, le));
-        if !starts_with(in line, EXPORT_MARKER) {
-            continue;
-        }
-        let rest = trim(in after(in line, EXPORT_MARKER));
         if starts_with(in rest, ABI_DIRECTIVE) {
             let spec = after(in rest, ABI_DIRECTIVE);
             let ws = words(in spec);
@@ -812,6 +897,7 @@ pub fn directives_text(
                 break;
             }
             let mut body = ChunkSeq::new[u8]();
+            let mut li = row.next_line;
             loop {
                 if li >= count {
                     break;

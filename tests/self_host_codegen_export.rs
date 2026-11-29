@@ -295,6 +295,12 @@ fn directive_sources() -> Vec<(String, String)> {
 /// Directive lines that exercise every branch, refusals included. The
 /// `.vsys` bodies are valid descriptors (their parse is Rust's).
 const DIRECTIVE_CASES: &[&str] = &[
+    "@export(abi 3 options); @export(instance largest_u64 = largest[u64])\n",
+    "@ export(\n    abi 4\n);\r\n// @export instance pair[(u8, u16), Option[u32]]\n",
+    "// @export abi 4\n@export(abi 3)\n",
+    "@export(vsys Clock isolated(mpk) rust=crate::shim)\n",
+    "@export(vsys Clock isolated ( mpk ) rust = crate :: shim)\n",
+    "fn ordinary() { \"@export(abi 3)\"; @export(abi 4); }\n@export(abi 3)\n",
     "// @export abi 3\n",
     "// @export abi 4\n",
     "// @export abi 3 options\n",
@@ -342,6 +348,7 @@ const DIRECTIVE_CASES: &[&str] = &[
     "fn f() -> Unit {\n    ()\n}\n// not // @export abi 3\n",
     "// @export vsys direct rust=crate::shim rust=crate::other\n// | sys library Clock (target = \"@TARGET@\", abi = \"@ABI@\", link = \"static\",\n// |     name = \"vesper_port_pilot\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {\n// |     fn pilot_clock_ticks() -> ForeignVal[u64];\n// | }\nfn after() -> Unit {\n    ()\n}\n",
     "// @export vsys isolated(mpk)\n  // |sys library Clock (target = \"@TARGET@\", abi = \"@ABI@\", link = \"static\",\n// |  name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {\n// |  fn c_ticks() -> ForeignVal[u64];\n// | }\n",
+    "@export(vsys isolated(mpk));\n  // |sys library Clock (target = \"@TARGET@\", abi = \"@ABI@\", link = \"static\",\n// |  name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {\n// |  fn c_ticks() -> ForeignVal[u64];\n// | }\n",
 ];
 
 #[test]

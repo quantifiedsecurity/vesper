@@ -996,24 +996,25 @@ fn export_directives_source(p: &vesper::packages::Assembled) -> Result<String, S
         .get(root)
         .map(|f| f.display.clone())
         .unwrap_or_default();
-    let is_abi = |line: &str| {
-        line.trim_start()
-            .strip_prefix("// @export")
-            .is_some_and(|rest| rest.trim().starts_with("abi"))
-    };
     // Only one `abi` directive is forwarded: the root module's, else the
     // first one found in another file (ports that named it in every file
     // would otherwise name it twice).
-    let mut abi_seen = p
-        .sources
-        .files
-        .get(root)
-        .is_some_and(|f| f.text.lines().any(is_abi));
+    let mut abi_seen = p.sources.files.get(root).is_some_and(|f| {
+        vesper::native::export::directives::source_directives(&f.text)
+            .iter()
+            .any(|row| row.text.starts_with("abi"))
+    });
     let mut out = String::new();
     for (i, f) in p.sources.files.iter().enumerate() {
         if i == root {
             out.push_str(&f.text);
         } else if p.root_package_files.contains(&i) {
+            if !vesper_syntax::export_attrs::extract(&f.text).is_empty() {
+                return Err(format!(
+                    "{}: @export attributes belong in the root module {root_shown}",
+                    f.display,
+                ));
+            }
             for line in f.text.split_inclusive('\n') {
                 let body = line.trim_end_matches(['\n', '\r']);
                 let directive = body.trim_start().strip_prefix("// @export");

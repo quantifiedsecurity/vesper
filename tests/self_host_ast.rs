@@ -1048,6 +1048,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "pub @case(edge((2 + 3))) fn c(x: u8) {} @case fn e() {} @case(one()) struct S {}",
         "pub @derive(Eq, Hash,) @derive(Ord) copy struct Key[T: copy + Eq] { value: T }",
         "@derive() struct Empty {} @derive(Eq, Eq, Other) enum Wrong { A }",
+        "@export(abi 3 options); @export(instance pair[(u8, u16)]) pub fn take() {}",
         // A tile width equal to u32::MAX is still present.
         "tiled(4294967295) struct S {} tiled(4294967294) struct T {} tiled(4294967296) struct U {} tiled() struct V {}",
         // Recovery.
