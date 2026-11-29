@@ -109,9 +109,10 @@ pub use region::{
     RegionStr, RegionString, RegionTiled2, RegionVec, TiledError, Watermark,
 };
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-alloc`, whose region bookkeeping is the Vesper port, and `"rust"`
-/// for the seed copy `vesper-alloc-seed` that the compiler links.
+/// Which build this is: `"vesper"` when the region bookkeeping is the Vesper
+/// port (package `vesper-alloc` with the `vesper-port` feature), and `"rust"`
+/// otherwise (the default build, and the seed copy `vesper-alloc-seed` that
+/// the compiler links).
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Version of the proposed Alloc/Region lowering contract.

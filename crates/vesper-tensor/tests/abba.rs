@@ -3,11 +3,12 @@
 //! a Q8_0 matrix-vector product, Q4_K quantization, top-p sampling and BPE
 //! prompt encoding. Both
 //! builds are in one process: `vesper_tensor` is the port-backed package and
-//! `seed` the Rust seed copy (a dev-dependency). The benchmarks are ignored
-//! by default; run them with
+//! `seed` the Rust seed copy (a dev-dependency). Only the flipped modules run
+//! the port by default; the others need the `vesper-port` feature. The
+//! benchmarks are ignored by default; run them with
 //!
 //! ```text
-//! cargo test --release -p vesper-tensor --test abba -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p vesper-tensor --features vesper-port --test abba -- --ignored --nocapture --test-threads=1
 //! ```
 use std::hint::black_box;
 

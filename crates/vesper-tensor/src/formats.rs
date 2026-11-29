@@ -23,7 +23,7 @@
 //! rule with an exact exponent.
 // The port-backed build (src/port.rs) replaces some Rust bodies, leaving
 // their helpers unused there.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
+#![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
 use crate::host::decode_fp16;
 use crate::quant::encode_fp16;
 use crate::Error;
@@ -57,7 +57,7 @@ fn half(bytes: &[u8], at: usize) -> f32 {
 }
 
 /// GGML `get_scale_min_k4`: the 6-bit scale and minimum of sub-block `j`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn q4_k_scale_min(j: usize, scales: &[u8]) -> (u8, u8) {
     if j < 4 {
         (scales[j] & K_SCALE_MASK, scales[j + 4] & K_SCALE_MASK)
@@ -68,13 +68,13 @@ pub fn q4_k_scale_min(j: usize, scales: &[u8]) -> (u8, u8) {
         )
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn q4_k_scale_min(j: usize, scales: &[u8]) -> (u8, u8) {
     crate::port::must(crate::port::binding::q4_k_scale_min(j as u64, scales))
 }
 
 /// Dequantizes one 144-byte Q4_K block into 256 values.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn dequantize_q4_k_block(block: &[u8], out: &mut [f32]) {
     let d = half(block, 0);
     let dmin = half(block, 2);
@@ -92,7 +92,7 @@ pub fn dequantize_q4_k_block(block: &[u8], out: &mut [f32]) {
         }
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn dequantize_q4_k_block(block: &[u8], out: &mut [f32]) {
     crate::port::must(crate::port::binding::dequantize_q4_k_block(
         block,
@@ -101,7 +101,7 @@ pub fn dequantize_q4_k_block(block: &[u8], out: &mut [f32]) {
 }
 
 /// Checks a Q4_K block's two scales are finite.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn check_q4_k_block(block: &[u8]) -> Result<(), Error> {
     if half(block, 0).is_finite() && half(block, 2).is_finite() {
         Ok(())
@@ -109,7 +109,7 @@ pub fn check_q4_k_block(block: &[u8]) -> Result<(), Error> {
         Err(Error::NonFinite)
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn check_q4_k_block(block: &[u8]) -> Result<(), Error> {
     if crate::port::must(crate::port::binding::check_q4_k_block(block)) {
         Ok(())
@@ -123,12 +123,12 @@ pub fn check_q4_k_block(block: &[u8]) -> Result<(), Error> {
 /// `|v| <= 4194303`; outside that range it returns the same (meaningless)
 /// bits as the C code, so callers keep GGML's behaviour bit for bit.
 #[inline]
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn nearest_int(v: f32) -> i32 {
     let bits = (v + ROUND_MAGIC).to_bits() as i32;
     (bits & crate::host::ieee::F32_MANT_MASK as i32) - ROUND_MAGIC_BIAS
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn nearest_int(v: f32) -> i32 {
     crate::port::must(crate::port::binding::nearest_int(v.to_bits()))
 }
@@ -141,7 +141,7 @@ pub fn nearest_int(v: f32) -> i32 {
 /// source's order (no fused multiply-add), so the result is bit-identical to
 /// a GGML build without FP contraction.
 #[allow(clippy::too_many_arguments)]
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn make_qkx2_quants(
     nmax: i32,
     x: &[f32],
@@ -225,7 +225,7 @@ pub fn make_qkx2_quants(
     }
     (scale, -min)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 #[allow(clippy::too_many_arguments)]
 pub fn make_qkx2_quants(
     nmax: i32,
@@ -260,7 +260,7 @@ pub fn make_qkx2_quants(
 /// `dmin` rounded to binary16, and the 4-bit quants recomputed from the
 /// stored parameters. The bytes equal llama.cpp's for the same FP32 input
 /// (checked against a llama.cpp-quantized GGUF in `tests/kquant_interop.rs`).
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn quantize_q4_k(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     check_rows(data, cols, QK_K)?;
     let mut out = Vec::new();
@@ -275,7 +275,7 @@ pub fn quantize_q4_k(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     }
     Ok(out)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn quantize_q4_k(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     crate::port::check(
         crate::port::binding::quantize_q4_k(crate::port::bits(data), cols as u64),
@@ -288,7 +288,7 @@ pub fn quantize_q4_k(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
 }
 
 /// One llama.cpp `quantize_row_q4_K_ref` super-block.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn quantize_q4_k_block(x: &[f32; QK_K]) -> [u8; Q4_K_BYTES] {
     let mut l = [0u8; QK_K];
     let mut laux = [0u8; 32];
@@ -373,7 +373,7 @@ pub fn quantize_q4_k_block(x: &[f32; QK_K]) -> [u8; Q4_K_BYTES] {
     }
     block
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn quantize_q4_k_block(x: &[f32; QK_K]) -> [u8; Q4_K_BYTES] {
     let bytes = crate::port::must(crate::port::binding::quantize_q4_k_block(
         crate::port::bits(x),
@@ -387,7 +387,7 @@ pub fn quantize_q4_k_block(x: &[f32; QK_K]) -> [u8; Q4_K_BYTES] {
 pub const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// `2^(e - 128)` exactly (GGML `ggml_e8m0_to_fp32_half`), for `e < 255`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn e8m0_half(e: u8) -> f32 {
     let bits = if e < 2 {
         0x0020_0000u32 << e
@@ -396,12 +396,12 @@ pub fn e8m0_half(e: u8) -> f32 {
     };
     f32::from_bits(bits)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn e8m0_half(e: u8) -> f32 {
     f32::from_bits(crate::port::must(crate::port::binding::e8m0_half(e)))
 }
 
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn check_mxfp4_block(block: &[u8]) -> Result<(), Error> {
     if block[0] == E8M0_NAN {
         Err(Error::NonFinite)
@@ -409,7 +409,7 @@ pub fn check_mxfp4_block(block: &[u8]) -> Result<(), Error> {
         Ok(())
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn check_mxfp4_block(block: &[u8]) -> Result<(), Error> {
     if crate::port::must(crate::port::binding::check_mxfp4_block(block)) {
         Ok(())
@@ -418,7 +418,7 @@ pub fn check_mxfp4_block(block: &[u8]) -> Result<(), Error> {
     }
 }
 
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn dequantize_mxfp4_block(block: &[u8], out: &mut [f32]) {
     let d = e8m0_half(block[0]);
     for j in 0..16 {
@@ -427,7 +427,7 @@ pub fn dequantize_mxfp4_block(block: &[u8], out: &mut [f32]) {
         out[j + 16] = d * f32::from(E2M1_DOUBLED[usize::from(b >> 4)]);
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn dequantize_mxfp4_block(block: &[u8], out: &mut [f32]) {
     crate::port::must(crate::port::binding::dequantize_mxfp4_block(
         block,
@@ -455,7 +455,7 @@ fn floor_log2(v: f32) -> i32 {
 /// ties. The exponent is computed exactly; gguf-py takes it from an FP32
 /// `log2`, which can differ by one for values within an ulp below a power
 /// of two.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn quantize_mxfp4(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     check_rows(data, cols, MXFP4_BLOCK)?;
     let mut out = Vec::new();
@@ -488,7 +488,7 @@ pub fn quantize_mxfp4(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     }
     Ok(out)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn quantize_mxfp4(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     crate::port::check(
         crate::port::binding::quantize_mxfp4(crate::port::bits(data), cols as u64),
@@ -540,7 +540,7 @@ impl Fp8 {
         table.get_or_init(|| std::array::from_fn(|c| self.decode_exact(c as u8)))[usize::from(code)]
     }
     /// The defining computation behind [`Fp8::decode`].
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     pub fn decode_exact(self, code: u8) -> f32 {
         let sign = if code & FP8_SIGN != 0 { -1.0f64 } else { 1.0 };
         let m_bits = self.mantissa_bits();
@@ -566,7 +566,7 @@ impl Fp8 {
         };
         (sign * value) as f32
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn decode_exact(self, code: u8) -> f32 {
         f32::from_bits(crate::port::must(crate::port::binding::fp8_decode(
             self == Self::E5M2,
@@ -580,7 +580,7 @@ impl Fp8 {
     /// Round-to-nearest-even encoding; NaN becomes the canonical NaN code and
     /// magnitudes beyond the largest finite value (after rounding) saturate
     /// to it (also for E5M2, whose infinities are never produced).
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     pub fn encode_saturating(self, value: f32) -> u8 {
         let sign: u8 = if value.is_sign_negative() {
             FP8_SIGN
@@ -626,7 +626,7 @@ impl Fp8 {
         };
         sign | bits
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn encode_saturating(self, value: f32) -> u8 {
         crate::port::must(crate::port::binding::fp8_encode(
             self == Self::E5M2,
@@ -638,7 +638,7 @@ impl Fp8 {
 /// Per-tensor FP8 quantization: `scale = amax / max_finite` (1 for an
 /// all-zero matrix) and codes `encode(x / scale)`. Element value is
 /// `decode(code) * scale`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn quantize_fp8(data: &[f32], format: Fp8) -> Result<(Vec<u8>, f32), Error> {
     if data.iter().any(|v| !v.is_finite()) {
         return Err(Error::NonFinite);
@@ -658,7 +658,7 @@ pub fn quantize_fp8(data: &[f32], format: Fp8) -> Result<(Vec<u8>, f32), Error> 
     out.extend(data.iter().map(|v| format.encode_saturating(v / scale)));
     Ok((out, scale))
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn quantize_fp8(data: &[f32], format: Fp8) -> Result<(Vec<u8>, f32), Error> {
     let e5m2 = format == Fp8::E5M2;
     let scale = crate::port::check(

@@ -16,7 +16,7 @@
 //! unsafe casts and no padding assumptions.
 // The port-backed build (src/port.rs) replaces some Rust bodies, leaving
 // their helpers unused there.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
+#![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
 use crate::formats::{self, Fp8, MXFP4_BYTES, Q4_K_BYTES, QK_K};
 use crate::host::{decode_fp16, ieee};
 use crate::mmap::WeightBytes;
@@ -29,7 +29,7 @@ pub const Q4_0_BYTES: usize = 18;
 
 /// IEEE binary32 → binary16 with round-to-nearest-even. Overflow becomes a
 /// signed infinity; NaNs stay NaNs (quiet, top payload bits kept).
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn encode_fp16(value: f32) -> u16 {
     use ieee::*;
     let bits = value.to_bits();
@@ -59,7 +59,7 @@ pub fn encode_fp16(value: f32) -> u16 {
     // produce infinity).
     sign | round_shift(((e as u32) << F32_MANT_BITS) | mantissa, F32_TO_F16_SHIFT) as u16
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn encode_fp16(value: f32) -> u16 {
     crate::port::must(crate::port::binding::encode_fp16(value.to_bits()))
 }
@@ -76,7 +76,7 @@ fn round_shift(value: u32, shift: u32) -> u32 {
 }
 
 /// IEEE binary32 → BF16 with round-to-nearest-even; NaNs stay quiet NaNs.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn encode_bf16(value: f32) -> u16 {
     let bits = value.to_bits();
     if value.is_nan() {
@@ -84,7 +84,7 @@ pub fn encode_bf16(value: f32) -> u16 {
     }
     round_shift_carry(bits)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn encode_bf16(value: f32) -> u16 {
     crate::port::must(crate::port::binding::encode_bf16(value.to_bits()))
 }
@@ -99,11 +99,11 @@ fn round_shift_carry(bits: u32) -> u16 {
     };
     rounded as u16
 }
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn decode_bf16(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn decode_bf16(bits: u16) -> f32 {
     f32::from_bits(crate::port::binding::decode_bf16(bits))
 }
@@ -171,7 +171,7 @@ impl WeightFormat {
 }
 
 /// The port's code for a format (`decode_piece` in `vesper/src/rows.ves`).
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 fn port_format(format: WeightFormat) -> u8 {
     match format {
         WeightFormat::F32 => 0,
@@ -280,12 +280,12 @@ impl Matrix {
             None if scale != 1.0 => return Err(Error::Shape("only FP8 matrices carry a scale")),
             _ => {}
         }
-        #[cfg(vesper_port)]
+        #[cfg(feature = "vesper-port")]
         let finite = crate::port::must(crate::port::binding::finite_payload(
             port_format(format),
             raw,
         ));
-        #[cfg(not(vesper_port))]
+        #[cfg(not(feature = "vesper-port"))]
         let finite = match format {
             WeightFormat::F32 => raw
                 .as_chunks::<4>()
@@ -443,7 +443,7 @@ impl Matrix {
     /// Calls `f(first_column, values)` for consecutive pieces of row `row`,
     /// decoded to FP32. Every piece but the last has a length that is a
     /// multiple of eight.
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn row_chunks(&self, row: usize, mut f: impl FnMut(usize, &[f32])) {
         let cols = self.cols;
         let bytes = match &self.storage {
@@ -511,7 +511,7 @@ impl Matrix {
             }
         }
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn row_chunks(&self, row: usize, mut f: impl FnMut(usize, &[f32])) {
         let cols = self.cols;
         let bytes = match &self.storage {
@@ -601,14 +601,14 @@ impl Matrix {
     }
 }
 
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn dequantize_q8_0_block(block: &[u8], out: &mut [f32]) {
     let d = decode_fp16(u16::from_le_bytes([block[0], block[1]]));
     for (q, out) in block[2..Q8_0_BYTES].iter().zip(out) {
         *out = d * f32::from(*q as i8);
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn dequantize_q8_0_block(block: &[u8], out: &mut [f32]) {
     // The Rust build writes the first `min(out.len(), 32)` values.
     let mut buf = [0u32; BLOCK];
@@ -618,7 +618,7 @@ pub fn dequantize_q8_0_block(block: &[u8], out: &mut [f32]) {
         *o = f32::from_bits(b);
     }
 }
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn dequantize_q4_0_block(block: &[u8], out: &mut [f32]) {
     let d = decode_fp16(u16::from_le_bytes([block[0], block[1]]));
     for (i, out) in out.iter_mut().enumerate().take(BLOCK) {
@@ -627,7 +627,7 @@ pub fn dequantize_q4_0_block(block: &[u8], out: &mut [f32]) {
         *out = d * f32::from(i16::from(nibble) - 8);
     }
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn dequantize_q4_0_block(block: &[u8], out: &mut [f32]) {
     // The Rust build writes the first `min(out.len(), 32)` values.
     let mut buf = [0u32; BLOCK];
@@ -650,7 +650,7 @@ fn check_rows(data: &[f32], cols: usize) -> Result<(), Error> {
 
 /// GGML reference Q8_0: `d = amax / 127`, `q = round(x / d)` (half away from
 /// zero), scale stored as binary16.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     check_rows(data, cols)?;
     let mut out = Vec::with_capacity(data.len() / BLOCK * Q8_0_BYTES);
@@ -663,7 +663,7 @@ pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     }
     Ok(out)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     crate::port::check(
         crate::port::binding::quantize_q8_0(crate::port::bits(data), cols as u64),
@@ -678,7 +678,7 @@ pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
 
 /// GGML reference Q4_0: the signed value with the largest magnitude `m` gives
 /// `d = m / -8`; `q = min(15, trunc(x / d + 8.5))`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn quantize_q4_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     check_rows(data, cols)?;
     let mut out = Vec::with_capacity(data.len() / BLOCK * Q4_0_BYTES);
@@ -701,7 +701,7 @@ pub fn quantize_q4_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     }
     Ok(out)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn quantize_q4_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     crate::port::check(
         crate::port::binding::quantize_q4_0(crate::port::bits(data), cols as u64),

@@ -11,16 +11,16 @@
 use crate::next_owner;
 
 pub const TOKENS_PER_PAGE: usize = 16;
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const MAX_STORAGE: usize = 64 * 1024 * 1024;
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const MAX_PAGE_REFERENCES: usize = 65_536;
 /// Ceilings on a [`KvConfig`]; a configuration above them is invalid.
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const MAX_PAGES: usize = 4096;
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const MAX_SEQUENCES: usize = 1024;
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const MAX_TOKENS_PER_SEQUENCE: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,18 +131,18 @@ impl std::fmt::Display for ReleaseFailure {
 impl std::error::Error for ReleaseFailure {}
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 struct Lease {
     page: usize,
     generation: u64,
 }
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 #[derive(Debug)]
 struct Page {
     owner: Option<Key>,
     generation: u64,
 }
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 #[derive(Debug)]
 struct Slot {
     generation: u64,
@@ -159,7 +159,7 @@ pub struct KvStats {
     pub payload_bytes: usize,
 }
 
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 #[derive(Debug)]
 pub struct KvPool {
     identity: u64,
@@ -175,7 +175,7 @@ pub struct KvPool {
 /// The port-backed pool: the same storage, with flat tables that
 /// `vesper/src/pool.ves` keeps (four words per page, five per slot, and
 /// `2 * refs` lease words per slot; `cfg` is the layout it reads).
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 #[derive(Debug)]
 pub struct KvPool {
     identity: u64,
@@ -192,7 +192,7 @@ pub struct KvPool {
     cfg: [u64; 8],
 }
 
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 fn reserved<T>(count: usize) -> Result<Vec<T>, KvError> {
     let mut result = Vec::new();
     result
@@ -200,7 +200,7 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, KvError> {
         .map_err(|_| KvError::AllocationFailed)?;
     Ok(result)
 }
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 impl KvPool {
     /// Allocates payload and bounded sequence tables once. Append/read/rollback/
     /// release allocate no additional backing storage.
@@ -602,7 +602,7 @@ impl KvPool {
 }
 
 /// A code of `vesper/src/pool.ves` as a result.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 fn code(c: u64) -> Result<(), KvError> {
     Err(match c {
         0 => return Ok(()),
@@ -622,20 +622,20 @@ fn code(c: u64) -> Result<(), KvError> {
     })
 }
 
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 fn port<E: crate::port::IntoFailure>(r: Result<u64, E>) -> Result<(), KvError> {
     code(crate::port::must(r))
 }
 
 // FP32 steps are lent as their native bytes, which are the little-endian
 // bytes the Rust build stores only on a little-endian target.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 const _: () = assert!(
     cfg!(target_endian = "little"),
     "the K/V port stores native f32 bytes"
 );
 
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 impl KvPool {
     /// Allocates payload and bounded sequence tables once. Append/read/rollback/
     /// release allocate no additional backing storage.
@@ -997,31 +997,31 @@ impl KvPool {
 /// Table access for the unit tests, in both builds.
 #[cfg(test)]
 impl KvPool {
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn test_lease(&self, slot: usize, index: usize) -> Lease {
         self.slots[slot].pages[index]
     }
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn test_page_free(&self, page: usize) -> bool {
         self.pages[page].owner.is_none()
     }
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn test_page_generation(&self, page: usize) -> u64 {
         self.pages[page].generation
     }
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn test_set_page_generation(&mut self, page: usize, generation: u64) {
         self.pages[page].generation = generation;
     }
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn test_set_epoch(&mut self, slot: usize, epoch: u64) {
         self.slots[slot].epoch = epoch;
     }
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     fn test_set_generation(&mut self, slot: usize, generation: u64) {
         self.slots[slot].generation = generation;
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn test_lease(&self, slot: usize, index: usize) -> Lease {
         let at = 2 * self.cfg[7] as usize * slot + 2 * index;
         Lease {
@@ -1029,23 +1029,23 @@ impl KvPool {
             generation: self.leases[at + 1],
         }
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn test_page_free(&self, page: usize) -> bool {
         self.pages[4 * page] == 0
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn test_page_generation(&self, page: usize) -> u64 {
         self.pages[4 * page + 3]
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn test_set_page_generation(&mut self, page: usize, generation: u64) {
         self.pages[4 * page + 3] = generation;
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn test_set_epoch(&mut self, slot: usize, epoch: u64) {
         self.slots[5 * slot + 2] = epoch;
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     fn test_set_generation(&mut self, slot: usize, generation: u64) {
         self.slots[5 * slot] = generation;
     }

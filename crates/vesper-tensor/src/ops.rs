@@ -7,13 +7,13 @@
 //! come from the platform math library.
 // The port-backed build (src/port.rs) replaces some Rust bodies, leaving
 // their helpers unused there.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
+#![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
 use crate::quant::Matrix;
 use crate::simd::Kernel;
 use crate::Error;
 
 /// `out[i] = weight[i] * (x[i] / sqrt(mean(x^2) + epsilon))`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) -> Result<(), Error> {
     if x.is_empty() || out.len() != x.len() || weight.len() != x.len() {
         return Err(Error::Shape("rms_norm lengths"));
@@ -33,7 +33,7 @@ pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) -> Res
     }
     Ok(())
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::rms_norm(
@@ -103,17 +103,17 @@ pub(crate) fn rope_rotation(i: usize, head_dim: usize, position: usize, base: f3
 }
 
 /// `silu(v) = v * sigmoid(v)`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn silu(v: f32) -> f32 {
     v * (1.0 / (1.0 + (-v).exp()))
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn silu(v: f32) -> f32 {
     f32::from_bits(crate::port::binding::silu(v.to_bits()))
 }
 
 /// Unfused SwiGLU gate: `gate[i] = silu(gate[i]) * up[i]`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn swiglu(gate: &mut [f32], up: &[f32]) -> Result<(), Error> {
     if gate.len() != up.len() || gate.is_empty() {
         return Err(Error::Shape("swiglu lengths"));
@@ -123,7 +123,7 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) -> Result<(), Error> {
     }
     Ok(())
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn swiglu(gate: &mut [f32], up: &[f32]) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::swiglu(crate::port::bits_mut(gate), crate::port::bits(up)),
@@ -162,7 +162,7 @@ pub fn swiglu_matvec_with(
 }
 
 /// In-place numerically stable softmax (max subtraction, ascending sums).
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
     if x.is_empty() {
         return Err(Error::Shape("softmax of empty vector"));
@@ -185,7 +185,7 @@ pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
     }
     Ok(())
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::softmax(crate::port::bits_mut(x)),
@@ -197,7 +197,7 @@ pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
 }
 
 /// Index of the largest value; the first one wins ties. Non-finite inputs fail.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn argmax(x: &[f32]) -> Result<usize, Error> {
     let mut best = (0usize, f32::NEG_INFINITY);
     if x.is_empty() {
@@ -213,7 +213,7 @@ pub fn argmax(x: &[f32]) -> Result<usize, Error> {
     }
     Ok(best.0)
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn argmax(x: &[f32]) -> Result<usize, Error> {
     crate::port::check(
         crate::port::binding::argmax(crate::port::bits(x)),
@@ -226,7 +226,7 @@ pub fn argmax(x: &[f32]) -> Result<usize, Error> {
 }
 
 /// `acc[i] += x[i]`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn add_assign(acc: &mut [f32], x: &[f32]) -> Result<(), Error> {
     if acc.len() != x.len() {
         return Err(Error::Shape("residual lengths"));
@@ -236,7 +236,7 @@ pub fn add_assign(acc: &mut [f32], x: &[f32]) -> Result<(), Error> {
     }
     Ok(())
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn add_assign(acc: &mut [f32], x: &[f32]) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::add_assign(crate::port::bits_mut(acc), crate::port::bits(x)),
