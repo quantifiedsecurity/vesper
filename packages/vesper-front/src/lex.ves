@@ -161,6 +161,139 @@ fn string(in b: Slice[u8], at: u64) -> (u8, u64) {
     }
 }
 
+fn raw_string(in b: Slice[u8], at: u64, quote: u64) -> (u8, u64) {
+    let n = b.len();
+    let hashes = wrapping_sub(quote, inc(at));
+    let mut i = inc(quote);
+    loop {
+        i = match b[i..n].find_byte(34) {
+            Option::Some(off) => add(i, off),
+            Option::None => return (k_error(), n),
+        };
+        let end = add(inc(i), hashes);
+        let mut tail = inc(i);
+        if end <= n {
+            loop {
+                if tail == end || byte(in b, tail) != 35 {
+                    break;
+                }
+                tail = inc(tail);
+            }
+            if tail == end {
+                return (k_string(), end);
+            }
+        }
+        i = tail;
+    }
+}
+
+pub fn triple_quote_at(in b: Slice[u8], at: u64) -> bool {
+    byte(in b, at) == 34 && byte(in b, inc(at)) == 34 && byte(in b, add(at, 2)) == 34
+}
+
+fn multiline_token(in b: Slice[u8], at: u64) -> (u8, u64) {
+    let n = b.len();
+    let mut i = add(at, 3);
+    loop {
+        if i >= n {
+            return (k_error(), n);
+        }
+        if triple_quote_at(in b, i) {
+            return (k_string(), add(i, 3));
+        }
+        i = if byte(in b, i) == 92 {
+            add(i, 2)
+        } else {
+            inc(i)
+        };
+    }
+}
+
+pub copy struct MultilineLayout {
+    pub body_start: u64,
+    pub body_end: u64,
+    pub indent_start: u64,
+    pub indent_end: u64,
+}
+
+fn indent_byte(c: u8) -> bool {
+    c == 32 || c == 9
+}
+
+pub fn multiline_layout(in b: Slice[u8], start: u64, end: u64) -> Option[MultilineLayout] {
+    let opening_end = add(start, 3);
+    let closing_start = wrapping_sub(end, 3);
+    let opening_break = if byte(in b, opening_end) == 13 {
+        inc(opening_end)
+    } else {
+        opening_end
+    };
+    if opening_break >= closing_start || byte(in b, opening_break) != 10 {
+        return Option::None;
+    }
+    let mut indent_start = closing_start;
+    loop {
+        if indent_start <= opening_break
+            || !indent_byte(byte(in b, wrapping_sub(indent_start, 1)))
+        {
+            break;
+        }
+        indent_start = wrapping_sub(indent_start, 1);
+    }
+    let closing_break = wrapping_sub(indent_start, 1);
+    if closing_break < opening_break || byte(in b, closing_break) != 10 {
+        return Option::None;
+    }
+    let body_start = inc(opening_break);
+    Option::Some(MultilineLayout {
+        body_start: body_start,
+        body_end: if closing_break < body_start {
+            body_start
+        } else {
+            closing_break
+        },
+        indent_start: indent_start,
+        indent_end: closing_start,
+    })
+}
+
+// The content range of one line, the next position, and whether it ends in LF.
+pub fn multiline_line(
+    in b: Slice[u8],
+    at: u64,
+    end: u64,
+    in indent: Slice[u8]
+) -> Option[(u64, u64, u64, bool)] {
+    let (line_break, has_break) = match b[at..end].find_byte(10) {
+        Option::Some(off) => (add(at, off), true),
+        Option::None => (end, false),
+    };
+    let next = if has_break {
+        inc(line_break)
+    } else {
+        line_break
+    };
+    let mut stop = line_break;
+    if stop > at && byte(in b, wrapping_sub(stop, 1)) == 13 {
+        stop = wrapping_sub(stop, 1);
+    }
+    let mut first = at;
+    loop {
+        if first >= stop || !indent_byte(byte(in b, first)) {
+            break;
+        }
+        first = inc(first);
+    }
+    if first == stop {
+        return Option::Some((stop, stop, next, has_break));
+    }
+    let content = add(at, indent.len());
+    if content > first || b[at..content].cmp(in indent) != 0 {
+        return Option::None;
+    }
+    Option::Some((content, stop, next, has_break))
+}
+
 // A nested block comment at `/*`: (kind, end).
 fn block_comment(in b: Slice[u8], at: u64) -> (u8, u64) {
     let n = b.len();
@@ -362,6 +495,9 @@ fn next_token_rest(in b: Slice[u8], at: u64, w: u64, info: u64) -> (u8, u64) {
         return punct(at, info, d);
     }
     if class == 6 {
+        if triple_quote_at(in b, at) {
+            return multiline_token(in b, at);
+        }
         return string(in b, at);
     }
     let e = add(at, char_len(wrapping_u8(w)));
@@ -773,7 +909,23 @@ fn lex_tokens(
             }
             (k_shebang(), end)
         } else if class == 3 {
-            lower(in b, at, w)
+            let next = byte_of(w, 1);
+            if byte_of(w, 0) == 114 && (next == 34 || next == 35) {
+                let mut quote = inc(at);
+                loop {
+                    if quote >= n || byte(in b, quote) != 35 {
+                        break;
+                    }
+                    quote = inc(quote);
+                }
+                if quote < n && byte(in b, quote) == 34 {
+                    raw_string(in b, at, quote)
+                } else {
+                    (k_error(), quote)
+                }
+            } else {
+                lower(in b, at, w)
+            }
         } else if class == 7 {
             let first = byte_of(w, 0);
             let next = byte_of(w, 1);

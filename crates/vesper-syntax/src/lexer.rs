@@ -21,6 +21,8 @@ pub enum TokenKind {
     #[regex(r"0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*")]
     Int,
     #[regex(r#""([^"\\]|\\.)*""#)]
+    #[regex(r##"r#*""##, raw_string)]
+    #[token("\"\"\"", multiline_string)]
     String,
     #[token("struct")]
     Struct,
@@ -180,6 +182,38 @@ pub enum TokenKind {
     Bom,
     Shebang,
 }
+
+fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
+    let hashes = lex.slice().len() - 2;
+    let rest = lex.remainder().as_bytes();
+    for (i, byte) in rest.iter().enumerate() {
+        if *byte == b'"'
+            && rest
+                .get(i + 1..i + 1 + hashes)
+                .is_some_and(|tail| tail.iter().all(|byte| *byte == b'#'))
+        {
+            lex.bump(i + 1 + hashes);
+            return true;
+        }
+    }
+    lex.bump(rest.len());
+    false
+}
+
+fn multiline_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
+    let rest = lex.remainder().as_bytes();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest.get(i..i + 3) == Some(b"\"\"\"") {
+            lex.bump(i + 3);
+            return true;
+        }
+        i += if rest[i] == b'\\' { 2 } else { 1 };
+    }
+    lex.bump(rest.len());
+    false
+}
+
 fn block_comment(lex: &mut logos::Lexer<TokenKind>) -> bool {
     let rest = lex.remainder();
     let mut depth = 1;

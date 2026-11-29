@@ -9,6 +9,35 @@ use ergonomics_support::{agree, rejects};
 const NAMES: [&str; 5] = ["Whitespace", "Ident", "Ident", "Number", "Other"];
 
 #[test]
+fn raw_string_literals_keep_verbatim_static_bytes() {
+    let source = r###"
+fn raw() -> Str { r##"a\n"#λ
+b"## }
+fn main() -> u64 {
+    if raw() == "a\\n\"#λ\nb" && r"\t" == "\\t" { 1 } else { 0 }
+}
+"###;
+    assert_eq!(agree("raw_str", source), 1);
+}
+
+#[test]
+fn multiline_string_literals_strip_layout_before_execution() {
+    let source = r#"
+fn multiline() -> Str {
+    """
+    first
+
+     "second"\n
+    """
+}
+fn main() -> u64 {
+    if multiline() == "first\n\n \"second\"\n" { 1 } else { 0 }
+}
+"#;
+    assert_eq!(agree("multiline_str", source), 1);
+}
+
+#[test]
 fn str_results_and_bound_literal_views_agree_on_every_backend() {
     let source = r#"
 fn name(k: u8) -> Str {

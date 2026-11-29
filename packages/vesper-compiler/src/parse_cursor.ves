@@ -272,40 +272,51 @@ fn parse_unicode_unit(i: i64, end: i64, n: i64, value: i64) -> i64 eff [Fail[Ari
     }
 }
 
-fn parse_check_unicode(start: i64, i: i64, end: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+fn parse_check_unicode(
+    start: i64,
+    i: i64,
+    end: i64,
+    multiline: bool
+) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
     let unit = parse_unicode_unit(i, end, 4, 0);
     if unit < 0 || unit >= 56320 && unit <= 57343 {
         fail_i(Diag::Invalid(start))
     } else if unit >= 55296 && unit <= 56319 {
         let low = parse_unicode_unit(i + 6, end, 4, 0);
         if source_byte(i + 4) == 92 && source_byte(i + 5) == 117 && low >= 56320 && low <= 57343 {
-            parse_check_escapes(start, i + 10, end)
+            parse_check_escapes(start, i + 10, end, multiline)
         } else {
             fail_i(Diag::Invalid(start))
         }
     } else {
-        parse_check_escapes(start, i + 4, end)
+        parse_check_escapes(start, i + 4, end, multiline)
     }
 }
 
-fn parse_check_escapes(start: i64, i: i64, end: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+fn parse_check_escapes(
+    start: i64,
+    i: i64,
+    end: i64,
+    multiline: bool
+) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
     if i >= end {
         0
     } else {
         let c = source_byte(i);
-        if c < 32 {
+        let whitespace = multiline && (c == 9 || c == 10 || c == 13 && source_byte(i + 1) == 10);
+        if c < 32 && !whitespace {
             fail_i(Diag::Invalid(start))
         } else if c == 92 {
             let d = source_byte(i + 1);
             if d == 117 {
-                parse_check_unicode(start, i + 2, end)
+                parse_check_unicode(start, i + 2, end, multiline)
             } else if json_escape(d) {
-                parse_check_escapes(start, i + 2, end)
+                parse_check_escapes(start, i + 2, end, multiline)
             } else {
                 fail_i(Diag::Invalid(start))
             }
         } else {
-            parse_check_escapes(start, i + 1, end)
+            parse_check_escapes(start, i + 1, end, multiline)
         }
     }
 }
@@ -319,9 +330,14 @@ fn parse_literal(
     p: ParseCursor
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let t = p.cur;
-    let invalid_string = if t.kind == 7 {
+    let invalid_string = if t.kind == 7 && source_byte(t.start) != 114 {
         handle Fail[Diag] in {
-            parse_check_escapes(t.start, t.start + 1, t.end - 1) != 0
+            if triple_quote(t.start) {
+                !valid_multiline_indent(t)
+                    || parse_check_escapes(t.start, t.start + 3, t.end - 3, true) != 0
+            } else {
+                parse_check_escapes(t.start, t.start + 1, t.end - 1, false) != 0
+            }
         } with {
             return value => value,
             raise(error, resume) => true,

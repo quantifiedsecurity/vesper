@@ -77,6 +77,64 @@ fn compound_bitwise_assignments_are_lossless_single_tokens() {
     }
 }
 #[test]
+fn raw_strings_keep_their_contents_and_delimiters() {
+    use vesper_syntax::ast::{ExprKind, Item, Literal};
+
+    let source = r###"fn f() { r##"λ\n"#
+// this is string content"## }"###;
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected a function");
+    };
+    let ExprKind::Block {
+        tail: Some(tail), ..
+    } = &function.body.as_ref().unwrap().kind
+    else {
+        panic!("expected a block with a tail expression");
+    };
+    assert!(
+        matches!(&tail.kind, ExprKind::Literal(Literal::String(text)) if text == "λ\\n\"#\n// this is string content")
+    );
+    let missing_delimiter = r##"fn f() { r##"missing the closing hashes" }"##;
+    assert!(!parser::parse(missing_delimiter).diagnostics.is_empty());
+    let malformed_prefix = "r##name";
+    let (tokens, _) = vesper_syntax::lexer::lex(malformed_prefix);
+    assert_eq!(tokens[0].kind, vesper_syntax::lexer::TokenKind::Error);
+    assert_eq!(tokens[0].span, 0..3);
+}
+
+#[test]
+fn multiline_strings_strip_the_closing_indentation() {
+    use vesper_syntax::ast::{ExprKind, Item, Literal};
+
+    let source = "fn f() { \"\"\"\r\n\t\"first\"\\n\r\n\t\tsecond\r\n  \r\n\t\"\"\" }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected a function");
+    };
+    let ExprKind::Block {
+        tail: Some(tail), ..
+    } = &function.body.as_ref().unwrap().kind
+    else {
+        panic!("expected a block with a tail expression");
+    };
+    assert!(
+        matches!(&tail.kind, ExprKind::Literal(Literal::String(text)) if text == "\"first\"\n\n\tsecond\n")
+    );
+    for source in [
+        "fn f() { \"\"\"inline\n\"\"\" }",
+        "fn f() { \"\"\"\nless indentation\n  \"\"\" }",
+        "fn f() { \"\"\"\n  invalid \\x41\n  \"\"\" }",
+    ] {
+        assert!(!parser::parse(source).diagnostics.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn real_source_siblings_and_missing_member_are_preserved() {
     let source = "// 🦀\nfn broken(){let tx=1;tx.}\nfn sibling()->u64{42}\n";
     let recovered = parser::parse_recovery(source, Limits::default()).unwrap();

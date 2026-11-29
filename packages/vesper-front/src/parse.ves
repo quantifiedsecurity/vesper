@@ -30,7 +30,10 @@ use self::util::{
 };
 use self::tree::{Event, NodeKind};
 use self::diag::{diags_new, diag_push_limit, limit_message};
-use self::lex::{trivia_kind, max_diagnostics, token_end, token_word, token_sym, tokens_new};
+use self::lex::{
+    multiline_layout, multiline_line, triple_quote_at, trivia_kind, max_diagnostics, token_end,
+    token_word, token_sym, tokens_new
+};
 
 // ---------------------------------------------------------------- kinds
 
@@ -600,19 +603,16 @@ fn hex4(in src: Slice[u8], at: u64, end: u64) -> u64 {
     v
 }
 
-// Whether String token `i` is a JSON string (`serde_json::from_str`):
-// JSON escapes only, no raw control characters, surrogates in pairs.
-fn json_string(in p: P, i: u64) -> bool {
-    let s = tstart(in p, i);
-    let end = wrapping_sub(tend(in p, i), 1);
-    let src = p.src.as_slice();
-    let mut j = inc(s);
+// The cooked text uses JSON escapes and paired surrogates. Multiline
+// content also permits literal tabs after trimming indentation.
+fn cooked_text(in src: Slice[u8], start: u64, end: u64, multiline: bool) -> bool {
+    let mut j = start;
     loop {
         if j >= end {
             return true;
         }
         let c = byte(in src, j);
-        if c < 32 {
+        if c < 32 && !(multiline && c == 9) {
             return false;
         }
         if c == 92 {
@@ -651,6 +651,33 @@ fn json_string(in p: P, i: u64) -> bool {
         } else {
             j = inc(j);
         }
+    }
+}
+
+fn valid_multiline(in src: Slice[u8], start: u64, end: u64) -> bool {
+    let layout = match multiline_layout(in src, start, end) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let indent = src[layout.indent_start..layout.indent_end];
+    let mut at = layout.body_start;
+    loop {
+        if at >= layout.body_end {
+            return true;
+        }
+        let (line_start, line_end, next, _) = match multiline_line(
+            in src,
+            at,
+            layout.body_end,
+            in indent
+        ) {
+            Option::Some(line) => line,
+            Option::None => return false,
+        };
+        if !cooked_text(in src, line_start, line_end, true) {
+            return false;
+        }
+        at = next;
     }
 }
 
@@ -728,7 +755,22 @@ fn literal(inout p: P) -> (u8, u64) {
         (l_bool(), 0)
     } else if k == k_string() {
         let i = bump(inout p);
-        if !json_string(in p, i) {
+        let start = tstart(in p, i);
+        let end = tend(in p, i);
+        let (multiline, valid) = {
+            let src = p.src.as_slice();
+            let multiline = triple_quote_at(in src, start);
+            let valid = if multiline {
+                valid_multiline(in src, start, end)
+            } else {
+                byte(in src, start) == 114
+                    || cooked_text(in src, inc(start), wrapping_sub(end, 1), false)
+            };
+            (multiline, valid)
+        };
+        if !valid && multiline {
+            err(inout p, in "invalid multiline string indentation or escape");
+        } else if !valid {
             err(inout p, in "invalid string escape");
         }
         (l_string(), 0)

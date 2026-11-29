@@ -4,6 +4,8 @@
 // big-integer type. A String is `serde_json::from_str` of the token (JSON
 // escapes, surrogate pairs), or the empty string when that fails.
 
+use @vesper/front::lex::{multiline_layout, multiline_line, triple_quote_at};
+
 // ---------------------------------------------------------------- strings
 
 fn tb(in s: String, i: u64) -> u8 {
@@ -51,20 +53,83 @@ fn push_cp(inout out: String, cp: u64) {
 // Appends the JSON value of String token `start..end` of `s` to `out` (which
 // the caller cleared); leaves `out` empty for an invalid string.
 pub fn decode_string(in s: String, start: u64, end: u64, inout out: String) {
-    let stop = wrapping_sub(end, 1);
-    let mut j = wrapping_add(start, 1);
+    if tb(in s, start) == 114 {
+        let mut quote = wrapping_add(start, 1);
+        loop {
+            if quote >= end {
+                return;
+            }
+            if tb(in s, quote) == 34 {
+                break;
+            }
+            quote = wrapping_add(quote, 1);
+        }
+        let content = wrapping_add(quote, 1);
+        let stop = wrapping_sub(end, wrapping_sub(quote, start));
+        if content <= stop && stop <= end {
+            out.push_str(in s[content..stop]);
+        }
+        return;
+    }
+    let bytes = s.as_bytes();
+    if triple_quote_at(in bytes, start) {
+        if !decode_multiline(in s, in bytes, start, end, inout out) {
+            out.clear();
+        }
+    } else if !decode_cooked(in s, wrapping_add(start, 1), wrapping_sub(end, 1), false, inout out) {
+        out.clear();
+    }
+}
+
+fn decode_multiline(
+    in s: String,
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    inout out: String
+) -> bool {
+    let layout = match multiline_layout(in bytes, start, end) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let indent = bytes[layout.indent_start..layout.indent_end];
+    let mut at = layout.body_start;
+    loop {
+        if at >= layout.body_end {
+            return true;
+        }
+        let (line_start, line_end, next, newline) = match multiline_line(
+            in bytes,
+            at,
+            layout.body_end,
+            in indent
+        ) {
+            Option::Some(line) => line,
+            Option::None => return false,
+        };
+        if !decode_cooked(in s, line_start, line_end, true, inout out) {
+            return false;
+        }
+        if newline {
+            out.push_str(in "\n");
+        }
+        at = next;
+    }
+}
+
+fn decode_cooked(in s: String, start: u64, stop: u64, multiline: bool, inout out: String) -> bool {
+    let mut j = start;
     let mut run = j;
     loop {
         if j >= stop {
             if run < stop {
                 out.push_str(in s[run..stop]);
             }
-            return;
+            return true;
         }
         let c = tb(in s, j);
-        if c < 32 {
-            out.clear();
-            return;
+        if c < 32 && !(multiline && c == 9) {
+            return false;
         }
         if c == 92 {
             if run < j {
@@ -96,19 +161,16 @@ pub fn decode_string(in s: String, start: u64, end: u64, inout out: String) {
             } else if d == 117 {
                 let v = hex4(in s, wrapping_add(j, 2), stop);
                 if v == 65536 {
-                    out.clear();
-                    return;
+                    return false;
                 }
                 j = wrapping_add(j, 6);
                 if v >= 55296 && v <= 56319 {
                     if tb(in s, j) != 92 || tb(in s, wrapping_add(j, 1)) != 117 {
-                        out.clear();
-                        return;
+                        return false;
                     }
                     let lo = hex4(in s, wrapping_add(j, 2), stop);
                     if lo < 56320 || lo > 57343 {
-                        out.clear();
-                        return;
+                        return false;
                     }
                     j = wrapping_add(j, 6);
                     let cp = wrapping_add(
@@ -120,14 +182,12 @@ pub fn decode_string(in s: String, start: u64, end: u64, inout out: String) {
                     );
                     push_cp(inout out, cp);
                 } else if v >= 56320 && v <= 57343 {
-                    out.clear();
-                    return;
+                    return false;
                 } else {
                     push_cp(inout out, v);
                 }
             } else {
-                out.clear();
-                return;
+                return false;
             }
             run = j;
         } else {
