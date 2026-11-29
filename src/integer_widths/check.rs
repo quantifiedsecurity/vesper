@@ -4,7 +4,6 @@
 use super::{Checker, Env, Usage};
 use crate::ast::*;
 use crate::numeric::{Conversion, IntegerKind};
-use std::collections::BTreeSet;
 
 impl Checker<'_> {
     /// Records the contextual integer type of an unsuffixed literal operand.
@@ -131,18 +130,6 @@ impl Checker<'_> {
         {
             self.overflow_failure(env, span);
         }
-    }
-    /// Prefix `!` on an integer operand is its bitwise complement, `~`
-    /// (manuscript ch. 3, "Integer kinds"): records the span, so the module
-    /// is rewritten to `~` and checked again, and returns whether `t` is an
-    /// integer kind. A literal operand defaults like any literal (`!0` is
-    /// an `i64`).
-    pub(super) fn integer_not(&mut self, t: &Type, span: Span) -> bool {
-        if IntegerKind::from_type(t).is_none() {
-            return false;
-        }
-        self.integer_nots.insert((span.start, span.end));
-        true
     }
     /// Prefix `~`: the bitwise complement of one integer operand.
     pub(super) fn check_complement(&mut self, t: &Type, span: Span) {
@@ -402,37 +389,4 @@ impl Checker<'_> {
             .is_some_and(named)
             || matches!(&e.kind, ExprKind::Name(n) if env.bindings.get(n).is_some_and(|b| named(&b.ty)))
     }
-}
-
-/// Rewrites every prefix `!` whose span is in `nots` to `~` (see
-/// [`Checker::integer_not`]). Spans are kept, so the second check reports at
-/// the source's `!`.
-pub(super) fn complement_nots(module: &Module, nots: &BTreeSet<(usize, usize)>) -> Module {
-    fn rewrite(e: &mut Expr, nots: &BTreeSet<(usize, usize)>) {
-        if let ExprKind::Unary(op, _) = &mut e.kind
-            && op == "!"
-            && nots.contains(&(e.span.start, e.span.end))
-        {
-            *op = "~".into();
-        }
-        for child in super::try_option::children(e) {
-            rewrite(child, nots);
-        }
-    }
-    let mut module = module.clone();
-    for item in &mut module.items {
-        let functions: Vec<&mut Function> = match item {
-            Item::Function(f) => vec![f],
-            Item::Impl { methods, .. } => methods.iter_mut().collect(),
-            Item::Trait(t) => t.methods.iter_mut().collect(),
-            Item::Conformance(c) => c.methods.iter_mut().collect(),
-            Item::Adt(_) | Item::Effect(_) => vec![],
-        };
-        for f in functions {
-            if let Some(body) = &mut f.body {
-                rewrite(body, nots);
-            }
-        }
-    }
-    module
 }

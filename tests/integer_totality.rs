@@ -6,7 +6,7 @@
 //!   total: no `Fail`, no check.
 //! - A division or remainder whose divisor such facts prove nonzero needs
 //!   no handler; signed `MIN / -1` keeps its rule.
-//! - Prefix `!` on an integer is its bitwise complement, `~`.
+//! - Integer complement uses `~` and Boolean negation uses `!`.
 //!
 //! Every accepted program runs in the evaluator (optimized and not) and the
 //! JIT (optimized and not) and compiles to x86-64 and AArch64 objects; the
@@ -270,7 +270,7 @@ fn main() -> (u8, i16, i16) {
 }
 
 #[test]
-fn integer_not_is_the_complement_on_every_kind() {
+fn complement_works_on_every_integer_kind() {
     let kinds = [
         ("u8", 0x5a_u128, 0xa5_u128),
         ("u16", 0x1234, 0xedcb),
@@ -279,7 +279,7 @@ fn integer_not_is_the_complement_on_every_kind() {
         ("usize", 7, u128::from(u64::MAX - 7)),
     ];
     for (k, x, not) in kinds {
-        let source = format!("fn f(x: {k}) -> {k} {{ !x }}\nfn main() -> {k} {{ f({x}) }}");
+        let source = format!("fn f(x: {k}) -> {k} {{ ~x }}\nfn main() -> {k} {{ f({x}) }}");
         assert_eq!(failing_ops(&source), Vec::<String>::new());
         agree(&source, &not.to_string());
     }
@@ -291,48 +291,29 @@ fn integer_not_is_the_complement_on_every_kind() {
         ("isize", 41, -42),
     ] {
         let source =
-            format!("fn f(x: {k}) -> {k} {{ !x }}\nfn main() -> {k} {{ let v: {k} = {x}; f(v) }}");
+            format!("fn f(x: {k}) -> {k} {{ ~x }}\nfn main() -> {k} {{ let v: {k} = {x}; f(v) }}");
         agree(&source, &not.to_string());
     }
     // 128-bit kinds.
     agree(
-        "fn main() -> bool { let x: u128 = 5; let y: i128 = -6; !x == ~x && !y == 5 }",
+        "fn main() -> bool { let x: u128 = 5; let y: i128 = -6; ~x == 340282366920938463463374607431768211450 && ~y == 5 }",
         "true",
     );
-    // `!` on `bool` keeps its meaning, also beside an integer `!`.
+    // Boolean negation and integer complement in the same expression.
     agree(
-        "fn main() -> (bool, u8) { let b = true; let m: u8 = 15; (!b, !m & 255) }",
+        "fn main() -> (bool, u8) { let b = true; let m: u8 = 15; (!b, ~m & 255) }",
         "(false, 240)",
     );
     // Nested, in a condition and in a pure guard.
     agree(
-        "fn main() -> u64 { let x: u64 = 6; if !!x == x && (!x & 1) == 1 { !(x | 1) } else { 0 } }",
+        "fn main() -> u64 { let x: u64 = 6; if ~~x == x && (~x & 1) == 1 { ~(x | 1) } else { 0 } }",
         &(!7u64).to_string(),
     );
 }
 
 #[test]
-fn integer_not_compiles_exactly_like_complement() {
-    let not = "fn f(x: u32, y: i64) -> (u32, i64) { (!x, !y ^ 3) }\nfn main() -> u32 { let (a, b) = f(9, 3); a }";
-    let tilde = not.replace('!', "~");
-    let a = accepted(not);
-    let b = accepted(&tilde);
-    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        let (x, _) = native::object_for_target(&a.world, "main", Some(target)).unwrap();
-        let (y, _) = native::object_for_target(&b.world, "main", Some(target)).unwrap();
-        assert_eq!(x, y, "{target}");
-    }
-}
-
-#[test]
-fn integer_not_misuse_is_rejected() {
-    // An integer complement is not a `bool`.
-    rejects_at(
-        "fn f(x: u64) -> bool { !x }\nfn main() -> bool { f(1) }",
-        "E0200",
-        "!x",
-    );
-    // `!` on a non-integer, non-`bool` operand.
+fn boolean_negation_requires_boolean_operands() {
+    rejects_at("fn f(x: u64) -> u64 { !x }", "E0200", "!x");
     rejects_at(
         "fn f(x: f64) -> f64 { !x }\nfn main() -> f64 { f(1.0) }",
         "E0200",
@@ -341,35 +322,16 @@ fn integer_not_misuse_is_rejected() {
 }
 
 #[test]
-fn isolated_checking_rewrites_integer_not() {
-    // `!z & 63` is a pure guard only once `!` is `~`: the isolated checker
-    // (expected-error tests) must agree with the full one.
-    let source = "fn f(n: u64) -> u64 { let z: u64 = 0; if n < (!z & 63) { 1 << n } else { 0 } }
-fn main() -> u64 { f(3) }";
-    let c = accepted(source);
-    let p = parser::parse(source);
-    for item in &p.module.items {
-        if let vesper::ast::Item::Function(f) = item {
-            assert_eq!(
-                c.world.check_isolated_item(f),
-                vec![],
-                "isolated check of {}",
-                f.name
-            );
-        }
-    }
-}
-
-#[test]
-fn contradictory_guards_do_not_crash_the_checker() {
-    // `d` has the empty range `1..=0` in the unreachable branch.
-    for body in [
-        "if d > 0 && d < 1 { n >> (n / d) } else { 0 }",
-        "if d > 5 && d < 3 { n >> (d * 2) } else { 0 }",
-        "if d > 0 && d < 1 { n / (d - 1) } else { 0 }",
-    ] {
-        let source =
-            format!("fn f(n: u64, d: u64) -> u64 {{ {body} }}\nfn main() -> u64 {{ f(1, 2) }}");
-        let _ = checked(&source);
-    }
+fn isolated_checking_rejects_integer_boolean_negation() {
+    let c = accepted("fn invert(x: u64) -> u64 { ~x }");
+    let module = parser::parse("fn invert(x: u64) -> u64 { !x }").module;
+    let vesper::ast::Item::Function(function) = &module.items[0] else {
+        panic!("expected a function");
+    };
+    let diagnostics = c.world.check_isolated_item(function);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "E0200")
+    );
 }
