@@ -57,6 +57,9 @@ fn run(example: &str, scopes: bool) -> String {
     let mut cmd = Command::new(hybrid());
     cmd.current_dir(&root)
         .env("VESPER_HYBRID_STATS", "time")
+        // The checker swaps cross into Vesper from Rust's code generator;
+        // the driver's @vesper/native-lib object (#1894) builds without it.
+        .env("VESPER_HYBRID_DRIVER_NATIVE", "0")
         .args(["emit", "--emit", "object", "-o"])
         .arg(&out)
         .arg(example);

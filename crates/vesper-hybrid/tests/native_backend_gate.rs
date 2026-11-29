@@ -18,6 +18,11 @@
 //!   compile`) or the executables whose bytes the row changed (`runtime`) in
 //!   ABBA rounds and prints `flip-gate pairs <workload> cranelift:vesper ...`
 //!   in nanoseconds.
+//!
+//! A row that is on by default (the driver's @vesper/native-lib object,
+//! `VESPER_HYBRID_DRIVER_NATIVE`, #1894) sets `NATIVE_GATE_OFF` to the value
+//! that turns it off. A row that leaves the executable's bytes as they are
+//! sets `NATIVE_GATE_COMPILE_ALL=1`, so `compile` times every corpus build.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::path::{Path, PathBuf};
@@ -28,6 +33,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_SWAP: &str = "VESPER_HYBRID_NATIVE_BACKEND";
 /// The value that turns a row on.
 const SWAP_ON: &str = "1";
+/// `NATIVE_GATE_COMPILE_ALL`'s value that times every corpus build.
+const COMPILE_ALL: &str = "1";
 /// Where the corpus programs live, relative to the repository.
 const CORPUS_DIRS: &[&str] = &["examples", "bootstrap/corpus", "tests/fixtures"];
 /// A program that runs longer than this is left out of the corpus.
@@ -61,6 +68,11 @@ fn hybrid() -> PathBuf {
 
 fn swap() -> String {
     std::env::var("NATIVE_GATE_SWAP").unwrap_or_else(|_| DEFAULT_SWAP.to_string())
+}
+
+/// The value that turns the row off, for a row on by default.
+fn swap_off() -> Option<String> {
+    std::env::var("NATIVE_GATE_OFF").ok()
 }
 
 /// Every `.ves` file with a `main`, relative to the repository, sorted.
@@ -104,6 +116,8 @@ fn build(root: &Path, file: &Path, out: &Path, row: bool) -> Output {
         .stdin(Stdio::null());
     if row {
         command.env(swap(), SWAP_ON);
+    } else if let Some(off) = swap_off() {
+        command.env(swap(), off);
     }
     command.output().expect("run vesper-hybrid build")
 }
@@ -236,9 +250,10 @@ fn flip_gate() {
         .unwrap_or(DEFAULT_ROUNDS);
     let mut differences = Vec::new();
     let built = pairs(&root, &dir, &mut differences);
+    let every = std::env::var("NATIVE_GATE_COMPILE_ALL").is_ok_and(|v| v == COMPILE_ALL);
     let timed: Vec<&Pair> = built
         .iter()
-        .filter(|p| p.changed && run(&p.cranelift).is_some())
+        .filter(|p| (p.changed || every) && run(&p.cranelift).is_some())
         .collect();
     assert!(!timed.is_empty(), "the row changed no corpus executable");
     let compile = |row: bool| {
