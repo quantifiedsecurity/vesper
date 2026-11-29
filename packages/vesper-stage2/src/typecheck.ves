@@ -3,14 +3,23 @@
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/check-core-typing::relations::{infer};
+use self::region_flow::{builtin_region};
+use self::region_signatures::{
+    RegionFault, RegionProblem, function_region_name, has_region, write_region_fault
+};
+use self::handler_facts::{region_block};
+use @vesper/check-core-typing::regions::{type_contains_capability};
+use @vesper/check-regions-seqs::regions::{
+    box_label, box_type, normalize, watermark_label, watermark_type
+};
+use @vesper/check-core-typing::relations::{infer, refine_annotation};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
     substitute_row, vars_new
 };
-use @vesper/check-data::util::{n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Known, SpanRow, World, bounds_new, constructor, field_step, mode_of, world_new
 };
@@ -36,7 +45,6 @@ const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // Name prefix of the effects Stage 2 declares for foreign imports.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
-
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
@@ -57,6 +65,7 @@ const X_RANGE: u8 = 17;
 const X_BREAK: u8 = 18;
 const X_CONTINUE: u8 = 19;
 const X_RETURN: u8 = 20;
+const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 copy struct Binding {
@@ -106,6 +115,13 @@ struct Tc {
     sugar_checked_calls: ChunkSeq[bool],
     sugar_ambient_row: u32,
     sugar_handler_row: u32,
+    region_active: bool,
+    // Internal row mapping source labels to the symbols of their capability identities.
+    region_aliases: u32,
+    region_closure: bool,
+    region_in_closure_body: bool,
+    region_observed: u32,
+    region_fault: Option[RegionFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -171,6 +187,12 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        region_active: false,
+        region_aliases: empty_row,
+        region_closure: false,
+        region_in_closure_body: false,
+        region_observed: empty_row,
+        region_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -945,7 +967,7 @@ fn push_effect_args(in types: Types, effect: EffNode, inout args: ChunkSeq[u32])
 // restored on exit so there is no separately allocated lexical stack.
 fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
     let previous = tc.sugar_handler_row;
-    if tc.sugar.policies.regions.len() == 0 {
+    if tc.sugar.policies.regions.len() == 0 && (!tc.region_active || handler.label == 0) {
         return previous;
     }
     let row = tc.types.row(previous);
@@ -968,6 +990,406 @@ fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
         n: n32(handler.arg_ty_count)
     });
     tc.types.mk_row(in effects, in args, 0)
+}
+
+fn region_handler_alias(inout tc: Tc, label: u32, start: u64) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "$cap".as_bytes());
+    push_decimal(inout text, start);
+    let cap = tc.names.intern(in text.as_slice());
+    let current = tc.types.row(tc.region_aliases);
+    let mut aliases = ChunkSeq::new[EffNode]();
+    for i in 0..w(current.n) {
+        aliases.push(tc.types.effect_at(wrapping_add(w(current.a), i)));
+    }
+    aliases.push(EffNode { label: label, name: cap, a: 0, n: 0 });
+    let args = ChunkSeq::new[u32]();
+    tc.region_aliases = tc.types.mk_row(in aliases, in args, 0);
+    cap
+}
+
+fn region_function_aliases(inout tc: Tc, f: FnR) {
+    if !tc.region_active {
+        return;
+    }
+    let effects = tc.types.row(f.effects);
+    let mut aliases = ChunkSeq::new[EffNode]();
+    for i in 0..w(effects.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(effects.a), i));
+        if effect.label != 0 && effect.name == tc.world.k.region {
+            let cap = function_region_name(inout tc.names, f.name, i);
+            aliases.push(EffNode { label: effect.label, name: cap, a: 0, n: 0 });
+        }
+    }
+    let args = ChunkSeq::new[u32]();
+    tc.region_aliases = tc.types.mk_row(in aliases, in args, 0);
+}
+
+fn region_annotation(inout tc: Tc, ty: u32) -> u32 {
+    if !tc.region_active || !has_region(in tc.types, tc.world.k, ty) {
+        return ty;
+    }
+    let row = tc.types.row(tc.region_aliases);
+    let mut labels = vars_new();
+    for i in 0..w(row.n) {
+        let alias = tc.types.effect_at(wrapping_add(w(row.a), i));
+        labels.set(wrapping_sub(alias.label, 1), alias.name);
+    }
+    normalize(inout tc.types, tc.world.k, ty, in labels)
+}
+
+// Closure signature words appended by the Stage 2 AST builder.
+const CLOSURE_EFFECTS: u64 = 1;
+const CLOSURE_MODE_FLAGS: u64 = 2;
+const CLOSURE_INFER_EFFECTS: u64 = 256;
+const CLOSURE_MODE_MASK: u64 = 255;
+const CLOSURE_INFER_MODE: u8 = 3;
+
+fn observed_region_row(inout tc: Tc, add_label: u32, remove_label: u32) -> u32 {
+    let row = tc.types.row(tc.region_observed);
+    let mut effects = ChunkSeq::new[EffNode]();
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.label == add_label {
+            return tc.region_observed;
+        }
+        if effect.label != remove_label {
+            effects.push(effect);
+        }
+    }
+    if add_label != 0 {
+        effects.push(EffNode { label: add_label, name: tc.world.k.region, a: 0, n: 0 });
+    }
+    let args = ChunkSeq::new[u32]();
+    tc.types.mk_row(in effects, in args, 0)
+}
+
+fn declared_closure_regions(inout tc: Tc, row_id: u32) -> u32 {
+    let row = tc.types.row(row_id);
+    let mut effects = ChunkSeq::new[EffNode]();
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.name == tc.world.k.region && effect.label != 0 {
+            match effect_with_label(in tc.types, tc.region_aliases, effect.label) {
+                Option::Some(alias) =>
+                    effects.push(EffNode {
+                        label: wrapping_add(alias.name, 1),
+                        name: effect.name,
+                        a: 0,
+                        n: 0,
+                    }),
+                Option::None => {},
+            }
+        }
+    }
+    let args = ChunkSeq::new[u32]();
+    tc.types.mk_row(in effects, in args, 0)
+}
+
+fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
+    if !tc.region_closure {
+        return;
+    }
+    let row = if resolved {
+        row_id
+    } else {
+        declared_closure_regions(inout tc, row_id)
+    };
+    let effects = tc.types.row(row);
+    for i in 0..w(effects.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(effects.a), i));
+        if effect.name == tc.world.k.region && effect.label != 0 {
+            tc.region_observed = observed_region_row(inout tc, effect.label, 0);
+        }
+    }
+}
+
+fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
+    let outer_closure = tc.region_closure;
+    let outer_region_in_body = tc.region_in_closure_body;
+    let outer_observed = tc.region_observed;
+    let outer_ret = tc.ret_ty;
+    tc.region_closure = true;
+    tc.region_in_closure_body = false;
+    tc.region_observed = tc.types.empty_row;
+    push_scope(inout tc);
+    let mut params = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    for i in 0..e.n {
+        let pm = a.param(wrapping_add(e.b, i));
+        let ty = if pm.ty == 0
+            && tc.types.kind(expected) == TyKind::Fn
+            && i < tc.types.arity(expected)
+        {
+            tc.types.arg(expected, i)
+        } else {
+            region_annotation(inout tc, pm.ty)
+        };
+        params.push(ty);
+        passes.push(pm.pass);
+        tc.env.push(Binding { name: pm.name, ty: ty, pass: pm.pass, open: NONE64 });
+    }
+    let result = region_annotation(inout tc, n32(a.x(e.x)));
+    tc.ret_ty = result;
+    let body = check_owned_expr(inout tc, in a, e.c, result);
+    let result = if tc.types.kind(result) == TyKind::Infer {
+        default_type(inout tc.types, body)
+    } else {
+        refine_annotation(inout tc.types, result, body)
+    };
+    let flags = a.x(wrapping_add(e.x, CLOSURE_MODE_FLAGS));
+    let observed = if (flags & CLOSURE_INFER_EFFECTS) != 0 {
+        tc.region_observed
+    } else {
+        declared_closure_regions(inout tc, n32(a.x(wrapping_add(e.x, CLOSURE_EFFECTS))))
+    };
+    let handles_region = tc.region_in_closure_body;
+    pop_scope(inout tc);
+    tc.ret_ty = outer_ret;
+    tc.region_closure = outer_closure;
+    tc.region_in_closure_body = outer_region_in_body;
+    tc.region_observed = outer_observed;
+    // Preserve the established codegen type for closures without a Region
+    // row or a Region handle in their signature.
+    let mut branded = handles_region
+        || tc.types.row(observed).n != 0
+        || has_region(in tc.types, tc.world.k, result);
+    for i in 0..params.len() {
+        if has_region(in tc.types, tc.world.k, u32_at(in params, i)) {
+            branded = true;
+        }
+    }
+    if !branded {
+        return expected;
+    }
+    let declared_mode = wrapping_u8(flags & CLOSURE_MODE_MASK);
+    let mode = if declared_mode == CLOSURE_INFER_MODE {
+        TyMode::Copy
+    } else {
+        declared_mode
+    };
+    tc.types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, observed, 0)
+}
+
+// The checker defaults integer literals as it records codegen types. The
+// region result diagnostic prints bare integer literals in a tuple or block
+// tail the way the source checker prints the uncoerced body type.
+fn region_result_display_type(inout types: Types, in ast: Ast, id: u64, ty: u32) -> u32 {
+    if id == NONE64 {
+        return ty;
+    }
+    let expr = ast.ex(id);
+    if expr.kind == X_BLOCK {
+        return region_result_display_type(inout types, in ast, expr.b, ty);
+    }
+    if expr.kind == X_LITERAL && expr.a == Lit::Int {
+        let negative = wrapping_i64(expr.c) < 0;
+        let lo = if negative {
+            wrapping_sub(0, expr.b)
+        } else {
+            expr.b
+        };
+        let hi = if !negative {
+            expr.c
+        } else if expr.b == 0 {
+            wrapping_sub(0, expr.c)
+        } else {
+            wrapping_sub(NONE64, expr.c)
+        };
+        return types.wide_literal(negative, lo, hi);
+    }
+    if expr.kind == X_TUPLE && types.kind(ty) == TyKind::Tuple && types.arity(ty) == expr.n {
+        let mut elems = ChunkSeq::with_capacity[u32](expr.n);
+        for i in 0..expr.n {
+            let elem = types.arg(ty, i);
+            let child = ast.x(wrapping_add(expr.a, i));
+            elems.push(region_result_display_type(inout types, in ast, child, elem));
+        }
+        return types.tuple(in elems);
+    }
+    ty
+}
+
+fn check_region_access(
+    inout tc: Tc,
+    cap: u32,
+    actual_ty: u32,
+    ex: Ex,
+    method: u32,
+    watermark: bool
+) {
+    let actual = if watermark {
+        watermark_label(in tc.types, tc.world.k, actual_ty)
+    } else {
+        box_label(in tc.types, tc.world.k, actual_ty)
+    };
+    if actual != 0 && actual != wrapping_add(cap, 1) && tc.region_fault.is_none() {
+        tc.region_fault = Option::Some(RegionFault {
+            problem: if watermark {
+                RegionProblem::RegionWatermarkOwnerMismatch
+            } else {
+                RegionProblem::RegionBoxOwnerMismatch
+            },
+            name: method,
+            ty: tc.types.arg(actual_ty, 0),
+            mode: TyMode::Copy,
+            start: ex.s0,
+            stop: ex.s1,
+        });
+    }
+}
+
+fn note_region_form(inout tc: Tc, problem: RegionProblem, name: u32, ex: Ex) {
+    if tc.region_fault.is_none() {
+        tc.region_fault = Option::Some(RegionFault {
+            problem: problem,
+            name: name,
+            ty: tc.infer_ty,
+            mode: TyMode::Copy,
+            start: ex.s0,
+            stop: ex.s1,
+        });
+    }
+}
+
+fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, method: u32) {
+    if !tc.region_fault.is_none() {
+        return;
+    }
+    let mut bounds = bounds_new();
+    for i in 0..tc.sugar_generic_count {
+        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    let mode = mode_of(inout tc.types, in tc.names, in tc.world, payload, in bounds);
+    let taking = is_op(in tc, method, in "take");
+    if taking == (mode == TyMode::Copy) {
+        tc.region_fault = Option::Some(RegionFault {
+            problem: if taking {
+                RegionProblem::RegionTakeNeedsUnique
+            } else {
+                RegionProblem::RegionPayloadNeedsCopy
+            },
+            name: method,
+            ty: payload,
+            mode: mode,
+            start: operand.s0,
+            stop: operand.s1,
+        });
+    }
+}
+
+// The region prelude's parameter and result types are placeholders. Stage 2
+// needs the concrete payload type for the Place IR even when the backend
+// will trap because no Wasm host implements the region operations.
+fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) -> Option[u32] {
+    if !tc.region_active {
+        return Option::None;
+    }
+    let receiver = a.ex(ce.a);
+    if receiver.kind != X_NAME || lookup_var(in tc, n32(receiver.a)) != NONE32 {
+        return Option::None;
+    }
+    let label = wrapping_add(n32(receiver.a), 1);
+    let method = n32(ce.b);
+    let effect = match effect_with_label(in tc.types, tc.sugar_handler_row, label) {
+        Option::Some(effect) => effect,
+        Option::None => match effect_with_label(in tc.types, tc.sugar_ambient_row, label) {
+            Option::Some(effect) => effect,
+            Option::None => {
+                if find_effect_method(in a, tc.world.k.region, method).is_some() {
+                    note_region_form(
+                        inout tc,
+                        RegionProblem::RegionUnboundReceiver,
+                        n32(receiver.a),
+                        ce
+                    );
+                    return Option::Some(tc.infer_ty);
+                }
+                return Option::None;
+            },
+        },
+    };
+    if effect.name != tc.world.k.region {
+        return Option::None;
+    }
+    let cap = match effect_with_label(in tc.types, tc.region_aliases, label) {
+        Option::Some(alias) => alias.name,
+        Option::None => return Option::None,
+    };
+    let op = match find_effect_method(in a, effect.name, method) {
+        Option::Some((_, op)) => op,
+        Option::None => {
+            note_region_form(inout tc, RegionProblem::RegionUnknownOperation, method, e);
+            return Option::Some(tc.infer_ty);
+        },
+    };
+    if e.n != op.param_count {
+        note_region_form(
+            inout tc,
+            RegionProblem::RegionWrongOperationArity(op.param_count, e.n),
+            method,
+            e
+        );
+        return Option::Some(tc.infer_ty);
+    }
+    if tc.region_closure {
+        tc.region_observed = observed_region_row(inout tc, wrapping_add(cap, 1), 0);
+    }
+    let box_name = tc.world.k.region_box;
+    let ty = if is_op(in tc, method, in "box") {
+        let hint = if tc.types.name(expected) == box_name && tc.types.arity(expected) == 2 {
+            tc.types.arg(expected, 1)
+        } else {
+            tc.infer_ty
+        };
+        let arg = call_arg_expr(in a, e, 0);
+        let actual = check_owned_expr(inout tc, in a, arg, hint);
+        let payload = if hint == tc.infer_ty {
+            default_type(inout tc.types, actual)
+        } else {
+            refine_annotation(inout tc.types, hint, actual)
+        };
+        constrain_literals(inout tc, in a, arg, payload);
+        box_type(inout tc.types, tc.world.k, cap, payload)
+    } else if is_op(in tc, method, in "checkpoint") {
+        watermark_type(inout tc.types, tc.world.k, cap)
+    } else if is_op(in tc, method, in "get")
+        || is_op(in tc, method, in "take")
+        || is_op(in tc, method, in "set")
+    {
+        let arg = call_arg_expr(in a, e, 0);
+        let boxed = check_expr(inout tc, in a, arg, tc.infer_ty);
+        check_region_access(inout tc, cap, boxed, a.ex(arg), method, false);
+        let payload = if tc.types.name(boxed) == box_name && tc.types.arity(boxed) == 2 {
+            let payload = tc.types.arg(boxed, 1);
+            check_region_payload(inout tc, in a, payload, a.ex(arg), method);
+            payload
+        } else {
+            expected
+        };
+        if is_op(in tc, method, in "set") {
+            let _ = check_owned_expr(inout tc, in a, call_arg_expr(in a, e, 1), payload);
+            tc.unit_ty
+        } else {
+            payload
+        }
+    } else if is_op(in tc, method, in "rewind") || is_op(in tc, method, in "commit") {
+        let arg = call_arg_expr(in a, e, 0);
+        let mark = check_owned_expr(inout tc, in a, arg, tc.infer_ty);
+        check_region_access(inout tc, cap, mark, a.ex(arg), method, true);
+        op.result
+    } else {
+        for i in 0..e.n {
+            let _ = check_owned_expr(inout tc, in a, call_arg_expr(in a, e, i), tc.infer_ty);
+        }
+        op.result
+    };
+    record_span(inout tc, ce.s0, ce.s1, ty);
+    record_span(inout tc, e.s0, e.s1, ty);
+    Option::Some(ty)
 }
 
 fn check_sugar_effect_operation(
@@ -1225,6 +1647,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
 
 fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex) -> u32 {
     let signature = tc.types.node(callable);
+    observe_region_call(inout tc, signature.r2, true);
     check_sugar_call_row(inout tc, e, signature.r2);
     let site = sugar_operation_span(inout tc, e);
     for i in 0..e.n {
@@ -1291,6 +1714,59 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
     op.result
 }
 
+fn check_region_call_row(inout tc: Tc, row_id: u32, call: Ex) {
+    if !tc.region_active {
+        return;
+    }
+    let row = tc.types.row(row_id);
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.name == tc.world.k.region
+            && effect.label != 0
+            && effect_with_label(in tc.types, tc.region_aliases, effect.label).is_none()
+        {
+            note_region_form(
+                inout tc,
+                RegionProblem::RegionUnhandledCall,
+                wrapping_sub(effect.label, 1),
+                call
+            );
+            return;
+        }
+    }
+}
+
+fn region_handle_label(in tc: Tc, ty: u32) -> u32 {
+    let boxed = box_label(in tc.types, tc.world.k, ty);
+    if boxed != 0 {
+        boxed
+    } else {
+        watermark_label(in tc.types, tc.world.k, ty)
+    }
+}
+
+fn check_region_call_argument(inout tc: Tc, expected: u32, actual: u32, argument: Ex) {
+    if !tc.region_active || !tc.region_fault.is_none() {
+        return;
+    }
+    let actual_label = region_handle_label(in tc, actual);
+    if actual_label == 0 {
+        return;
+    }
+    let expected = region_annotation(inout tc, expected);
+    let expected_label = region_handle_label(in tc, expected);
+    if expected_label != 0 && expected_label != actual_label {
+        tc.region_fault = Option::Some(RegionFault {
+            problem: RegionProblem::RegionCallArgumentMismatch(expected),
+            name: 0,
+            ty: actual,
+            mode: TyMode::Copy,
+            start: argument.s0,
+            stop: argument.s1,
+        });
+    }
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -1300,6 +1776,8 @@ fn check_fn_call(
     ce: Ex,
     expected: u32
 ) -> u32 {
+    observe_region_call(inout tc, f.effects, false);
+    check_region_call_row(inout tc, f.effects, e);
     check_sugar_call_access(
         inout tc,
         in a,
@@ -1323,7 +1801,8 @@ fn check_fn_call(
             } else {
                 tc.infer_ty
             };
-            let _at = check_expr(inout tc, in a, av, pt);
+            let at = check_expr(inout tc, in a, av, pt);
+            check_region_call_argument(inout tc, pt, at, a.ex(av));
             constrain_literals(inout tc, in a, av, pt);
         }
         record_span(inout tc, ce.s0, ce.s1, f.result);
@@ -1373,6 +1852,7 @@ fn check_fn_call(
                         infer(inout tc.types, tc.world.k, pm.ty, at, in gnames, inout vars);
                     }
                     let target = substitute(inout tc.types, pm.ty, in vars);
+                    check_region_call_argument(inout tc, target, at, a.ex(av));
                     constrain_literals(inout tc, in a, av, target);
                 },
                 Option::None => {
@@ -2567,7 +3047,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                         if pv.kind != Pat::Literal && pv.kind != Pat::Constructor && pv.c > 0 {
                             let ann = n32(wrapping_sub(pv.c, 1));
                             if tc.types.kind(ann) != TyKind::Infer {
-                                exp = ann;
+                                exp = region_annotation(inout tc, ann);
                             }
                         }
                         plain = pv.kind == Pat::Bind;
@@ -2846,19 +3326,58 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.never_ty
     } else if e.kind == X_CONTINUE {
         tc.never_ty
+    } else if e.kind == X_CLOSURE && tc.region_active {
+        type_region_closure(inout tc, in a, e, expected)
     } else if e.kind == X_HANDLE {
         match a.hds.try_get(e.a) {
             Option::Some(h) => {
+                if tc.region_active
+                    && h.eff_name == tc.world.k.region
+                    && !region_block(in tc.names, in a, h, a.clause(h.return_clause))
+                {
+                    note_region_form(inout tc, RegionProblem::RegionManualHandler, h.eff_name, e);
+                    return tc.infer_ty;
+                }
                 if h.has_state {
                     let st = check_owned_expr(inout tc, in a, h.state_expr, tc.infer_ty);
                     bind_pat(inout tc, in a, h.state_pattern, st);
                 }
                 let outer_handler_row = tc.sugar_handler_row;
+                let outer_region_aliases = tc.region_aliases;
                 tc.sugar_handler_row = policy_handler_row(inout tc, in a, h);
+                let region = if tc.region_active
+                    && h.eff_name == tc.world.k.region
+                    && h.label != 0
+                {
+                    if tc.region_closure {
+                        tc.region_in_closure_body = true;
+                    }
+                    region_handler_alias(inout tc, h.label, e.s0)
+                } else {
+                    NONE32
+                };
                 // Rust's `handle` checks the handled body with no expected
                 // type: only the return clause sees the context's.
                 let bt = check_owned_expr(inout tc, in a, h.body, tc.infer_ty);
                 tc.sugar_handler_row = outer_handler_row;
+                tc.region_aliases = outer_region_aliases;
+                if region != NONE32 && tc.region_closure {
+                    tc.region_observed = observed_region_row(inout tc, 0, wrapping_add(region, 1));
+                }
+                if region != NONE32
+                    && tc.region_fault.is_none()
+                    && region_block(in tc.names, in a, h, a.clause(h.return_clause))
+                    && type_contains_capability(in tc.types, bt, wrapping_add(region, 1))
+                {
+                    tc.region_fault = Option::Some(RegionFault {
+                        problem: RegionProblem::RegionEscapesBlock,
+                        name: wrapping_sub(h.label, 1),
+                        ty: region_result_display_type(inout tc.types, in a, h.body, bt),
+                        mode: TyMode::Copy,
+                        start: e.s0,
+                        stop: e.s1,
+                    });
+                }
                 let mut rt = expected;
                 match a.cls.try_get(h.return_clause) {
                     Option::Some(rc) => {
@@ -2903,6 +3422,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             Option::Some(ce) => {
                 if ce.kind == X_NAME {
                     let cname = n32(ce.a);
+                    if tc.region_active && tc.names.has_prefix(cname, in "Region::".as_bytes()) {
+                        note_region_form(inout tc, RegionProblem::RegionDirectOperation, cname, e);
+                        return tc.infer_ty;
+                    }
                     // A `.vsys` operation (`Lib::f`, renamed by ffi.ves).
                     if is_foreign_op(in tc, cname) && lookup_var(in tc, cname) == NONE32 {
                         match find_eop(in a, inout tc.names, cname) {
@@ -2919,6 +3442,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             && sugar_applies(inout tc, e)
                         {
                             certify_sugar_call(inout tc, eid);
+                            return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        }
+                    }
+                    if tc.region_active {
+                        let callable = lookup_var(in tc, cname);
+                        if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
                         }
                     }
@@ -3175,6 +3704,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             certify_sugar_call(inout tc, eid);
                             return result;
                         },
+                        Option::None => {},
+                    }
+                    match check_region_method(inout tc, in a, e, ce, expected) {
+                        Option::Some(result) => return result,
                         Option::None => {},
                     }
                     let bt = check_expr(inout tc, in a, ce.a, tc.infer_ty);
@@ -3566,18 +4099,21 @@ fn sort_calls(inout calls: ChunkSeq[CallRow]) {
 fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.lit_never.clear();
     push_scope(inout tc);
+    region_function_aliases(inout tc, f);
     for pi in 0..f.param_count {
         match a.pms.try_get(wrapping_add(f.param_start, pi)) {
-            Option::Some(pm) =>
-                tc.env.push(Binding { name: pm.name, ty: pm.ty, pass: pm.pass, open: NONE64 }),
+            Option::Some(pm) => {
+                let ty = region_annotation(inout tc, pm.ty);
+                tc.env.push(Binding { name: pm.name, ty: ty, pass: pm.pass, open: NONE64 });
+            },
             Option::None => {},
         }
     }
-    tc.ret_ty = f.result;
+    tc.ret_ty = region_annotation(inout tc, f.result);
     tc.sugar_ambient_row = f.effects;
     tc.sugar_generic_start = f.generic_start;
     tc.sugar_generic_count = f.generic_count;
-    let _rt = check_owned_expr(inout tc, in a, f.body, f.result);
+    let _rt = check_owned_expr(inout tc, in a, f.body, tc.ret_ty);
     pop_scope(inout tc);
     let peak = max_u64(
         max_u64(max_u64(tc.lit_open.len(), tc.lit_uses.len()), tc.lit_hints.len()),
@@ -3624,6 +4160,7 @@ fn check_fn_with_literal_typing(
     tc.lit_probe = false;
     tc.lit_mismatch = false;
     let violation = tc.sugar_violation;
+    let region_fault = tc.region_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -3640,6 +4177,7 @@ fn check_fn_with_literal_typing(
         undo_trait_calls(inout tc, n_tcalls);
         tc.lit_probe = true;
         tc.sugar_violation = violation;
+        tc.region_fault = region_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -3649,6 +4187,7 @@ fn check_fn_with_literal_typing(
     undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
     undo_trait_calls(inout tc, n_tcalls);
     tc.sugar_violation = violation;
+    tc.region_fault = region_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -3682,6 +4221,12 @@ fn dummy_tc(k: Known) -> Tc {
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        region_active: false,
+        region_aliases: empty_row,
+        region_closure: false,
+        region_in_closure_body: false,
+        region_observed: empty_row,
+        region_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -3736,6 +4281,12 @@ fn rebuild_tc(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        region_active: tc_region_active,
+        region_aliases: tc_region_aliases,
+        region_closure: tc_region_closure,
+        region_in_closure_body: tc_region_in_closure_body,
+        region_observed: tc_region_observed,
+        region_fault: tc_region_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -3833,6 +4384,12 @@ fn rebuild_tc(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        region_active: tc_region_active,
+        region_aliases: tc_region_aliases,
+        region_closure: tc_region_closure,
+        region_in_closure_body: tc_region_in_closure_body,
+        region_observed: tc_region_observed,
+        region_fault: tc_region_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -3863,7 +4420,8 @@ pub fn typecheck_ast(
     sink names: Names,
     sink types: Types,
     sink world: World,
-    sink sugar: PolicyInputs
+    sink sugar: PolicyInputs,
+    inout region_errors: ChunkSeq[u8]
 ) -> (Names, Types, World, ChunkSeq[CallRow], ChunkSeq[Pair], Option[PolicyFailure]) {
     let (n, t, wd, calls, pairs, violation, _tcalls, _tr) = typecheck_ast_traits(
         in a,
@@ -3871,7 +4429,8 @@ pub fn typecheck_ast(
         sink types,
         sink world,
         sink sugar,
-        sink trait_info_new(false)
+        sink trait_info_new(false),
+        inout region_errors
     );
     (n, t, wd, calls, pairs, violation)
 }
@@ -3884,7 +4443,8 @@ pub fn typecheck_ast_traits(
     sink types: Types,
     sink world: World,
     sink sugar: PolicyInputs,
-    sink tr: TraitInfo
+    sink tr: TraitInfo,
+    inout region_errors: ChunkSeq[u8]
 ) -> (
     Names,
     Types,
@@ -3897,6 +4457,7 @@ pub fn typecheck_ast_traits(
 ) {
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
     tc.tr = tr;
+    tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
     if tc.sugar.policies.regions.len() != 0 {
         tc.sugar_checked_calls.resize(a.exs.len(), false);
     }
@@ -3951,6 +4512,12 @@ pub fn typecheck_ast_traits(
         let n_effs = tc.types.effs_len();
         tc.cur_fn = f.name;
         check_fn_with_literal_typing(inout tc, in a, f, n_spans, n_calls, n_pairs);
+        if tc.region_fault.is_some() {
+            // The diagnostic payload was allocated during this function.
+            // Keep it until the error is rendered below.
+            m = stage2_heap_mark();
+            break;
+        }
         tc.scratch1.clear();
         if tc.names.mask_val() == n_mask
             && tc.names.len() < max_names
@@ -4041,12 +4608,26 @@ pub fn typecheck_ast_traits(
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
-    let fault = if tc.sugar_violation != POLICY_OK {
-        tc.sugar_violation
-    } else {
-        primitive_failure(inout context, in a, in tc.sugar, in tc.sugar_checked_calls)
+    let violation = match tc.region_fault {
+        Option::Some(problem) => {
+            write_region_fault(
+                in context.types,
+                in context.names,
+                context.world.k,
+                problem,
+                inout region_errors
+            );
+            Option::None
+        },
+        Option::None => {
+            let fault = if tc.sugar_violation != POLICY_OK {
+                tc.sugar_violation
+            } else {
+                primitive_failure(inout context, in a, in tc.sugar, in tc.sugar_checked_calls)
+            };
+            diagnose_policy_fault(in tc.sugar, fault)
+        },
     };
-    let violation = diagnose_policy_fault(in tc.sugar, fault);
     (
         context.names,
         context.types,

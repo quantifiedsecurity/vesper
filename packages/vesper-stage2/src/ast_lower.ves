@@ -1044,6 +1044,32 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         } else {
             lower_expr(inout lc, in ast, mod_idx, e.e)
         };
+        let (result, effects) = match lc.caches.try_get_mut(mod_idx) {
+            Option::Some(cache) => {
+                let result = if e.c == ast_none() {
+                    lc.types.infer
+                } else {
+                    lower_ty(in ast, e.c, inout lc.names, inout lc.types, inout cache, inout lc.tmp)
+                };
+                let effects = lower_effects(
+                    in ast,
+                    e.d,
+                    inout lc.names,
+                    inout lc.types,
+                    inout cache,
+                    inout lc.tmp
+                );
+                (result, effects)
+            },
+            Option::None => (lc.types.infer, lc.types.empty_row),
+        };
+        let result = inst_ty(inout lc, result);
+        // Stage 2 has no explicit move list here. With m = 0, use x to
+        // retain the surface closure's signature for the Stage 2 checker.
+        let signature = lc.ir.xs.len();
+        lc.ir.xs.push(w(result));
+        lc.ir.xs.push(w(effects));
+        lc.ir.xs.push(w(e.b));
         let pool = lc.ir.pool_count;
         lc.ir.pool_count = wrapping_add(lc.ir.pool_count, 1);
         let idx = lc.ir.exs.len();
@@ -1056,7 +1082,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: body,
             n: pn,
             m: 0,
-            x: 0
+            x: signature
         });
         return idx;
     }
@@ -1280,6 +1306,9 @@ pub fn build_ir_ast_traits(
         eff_decls: prog_eff_decls,
         eff_ops: prog_eff_ops,
         eff_gens: prog_eff_gens,
+        adt_sites: _,
+        region_declarations: _,
+        region_active: _,
         tr: prog_tr,
         mono: prog_mono,
     } = prog;
@@ -1378,6 +1407,16 @@ pub fn build_ir_ast_traits(
         let ex1 = lc.ir.exs.len();
         ex_start.push(ex0);
         ex_end.push(ex1);
+        let cap_start = lc.ir.caps.len();
+        let effects = lc.types.row(f.effects);
+        let mut cap_count: u64 = 0;
+        for i in 0..w(effects.n) {
+            let effect = lc.types.effect_at(wrapping_add(w(effects.a), i));
+            if effect.label != 0 && effect.name == prog_world.k.region {
+                lc.ir.add_cap(wrapping_sub(effect.label, 1), effect.name);
+                cap_count = wrapping_add(cap_count, 1);
+            }
+        }
         let fidx = lc.ir.fns.len();
         lc.ir.fns.push(FnR {
             key: f.name,
@@ -1390,8 +1429,8 @@ pub fn build_ir_ast_traits(
             effects: f.effects,
             generic_start: ga,
             generic_count: widen_u64(f.gn),
-            cap_start: 0,
-            cap_count: 0,
+            cap_start: cap_start,
+            cap_count: cap_count,
             owner: f.name,
             ext_start: 0,
             ext_count: 0

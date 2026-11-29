@@ -7,6 +7,7 @@ use @vesper/ast::{
     GenericNode, ImplNode, ItemNode, ModelUseNode, ParamNode, TraitNode, TraitRefNode,
     TypeNode as AstTypeNode, VariantNode, WhereNode, list_at, list_len, none as ast_none
 };
+use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, Types, Vars, substitute, substitute_row, types_new, vars_new
@@ -16,6 +17,7 @@ use @vesper/check-data::util::{
 };
 
 const NONE32: u32 = 4294967295;
+const REGION_EFFECT: Str = "Region";
 // A named model's generated functions are `model$<Name>$<method>`.
 const MODEL_FN: Str = "model$";
 const DOLLAR_BYTE: u8 = 36;
@@ -47,7 +49,9 @@ use @vesper/check-data::world::{
     Adt, EffectRow, Field, Generic, Known, Variant, World, known_new, set_by_symbol, world_new
 };
 use @vesper/check-collect::boxes::{needs_box};
+use @vesper/check-collect::regions::{needs_region};
 use @vesper/check-names-packages::{AssembledModule};
+use @vesper/preludes::{regions_source};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
@@ -68,6 +72,8 @@ pub copy struct FnInfo {
     effects: u32,
     mod_idx: u32,
     body: u32,
+    start: u32,
+    end: u32,
     // The monomorphized instance this function is (traits.ves `Inst`, by
     // id + 1), or 0.
     inst: u32,
@@ -101,6 +107,17 @@ pub copy struct EffDeclInfo {
     on: u32,
 }
 
+pub copy struct AdtSite {
+    adt: u32,
+    start: u32,
+    end: u32,
+}
+
+pub copy struct RegionDeclaration {
+    start: u32,
+    end: u32,
+}
+
 pub struct CollectedProgram {
     names: Names,
     types: Types,
@@ -111,6 +128,9 @@ pub struct CollectedProgram {
     eff_decls: ChunkSeq[EffDeclInfo],
     eff_ops: ChunkSeq[EffOpInfo],
     eff_gens: ChunkSeq[Generic],
+    adt_sites: ChunkSeq[AdtSite],
+    region_declarations: ChunkSeq[RegionDeclaration],
+    region_active: bool,
     // The trait frontend's tables (traits.ves), inactive unless
     // `collect_program_traits` collected them.
     tr: TraitInfo,
@@ -515,9 +535,82 @@ fn collect_fn_into(
         effects: effs,
         mod_idx: mod_idx,
         body: fn_node.body,
+        start: fn_node.start,
+        end: fn_node.end,
         inst: 0,
         thunk: 0
     });
+}
+
+// Skip the AST walk when none of the effect or type names can occur.
+fn has_region_names(in ast: Ast) -> bool {
+    ast.names.lookup(in REGION_EFFECT).is_some()
+        || ast.names.lookup(in "RegionBox").is_some()
+        || ast.names.lookup(in "Watermark").is_some()
+        || ast.names.lookup(in "TiledSeq").is_some()
+}
+
+fn collect_effect_into(
+    in ast: Ast,
+    node: u32,
+    inout names: Names,
+    inout types: Types,
+    inout cache: ChunkSeq[u32],
+    inout tmp: String,
+    inout world: World,
+    inout params: ChunkSeq[ParamInfo],
+    inout eff_decls: ChunkSeq[EffDeclInfo],
+    inout eff_ops: ChunkSeq[EffOpInfo],
+    inout eff_gens: ChunkSeq[Generic]
+) {
+    let ed = match ast.effect_decls.get(idx_from_raw[EffectDeclNode](node)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let ename = translate_sym(in ast, ed.name, inout names, inout cache, inout tmp);
+    let eidx = n32(world.effects.len());
+    world.effects.push(EffectRow { name: ename, linear: ed.linear });
+    set_by_symbol(inout world.effect_by_name, ename, inc32(eidx));
+    let (ega, egn) = collect_generics_into(
+        in ast,
+        ed.generics,
+        inout names,
+        inout cache,
+        inout tmp,
+        inout eff_gens
+    );
+    let eoa = n32(eff_ops.len());
+    let eon = n32(list_len(in ast, ed.ops));
+    for oi in 0..w(eon) {
+        let oid = list_at(in ast, ed.ops, oi);
+        let op_fn = match ast.fns.get(idx_from_raw[FnNode](oid)) {
+            Option::Some(ov) => ov,
+            Option::None => continue,
+        };
+        let oname = translate_sym(in ast, op_fn.name, inout names, inout cache, inout tmp);
+        let opa = n32(params.len());
+        let opn = n32(list_len(in ast, op_fn.params));
+        for pi in 0..w(opn) {
+            let pid = list_at(in ast, op_fn.params, pi);
+            let p = match ast.params.get(idx_from_raw[ParamNode](pid)) {
+                Option::Some(pv) => pv,
+                Option::None => continue,
+            };
+            let pname = translate_sym(in ast, p.name, inout names, inout cache, inout tmp);
+            let pty = lower_ty(in ast, p.ty, inout names, inout types, inout cache, inout tmp);
+            params.push(ParamInfo {
+                name: pname,
+                pass: p.pass,
+                ty: pty,
+                start: p.start,
+                end: p.end
+            });
+        }
+        let ores = lower_ty(in ast, op_fn.result, inout names, inout types, inout cache, inout tmp);
+        eff_ops.push(EffOpInfo { name: oname, pa: opa, pn: opn, result: ores });
+    }
+    eff_decls
+        .push(EffDeclInfo { name: ename, linear: ed.linear, ga: ega, gn: egn, oa: eoa, on: eon });
 }
 
 fn add_ffi_op(
@@ -800,9 +893,17 @@ fn collect_program_with(
     let mut eff_ops = ChunkSeq::new[EffOpInfo]();
     let mut eff_gens = ChunkSeq::new[Generic]();
     let mut tmp = String::new();
+    let mut with_region = false;
+    let mut adt_sites = ChunkSeq::new[AdtSite]();
+    let mut region_declarations = ChunkSeq::new[RegionDeclaration]();
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
+                if !with_region && has_region_names(in m.ast) {
+                    let mark = stage2_heap_mark();
+                    with_region = needs_region(in m.ast);
+                    stage2_heap_reset(mark);
+                }
                 let mut cache = ChunkSeq::new[u32]();
                 let ic = m.ast.m_items.len();
                 for ii in 0..ic {
@@ -883,6 +984,7 @@ fn collect_program_with(
                                 .push(Variant { name: vname, fa: fa, fc: fc, named: v.named });
                         }
                         let adt_idx = n32(world.adts.len());
+                        adt_sites.push(AdtSite { adt: adt_idx, start: a.start, end: a.end });
                         let tile_val: u32 = if a.tiled { inc32(a.tile_width) } else { 0 };
                         world.adts.push(Adt {
                             name: aname,
@@ -925,95 +1027,35 @@ fn collect_program_with(
                             inout fns
                         );
                     } else if item.kind == 3 {
-                        let ed = match m.ast
-                            .effect_decls
-                            .get(idx_from_raw[EffectDeclNode](item.node))
-                        {
-                            Option::Some(v) => v,
-                            Option::None => continue,
-                        };
-                        let ename = translate_sym(
+                        match m.ast.effect_decls.get(idx_from_raw[EffectDeclNode](item.node)) {
+                            Option::Some(ed) => {
+                                let name = translate_sym(
+                                    in m.ast,
+                                    ed.name,
+                                    inout names,
+                                    inout cache,
+                                    inout tmp
+                                );
+                                if name == world.k.region {
+                                    region_declarations
+                                        .push(RegionDeclaration { start: ed.start, end: ed.end });
+                                }
+                            },
+                            Option::None => {},
+                        }
+                        collect_effect_into(
                             in m.ast,
-                            ed.name,
+                            item.node,
                             inout names,
-                            inout cache,
-                            inout tmp
-                        );
-                        let eidx = n32(world.effects.len());
-                        world.effects.push(EffectRow { name: ename, linear: ed.linear });
-                        set_by_symbol(inout world.effect_by_name, ename, inc32(eidx));
-                        let (ega, egn) = collect_generics_into(
-                            in m.ast,
-                            ed.generics,
-                            inout names,
+                            inout types,
                             inout cache,
                             inout tmp,
+                            inout world,
+                            inout params,
+                            inout eff_decls,
+                            inout eff_ops,
                             inout eff_gens
                         );
-                        let eoa = n32(eff_ops.len());
-                        let eon = n32(list_len(in m.ast, ed.ops));
-                        for oi in 0..w(eon) {
-                            let oid = list_at(in m.ast, ed.ops, oi);
-                            let op_fn = match m.ast.fns.get(idx_from_raw[FnNode](oid)) {
-                                Option::Some(ov) => ov,
-                                Option::None => continue,
-                            };
-                            let oname = translate_sym(
-                                in m.ast,
-                                op_fn.name,
-                                inout names,
-                                inout cache,
-                                inout tmp
-                            );
-                            let opa = n32(params.len());
-                            let opn = n32(list_len(in m.ast, op_fn.params));
-                            for pi in 0..w(opn) {
-                                let pid = list_at(in m.ast, op_fn.params, pi);
-                                let p = match m.ast.params.get(idx_from_raw[ParamNode](pid)) {
-                                    Option::Some(pv) => pv,
-                                    Option::None => continue,
-                                };
-                                let pname = translate_sym(
-                                    in m.ast,
-                                    p.name,
-                                    inout names,
-                                    inout cache,
-                                    inout tmp
-                                );
-                                let pty = lower_ty(
-                                    in m.ast,
-                                    p.ty,
-                                    inout names,
-                                    inout types,
-                                    inout cache,
-                                    inout tmp
-                                );
-                                params.push(ParamInfo {
-                                    name: pname,
-                                    pass: p.pass,
-                                    ty: pty,
-                                    start: p.start,
-                                    end: p.end
-                                });
-                            }
-                            let ores = lower_ty(
-                                in m.ast,
-                                op_fn.result,
-                                inout names,
-                                inout types,
-                                inout cache,
-                                inout tmp
-                            );
-                            eff_ops.push(EffOpInfo { name: oname, pa: opa, pn: opn, result: ores });
-                        }
-                        eff_decls.push(EffDeclInfo {
-                            name: ename,
-                            linear: ed.linear,
-                            ga: ega,
-                            gn: egn,
-                            oa: eoa,
-                            on: eon
-                        });
                     } else if item.kind == 4 {
                         let im = match m.ast.impls.get(idx_from_raw[ImplNode](item.node)) {
                             Option::Some(v) => v,
@@ -1104,6 +1146,30 @@ fn collect_program_with(
                         inout tr
                     );
                 }
+            },
+            Option::None => {},
+        }
+    }
+    // The parser represents lexical regions as handlers of this effect.
+    if with_region {
+        let prelude = lower_source(in regions_source()).ast;
+        let item_id = u32_at(in prelude.m_items, 0);
+        match prelude.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(item) => {
+                let mut cache = ChunkSeq::new[u32]();
+                collect_effect_into(
+                    in prelude,
+                    item.node,
+                    inout names,
+                    inout types,
+                    inout cache,
+                    inout tmp,
+                    inout world,
+                    inout params,
+                    inout eff_decls,
+                    inout eff_ops,
+                    inout eff_gens
+                );
             },
             Option::None => {},
         }
@@ -1710,6 +1776,9 @@ fn collect_program_with(
         });
     }
     CollectedProgram {
+        adt_sites: adt_sites,
+        region_declarations: region_declarations,
+        region_active: with_region,
         names: names,
         types: types,
         world: world,
@@ -2079,6 +2148,8 @@ fn add_instances(
             effects: substitute_row(inout types, o.effects, in vars),
             mod_idx: o.mod_idx,
             body: o.body,
+            start: o.start,
+            end: o.end,
             inst: n32(wrapping_add(ii, 1)),
             thunk: 0
         });
@@ -2166,6 +2237,8 @@ fn add_dyn_functions(
             effects: substitute_row(inout types, stub.effects, in vars),
             mod_idx: stub.mod_idx,
             body: ast_none(),
+            start: stub.start,
+            end: stub.end,
             inst: 0,
             thunk: n32(wrapping_add(i, 1))
         });

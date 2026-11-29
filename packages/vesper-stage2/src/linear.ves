@@ -1,6 +1,5 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
-// that names a `.vsys` `linear extern type` (`@vesper/cranelift`'s `Module`,
-// `Builder`, `Data` and `Object`, also inside `Option[..]` or a tuple) is
+// that names a Cranelift handle or a region handle is
 // consumed exactly once on every returning path, as src/check.rs requires:
 //
 // - E0302: an owned linear binding is still live where its scope ends, at
@@ -26,6 +25,9 @@ use @vesper/check-data::util::{add, inc, n32, push_decimal, w};
 use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of};
 use @vesper/place-ir::codes::{Pat};
 use @vesper/place-ir-lower::ast::{Ast, Ex, FnR};
+use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
+use self::region_flow::{builtin_region};
+use self::region_signatures::{has_region};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
 
 const NONE32: u32 = 4294967295;
@@ -96,13 +98,18 @@ pub enum LinearCode: _ {
     Reused = 2,
     // E0309: branches disagree on whether a linear value is consumed.
     Merged = 3,
+    RegionMovedPlace = 4,
+    RegionRewindLive = 5,
 }
 
 copy struct Lb {
     name: u32,
-    // Owned (`let`, a sink parameter, a pattern over an owned value) and of
-    // a linear type: the only bindings checked.
+    // Owned (`let`, a sink parameter, or a pattern over an owned value)
+    // and of a supported non-copy type.
     tracked: bool,
+    required: bool,
+    region: bool,
+    ty: u32,
     // Whether a pattern over this binding binds owned values.
     owned: bool,
     state: u8,
@@ -139,6 +146,8 @@ struct Lc {
     never_ty: u32,
     // The `.vsys` handle types (`cranelift_handles`).
     handles: ChunkSeq[u32],
+    region_labels: ChunkSeq[u32],
+    region_active: bool,
 }
 
 fn no_fault() -> LinearFault {
@@ -280,16 +289,24 @@ fn binding(in lc: Lc, i: u64) -> Lb {
     match lc.env.try_get(i) {
         Option::Some(b) => b,
         Option::None =>
-            Lb { name: 0, tracked: false, owned: false, state: Own::Unknown, s0: 0, s1: 0 },
+            Lb {
+                name: 0,
+                tracked: false,
+                required: false,
+                region: false,
+                ty: NONE32,
+                owned: false,
+                state: Own::Unknown,
+                s0: 0,
+                s1: 0
+            },
     }
 }
 
 fn set_state(inout lc: Lc, i: u64, state: u8) {
-    let b = binding(in lc, i);
-    let _ = lc.env.try_set(
-        i,
-        Lb { name: b.name, tracked: b.tracked, owned: b.owned, state: state, s0: b.s0, s1: b.s1 }
-    );
+    let mut b = binding(in lc, i);
+    b.state = state;
+    let _ = lc.env.try_set(i, b);
 }
 
 fn snapshot(in lc: Lc, n: u64) -> ChunkSeq[u8] {
@@ -318,10 +335,14 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: ChunkSeq[u8]) {
             Own::Unknown
         } else {
             let lb = binding(in lc, i);
-            if lb.tracked {
+            if lb.required {
                 report(inout lc, LinearCode::Merged, lb);
+                Own::Unknown
+            } else if lb.tracked {
+                Own::Moved
+            } else {
+                Own::Unknown
             }
-            Own::Unknown
         };
         let _ = into.try_set(i, joined);
     }
@@ -331,7 +352,7 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: ChunkSeq[u8]) {
 fn check_live(inout lc: Lc, from: u64) {
     for i in from..lc.env.len() {
         let b = binding(in lc, i);
-        if b.tracked && b.state == Own::Live {
+        if b.required && b.state == Own::Live {
             report(inout lc, LinearCode::Leaked, b);
         }
     }
@@ -346,9 +367,25 @@ fn pop_to(inout lc: Lc, mark: u64) {
 }
 
 fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
-    let tracked = owned && is_linear(inout c, in lc, ty);
-    lc.env
-        .push(Lb { name: name, tracked: tracked, owned: owned, state: Own::Live, s0: s0, s1: s1 });
+    let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
+    let mode = if owned && region {
+        mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
+    } else if owned && is_linear(inout c, in lc, ty) {
+        TyMode::Linear
+    } else {
+        TyMode::Copy
+    };
+    lc.env.push(Lb {
+        name: name,
+        tracked: mode != TyMode::Copy,
+        required: mode == TyMode::Linear,
+        region: region,
+        ty: ty,
+        owned: owned,
+        state: Own::Live,
+        s0: s0,
+        s1: s1
+    });
 }
 
 // Binds the names of pattern `pid` (types from the spans the checker
@@ -404,17 +441,23 @@ fn binds(in a: Ast, pid: u64) -> bool {
 }
 
 // A use of binding `name`: a move when `moving`, else a borrow.
-fn use_name(inout lc: Lc, name: u32, moving: bool) {
+fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     let i = find(in lc, name);
     if i == NONE64 {
         return;
     }
-    let b = binding(in lc, i);
+    let mut b = binding(in lc, i);
     if !b.tracked || b.state == Own::Unknown {
         return;
     }
     if b.state == Own::Moved {
-        report(inout lc, LinearCode::Reused, b);
+        if b.region {
+            b.s0 = e.s0;
+            b.s1 = e.s1;
+            report(inout lc, LinearCode::RegionMovedPlace, b);
+        } else {
+            report(inout lc, LinearCode::Reused, b);
+        }
         set_state(inout lc, i, Own::Unknown);
         return;
     }
@@ -535,7 +578,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     let e = a.ex(id);
     let k = e.kind;
     if k == X_NAME {
-        use_name(inout lc, n32(e.a), moving);
+        use_name(inout lc, n32(e.a), moving, e);
     } else if k == X_TUPLE {
         for i in 0..e.n {
             walk(inout c, inout lc, in a, a.x(add(e.a, i)), true);
@@ -670,7 +713,14 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
         forget(inout lc, in a, e.c);
     } else if k == X_HANDLE {
-        forget(inout lc, in a, id);
+        let handler = a.handler(e.a);
+        if lc.region_active && handler.eff_name == c.world.k.region && handler.label != 0 {
+            lc.region_labels.push(handler.label);
+            walk(inout c, inout lc, in a, handler.body, moving);
+            let _ = lc.region_labels.pop();
+        } else {
+            forget(inout lc, in a, id);
+        }
     } else if k != X_LITERAL {
         forget(inout lc, in a, id);
     }
@@ -751,12 +801,57 @@ fn is_constructor(in c: Ctx, name: u32) -> bool {
     short != NONE32 && constructor(in c.world, qual, short) != NONE64
 }
 
+fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool {
+    if !lc.region_active || callee.kind != X_FIELD {
+        return false;
+    }
+    let receiver = a.ex(callee.a);
+    if receiver.kind != X_NAME {
+        return false;
+    }
+    let name = n32(receiver.a);
+    if find(in lc, name) != NONE64 || !has_name(in lc.region_labels, wrapping_add(name, 1)) {
+        return false;
+    }
+    let operation = n32(callee.b);
+    let borrowing = c.names.spells(operation, in "get".as_bytes())
+        || c.names.spells(operation, in "set".as_bytes());
+    for i in 0..e.n {
+        let arg = a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS))));
+        walk(inout c, inout lc, in a, arg, !borrowing || i != 0);
+    }
+    if e.n > 0 && c.names.spells(operation, in "rewind".as_bytes()) {
+        let arg = a.ex(a.x(inc(e.b)));
+        let ty = c.world.expr_type(arg.s0, arg.s1);
+        let label = watermark_label(in c.types, c.world.k, ty);
+        if label != 0 {
+            for i in 0..lc.env.len() {
+                let mut b = binding(in lc, i);
+                if b.region
+                    && b.required
+                    && b.state == Own::Live
+                    && box_label(in c.types, c.world.k, b.ty) == label
+                {
+                    b.s0 = e.s0;
+                    b.s1 = e.s1;
+                    report(inout lc, LinearCode::RegionRewindLive, b);
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
 // A call: each argument is moved, lent or read by the pass of its
 // parameter (a world function's, an effect operation's, or the receiver
 // method's, as place-ir-lower resolves them); a constructor moves its
 // arguments. A bare argument to anything else is not followed.
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     let callee = a.ex(e.a);
+    if region_call(inout c, inout lc, in a, e, callee) {
+        return;
+    }
     let mut receiver = NONE64;
     let mut name = NONE32;
     if callee.kind == X_NAME && find(in lc, n32(callee.a)) == NONE64 {
@@ -933,7 +1028,13 @@ fn leave_loop(inout lc: Lc, to_exit: bool) {
     lc.dead = true;
 }
 
-fn check_fn(inout c: Ctx, in a: Ast, func: FnR, in handles: ChunkSeq[u32]) -> LinearFault {
+fn check_fn(
+    inout c: Ctx,
+    in a: Ast,
+    func: FnR,
+    in handles: ChunkSeq[u32],
+    region_active: bool
+) -> LinearFault {
     let mut bounds = bounds_new();
     for i in 0..func.generic_count {
         let g = a.generic(add(func.generic_start, i));
@@ -951,7 +1052,18 @@ fn check_fn(inout c: Ctx, in a: Ast, func: FnR, in handles: ChunkSeq[u32]) -> Li
         bounds: bounds,
         never_ty: never_ty,
         handles: copy_u32s(in handles),
+        region_labels: ChunkSeq::new[u32](),
+        region_active: region_active,
     };
+    if region_active {
+        let row = c.types.row(func.effects);
+        for i in 0..w(row.n) {
+            let effect = c.types.effect_at(add(w(row.a), i));
+            if effect.label != 0 && effect.name == c.world.k.region {
+                lc.region_labels.push(effect.label);
+            }
+        }
+    }
     for i in 0..func.param_count {
         let pm = a.param(add(func.param_start, i));
         bind(inout c, inout lc, pm.name, pm.ty, pm.pass == TyPass::Sink, pm.s0, pm.s1);
@@ -966,7 +1078,24 @@ fn check_fn(inout c: Ctx, in a: Ast, func: FnR, in handles: ChunkSeq[u32]) -> Li
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     let handles = cranelift_handles(in c.names);
-    if handles.len() == 0 {
+    let region_active = builtin_region(in a, in c.names, c.world.k.region);
+    check_functions(in a, inout c, in handles, region_active)
+}
+
+// The library path needs the region ownership rules, independently of the
+// Cranelift handles checked by the Wasm entry point.
+pub fn check_region_linear(in a: Ast, inout c: Ctx) -> LinearFault {
+    let region_active = builtin_region(in a, in c.names, c.world.k.region);
+    check_functions(in a, inout c, in ChunkSeq::new[u32](), region_active)
+}
+
+fn check_functions(
+    in a: Ast,
+    inout c: Ctx,
+    in handles: ChunkSeq[u32],
+    region_active: bool
+) -> LinearFault {
+    if handles.len() == 0 && !region_active {
         return no_fault();
     }
     for fi in 0..a.fns.len() {
@@ -974,7 +1103,7 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
         if !func.has_body || func.body == NONE64 {
             continue;
         }
-        let fault = check_fn(inout c, in a, func, in handles);
+        let fault = check_fn(inout c, in a, func, in handles, region_active);
         if fault.code != LinearCode::None {
             return fault;
         }
@@ -984,6 +1113,27 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
 
 // The fault as `E0302: ...` text.
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout out: ChunkSeq[u8]) {
+    if fault.code == LinearCode::RegionMovedPlace {
+        out.extend(in "E0303: use of moved place '".as_bytes());
+        push_name(in names, fault.name, inout out);
+        out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::RegionRewindLive {
+        out.extend(in "E0795: cannot rewind while the linear region payload '".as_bytes());
+        push_name(in names, fault.name, inout out);
+        out.extend(in "' is live".as_bytes());
+    } else {
+        write_linear_ownership_fault(in names, fault, inout out);
+    }
+    out.extend(in " (in fn ".as_bytes());
+    push_name(in names, fault.func, inout out);
+    out.extend(in ", bytes ".as_bytes());
+    push_decimal(inout out, fault.s0);
+    out.extend(in "..".as_bytes());
+    push_decimal(inout out, fault.s1);
+    out.extend(in ")".as_bytes());
+}
+
+fn write_linear_ownership_fault(in names: Names, fault: LinearFault, inout out: ChunkSeq[u8]) {
     if fault.code == LinearCode::Leaked {
         out.extend(in "E0302".as_bytes());
     } else if fault.code == LinearCode::Reused {
@@ -1004,13 +1154,6 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout out: ChunkS
     } else {
         out.extend(in " is consumed on some paths and not others".as_bytes());
     }
-    out.extend(in " (in fn ".as_bytes());
-    push_name(in names, fault.func, inout out);
-    out.extend(in ", bytes ".as_bytes());
-    push_decimal(inout out, fault.s0);
-    out.extend(in "..".as_bytes());
-    push_decimal(inout out, fault.s1);
-    out.extend(in ")".as_bytes());
 }
 
 fn push_name(in names: Names, sym: u32, inout out: ChunkSeq[u8]) {
