@@ -458,46 +458,64 @@ impl L {
     pub fn find_heap_movers(inout self) {
         let name_count = self.ctx.names.len();
         self.heap_movers.reserve(name_count);
+        let mut heads = ChunkSeq::new[u64]();
+        heads.reserve(name_count);
         for _ in 0..name_count {
             self.heap_movers.push(0);
+            heads.push(0);
         }
-        let mut changed = true;
-        loop {
-            if !changed {
-                break;
+        // Reverse edges by callee symbol. Heads and links are one-based
+        // indices so the same zero sentinel works for both.
+        let mut callers = ChunkSeq::new[u32]();
+        let mut next = ChunkSeq::new[u64]();
+        let mut pending = ChunkSeq::new[u32]();
+        for fn_index in 0..self.ctx.ir.program.fn_count() {
+            let row = self.ctx.ir.program.function(fn_index);
+            let name = w(row.name);
+            if self.heap_movers.try_get(name).unwrap_or(1) != 0 {
+                continue;
             }
-            changed = false;
-            for fn_index in 0..self.ctx.ir.program.fn_count() {
-                let name = self.ctx.ir.program.function(fn_index).name;
-                if self.heap_movers.try_get(w(name)).unwrap_or(1) != 0 {
-                    continue;
-                }
-                if self.calls_heap_mover(fn_index) {
-                    let ok = self.heap_movers.try_set(w(name), 1);
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    // Whether function `fn_index` directly calls a function in `heap_movers`.
-    fn calls_heap_mover(in self, fn_index: u64) -> bool {
-        let row = self.ctx.ir.program.function(fn_index);
-        for block_index in 0..row.bc {
-            let blk = self.ctx.ir.program.block(add(row.b0, block_index));
-            for ii in 0..blk.ic {
-                let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
-                if instr.op == Op::Call {
-                    let callee = n32(self.ctx.ir.word(instr.a));
-                    if self.moves_heap(callee)
-                        || self.heap_movers.try_get(w(callee)).unwrap_or(0) != 0
-                    {
-                        return true;
+            for block_index in 0..row.bc {
+                let blk = self.ctx.ir.program.block(add(row.b0, block_index));
+                for ii in 0..blk.ic {
+                    let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
+                    if instr.op == Op::Call {
+                        let callee = n32(self.ctx.ir.word(instr.a));
+                        if self.moves_heap(callee) {
+                            if self.heap_movers.try_get(name).unwrap_or(1) == 0 {
+                                let marked = self.heap_movers.try_set(name, 1);
+                                pending.push(row.name);
+                            }
+                        } else if w(callee) < name_count {
+                            callers.push(row.name);
+                            next.push(u64_at(in heads, w(callee)));
+                            let linked = heads.try_set(w(callee), callers.len());
+                        }
                     }
                 }
             }
         }
-        false
+        let mut at: u64 = 0;
+        loop {
+            if at >= pending.len() {
+                break;
+            }
+            let callee = pending.try_get(at).unwrap_or(0);
+            at = inc(at);
+            let mut edge = u64_at(in heads, w(callee));
+            loop {
+                if edge == 0 {
+                    break;
+                }
+                let index = wrapping_sub(edge, 1);
+                let caller = callers.try_get(index).unwrap_or(0);
+                edge = u64_at(in next, index);
+                if self.heap_movers.try_get(w(caller)).unwrap_or(1) == 0 {
+                    let marked = self.heap_movers.try_set(w(caller), 1);
+                    pending.push(caller);
+                }
+            }
+        }
     }
 
     // Whether `callee` is a heap intrinsic that moves the heap pointer.
