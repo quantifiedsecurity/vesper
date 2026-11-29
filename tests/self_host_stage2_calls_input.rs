@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 108;
+const MIN_SAME_FUNCTIONS: usize = 109;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -104,8 +104,9 @@ const MIN_SAME_FUNCTIONS: usize = 108;
 /// handler literal joins, `let` pattern spans compared within the body,
 /// ebpf once or-pattern arms kept their callees, tuple arm joins, hex SWAR masks,
 /// string constants read as text, literals typed by their context, and
-/// element writes typed as Rust types them, push_char and wide reads).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21959;
+/// element writes typed as Rust types them, push_char and wide reads, and
+/// loops typed by their break values).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21961;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -571,8 +572,17 @@ pub fn ends(at_end: bool, named: bool, s: Span, dots: u64) -> u64 {
         (widen_u64(s.start), s.h)
     };
     wrapping_add(end, widen_u64(h))
+}
+pub fn first(c: bool, byte: u8) -> u8 {
+    let v = loop {
+        if c {
+            break 0;
+        }
+        break byte;
+    };
+    v
 }",
-        &["top", "bounds", "kinds", "ends"],
+        &["top", "bounds", "kinds", "ends", "first"],
     ),
 ];
 
