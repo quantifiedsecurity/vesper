@@ -83,6 +83,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
@@ -281,6 +282,12 @@ impl Module {
     }
 }
 
+thread_local! {
+    // Cranelift clears the context on successful finalization. Keep one per
+    // thread so sequential builders reuse its allocations.
+    static BUILDER_CONTEXT: Cell<Option<Box<FunctionBuilderContext>>> = const { Cell::new(None) };
+}
+
 /// A function under construction. `fb` borrows `func` and `fctx`, which are
 /// boxed so they never move while it lives.
 pub struct Builder {
@@ -355,7 +362,12 @@ impl Builder {
             UserFuncName::default(),
             sig,
         ))));
-        let fctx = NonNull::from(Box::leak(Box::new(FunctionBuilderContext::new())));
+        let context = BUILDER_CONTEXT
+            .try_with(Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let fctx = NonNull::from(Box::leak(context));
         // SAFETY: both boxes live until Drop/finish, which drop `fb` first;
         // nothing else touches them while `fb` borrows them.
         let fb = unsafe { FunctionBuilder::new(&mut *func.as_ptr(), &mut *fctx.as_ptr()) };
@@ -408,6 +420,12 @@ impl Builder {
         let fb = self.fb.take().ok_or("builder already finished")?;
         catch_unwind(AssertUnwindSafe(|| fb.finalize())).map_err(panic_message)?;
         self.finalized = true;
+        if let Some(c) = self.fctx.take() {
+            // SAFETY: the successfully finalized builder released its borrow
+            // and cleared the context. The handle no longer owns this box.
+            let context = unsafe { Box::from_raw(c.as_ptr()) };
+            let _ = BUILDER_CONTEXT.try_with(|slot| slot.set(Some(context)));
+        }
         if let (Some(calls), Some(f)) = (self.trace.take(), self.func) {
             // SAFETY: `fb` is gone, so nothing else borrows the function.
             trace::finished(calls, unsafe { f.as_ref() }.display().to_string());
@@ -424,6 +442,41 @@ impl Builder {
     }
     fn live(&self) -> bool {
         self.fb.is_some() || self.lent.is_some()
+    }
+}
+
+#[cfg(test)]
+mod builder_context_tests {
+    use super::*;
+    use cranelift_codegen::isa::CallConv;
+
+    #[test]
+    fn only_finalized_contexts_are_reused() {
+        let sig = Signature::new(CallConv::SystemV);
+        let mut first = Builder::new(sig.clone());
+        let context = first.fctx.unwrap();
+        let mut abandoned = Builder::new(sig.clone());
+        assert_ne!(abandoned.fctx, Some(context));
+        abandoned.fb().declare_var(ir::types::I64);
+        drop(abandoned);
+        assert!(BUILDER_CONTEXT.with(Cell::take).is_none());
+
+        let fb = first.fb();
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.ins().return_(&[]);
+        fb.seal_all_blocks();
+        first.finalize().unwrap();
+        assert!(first.fctx.is_none());
+
+        let mut reused = Builder::new(sig);
+        assert_eq!(reused.fctx, Some(context));
+        let fb = reused.fb();
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.ins().return_(&[]);
+        fb.seal_all_blocks();
+        reused.finalize().unwrap();
     }
 }
 
