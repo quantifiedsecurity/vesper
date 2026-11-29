@@ -203,9 +203,6 @@ impl ResourceTraceConfig {
         self.best_effort = best_effort;
         self
     }
-    pub fn is_best_effort(&self) -> bool {
-        self.best_effort
-    }
     pub(crate) fn validate_world(&self, world: &World) -> Result<(), ResourceTraceError> {
         for name in self.selected.iter() {
             validate_declaration(world, name)?;
