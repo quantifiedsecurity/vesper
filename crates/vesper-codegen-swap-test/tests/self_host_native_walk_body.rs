@@ -6435,7 +6435,9 @@ const MIN_FAILING_SRET_EMITTED: u64 = 8;
 /// Calls whose struct or sequence result owns a sequence (#2909), as
 /// semver's `compare`, aura's `audit_tree` and the hybrid modules'
 /// `*_input_new` hand on their helpers' results: written through the
-/// caller's own result pointer, a field of it, or zeroed fresh storage.
+/// caller's own result pointer, a field of it, or zeroed fresh storage. A
+/// local bound to such a result (`class_of`, `classify`) needs its fields
+/// dropped, so those functions stay with the walk.
 const OWNED_RESULT_CALLS: &str = "
 struct Q {
     class: u64,
@@ -6465,14 +6467,26 @@ fn bytes_of(in input: Slice[u8]) -> ChunkSeq[u8] {
 fn interface_file(in input: Slice[u8]) -> ChunkSeq[u8] {
     bytes_of(in input)
 }
+fn q_class(in q: Q) -> u64 {
+    wrapping_add(q.class, q.issues.len())
+}
+fn class_of(class: u64) -> u64 {
+    let q = q_new(class);
+    q.class
+}
+fn classify(class: u64) -> u64 {
+    let q = q_new(class);
+    q_class(in q)
+}
 fn main() -> i64 {
     let q = compare(2);
+    let c = wrapping_add(classify(4), class_of(5));
     let i = input_new();
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.push(5);
     text.push(6);
     let f = interface_file(in text.as_slice());
-    wrapping_i64(wrapping_add(wrapping_add(q.class, i.tag), wrapping_add(i.q.class, f.len())))
+    wrapping_i64(wrapping_add(wrapping_add(q.class, i.tag), wrapping_add(i.q.class, wrapping_add(f.len(), c))))
 }
 ";
 
@@ -6507,7 +6521,7 @@ fn vesper_owned_result_calls_match() {
 
 /// `OWNED_RESULT_CALLS`' functions emitted from Vesper, both settings,
 /// both comparisons of a JIT-running host.
-const MIN_OWNED_RESULT_EMITTED: u64 = 13;
+const MIN_OWNED_RESULT_EMITTED: u64 = 17;
 
 /// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
 /// parameter, as forge's `delimiters` clears its stack, and of a local.
