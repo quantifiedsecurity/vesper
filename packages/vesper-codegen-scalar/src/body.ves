@@ -54,10 +54,11 @@ use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_FAILS, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN,
-    TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK,
-    SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT,
-    SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
+    DROP_SINK_PARAM, DROP_FAILS, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS,
+    DROP_ARM_PATTERN, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of,
+    SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE,
+    SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT,
+    seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
@@ -4582,14 +4583,27 @@ impl Gen {
     }
 
     // The sequence drop slots of `f` (`fip::seq_drop_plan`, #2653): its
-    // `ChunkSeq` locals that are not parameters, by name. False when the
-    // plan leaves them to the walk: a sequence parameter it owns (`sink`),
-    // or a use the plan refuses or this body plan does not carry yet (a
-    // slot written whole, bound from a borrow, destructured or by a match
+    // `ChunkSeq` locals and `sink` sequence parameters, by name. False when
+    // the walk handles a sink parameter whose aggregate fields need drops,
+    // or a use the body plan does not carry yet (a slot written whole,
+    // bound from a borrow, destructured or by a match
     // arm, a closure or handler, a raise or fallible call, which frees the
     // slots on its failure exit, or an early `Exit`), or a sequence whose
     // elements own memory.
     fn body_drop_slots(inout self, f: FnRow, in h: Header, inout slots: ChunkSeq[u64]) -> bool {
+        for k in 0..h.pty.len() {
+            if u64_at(in h.ppass, k) == PASS_SINK {
+                let t = n32(u64_at(in h.pty, k));
+                // Sequence slots free their handles. Aggregate parameters
+                // need the walk's recursive field drops (SeqDrop::Owned).
+                if !self.body_seq_type(t)
+                    && !self.body_string_type(t)
+                    && type_needs_drop(inout self.ctx, t)
+                {
+                    return self.drop_refused(DROP_SINK_PARAM);
+                }
+            }
+        }
         for k in 0..h.lname.len() {
             let name = u64_at(in h.lname, k);
             let t = n32(u64_at(in h.lty, k));
