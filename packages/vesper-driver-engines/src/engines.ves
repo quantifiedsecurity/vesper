@@ -1,0 +1,166 @@
+// @vesper/driver-engines on native targets (#1996): each command engine
+// `vesper` still runs in the Rust compiler, as one call. A call runs the
+// engine (which prints its own output) and returns its error text, empty
+// when it succeeded; the caller reports it as `vesper: <error>`.
+//
+// This module is the commands' host seam (#2919): @vesper/cli's Stage 2
+// build replaces it (stage2-override/@vesper/driver-engines/engines.ves)
+// with a module of the same public items in Vesper; keep the two in step.
+
+// Which engine's error `take_error` copies out.
+copy enum Engine {
+    Forge,
+    Ebpf,
+    Test,
+    Doc,
+    Lint,
+    Verify
+}
+
+// `vesper forge <check|expand|lean>` after argument parsing
+// (`src/forge_commands.rs`): `action` 0 check, 1 expand, 2 lean.
+pub fn forge_run(
+    action: u32,
+    in input: Slice[u8],
+    in package: Slice[u8],
+    has_policy: bool,
+    in policy: Slice[u8],
+    has_provenance: bool,
+    in provenance: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let n = HybridCommands::hc_forge_run(
+        action,
+        in input,
+        in package,
+        has_policy,
+        in policy,
+        has_provenance,
+        in provenance
+    );
+    take_error(Engine::Forge, n)
+}
+
+// `vesper ebpf check --load`'s kernel load of the program at `path`, once
+// @vesper/ebpf-check accepted it and @vesper/ebpf-load declined it (it
+// needs program or module BTF, #2833; `ebpf_kernel_load` in
+// `src/ebpf_commands.rs`): it prints the `kernel: ...` line.
+pub fn ebpf_load(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let n = HybridCommands::hc_ebpf_load(in path);
+    take_error(Engine::Ebpf, n)
+}
+
+// `vesper test` with its arguments, each ended by a NUL byte
+// (`src/doctest_commands.rs`).
+pub fn test_run(in packed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let n = HybridCommands::hc_test_run(in packed);
+    take_error(Engine::Test, n)
+}
+
+// `vesper doc` with its arguments, each ended by a NUL byte
+// (`src/doc_commands.rs`).
+pub fn doc_run(in packed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let n = HybridCommands::hc_doc_run(in packed);
+    take_error(Engine::Doc, n)
+}
+
+// `vesper lint` after argument parsing (`src/lint_commands.rs`).
+pub fn lint_run(
+    has_path: bool,
+    in path: Slice[u8],
+    fix: bool,
+    semver_safe: bool,
+    json: bool,
+    has_config: bool,
+    in config: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let n = HybridCommands::hc_lint_run(
+        has_path,
+        in path,
+        fix,
+        semver_safe,
+        json,
+        has_config,
+        in config
+    );
+    take_error(Engine::Lint, n)
+}
+
+// `vesper verify SOURCE --extract` with its arguments, each ended by a NUL
+// byte (`src/verify_commands.rs`).
+pub fn verify_run(in packed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let n = HybridCommands::hc_verify_run(in packed);
+    take_error(Engine::Verify, n)
+}
+
+// The LSP loop's engine seam (@vesper/lsp-server, #1828 part 15): see
+// the `hc_lsp_engine_*` functions of commands-linux.vsys.
+pub fn lsp_engine_start() -> u64 eff [Ffi[HybridCommands]] {
+    HybridCommands::hc_lsp_engine_start()
+}
+
+pub fn lsp_engine_frame(in body: Slice[u8]) -> u64 eff [Ffi[HybridCommands]] {
+    HybridCommands::hc_lsp_engine_frame(in body)
+}
+
+pub fn lsp_engine_tick() -> u64 eff [Ffi[HybridCommands]] {
+    HybridCommands::hc_lsp_engine_tick()
+}
+
+pub fn lsp_engine_take(inout buf: Slice[u8]) -> u64 eff [Ffi[HybridCommands]] {
+    HybridCommands::hc_lsp_engine_take(inout buf)
+}
+
+pub fn lsp_engine_exit() -> u64 eff [Ffi[HybridCommands]] {
+    HybridCommands::hc_lsp_engine_exit()
+}
+
+// The last error's text, copied out (a second copy when it grew).
+pub fn lsp_engine_error_text() -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = HybridCommands::hc_lsp_engine_error(inout err.as_slice_mut());
+    if n == 0 {
+        return err;
+    }
+    err.resize(n, 0);
+    let actual = HybridCommands::hc_lsp_engine_error(inout err.as_slice_mut());
+    if actual > err.len() {
+        err.resize(actual, 0);
+        let _got = HybridCommands::hc_lsp_engine_error(inout err.as_slice_mut());
+    } else {
+        err.truncate(actual);
+    }
+    err
+}
+
+pub fn lsp_engine_deadline() -> i64 eff [Ffi[HybridCommands]] {
+    HybridCommands::hc_lsp_engine_deadline()
+}
+
+// The error an engine call stored, `n` bytes long (none when `n` is 0),
+// copied out with the copy-out protocol: a second copy when the text grew.
+fn take_error(engine: Engine, n: u64) -> ChunkSeq[u8] eff [Ffi[HybridCommands]] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if n == 0 {
+        return err;
+    }
+    err.resize(n, 0);
+    let actual = copy_error(engine, inout err);
+    if actual > err.len() {
+        err.resize(actual, 0);
+        let _got = copy_error(engine, inout err);
+    } else {
+        err.truncate(actual);
+    }
+    err
+}
+
+fn copy_error(engine: Engine, inout err: ChunkSeq[u8]) -> u64 eff [Ffi[HybridCommands]] {
+    match engine {
+        Engine::Forge => HybridCommands::hc_forge_err(inout err.as_slice_mut()),
+        Engine::Ebpf => HybridCommands::hc_ebpf_err(inout err.as_slice_mut()),
+        Engine::Test => HybridCommands::hc_test_err(inout err.as_slice_mut()),
+        Engine::Doc => HybridCommands::hc_doc_err(inout err.as_slice_mut()),
+        Engine::Lint => HybridCommands::hc_lint_err(inout err.as_slice_mut()),
+        Engine::Verify => HybridCommands::hc_verify_err(inout err.as_slice_mut()),
+    }
+}
