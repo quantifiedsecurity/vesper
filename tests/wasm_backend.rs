@@ -523,6 +523,50 @@ fn deep_non_tail_recursion_traps_instead_of_corrupting() {
 // ---- effects ---------------------------------------------------------------
 
 #[test]
+fn call_polls_require_a_reachable_aborting_handler() {
+    use wasm_encoder::{BlockType, Encode, Instruction};
+
+    // The heap global is declared first, followed by the abort frame.
+    const ABORT_GLOBAL: u32 = 1;
+    let mut poll = Vec::new();
+    for inst in [
+        Instruction::GlobalGet(ABORT_GLOBAL),
+        Instruction::I64Const(0),
+        Instruction::I64Ne,
+        Instruction::If(BlockType::Empty),
+        Instruction::I64Const(0),
+        Instruction::Return,
+        Instruction::End,
+    ] {
+        inst.encode(&mut poll);
+    }
+    let pure = "fn next(x: i64) -> i64 { wrapping_add(x, 1) }
+                fn main() -> i64 { wrapping_add(next(20), next(20)) }";
+    let aborting = "effect Stop { fn stop() -> Never; }
+                    fn stop() -> i64 eff [Stop] { Stop::stop(); 0 }
+                    fn main() -> i64 {
+                        handle Stop in { wrapping_add(stop(), 99) }
+                        with { return x => x, stop(k) => 42, }
+                    }";
+    for (source, expects_poll) in [(pure, false), (aborting, true)] {
+        let w = world(source);
+        let artifact = compile(
+            &w,
+            &WasmOptions {
+                optimize: false,
+                ..WasmOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            artifact.core.windows(poll.len()).any(|w| w == poll),
+            expects_poll
+        );
+        assert_eq!(run(&w, &artifact).unwrap(), "42");
+    }
+}
+
+#[test]
 fn tail_resumptive_and_aborting_handlers_are_portable() {
     let sources = [
         "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { wrapping_add(Ask::ask(), Ask::ask()) } with { return x => x, ask(k) => k(21), } }",
