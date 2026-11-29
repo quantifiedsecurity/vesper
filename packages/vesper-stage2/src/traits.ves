@@ -24,8 +24,8 @@
 //
 // Named models and `use model` scopes select instance evidence
 // (`Mono::evidence`), and boxed `dyn` calls go through vtable stubs.
-// Coherence and associated types are not part of it yet; the Rust
-// frontend has accepted every package Stage 2 lowers here.
+// Concrete associated-type bindings participate in signature and local
+// annotation lowering. Coherence is checked by the Rust frontend.
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute, vars_new};
@@ -47,6 +47,11 @@ const DOLLAR: u8 = 36;
 const BOX_TYPE: Str = "Box";
 const DYN_TYPE: Str = "dyn";
 const VTABLE_STUB: Str = "vtable$";
+const PROJECTION: Str = "$projection";
+const ANY_TRAIT: Str = "$any";
+const PROJECTION_ARITY: u32 = 3;
+const PROJECTION_DEPTH: u64 = 64;
+const PROJECTION_WORK: u64 = 4096;
 
 // A trait: its method names are `methods[m0..m0+mn]`, their stubs
 // `stubs[m0..m0+mn]`.
@@ -82,6 +87,17 @@ pub copy struct ModelUseRow {
     s1: u64,
 }
 
+pub copy struct AssociatedBinding {
+    conf: u64,
+    name: u32,
+    ty: u32,
+}
+
+pub copy struct AssociatedDecl {
+    trait_name: u32,
+    name: u32,
+}
+
 // One trait bound `param: trait_name` of function `owner`.
 pub copy struct BoundRow {
     owner: u32,
@@ -104,6 +120,8 @@ pub struct TraitInfo {
     // By function symbol: 1 for a stub.
     is_stub: ChunkSeq[u32],
     muses: ChunkSeq[ModelUseRow],
+    associated: ChunkSeq[AssociatedBinding],
+    assoc_decls: ChunkSeq[AssociatedDecl],
 }
 
 pub fn trait_info_new(active: bool) -> TraitInfo {
@@ -119,7 +137,9 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         bounds: ChunkSeq::new[BoundRow](),
         bounded: ChunkSeq::new[u32](),
         is_stub: ChunkSeq::new[u32](),
-        muses: ChunkSeq::new[ModelUseRow]()
+        muses: ChunkSeq::new[ModelUseRow](),
+        associated: ChunkSeq::new[AssociatedBinding](),
+        assoc_decls: ChunkSeq::new[AssociatedDecl]()
     }
 }
 
@@ -388,6 +408,160 @@ pub fn select_conf(
         }
     }
     NONE64
+}
+
+fn concrete_projection(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    owner: u32,
+    trait_ty: u32,
+    assoc_ty: u32,
+    span: u64
+) -> u32 {
+    let requested = types.name(trait_ty);
+    let assoc = types.name(assoc_ty);
+    if types.arity(trait_ty) != 0 {
+        return NONE32;
+    }
+    let any = names.spells(requested, in ANY_TRAIT.as_bytes());
+    let mut trait_name = NONE32;
+    for i in 0..tr.assoc_decls.len() {
+        match tr.assoc_decls.try_get(i) {
+            Option::Some(decl) => {
+                if decl.name == assoc && (any || decl.trait_name == requested) {
+                    if trait_name != NONE32 && trait_name != decl.trait_name {
+                        return NONE32;
+                    }
+                    trait_name = decl.trait_name;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if trait_name == NONE32 {
+        return NONE32;
+    }
+    let selected = select_conf(in tr, inout types, trait_name, NONE32, owner, span);
+    let mut result = NONE32;
+    for i in 0..tr.associated.len() {
+        match tr.associated.try_get(i) {
+            Option::Some(binding) => {
+                if binding.conf == selected && binding.name == assoc {
+                    if result != NONE32 {
+                        return NONE32;
+                    }
+                    result = binding.ty;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    result
+}
+
+pub fn normalize_associated(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    ty: u32,
+    span: u64
+) -> u32 {
+    if tr.associated.len() == 0 {
+        return ty;
+    }
+    let mut budget = PROJECTION_WORK;
+    normalize_associated_type(in tr, in names, inout types, ty, span, 0, inout budget)
+}
+
+fn normalize_associated_type(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    ty: u32,
+    span: u64,
+    depth: u64,
+    inout budget: u64
+) -> u32 {
+    if budget == 0 || depth == PROJECTION_DEPTH {
+        return ty;
+    }
+    budget = wrapping_sub(budget, 1);
+    let node = types.node(ty);
+    let next = wrapping_add(depth, 1);
+    if node.kind == TyKind::Named
+        && node.n == PROJECTION_ARITY
+        && names.spells(node.name, in PROJECTION.as_bytes())
+    {
+        let raw_owner = types.arg(ty, 0);
+        let trait_ty = types.arg(ty, 1);
+        let assoc_ty = types.arg(ty, 2);
+        let owner = normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            raw_owner,
+            span,
+            next,
+            inout budget
+        );
+        let resolved = concrete_projection(
+            in tr,
+            in names,
+            inout types,
+            owner,
+            trait_ty,
+            assoc_ty,
+            span
+        );
+        if resolved == NONE32 || resolved == ty {
+            return ty;
+        }
+        return normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            resolved,
+            span,
+            next,
+            inout budget
+        );
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
+        return ty;
+    }
+    if node.n == 0 && node.kind != TyKind::Fn {
+        return ty;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let arg = types.arg(ty, i);
+        let normalized = normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            arg,
+            span,
+            next,
+            inout budget
+        );
+        args.push(normalized);
+        changed = changed || arg != normalized;
+        if node.kind == TyKind::Fn {
+            passes.push(types.param_pass(ty, i));
+        }
+    }
+    let result = if node.kind == TyKind::Fn {
+        normalize_associated_type(in tr, in names, inout types, node.r, span, next, inout budget)
+    } else {
+        node.r
+    };
+    if !changed && result == node.r {
+        return ty;
+    }
+    types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
 }
 
 // `key_segment`: the injective encoding of a type in generated names.

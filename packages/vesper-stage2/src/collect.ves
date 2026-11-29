@@ -3,9 +3,10 @@
 // (`Names`, `Types`, `World`) and Stage 2 function signatures.
 
 use @vesper/ast::{
-    AdtNode, Ast, BoundNode, ConfNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode,
-    GenericNode, ImplNode, ItemNode, ModelUseNode, ParamNode, TraitNode, TraitRefNode,
-    TypeNode as AstTypeNode, VariantNode, WhereNode, list_at, list_len, none as ast_none
+    AdtNode, AssocBindNode, AssocDeclNode, Ast, BoundNode, ConfNode, EffectDeclNode, EffectNode,
+    EffectsNode, FieldNode, FnNode, GenericNode, ImplNode, ItemNode, ModelUseNode, ParamNode,
+    TraitNode, TraitRefNode, TypeNode as AstTypeNode, VariantNode, WhereNode, list_at, list_len,
+    none as ast_none
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::names::{Names, names_new};
@@ -56,9 +57,10 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
 use self::traits::{
-    BoundRow, ConfRow, ModelUseRow, MonoPlan, TraitInfo, TraitRow, generated_name, inst_at,
-    inst_vars, is_dropped, key_segment, mark_bounded, mark_stub, mono_plan_new, stub_name, stub_of,
-    thunk_at, trait_index, trait_info_new, vtable_stub_name
+    AssociatedBinding, AssociatedDecl, BoundRow, ConfRow, ModelUseRow, MonoPlan, TraitInfo,
+    TraitRow, generated_name, inst_at, inst_vars, is_dropped, key_segment, mark_bounded, mark_stub,
+    mono_plan_new, normalize_associated, stub_name, stub_of, thunk_at, trait_index, trait_info_new,
+    vtable_stub_name
 };
 
 pub copy struct FnInfo {
@@ -1186,6 +1188,7 @@ fn collect_program_with(
         );
         add_instances(in plan, inout types, inout params, inout fns);
     }
+    normalize_function_types(in tr, in names, inout types, inout fns, inout params);
     let opt_sym = names.intern(in "Option".as_bytes());
     let has_opt = match world.by_name.try_get(w(opt_sym)) {
         Option::Some(v) => v != 0,
@@ -1793,6 +1796,56 @@ fn collect_program_with(
     }
 }
 
+fn normalize_function_types(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    inout fns: ChunkSeq[FnInfo],
+    inout params: ChunkSeq[ParamInfo]
+) {
+    if tr.associated.len() == 0 {
+        return;
+    }
+    for fi in 0..fns.len() {
+        let mut f = match fns.try_get(fi) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let offset = wrapping_shl_u64(w(f.mod_idx), 32);
+        let result = normalize_associated(
+            in tr,
+            in names,
+            inout types,
+            f.result,
+            offset | w(f.start)
+        );
+        if result != f.result {
+            f.result = result;
+            let _ = fns.try_set(fi, f);
+        }
+        for pi in 0..w(f.pn) {
+            let index = wrapping_add(w(f.pa), pi);
+            match params.try_get(index) {
+                Option::Some(p) => {
+                    let ty = normalize_associated(
+                        in tr,
+                        in names,
+                        inout types,
+                        p.ty,
+                        offset | w(p.start)
+                    );
+                    if ty != p.ty {
+                        let mut normalized = p;
+                        normalized.ty = ty;
+                        let _ = params.try_set(index, normalized);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+}
+
 // A trait (`Item::Trait`): its methods, and for each a bodiless stub
 // `bound$Trait$method` generic over `Self` (`Elaborator::stubs`).
 fn collect_trait(
@@ -1813,6 +1866,16 @@ fn collect_trait(
         Option::None => return,
     };
     let tname = translate_sym(in ast, t.name, inout names, inout cache, inout tmp);
+    for ai in 0..list_len(in ast, t.assoc) {
+        let assoc_id = list_at(in ast, t.assoc, ai);
+        match ast.assoc_decls.get(idx_from_raw[AssocDeclNode](assoc_id)) {
+            Option::Some(assoc) => {
+                let name = translate_sym(in ast, assoc.name, inout names, inout cache, inout tmp);
+                tr.assoc_decls.push(AssociatedDecl { trait_name: tname, name: name });
+            },
+            Option::None => {},
+        }
+    }
     let self_name = names.intern(in "Self".as_bytes());
     let self_ty = types.named0(self_name);
     let m0 = n32(tr.methods.len());
@@ -1993,6 +2056,37 @@ fn collect_conformance(
                 trait_name: translate_sym(in ast, wref.name, inout names, inout cache, inout tmp)
             });
             mark_bounded(inout tr, gname);
+        }
+    }
+    let conf = tr.confs.len();
+    if gn == 0 && list_len(in ast, tref.args) == 0 {
+        for ai in 0..list_len(in ast, c.assoc) {
+            let binding_id = list_at(in ast, c.assoc, ai);
+            match ast.assoc_binds.get(idx_from_raw[AssocBindNode](binding_id)) {
+                Option::Some(binding) => {
+                    let name = translate_sym(
+                        in ast,
+                        binding.name,
+                        inout names,
+                        inout cache,
+                        inout tmp
+                    );
+                    let ty = lower_ty(
+                        in ast,
+                        binding.ty,
+                        inout names,
+                        inout types,
+                        inout cache,
+                        inout tmp
+                    );
+                    tr.associated.push(AssociatedBinding {
+                        conf: conf,
+                        name: name,
+                        ty: sub_self_ty(inout types, self_name, self_ty, ty)
+                    });
+                },
+                Option::None => {},
+            }
         }
     }
     tr.confs.push(ConfRow {

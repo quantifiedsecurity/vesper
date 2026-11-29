@@ -189,6 +189,33 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_wasm_uses_the_projected_integer_width() {
+    with_large_stack(|| {
+        let dir = fresh("wasm-associated-type-width");
+        let compiler = stage_a(&dir);
+        let source = r#"
+copy struct Point { n: u8 }
+trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
+impl Score for Point { type Out = u8; fn score(in self) -> u8 { self.n } }
+model Wide: Score for Point { type Out = u64; fn score(in self) -> u64 { self.n :> u64 } }
+fn answer() -> [Point as Score]::Out { 255 +% 3 }
+fn main() -> u64 {
+    let narrow: Point::Out = answer();
+    let wide = with model Wide {
+        let v: [Point as Score]::Out = 255 +% 3;
+        v
+    };
+    if wide == 258 { (narrow :> u64) +% 40u64 } else { wide }
+}"#;
+        let component = build(&compiler, &dir, "associated-type-width", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
