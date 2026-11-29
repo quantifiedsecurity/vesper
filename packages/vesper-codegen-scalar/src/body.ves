@@ -51,15 +51,16 @@ use super::{
 };
 use super::blocks::{layout};
 use super::refusals::{
-    WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
-    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TEMPORARIES,
-    WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS, DROP_FAILS, DROP_INST, DROP_WRITE,
-    DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN, TEMP_NO_VALUE, TEMP_AT_ENTRY,
-    TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
-    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
-    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
+    WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
+    WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
+    WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
+    DROP_FAILS, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN,
+    TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK,
+    SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT,
+    SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
+use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
 
 // The plan's lane codes (`native::scalar` of a value's type).
@@ -214,6 +215,11 @@ const SEQ_AS_SLICE: u64 = 33;
 // coerces to, then for `set` the raise of `IndexOutOfBounds`.
 const SEQ_TRY_SET: u64 = 34;
 const SEQ_SET: u64 = 35;
+// A slice's `try_set` and checked `set` (#2829): as `SEQ_TRY_SET` and
+// `SEQ_SET`, through the view's handle, start and length
+// (`seq_view`).
+const SEQ_SLICE_TRY_SET: u64 = 58;
+const SEQ_SLICE_SET: u64 = 59;
 // A `ChunkSeq`'s `push` (`seq_reserve_then` with the grown handle
 // written back to the receiver's local): the element's stride and kind,
 // then the receiver's local.
@@ -265,6 +271,10 @@ const SEQ_WIDE: u64 = 46;
 // #2653): the form, whether the receiver is a `ChunkSeq`, whether
 // `find_either`, then the `Option` words of its index.
 const SEQ_FIND: u64 = 47;
+// `ChunkSeq::clear` of one-word elements (no drops): the length set to
+// 0 when it was not.
+const SEQ_CLEAR: u64 = 48;
+const CLEAR_LABEL: Str = "Clear";
 const FIND_BYTE_LABEL: Str = "FindByte";
 const FIND_EITHER_LABEL: Str = "FindEither";
 const FIND_BYTE_OPERANDS: u64 = 2;
@@ -322,6 +332,9 @@ const CK_SUB: u64 = 2;
 const CK_MUL: u64 = 3;
 const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
+// The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
+// range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
+const SHIFT_CHECKED: u64 = 1;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
@@ -521,17 +534,21 @@ const WBIN_UGE: u64 = 16;
 const WBIN_SHL: u64 = 17;
 const WBIN_USHR: u64 = 18;
 const WBIN_SSHR: u64 = 19;
+const WBIN_UDIV: u64 = 20;
+const WBIN_SDIV: u64 = 21;
+const WBIN_UREM: u64 = 22;
+const WBIN_SREM: u64 = 23;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
 // A call's operands (place-ir `operands`): the callee, the argument count,
 // then each argument's pass, value, place root and place path.
-const CALL_ARGS: u64 = 2;
-const CALL_ARG_WORDS: u64 = 4;
-const CALL_ARG_ROOT_OFFSET: u64 = 2;
+pub const CALL_ARGS: u64 = 2;
+pub const CALL_ARG_WORDS: u64 = 4;
+pub const CALL_ARG_ROOT_OFFSET: u64 = 2;
 const CALL_ARG_PATH_OFFSET: u64 = 3;
 pub const PASS_IN: u64 = 0;
-const PASS_INOUT: u64 = 1;
+pub const PASS_INOUT: u64 = 1;
 pub const PASS_SINK: u64 = 2;
 // How deep `body_pattern_end` reads nested patterns.
 const MAX_PATTERN_DEPTH: u64 = 512;
@@ -563,7 +580,7 @@ const MAX_ENUM_WORDS: u64 = 4;
 const TERM_RETURN_WORDS: u64 = 33;
 
 // `Codegen::data_into`'s word step, and its smallest storage.
-const WORD_BYTES: u64 = 8;
+pub const WORD_BYTES: u64 = 8;
 pub const STORE_AGGREGATE: u64 = 65536;
 
 // `Op::Data`'s operands: a header of name and count, then one
@@ -1643,6 +1660,22 @@ impl Gen {
                 WBIN_ISUB
             } else if op == ops_s.wrapping_mul || (op == ops_s.star && !overflow) {
                 WBIN_IMUL
+            } else if (op == ops_s.slash || op == ops_s.percent)
+                && !overflow
+                && !self.ctx.world.is_partial(i.s0, i.s1)
+                && self.wide_divisions == 0
+            {
+                // `Codegen::wide_divide`: a nonzero divisor and no
+                // `MIN / -1` to raise. The walk fuses a repeat of a
+                // division (`fuse_wide_divisions`), so a plan takes one.
+                self.wide_divisions = 1;
+                if op == ops_s.slash {
+                    if unsigned { WBIN_UDIV } else { WBIN_SDIV }
+                } else if unsigned {
+                    WBIN_UREM
+                } else {
+                    WBIN_SREM
+                }
             } else if op == ops_s.eq {
                 WBIN_EQ
             } else if op == ops_s.ne {
@@ -1813,7 +1846,7 @@ impl Gen {
         }
         if op == ops_s.shl || op == ops_s.shr {
             let ik = self.kind_of(d0);
-            if ik == 0 || kind_wide(ik) || self.ctx.world.may_overflow(i.s0, i.s1) {
+            if ik == 0 || kind_wide(ik) {
                 return false;
             }
             let sub_iex = if op == ops_s.shl {
@@ -1823,13 +1856,20 @@ impl Gen {
             } else {
                 IEX_SSHR
             };
+            // `Codegen::shift` raises `Fail[ArithOverflow]` for an amount
+            // the checker could not prove below the kind's width.
+            let checked = self.ctx.world.may_overflow(i.s0, i.s1);
             kind = INST_INT_EXTRA;
             extra.push(sub_iex);
-            extra.push(0);
-            extra.push(0);
+            extra.push(if checked { SHIFT_CHECKED } else { 0 });
+            extra.push(widen_u64(ik));
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
+            if checked {
+                let ops_s = self.ops;
+                return self.body_raise(in h, ops_s.arith_overflow, 0, inout extra);
+            }
             return true;
         }
         if op == ops_s.wrapping_add
@@ -2504,9 +2544,8 @@ impl Gen {
             return false;
         }
         let k = self.body_local(in h, u64_at(in parts, 0));
-        // A local the optimize path splits into word variables
-        // (`aggregates::split_locals`) never gets here: the walk keeps such
-        // a graph for itself (`body_hook`), so the root is in memory.
+        // A split local's field (`aggregates::split_locals`) is planned
+        // before this (`body_write_split`), so the root is in memory.
         if k == NONE64 || !self.body_operand(in h, add(i.a, 2), inout ops) {
             return false;
         }
@@ -2574,6 +2613,25 @@ impl Gen {
         if self.array_write_op(assign) != NONE64 {
             kind = INST_ARRAY_WRITE;
             return self.body_array_write(in h, i, inout ops, inout extra);
+        }
+        let mut parts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if self.body_place_parts(n32(place), inout parts) {
+            let root = self.body_local(in h, u64_at(in parts, 0));
+            if root != NONE64 && self.split_of(root) != NONE64 {
+                let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for s in 1..parts.len() {
+                    fields.push(u64_at(in parts, s));
+                }
+                return self.body_write_split(
+                    in h,
+                    i,
+                    root,
+                    in fields,
+                    inout ops,
+                    inout kind,
+                    inout extra
+                );
+            }
         }
         if self.body_has_dot(n32(place)) {
             return self.body_write_field(in h, i, inout ops, inout kind, inout extra);
@@ -3076,10 +3134,15 @@ impl Gen {
             let path = self.program.path(path_id);
             let nproj = self.program.op(add(i.a, 3));
             let k = self.body_local(in h, root);
-            if k == NONE64 || nproj != 0 {
+            let split = k != NONE64 && self.split_of(k) != NONE64;
+            if split {
+                // A split local's read (splits.ves, #2924).
+                if !self.body_read_split(in h, i, k, inout kind, inout extra) {
+                    return false;
+                }
+            } else if k == NONE64 || nproj != 0 {
                 return false;
-            }
-            if path.n == 0 {
+            } else if path.n == 0 {
                 let local_ty = self.body_local_type(in h, k);
                 if self.body_lane(local_ty) == LANE_PRODUCT {
                     let pass = self.program.op(add(i.a, 2));
@@ -3098,10 +3161,13 @@ impl Gen {
                         extra.push(0);
                     } else if pass == PASS_SINK {
                         // An array read only indexed right away (`read_in_place`)
-                        // is its place.
+                        // is its place, and so is a read a split local's
+                        // binding loads from (`split_sources`, #2924).
                         let f = self.program.function(self.fi);
                         let at = self.table_def(f, widen_u64(i.dest));
-                        if at != NONE64 && self.array_in_place(f, at) {
+                        if (at != NONE64 && self.array_in_place(f, at))
+                            || self.split_source(widen_u64(i.dest))
+                        {
                             kind = INST_READ;
                             extra.push(k);
                             extra.push(0);
@@ -3141,15 +3207,20 @@ impl Gen {
                 // #2751).
                 let place = res_lane == LANE_PRODUCT && self.array_field_place(i);
                 let field_pass = self.program.op(add(i.a, 2));
-                // A struct field lent `inout` to a direct call is its address
-                // too (#2829).
+                // A split local's binding loads a field read by value from
+                // its place (`split_sources`, #2924), and a struct field lent
+                // `inout` to a direct call is its address too (#2829).
                 let lent_field = res_lane == LANE_PRODUCT
                     && !place
                     && (field_pass == PASS_IN
+                        || (field_pass == PASS_SINK && self.split_source(widen_u64(i.dest)))
                         || (field_pass == PASS_INOUT && self.body_call_lends(widen_u64(i.dest))));
                 // A struct field read by value is copied out of its place
                 // (#2811, fnptrs `pick`).
-                let copied_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_SINK;
+                let copied_field = res_lane == LANE_PRODUCT
+                    && !place
+                    && field_pass == PASS_SINK
+                    && !lent_field;
                 if res_lane == 0
                     || (res_lane == LANE_PRODUCT && !place && !lent_field && !copied_field)
                     || post != 0
@@ -3172,8 +3243,8 @@ impl Gen {
                     kind = INST_PLACE;
                     extra.push(k);
                 } else if copied_field {
-                    // A split local's graph stays on the walk (see
-                    // `body_write_field`), so the field is in memory.
+                    // A split local's read is planned before this
+                    // (`body_read_split`), so the field is in memory.
                     let size = self.body_product_size(i.ty);
                     if size == 0 || size % WORD_BYTES != 0 {
                         return false;
@@ -3236,7 +3307,11 @@ impl Gen {
                 if k == NONE64 {
                     return false;
                 }
-                extra.push(k);
+                if self.split_of(k) != NONE64 {
+                    self.body_bind_split(k, self.program.op(i.a), inout kind, inout extra);
+                } else {
+                    extra.push(k);
+                }
             } else if pat == Pat::Tuple || pat == Pat::Constructor {
                 // A struct or tuple destructured (#2654).
                 kind = INST_BIND_FIELDS;
@@ -3409,14 +3484,10 @@ impl Gen {
                         }
                         extra.push(read);
                     }
-                    if kind == INST_FAIL_CALL
-                        && !self.body_reraise(in h, in callee_fails, inout extra)
-                    {
-                        return false;
-                    }
-                    // A struct or enum result (#2654): its size, which the
-                    // caller's storage for it takes (0 for a scalar result).
-                    if kind == INST_CALL {
+                    // A struct or enum result (#2654, of a `fail_only`
+                    // callee too, #2873): its size, which the caller's
+                    // storage for it takes (0 for a scalar result).
+                    if kind == INST_CALL || kind == INST_FAIL_CALL {
                         extra.push(
                             if self.body_lane(i.ty) == LANE_PRODUCT {
                                 self.body_product_size(i.ty)
@@ -3424,6 +3495,11 @@ impl Gen {
                                 0
                             }
                         );
+                    }
+                    if kind == INST_FAIL_CALL
+                        && !self.body_reraise(in h, in callee_fails, inout extra)
+                    {
+                        return false;
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
@@ -3475,11 +3551,14 @@ impl Gen {
                 && kind != INST_READ_FIELD
                 && kind != INST_READ_FIELD_COPY
                 && kind != INST_CALL
+                && kind != INST_FAIL_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
                 && kind != INST_INDEX
                 && kind != INST_PLACE
+                && kind != INST_SPLIT_READ
+                && kind != INST_SPLIT_COPY
             {
                 return false;
             }
@@ -3488,6 +3567,7 @@ impl Gen {
                 && kind != INST_BIND_FIELDS
                 && kind != INST_BIND_FUSED
                 && kind != INST_CALL
+                && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -3495,6 +3575,8 @@ impl Gen {
                 && kind != INST_INDEX
                 && kind != INST_ARRAY_WRITE
                 && kind != INST_PAIR
+                && kind != INST_SPLIT_LOAD
+                && kind != INST_ICONST
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
@@ -3756,14 +3838,27 @@ impl Gen {
             extra.push(SEQ_AS_SLICE);
             return true;
         }
-        if chunk && n == 3 && (label == ops_s.seq_try_set || label == ops_s.seq_set) {
+        let slice_store = slice && (label == ops_s.seq_try_set || label == ops_s.seq_slice_set);
+        if n == 3
+            && (slice_store || (chunk && (label == ops_s.seq_try_set || label == ops_s.seq_set)))
+        {
             let (stride, lane) = self.body_elem(receiver);
             if stride == 0 || lane != LANE_I64 {
                 return false;
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let try_set = label == ops_s.seq_try_set;
-            extra.push(if try_set { SEQ_TRY_SET } else { SEQ_SET });
+            extra.push(
+                if slice && try_set {
+                    SEQ_SLICE_TRY_SET
+                } else if slice {
+                    SEQ_SLICE_SET
+                } else if try_set {
+                    SEQ_TRY_SET
+                } else {
+                    SEQ_SET
+                }
+            );
             extra.push(stride);
             extra.push(self.body_kind(elem));
             if try_set {
@@ -3793,6 +3888,14 @@ impl Gen {
             extra.push(l);
             extra.push(steps.len());
             extra.extend(in steps.as_slice());
+            return true;
+        }
+        if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
+            let (stride, _) = self.body_elem(receiver);
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_CLEAR);
             return true;
         }
         if chunk && n == 3 && label == ops_s.seq_resize {
@@ -4032,15 +4135,21 @@ impl Gen {
     }
 
     // Whether value `v` is the receiver a string operation borrows
-    // `inout` (`reserve`, #2653): the local's storage itself.
+    // `inout` (`reserve`, #2653) or a slice's element store borrows
+    // (`try_set`, `set`, #2829): the local's storage itself.
     fn body_seq_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Seq
-                    || self.program.pool_row(self.program.op(i.a)).label != self.ops.seq_str_reserve
+                if i.op != Op::Seq {
+                    continue;
+                }
+                let label = self.program.pool_row(self.program.op(i.a)).label;
+                if label != self.ops.seq_str_reserve
+                    && label != self.ops.seq_try_set
+                    && label != self.ops.seq_slice_set
                 {
                     continue;
                 }
@@ -4535,10 +4644,14 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
+                // An early `return` frees every slot first (`exit_to`'s
+                // `seq_drop_exit`, #2909); one of a small enum's words
+                // stays with the walk, whose frees declare their
+                // signatures in another order.
                 if i.fallible != 0
                     || i.op == Op::Closure
                     || i.op == Op::Handle
-                    || i.op == Op::Exit
+                    || (i.op == Op::Exit && self.enums.returns(self.fi) != 0)
                 {
                     return self.drop_refused(DROP_INST);
                 }
@@ -5309,6 +5422,7 @@ impl Gen {
     ) -> bool {
         let fi = self.fi;
         self.body_fused_reads(in h, fi);
+        self.wide_divisions = 0;
         let l = layout(in self.program, f);
         let first = self.program.block(f.b0).i0;
         // The plan's record of each instruction, by its index in `f`.
@@ -5416,6 +5530,10 @@ impl Gen {
         if !self.body_temporaries(fi, in h) {
             return;
         }
+        if !self.body_splits(f, in h) {
+            self.why = why_of(WHY_SPLIT_LOCAL, 0);
+            return;
+        }
         // `ir_graph_at`'s locals, in name order: a parameter has its
         // variable; every other local gets a zeroed one. Each has its kind.
         let homed = self.body_homed(f);
@@ -5452,7 +5570,8 @@ impl Gen {
                     break;
                 }
             }
-            graph_words.push(entry);
+            let split = self.split_of(k);
+            graph_words.push(if split != NONE64 { LANE_SPLIT } else { entry });
             // The kind its stores coerce to, on the unoptimized path that
             // keeps every local in a stack slot; a local a handler names
             // keeps its slot on the optimize path too (#2657).
@@ -5462,6 +5581,16 @@ impl Gen {
                 0
             };
             graph_words.push(self.body_kind(t) | home | self.body_drop_bit(name));
+            // A split local's words (`split_declare`), each a variable of
+            // its lane.
+            if split != NONE64 {
+                let first = u64_at(in self.sp.first, split);
+                let count = u64_at(in self.sp.count, split);
+                graph_words.push(count);
+                for j in 0..count {
+                    graph_words.push(u64_at(in self.sp.lane, add(first, j)));
+                }
+            }
         }
         // Each value's register.
         graph_words.push(h.vty.len());
@@ -5523,6 +5652,11 @@ impl Gen {
                 0
             }
         );
+        // The values built in a field of a later constructor (#2924).
+        if !self.body_field_homes(f, in h, inout o) {
+            self.why = why_of(WHY_FIELD_HOME, 0);
+            return;
+        }
         o.extend(in graph_words.as_slice());
         o.extend(in block_words.as_slice());
         out.push(fi);
