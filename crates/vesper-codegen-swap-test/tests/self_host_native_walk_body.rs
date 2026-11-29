@@ -5471,6 +5471,136 @@ fn vesper_inout_lends_match() {
     });
 }
 
+/// Calls that lend `inout` places and return a struct, tuple or enum
+/// (#2962): a two-word struct and a tuple the callee returns in registers
+/// (`WORDS_CALL`), a four-word struct and an enum written through the
+/// result pointer (`SRET_CALL`), one beside a scalar local lent `inout`,
+/// and a call whose result is the caller's own result (`home_pair`).
+/// A `ChunkSeq` local or parameter lent `inout` (`grow_on`, `grow_local`)
+/// is lent its handle word's address, as a scalar local is.
+const INOUT_RESULTS: &str = "
+copy struct Pair {
+    a: u64,
+    b: u64
+}
+copy struct Quad {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64
+}
+copy enum Pick {
+    At {
+        x: u64,
+        y: u64,
+        z: u64
+    },
+    Miss(u64)
+}
+copy struct Counter {
+    n: u64,
+    total: u64
+}
+fn take_pair(inout c: Counter, k: u64) -> Pair {
+    c.n = wrapping_add(c.n, 1);
+    Pair { a: c.n, b: k }
+}
+fn take_quad(inout c: Counter, k: u64) -> Quad {
+    c.total = wrapping_add(c.total, k);
+    Quad { a: c.n, b: k, c: c.total, d: 7 }
+}
+fn take_tuple(inout c: Counter, k: u64) -> (u64, u64) {
+    c.n = wrapping_mul(c.n, 3);
+    (c.n, k)
+}
+fn pick(inout c: Counter, k: u64) -> Pick {
+    c.n = wrapping_add(c.n, k);
+    if k > c.total {
+        Pick::Miss(k)
+    } else {
+        Pick::At { x: c.n, y: k, z: c.total }
+    }
+}
+fn bump_pair(inout x: u64, by: u64) -> Pair {
+    x = wrapping_add(x, by);
+    Pair { a: x, b: by }
+}
+fn home_pair(inout c: Counter, k: u64) -> Pair {
+    take_pair(inout c, k)
+}
+fn home_quad(inout c: Counter, k: u64) -> Quad {
+    take_quad(inout c, k)
+}
+fn use_all(n: u64) -> u64 {
+    let mut c = Counter { n: n, total: 1 };
+    let p = take_pair(inout c, n);
+    let q = take_quad(inout c, 5);
+    let (i, j) = take_tuple(inout c, 2);
+    let mut x = n;
+    let r = bump_pair(inout x, 4);
+    let s = match pick(inout c, n) {
+        Pick::At { x, y, z } => wrapping_add(x, wrapping_add(y, z)),
+        Pick::Miss(v) => v,
+    };
+    let h = home_pair(inout c, 9);
+    let g = home_quad(inout c, 3);
+    let t = wrapping_add(wrapping_add(p.a, p.b), wrapping_add(q.c, q.d));
+    let u = wrapping_add(wrapping_add(i, j), wrapping_add(r.a, x));
+    let v = wrapping_add(wrapping_add(h.a, g.b), wrapping_add(c.n, c.total));
+    wrapping_add(wrapping_add(t, u), wrapping_add(s, v))
+}
+fn grow(inout xs: ChunkSeq[u64], v: u64) -> u64 {
+    xs.push(v);
+    xs.push(wrapping_add(v, 1));
+    xs.len()
+}
+fn grow_on(inout xs: ChunkSeq[u64], inout total: u64, v: u64) -> u64 {
+    let a = grow(inout xs, v);
+    total = wrapping_add(total, a);
+    let b = grow(inout xs, total);
+    wrapping_add(a, b)
+}
+fn grow_local(n: u64) -> u64 {
+    let mut xs = ChunkSeq::new[u64]();
+    let mut total: u64 = 1;
+    let a = grow_on(inout xs, inout total, n);
+    wrapping_add(wrapping_add(a, total), xs.len())
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(use_all(6), use_all(1)), grow_local(3))
+}
+";
+
+#[test]
+fn vesper_inout_result_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_RESULTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("inout_results", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "inout_results: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_INOUT_RESULT_CALLS_EMITTED,
+            "only {emitted} inout result-call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
+/// 34 without these calls, 6 more once `use_all`, `home_pair` and
+/// `home_quad` plan their result calls, and 3 more once `grow_on` and
+/// `grow_local` lend their `ChunkSeq` locals.
+const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 40;
+
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
 /// as the checks module's `Checks::fields` pushes, #2653), and on one of
 /// a struct local (`c.out.push(x)`): the grown header is written back to
