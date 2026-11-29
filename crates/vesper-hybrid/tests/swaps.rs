@@ -248,23 +248,16 @@ fn the_shipped_name_runs_the_gated_set() {
 }
 
 #[test]
-fn none_installs_nothing() {
-    let output = emit(&[("VESPER_HYBRID_SWAPS", "none")]);
-    let (set, lines) = swaps(&output);
-    assert_eq!(set, "none");
-    let on: Vec<_> = lines.iter().filter(|l| l.on).map(|l| &l.name).collect();
-    assert!(on.is_empty(), "none: on {on:?}");
-    assert_eq!(count(&output, "vesper-hybrid: optimize proposed for "), 0);
-    assert_eq!(count(&output, "vesper-hybrid: bounds-hoist hoisted "), 0);
-}
-
-#[test]
-fn an_unknown_set_is_refused() {
-    let output = emit(&[("VESPER_HYBRID_SWAPS", "gate")]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("VESPER_HYBRID_SWAPS=gate is not one of all, gated, none"),
-        "{stderr:?}"
-    );
+fn an_unsupported_set_is_refused() {
+    for value in ["gate", "none"] {
+        let output = emit(&[("VESPER_HYBRID_SWAPS", value)]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "VESPER_HYBRID_SWAPS={value} is not one of all, gated"
+            )),
+            "{stderr:?}"
+        );
+    }
 }
