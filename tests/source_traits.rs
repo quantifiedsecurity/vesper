@@ -350,6 +350,11 @@ fn main() -> i64 { 0 }";
         "fn main() -> i64 { let b = Box { v: 3 }; let x = b.show(); use model Exact; wrapping_add(wrapping_mul(x, 10), b.show()) }",
     );
     assert_eq!(execute(&ok), "12");
+    let scoped = ok.replace(
+        "use model Exact; wrapping_add(wrapping_mul(x, 10), b.show())",
+        "let y = with model Exact { b.show() }; let z = b.show(); wrapping_add(wrapping_add(wrapping_mul(x, 100), wrapping_mul(y, 10)), z)",
+    );
+    assert_eq!(execute(&scoped), "121");
 }
 
 #[test]
@@ -555,7 +560,7 @@ fn qualified_projection_arguments_constrain_selection() {
 trait Convert[U] { type Output; fn convert(in self) -> i64; }
 impl Convert[i64] for X { type Output = i64; fn convert(in self) -> i64 { self.v } }
 impl Convert[bool] for X { type Output = bool; fn convert(in self) -> i64 { 0 } }
-fn f(in b: <X as Convert[bool]>::Output, in n: <X as Convert[i64]>::Output) -> i64 { if b { n } else { 0 } }
+fn f(in b: [X as Convert[bool]]::Output, in n: [X as Convert[i64]]::Output) -> i64 { if b { n } else { 0 } }
 fn main() -> i64 { f(true, 42) }";
     assert_eq!(execute(src), "42");
     // A conformance with other arguments does not satisfy the projection.
@@ -563,7 +568,7 @@ fn main() -> i64 { f(true, 42) }";
         "struct X { v: i64 }
 trait Convert[U] { type Output; fn convert(in self) -> i64; }
 impl Convert[i64] for X { type Output = i64; fn convert(in self) -> i64 { self.v } }
-fn f(in b: <X as Convert[bool]>::Output) -> i64 { 0 } fn main() -> i64 { 0 }",
+fn f(in b: [X as Convert[bool]]::Output) -> i64 { 0 } fn main() -> i64 { 0 }",
         "E0612",
     );
 }
