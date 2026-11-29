@@ -46,6 +46,25 @@ fn generic_max_runs_at_scalars_and_structs() {
 }
 
 #[test]
+fn derive_attributes_use_generic_structure() {
+    let source = "
+@derive(Eq, Ord, Hash)
+copy struct Key[T] { value: T }
+fn main() -> bool {
+    let a: Key[i64] = Key { value: 1 };
+    let b: Key[i64] = Key { value: 2 };
+    match a.cmp(b) { Less => a.eq(a) && !a.eq(b) && a.hash() == a.hash(), _ => false }
+}";
+    assert_eq!(execute(source), "true");
+    let bad_field = "@derive(Ord) copy struct Key { value: f64 } fn main() {}";
+    assert!(
+        rejects(bad_field, "E0616")
+            .iter()
+            .any(|diagnostic| &bad_field[diagnostic.span.clone()] == "Ord")
+    );
+}
+
+#[test]
 fn sorted_insert_over_a_struct_key() {
     let src = include_str!("fixtures/bounded_generics/sorted.ves");
     // (1,2) (1,5) (2,0) (2,1)
@@ -247,7 +266,7 @@ fn underived_structs_get_a_derive_hint() {
     assert!(
         diags
             .iter()
-            .any(|d| d.message.contains("write `impl Ord for Point {}`")),
+            .any(|d| d.message.contains("annotate Point with `@derive(Ord)`")),
         "{diags:?}"
     );
 }

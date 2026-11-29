@@ -1938,19 +1938,15 @@ fn builtin_derive_agrees_with_rust() {
             let entry = package().entry("check_pact_builtin_derive", true);
 
             let ok_src = r#"
+                @derive(Eq, Ord, Hash)
                 copy struct Point { x: u64, y: u64 }
+                @derive(Eq, Ord, Hash)
                 struct Pair[T] { a: T, b: T }
                 struct Tagged[T, U] { val: T }
                 struct Custom { raw: f64 }
                 struct Nested { p: Point, tup: (u8, u32), pair: Pair[bool] }
                 impl Eq for Custom { fn eq(in self, in other: Custom) -> bool { true } }
                 struct WithCustom { c: Custom }
-                impl Eq for Point {}
-                impl Ord for Point {}
-                impl Hash for Point {}
-                impl[T] Eq for Pair[T] {}
-                impl[T] Ord for Pair[T] {}
-                impl[T] Hash for Pair[T] {}
                 impl[T, U] Eq for Tagged[T, U] {}
                 impl Eq for Nested {}
                 impl Eq for WithCustom {}
@@ -1975,7 +1971,11 @@ fn builtin_derive_agrees_with_rust() {
                  fn vesper_builtin_hash_mix(h: u64, v: u64) -> u64 { wrapping_mul(wrapping_add(h, v), 1099511628211) }\n",
             );
             for line in ok_src.lines() {
-                if !line.trim_start().starts_with("impl ") && !line.trim_start().starts_with("impl[") {
+                let trimmed = line.trim_start();
+                if !trimmed.starts_with("impl ")
+                    && !trimmed.starts_with("impl[")
+                    && !trimmed.starts_with("@derive(")
+                {
                     combined.push_str(line);
                     combined.push('\n');
                 }

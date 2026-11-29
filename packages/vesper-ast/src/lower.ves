@@ -62,7 +62,7 @@ use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
     w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
     w_continue, w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits,
-    is_float_kind_word, w_alias
+    is_float_kind_word, w_alias, w_derive, derive_bit
 };
 
 // Symbols the lowering writes itself.
@@ -1097,6 +1097,33 @@ fn test_attr(inout l: L) -> bool {
     }
 }
 
+fn derive_attr(inout l: L, inout requests: ChunkSeq[u32], seen: u8) -> u8 {
+    bump(inout l);
+    bump(inout l);
+    expect(inout l, k_l_paren());
+    let mut traits = seen;
+    loop {
+        if at(in l, k_r_paren()) || at(in l, k_eof()) || l.p.halted {
+            break;
+        }
+        let bit = derive_bit(tword(in l, idx(in l, 0)));
+        if bit != 0 && traits & bit == 0 {
+            let start = cur_start(in l);
+            let name = upper(inout l);
+            let end = l.last;
+            requests.push(trait_ref_node(inout l, none(), name, 0, start, end));
+            traits = traits | bit;
+        } else {
+            bump(inout l);
+        }
+        if !eat(inout l, k_comma()) {
+            break;
+        }
+    }
+    expect(inout l, k_r_paren());
+    traits
+}
+
 // `Parser::at_test_block`: `test { ... }`.
 fn at_test_block(in l: L) -> bool {
     at_word(in l, 0, w_test()) && nth(in l, 1) == k_l_brace()
@@ -1135,7 +1162,8 @@ fn pub_item_follows(in l: L) -> bool {
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
                 || at_word(in l, 2, w_test_case())
-                || at_word(in l, 2, w_case())))
+                || at_word(in l, 2, w_case())
+                || at_word(in l, 2, w_derive())))
 }
 
 fn fip_attr(inout l: L) -> bool {
@@ -1263,6 +1291,8 @@ fn declaration(inout l: L) -> u32 {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut derive_requests = ChunkSeq::new[u32]();
+    let mut seen: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout l) {
@@ -1271,6 +1301,10 @@ fn declaration(inout l: L) -> u32 {
         }
         if test_attr(inout l) {
             has_test_attr = true;
+            continue;
+        }
+        if at(in l, k_at()) && at_word(in l, 1, w_derive()) {
+            seen = derive_attr(inout l, inout derive_requests, seen);
             continue;
         }
         if !public && at_word(in l, 0, w_pub()) && pub_item_follows(in l) {
@@ -1350,6 +1384,9 @@ fn declaration(inout l: L) -> u32 {
             start: n32(start),
             end: n32(end)
         });
+        if derive_requests.len() != 0 {
+            request_derivations(inout l, name, gs, in derive_requests);
+        }
         item_node(inout l, 1, a.raw())
     } else if k == k_enum() {
         bump(inout l);
@@ -1541,6 +1578,41 @@ fn trait_ref_node(inout l: L, package: u32, name: u32, args: u32, start: u64, en
         end: n32(end)
     });
     i.raw()
+}
+
+fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkSeq[u32]) {
+    let mark = mark(in l);
+    for i in 0..list_len(in l.ast, generics) {
+        let id = list_at(in l.ast, generics, i);
+        let generic = l.ast
+            .generics
+            .get_or(idx_from_raw[GenericNode](id), GenericNode { name: 0, bound: 0, row: false });
+        let arg = named(inout l, generic.name, 0);
+        push(inout l, arg);
+    }
+    let args = list_from(inout l, mark);
+    let self_ty = named(inout l, name, args);
+    for i in 0..requests.len() {
+        let id = u32_at(in requests, i);
+        let trait_ref = l.ast.trait_refs.get_or(
+            idx_from_raw[TraitRefNode](id),
+            TraitRefNode { package: none(), name: 0, args: 0, start: 0, end: 0 }
+        );
+        let conformance = l.ast.confs.alloc(ConfNode {
+            model: none(),
+            public: false,
+            generics,
+            trait_ref: id,
+            self_ty,
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: trait_ref.start,
+            end: trait_ref.end
+        });
+        let item = item_node(inout l, 6, conformance.raw());
+        l.extra.push(item);
+    }
 }
 
 // `Parser::function_header` and `Parser::function`: a FnNode index.

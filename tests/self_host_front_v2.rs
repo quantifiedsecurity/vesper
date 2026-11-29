@@ -342,6 +342,8 @@ fn test_blocks_match_the_rust_parser() {
         "test /* comment */ { fn break() {} } fn f() { loop { break; } }",
         "test { @case(edge((2 + 3))) fn probe(value: i64) {} } pub @case(simple(7)) fn input(n: i64) {}",
         "@case fn missing() {} @case(wrong()) struct Wrong {}",
+        "pub @derive(Eq, Hash,) @derive(Ord) copy struct Key[T] { value: T }",
+        "@derive() struct Empty {} @derive(Eq, Eq, Other) enum Wrong { A }",
         "test { fn open() {",
     ] {
         if let Some(difference) = compare(source) {

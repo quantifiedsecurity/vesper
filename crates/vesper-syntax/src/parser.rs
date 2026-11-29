@@ -1232,6 +1232,38 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    fn derive_attr(&mut self, requests: &mut Vec<TraitRef>) {
+        self.bump_token();
+        self.bump_token();
+        self.expect(K::LParen);
+        if self.at(K::RParen) {
+            self.error("@derive requires at least one trait");
+        }
+        while !self.at(K::RParen) && !self.at(K::Eof) {
+            let span = self.span();
+            if self.at(K::Upper) && matches!(self.text(0), "Eq" | "Ord" | "Hash") {
+                if requests.iter().any(|request| request.name == self.text(0)) {
+                    self.error("duplicate trait in @derive");
+                    self.bump_token();
+                } else {
+                    let name = self.bump();
+                    requests.push(TraitRef {
+                        package: None,
+                        name,
+                        args: vec![],
+                        span,
+                    });
+                }
+            } else {
+                self.error("expected Eq, Ord or Hash in @derive");
+                self.bump_token();
+            }
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RParen);
+    }
     fn at_test_block(&self) -> bool {
         self.at_word(0, "test") && self.nth(1) == K::LBrace
     }
@@ -1352,6 +1384,7 @@ impl<'a> Parser<'a> {
         }
         let mut fip = false;
         let mut has_test_attr = false;
+        let mut derive_requests = vec![];
         let mut public = false;
         loop {
             if self.fip_attr() {
@@ -1360,6 +1393,10 @@ impl<'a> Parser<'a> {
             }
             if self.test_attr() {
                 has_test_attr = true;
+                continue;
+            }
+            if self.at(K::At) && self.at_word(1, "derive") {
+                self.derive_attr(&mut derive_requests);
                 continue;
             }
             if !public
@@ -1374,7 +1411,8 @@ impl<'a> Parser<'a> {
                         && (self.at_word(2, "fip")
                             || self.at_word(2, "test")
                             || self.at_word(2, "test_case")
-                            || self.at_word(2, "case"))))
+                            || self.at_word(2, "case")
+                            || self.at_word(2, "derive"))))
             {
                 self.bump_token();
                 public = true;
@@ -1387,6 +1425,15 @@ impl<'a> Parser<'a> {
         }
         if has_test_attr && !self.at(K::Fn) {
             self.error("@test, @test_case and @case may only annotate a fn declaration");
+        }
+        if !derive_requests.is_empty()
+            && !(self.at(K::Struct)
+                || (matches!(self.kind(), K::Copy | K::Affine | K::Linear)
+                    && self.nth(1) == K::Struct)
+                || (self.at_word(0, "wire") && self.nth(1) == K::Struct)
+                || self.at_word(0, "tiled"))
+        {
+            self.error("@derive may only annotate a struct declaration");
         }
         if cli
             && !(self.at(K::Struct)
@@ -1460,6 +1507,28 @@ impl<'a> Parser<'a> {
                 }
                 self.own_type_bounds(&name);
                 let fields = self.fields(cli);
+                if !derive_requests.is_empty() {
+                    let self_ty = Type::Named(
+                        name.clone(),
+                        generics
+                            .iter()
+                            .map(|g| Type::Named(g.name.clone(), vec![]))
+                            .collect(),
+                    );
+                    self.extra_items
+                        .extend(derive_requests.into_iter().map(|trait_ref| {
+                            Item::Conformance(Conformance {
+                                kind: ConformanceKind::Canonical,
+                                generics: generics.clone(),
+                                self_ty: self_ty.clone(),
+                                span: trait_ref.span.clone(),
+                                trait_ref,
+                                where_clauses: vec![],
+                                assoc: vec![],
+                                methods: vec![],
+                            })
+                        }));
+                }
                 Some(Item::Adt(Adt {
                     name: name.clone(),
                     mode,
