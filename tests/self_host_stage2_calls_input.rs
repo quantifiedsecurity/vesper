@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 109;
+const MIN_SAME_FUNCTIONS: usize = 114;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -106,7 +106,7 @@ const MIN_SAME_FUNCTIONS: usize = 109;
 /// string constants read as text, literals typed by their context, and
 /// element writes typed as Rust types them, push_char and wide reads, and
 /// loops typed by their break values).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21961;
+const MIN_SAME_PORT_FUNCTIONS: usize = 21965;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -583,6 +583,34 @@ pub fn first(c: bool, byte: u8) -> u8 {
     v
 }",
         &["top", "bounds", "kinds", "ends", "first"],
+    ),
+    // The vector intrinsics: shapes from `[T, N]`, from the first operand
+    // and from conversions, and the slice loads and stores, which may fail.
+    (
+        "vectors",
+        "pub fn lanes(x: u32) -> u64 eff [Isa[Baseline128]] {
+    let v = Vec::splat[u32, 4](x);
+    let w = Vec::add(v, Vec::splat[u32, 4](1));
+    let m = Vec::lt(v, w);
+    let bits = Vec::to_bits(Vec::from_bits(w));
+    let s = Vec::select(Mask::not(m), v, bits);
+    wrapping_add(Mask::count(m), widen_u64(Vec::reduce_add(s)))
+}
+pub fn picks(x: f32) -> f32 eff [Isa[Baseline128]] {
+    let v = Vec::from[f32, 4](x, 1.0, 2.0, 3.0);
+    let r = Vec::replace(v, 1, 0.5);
+    let s = Vec::shuffle(r, 3, 2, 1, 0);
+    Vec::extract(s, 0)
+}
+pub fn shifts(inout s: Slice[u64], at: u64) eff [Isa[Baseline128], Fail[RuntimeError]] {
+    let v = Vec::load[u64, 2](in s, at);
+    Vec::store(inout s, at, Vec::shl(v, 1));
+}
+pub fn any_low(m: u64) -> bool eff [Isa[Baseline128]] {
+    Mask::any(Mask::active[u64, 2](0, m))
+}
+pub fn wide() -> bool { Isa::supported[Avx2]() }",
+        &["lanes", "picks", "shifts", "any_low", "wide"],
     ),
 ];
 
