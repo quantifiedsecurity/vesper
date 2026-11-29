@@ -851,9 +851,9 @@ fn define_ir_function(
                     })?;
                     let new_val = match op.as_str() {
                         "=" => rhs,
-                        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" => {
+                        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {
                             let cur = b.use_var(var);
-                            let bin_op = &op[..1];
+                            let bin_op = op.trim_end_matches('=');
                             emit_arith_guard(&mut b, bin_op, cur, rhs, kind, arith_block);
                             emit_binary(&mut b, bin_op, cur, rhs, kind)?
                         }
@@ -1073,6 +1073,9 @@ fn emit_arith_guard(
         _ => return,
     };
     let failed = match op {
+        "<<" | ">>" => b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, i64::from(bits)),
         "+" | "-" | "*" if bits < 64 => {
             let r = match op {
                 "+" => b.ins().iadd(lhs, rhs),
@@ -1207,7 +1210,21 @@ fn emit_binary(
         "&" | "&&" => b.ins().band(lhs, rhs),
         "|" | "||" => b.ins().bor(lhs, rhs),
         "^" => b.ins().bxor(lhs, rhs),
-        "<<" => b.ins().ishl(lhs, rhs),
+        "<<" => {
+            let shifted = b.ins().ishl(lhs, rhs);
+            match kind {
+                ScalarKind::Unsigned(bits) if bits < 64 => {
+                    let mask = (1i64 << bits) - 1;
+                    b.ins().band_imm(shifted, mask)
+                }
+                ScalarKind::Signed(bits) if bits < 64 => {
+                    let up = i64::from(64 - bits);
+                    let high = b.ins().ishl_imm(shifted, up);
+                    b.ins().sshr_imm(high, up)
+                }
+                _ => shifted,
+            }
+        }
         ">>" => {
             if unsigned {
                 b.ins().ushr(lhs, rhs)
@@ -1854,6 +1871,29 @@ fn test_add() -> i64 eff [Fail[ArithOverflow]] {
         // Automatically restored to baseline: 10 + 5 = 15
         let restored = session.run_entry("test_add").expect("restored run");
         assert!(matches!(restored, Value::Int(15)), "got {restored}");
+    }
+
+    #[test]
+    fn shift_assignment_keeps_the_integer_width() {
+        let (_, world) = parse_and_check(
+            "fn unsigned_shift() -> u8 { let mut x: u8 = 65; x <<= 2; x >>= 1; x }\n\
+             fn signed_shift() -> i8 { let mut x: i8 = 64; x <<= 1; x >>= 1; x }",
+        );
+        let session = HotSwapJitSession::compile(
+            &world,
+            &["unsigned_shift".into(), "signed_shift".into()],
+            &[],
+            BatchLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            session.run_entry("unsigned_shift").unwrap().to_string(),
+            "2"
+        );
+        assert_eq!(
+            session.run_entry("signed_shift").unwrap().to_string(),
+            "-64"
+        );
     }
 
     #[test]

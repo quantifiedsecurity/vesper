@@ -2413,15 +2413,20 @@ impl Checker<'_> {
                 let bounds_before = state_before
                     .as_ref()
                     .and_then(|_| self.integer_bounds(l, env));
-                let goal = self.literal_assignment(&p, r, env, &expected);
-                let actual = self.expr_expected(r, env, Usage::Own, &goal);
-                self.expect_type(&expected, &actual, r.span.clone());
-                if bound_capabilities(&expected) != bound_capabilities(&actual) {
-                    self.error(
-                        "E0403",
-                        "assignment cannot change a place's lexical capability scope",
-                        r.span.clone(),
-                    );
+                let base_op = op.strip_suffix('=').unwrap_or(op);
+                if crate::numeric::is_shift(base_op) {
+                    self.check_shift_assignment_amount(base_op, &expected, r, env, e.span.clone());
+                } else {
+                    let goal = self.literal_assignment(&p, r, env, &expected);
+                    let actual = self.expr_expected(r, env, Usage::Own, &goal);
+                    self.expect_type(&expected, &actual, r.span.clone());
+                    if bound_capabilities(&expected) != bound_capabilities(&actual) {
+                        self.error(
+                            "E0403",
+                            "assignment cannot change a place's lexical capability scope",
+                            r.span.clone(),
+                        );
+                    }
                 }
                 if self.mode(&expected) == Mode::Linear {
                     self.error(
@@ -2447,8 +2452,8 @@ impl Checker<'_> {
                 if let Some(kind) = kind
                     && op != "="
                     && crate::numeric::may_overflow(op, kind)
-                    && !self.in_range(&op[..1], kind, old, value)
-                    && !Self::quotient_in_range(&op[..1], kind, old_bounds, value_bounds)
+                    && !self.in_range(base_op, kind, old, value)
+                    && !Self::quotient_in_range(base_op, kind, old_bounds, value_bounds)
                 {
                     self.overflow_failure(env, e.span.clone());
                 }
@@ -2456,7 +2461,7 @@ impl Checker<'_> {
                     value
                 } else {
                     kind.zip(old).zip(value).and_then(|((k, a), b)| {
-                        integer_widths_rules::fact_checked(k, &op[..1], a, b).ok()
+                        integer_widths_rules::fact_checked(k, base_op, a, b).ok()
                     })
                 };
                 let nonzero = fact.is_some_and(|n| n != 0) || (op == "=" && self.nonzero(r, env));

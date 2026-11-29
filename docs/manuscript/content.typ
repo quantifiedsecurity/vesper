@@ -460,7 +460,7 @@ ClosureParams  ::= ( 'cap' LowerIdent | Param ) ( ',' ClosureParams )? ;
 GhostExpr      ::= 'ghost' PrimaryExpr ;
 
 AssignExpr     ::= PipeExpr ( AssignOp Expr )? ;
-AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' ;
+AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' | '<<=' | '>>=' ;
 PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= UnaryExpr ( ( BinOp | DottedBinOp ) UnaryExpr )* ;
 BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
@@ -511,6 +511,8 @@ Within a numeric token, `_` is a separator and contributes no digit. Each decima
 
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
 
+`<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
+
 An omitted handler `return` clause forwards the body's normal result. With explicit handler state, the implicit pattern matches the result and discards the final state, subject to the ordinary discardability rules. A handler with linear state therefore needs an explicit clause that accounts for that state.
 
 `if let pat = value { ... } else { ... }` evaluates `value` once and evaluates only the branch selected by the match. The bindings introduced by `pat` are visible in the success block. An omitted `else` evaluates to `()` on failure. `while let pat = value { ... }` evaluates `value` once per iteration test and exits when the pattern fails to match. Both forms use the ordinary match rules for borrowed places and discarded values.
@@ -560,7 +562,7 @@ Reserve `b"..."`, `b'c'`, `r"..."` and `r#"..."#` before adjacent-tag recognitio
 
 Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape. Raw strings copy their contents verbatim and close at a quote followed by the number of hashes in the opener. An indentation-stripping cooked triple-quoted string uses the closing delimiter's indentation as the exact prefix stripped from nonblank content lines. Opening and closing delimiter lines contribute no text, and a nonblank line missing the prefix is an error.
 
-A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type. The longest token wins for `<<=` and `>>=`. They have assignment precedence, require a mutable integer place and perform one read and one write of the selected place. Evaluate the place and each operand once. A checked shift failure occurs before any store. Use `!` for Boolean negation and `~` for integer complement.
+A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type. Use `!` for Boolean negation and `~` for integer complement.
 
 Retain checked arithmetic as the default. Give `+%`, `-%`, `*%`, `<<%` and `>>%` the precedence of their checked counterparts and the semantics of their wrapping intrinsics. `+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
 

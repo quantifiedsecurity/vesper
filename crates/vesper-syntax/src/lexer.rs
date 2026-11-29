@@ -172,6 +172,10 @@ pub enum TokenKind {
     Backtick,
     #[token("^=")]
     CaretEq,
+    #[token("<<=")]
+    ShlEq,
+    #[token(">>=")]
+    ShrEq,
 }
 fn block_comment(lex: &mut logos::Lexer<TokenKind>) -> bool {
     let rest = lex.remainder();

@@ -1205,7 +1205,7 @@ fn default_handler_return_matches_rust_parse() {
 #[test]
 fn bitwise_compound_assignments_match_rust_parse() {
     assert_eq!(
-        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; }"),
+        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; x <<= 1; x >>= 3 + 1; }"),
         None
     );
 }
