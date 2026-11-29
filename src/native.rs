@@ -4501,8 +4501,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                 &BTreeMap::new(),
             );
             for (id, home) in &homes {
-                if *home != aggregates::Home::Result || sret.is_none() {
+                if *home != aggregates::Home::Result {
                     return Ok(false);
+                }
+                // With no result pointer (a small enum returned as words,
+                // #2893) the walk builds such a value in fresh storage as if
+                // it had no home (`resolve_home`), so none is listed.
+                if sret.is_none() {
+                    continue;
                 }
                 let Some(index) = graph.values.keys().position(|v| v == id) else {
                     return Ok(false);
