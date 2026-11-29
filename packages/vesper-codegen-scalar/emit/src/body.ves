@@ -59,7 +59,7 @@ use @vesper/cranelift::{
     FuncRef, ins_jump0, ins_trapz, ins_isub, ins_bswap
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/codegen-seq-emit::bytes::{seq_fill_elems};
+use @vesper/codegen-seq-emit::bytes::{find_bytes, seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
 };
@@ -220,6 +220,10 @@ const SEQ_HOISTED: u64 = 100;
 // `read_u64_le` and kin): its receiver kind, width and byte order, then
 // its `Option` (a total read) or its raise (a checked one).
 const SEQ_WIDE: u64 = 46;
+// `find_byte` or `find_either` of a byte slice or sequence (#2653): the
+// form, whether the receiver is a `ChunkSeq`, whether `find_either`, then
+// the `Option` words.
+const SEQ_FIND: u64 = 47;
 // `seq::Wide::int_type`'s widths in bytes below a word.
 const WIDE_HALF: u64 = 2;
 const WIDE_QUARTER: u64 = 4;
@@ -2712,6 +2716,9 @@ impl Body {
         if form == SEQ_WIDE {
             return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
         }
+        if form == SEQ_FIND {
+            return self.seq_find(inout b, inout m, inout w, x, y, z, dest);
+        }
         if form == SEQ_LAST || form == SEQ_TRY_GET_WORDS || form == SEQ_CHUNK_TRY_GET_WORDS {
             return self.seq_last(inout b, inout w, x, y, form, hoisted);
         }
@@ -2877,6 +2884,35 @@ impl Body {
         }
         let value = wide_load(inout b, addr, bytes, big);
         self.option_close(inout b, inout w, in o, value)
+    }
+
+    // `byte_scan_op`'s `find_byte` and `find_either` (#2653): the scan
+    // from the view's first byte, its index through `seq_option`.
+    fn seq_find(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        z: Value,
+        dest: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let either = w.next() != 0;
+        let (handle, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
+        let (present, index) = find_bytes(inout b, in m, p, len, either, y, z, zero, self.optimize);
+        let o = self.option_open(inout b, in m, inout w, dest, present);
+        if is_invalid(o.out) {
+            return o.out;
+        }
+        self.option_close(inout b, inout w, in o, index)
     }
 
     // `seq_option` up to the `Some` edge's load (#2654): kept as words,

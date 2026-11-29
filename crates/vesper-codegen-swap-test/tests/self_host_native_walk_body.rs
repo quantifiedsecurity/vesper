@@ -86,6 +86,9 @@ thread_local! {
     static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The names of the functions emitted from Vesper on this thread.
     static EMITTED_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Whether this thread's plans read the pool rows Stage 2 makes
+    /// (`ir_words::program_input_made`) instead of the walk's.
+    static MADE_POOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Functions emitted from Vesper, and functions the Rust walk kept
@@ -127,7 +130,12 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
     // optimize path plans its graphs with small enums kept as words
     // (`aggregates::scalar_enums`, #2581), which the facts let the planner
     // rewrite.
-    if let Some((mut input, _)) = ir_words::program_input(world, program) {
+    let encoded = if MADE_POOLS.with(std::cell::Cell::get) {
+        ir_words::program_input_made(world, program)
+    } else {
+        ir_words::program_input(world, program)
+    };
+    if let Some((mut input, _)) = encoded {
         // What each handler's expression holds (#2657), before the
         // optimize path's enum facts.
         input.extend(handler_facts::facts(world, program));
@@ -5541,3 +5549,115 @@ fn vesper_field_push_matches() {
 /// `FIELD_PUSH`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FIELD_PUSH_EMITTED: u64 = 4;
+
+/// The hoisted, fixed-width and field-receiver fixtures planned from the
+/// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
+/// (`PoolKind::Hoisted`) and lowering's sequence rows
+/// (`PoolKind::MakeSeq`) plan as the walk's labels do.
+#[test]
+fn vesper_made_pool_rows_match() {
+    big_stack(|| {
+        MADE_POOLS.with(|m| m.set(true));
+        for (name, source, min) in [
+            (
+                "made_hoisted_reads",
+                HOISTED_READS,
+                MIN_HOISTED_READS_EMITTED,
+            ),
+            ("made_wide_reads", WIDE_READS, MIN_WIDE_READS_EMITTED),
+            ("made_field_push", FIELD_PUSH, MIN_FIELD_PUSH_EMITTED),
+        ] {
+            let parsed = vesper::parser::parse(source);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both(name, &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "{name}: {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() { min / 2 } else { min };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} {name} functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+    });
+}
+
+/// Byte scans (`SeqOp::FindByte`, `SeqOp::FindEither`, #2653): a
+/// `find_either` returned as its `Option`, as prism's decoder `crlf`
+/// reads, and `find_byte` of a slice and a `ChunkSeq` matched at once;
+/// the optimize path scans 16 bytes at a time.
+const FIND_BYTES: &str = "
+fn crlf(in s: Slice[u8]) -> Option[u64] {
+    s.find_either(13, 10)
+}
+
+fn first_or(in s: Slice[u8], b: u8, none: u64) -> u64 {
+    match s.find_byte(b) {
+        Option::Some(i) => i,
+        Option::None => none,
+    }
+}
+
+fn seq_first(in s: ChunkSeq[u8], b: u8) -> u64 {
+    match s.find_byte(b) {
+        Option::Some(i) => i,
+        Option::None => 99,
+    }
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..40 {
+        s.push(65);
+    }
+    s.push(13);
+    s.push(10);
+    let at = match crlf(in s.as_slice()) {
+        Option::Some(i) => i,
+        Option::None => 7,
+    };
+    wrapping_i64(at ^ first_or(in s.as_slice(), 10, 3) ^ seq_first(in s, 66))
+}
+";
+
+#[test]
+fn vesper_find_bytes_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIND_BYTES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("find_bytes", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "find_bytes: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FIND_BYTES_EMITTED / 2
+        } else {
+            MIN_FIND_BYTES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} byte-scan functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FIND_BYTES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host: the three
+/// scanners.
+const MIN_FIND_BYTES_EMITTED: u64 = 12;

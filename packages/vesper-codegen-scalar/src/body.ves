@@ -261,6 +261,14 @@ const SEQ_HOISTED: u64 = 100;
 // `ChunkSeq`, the width in bytes, whether big-endian and whether total,
 // then the `Option` words (`body_option`) or the raise of a checked read.
 const SEQ_WIDE: u64 = 46;
+// `find_byte` or `find_either` of a byte slice or sequence (`byte_scan_op`,
+// #2653): the form, whether the receiver is a `ChunkSeq`, whether
+// `find_either`, then the `Option` words of its index.
+const SEQ_FIND: u64 = 47;
+const FIND_BYTE_LABEL: Str = "FindByte";
+const FIND_EITHER_LABEL: Str = "FindEither";
+const FIND_BYTE_OPERANDS: u64 = 2;
+const FIND_EITHER_OPERANDS: u64 = 3;
 // The label @vesper/place-ir-lower gives a `SeqOp::Wide`
 // (`Wide(Wide { bytes: B, big: G, write: W, total: T })`), and a
 // hoisted one's prefix.
@@ -457,6 +465,21 @@ pub const FUSED_READ_WORDS: u64 = 2;
 // and `Option`'s variants.
 const TRY_GET_LABEL: Str = "TryGet";
 const HOISTED_TRY_GET_LABEL: Str = "Hoisted(TryGet)";
+// A `bounds_hoist` pool row (`PoolKind::Hoisted`) labels its access
+// with a code, not a name (bounds-hoist `hoistable`): a get, set,
+// `try_get` or `try_set`, or `HOISTED_WIDE_ACCESS` plus a fixed-width
+// access's `wide_code` (width index times `WIDE_CODE_WIDTHS`' stride 2,
+// plus 1 when big, `WIDE_CODE_WRITE` when a write, `WIDE_CODE_TOTAL`
+// when total). `seq_pool_label` spells them as the Rust walk does.
+const HOISTED_ACCESS_GET: u64 = 0;
+const HOISTED_ACCESS_SET: u64 = 1;
+const HOISTED_ACCESS_TRY_GET: u64 = 2;
+const HOISTED_ACCESS_TRY_SET: u64 = 3;
+const HOISTED_WIDE_ACCESS: u64 = 32;
+const WIDE_CODE_WIDTHS: u64 = 3;
+const WIDE_CODE_STEP: u64 = 2;
+const WIDE_CODE_WRITE: u64 = 6;
+const WIDE_CODE_TOTAL: u64 = 12;
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
 
@@ -510,9 +533,6 @@ const CALL_ARG_PATH_OFFSET: u64 = 3;
 pub const PASS_IN: u64 = 0;
 const PASS_INOUT: u64 = 1;
 pub const PASS_SINK: u64 = 2;
-// An `Op::Seq` pool row of a `SeqOp` (place-ir), not a hoisted header
-// read or a bounds guard.
-const POOL_SEQ: u64 = 0;
 // How deep `body_pattern_end` reads nested patterns.
 const MAX_PATTERN_DEPTH: u64 = 512;
 // `INST_INOUT_CALL`'s argument tags.
@@ -613,6 +633,65 @@ fn keeps_length(in names: Names, s: u32) -> bool {
         || names.has_prefix(s, in "Wide(".as_bytes())
         || names.has_prefix(s, in "Hoisted(".as_bytes())
         || names.has_prefix(s, in "BoundsGuard".as_bytes())
+}
+
+// Whether a pool row is a sequence operation named by its label: the
+// walk's own (`PoolKind::Seq`) or one Stage 2's lowering made
+// (`PoolKind::MakeSeq`, @vesper/place-ir-lower).
+fn seq_row(kind: u64) -> bool {
+    kind == PoolKind::Seq || kind == PoolKind::MakeSeq
+}
+
+// The label of a sequence operation's pool row as the Rust walk spells
+// it: a `bounds_hoist` row's access code (`PoolKind::Hoisted`) as
+// `Hoisted(Get)`, `Hoisted(TryGet)`, `Hoisted(Wide(Wide { .. }))` and
+// kin (#2653); any other row's own label.
+pub fn seq_pool_label(inout names: Names, kind: u64, label: u32) -> u32 {
+    if kind != PoolKind::Hoisted {
+        return label;
+    }
+    let access = widen_u64(label);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in HOISTED_PREFIX.as_bytes());
+    if access == HOISTED_ACCESS_GET {
+        text.extend(in "Get".as_bytes());
+    } else if access == HOISTED_ACCESS_SET {
+        text.extend(in "Set".as_bytes());
+    } else if access == HOISTED_ACCESS_TRY_GET {
+        text.extend(in "TryGet".as_bytes());
+    } else if access == HOISTED_ACCESS_TRY_SET {
+        text.extend(in "TrySet".as_bytes());
+    } else if access >= HOISTED_WIDE_ACCESS {
+        let code = wrapping_sub(access, HOISTED_WIDE_ACCESS);
+        let width = (code / WIDE_CODE_STEP) % WIDE_CODE_WIDTHS;
+        text.extend(in WIDE_PREFIX.as_bytes());
+        if width == 0 {
+            text.extend(in "2".as_bytes());
+        } else if width == 1 {
+            text.extend(in "4".as_bytes());
+        } else {
+            text.extend(in "8".as_bytes());
+        }
+        if (code & 1) != 0 {
+            text.extend(in ", big: true".as_bytes());
+        } else {
+            text.extend(in ", big: false".as_bytes());
+        }
+        if code % WIDE_CODE_TOTAL >= WIDE_CODE_WRITE {
+            text.extend(in ", write: true".as_bytes());
+        } else {
+            text.extend(in ", write: false".as_bytes());
+        }
+        if code >= WIDE_CODE_TOTAL {
+            text.extend(in ", total: true })".as_bytes());
+        } else {
+            text.extend(in ", total: false })".as_bytes());
+        }
+    } else {
+        return label;
+    }
+    text.extend(in ")".as_bytes());
+    names.intern(in text.as_slice())
 }
 
 fn f32_bits_of_f64(bits64: u64) -> u64 {
@@ -3493,7 +3572,8 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         // pool row, count, then each argument's call-style words
-        let label = self.program.pool_row(self.program.op(i.a)).label;
+        let row = self.program.pool_row(self.program.op(i.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
         let n = self.program.op(inc(i.a));
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
@@ -3561,6 +3641,19 @@ impl Gen {
                     }
                 }
             }
+        }
+        let find_byte = self.ctx.names.spells(label, in FIND_BYTE_LABEL.as_bytes());
+        let find_either = self.ctx.names.spells(label, in FIND_EITHER_LABEL.as_bytes());
+        if (find_byte && n == FIND_BYTE_OPERANDS) || (find_either && n == FIND_EITHER_OPERANDS) {
+            let (stride, _) = self.body_elem(receiver);
+            if !(slice || chunk) || stride != STRIDE_BYTE {
+                return false;
+            }
+            extra.push(SEQ_FIND);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(if find_either { 1 } else { 0 });
+            let k = self.ctx.world.k;
+            return self.body_option(in h, i, k.u64_, inout extra);
         }
         // A read `bounds_hoist` proved in bounds (`Hoisted(TryGet)`,
         // `Hoisted(Get)`): its access's form plus `SEQ_HOISTED`, with no
@@ -3863,7 +3956,8 @@ impl Gen {
     // An `Op::Seq` refusal's detail (refusals.ves `SEQ_WHY_*`): its
     // label's code, operand count and receiver's kind.
     fn body_seq_why(inout self, in h: Header, i: InstRow) -> u64 {
-        let label = self.program.pool_row(self.program.op(i.a)).label;
+        let row = self.program.pool_row(self.program.op(i.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
         let n = self.program.op(inc(i.a));
         let mut receiver = SEQ_RECEIVER_NONE;
         let v = if n == 0 {
@@ -4737,7 +4831,7 @@ impl Gen {
                     continue;
                 }
                 let pool = self.program.pool_row(self.program.op(i.a));
-                if pool.kind != POOL_SEQ {
+                if !seq_row(pool.kind) {
                     continue;
                 }
                 if pool.label == self.ops.seq_push
@@ -4855,7 +4949,7 @@ impl Gen {
             return false;
         }
         let pool = self.program.pool_row(self.program.op(i.a));
-        if pool.kind != POOL_SEQ {
+        if !seq_row(pool.kind) {
             return false;
         }
         ! keeps_length(in self.ctx.names, pool.label)
@@ -5507,8 +5601,9 @@ pub fn fused_try_gets(inout names: Names, in program: Program, fi: u64) -> Chunk
             let i = program.inst(add(row.i0, ii));
             if widen_u64(i.dest) == v && i.op == Op::Seq {
                 let pool = program.pool_row(program.op(i.a));
-                read = pool.kind == PoolKind::Seq
-                    && (pool.label == try_get || pool.label == hoisted_try_get);
+                let label = seq_pool_label(inout names, pool.kind, pool.label);
+                read = (seq_row(pool.kind) || pool.kind == PoolKind::Hoisted)
+                    && (label == try_get || label == hoisted_try_get);
             }
         }
         if !read {
