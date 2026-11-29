@@ -13,7 +13,7 @@
 use self::{Tokens, Diags};
 use self::kinds::{
     k_whitespace, k_comment, k_block_comment, k_upper, k_lower, k_float, k_int, k_string, k_error,
-    k_backtick, k_eof, k_self_kw, k_state, k_linear, k_with, k_shl_eq, k_shr_eq
+    k_backtick, k_bom, k_shebang, k_eof, k_self_kw, k_state, k_linear, k_with, k_shl_eq, k_shr_eq
 };
 use self::util::{inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl, integer_radix};
 use self::words::{keyword, lower_word, upper_word};
@@ -730,6 +730,18 @@ fn lex_tokens(
     max_diag: u64
 ) -> Tokens {
     let n = b.len();
+    let bom_bytes: u64 = 3;
+    let utf8_bom: u64 = 0xbfbbef;
+    let bom_mask: u64 = 0xffffff;
+    let shebang_marker: u64 = 0x2123;
+    let marker_mask: u64 = 0xffff;
+    let carriage_return: u8 = 13;
+    let newline: u8 = 10;
+    let shebang_start = if n >= bom_bytes && (word_at(in b, 0, 8) & bom_mask) == utf8_bom {
+        bom_bytes
+    } else {
+        0
+    };
     let mut t = if classify {
         tokens_new(n)
     } else {
@@ -745,7 +757,22 @@ fn lex_tokens(
         let w = word_at(in b, at, 8);
         let info = BYTE_INFO[w & 255];
         let class = wrapping_u8(info);
-        let (scanned, end) = if class == 3 {
+        let (scanned, end) = if at == 0 && shebang_start != 0 {
+            (k_bom(), shebang_start)
+        } else if at == shebang_start && (w & marker_mask) == shebang_marker {
+            let mut end = add(at, 2);
+            loop {
+                if end >= n {
+                    break;
+                }
+                let c = byte(in b, end);
+                if c == carriage_return || c == newline {
+                    break;
+                }
+                end = inc(end);
+            }
+            (k_shebang(), end)
+        } else if class == 3 {
             lower(in b, at, w)
         } else if class == 7 {
             let first = byte_of(w, 0);
@@ -815,5 +842,5 @@ fn lex_tokens(
 
 // Trivia kinds: whitespace, line and block comments.
 pub fn trivia_kind(k: u8) -> bool {
-    k <= 2
+    k <= k_block_comment() || k == k_bom() || k == k_shebang()
 }

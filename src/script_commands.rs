@@ -1,0 +1,879 @@
+//! Single-file script CLI and execution tiers.
+use crate::{DEFAULT_FUEL, package_diagnostics, tool_commands, vsys_commands};
+use std::{
+    collections::BTreeSet,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process,
+};
+use vesper::{
+    ffi_lowering,
+    packages::script::{self, Frontmatter, Script, Tier},
+    runtime::Value,
+};
+use vesper_loom_cas::{CasError, DerivationInputs, Domain, ObjectId, Store, blob_id};
+
+const AGENT_MODE: &str = "VESPER_AGENT_MODE";
+const CACHE_OVERRIDE: &str = "VESPER_SCRIPT_CACHE";
+const EMBED_FLAG: &str = "--embed";
+const SHEBANG_OPTION_PREFIX_LENGTH: u64 = 5;
+const WASI_BACKEND_OPTION: &str = "wasi_backend";
+const CALLER_DERIVATION: &str = "vesper.script.caller.v1";
+const CALLER_OBJECT_SUFFIX: &str = ".o";
+
+#[derive(Default)]
+struct Options {
+    tier: Option<Tier>,
+    ceiling: Option<BTreeSet<String>>,
+    fuel: Option<u64>,
+    locked: bool,
+    read: Vec<OsString>,
+    write: Vec<OsString>,
+    env: Vec<OsString>,
+}
+
+impl Options {
+    fn set_tier(&mut self, tier: Tier) -> Result<(), String> {
+        if self.tier.replace(tier).is_some() {
+            return Err("choose one of --aot, --jit or --sandbox".into());
+        }
+        Ok(())
+    }
+
+    fn parse(
+        &mut self,
+        flag: &OsStr,
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> Result<(), String> {
+        let text = flag.to_str().ok_or("script option is not UTF-8")?;
+        let (name, inline) = text
+            .split_once('=')
+            .map_or((text, None), |(name, value)| (name, Some(value)));
+        if inline.is_none()
+            && let Some(tier) = script_tier(name)
+        {
+            return self.set_tier(tier);
+        }
+        let mut value = || {
+            inline
+                .map(OsString::from)
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match (name, inline) {
+            ("--locked", None) => self.locked = true,
+            ("--allow-read", _) => self.read.push(value()?),
+            ("--allow-write", _) => self.write.push(value()?),
+            ("--allow-env", _) => self.env.push(value()?),
+            ("--fuel", _) => {
+                self.fuel = Some(
+                    value()?
+                        .to_str()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&v| v > 0)
+                        .ok_or("--fuel requires a positive integer")?,
+                );
+            }
+            ("--capability-ceiling", _) => self.ceiling = Some(parse_ceiling(value()?)?),
+            _ => return Err(format!("unknown script option '{text}'")),
+        }
+        Ok(())
+    }
+}
+
+fn parse_ceiling(value: OsString) -> Result<BTreeSet<String>, String> {
+    let text = value.to_str().ok_or("--capability-ceiling must be UTF-8")?;
+    if text.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut names = BTreeSet::new();
+    let mut start = 0;
+    let mut brackets = 0usize;
+    for (i, c) in text.char_indices().chain([(text.len(), ',')]) {
+        match c {
+            '[' => brackets += 1,
+            ']' => {
+                brackets = brackets
+                    .checked_sub(1)
+                    .ok_or("unbalanced capability ceiling")?
+            }
+            ',' if brackets == 0 => {
+                let name = text[start..i].trim();
+                if name.is_empty() || !names.insert(name.to_owned()) {
+                    return Err("empty or repeated capability in --capability-ceiling".into());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if brackets != 0 {
+        return Err("unbalanced capability ceiling".into());
+    }
+    Ok(names)
+}
+
+pub(crate) fn path_is_script(path: &Path) -> bool {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ves"))
+        && !path.is_dir()
+    {
+        return true;
+    }
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(SHEBANG_OPTION_PREFIX_LENGTH).read_to_end(&mut bytes))
+        .is_ok()
+        && bytes
+            .strip_prefix(vesper_syntax::lexer::UTF8_BOM.as_bytes())
+            .unwrap_or(&bytes)
+            .starts_with(vesper_syntax::lexer::SHEBANG_PREFIX.as_bytes())
+}
+
+pub(crate) fn is_script_source(source: &str) -> bool {
+    let (_, shebang) = vesper_syntax::lexer::script_prefix(source);
+    shebang != 0
+        || source[..vesper_syntax::lexer::script_header_end(source)]
+            .lines()
+            .any(|line| {
+                line.trim_start_matches(vesper_syntax::lexer::UTF8_BOM)
+                    .strip_prefix(vesper_syntax::lexer::INNER_DOC_PREFIX)
+                    .is_some_and(|doc| doc.trim() == "```loom")
+            })
+        || script::has_syntax(source)
+}
+
+pub(crate) fn uses_script_entry(argv: &[OsString]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if first == "resolve" && argv.get(1).is_some_and(|arg| arg == EMBED_FLAG) {
+        return true;
+    }
+    if first.to_str().and_then(script_tier).is_some() || direct_script(first) {
+        return true;
+    }
+    let Some(command @ ("run" | "jit" | "check" | "build")) = first.to_str() else {
+        return false;
+    };
+    argv[1..].iter().any(|arg| {
+        (matches!(command, "run" | "jit") && (is_script_flag(arg) || arg == "--"))
+            || (!arg.as_encoded_bytes().starts_with(b"-")
+                && (source_selects_script(Path::new(arg))
+                    || command == "run" && agent_mode() && path_is_script(Path::new(arg))))
+    })
+}
+
+pub(crate) fn is_embed_flag(flag: &OsStr) -> bool {
+    flag == EMBED_FLAG
+}
+
+fn direct_script(arg: &OsStr) -> bool {
+    !arg.as_encoded_bytes().starts_with(b"-")
+        && arg.to_str().is_none_or(|name| {
+            !crate::COMPILER_COMMANDS.contains(&name) && !tool_commands::TOOLS.contains(&name)
+        })
+        && path_is_script(Path::new(arg))
+}
+
+fn source_selects_script(path: &Path) -> bool {
+    path_is_script(path) && fs::read_to_string(path).is_ok_and(|source| is_script_source(&source))
+}
+
+fn agent_mode() -> bool {
+    env::var_os(AGENT_MODE).is_some_and(|value| value == "1")
+}
+
+fn is_script_flag(flag: &OsStr) -> bool {
+    flag.to_str().is_some_and(|flag| {
+        let name = flag.split_once('=').map_or(flag, |(name, _)| name);
+        script_tier(name).is_some()
+            || matches!(
+                name,
+                "--allow-read"
+                    | "--allow-write"
+                    | "--allow-env"
+                    | "--capability-ceiling"
+                    | "--locked"
+            )
+    })
+}
+
+fn script_tier(flag: &str) -> Option<Tier> {
+    match flag {
+        "--aot" => Some(Tier::Aot),
+        "--jit" => Some(Tier::Jit),
+        "--sandbox" => Some(Tier::Sandbox),
+        _ => None,
+    }
+}
+
+pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
+    let Some(first) = argv.first() else {
+        return Ok(None);
+    };
+    if first == "resolve" && argv.get(1).is_some_and(|arg| is_embed_flag(arg)) {
+        let [_, _, path] = argv else {
+            return Err("usage: vesper resolve --embed SCRIPT.ves".into());
+        };
+        resolve_embed(Path::new(path))?;
+        return Ok(Some(0));
+    }
+    let cli_run = first == "run";
+    let cli_jit = first == "jit";
+    let direct = direct_script(first);
+    let direct_tier = first.to_str().and_then(script_tier);
+    if !direct && direct_tier.is_none() && !cli_run && !cli_jit {
+        return Ok(None);
+    }
+    let mut options = Options::default();
+    let (path, trailing) = if direct {
+        (&argv[0], argv[1..].to_vec())
+    } else if let Some(tier) = direct_tier {
+        let path = argv.get(1).ok_or("missing script file")?;
+        if !path_is_script(Path::new(path)) {
+            return Err("a direct tier flag must be followed by a script path".into());
+        }
+        // env -S can source this flag from the script itself. In agent mode
+        // a native override must use an explicit run or jit command.
+        if !agent_mode() {
+            options.set_tier(tier)?;
+        }
+        (path, argv[2..].to_vec())
+    } else {
+        let dashdash = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+        let launcher_args = &argv[1..dashdash];
+        let flag = launcher_args.iter().any(|arg| is_script_flag(arg));
+        let source_script = launcher_args
+            .iter()
+            .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+            .any(|arg| {
+                source_selects_script(Path::new(arg))
+                    || cli_run && agent_mode() && path_is_script(Path::new(arg))
+            });
+        if !flag && !source_script && dashdash == argv.len() {
+            return Ok(None);
+        }
+        if launcher_args
+            .iter()
+            .any(|arg| arg == "--help" || arg == "-h")
+        {
+            print!("{}", crate::SCRIPT_HELP);
+            return Ok(Some(0));
+        }
+        if cli_jit {
+            options.set_tier(Tier::Jit)?;
+        }
+        let mut args = launcher_args.iter();
+        let mut path = None;
+        while let Some(arg) = args.next() {
+            if arg.as_encoded_bytes().starts_with(b"-") {
+                options.parse(arg, &mut args.by_ref().cloned())?;
+            } else if path.replace(arg).is_some() {
+                return Err(
+                    "expected a single script path, followed by script arguments after --".into(),
+                );
+            }
+        }
+        (
+            path.ok_or("missing script file")?,
+            argv.get(dashdash + 1..).unwrap_or_default().to_vec(),
+        )
+    };
+    let path = Path::new(path);
+    // `run PACKAGE -- ...` remains on the package CLI.
+    if !direct && path.is_dir() && !argv.iter().any(|arg| is_script_flag(arg)) {
+        return Ok(None);
+    }
+    let source =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let front =
+        Frontmatter::read(&source).map_err(|error| format!("{}: {error}", path.display()))?;
+    let tier = options
+        .tier
+        .or_else(|| {
+            if agent_mode() {
+                Some(Tier::Sandbox)
+            } else {
+                front.tier()
+            }
+        })
+        .unwrap_or(Tier::Aot);
+    if tier != Tier::Sandbox
+        && (!options.read.is_empty()
+            || !options.write.is_empty()
+            || !options.env.is_empty()
+            || options.fuel.is_some())
+    {
+        return Err(
+            "--allow-read, --allow-write, --allow-env and --fuel require --sandbox for a script"
+                .into(),
+        );
+    }
+    let target = (tier == Tier::Sandbox).then_some(vesper::wasm_backend::TARGET);
+    let jit_args = (tier == Tier::Jit).then(|| {
+        std::iter::once(path.as_os_str().to_owned())
+            .chain(trailing.iter().cloned())
+            .collect::<Vec<_>>()
+    });
+    let script = script::load(
+        path,
+        &source,
+        front,
+        script::LoadOptions {
+            target,
+            cli_ceiling: options.ceiling.as_ref(),
+            locked: options.locked,
+            jit_args: jit_args.as_deref(),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !script.package.ok() {
+        package_diagnostics(&script.package, &script.package.diagnostics, false);
+        return Err("script package failed to load".into());
+    }
+    let imports = script.package.imports(None)?;
+    let checked =
+        ffi_lowering::check_module(&script.package.module, &imports).map_err(|error| {
+            let localized: Vec<_> = error
+                .diagnostics
+                .iter()
+                .map(|d| script.package.sources.localize(d))
+                .collect();
+            package_diagnostics(&script.package, &localized, false);
+            error.to_string()
+        })?;
+    verify_effects(&script, &checked)?;
+    let entry = checked
+        .world()
+        .functions
+        .get("main")
+        .ok_or("missing main function")?;
+    if !entry.params.is_empty()
+        || !(vesper::numeric::is_integer_name(entry.result.name())
+            || matches!(entry.result.name(), "Unit" | ""))
+    {
+        return Err("script main must take no arguments and return an integer or Unit".into());
+    }
+    #[cfg(windows)]
+    crate::script_windows::guard_process_tree()
+        .map_err(|error| format!("could not supervise the Windows script process tree: {error}"))?;
+    let status = match tier {
+        Tier::Jit => {
+            let host =
+                vsys_commands::host_symbols(&imports.for_host_calls(checked.calls()), "jit", &[])?;
+            let symbols: Vec<_> = host
+                .iter()
+                .map(|(name, addr)| (name.as_str(), *addr))
+                .collect();
+            let result = checked
+                .jit_with_options("main", &symbols, true)
+                .map_err(|e| e.to_string())?;
+            exit_value(result)?
+        }
+        Tier::Aot => {
+            let cached = cache(&script, &source, tier, |output, cache| {
+                let command = vsys_commands::Command {
+                    command: "build",
+                    format: "",
+                    package: &script.package,
+                    module: &script.package.module,
+                    entry: "main",
+                    output: Some(output.to_owned()),
+                    target: None,
+                    optimize: true,
+                    linker: "cc",
+                    link_search: &[],
+                    json: false,
+                    exclusive: false,
+                };
+                if let Some(partition) = script.aot_partition(&checked, &imports) {
+                    let caller = cache.caller_object(&script, &partition)?;
+                    let dependencies = checked
+                        .with_lowering(None, |world| {
+                            vesper::native::export::object(world, &partition.libraries, None, true)
+                        })
+                        .map_err(|error| error.to_string())?;
+                    vsys_commands::link_objects(
+                        &command,
+                        &checked,
+                        &imports,
+                        output,
+                        &caller,
+                        Some(&dependencies),
+                    )
+                    .map(|_| ())
+                } else {
+                    vsys_commands::build(&command, &checked, &imports).map(|_| ())
+                }
+            })?;
+            launch(&cached, path, &trailing)?
+        }
+        Tier::Sandbox => {
+            let cached = cache(&script, &source, tier, |output, _| {
+                let artifact = vesper::wasm_backend::compile_script(checked.world(), "main")
+                    .map_err(|e| e.to_string())?;
+                vesper::atomic_file::atomic_write(output, &artifact.component)
+            })?;
+            let mut args = vec![
+                cached.into_os_string(),
+                options.fuel.unwrap_or(DEFAULT_FUEL).to_string().into(),
+            ];
+            for (flag, values) in [
+                ("--allow-read", options.read),
+                ("--allow-write", options.write),
+                ("--allow-env", options.env),
+            ] {
+                for value in values {
+                    args.extend([OsString::from(flag), value]);
+                }
+            }
+            args.extend([OsString::from("--"), path.as_os_str().to_owned()]);
+            args.extend(trailing);
+            tool_commands::exit_code(tool_commands::run(tool_commands::SANDBOX_TOOL, &args)?)
+        }
+    };
+    Ok(Some(status))
+}
+
+fn resolve_embed(path: &Path) -> Result<(), String> {
+    let fs_error = |error| format!("{}: {error}", path.display());
+    let target = path.canonicalize().map_err(fs_error)?;
+    let source = fs::read_to_string(&target).map_err(fs_error)?;
+    match script::embed_lock(path, &source)? {
+        Ok(output) if output == source => Ok(()),
+        Ok(output) => {
+            let permissions = target.metadata().map_err(fs_error)?.permissions();
+            if fs::read_to_string(&target).map_err(fs_error)? != source {
+                return Err(format!("{} changed during resolution", path.display()));
+            }
+            vesper::atomic_file::atomic_write_with_permissions(
+                &target,
+                output.as_bytes(),
+                Some(permissions),
+            )
+        }
+        Err(package) => {
+            package_diagnostics(&package, &package.diagnostics, false);
+            Err("script package failed to resolve".into())
+        }
+    }
+}
+
+fn verify_effects(script: &Script, checked: &ffi_lowering::ForeignChecked) -> Result<(), String> {
+    let root = script.package.root_module;
+    for function in checked
+        .world()
+        .functions
+        .values()
+        .filter(|function| script.package.sources.file_at(function.span.start) == root)
+    {
+        for effect in &function.effects.instances {
+            if !allowed(&script.ceiling, effect) {
+                return Err(format!(
+                    "E0115: function {} requests {} outside the script capability ceiling",
+                    function.name, effect.name
+                ));
+            }
+        }
+    }
+    for call in checked.calls() {
+        let capability = format!("Ffi[{}]", call.library);
+        if !script.ceiling.contains(&capability) {
+            return Err(format!(
+                "E0115: foreign call requests {capability} outside the script capability ceiling"
+            ));
+        }
+        if script.forbid_unsafe_ffi && script.package.sources.file_at(call.span.start) == root {
+            return Err(format!(
+                "E0115: direct calls to {} require forbid_unsafe_ffi = false",
+                call.library
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check(script: &Script, json: bool, target: Option<&str>) -> Result<(), String> {
+    let imports = script
+        .package
+        .imports(target.filter(|target| *target != vesper::wasm_backend::TARGET))?;
+    let checked =
+        ffi_lowering::check_module(&script.package.module, &imports).map_err(|error| {
+            let localized: Vec<_> = error
+                .diagnostics
+                .iter()
+                .map(|d| script.package.sources.localize(d))
+                .collect();
+            package_diagnostics(&script.package, &localized, json);
+            error.to_string()
+        })?;
+    verify_effects(script, &checked)
+}
+
+fn allowed(ceiling: &BTreeSet<String>, effect: &vesper::ast::Effect) -> bool {
+    if let Some(library) = effect.name.strip_prefix(ffi_lowering::EFFECT_PREFIX) {
+        return ceiling.contains(&format!("Ffi[{library}]"));
+    }
+    if effect.args.is_empty()
+        || matches!(effect.name.as_str(), "Alloc" | "Fail") && ceiling.contains(&effect.name)
+    {
+        return ceiling.contains(&effect.name);
+    }
+    ceiling.contains(&format!(
+        "{}[{}]",
+        effect.name,
+        effect
+            .args
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    ))
+}
+
+fn exit_value(value: Value) -> Result<i32, String> {
+    match value {
+        Value::Int(n) | Value::SInt(n, _) => Ok(n as i32),
+        Value::UInt(n, _) => Ok(n as i32),
+        Value::Wide { pattern, .. } => Ok(pattern as i32),
+        Value::Tuple(parts) if parts.is_empty() => Ok(0),
+        other => Err(format!("invalid script exit value {other}")),
+    }
+}
+
+fn launch(exe: &Path, script: &Path, args: &[OsString]) -> Result<i32, String> {
+    let mut command = process::Command::new(exe);
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.arg0(script);
+        Err(format!("{}: {}", exe.display(), command.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = script;
+        command
+            .status()
+            .map(tool_commands::exit_code)
+            .map_err(|e| format!("{}: {e}", exe.display()))
+    }
+}
+
+fn cache_root() -> Result<PathBuf, String> {
+    let absolute = |var| {
+        env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let root = absolute(CACHE_OVERRIDE).or_else(|| {
+        if cfg!(windows) {
+            absolute("LOCALAPPDATA").map(|p| p.join("Vesper/Cache/scripts"))
+        } else if cfg!(target_os = "macos") {
+            absolute("HOME").map(|p| p.join("Library/Caches/org.vesper-lang/scripts"))
+        } else {
+            absolute("XDG_CACHE_HOME")
+                .or_else(|| absolute("HOME").map(|p| p.join(".cache")))
+                .map(|p| p.join("vesper/scripts"))
+        }
+    });
+    root.ok_or_else(|| {
+        format!("cannot locate a user cache; set {CACHE_OVERRIDE} to an absolute directory")
+    })
+}
+
+struct ArtifactCache<'a> {
+    root: &'a Path,
+    cas: &'a Store,
+    compiler: &'a str,
+    host: &'a str,
+}
+
+impl ArtifactCache<'_> {
+    fn caller_object(
+        &self,
+        script: &Script,
+        partition: &script::AotPartition,
+    ) -> Result<Vec<u8>, String> {
+        let isa = vesper::native::object_isa_optimized(partition.caller.world(), None, true)?;
+        let id = self.input(&partition.caller_input)?;
+        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, self.compiler)
+            .with_target(self.host)
+            .with_input("caller", id);
+        for flag in isa.flags().iter().chain(isa.isa_flags()) {
+            inputs = inputs.with_option(flag.name, flag.value_string());
+        }
+        for (name, implementation) in &script.dependency_inputs {
+            let bytes = match partition.interfaces.get(name) {
+                Some(interface) => interface.as_bytes(),
+                None => implementation,
+            };
+            inputs = inputs.with_input(name, self.input(bytes)?);
+        }
+        let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |output| {
+            let bytes = partition
+                .caller
+                .with_lowering(None, |world| {
+                    vesper::native::script_caller_object(world, "main", None, &partition.imports)
+                })
+                .map_err(|error| error.to_string())?;
+            fs::write(output, bytes).map_err(|error| error.to_string())
+        })?;
+        Ok(bytes)
+    }
+
+    fn input(&self, bytes: &[u8]) -> Result<ObjectId, String> {
+        self.cas
+            .put_blob(Domain::Source, bytes)
+            .map(|input| input.id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn artifact(
+        &self,
+        inputs: &DerivationInputs,
+        suffix: &str,
+        build: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(ObjectId, Vec<u8>), String> {
+        let key = inputs.key().map_err(|error| error.to_string())?;
+        let lock_path = self.root.join(format!("lock-{}", key.0.to_hex()));
+        let filesystem = |error: io::Error| format!("{}: {error}", lock_path.display());
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(filesystem)?;
+        lock.lock().map_err(filesystem)?;
+        let cached = self.cas.lookup_derivation(inputs).and_then(|record| {
+            record
+                .map(|id| self.cas.read_blob(&id).map(|bytes| (id, bytes)))
+                .transpose()
+        });
+        match cached {
+            Ok(Some(artifact)) => Ok(artifact),
+            Ok(None)
+            | Err(
+                CasError::NotFound(_)
+                | CasError::Corrupt { .. }
+                | CasError::CorruptDerivationRecord { .. },
+            ) => {
+                let scratch = Scratch::new(self.root)?;
+                let path = scratch.0.join(format!("script{suffix}"));
+                build(&path)?;
+                let output = self
+                    .cas
+                    .put_file(Domain::Artifact, &path)
+                    .map_err(|error| error.to_string())?
+                    .id;
+                self.cas
+                    .publish_derivation(inputs, output)
+                    .map_err(|error| error.to_string())?;
+                let bytes = self
+                    .cas
+                    .read_blob(&output)
+                    .map_err(|error| error.to_string())?;
+                Ok((output, bytes))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+fn cache(
+    script: &Script,
+    source: &str,
+    tier: Tier,
+    build: impl FnOnce(&Path, &ArtifactCache<'_>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let root = cache_root()?;
+    let filesystem = |error: io::Error| format!("{}: {error}", root.display());
+    let mut directory = fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&root).map_err(filesystem)?;
+    let meta = fs::symlink_metadata(&root).map_err(filesystem)?;
+    if !meta.is_dir() || !cache_is_private(&meta) {
+        return Err(format!(
+            "{} must be a private directory owned by the current user",
+            root.display()
+        ));
+    }
+    let cas = Store::open(root.join("cas")).map_err(|error| error.to_string())?;
+    let normalized = normalized_source(source);
+    let source_id = cas
+        .put_blob(Domain::Source, normalized.as_bytes())
+        .map_err(|e| e.to_string())?
+        .id;
+    let compiler = compiler_identity().map_err(filesystem)?;
+    let (host, _) = vesper::packages::vsys_target(None)?;
+    let name = match tier {
+        Tier::Aot => "aot",
+        Tier::Sandbox => "sandbox",
+        Tier::Jit => unreachable!(),
+    };
+    let cache = ArtifactCache {
+        root: &root,
+        cas: &cas,
+        compiler: &compiler,
+        host,
+    };
+    let mut inputs = DerivationInputs::new(Domain::Artifact, "vesper.script.v1", &compiler)
+        .with_target(host)
+        .with_option("tier", name)
+        .with_option(
+            "capability_ceiling",
+            script.ceiling.iter().cloned().collect::<Vec<_>>().join(","),
+        )
+        .with_input("script", source_id);
+    for (name, digest) in &script.dependency_inputs {
+        let id = cas
+            .put_blob(Domain::Source, digest)
+            .map_err(|error| error.to_string())?
+            .id;
+        inputs = inputs.with_input(name, id);
+    }
+    let suffix = if tier == Tier::Sandbox {
+        let hooks = vesper::codegen_swap::installed();
+        let backend = if hooks.wasm.is_some() {
+            "vesper"
+        } else if hooks.script_wasm_fallback.is_some() {
+            "rust-with-vesper-fallback"
+        } else {
+            "rust"
+        };
+        inputs = inputs.with_option(WASI_BACKEND_OPTION, backend);
+        ".wasm"
+    } else {
+        env::consts::EXE_SUFFIX
+    };
+    let (object, bytes) = cache.artifact(&inputs, suffix, |path| build(path, &cache))?;
+    let path = root.join(format!("{}{suffix}", object.digest.to_hex()));
+    let existing = fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        && fs::read(&path).is_ok_and(|actual| blob_id(Domain::Artifact, &actual) == object);
+    if !existing {
+        let scratch = Scratch::new(&root)?;
+        let output = scratch.0.join("materialized");
+        vesper::atomic_file::atomic_write(&output, &bytes)?;
+        if tier == Tier::Aot {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&output, fs::Permissions::from_mode(0o700))
+                    .map_err(filesystem)?;
+            }
+        }
+        if let Err(error) = fs::rename(output, &path) {
+            // Windows can deny replacement while another invocation runs it.
+            if !fs::read(&path).is_ok_and(|actual| blob_id(Domain::Artifact, &actual) == object) {
+                return Err(filesystem(error));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn normalized_source(source: &str) -> String {
+    use vesper_syntax::lexer;
+    let (bom, shebang) = lexer::script_prefix(source);
+    let start = if shebang == 0 {
+        bom
+    } else {
+        let end = bom + shebang;
+        end + lexer::script_line_ending(&source[end..])
+    };
+    let (tokens, _) = lexer::lex(source);
+    let mut output = String::with_capacity(source.len() - start);
+    for token in tokens.iter().filter(|token| token.span.end > start) {
+        let spelling = &source[token.span.start.max(start)..token.span.end];
+        if token.kind.trivia() {
+            output.push_str(&spelling.replace("\r\n", "\n"));
+        } else {
+            output.push_str(spelling);
+        }
+    }
+    output
+}
+
+fn compiler_identity() -> io::Result<String> {
+    use object::{Object, read::ReadCache};
+    let path = env::current_exe()?;
+    let stash = ReadCache::new(fs::File::open(&path)?);
+    if let Ok(object) = object::File::parse(&stash) {
+        if let Ok(Some(id)) = object.build_id() {
+            return Ok(format!("elf-{}", blake3::hash(id).to_hex()));
+        }
+        if let Ok(Some(uuid)) = object.mach_uuid() {
+            return Ok(format!("macho-{}", blake3::hash(&uuid).to_hex()));
+        }
+        if let Ok(Some(record)) = object.pdb_info() {
+            return Ok(format!(
+                "pe-{}-{}",
+                blake3::hash(&record.guid()).to_hex(),
+                record.age()
+            ));
+        }
+    }
+    let mut digest = blake3::Hasher::new();
+    io::copy(&mut fs::File::open(path)?, &mut digest)?;
+    Ok(digest.finalize().to_hex().to_string())
+}
+
+fn cache_is_private(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments and only queries the caller.
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(root: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = root.join(format!(
+                ".stage-{}-{}",
+                process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}

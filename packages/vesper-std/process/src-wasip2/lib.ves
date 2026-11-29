@@ -258,6 +258,69 @@ pub fn discard(sink c: ProcCommand) eff [Ffi[StdProcess]] {
 // ---------------------------------------------------------------------------
 // Running a command: refused on WASI.
 
+pub linear struct Pipeline {
+    stages: ChunkSeq[ProcCommand],
+}
+
+pub enum PipelineError {
+    PipelineSpawnFailed(u64, IoError),
+    PipelineWaitFailed(u64, IoError),
+    PipelineStageFailed(u64, ExitStatus),
+    PipelineTimedOut,
+    PipelineInterrupted(u32),
+}
+
+pub fn pipeline(sink first: ProcCommand) -> Pipeline {
+    let mut stages = ChunkSeq::new[ProcCommand]();
+    stages.push(first);
+    Pipeline { stages: stages }
+}
+
+pub fn pipe_append(inout pipeline: Pipeline, sink next: ProcCommand) {
+    pipeline.stages.push(next);
+}
+
+// WASI can compose commands and report the unsupported launch normally.
+fn pipe_commands(sink first: ProcCommand, sink next: ProcCommand) -> Pipeline {
+    pipe_command(pipeline(first), next)
+}
+
+fn pipe_command(sink previous: Pipeline, sink next: ProcCommand) -> Pipeline {
+    let mut previous = previous;
+    pipe_append(inout previous, next);
+    previous
+}
+
+pub fn discard_pipeline(sink pipeline: Pipeline) eff [Ffi[StdProcess]] {
+    let Pipeline { stages } = pipeline;
+    let mut stages = stages;
+    loop {
+        match stages.pop() {
+            Option::Some(command) => discard(command),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(stages);
+    } with {
+        return unit => unit,
+        raise(error, resume) => (),
+    }
+}
+
+pub fn run_checked_timeout(
+    sink pipeline: Pipeline,
+    timeout: Option[u64]
+) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    let _ = timeout;
+    discard_pipeline(pipeline);
+    Result::Err(PipelineError::PipelineSpawnFailed(0, io_kind(unsupported())))
+}
+
+pub fn run_checked(sink pipeline: Pipeline) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    run_checked_timeout(pipeline, Option::None)
+}
+
 pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     let kind = if c.nul {
         invalid_input()

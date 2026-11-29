@@ -50,32 +50,31 @@ pub fn main() -> c_int {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let code = std::thread::Builder::new()
-        .name("vesper".to_owned())
-        .stack_size(crate::CLI_STACK_BYTES)
-        .spawn(binding::main_code)
-        .expect("spawn the vesper CLI thread")
-        .join()
-        // Passes catch their panics; the Vesper code does not unwind.
-        .unwrap_or(PANIC_EXIT);
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    let script = crate::script_commands::uses_script_entry(&argv);
+    let code = if script {
+        binding::delegate()
+    } else {
+        std::thread::Builder::new()
+            .name("vesper".to_owned())
+            .stack_size(crate::CLI_STACK_BYTES)
+            .spawn(binding::main_code)
+            .expect("spawn the vesper CLI thread")
+            .join()
+            // Passes catch their panics; the Vesper code does not unwind.
+            .unwrap_or(PANIC_EXIT)
+    };
     if code == binding::delegate() {
         // Dispatch through `cli` directly and return `c_int` rather than
         // calling `crate::main()` / `std::process::exit`: on Windows MSVC,
         // `std::process::exit` calls `ExitProcess`, skipping C `atexit(report)`
         // (`VESPER_HYBRID_STATS=1`).
         const _: fn() = crate::main;
-        if let Some(tool_code) =
-            crate::tool_commands::dispatch(|c| crate::COMPILER_COMMANDS.contains(&c))
-        {
+        if let Some(tool_code) = crate::dispatch_tool() {
             let _ = io::stdout().flush();
             return tool_code as c_int;
         }
-        let result = std::thread::Builder::new()
-            .name("vesper".to_owned())
-            .stack_size(crate::CLI_STACK_BYTES)
-            .spawn(crate::cli)
-            .expect("spawn the vesper CLI thread")
-            .join();
+        let result = crate::run_cli_thread(script);
         let _ = io::stdout().flush();
         return match result {
             Ok(Ok(())) => 0,

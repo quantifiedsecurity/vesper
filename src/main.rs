@@ -6,6 +6,11 @@ mod forge_commands;
 mod lib_commands;
 mod lint_commands;
 mod package_graph;
+mod script_commands;
+#[cfg(unix)]
+mod script_signals;
+#[cfg(windows)]
+mod script_windows;
 mod sim_host;
 mod tool_commands;
 mod tool_facts;
@@ -25,6 +30,7 @@ use vesper::{
 };
 
 const HELP: &str = "Vesper — modal ownership and lexical effects\n\nUsage: vesper <command> [FILE|DIR] [options]   (most commands take one .ves file; check/run/jit/build/emit also take a package directory with a Loom.toml; see vesper <command> --help)\n\nCommands:\n  forge   Check and expand explicit source Expr macros (forge --help)\n  grammar Validate canonical protocol bytes and Arrow IPC\n  verify  Kernel-check formatter document models (--format), or refute a contract (--refute)\n  fuzz    Crucible fuzzing of a source function (fuzz --help)\n  migrate Lift C/Rust signatures into .ves/.vsys (migrate --help)\n  replay  Verify and replay a Chrono .vchrono bundle (replay --help)\n  ebpf    Pre-flight verify an eBPF program (ebpf check --help)\n  fmt     Format supported source without changing tokens/comments\n  highlight  Chroma semantic highlighting: --html, --ansi, --json, --css (highlight --help)\n  shot    Render an SVG or 1x-4x PNG code card (shot --help)\n  lint    Analyze checked source and validate supported fixes\n  doc     Generate checked API docs, heatmaps and a search bundle (doc --help)\n  test    Run unit tests, or run doctests with --doc\n  bench   Measure finite scalar source kernels (bench --help)\n  check   Check types, effects, ownership, and places\n  run     Execute with the one-shot effect stack machine\n  jit     Execute native code with Cranelift\n  build   Compile and link a native executable (-o <path>), or a C-ABI library (--lib)\n  emit    Emit cst, hir, ir, clif, object, lean, or interface (--emit <kind>)\n  resolve Resolve or validate a locked local Loom catalog\n  graph   Inspect a solution snapshot (see graph --help)\n  sbom    Emit a CycloneDX snapshot inventory (see sbom --help)\n  audit   Audit declared dependencies against local policies (see audit --help)\n  top     Inspect Pulse fiber telemetry and linear obligations (top --help)\n  publish Run offline release gates and publish to a local CAS (publish --help)\n  json    Validate bounded JSON documents (see json --help)\n  traceparent  Validate W3C TraceContext v00 (see traceparent --help)\n  simd    Run the native byte scanner (see simd --help)\n  proof-audit  Kernel-replay local Lean artifacts (see proof-audit --help)\n  attest  Verify and import configured-key signed artifacts (see attest --help)\n  cas     Ingest, verify and materialize local content (see cas --help)\n  semver  Compare baseline and candidate interface JSON files\n  lsp     Serve incremental diagnostics over stdio\n\nOptions:\n  -o <path>       Output file (stdout for textual output by default)\n  --emit <kind>   Output format (default: ir)\n  --package <id>  Interface namespace (@org/name or std/name)\n  --entry <name>  Entry function (default: main)\n  --include-tests  check/run/jit: enable test-only declarations\n  --fuel <steps>  Evaluation step limit (default: 10000000)\n  --target <triple>  Object/executable target (default: host)\n  --target-features <list>  With --target: CPU features to use, as Rust's names (ssse3,avx2,...; cargo's CARGO_CFG_TARGET_FEATURE)\n  --linker <path>    Linker for build (default: cc)\n  --link-search <dir>  build: a directory the linker searches for .vsys libraries (repeatable)\n  --codegen verified  build: direct verified code generator (scalar subset, no Cranelift)\n  --no-opt       Disable equality saturation (both optimizers)\n  --no-ast-opt   run/jit/emit: disable only the AST optimizer\n  --no-ir-opt    run/jit/emit: disable only the IR optimizer\n  --verify=<list>    Run Stage-5 verifiers on emitted Cranelift (const-time,stack,realtime,detfloat,all)\n  --verify-<name>    One verifier (--verify-const-time, --verify-stack, ...)\n  --verify-policy <file>  Verifier policy JSON (vesper.native-verifiers/1)\n  --lib          build: a C-ABI library object (--lib-name, --interface, --rust-binding, --rust-types, --instance f[T])\n  --tee          build: write the TDX RTMR / CCA REM measurement of the executable\n  --json         Machine-readable diagnostics\n  -h, --help     Show help\n  -V, --version  Show version\n";
+const SCRIPT_HELP: &str = "\nScripts:\n  vesper [--aot | --jit | --sandbox] SCRIPT.ves [ARGS...]\n  vesper run [--aot | --jit | --sandbox] [--locked]\n             [--capability-ceiling LIST] SCRIPT.ves [-- ARGS...]\n  Sandbox options: --allow-read DIR, --allow-write DIR, --allow-env NAME, --fuel STEPS\n";
 /// Stack for the CLI thread. The checker, parser and lowering recurse over
 /// expression depth (bounded by their own budgets), and debug builds use large
 /// frames. Windows gives the main thread only 1 MiB, which a 25-deep generic
@@ -63,15 +69,11 @@ const COMPILER_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
-    if let Some(code) = tool_commands::dispatch(|c| COMPILER_COMMANDS.contains(&c)) {
+    if let Some(code) = dispatch_tool() {
         process::exit(code);
     }
-    let result = std::thread::Builder::new()
-        .name("vesper".to_owned())
-        .stack_size(CLI_STACK_BYTES)
-        .spawn(cli)
-        .expect("spawn the vesper CLI thread")
-        .join();
+    let argv: Vec<_> = env::args_os().skip(1).collect();
+    let result = run_cli_thread(script_commands::uses_script_entry(&argv));
     match result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -80,6 +82,49 @@ fn main() {
         }
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+fn run_cli_thread(script: bool) -> std::thread::Result<Result<(), String>> {
+    #[cfg(unix)]
+    let guard = if script {
+        match script_signals::SignalMask::block_exit_signals() {
+            Ok(mask) => Some(mask),
+            Err(error) => return Ok(Err(format!("cannot set script signal mask: {error}"))),
+        }
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let previous = guard.as_ref().map(script_signals::SignalMask::previous);
+    #[cfg(not(unix))]
+    let _ = script;
+    // A JIT script must be able to defer SIGINT and SIGTERM while it
+    // owns pipeline children. Only the CLI thread can receive them.
+    std::thread::Builder::new()
+        .name("vesper".to_owned())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(move || {
+            #[cfg(unix)]
+            if let Some(mask) = previous {
+                script_signals::SignalMask::restore(&mask)
+                    .map_err(|error| format!("cannot restore script signal mask: {error}"))?;
+            }
+            cli()
+        })
+        .expect("spawn the vesper CLI thread")
+        .join()
+}
+
+fn dispatch_tool() -> Option<i32> {
+    tool_commands::dispatch(|c| {
+        COMPILER_COMMANDS.contains(&c)
+            || c == "resolve"
+                && env::args_os()
+                    .nth(2)
+                    .is_some_and(|arg| script_commands::is_embed_flag(&arg))
+            || !tool_commands::TOOLS.contains(&c)
+                && script_commands::path_is_script(std::path::Path::new(c))
+    })
 }
 fn format_version_banner() -> String {
     format!(
@@ -91,13 +136,19 @@ fn format_version_banner() -> String {
 }
 
 fn cli() -> Result<(), String> {
+    let raw_args: Vec<_> = env::args_os().skip(1).collect();
+    if script_commands::uses_script_entry(&raw_args)
+        && let Some(code) = script_commands::execute(&raw_args)?
+    {
+        process::exit(code);
+    }
     let mut args = env::args().skip(1).peekable();
     let Some(command) = args.next() else {
-        print!("{HELP}");
+        print!("{HELP}{SCRIPT_HELP}");
         return Ok(());
     };
     if command == "--help" || command == "-h" {
-        print!("{HELP}");
+        print!("{HELP}{SCRIPT_HELP}");
         return Ok(());
     }
     if command == "--version" || command == "-V" {
@@ -232,9 +283,10 @@ fn cli() -> Result<(), String> {
                 )
             }
             "--help" | "-h" => {
-                print!("{HELP}");
+                print!("{HELP}{SCRIPT_HELP}");
                 return Ok(());
             }
+            "--" if matches!(command.as_str(), "run" | "jit") && input.is_some() => break,
             _ if lib.flag(&a, &mut args)? => {}
             _ if a.starts_with('-') => return Err(format!("unknown option '{a}'")),
             _ => {
@@ -282,7 +334,9 @@ fn cli() -> Result<(), String> {
     let input = input.ok_or("missing source file; see --help")?;
     // Lane F0: a directory with a Loom.toml is a package; its modules and
     // path dependencies are assembled into one module (`vesper::packages`).
-    let loaded = if vesper::packages::is_package(std::path::Path::new(&input)) {
+    let input_path = std::path::Path::new(&input);
+    let mut script_source = None;
+    let loaded = if vesper::packages::is_package(input_path) {
         if command == "emit" && format == "cst" {
             return Err("--emit cst takes one source file, not a package".into());
         }
@@ -300,11 +354,39 @@ fn cli() -> Result<(), String> {
         }
         Some(assembled)
     } else {
-        None
+        let source = fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
+        let assembled = if matches!(command.as_str(), "check" | "build")
+            && target.as_deref() != Some("bpf")
+            && script_commands::is_script_source(&source)
+        {
+            let front = vesper::packages::script::Frontmatter::read(&source)
+                .map_err(|e| format!("{input}: {e}"))?;
+            let script = vesper::packages::script::load(
+                input_path,
+                &source,
+                front,
+                vesper::packages::script::LoadOptions {
+                    target: target.as_deref(),
+                    include_tests,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("{input}: {e}"))?;
+            if !script.package.ok() {
+                package_diagnostics(&script.package, &script.package.diagnostics, json);
+                return Err("script package failed to load".into());
+            }
+            script_commands::check(&script, json, target.as_deref())?;
+            Some(script.package)
+        } else {
+            None
+        };
+        script_source = Some(source);
+        assembled
     };
     let original = match &loaded {
         Some(p) => p.sources.combined(),
-        None => fs::read_to_string(&input).map_err(|e| format!("{input}: {e}"))?,
+        None => script_source.expect("source was read for a single file"),
     };
     if command == "build" && target.as_deref() == Some("bpf") {
         // Compiler eBPF target (§27): verified BPF ELF object with BTF.
@@ -775,8 +857,9 @@ fn package_diagnostics(
             out.push(v);
         }
         for d in ds {
+            let d = package.sources.for_display(d);
             let mut v = serde_json::to_value(&d.diagnostic).unwrap_or_default();
-            v["file"] = serde_json::Value::String(file_name(d).to_owned());
+            v["file"] = serde_json::Value::String(file_name(&d).to_owned());
             out.push(v);
         }
         println!("{}", serde_json::Value::Array(out));
@@ -786,6 +869,7 @@ fn package_diagnostics(
         eprintln!("error[{}]: {} ({file})", d.code, d.message);
     }
     for d in ds {
+        let d = package.sources.for_display(d);
         match d.file {
             Some(f) => diagnostics(
                 &files[f].display,

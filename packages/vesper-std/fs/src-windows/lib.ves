@@ -139,20 +139,22 @@ fn u8_at(in s: Slice[u8], i: u64) -> u8 {
     }
 }
 
+const PATH_PREFIX_THRESHOLD: u64 = 240;
+const PATH_SEPARATOR: u16 = 92;
+const ALTERNATE_PATH_SEPARATOR: u16 = 47;
+const PATH_DOT: u16 = 46;
+const VERBATIM_MARKER: u16 = 63;
+const DRIVE_SEPARATOR: u16 = 58;
+const MIN_THREE_BYTE_CODEPOINT: u32 = 0x800;
+const MIN_FOUR_BYTE_CODEPOINT: u32 = 0x10000;
+const MAX_UNICODE_CODEPOINT: u32 = 0x10ffff;
+const UNC_U: u16 = 85;
+const UNC_N: u16 = 78;
+const UNC_C: u16 = 67;
+
 fn utf8_to_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
     let n = src.len();
-    let mut out: ChunkSeq[u16] = ChunkSeq::with_capacity[u16](wrapping_add(n, 4));
-    let mut long_abs = false;
-    if n >= 240 && u8_at(in src, 1) == 58 {
-        let s2 = u8_at(in src, 2);
-        if s2 == 47 || s2 == 92 {
-            long_abs = true;
-            out.push(92);
-            out.push(92);
-            out.push(63);
-            out.push(92);
-        }
-    }
+    let mut out: ChunkSeq[u16] = ChunkSeq::with_capacity[u16](n);
     let mut i: u64 = 0;
     loop {
         if i >= n {
@@ -163,11 +165,7 @@ fn utf8_to_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
             return raise_kind(invalid_input());
         }
         if b0 < 128 {
-            if long_abs && b0 == 47 {
-                out.push(92);
-            } else {
-                out.push(wrapping_u16(b0));
-            }
+            out.push(wrapping_u16(b0));
             i = wrapping_add(i, 1);
         } else if b0 >= 194 && b0 <= 223 && wrapping_add(i, 1) < n {
             let b1 = widen_u32(u8_at(in src, wrapping_add(i, 1)));
@@ -184,6 +182,9 @@ fn utf8_to_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
                 return raise_kind(invalid_input());
             }
             let cp = wrapping_shl_u32(b0 & 15, 12) | wrapping_shl_u32(b1 & 63, 6) | (b2 & 63);
+            if cp < MIN_THREE_BYTE_CODEPOINT {
+                return raise_kind(invalid_input());
+            }
             out.push(wrapping_u16(cp));
             i = wrapping_add(i, 3);
         } else if b0 >= 240 && b0 <= 244 && wrapping_add(i, 3) < n {
@@ -197,7 +198,10 @@ fn utf8_to_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
                 | wrapping_shl_u32(b1 & 63, 12)
                 | wrapping_shl_u32(b2 & 63, 6)
                 | (b3 & 63);
-            let adj = wrapping_sub(cp, 65536);
+            if cp < MIN_FOUR_BYTE_CODEPOINT || cp > MAX_UNICODE_CODEPOINT {
+                return raise_kind(invalid_input());
+            }
+            let adj = wrapping_sub(cp, MIN_FOUR_BYTE_CODEPOINT);
             out.push(wrapping_u16(wrapping_add(55296, wrapping_shr_u32(adj, 10))));
             out.push(wrapping_u16(wrapping_add(56320, adj & 1023)));
             i = wrapping_add(i, 4);
@@ -205,7 +209,147 @@ fn utf8_to_utf16(in src: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
             return raise_kind(invalid_input());
         }
     }
-    out
+    if out.len() < PATH_PREFIX_THRESHOLD {
+        return out;
+    }
+    match extended_path(in out.as_slice()) {
+        Option::Some(path) => path,
+        Option::None => out,
+    }
+}
+
+fn path_unit(in path: Slice[u16], at: u64) -> u16 {
+    path.try_get(at).unwrap_or(0)
+}
+
+fn is_path_separator(unit: u16) -> bool {
+    unit == PATH_SEPARATOR || unit == ALTERNATE_PATH_SEPARATOR
+}
+
+fn skip_path_separators(in path: Slice[u16], start: u64) -> u64 {
+    let mut at = start;
+    loop {
+        if at >= path.len() || !is_path_separator(path_unit(in path, at)) {
+            return at;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+fn path_component_end(in path: Slice[u16], start: u64) -> u64 {
+    let mut at = start;
+    loop {
+        if at >= path.len() || is_path_separator(path_unit(in path, at)) {
+            return at;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+// Extended paths bypass Win32's slash and dot-segment processing. Do that
+// processing first and keep .. confined to the drive or UNC share root.
+fn extended_path(in path: Slice[u16]) -> Option[ChunkSeq[u16]] {
+    let unc = is_path_separator(path_unit(in path, 0)) && is_path_separator(path_unit(in path, 1));
+    let root_marker = path_unit(in path, 2);
+    if unc && (root_marker == VERBATIM_MARKER || root_marker == PATH_DOT) {
+        return Option::None;
+    }
+    let mut out = ChunkSeq::new[u16]();
+    out.push(PATH_SEPARATOR);
+    out.push(PATH_SEPARATOR);
+    out.push(VERBATIM_MARKER);
+    out.push(PATH_SEPARATOR);
+    let mut at: u64 = 0;
+    if unc {
+        let server_end = path_component_end(in path, 2);
+        let share_start = skip_path_separators(in path, server_end);
+        let share_end = path_component_end(in path, share_start);
+        if server_end == 2 || share_start == share_end {
+            return Option::None;
+        }
+        out.push(UNC_U);
+        out.push(UNC_N);
+        out.push(UNC_C);
+        out.push(PATH_SEPARATOR);
+        out.extend(in path[2..server_end]);
+        out.push(PATH_SEPARATOR);
+        out.extend(in path[share_start..share_end]);
+        at = share_end;
+    } else if path_unit(in path, 1) == DRIVE_SEPARATOR && is_path_separator(path_unit(in path, 2)) {
+        out.extend(in path[0..2]);
+        at = 2;
+    } else {
+        // Drive-relative paths need the caller's current drive directory.
+        return Option::None;
+    }
+    out.push(PATH_SEPARATOR);
+    let mut starts = ChunkSeq::new[u64]();
+    loop {
+        at = skip_path_separators(in path, at);
+        if at >= path.len() {
+            break;
+        }
+        let end = path_component_end(in path, at);
+        let length = wrapping_sub(end, at);
+        let dot = path_unit(in path, at) == PATH_DOT;
+        if dot && length == 2 && path_unit(in path, wrapping_add(at, 1)) == PATH_DOT {
+            if starts.len() > 0 {
+                let last = wrapping_sub(starts.len(), 1);
+                out.truncate(starts.try_get(last).unwrap_or(out.len()));
+                starts.truncate(last);
+            }
+        } else if !(dot && length == 1) {
+            starts.push(out.len());
+            if starts.len() > 1 {
+                out.push(PATH_SEPARATOR);
+            }
+            out.extend(in path[at..end]);
+        }
+        at = end;
+    }
+    let last = wrapping_sub(path.len(), 1);
+    if starts.len() > 0 && is_path_separator(path_unit(in path, last)) {
+        out.push(PATH_SEPARATOR);
+    }
+    Option::Some(out)
+}
+
+test {
+    fn matches_extended_path(in input: Str, in want: Str) -> bool {
+        let mut units = ChunkSeq::new[u16]();
+        for byte in input.as_bytes() {
+            units.push(widen_u16(byte));
+        }
+        match extended_path(in units.as_slice()) {
+            Option::Some(actual) => {
+                if actual.len() != want.as_bytes().len() {
+                    return false;
+                }
+                for index in 0..actual.len() {
+                    if actual.try_get(index).unwrap_or(0)
+                        != widen_u16(u8_at(in want.as_bytes(), index))
+                    {
+                        return false;
+                    }
+                }
+                true
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_extended_drive_path() -> bool {
+        matches_extended_path(in "C:/one/./two/../three/", in "\\\\?\\C:\\one\\three\\")
+    }
+
+    fn test_extended_unc_stays_within_share() -> bool {
+        matches_extended_path(
+            in "//server/share/../one/../../two",
+            in "\\\\?\\UNC\\server\\share\\two"
+        )
+    }
 }
 
 fn open_handle(in path: Slice[u8], access: u32, disp: u32) -> u64 eff [Ffi[StdFs], Fail[IoError]] {

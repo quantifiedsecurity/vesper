@@ -1,0 +1,219 @@
+// Runtime support for a script's derived command line. Flag comparisons only
+// inspect the option name, so values can retain arbitrary native argv bytes.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+pub use @vesper-std/fmt::{parse_i64, parse_u64};
+
+const DASH: u8 = 45;
+const EQUAL: u8 = 61;
+const CUTOFF: Str = "--";
+const FIRST_ARGUMENT: u64 = 1;
+const HELP_STATUS: i64 = 0;
+const USAGE_STATUS: i64 = 2;
+const OUTPUT_ERROR_STATUS: i64 = 1;
+
+pub struct FieldSpec {
+    long: String,
+    short: String,
+    flag: bool,
+}
+
+pub enum Arguments {
+    CliHelp,
+    CliInvalid(String),
+    CliValues(ChunkSeq[Option[ChunkSeq[u8]]]),
+}
+
+pub fn field_spec(sink long: String, sink short: String, flag: bool) -> FieldSpec {
+    FieldSpec { long: long, short: short, flag: flag }
+}
+
+fn byte(in bytes: Slice[u8], offset: u64) -> u8 {
+    match bytes.try_get(offset) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+
+fn matches_name(in argument: Slice[u8], end: u64, in name: Str) -> bool {
+    let expected = name.as_bytes();
+    if expected.len() != end || end == 0 {
+        return false;
+    }
+    for index in 0..end {
+        if byte(in argument, index) != byte(in expected, index) {
+            return false;
+        }
+    }
+    true
+}
+
+fn equals_offset(in bytes: Slice[u8]) -> u64 {
+    for index in 0..bytes.len() {
+        if byte(in bytes, index) == EQUAL {
+            return index;
+        }
+    }
+    bytes.len()
+}
+
+fn tail(in bytes: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::with_capacity[u8](wrapping_sub(bytes.len(), start));
+    for index in start..bytes.len() {
+        value.push(byte(in bytes, index));
+    }
+    value
+}
+
+pub fn supplied(in entries: Slice[Option[ChunkSeq[u8]]], index: u64) -> bool {
+    match entries.try_get(index) {
+        Option::Some(entry) => match entry {
+            Option::Some(_) => true,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+pub fn field_bytes(in entries: Slice[Option[ChunkSeq[u8]]], index: u64) -> Option[ChunkSeq[u8]] {
+    match entries.try_get(index) {
+        Option::Some(entry) => match entry {
+            Option::Some(value) => Option::Some(tail(in value.as_slice(), 0)),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn find_field(
+    in specs: Slice[FieldSpec],
+    in entries: Slice[Option[ChunkSeq[u8]]],
+    in argument: Slice[u8],
+    name_end: u64,
+    option: bool
+) -> Option[u64] {
+    for index in 0..specs.len() {
+        match specs.try_get(index) {
+            Option::Some(spec) => {
+                if option {
+                    if matches_name(in argument, name_end, in spec.long)
+                        || matches_name(in argument, name_end, in spec.short)
+                    {
+                        return Option::Some(index);
+                    }
+                } else if !spec.flag && !supplied(in entries, index) {
+                    return Option::Some(index);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+pub fn collect(
+    in specs: Slice[FieldSpec],
+    in help: Str,
+    in help_short: Str
+) -> Arguments eff [Ffi[StdEnv]] {
+    let mut entries = ChunkSeq::with_capacity[Option[ChunkSeq[u8]]](specs.len());
+    for index in 0..specs.len() {
+        entries.push(Option::None);
+    }
+    let mut positional_only = false;
+    let mut at = FIRST_ARGUMENT;
+    let count = arg_count();
+    loop {
+        if at >= count {
+            break;
+        }
+        let argument = match arg_bytes(at) {
+            Option::Some(argument) => argument,
+            Option::None => return Arguments::CliInvalid("could not read argument"),
+        };
+        at = wrapping_add(at, 1);
+        let size = argument.len();
+        if !positional_only && matches_name(in argument.as_slice(), size, in CUTOFF) {
+            positional_only = true;
+            continue;
+        }
+        let option = !positional_only && size > 1 && byte(in argument.as_slice(), 0) == DASH;
+        if option
+            && (matches_name(in argument.as_slice(), size, in help)
+                || matches_name(in argument.as_slice(), size, in help_short))
+        {
+            return Arguments::CliHelp;
+        }
+        let name_end = if option {
+            equals_offset(in argument.as_slice())
+        } else {
+            size
+        };
+        let index = match find_field(
+            in specs,
+            in entries.as_slice(),
+            in argument.as_slice(),
+            name_end,
+            option
+        ) {
+            Option::Some(index) => index,
+            Option::None => {
+                if option {
+                    return Arguments::CliInvalid("unknown option");
+                }
+                return Arguments::CliInvalid("unexpected positional argument");
+            },
+        };
+        if supplied(in entries.as_slice(), index) {
+            return Arguments::CliInvalid("option supplied more than once");
+        }
+        let flag = match specs.try_get(index) {
+            Option::Some(spec) => spec.flag,
+            Option::None => return Arguments::CliInvalid("invalid option index"),
+        };
+        let value = if !option {
+            argument
+        } else if flag {
+            if name_end != size {
+                return Arguments::CliInvalid("switch does not take a value");
+            }
+            ChunkSeq::new[u8]()
+        } else if name_end != size {
+            tail(in argument.as_slice(), wrapping_add(name_end, 1))
+        } else {
+            let next = match arg_bytes(at) {
+                Option::Some(next) => next,
+                Option::None => return Arguments::CliInvalid("option requires a value"),
+            };
+            if matches_name(in next.as_slice(), next.len(), in CUTOFF) {
+                return Arguments::CliInvalid("option requires a value");
+            }
+            at = wrapping_add(at, 1);
+            next
+        };
+        entries.try_set(index, Option::Some(value));
+    }
+    Arguments::CliValues(entries)
+}
+
+pub fn show_help(in text: Str) -> i64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in text.as_bytes());
+        HELP_STATUS
+    } with {
+        return status => status,
+        raise(error, resume) => OUTPUT_ERROR_STATUS,
+    }
+}
+
+pub fn usage_error(in message: Str) -> i64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in "error: ".as_bytes());
+        write_stderr(in message.as_bytes());
+        write_stderr(in "\nUse --help for usage.\n".as_bytes());
+        USAGE_STATUS
+    } with {
+        return status => status,
+        raise(error, resume) => USAGE_STATUS,
+    }
+}

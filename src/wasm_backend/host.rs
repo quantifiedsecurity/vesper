@@ -221,6 +221,13 @@ pub(crate) fn capabilities(world: &World, entry: &str) -> Result<Vec<HostCapabil
                     }
                 )));
             }
+            (None, _) if crate::ffi_lowering::is_foreign_effect(&e.name) => {
+                return Err(WasmError::unsupported(
+                    super::Unsupported::ForeignHostCapability,
+                    entry,
+                    format!("the Rust backend cannot lower {} to WASI", e.name),
+                ));
+            }
             (None, _) => {
                 return Err(WasmError::Entry(format!(
                     "the entry must handle effect {}: the host provides only Stdout, Clock and Trace",

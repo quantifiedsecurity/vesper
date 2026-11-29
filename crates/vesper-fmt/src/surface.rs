@@ -139,13 +139,13 @@ pub(super) fn syntax(
     {
         macro_source::charge_profile(tokens, macros, work)?;
     }
-    let has_sugar = syntax
+    let has_surface_extensions = syntax
         .descendants()
-        .any(|n| parser::is_sugar_node(n.kind()));
+        .any(|n| parser::is_sugar_node(n.kind()) || n.kind() == parser::SCRIPT_CLI_ATTRIBUTE);
     if let Some(d) = surface.diagnostics.first() {
         // The batch macro parser skips test-only items. A mixed-module error
         // there must not be accepted through its recovery CST.
-        if opaque && !has_sugar && !test_block {
+        if opaque && !has_surface_extensions && !test_block {
             return Ok((macro_source::syntax(source, tokens, limits, work)?, profile));
         }
         return Err(core_error.unwrap_or(Error::Syntax {
@@ -166,6 +166,8 @@ pub(super) fn syntax(
                     parser::SURFACE_MACRO_DECL
                         | parser::SURFACE_MACRO_CALL
                         | parser::SURFACE_MACRO_ARG
+                        | parser::SCRIPT_CLI_ATTRIBUTE
+                        | parser::SCRIPT_CLI_RANGE
                 )
         })
         .map(|n| {
@@ -177,7 +179,7 @@ pub(super) fn syntax(
             )
         })
         .collect();
-    if opaque && !has_sugar {
+    if opaque && !has_surface_extensions {
         return Ok((macro_source::syntax(source, tokens, limits, work)?, profile));
     }
     if !macro_tokens_in_groups(&syntax) {

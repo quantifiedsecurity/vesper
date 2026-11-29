@@ -99,7 +99,10 @@ pub fn run(c: Command<'_>) -> Result<(), String> {
             Ok(())
         }
         "build" if wasm => build_wasm(&c, &checked),
-        "build" => build(&c, &checked, &imports),
+        "build" => {
+            println!("built {}", build(&c, &checked, &imports)?.display());
+            Ok(())
+        }
         "run" => {
             // The evaluator reaches the same host functions as `jit`.
             let host = eval_host_in(
@@ -135,7 +138,7 @@ pub(crate) fn eval_host_in(
 /// The host functions for `imports`: every function of a library from the
 /// shared library its link name names ([`host_libraries`]), looked for in
 /// `search` first.
-fn host_symbols(
+pub(crate) fn host_symbols(
     imports: &Imports,
     command: &str,
     search: &[PathBuf],
@@ -380,11 +383,11 @@ mod host_libraries {
     }
 }
 
-fn build(
+pub(crate) fn build(
     c: &Command<'_>,
     checked: &ffi_lowering::ForeignChecked,
     imports: &Imports,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if c.entry != "main" {
         return Err("build currently requires entry 'main'".into());
     }
@@ -400,8 +403,6 @@ fn build(
         return Err("executable main must take no arguments and return an integer or Unit".into());
     }
     let path = c.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
-    let scratch = LinkScratch::new(&path)?;
-    let object = scratch.0.join("vesper.o");
     // `native_code` runs the verifiers that capability effects
     // (`ConstTime`, `Realtime`, `DetFloat`) imply, as for any executable.
     let (bytes, _) = checked
@@ -417,7 +418,20 @@ fn build(
             )
         })
         .map_err(|e| e.to_string())?;
-    fs::write(&object, bytes).map_err(|e| e.to_string())?;
+    link_objects(c, checked, imports, &path, &bytes, None)
+}
+
+pub(crate) fn link_objects(
+    c: &Command<'_>,
+    checked: &ffi_lowering::ForeignChecked,
+    imports: &Imports,
+    path: &std::path::Path,
+    caller: &[u8],
+    dependencies: Option<&[u8]>,
+) -> Result<PathBuf, String> {
+    let scratch = LinkScratch::new(path)?;
+    let object = scratch.0.join("vesper.o");
+    fs::write(&object, caller).map_err(|e| e.to_string())?;
     // A package's objects provide its static libraries
     // (manuscript §16.3): they link in place of `lib<name>.a`.
     // A package's objects link only when the executable calls one of the
@@ -433,10 +447,13 @@ fn build(
             _ => true,
         },
     );
-    let objects = package_objects(c, &scratch.0, &used)?;
-    let built = link_executable(c, &object, &objects, &path, &names)?;
-    println!("built {}", built.display());
-    Ok(())
+    let mut objects = package_objects(c, &scratch.0, &used)?;
+    if let Some(bytes) = dependencies {
+        let dependency_object = scratch.0.join("vesper-dependencies.o");
+        fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
+        objects.push(dependency_object);
+    }
+    link_executable(c, &object, &objects, path, &names)
 }
 
 /// A private staging directory beside the output for source compilation and
@@ -543,6 +560,9 @@ fn link_executable(
     }
     let mut link = crate::host_linker(c.linker);
     link.arg(object).args(objects).arg("-o").arg(path);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && c.target.is_none() {
+        link.arg("-Wl,-adhoc_codesign");
+    }
     for dir in c.link_search {
         link.arg("-L").arg(dir);
     }
