@@ -79,13 +79,14 @@ use self::declare::{
 };
 use @vesper/check-data::util::{le_word_at, stage2_heap_mark, stage2_heap_reset};
 use self::generic::{
-    HOMES_ENTRY, HOME_HEADER_WORDS, InstancePlans, NO_INSTANCE_PLAN, home_entry, instance_plans
+    HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_GIVEN, InstancePlans,
+    NO_INSTANCE_PLAN, home_entry, instance_plans, main_file
 };
 use self::views::{graph_views};
 use @vesper/bounds-hoist::hoists::{VIEW_STEPS_SHIFT};
 
 // The answer's status words.
-const OK: u64 = 0;
+pub const OK: u64 = 0;
 const FAILED: u64 = 1;
 // A request flag word that is set.
 pub const SET: u64 = 1;
@@ -709,13 +710,29 @@ fn plans_of(
     in program: Slice[u8],
     in foreign: Slice[u8],
     in d: Declared,
-    executable: bool
+    executable: bool,
+    in main: Slice[u8]
 ) -> Plans {
     // A generic instance takes the plan of its own substituted graph
     // (generic.ves), never its generic graph's. On the optimize path every
     // graph is planned with the small-enum facts (facts.ves).
     let from = stage2_heap_mark();
-    let all = instance_plans(in program, in foreign, d.name_at.len(), d.optimize, executable);
+    // A main file (`executable_main`) gives the optimize path's planning;
+    // none (one run) plans here.
+    let mode = if main.len() == 0 {
+        INSTANCE_ALL
+    } else {
+        INSTANCE_GIVEN
+    };
+    let all = instance_plans(
+        in program,
+        in foreign,
+        d.name_at.len(),
+        d.optimize,
+        executable,
+        mode,
+        in main
+    );
     // The instance planner's own read of the walk is dead now (GiBs on a
     // compiler-sized program, #2931).
     let generic = keep_instance_plans(in all, from);
@@ -885,7 +902,7 @@ fn push_dec(inout out: ChunkSeq[u8], value: u64) {
 
 // The library object of one request (see the top of this file).
 pub fn library_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, false, PHASE_ALL, in NO_WALK.as_bytes())
+    object_of(in req, false, PHASE_ALL, in NO_WALK.as_bytes(), in NO_WALK.as_bytes())
 }
 
 // `library_object`'s answer to `req` read back: whether it built the
@@ -914,7 +931,7 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // 128-bit entries or v2 glue. The C runtime's `main` is the entry, which
 // the host links with `cc <object> -o <path> -lm`.
 pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_ALL, in NO_WALK.as_bytes())
+    object_of(in req, true, PHASE_ALL, in NO_WALK.as_bytes(), in NO_WALK.as_bytes())
 }
 
 // `executable_object` in several runs, each with all of Stage 2's 4 GiB
@@ -931,7 +948,7 @@ pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]]
 // (`library_walk_calls_input_rest`'s `rest`), one for the optimize flag,
 // then the calls input the segment ended with.
 pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_WALK, in NO_WALK.as_bytes())
+    object_of(in req, true, PHASE_WALK, in NO_WALK.as_bytes(), in NO_WALK.as_bytes())
 }
 
 // The inliner in three runs (@vesper/library-ir `library_inline_input`,
@@ -1003,10 +1020,56 @@ fn executable_walk_more(in walk: Slice[u8], segment: u64) -> ChunkSeq[u8] {
 
 pub fn executable_object_walked(
     in req: Slice[u8],
+    in walk: Slice[u8],
+    in main: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    object_of(in req, true, PHASE_DEFINE, in walk, in main)
+}
+
+// The body plans' heaviest step in runs of its own (#2931): from the
+// request and the last walk file, `executable_facts` answers the facts
+// file (@vesper/native-lib generic.ves `facts_answer`: the optimize path's
+// planner input for the whole program); from that, `executable_main`
+// answers the main file (`main_file`: that planning's answers), which
+// `executable_object_walked` then takes instead of planning. Each answers
+// `OK` and its file, or `FAILED` and the error.
+pub fn executable_facts(
+    in req: Slice[u8],
     in walk: Slice[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_DEFINE, in walk)
+    object_of(in req, true, PHASE_FACTS, in walk, in NO_WALK.as_bytes())
 }
+
+pub fn executable_main(in facts: Slice[u8]) -> ChunkSeq[u8] {
+    let main = main_file(in facts);
+    if main.len() == 0 {
+        return failure(in MALFORMED_FACTS.as_bytes());
+    }
+    main_answer(in main)
+}
+
+// `OK` and `file`; an empty file is the one-word `MAIN_NONE` file.
+fn main_answer(in file: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
+        wrapping_add(
+            wrapping_add(file.len(), WORD_BYTES),
+            wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS)
+        )
+    );
+    push64(inout out, OK);
+    if file.len() == 0 {
+        push64(inout out, WORD_BYTES);
+        push64(inout out, MAIN_NONE_WORD);
+        return out;
+    }
+    put_str(inout out, in file.as_slice());
+    out
+}
+
+// generic.ves `MAIN_NONE`: the facts file of a program the optimize path
+// does not plan as a whole.
+const MAIN_NONE_WORD: u64 = 0;
+const MALFORMED_FACTS: Str = "malformed facts file";
 
 // The walk file's header words: `rest` and the optimize flag.
 const WALK_FILE_WORDS: u64 = 2;
@@ -1040,6 +1103,7 @@ fn walk_failure(status: u64) -> ChunkSeq[u8] {
 const PHASE_ALL: u64 = 0;
 const PHASE_WALK: u64 = 1;
 const PHASE_DEFINE: u64 = 2;
+const PHASE_FACTS: u64 = 3;
 // No walk file (`PHASE_ALL`, `PHASE_WALK`).
 const NO_WALK: Str = "";
 const MALFORMED_WALK: Str = "malformed walk file";
@@ -1165,7 +1229,14 @@ fn copy_instance_plans(in g: InstancePlans) -> InstancePlans {
         at: dup_words(in g.at),
         generic: dup_words(in g.generic),
         why: dup_words(in g.why),
+        facts: dup_bytes(in g.facts),
     }
+}
+
+fn dup_bytes(in seq: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::with_capacity[u8](seq.len());
+    out.extend(in seq.as_slice());
+    out
 }
 
 // One bulk copy.
@@ -1179,7 +1250,8 @@ fn object_of(
     in req: Slice[u8],
     executable: bool,
     phase: u64,
-    in walk_in: Slice[u8]
+    in walk_in: Slice[u8],
+    in main_in: Slice[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -1226,7 +1298,7 @@ fn object_of(
     // The declarations' own read of the program is dead now, and a
     // compiler-sized program's is more than a GiB (#2931).
     let d = keep_declared(sink d, declare_from);
-    if phase == PHASE_DEFINE {
+    if phase == PHASE_DEFINE || phase == PHASE_FACTS {
         if walk_in.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
             module_free(m);
             return failure(in MALFORMED_WALK.as_bytes());
@@ -1234,6 +1306,37 @@ fn object_of(
         let rest_in = walk_in.try_read_u64_le(0).unwrap_or(0);
         let walk_start = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
         let walk_end = walk_in.len();
+        if phase == PHASE_FACTS {
+            module_free(m);
+            let calls_len = wrapping_sub(calls_end, calls_start);
+            let from = if rest_in > calls_len {
+                calls_len
+            } else {
+                rest_in
+            };
+            let all = instance_plans(
+                in walk_in[walk_start..walk_end],
+                in req[wrapping_add(calls_start, from)..calls_end],
+                d.name_at.len(),
+                d.optimize,
+                executable,
+                INSTANCE_FACTS,
+                in NO_WALK.as_bytes()
+            );
+            let InstancePlans {
+                main: _main,
+                main_why: _main_why,
+                words: _words,
+                at: _at,
+                generic: _generic,
+                why: _why,
+                facts: answer
+            } = all;
+            if answer.len() == 0 {
+                return main_answer(in answer);
+            }
+            return answer;
+        }
         return define_walked(
             sink m,
             in req,
@@ -1245,7 +1348,8 @@ fn object_of(
             in walk_in[walk_start..walk_end],
             rest_in,
             locations,
-            executable
+            executable,
+            in main_in
         );
     }
     if phase == PHASE_WALK {
@@ -1279,7 +1383,8 @@ fn object_of(
         in walk.as_slice(),
         rest,
         locations,
-        executable
+        executable,
+        in NO_WALK.as_bytes()
     )
 }
 
@@ -1297,7 +1402,8 @@ fn define_walked(
     in walk: Slice[u8],
     rest: u64,
     locations: u64,
-    executable: bool
+    executable: bool,
+    in main: Slice[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
         calls.len()
@@ -1307,7 +1413,7 @@ fn define_walked(
     // Each step reads the walk's program again and leaves that read
     // behind: only its answer is kept (#2931).
     let plans_from = stage2_heap_mark();
-    let all_plans = plans_of(in walk, in calls[from..calls.len()], in d, executable);
+    let all_plans = plans_of(in walk, in calls[from..calls.len()], in d, executable, in main);
     let plans = keep_plans(in all_plans, plans_from);
     let count = d.ids.len();
     let callees_from = stage2_heap_mark();
