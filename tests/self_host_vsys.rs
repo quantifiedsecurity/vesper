@@ -131,6 +131,28 @@ fn vsys_matches_rust_across_repo_and_errors() {
         assert_eq!(vesper.first(), Some(&0), "{body}");
         assert_eq!(&vesper[1..], rust.canonical_bytes(), "{body}");
     }
+    let conditional = r#"
+        @cfg(os = "linux") const SIZE: u32 = 3;
+        @cfg(os = "macos") const SIZE: u32 = 4;
+        @cfg(os = "windows") const SIZE: u32 = 5;
+        wire struct Frame { payload: ByteArray[SIZE] }
+        @cfg(os = "linux", arch = "x86_64") @link_name("linux_x86") fn flush();
+        @link_name("linux_arm") @cfg(arch = "aarch64") @cfg(os = "linux") fn flush();
+        @cfg(os = "macos") @link_name("mac_arm") fn flush();
+        @cfg(os = "windows") @link_name("windows_x86") fn flush();
+    "#;
+    for (target, symbol) in
+        TARGETS
+            .into_iter()
+            .zip(["linux_x86", "linux_arm", "mac_arm", "windows_x86"])
+    {
+        let src = fill_placeholders(&format!("{header} {{ {conditional} }}"), target);
+        let rust = sys::parse(&src, Limits::default()).unwrap();
+        assert_eq!(rust.function("flush").unwrap().link_name(), Some(symbol));
+        let vesper = unpack_bytes(&entry.words(src.as_bytes()));
+        assert_eq!(vesper.first(), Some(&0), "{}", target.0);
+        assert_eq!(&vesper[1..], rust.canonical_bytes(), "{}", target.0);
+    }
     for body in [
         r#"@link_name("a-b") fn bad();"#,
         r#"@link_name("bad") callback F() -> ForeignVal[Unit];"#,
@@ -143,6 +165,12 @@ fn vsys_matches_rust_across_repo_and_errors() {
         "wire struct Frame { payload: ByteArray[COUNT] } const COUNT: u32 = 1048577;",
         "wire struct Frame { payload: ByteArray[COUNT], tail: u8 } const COUNT: u32 = 1048576;",
         "wire struct Frame { payload: ByteArray[COUNT] } const COUNT: u8 = 1; const COUNT: u8 = 2;",
+        r#"fn bad(); @cfg(os = "linux") fn bad();"#,
+        r#"enum A: u32 { One = 1 } @cfg(os = "linux") enum A: u32 { One = 1 } fn good();"#,
+        r#"wire struct A { value: u8 } @cfg(os = "linux") enum A: u32 { One = 1 } fn good();"#,
+        r#"@cfg(arch = "aarch64") const X: u32 = 2; wire struct A { value: ByteArray[X] } fn good();"#,
+        r#"@cfg(os = "linux", os = "macos") fn bad();"#,
+        r#"@cfg(os = "plan9") fn bad();"#,
     ] {
         let src = fill_placeholders(&format!("{header} {{ {body} }}"), TARGETS[0]);
         assert!(sys::parse(&src, Limits::default()).is_err(), "{body}");
