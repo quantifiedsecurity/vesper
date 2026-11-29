@@ -1,0 +1,168 @@
+// Entry views on the optimize path (#2653, #2873): the slice parameters a
+// graph reads once at entry, and the sequence fields of its `in` struct
+// parameters, as the request words `NativeCodegen::entry_views` makes.
+
+use @vesper/bounds-hoist::hoists::{VIEW_STEPS_SHIFT};
+use @vesper/bounds-hoist::pass::{entry_views};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{default_type};
+use @vesper/check-layout::{L_PRODUCT, layout_of, layouts_new};
+use @vesper/place-ir::{Program};
+use super::{SET, at64};
+
+// A header parameter's words before its paths: name, pass, path count,
+// type, span start and end.
+const HEADER_PARAM_WORDS: u64 = 6;
+// Where a header parameter's type word is after its paths: past its name,
+// pass and path count.
+const HEADER_PARAM_TYPE_AT: u64 = 3;
+// Where a header parameter's path count is: past its name and pass.
+const HEADER_PARAM_PATH_COUNT_AT: u64 = 2;
+// A view row's words before its reads: the parameter word and read count.
+const VIEW_ROW_HEADER_WORDS: u64 = 2;
+// The header's result and effects words after its parameters.
+const HEADER_RESULT_WORDS: u64 = 2;
+// The words of each bound pair and of each value (id, type).
+const BOUND_PAIR_WORDS: u64 = 2;
+const VALUE_WORDS: u64 = 2;
+// The words of the program header before its parameters: their count.
+const HEADER_PARAM_COUNT_WORDS: u64 = 1;
+// An absent index (`position`), field offset or parameter type.
+const NONE64: u64 = 18446744073709551615;
+const NONE32: u32 = 4294967295;
+const VIEW_PARAM_MASK: u64 = 4294967295;
+
+// `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
+// as the request words that `NativeCodegen::entry_views` makes: the view
+// count, then per view its parameter word (the index, with the field count
+// above `VIEW_STEPS_SHIFT`), read count, the reads' value indexes and its
+// fields' byte offsets. False when a header hoist is not such a view.
+pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64]) -> bool {
+    let rows = entry_views(in p, inout c.types, in c.names, fi);
+    if at64(in rows, 0) != SET {
+        return false;
+    }
+    let ids = value_ids(in p, fi);
+    let count_at = out.len();
+    out.push(0);
+    let mut nviews: u64 = 0;
+    let mut k: u64 = 1;
+    loop {
+        if k >= rows.len() {
+            break;
+        }
+        let word = at64(in rows, k);
+        let steps = word >> VIEW_STEPS_SHIFT;
+        out.push(word);
+        let nr = at64(in rows, wrapping_add(k, 1));
+        out.push(nr);
+        k = wrapping_add(k, VIEW_ROW_HEADER_WORDS);
+        for _ in 0..nr {
+            let index = position(in ids, at64(in rows, k));
+            if index == NONE64 {
+                return false;
+            }
+            out.push(index);
+            k = wrapping_add(k, 1);
+        }
+        // A sequence field of a struct parameter: each field's offset, from
+        // the parameter's type down (`Layout::field`).
+        let mut ty = param_type(in p, fi, word & VIEW_PARAM_MASK);
+        for _ in 0..steps {
+            let n = at64(in rows, k);
+            k = wrapping_add(k, 1);
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for _ in 0..n {
+                name.push(wrapping_u8(at64(in rows, k)));
+                k = wrapping_add(k, 1);
+            }
+            if ty == NONE32 {
+                return false;
+            }
+            let sym = c.names.lookup(in name.as_slice());
+            let (off, next) = field_of(inout c, ty, sym);
+            if off == NONE64 {
+                return false;
+            }
+            out.push(off);
+            ty = next;
+        }
+        nviews = wrapping_add(nviews, 1);
+    }
+    out.try_set(count_at, nviews)
+}
+
+// The byte offset and type of field `sym` of struct type `ty`, or NONE64.
+fn field_of(inout c: Ctx, ty: u32, sym: u32) -> (u64, u32) {
+    let mut ls = layouts_new();
+    let d = default_type(inout c.types, ty);
+    let l = layout_of(inout ls, inout c.types, inout c.names, in c.world, d);
+    if l == NONE32 || ls.node(l).kind != L_PRODUCT {
+        return (NONE64, NONE32);
+    }
+    let node = ls.node(l);
+    for j in 0..widen_u64(node.n) {
+        let lf = ls.lfield(wrapping_add(widen_u64(node.a), j));
+        if lf.name == sym {
+            return (wrapping_u64(widen_i64(lf.offset)), lf.ty);
+        }
+    }
+    (NONE64, NONE32)
+}
+
+// The type of parameter `index` of graph `fi`, or NONE32.
+fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
+    let f = p.function(fi);
+    let mut i = f.ha;
+    let np = p.op(i);
+    if index >= np {
+        return NONE32;
+    }
+    i = wrapping_add(i, HEADER_PARAM_COUNT_WORDS);
+    for k in 0..np {
+        let nproj = p.op(wrapping_add(i, HEADER_PARAM_PATH_COUNT_AT));
+        if k == index {
+            return wrapping_u32(p.op(wrapping_add(wrapping_add(i, HEADER_PARAM_TYPE_AT), nproj)));
+        }
+        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+    }
+    NONE32
+}
+
+// The value ids of graph `fi`'s header, in its order (the walk's value
+// indexes).
+fn value_ids(in p: Program, fi: u64) -> ChunkSeq[u64] {
+    let f = p.function(fi);
+    let mut i = f.ha;
+    let np = p.op(i);
+    i = wrapping_add(i, HEADER_PARAM_COUNT_WORDS);
+    for _ in 0..np {
+        // name, pass, path count and paths, type, span start and end
+        let nproj = p.op(wrapping_add(i, HEADER_PARAM_PATH_COUNT_AT));
+        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+    }
+    // result and effects, then the bounds' pairs and the names
+    i = wrapping_add(i, HEADER_RESULT_WORDS);
+    let nb = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nb, BOUND_PAIR_WORDS));
+    let nn = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), nn);
+    let nv = p.op(i);
+    i = wrapping_add(i, 1);
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..nv {
+        ids.push(p.op(i));
+        i = wrapping_add(i, VALUE_WORDS);
+    }
+    ids
+}
+
+// The index of `x` in `ids`, or NONE64.
+fn position(in ids: ChunkSeq[u64], x: u64) -> u64 {
+    for k in 0..ids.len() {
+        if at64(in ids, k) == x {
+            return k;
+        }
+    }
+    NONE64
+}
