@@ -294,6 +294,13 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::NonZero,
     ),
     (
+        "check-lower-input",
+        "@vesper/check-lower-input",
+        "packages/vesper-check-lower-input",
+        "lower_input_words(in \"\").len()",
+        CompilerExecCheck::NonZero,
+    ),
+    (
         "check-diagnostics",
         "@vesper/check-diagnostics",
         "packages/vesper-check-diagnostics",

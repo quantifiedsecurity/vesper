@@ -20,7 +20,10 @@
 // 0 I64, 1 F32, 2 F64, 3 I128.
 
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
+    u64_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, default_type, TyKind};
 use @vesper/check-data::world::{set_by_symbol};
@@ -37,6 +40,7 @@ use self::foreign::{ForeignFacts, read_foreign_facts};
 use self::body::{NO_LOCAL};
 use self::refusals::{WHY_NONE};
 use self::splits::{Splits, splits_new};
+use self::heap::{RESPINE_HALF_BYTES, respine};
 use @vesper/place-ir::codes::{Lit, Op, Tag, Term};
 
 const NONE32: u32 = 4294967295;
@@ -1786,20 +1790,151 @@ fn body_plans(sink codegen: Gen) -> ChunkSeq[u64] {
     body_plans_why(codegen, inout whys)
 }
 
+// Room kept ahead in the tables a function's plan or body grows, so that
+// `body_plans_why` can free Stage 2's heap past each function: the plan
+// words, the instruction plan, the value types, the handler stack and the
+// layout tables.
+const BODY_WORDS_RESERVE: u64 = 1048576;
+const PLAN_WORDS_RESERVE: u64 = 1048576;
+const VALUE_TYPES_RESERVE: u64 = 65536;
+const HSTACK_RESERVE: u64 = 1024;
+const LAYOUT_ROWS_RESERVE: u64 = 65536;
+
+// What a function's plan or body may leave behind in `Gen`: when these
+// are unchanged (or the plan and value types stay in their reserve), the
+// heap the function allocated is scratch.
+copy struct Footprint {
+    names: u64,
+    types: u64,
+    layouts: u64,
+    hstack: u64,
+    out: u64,
+}
+
+fn footprint(in g: Gen) -> Footprint {
+    Footprint {
+        names: g.ctx.names.len(),
+        types: g.ctx.types.size(),
+        layouts: g.layouts.rows(),
+        hstack: g.hstack.len(),
+        out: g.out.len(),
+    }
+}
+
+fn same_footprint(a: Footprint, b: Footprint) -> bool {
+    a.names == b.names
+        && a.types == b.types
+        && a.layouts == b.layouts
+        && a.hstack == b.hstack
+        && a.out == b.out
+}
+
+// The layout tables' rows when their room was last reserved: once a table
+// may have used half of `LAYOUT_ROWS_RESERVE` since then, it gets that much
+// room again (a reserve with room left would double the tables instead).
+// Whether the layout tables stayed in their room through the last
+// function, truncated rows included (`Layouts::peak`).
+fn layouts_fit(in g: Gen, reserved_at: u64) -> bool {
+    g.layouts.peak() <= add(reserved_at, LAYOUT_ROWS_RESERVE)
+}
+
+fn keep_layout_room(inout g: Gen, reserved_at: u64) -> u64 {
+    let rows = g.layouts.rows();
+    if g.layouts.peak() <= add(reserved_at, LAYOUT_ROWS_RESERVE / 2) {
+        return reserved_at;
+    }
+    g.layouts.reserve_rows(LAYOUT_ROWS_RESERVE);
+    rows
+}
+
 fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut codegen = codegen;
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let count = codegen.program.fn_count();
+    // Stage 2's heap frees nothing on its own (0 off Stage 2): each
+    // function's plan and body run past a mark, and the heap is reset to it
+    // when they left nothing behind but words in reserved room.
+    let mut freeing = stage2_heap_mark() != 0;
+    codegen.plan_from.reserve(count);
+    codegen.plan_to.reserve(count);
+    whys.reserve(count);
+    codegen.hstack.reserve(HSTACK_RESERVE);
+    codegen.layouts.reserve_rows(LAYOUT_ROWS_RESERVE);
+    let mut layout_rows = codegen.layouts.rows();
+    codegen.plan.reserve(PLAN_WORDS_RESERVE);
+    let mut plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
+    codegen.value_types.reserve(VALUE_TYPES_RESERVE);
+    let mut types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+    // The hole `respine` rebuilds the records in, before each reset.
+    let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let hole_end = if freeing {
+        hole.reserve(wrapping_mul(RESPINE_HALF_BYTES, 2));
+        stage2_heap_mark()
+    } else {
+        0
+    };
+    let mut half: u64 = 0;
     // Every function's instruction plan first: a handler's nested graphs
     // are planned inside the function that holds it (#2657).
-    for func_index in 0..codegen.program.fn_count() {
+    for func_index in 0..count {
         codegen.plan_from.push(codegen.plan.len());
+        let before = footprint(in codegen);
+        let mark = stage2_heap_mark();
         codegen.plan_function(func_index);
+        let fits = codegen.plan.len() <= plan_room && codegen.value_types.len() <= types_room;
+        if freeing
+            && fits
+            && layouts_fit(in codegen, layout_rows)
+            && same_footprint(before, footprint(in codegen))
+        {
+            let at = wrapping_sub(
+                hole_end,
+                wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
+            );
+            let outside = stage2_heap_swap(at);
+            respine(inout codegen);
+            let rebuilt = stage2_heap_swap(outside);
+            freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
+            stage2_heap_reset(mark);
+            half = wrapping_sub(1, half);
+        } else if !fits {
+            codegen.plan.reserve(PLAN_WORDS_RESERVE);
+            plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
+            codegen.value_types.reserve(VALUE_TYPES_RESERVE);
+            types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+        }
+        layout_rows = keep_layout_room(inout codegen, layout_rows);
         codegen.plan_to.push(codegen.plan.len());
     }
-    for func_index in 0..codegen.program.fn_count() {
+    out.reserve(BODY_WORDS_RESERVE);
+    let mut out_room = BODY_WORDS_RESERVE;
+    for func_index in 0..count {
         let from = u64_at(in codegen.plan_from, func_index);
         codegen.why = WHY_NONE;
+        let before = footprint(in codegen);
+        let mark = stage2_heap_mark();
         codegen.body(func_index, from, inout out);
+        let fits = out.len() <= out_room;
+        if freeing
+            && fits
+            && layouts_fit(in codegen, layout_rows)
+            && same_footprint(before, footprint(in codegen))
+        {
+            let at = wrapping_sub(
+                hole_end,
+                wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
+            );
+            let outside = stage2_heap_swap(at);
+            respine(inout codegen);
+            let rebuilt = stage2_heap_swap(outside);
+            freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
+            stage2_heap_reset(mark);
+            half = wrapping_sub(1, half);
+        } else if !fits {
+            out.reserve(BODY_WORDS_RESERVE);
+            out_room = add(out.len(), BODY_WORDS_RESERVE);
+        }
+        layout_rows = keep_layout_room(inout codegen, layout_rows);
         whys.push(codegen.why);
     }
     out
