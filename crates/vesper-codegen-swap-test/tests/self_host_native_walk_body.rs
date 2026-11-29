@@ -4131,6 +4131,90 @@ fn vesper_seq_drop_slots_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
+/// Early returns from a body with sequence drop slots (#2909, the hybrid
+/// codegen_control module's `build_vtable_data`): each `return` frees
+/// every slot still holding a sequence (`exit_to`'s `seq_drop_exit`)
+/// before it returns, and a slot moved out by the `return` is empty.
+const EXIT_DROPS: &str = "
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn early(n: u64) -> u64 {
+    let s = fresh(n);
+    if n > 5 {
+        return s.len();
+    }
+    wrapping_add(s.len(), 1)
+}
+fn early_seq(n: u64) -> ChunkSeq[u64] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 1));
+    if n > 5 {
+        return s;
+    }
+    t
+}
+fn early_none(n: u64) -> Option[u64] {
+    let s = fresh(n);
+    if n > 5 {
+        return Option::None;
+    }
+    Option::Some(s.len())
+}
+fn main() -> i64 {
+    let a = early_seq(7);
+    let b = early_seq(2);
+    let c = match early_none(3) {
+        Option::Some(v) => v,
+        Option::None => 9,
+    };
+    let d = match early_none(8) {
+        Option::Some(v) => v,
+        Option::None => 11,
+    };
+    wrapping_i64(early(2) ^ early(9) ^ a.len() ^ b.len() ^ c ^ d)
+}
+";
+
+#[test]
+fn vesper_exit_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXIT_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("exit_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "exit_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_EXIT_DROPS_EMITTED / 2
+        } else {
+            MIN_EXIT_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} early-return drop functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `EXIT_DROPS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_EXIT_DROPS_EMITTED: u64 = 14;
+
 /// `sink` sequence parameters as drop slots (#2909, the hybrid doc
 /// module's `divergent`): the parameter's variable is the slot, freed at
 /// each return unless a move out left it empty.
