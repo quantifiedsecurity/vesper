@@ -1,5 +1,5 @@
 // `extract_test_attrs` of crates/vesper-syntax/src/test_attrs.rs: the
-// `@test`, `@test(...)` and `@test_case(...)` attributes attached to
+// `@test`, `@test(...)`, `@test_case(...)` and `@case(...)` attributes attached to
 // top-level functions (and functions of a `test { }` block), read from the
 // non-trivia tokens of @vesper/front's lexer. The attribute-argument
 // diagnostics are not kept: discovery drops them.
@@ -80,21 +80,32 @@ pub copy struct CaseAttr {
     end: u64,
 }
 
+pub copy struct NamedCaseAttr {
+    start: u64,
+    end: u64,
+    invocation_start: u64,
+    invocation_end: u64
+}
+
 // One `FunctionTestAttrs`: the name is the source range `name_start..name_end`,
 // the pins `cases[case_start..case_start + case_count]`.
 pub copy struct FnAttrs {
+    decl_start: u64,
     name_start: u64,
     name_end: u64,
     has_test: bool,
     test: TestAttr,
     case_start: u64,
     case_count: u64,
+    named_case_start: u64,
+    named_case_count: u64
 }
 
 pub struct Attrs {
     text: ChunkSeq[u8],
     args: ChunkSeq[Arg],
     cases: ChunkSeq[CaseAttr],
+    named_cases: ChunkSeq[NamedCaseAttr],
     fns: ChunkSeq[FnAttrs],
 }
 
@@ -140,6 +151,7 @@ struct Stream {
     // The pins of the attribute set being read (moved into `out.cases`
     // when a function takes them).
     pending: ChunkSeq[CaseAttr],
+    pending_named: ChunkSeq[NamedCaseAttr]
 }
 
 impl Stream {
@@ -518,12 +530,45 @@ impl Stream {
         }
     }
 
+    // `parse_named_case`, at `@`.
+    fn named_case_attr(inout self) -> Option[NamedCaseAttr] {
+        let (start, _) = self.bump();
+        self.bump();
+        if self.kind() != k_l_paren() {
+            return Option::None;
+        }
+        self.bump();
+        let invocation_start = self.start_at(0);
+        let mut invocation_end = invocation_start;
+        let mut depth: u64 = 1;
+        while self.kind() != k_eof() {
+            let kind = self.kind();
+            let (_, token_end) = self.bump();
+            if kind == k_l_paren() {
+                depth = inc(depth);
+            } else if kind == k_r_paren() {
+                depth = sub(depth, 1);
+                if depth == 0 {
+                    return Option::Some(NamedCaseAttr {
+                        start,
+                        end: token_end,
+                        invocation_start,
+                        invocation_end
+                    });
+                }
+            }
+            invocation_end = token_end;
+        }
+        Option::None
+    }
+
     // `extract_all`.
     fn extract(inout self, in src: Slice[u8]) {
         let mut brace_depth: u64 = 0;
         let mut test_block = false;
         let mut has_test = false;
         let mut test = test_attr_new(0, 0);
+        let mut decl_start = src.len();
         loop {
             if self.kind() == k_eof() {
                 break;
@@ -537,12 +582,17 @@ impl Stream {
                 self.bump();
                 continue;
             }
+            if decl_start == src.len() {
+                decl_start = self.start_at(0);
+            }
             if !test_block
                 && self.at_word(in src, 0, in "test")
                 && self.nth_kind(1) == k_l_brace()
             {
                 has_test = false;
                 self.pending.clear();
+                self.pending_named.clear();
+                decl_start = src.len();
                 self.bump();
                 self.bump();
                 test_block = true;
@@ -551,6 +601,8 @@ impl Stream {
             if test_block && self.kind() == k_r_brace() {
                 has_test = false;
                 self.pending.clear();
+                self.pending_named.clear();
+                decl_start = src.len();
                 self.bump();
                 test_block = false;
                 continue;
@@ -563,6 +615,13 @@ impl Stream {
             if self.kind() == k_at() && self.at_word(in src, 1, in "test_case") {
                 let case_attr = self.test_case_attr(in src);
                 self.pending.push(case_attr);
+                continue;
+            }
+            if self.kind() == k_at() && self.at_word(in src, 1, in "case") {
+                match self.named_case_attr() {
+                    Option::Some(attr) => self.pending_named.push(attr),
+                    Option::None => {},
+                }
                 continue;
             }
             if self.kind() == k_at() && self.at_word(in src, 1, in "fip") {
@@ -578,7 +637,7 @@ impl Stream {
                 self.bump();
                 if self.is_name() {
                     let (name_start, name_end) = self.bump();
-                    if has_test || self.pending.len() > 0 {
+                    if has_test || self.pending.len() > 0 || self.pending_named.len() > 0 {
                         let case_start = self.out.cases.len();
                         let case_count = self.pending.len();
                         for i in 0..case_count {
@@ -587,22 +646,37 @@ impl Stream {
                                 Option::None => {},
                             }
                         }
+                        let named_case_start = self.out.named_cases.len();
+                        let named_case_count = self.pending_named.len();
+                        for i in 0..named_case_count {
+                            match self.pending_named.try_get(i) {
+                                Option::Some(attr) => self.out.named_cases.push(attr),
+                                Option::None => {},
+                            }
+                        }
                         self.out.fns.push(FnAttrs {
+                            decl_start,
                             name_start: name_start,
                             name_end: name_end,
                             has_test: has_test,
                             test: test,
                             case_start: case_start,
-                            case_count: case_count
+                            case_count: case_count,
+                            named_case_start,
+                            named_case_count
                         });
                     }
                 }
                 has_test = false;
                 self.pending.clear();
+                self.pending_named.clear();
+                decl_start = src.len();
                 continue;
             }
             has_test = false;
             self.pending.clear();
+            self.pending_named.clear();
+            decl_start = src.len();
             if self.kind() == k_l_brace() {
                 brace_depth = inc(brace_depth);
             }
@@ -641,9 +715,11 @@ pub fn extract_test_attrs(
             text: ChunkSeq::new[u8](),
             args: ChunkSeq::new[Arg](),
             cases: ChunkSeq::new[CaseAttr](),
+            named_cases: ChunkSeq::new[NamedCaseAttr](),
             fns: ChunkSeq::new[FnAttrs]()
         },
-        pending: ChunkSeq::new[CaseAttr]()
+        pending: ChunkSeq::new[CaseAttr](),
+        pending_named: ChunkSeq::new[NamedCaseAttr]()
     };
     stream.extract(in src);
     stream.out

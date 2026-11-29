@@ -18,7 +18,7 @@ use vesper_test::{
     TestSignature, classify,
 };
 
-/// One `// @case name(arguments)` row: the test it names and the wrapper
+/// One named `@case` row: the test it names and the wrapper
 /// function appended to the source that calls the target with its
 /// arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,9 +140,21 @@ pub fn preceding_comments(tokens: &[Token], fn_start: usize) -> impl Iterator<It
         .filter(|t| t.kind == K::Comment)
 }
 
+/// The attribute set attached to this particular declaration.
+pub(crate) fn declaration_attrs<'a>(
+    attrs: &'a [FunctionTestAttrs],
+    f: &Function,
+) -> Option<&'a FunctionTestAttrs> {
+    let first = attrs.partition_point(|attr| attr.fn_name_span.start < f.span.start);
+    attrs
+        .get(first)
+        .filter(|attr| attr.fn_name == f.name && attr.fn_name_span.end <= f.span.end)
+}
+
 /// [`case_rows`] by the Rust implementation, whatever table is installed.
 pub fn rust_case_rows(source: &str, module: &Module) -> Result<CaseRows, String> {
     let (tokens, _) = lexer::lex(source);
+    let attrs = test_attrs::extract_test_attrs(source);
     let mut names: BTreeSet<&str> = module
         .items
         .iter()
@@ -164,11 +176,19 @@ pub fn rust_case_rows(source: &str, module: &Module) -> Result<CaseRows, String>
         let Item::Function(f) = item else {
             continue;
         };
-        let rows: Vec<_> = preceding_comments(&tokens, f.span.start)
+        let mut rows: Vec<_> = preceding_comments(&tokens, f.span.start)
             .filter_map(|comment| {
                 case_marker(&source[comment.span.clone()]).map(|row| (row, comment.span.clone()))
             })
             .collect();
+        rows.reverse();
+        if let Some(attr) = declaration_attrs(&attrs, f) {
+            rows.extend(
+                attr.named_cases
+                    .iter()
+                    .map(|case| (&source[case.invocation.clone()], case.span.clone())),
+            );
+        }
         if rows.is_empty() {
             continue;
         }
@@ -180,7 +200,7 @@ pub fn rust_case_rows(source: &str, module: &Module) -> Result<CaseRows, String>
         }
 
         let mut labels = BTreeSet::new();
-        for (row, span) in rows.into_iter().rev() {
+        for (row, span) in rows {
             let (label, args) = row.split_once('(').unwrap_or_default();
             let label = label.trim_end();
             let mut bytes = label.bytes();

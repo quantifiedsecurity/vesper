@@ -12,7 +12,7 @@
 use crate::ast::{Expr, ExprKind, Function, Item, Literal, Statement};
 use crate::lexer::{self, Token, TokenKind as K};
 use crate::parser;
-use crate::test_discovery::{case_marker, is_test_marker, preceding_comments};
+use crate::test_discovery::{case_marker, declaration_attrs, is_test_marker, preceding_comments};
 use std::collections::BTreeSet;
 
 /// One mutation: replace `source[start..end]` (`original`) by
@@ -48,7 +48,7 @@ pub fn install_test_mutants(table: TestMutantsTable) -> Result<(), TestMutantsTa
 
 /// The mutation sites of `source` (sorted by start, end and replacement)
 /// outside the functions named in `test_names`, `test_*` functions and
-/// functions marked `// @test` or `// @case`.
+/// functions marked with a named case or a legacy test comment.
 pub fn collect(source: &str, test_names: &BTreeSet<&str>) -> Vec<MutantSite> {
     (TABLE.get().unwrap_or(&RUST_TEST_MUTANTS).collect)(source, test_names)
 }
@@ -261,12 +261,15 @@ fn collect_mutants_in_fn(
 /// [`collect`] by the Rust implementation, whatever table is installed.
 pub fn rust_collect(source: &str, test_names: &BTreeSet<&str>) -> Vec<MutantSite> {
     let (tokens, _) = lexer::lex(source);
+    let attrs = vesper_syntax::test_attrs::extract_test_attrs(source);
     let mut candidates = Vec::new();
     for item in &parser::parse(source).module.items {
         match item {
             Item::Function(f) => {
                 if !test_names.contains(f.name.as_str())
                     && !f.name.starts_with("test_")
+                    && !declaration_attrs(&attrs, f)
+                        .is_some_and(|attr| !attr.named_cases.is_empty())
                     && !preceding_comments(&tokens, f.span.start).any(|comment| {
                         let text = &source[comment.span.clone()];
                         is_test_marker(text) || case_marker(text).is_some()

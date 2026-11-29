@@ -659,7 +659,9 @@ Put compile-time constants in a scoped item table. Resolve imports through the s
 
 Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`. Resolve traits and models in their declaring modules and make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly.
 
-Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar and recognize `@export(...)` and `@case(...)` as declaration attributes.
+Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar and recognize `@export(...)` as a declaration attribute.
+
+The runner accepts `@case(edge(42))` on a test function and type-checks the generated call in its module. Named cases run in source order, including legacy `// @case edge(42)` rows, and labels must be unique within the function.
 
 == 3. Core Calculus, Four-Axis Modalities, and Ghost Linearity
 <ch-3>

@@ -1,4 +1,4 @@
-// Test discovery of src/test_discovery.rs: `rust_case_rows` (the `// @case`
+// Test discovery of src/test_discovery.rs: `rust_case_rows` (the named case
 // rows and their wrapper functions), `rust_discover` (which functions are
 // tests, `syntax_attr_to_anvil` and the Anvil harness plan of each) and
 // `classify` of crates/vesper-test/src/classify.rs.
@@ -26,7 +26,7 @@ use self::util::{
     starts_with, starts_with_space, sub, trim_end, trim_start, u8_at, u64_at
 };
 
-// A case row stores the payload and the full source comment's span.
+// A case row stores the payload and the full attribute or comment span.
 enum CaseRow: u64 {
     PayloadStart = 0,
     PayloadEnd = 1,
@@ -161,6 +161,29 @@ fn push_location(inout msg: ChunkSeq[u8], in src: Slice[u8], offset: u64) {
     msg.extend(in ": ".as_bytes());
 }
 
+// The attributes' declaration starts are in source order.
+pub fn declaration_attrs(in attrs: Attrs, start: u64) -> Option[FnAttrs] {
+    let mut lo: u64 = 0;
+    let mut hi = attrs.fns.len();
+    while lo < hi {
+        let mid = add(lo, sub(hi, lo) / 2);
+        match attrs.fns.try_get(mid) {
+            Option::Some(row) => {
+                if row.decl_start == start {
+                    return Option::Some(row);
+                }
+                if row.decl_start < start {
+                    lo = inc(mid);
+                } else {
+                    hi = mid;
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
 // ------------------------------------------------------------ case rows
 
 // Input: the source; the names wrappers must avoid (functions and `use`
@@ -178,6 +201,7 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
         names.push(name_end);
     }
     let tokens = toks(in src);
+    let attrs = extract_test_attrs(in src, in tokens.kind, in tokens.start, in tokens.end);
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     out.push(STATUS_OK);
     let count_at = out.len();
@@ -199,6 +223,17 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
         let (fn_name_start, fn_name_end) = reader.text(in input);
         preceding_comments(in tokens, fn_start, inout comments);
         row_list.clear();
+        if let Option::Some(row) = declaration_attrs(in attrs, fn_start) {
+            for i in 0..row.named_case_count {
+                let k = add(row.named_case_start, sub(sub(row.named_case_count, 1), i));
+                if let Option::Some(attr) = attrs.named_cases.try_get(k) {
+                    row_list.push(attr.invocation_start);
+                    row_list.push(attr.invocation_end);
+                    row_list.push(attr.start);
+                    row_list.push(attr.end);
+                }
+            }
+        }
         let comment_count = comments.len() / PAIR_WORDS;
         for k in 0..comment_count {
             let comment_start = u64_at(in comments, wrapping_mul(k, PAIR_WORDS));
@@ -229,7 +264,7 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
         let mut labels: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let row_count = row_list.len() / CaseRow::Words;
         for q in 0..row_count {
-            // Source order: the nearest comment comes first in `row_list`.
+            // Source order: the latest case comes first in `row_list`.
             let k = sub(sub(row_count, 1), q);
             let row = wrapping_mul(k, CaseRow::Words);
             let row_start = u64_at(in row_list, add(row, CaseRow::PayloadStart));
@@ -903,12 +938,15 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
         // attr_map.get(name): the last attribute set of that name.
         let mut has_attrs = false;
         let mut fn_attrs = FnAttrs {
+            decl_start: 0,
             name_start: 0,
             name_end: 0,
             has_test: false,
             test: test_attr_new(0, 0),
             case_start: 0,
-            case_count: 0
+            case_count: 0,
+            named_case_start: 0,
+            named_case_count: 0
         };
         for k in 0..fn_attr_count {
             match attrs.fns.try_get(k) {

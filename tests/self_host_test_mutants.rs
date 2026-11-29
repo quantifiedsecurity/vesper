@@ -152,6 +152,7 @@ const ROWS: &[&str] = &[
     "//@test(cases = 2)\n",
     "// @testing\n",
     "// @casefoo()\n",
+    "@case(one((1 + 2)))\n",
     "/// docs\n",
     "fn test_extra(x: i64) -> bool { x + 1 > 2 && !true }\n",
     "fn ops(a: i64, b: i64) -> bool { let mut c = a * b - 1; c += a; c -= b; a == b || a != c && a < b || a <= c || a > b || a >= c || false }\n",
