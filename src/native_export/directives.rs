@@ -184,16 +184,92 @@ fn vsys_target(target: Option<&str>) -> Result<(&'static str, &'static str), Exp
         .map_err(|e| ExportError::Directive(format!("@export vsys: {e}")))
 }
 
+/// A module export directive with its payload and the end of its source line.
+#[derive(Debug, Clone)]
+pub struct SourceDirective<'a> {
+    pub text: &'a str,
+    start: usize,
+    after: usize,
+    attribute: bool,
+}
+
+/// Export attributes and legacy directives, in the order they appear.
+pub fn source_directives(source: &str) -> Vec<SourceDirective<'_>> {
+    let attrs = vesper_syntax::export_attrs::extract(source);
+    let mut rows = Vec::with_capacity(attrs.len());
+    rows.extend(attrs.iter().map(|attr| {
+        let tail = &source[attr.span.end..];
+        SourceDirective {
+            text: source[attr.arguments.clone()].trim(),
+            start: attr.span.start,
+            after: tail
+                .find('\n')
+                .map_or(source.len(), |end| attr.span.end + end + 1),
+            attribute: true,
+        }
+    }));
+
+    let mut after = 0;
+    for line in source.split_inclusive('\n') {
+        let start = after;
+        after += line.len();
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("// @export") else {
+            continue;
+        };
+        let marker = start + line.len() - trimmed.len();
+        let attr = attrs.partition_point(|attr| attr.span.end <= marker);
+        if attrs
+            .get(attr)
+            .is_some_and(|attr| attr.span.contains(&marker))
+        {
+            continue;
+        }
+        rows.push(SourceDirective {
+            text: rest.trim(),
+            start: marker,
+            after,
+            attribute: false,
+        });
+    }
+    rows.sort_unstable_by_key(|row| row.start);
+    rows
+}
+
+// Permit ordinary token spacing in `isolated(mpk)` and `rust=crate::shim`.
+fn normalize_vsys_attribute(text: &str) -> String {
+    let mut normalized = String::new();
+    let mut after_space = false;
+    for c in text.chars() {
+        if c.is_ascii_whitespace() {
+            after_space = true;
+            continue;
+        }
+        if after_space
+            && !normalized.is_empty()
+            && !normalized.ends_with(['=', ':', '('])
+            && !matches!(c, '=' | ':' | '(' | ')')
+        {
+            normalized.push(' ');
+        }
+        normalized.push(c);
+        after_space = false;
+    }
+    normalized
+}
+
 impl Directives {
     /// Read the directives of `source` for an object of `target`.
     pub fn parse(source: &str, target: Option<&str>) -> Result<Self, ExportError> {
         let mut out = Self::default();
-        let mut lines = source.lines().peekable();
-        while let Some(line) = lines.next() {
-            let Some(rest) = line.trim_start().strip_prefix("// @export") else {
-                continue;
+        for row in source_directives(source) {
+            let normalized;
+            let rest = if row.attribute && row.text.starts_with("vsys") {
+                normalized = normalize_vsys_attribute(row.text);
+                normalized.as_str()
+            } else {
+                row.text
             };
-            let rest = rest.trim();
             if let Some(spec) = rest.strip_prefix("abi") {
                 let mut words = spec.split_whitespace();
                 let version = words.next().unwrap_or_default();
@@ -282,13 +358,12 @@ impl Directives {
                     }
                 }
                 let mut text = String::new();
-                while let Some(next) = lines.peek() {
+                for next in source[row.after..].lines() {
                     let Some(body) = next.trim_start().strip_prefix("// |") else {
                         break;
                     };
                     text.push_str(body.strip_prefix(' ').unwrap_or(body));
                     text.push('\n');
-                    lines.next();
                 }
                 let (triple, abi) = vsys_target(target)?;
                 let text = text.replace("@TARGET@", triple).replace("@ABI@", abi);

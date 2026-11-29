@@ -158,6 +158,7 @@ fn the_abi_directive_is_checked() {
         ("// @export abi 2", "expected 3"),
         ("// @export abi three", "expected 3"),
         ("// @export abi 3\n// @export abi 3", "named twice"),
+        ("@export(abi 3)\n// @export abi 4", "named twice"),
     ] {
         let source = format!("{directive}\npub fn f(x: u64) -> u64 {{\n    x\n}}\n");
         match compile_source("t.ves", &source, &options("t")) {
@@ -165,7 +166,7 @@ fn the_abi_directive_is_checked() {
             Err(e) => assert!(e.to_string().contains(needle), "{directive}: {e}"),
         }
     }
-    let ok = "// @export abi 3\npub fn f(x: u64) -> u64 {\n    x\n}\n";
+    let ok = "@export(\n    abi 3\n);\npub fn f(x: u64) -> u64 {\n    x\n}\n";
     let lib = compile_source("t.ves", ok, &options("t")).unwrap();
     assert_eq!(lib.interface.abi, export::EXPORT_ABI_V3);
 }

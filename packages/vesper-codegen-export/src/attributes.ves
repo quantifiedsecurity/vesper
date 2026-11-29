@@ -1,0 +1,94 @@
+// Module export attributes and their ranges, as in vesper-syntax's
+// export_attrs module. The lexer keeps strings and comments opaque.
+
+use @vesper/check-data::util::{inc, u8_at, w};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::{Tokens};
+use @vesper/front::lex::{lex, token_end, token_word, trivia_kind};
+use @vesper/front::kinds::{
+    k_at, k_l_brace, k_l_bracket, k_l_paren, k_r_brace, k_r_bracket, k_r_paren, k_semi
+};
+use @vesper/front::words::{w_export};
+
+pub copy struct ExportAttribute {
+    start: u64,
+    end: u64,
+    argument_start: u64,
+    argument_end: u64
+}
+
+fn significant(in tokens: Tokens, from: u64) -> u64 {
+    let mut i = from;
+    while i < tokens.kind.len() && trivia_kind(u8_at(in tokens.kind, i)) {
+        i = inc(i);
+    }
+    i
+}
+
+fn start_at(in tokens: Tokens, i: u64) -> u64 {
+    w(tokens.start.try_get(i).unwrap_or(0))
+}
+
+fn close_paren(in tokens: Tokens, open: u64) -> u64 {
+    let mut i = inc(open);
+    let mut parens: u64 = 1;
+    while i < tokens.kind.len() {
+        let kind = u8_at(in tokens.kind, i);
+        if kind == k_l_paren() {
+            parens = inc(parens);
+        } else if kind == k_r_paren() {
+            parens = wrapping_sub(parens, 1);
+            if parens == 0 {
+                return i;
+            }
+        }
+        i = inc(i);
+    }
+    i
+}
+
+pub fn export_attributes(in source: Slice[u8]) -> ChunkSeq[ExportAttribute] {
+    let mut diagnostics = diags_new();
+    let tokens = lex(in source, inout diagnostics);
+    let mut attributes = ChunkSeq::new[ExportAttribute]();
+    let mut i: u64 = 0;
+    let mut depth: u64 = 0;
+    while i < tokens.kind.len() {
+        let kind = u8_at(in tokens.kind, i);
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = inc(depth);
+        } else if kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket() {
+            if depth != 0 {
+                depth = wrapping_sub(depth, 1);
+            }
+        } else if kind == k_at() && depth == 0 {
+            let word = significant(in tokens, inc(i));
+            if word < tokens.kind.len() && token_word(in tokens, word) == w_export() {
+                let open = significant(in tokens, inc(word));
+                if open < tokens.kind.len() && u8_at(in tokens.kind, open) == k_l_paren() {
+                    let close = close_paren(in tokens, open);
+                    if close == tokens.kind.len() {
+                        break;
+                    }
+                    let after = significant(in tokens, inc(close));
+                    let last = if after < tokens.kind.len()
+                        && u8_at(in tokens.kind, after) == k_semi()
+                    {
+                        after
+                    } else {
+                        close
+                    };
+                    attributes.push(ExportAttribute {
+                        start: start_at(in tokens, i),
+                        end: token_end(in tokens, last),
+                        argument_start: token_end(in tokens, open),
+                        argument_end: start_at(in tokens, close)
+                    });
+                    i = last;
+                }
+            }
+        }
+        i = inc(i);
+    }
+    attributes
+}

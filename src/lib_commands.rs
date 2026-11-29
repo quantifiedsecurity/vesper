@@ -41,13 +41,17 @@ impl LibFlags {
             || !self.instances.is_empty()
     }
 
-    /// Whether `source` imports `.vsys` libraries (`// @export vsys`), which
+    /// Whether `source` imports `.vsys` libraries, which
     /// check only through the Bridge lowering, so the plain check's
     /// diagnostics do not apply to it.
     /// `packages` says whether a loaded package carries `.vsys` libraries
     /// in its manifest (`[package] vsys`).
     pub fn needs_module(&self, source: &str, packages: bool) -> bool {
-        (self.enabled || self.any_option()) && (packages || source.contains("// @export vsys"))
+        (self.enabled || self.any_option())
+            && (packages
+                || export::directives::source_directives(source)
+                    .iter()
+                    .any(|row| row.text.starts_with("vsys")))
     }
 
     /// `build --lib`: the module is compiled by the export path, which adds
