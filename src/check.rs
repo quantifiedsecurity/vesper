@@ -2014,7 +2014,7 @@ impl Checker<'_> {
                     self.error(
                         "E0202",
                         format!(
-                            "cannot access TiledSeq column '{f}' directly; use col_get[{f}], col_set[{f}], or load_tile_vec[{f}]"
+                            "cannot access TiledSeq column '{f}' directly; use col_get[@{f}], col_set[@{f}], or load_tile_vec[@{f}]"
                         ),
                         e.span.clone(),
                     );

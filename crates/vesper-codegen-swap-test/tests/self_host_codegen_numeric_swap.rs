@@ -458,13 +458,13 @@ fn column_programs() -> Vec<(String, String)> {
                  \x20   let mut s: TiledSeq[Row] = TiledSeq::new[Row]();\n\
                  \x20   s.push(Row {{ x: {one}, k: 1, p: Pair {{ a: 2, b: 3 }} }});\n\
                  \x20   s.push(Row {{ x: {one}, k: 4, p: Pair {{ a: 5, b: 6 }} }});\n\
-                 \x20   s.col_set[x](1, {one});\n\
-                 \x20   s.col_set[p](0, Pair {{ a: 7, b: 8 }});\n\
+                 \x20   s.col_set[@x](1, {one});\n\
+                 \x20   s.col_set[@p](0, Pair {{ a: 7, b: 8 }});\n\
                  \x20   let r = s.get(1);\n\
                  \x20   s.set(0, r);\n\
-                 \x20   let x = s.col_get[x](0);\n\
+                 \x20   let x = s.col_get[@x](0);\n\
                  \x20   let same: u64 = if x == r.x {{ 1 }} else {{ 0 }};\n\
-                 \x20   wrapping_add(wrapping_add(s.col_get[p](0).a, s.col_get[k](1)), wrapping_add(same, wrapping_add(s.len(), s.tile_count())))\n\
+                 \x20   wrapping_add(wrapping_add(s.col_get[@p](0).a, s.col_get[@k](1)), wrapping_add(same, wrapping_add(s.len(), s.tile_count())))\n\
                  }}\n"
             );
             out.push((format!("{place} {t}"), source));

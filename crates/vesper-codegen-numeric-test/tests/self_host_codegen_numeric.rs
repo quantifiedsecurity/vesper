@@ -106,8 +106,8 @@ tiled(8) affine struct Slot {
 fn main() -> u64 {
     let mut s: TiledSeq[Slot] = TiledSeq::new[Slot]();
     s.push(Slot { id: 11, weight: 22, tok: Option::None });
-    s.col_set[weight](0, 33);
-    wrapping_add(s.col_get[id](0), s.col_get[weight](0))
+    s.col_set[@weight](0, 33);
+    wrapping_add(s.col_get[@id](0), s.col_get[@weight](0))
 }
 "#,
         families: RT_REGIONS | RT_TILED,

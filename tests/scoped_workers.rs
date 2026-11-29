@@ -260,7 +260,7 @@ fn thread_affine_data_runs_on_the_caller() {
 tiled(8) copy struct P { hot mass: u64 }
 struct Job { s: TiledSeq[P], total: Atomic[u64] }
 fn add(in job: Job, i: u64) {
-    job.total.fetch_add(job.s.col_get[mass](wrapping_add(i, 0) % 3), MemoryOrder::Relaxed);
+    job.total.fetch_add(job.s.col_get[@mass](wrapping_add(i, 0) % 3), MemoryOrder::Relaxed);
 }
 fn main() -> u64 {
     let mut s: TiledSeq[P] = TiledSeq::with_capacity[P](4);

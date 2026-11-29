@@ -223,8 +223,8 @@ fn push_rec(inout s: TiledSeq[Particle], i: u64, count: u64) eff [Fail] {
 fn main() -> u64 eff [Fail] {
     let s: TiledSeq[Particle] = TiledSeq::with_capacity[Particle](4);
     push_range(inout s, 20);
-    s.col_set[mass](17, 50);
-    s.col_set[payload](17, (3, 9));
+    s.col_set[@mass](17, 50);
+    s.col_set[@payload](17, (3, 9));
     let p = s.get(17);
     let mut_row = Particle {
         mass: p.mass + p.payload.0 + p.payload.1,
@@ -235,9 +235,9 @@ fn main() -> u64 eff [Fail] {
     };
     s.set(0, mut_row);
     let r0 = s.get(0);
-    let active17 = s.col_get[active](17);
+    let active17 = s.col_get[@active](17);
     let bonus: u64 = if active17 { 10 } else { 5 };
-    s.len() + s.tile_count() + r0.mass + (r0.epoch as u64) + s.col_get[mass](18) + bonus
+    s.len() + s.tile_count() + r0.mass + (r0.epoch as u64) + s.col_get[@mass](18) + bonus
 }
 "#;
     // Actually push_range needs eff [Fail] too:
@@ -282,8 +282,8 @@ fn push_rec(inout s: TiledSeq[Particle], i: u64, count: u64) {
 fn main() -> u64 {
     let mut s: TiledSeq[Particle] = TiledSeq::with_capacity[Particle](4);
     push_range(inout s, 20);
-    s.col_set[mass](17, 50);
-    s.col_set[payload](17, Pair { a: 3, b: 9 });
+    s.col_set[@mass](17, 50);
+    s.col_set[@payload](17, Pair { a: 3, b: 9 });
     let p = s.get(17);
     let mut_row = Particle {
         mass: wrapping_add(p.mass, wrapping_add(p.payload.a, p.payload.b)),
@@ -294,7 +294,7 @@ fn main() -> u64 {
     };
     s.set(0, mut_row);
     let r0 = s.get(0);
-    let active17 = s.col_get[active](17);
+    let active17 = s.col_get[@active](17);
     let bonus: u64 = if active17 { 10 } else { 5 };
     wrapping_add(
         wrapping_add(s.len(), s.tile_count()),
@@ -302,7 +302,7 @@ fn main() -> u64 {
             r0.mass,
             wrapping_add(
                 widen_u64(r0.epoch),
-                wrapping_add(s.col_get[mass](18), bonus),
+                wrapping_add(s.col_get[@mass](18), bonus),
             ),
         ),
     )
@@ -322,12 +322,12 @@ tiled(8) copy struct Entry {
 }
 
 fn bump_key(inout s.{key}: TiledSeq[Entry, arena], idx: u64, delta: u64) eff [arena: Region] {
-    let cur = s.col_get[key](idx);
-    s.col_set[key](idx, wrapping_add(cur, delta));
+    let cur = s.col_get[@key](idx);
+    s.col_set[@key](idx, wrapping_add(cur, delta));
 }
 
 fn read_hits(in s.{hits}: TiledSeq[Entry, arena], idx: u64) -> u64 eff [arena: Region] {
-    wrapping_add(widen_u64(s.col_get[hits](idx)), wrapping_add(s.len(), s.tile_count()))
+    wrapping_add(widen_u64(s.col_get[@hits](idx)), wrapping_add(s.len(), s.tile_count()))
 }
 
 fn main() -> u64 {
@@ -337,7 +337,7 @@ fn main() -> u64 {
         s.push(Entry { key: 20, hits: 4, meta: Pair { a: 300, b: 400 } });
         bump_key(inout s, 1, 7);
         wrapping_sub(
-            wrapping_add(s.col_get[key](1), wrapping_add(read_hits(in s, 0), s.col_get[meta](1).a)),
+            wrapping_add(s.col_get[@key](1), wrapping_add(read_hits(in s, 0), s.col_get[@meta](1).a)),
             250
         )
     }
@@ -363,8 +363,8 @@ tiled(8) affine struct Slot {
 fn main() -> u64 {
     let mut s: TiledSeq[Slot] = TiledSeq::new[Slot]();
     s.push(Slot { id: 11, weight: 22, tok: Option::None });
-    s.col_set[weight](0, 33);
-    wrapping_add(s.col_get[id](0), s.col_get[weight](0))
+    s.col_set[@weight](0, 33);
+    wrapping_add(s.col_get[@id](0), s.col_get[@weight](0))
 }
 "#;
     assert_eq!(differential("non_copy_col", src), "44");
@@ -421,7 +421,7 @@ fn fill(inout s: TiledSeq[Batch], i: u32) {
 }
 
 fn sum_bytes(in s.{bytes}: TiledSeq[ByteBatch], tile: u64) -> u64 eff [Isa[Baseline128]] {
-    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, bytes](tile);
+    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, @bytes](tile);
     widen_u64(Vec::reduce_add(v))
 }
 
@@ -467,7 +467,7 @@ tiled(8) copy struct P { hot x: u64 }
 fn main() -> u64 {
     let mut s: TiledSeq[P] = TiledSeq::new[P]();
     s.push(P { x: 1 });
-    s.col_get[x](1)
+    s.col_get[@x](1)
 }
 "#;
     let c = accepted(oob);
@@ -501,11 +501,11 @@ fn main() -> u64 {
     let mut s: TiledSeq[Particle] = TiledSeq::with_capacity[Particle](4);
     s.push(Particle { x: 10, tag: 1, weight: 5 });
     s.push(Particle { x: 20, tag: 2, weight: 7 });
-    s.col_set[x](0, 30);
+    s.col_set[@x](0, 30);
     let p = s.get(0);
     wrapping_add(
         wrapping_add(s.len(), s.tile_count()),
-        wrapping_add(p.x, wrapping_add(s.col_get[x](1), s.col_get[weight](1)))
+        wrapping_add(p.x, wrapping_add(s.col_get[@x](1), s.col_get[@weight](1)))
     )
 }
 "#;
@@ -650,13 +650,13 @@ fn rejects_invalid_tiled_declarations_uses_and_borrows() {
     );
     // E1506: unsupported SIMD shape (64 * u32 = 2048 bits)
     rejected(
-        "tiled(64) copy struct P { hot x: u32 } fn f(in s: TiledSeq[P]) -> u64 eff [Isa[Avx512]] { let _ = s.load_tile_vec[x](0); 0 }",
+        "tiled(64) copy struct P { hot x: u32 } fn f(in s: TiledSeq[P]) -> u64 eff [Isa[Avx512]] { let _ = s.load_tile_vec[@x](0); 0 }",
         "E1506",
         "128-, 256-, or 512-bit",
     );
     // E1403: insufficient ISA profile
     rejected(
-        "tiled(8) copy struct P { hot x: u32 } fn f(in s: TiledSeq[P]) -> u32 eff [Isa[Baseline128]] { Vec::reduce_add(s.load_tile_vec[x](0)) }",
+        "tiled(8) copy struct P { hot x: u32 } fn f(in s: TiledSeq[P]) -> u32 eff [Isa[Baseline128]] { Vec::reduce_add(s.load_tile_vec[@x](0)) }",
         "E1403",
         "Avx2",
     );
@@ -670,11 +670,11 @@ fn rejects_invalid_tiled_declarations_uses_and_borrows() {
     rejected(
         "tiled(8) copy struct P { hot x: u64 } fn f(in s: TiledSeq[P]) -> u64 { s.x }",
         "E0202",
-        "use col_get[x], col_set[x], or load_tile_vec[x]",
+        "use col_get[@x], col_set[@x], or load_tile_vec[@x]",
     );
     // E0304: column projection prevents touching another column
     rejected(
-        "tiled(8) copy struct P { hot x: u64, hot y: u64 } fn f(inout s.{x}: TiledSeq[P]) { s.col_set[y](0, 1); }",
+        "tiled(8) copy struct P { hot x: u64, hot y: u64 } fn f(inout s.{x}: TiledSeq[P]) { s.col_set[@y](0, 1); }",
         "E0304",
         "outside the parameter's declared projections",
     );
@@ -697,7 +697,7 @@ fn rejects_invalid_tiled_declarations_uses_and_borrows() {
         "eff [Isa[Avx2]]",
     );
     rejected(
-        "tiled(8) copy struct P { hot x: u32 } fn f(in s: TiledSeq[P]) -> Vec[u32, 8] { s.load_tile_vec[x](0) }",
+        "tiled(8) copy struct P { hot x: u32 } fn f(in s: TiledSeq[P]) -> Vec[u32, 8] { s.load_tile_vec[@x](0) }",
         "E1403",
         "eff [Isa[Avx2]]",
     );
@@ -738,7 +738,7 @@ tiled(16) copy struct ByteBatch {
     hot bytes: u8,
 }
 fn read0(in s: TiledSeq[ByteBatch]) -> u8 eff [Isa[Baseline128]] {
-    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, bytes](0);
+    let v: Vec[u8, 16] = s.load_tile_vec[Baseline128, @bytes](0);
     Vec::reduce_add(v)
 }
 fn main() -> u64 {

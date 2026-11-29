@@ -6,7 +6,7 @@ use vesper_syntax::{
 #[test]
 fn owner_and_member_arguments_feed_the_same_call() {
     let parsed = parse(
-        "fn f[r: eff](x: u8) eff [r] { Buffer[16]::make[u8, eff r](x); let eff: u64 = 0; x[eff]; }",
+        "fn f[r: eff](x: u8) eff [r] { Buffer[@16]::make[u8, eff r](x); let eff: u64 = 0; x[eff]; (x)[r](); }",
     );
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let Item::Function(function) = &parsed.module.items[0] else {
@@ -30,4 +30,12 @@ fn owner_and_member_arguments_feed_the_same_call() {
         panic!("expected expression");
     };
     assert!(matches!(&index.kind, ExprKind::Index(..)));
+    let Statement::Expr(grouped_call) = &statements[3] else {
+        panic!("expected expression");
+    };
+    assert!(matches!(
+        &grouped_call.kind,
+        ExprKind::Call { callee, types, .. } if
+            types.is_empty() && matches!(&callee.kind, ExprKind::Index(..))
+    ));
 }
