@@ -300,6 +300,18 @@ const PUSH_STR_LABEL: Str = "Str(PushStr)";
 const SEQ_COPY_FROM: u64 = 54;
 const COPY_FROM_LABEL: Str = "CopyFrom { total: false }";
 const TRY_COPY_FROM_LABEL: Str = "CopyFrom { total: true }";
+// `copy_from`'s operands: the receiver, the index and the source.
+const COPY_FROM_OPERANDS: u64 = 3;
+const COPY_FROM_SOURCE: u64 = 2;
+// `copy_within` and `try_copy_within` of a slice or sequence (#2653, h3's
+// `drain_front`): the form, whether the receiver is a `ChunkSeq`, the
+// element stride, whether total, then a raise of `IndexOutOfBounds` when
+// not total.
+const SEQ_COPY_WITHIN: u64 = 55;
+const COPY_WITHIN_LABEL: Str = "CopyWithin { total: false }";
+const TRY_COPY_WITHIN_LABEL: Str = "CopyWithin { total: true }";
+// `copy_within`'s operands: the receiver, `lo`, `hi` and the destination.
+const COPY_WITHIN_OPERANDS: u64 = 4;
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (`byte_scan_op`, #2653): the form, whether the receiver and the source
 // are `ChunkSeq`s, whether folding case, whether `cmp`.
@@ -4117,9 +4129,40 @@ impl Gen {
             extra.push(SEQ_STR_RESERVE);
             return true;
         }
+        let within_total = self.ctx.names.spells(label, in TRY_COPY_WITHIN_LABEL.as_bytes());
+        if (slice || chunk)
+            && n == COPY_WITHIN_OPERANDS
+            && (within_total || self.ctx.names.spells(label, in COPY_WITHIN_LABEL.as_bytes()))
+        {
+            let (word_stride, _) = self.body_elem(receiver);
+            let mut stride = word_stride;
+            if stride == 0 {
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+            }
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_COPY_WITHIN);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(stride);
+            extra.push(if within_total { 1 } else { 0 });
+            if within_total {
+                return true;
+            }
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra
+            );
+        }
         let copy_total = self.ctx.names.spells(label, in TRY_COPY_FROM_LABEL.as_bytes());
         if (slice || chunk)
-            && n == 3
+            && n == COPY_FROM_OPERANDS
             && (copy_total || self.ctx.names.spells(label, in COPY_FROM_LABEL.as_bytes()))
         {
             let (word_stride, _) = self.body_elem(receiver);
@@ -4135,7 +4178,7 @@ impl Gen {
             }
             let source = default_type(
                 inout self.ctx.types,
-                n32(u64_at(in h.vty, u64_at(in ops, 2)))
+                n32(u64_at(in h.vty, u64_at(in ops, COPY_FROM_SOURCE)))
             );
             let sn = self.ctx.types.node(source);
             let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;

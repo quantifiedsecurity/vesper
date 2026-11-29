@@ -63,7 +63,9 @@ use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{str_append};
-use @vesper/codegen-seq-emit::bytes::{compare_bytes, find_bytes, seq_fill_elems};
+use @vesper/codegen-seq-emit::bytes::{
+    compare_bytes, find_bytes, seq_fill_elems, seq_move_overlapping
+};
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if
 };
@@ -237,6 +239,12 @@ const SEQ_STR_PUSH_STR: u64 = 53;
 // `copy_from` and `try_copy_from` (#2653): `seq_fits`, then the source's
 // elements moved in (`seq_move`), behind a raise or a branch on the fit.
 const SEQ_COPY_FROM: u64 = 54;
+// `copy_within` and `try_copy_within` (#2653): `lo <= hi <= len` and the
+// run fitting at `at`, then the overlapping move behind a raise or a
+// branch on that.
+const SEQ_COPY_WITHIN: u64 = 55;
+// Where `copy_within`'s destination index sits among its operands.
+const COPY_WITHIN_AT: u64 = 3;
 // `ChunkSeq::with_capacity` (`seq_make`), then its element stride.
 const SEQ_WITH_CAPACITY: u64 = 41;
 // `SEQ_FUSED_TRY_GET` and `SEQ_TRY_GET` of a `ChunkSeq` receiver.
@@ -2812,6 +2820,10 @@ impl Body {
         if form == SEQ_COPY_FROM {
             return self.seq_copy_from(inout b, inout m, inout w, x, y, z);
         }
+        if form == SEQ_COPY_WITHIN {
+            let at = self.value(at64(in ops, COPY_WITHIN_AT));
+            return self.seq_copy_within(inout b, inout m, inout w, x, y, z, at);
+        }
         if form == SEQ_STR_PUSH_STR {
             // `str_op`'s `PushStr`: the source's length and data, appended.
             self.ensure_runtime(inout b, inout m);
@@ -3584,6 +3596,75 @@ impl Body {
         ins_jump(inout b, done, in none.as_slice());
         switch_to_block(inout b, done);
         ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `CopyWithin`: the receiver's view, `lo <= hi <= len` and `hi - lo`
+    // elements fitting at `at`, then (`seq_when`) the overlapping move
+    // behind a raise, or on a branch with the test as the result.
+    fn seq_copy_within(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        lo: Value,
+        hi: Value,
+        at: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let stride = w.next();
+        let total = w.next() != 0;
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+        let inside = ins_icmp(inout b, cc_ule(), hi, len);
+        let n = ins_isub(inout b, hi, lo);
+        let below = ins_icmp(inout b, cc_ule(), at, len);
+        let room = ins_isub(inout b, len, at);
+        let room_fits = ins_icmp(inout b, cc_ule(), n, room);
+        let fits = ins_band(inout b, below, room_fits);
+        let source = ins_band(inout b, ordered, inside);
+        let valid = ins_band(inout b, source, fits);
+        if !total {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+            self.move_within(inout b, inout m, h, start, lo, at, n, stride);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        self.move_within(inout b, inout m, h, start, lo, at, n, stride);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, done, in none.as_slice());
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `copy_within`'s write: `n` elements from `lo` to `at` of one view.
+    fn move_within(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        h: Value,
+        start: Value,
+        lo: Value,
+        at: Value,
+        n: Value,
+        stride: u64
+    ) eff [Ffi[Cranelift]] {
+        let dst = self.seq_elem_addr(inout b, h, start, at, stride);
+        let src = self.seq_elem_addr(inout b, h, start, lo, stride);
+        let bytes = ins_imul_imm(inout b, n, wrapping_i64(stride));
+        seq_move_overlapping(inout b, in m, dst, src, bytes);
     }
 
     // `copy_from`'s write: `n` elements of `stride` bytes from the source's
