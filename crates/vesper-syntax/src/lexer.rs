@@ -213,6 +213,8 @@ pub enum TokenKind {
     SuffixedInt,
     #[regex(r"[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?f(32|64)")]
     SuffixedFloat,
+    #[regex(r#"b"([^"\\\r\n]|\\[^\r\n])*""#)]
+    ByteString,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
@@ -474,6 +476,11 @@ fn lex_profile(source: &str, limits: LexLimits, sugar: bool) -> Result<Lexed, Le
         let kind = match kind {
             Ok(kind @ (TokenKind::Character | TokenKind::Byte))
                 if crate::parser::character_scalar(&source[span.clone()], kind).is_none() =>
+            {
+                TokenKind::Error
+            }
+            Ok(TokenKind::ByteString)
+                if crate::parser::byte_string_value(&source[span.clone()]).is_none() =>
             {
                 TokenKind::Error
             }

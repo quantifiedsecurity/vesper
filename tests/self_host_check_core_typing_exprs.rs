@@ -125,6 +125,26 @@ fn floating_bit_method_types_match_rust() {
 }
 
 #[test]
+fn byte_string_view_types_match_rust() {
+    let source = r#"fn f() -> u64 { let bytes = b"A\xFF\0"; bytes.len() +% b"".len() }"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (1, 0), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
 fn expression_types_match_rust() {
     let f = package().entry("core_typing_exprs", true);
     let (mut total, mut skipped, mut rows) = (0, 0, 0);

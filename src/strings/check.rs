@@ -214,7 +214,9 @@ impl Checker<'_> {
         let base = view_source(value);
         // A view of a string literal, or of the static text a `-> Str`
         // function returns, is a view of static bytes and never dangles.
-        if base.is_some_and(|b| self.static_text_source(b)) {
+        if matches!(value.kind, ExprKind::Literal(Literal::ByteString(_)))
+            || base.is_some_and(|b| self.static_text_source(b))
+        {
             self.slice_args
                 .insert((value.span.start, value.span.end), Pass::In);
             return true;

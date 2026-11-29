@@ -350,6 +350,9 @@ impl<'a> Ast<'a> {
             2 => Literal::Float(f64::from_bits(r[2])),
             3 => Literal::Bool(r[2] == 1),
             4 => Literal::String(self.name(r[2])),
+            6 => Literal::ByteString(
+                bytes_from_symbol(&self.name(r[2])).expect("byte string symbol"),
+            ),
             other => panic!("vesper-hybrid: literal kind {other}"),
         }
     }

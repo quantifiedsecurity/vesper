@@ -175,6 +175,8 @@ Integer kinds have distinct widths and signs. Choose an explicit widening, narro
 
 An adjacent suffix fixes a numeric literal's type, as in `0xff_u8`, `-128i8`, and `1.0f32`. Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`. Write a Unicode scalar of type `u32` as `'λ'` or `'\u{1F642}'`. Write a byte of type `u8` as `b'/'` or `b'\xFF'`.
 
+Write `b"A\xFF\0"` for a read-only `Slice[u8]` containing the three bytes 65, 255, and 0. Byte strings accept ASCII characters and byte escapes. Bind one with an immutable `let` or borrow it as an `in` argument.
+
 Use a raw string such as `r#"C:\new"#` to keep backslashes and line breaks verbatim. The closing quote must be followed by the same number of `#` characters as the opening quote. Use triple quotes for cooked multiline text. The indentation before the closing triple quote is stripped from each nonblank content line. Cooked strings accept `\0`, `\xNN`, and `\u{H}` for NUL and Unicode scalars.
 
 Use `|=`, `&=`, `^=`, `<<=` or `>>=` to update a mutable integer place. Shift assignments check the amount under the same rules as `<<` and `>>` before storing the result. Use `!` for Boolean negation and `~` for integer complement.

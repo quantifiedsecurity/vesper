@@ -11,6 +11,18 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 pub type SeqCell = Rc<RefCell<Vec<Value>>>;
 
+pub(crate) fn byte_string(bytes: &[u8]) -> Value {
+    let seq = bytes
+        .iter()
+        .map(|&byte| Value::UInt(u64::from(byte), u8::BITS))
+        .collect();
+    Value::Slice {
+        seq: Rc::new(RefCell::new(seq)),
+        start: 0,
+        len: bytes.len(),
+    }
+}
+
 /// The outcome of a sequence operation: a value, or an
 /// `IndexOutOfBounds` failure for the caller to raise.
 pub(crate) enum SeqOutcome {

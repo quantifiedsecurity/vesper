@@ -109,6 +109,11 @@ impl Sec<'_> {
                 self.name(t);
                 self.raw(0);
             }
+            Literal::ByteString(bytes) => {
+                self.raw(5);
+                self.name(&vesper::ast::byte_string_symbol(bytes));
+                self.raw(0);
+            }
             // A literal past `i128::MAX`: two raw words, like an Int.
             Literal::WideInt(n) => {
                 self.raw(4);

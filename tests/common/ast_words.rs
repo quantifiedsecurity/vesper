@@ -17,7 +17,7 @@
 //! `stack_words.rs`), so keep it free of test-only dependencies.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 use vesper::ast::*;
 
 /// The format of the `parse_words` stream this writes the `ast` section of.
@@ -79,8 +79,8 @@ impl<const W: usize> Arena<W> {
 
 /// The arenas being written.
 struct Writer<'m> {
-    syms: HashMap<&'m str, u64>,
-    names: Vec<&'m str>,
+    syms: HashMap<Cow<'m, str>, u64>,
+    names: Vec<Cow<'m, str>>,
     lits: Arena<4>,
     exprs: Arena<8>,
     pats: Arena<6>,
@@ -155,11 +155,15 @@ impl<'m> Writer<'m> {
     }
 
     fn name(&mut self, s: &'m str) -> u64 {
-        if let Some(&i) = self.syms.get(s) {
+        self.intern_name(Cow::Borrowed(s))
+    }
+
+    fn intern_name(&mut self, s: Cow<'m, str>) -> u64 {
+        if let Some(&i) = self.syms.get(s.as_ref()) {
             return i;
         }
         let i = self.names.len() as u64;
-        self.names.push(s);
+        self.names.push(s.clone());
         self.syms.insert(s, i);
         i
     }
@@ -187,6 +191,12 @@ impl<'m> Writer<'m> {
             Literal::Float(f) => [2, 0, f.to_bits(), 0],
             Literal::Bool(v) => [3, 0, b(*v), 0],
             Literal::String(s) => [4, 0, self.name(s), 0],
+            Literal::ByteString(bytes) => [
+                6,
+                0,
+                self.intern_name(Cow::Owned(byte_string_symbol(bytes))),
+                0,
+            ],
         };
         self.lits.push(row)
     }

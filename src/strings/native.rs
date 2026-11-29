@@ -44,9 +44,20 @@ impl<M: Module> Codegen<'_, '_, M> {
                 return crate::codegen_swap::value_of(&res);
             }
         }
-        let len = self.b.ins().iconst(types::I64, text.len() as i64);
+        self.static_string_header(text.as_bytes())
+    }
+
+    pub(super) fn byte_string_literal(&mut self, bytes: &[u8]) -> Result<ir::Value, String> {
+        let h = self.static_string_header(bytes)?;
+        let len = self.b.ins().iconst(types::I64, bytes.len() as i64);
+        let start = self.zero();
+        Ok(self.str_value(h, start, len))
+    }
+
+    fn static_string_header(&mut self, bytes: &[u8]) -> Result<ir::Value, String> {
+        let len = self.b.ins().iconst(types::I64, bytes.len() as i64);
         let zero = self.zero();
-        if text.is_empty() {
+        if bytes.is_empty() {
             return Ok(self.str_value(len, zero, zero));
         }
         let id = self
@@ -54,7 +65,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             .declare_anonymous_data(false, false)
             .map_err(|e| e.to_string())?;
         let mut data = DataDescription::new();
-        data.define(text.as_bytes().to_vec().into_boxed_slice());
+        data.define(bytes.to_vec().into_boxed_slice());
         /// The alignment of a native string literal's bytes.
         const STRING_ALIGNMENT: u64 = 8;
         data.set_align(STRING_ALIGNMENT);

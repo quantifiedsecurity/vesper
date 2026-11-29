@@ -951,6 +951,9 @@ impl Emitter<'_> {
                     self.emit(&text, token)?;
                 }
                 Literal::Float(_) => return Err(LowerError::Unsupported("float literal")),
+                Literal::ByteString(_) => {
+                    return Err(LowerError::Unsupported("byte string literal"));
+                }
             },
             ExprKind::Call {
                 callee,

@@ -303,6 +303,10 @@ fn edge_cases_and_typed_errors() {
                 "fn f(x: u64) -> u64 { f64::from_bits(x).to_bits() }",
                 Expect::Seed,
             ),
+            (
+                r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); }"#,
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
@@ -400,6 +404,8 @@ fn edge_cases_and_typed_errors() {
             (&deep_parens(20), Expect::Seed),
             // Lexical errors carry the offending offset.
             ("fn f() { ` }", Expect::LexError(9)),
+            (r#"fn f() { b"λ"; }"#, Expect::LexError(9)),
+            (r#"fn f() { b"\u{41}"; }"#, Expect::LexError(9)),
             ("fn f() { \"open }", Expect::LexError(9)),
             ("fn f() {} /* open", Expect::LexError(10)),
             ("fn f() { \"\\\n\" }", Expect::LexError(9)),

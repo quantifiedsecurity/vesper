@@ -361,6 +361,7 @@ impl Lowering<'_> {
             ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
             ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
             ExprKind::Literal(Literal::String(_)) => Type::named("String"),
+            ExprKind::Literal(l @ Literal::ByteString(_)) => crate::check::literal_type(l),
             ExprKind::Struct { name, .. } if self.decls.fields.contains_key(name) => {
                 Type::Named(name.clone(), vec![])
             }

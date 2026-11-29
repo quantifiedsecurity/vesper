@@ -16,11 +16,11 @@ use self::kinds::{
     k_backtick, k_bom, k_shebang, k_eof, k_self_kw, k_state, k_linear, k_with, k_shl_eq, k_shr_eq,
     k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr,
     k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
-    k_suffixed_float
+    k_suffixed_float, k_byte_string
 };
 use self::util::{
     inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl, integer_radix,
-    character_scalar, integer_suffix_end, float_suffix_end
+    character_scalar, byte_string_byte, integer_suffix_end, float_suffix_end
 };
 use self::words::{keyword, lower_word, upper_word};
 use self::diag::{diag_push, diag_push_limit, limit_message, limit_message_observed};
@@ -185,13 +185,18 @@ fn string(in b: Slice[u8], at: u64) -> (u8, u64) {
 }
 
 const ASCII_APOSTROPHE: u8 = 39;
+const ASCII_DOUBLE_QUOTE: u8 = 34;
 const ASCII_BACKSLASH: u8 = 92;
 const ASCII_BYTE_PREFIX: u8 = 98;
 
-// Scan through escaped apostrophes. A completed token is valid only if it
-// decodes to exactly one scalar of the requested kind.
-fn character(in source: Slice[u8], at: u64, byte_literal: bool) -> (u8, u64) {
-    let start = add(at, if byte_literal { 2 } else { 1 });
+// Scan through escaped delimiters, stopping before a raw line break.
+fn quoted_literal(in source: Slice[u8], at: u64, kind: u8) -> (u8, u64) {
+    let start = add(at, if kind == k_character() { 1 } else { 2 });
+    let quote = if kind == k_byte_string() {
+        ASCII_DOUBLE_QUOTE
+    } else {
+        ASCII_APOSTROPHE
+    };
     let mut current = start;
     let limit = source.len();
     loop {
@@ -199,15 +204,13 @@ fn character(in source: Slice[u8], at: u64, byte_literal: bool) -> (u8, u64) {
             return (k_error(), limit);
         }
         let next = byte(in source, current);
-        if next == ASCII_APOSTROPHE {
-            let kind = if character_scalar(in source, start, current, byte_literal).is_none() {
-                k_error()
-            } else if byte_literal {
-                k_byte()
+        if next == quote {
+            let valid = if kind == k_byte_string() {
+                valid_byte_string(in source, start, current)
             } else {
-                k_character()
+                character_scalar(in source, start, current, kind == k_byte()).is_some()
             };
-            return (kind, inc(current));
+            return (if valid { kind } else { k_error() }, inc(current));
         }
         if next == 10 || next == 13 {
             return (k_error(), current);
@@ -220,6 +223,19 @@ fn character(in source: Slice[u8], at: u64, byte_literal: bool) -> (u8, u64) {
             current = inc(current);
         }
         current = inc(current);
+    }
+}
+
+fn valid_byte_string(in source: Slice[u8], start: u64, end: u64) -> bool {
+    let mut at = start;
+    loop {
+        if at == end {
+            return true;
+        }
+        match byte_string_byte(in source, at, end) {
+            Option::Some((_, next)) => at = next,
+            Option::None => return false,
+        }
     }
 }
 
@@ -971,13 +987,15 @@ fn lex_tokens(
             }
             (k_shebang(), end)
         } else if byte_of(w, 0) == ASCII_APOSTROPHE {
-            character(in b, at, false)
+            quoted_literal(in b, at, k_character())
         } else if class == 3 {
             let first = byte_of(w, 0);
             let next = byte_of(w, 1);
             let tail = byte_of(w, 2);
             if first == ASCII_BYTE_PREFIX && next == ASCII_APOSTROPHE {
-                character(in b, at, true)
+                quoted_literal(in b, at, k_byte())
+            } else if first == ASCII_BYTE_PREFIX && next == ASCII_DOUBLE_QUOTE {
+                quoted_literal(in b, at, k_byte_string())
             } else if first == 97 && next == 115 && tail == 124 {
                 (k_cast_saturating(), add(at, 3))
             } else if first == 97 && next == 115 && (tail == 37 || tail == 63) {

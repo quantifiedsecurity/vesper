@@ -92,6 +92,7 @@ impl Words {
                     Literal::Bool(_) => w.extend([3, 0, 0, 0]),
                     Literal::String(_) => w.extend([4, 0, 0, 0]),
                     Literal::WideInt(_) => w.extend([5, 0, 0, 0]),
+                    Literal::ByteString(_) => w.extend([6, 0, 0, 0]),
                 }
                 1
             }

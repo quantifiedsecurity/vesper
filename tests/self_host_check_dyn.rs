@@ -97,6 +97,9 @@ fn lit(l: &Literal) -> String {
         Literal::Float(f) => format!("float {:#018x}", f.to_bits()),
         Literal::Bool(v) => format!("bool {v}"),
         Literal::String(s) => format!("str {}", q(s)),
+        Literal::ByteString(bytes) => {
+            format!("bytes {}", q(&vesper::ast::byte_string_symbol(bytes)))
+        }
     }
 }
 

@@ -245,17 +245,17 @@ pub(crate) fn effectful_arrow(value: &Type) -> bool {
 
 /// [`literal`] at the checked type `ty`: an f32 float literal is the f32
 /// nearest its f64 value (`vesper.float.ieee754/1`).
-pub(crate) fn typed_literal(value: &Literal, ty: &Type) -> Term {
+pub(crate) fn typed_literal(value: &Literal, ty: &Type) -> Result<Term, String> {
     match value {
-        Literal::Float(n) if ty.name() == "f32" => Term::app(
+        Literal::Float(n) if ty.name() == "f32" => Ok(Term::app(
             global(&["Float32", "ofBits"]),
             [Term::Nat(u64::from((*n as f32).to_bits()).into())],
-        ),
+        )),
         _ => literal(value),
     }
 }
-pub(crate) fn literal(value: &Literal) -> Term {
-    match value {
+pub(crate) fn literal(value: &Literal) -> Result<Term, String> {
+    Ok(match value {
         Literal::Int(n) => {
             let magnitude = Term::Nat(n.unsigned_abs().into());
             if *n < 0 {
@@ -271,7 +271,10 @@ pub(crate) fn literal(value: &Literal) -> Term {
         ),
         Literal::Bool(b) => Term::Bool(*b),
         Literal::String(s) => Term::String(s.clone()),
-    }
+        Literal::ByteString(_) => {
+            return Err("byte strings are unsupported in Lean extraction".into());
+        }
+    })
 }
 
 fn unary(op: UnaryOp, value: Term) -> Term {

@@ -127,6 +127,12 @@ impl AstEnc {
             Literal::Float(f) => [2, 0, f.to_bits(), 0],
             Literal::Bool(b) => [3, 0, u64::from(*b), 0],
             Literal::String(s) => [4, 0, u64::from(self.sym(s)), 0],
+            Literal::ByteString(bytes) => [
+                6,
+                0,
+                u64::from(self.sym(&vesper::ast::byte_string_symbol(bytes))),
+                0,
+            ],
             Literal::WideInt(m) => [5, 0, *m as u64, (*m >> 64) as u64],
         };
         self.lits.push(row);

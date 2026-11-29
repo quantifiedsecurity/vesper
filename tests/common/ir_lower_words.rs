@@ -181,6 +181,10 @@ impl<'a> Lw<'a> {
                 let n = self.name(s);
                 out.extend([3, n, 0]);
             }
+            Literal::ByteString(bytes) => {
+                let n = self.name(&vesper::ast::byte_string_symbol(bytes));
+                out.extend([5, n, 0]);
+            }
             // A literal past `i128::MAX`: Place IR tag 4, two raw words.
             Literal::WideInt(n) => out.extend([4, *n as u64, (*n >> 64) as u64]),
         }

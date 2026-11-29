@@ -151,6 +151,14 @@ impl Parser<'_> {
         if !self.surface || !(self.at(K::Lower) || self.at_contextual_name()) {
             return false;
         }
+        if !self
+            .text(0)
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.iter().all(u8::is_ascii_alphabetic))
+        {
+            return false;
+        }
         let word = self.index(0);
         self.tokens.get(word + 1).is_some_and(|delimiter| {
             delimiter.span.start == self.tokens[word].span.end

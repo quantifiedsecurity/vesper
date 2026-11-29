@@ -605,6 +605,9 @@ impl Emitter<'_> {
             PatternKind::Literal(Literal::Int(n)) => syntax::Pattern::Int(*n),
             PatternKind::Literal(Literal::Bool(b)) => syntax::Pattern::Bool(*b),
             PatternKind::Literal(Literal::String(s)) => syntax::Pattern::String(s.clone()),
+            PatternKind::Literal(Literal::ByteString(_)) => {
+                return Err("byte string pattern".into());
+            }
             PatternKind::Literal(Literal::Float(_)) => {
                 return Err("floating-point patterns are unsupported in Lean extraction".into());
             }
@@ -647,7 +650,7 @@ impl Emitter<'_> {
     ) -> Result<(), String> {
         let rhs = match &i.op {
             Op::Constant(l) => Term::Ascribe {
-                value: Box::new(nodes::typed_literal(l, &i.ty)),
+                value: Box::new(nodes::typed_literal(l, &i.ty)?),
                 ty: Box::new(self.ty(&i.ty)?),
             },
             Op::Unit => Term::Tuple(vec![]),

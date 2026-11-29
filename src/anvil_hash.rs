@@ -579,6 +579,11 @@ fn hash_literal(h: &mut blake3::Hasher, lit: &Literal) {
             hash_u8(h, 3);
             hash_str(h, s);
         }
+        Literal::ByteString(bytes) => {
+            hash_u8(h, 5);
+            hash_u64(h, bytes.len() as u64);
+            h.update(bytes);
+        }
     }
 }
 
