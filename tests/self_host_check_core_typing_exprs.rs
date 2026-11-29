@@ -145,6 +145,27 @@ fn byte_string_view_types_match_rust() {
 }
 
 #[test]
+fn checked_index_types_match_rust() {
+    let source = "fn read(in s: Slice[u8], i: u64) -> Option[u8] { s[?i] }
+                  fn write(inout s: Slice[u8], i: u64) -> bool { s[?i] = 42u8 }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (2, 0), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
 fn expression_types_match_rust() {
     let f = package().entry("core_typing_exprs", true);
     let (mut total, mut skipped, mut rows) = (0, 0, 0);

@@ -480,6 +480,7 @@ UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
 PostfixExpr    ::= PrimaryExpr PostfixOp* ;
 PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *)
                  | '[' TypeArgs ']' '(' ArgList? ')'   (* LL(2) generic instantiation *)
+                 | '[' '?' Expr ']'                    (* total sequence index *)
                  | '[' IndexSel ']'                    (* LL(2) slice or tile projection *)
                  | '.' LowerIdent                      (* field access or method receiver *)
                  | '?' ;                               (* propagate failure or return early *)
@@ -570,6 +571,8 @@ during declaration collection and type checking.
 
 *Option fallback.* Both fallback operators evaluate the left operand once. If it is `Some`, the expression yields its payload. On `None`, `option ?? fallback` evaluates and yields the fallback, which has the payload type. On `None`, `option !? error` evaluates the error and dispatches it under the same rules as `Result::Err(error)?`. The operators associate to the right. They bind more tightly than assignment and more loosely than pipelines.
 
+*Checked indexing.* `s[?i]` evaluates a `ChunkSeq[T]` or `Slice[T]` receiver and its `u64` index once, in that order. It yields `Some` for an in-bounds element and `None` otherwise. A match on a non-copy element of a sequence or slice place lends the element under the ordinary element-view rules. With `s[?i] = value`, an in-bounds element of a mutable place is borrowed exclusively while `value` is evaluated, assigned under the ordinary overwrite rules, and the expression yields `true`. An out-of-bounds index yields `false` immediately. Both forms perform the bounds test without raising an effect.
+
 *Or-patterns.* A `match` arm `p1 | p2 | ... => e` has one or more alternatives: it means exactly the arms `p1 => e`, `p2 => e`, ... in that order, so the value takes the first alternative that matches, every alternative counts toward exhaustiveness, and the body is checked once per alternative, with that alternative's bindings. Every alternative must bind the same names at the same types (`E0214`); a diagnostic in the shared body is reported once. `|` separates alternatives only at the top of an arm's pattern: nested or-patterns (`Some(1 | 2)`), a leading `|` and guards are not part of the grammar. _Current implementation:_ backends see one arm per alternative, so the body's code is emitted once per alternative; the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not accept or-patterns.
 
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
@@ -618,8 +621,6 @@ Use leading mode qualifiers in item, function type and field declarations, and w
 `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
 ==== Control flow, patterns and updates
-
-`s[?i]` evaluates the slice and index once and yields `Option` without a bounds effect. A non-copy element is lent under the ordinary element-view rules. A checked-index write updates an in-bounds mutable element and reports success as a Boolean. On an out-of-bounds index the store is skipped and the right operand is not evaluated.
 
 Evaluate pattern constants before constructor resolution, with the same folding and overflow rules used for their declarations. Range endpoints must be compile-time values of an ordered scalar type, with `..` exclusive and `..=` inclusive. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
 

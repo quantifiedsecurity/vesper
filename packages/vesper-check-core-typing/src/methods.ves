@@ -10,6 +10,7 @@
 // never raises.
 
 use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use @vesper/check-data::types::{default_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
     Arg, Ck, Ex, actual_arg, mode, note, binding, expect_type, expr, expr_expected, field_path,
@@ -616,6 +617,14 @@ fn shared_op(in ck: Ck, method: u32) -> SeqOp {
     }
 }
 
+fn is_checked_index(in ck: Ck, method: u32) -> bool {
+    is_method(in ck, method, CHECKED_INDEX)
+}
+
+fn is_checked_index_mut(in ck: Ck, method: u32) -> bool {
+    is_method(in ck, method, CHECKED_INDEX_MUT)
+}
+
 // `seq::resolve` for a `ChunkSeq` (`seq`) or `Slice` receiver, then
 // `SeqOp::with_arity`.
 fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
@@ -625,7 +634,11 @@ fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
         seq_op(SEQ_GET, false)
     } else if is_method(in ck, method, "set") {
         seq_op(SEQ_SET, false)
-    } else if is_method(in ck, method, "try_get") || is_method(in ck, method, "try_get_mut") {
+    } else if is_checked_index(in ck, method)
+        || is_checked_index_mut(in ck, method)
+        || is_method(in ck, method, "try_get")
+        || is_method(in ck, method, "try_get_mut")
+    {
         seq_op(SEQ_TRY_GET, false)
     } else if is_method(in ck, method, "last") {
         seq_op(SEQ_LAST, false)
@@ -824,9 +837,9 @@ pub fn element_view_scrutinee(inout ck: Ck, ex: Ex) -> u8 {
     if callee.kind != E_FIELD {
         return NO_ELEMENT_VIEW;
     }
-    let pass = if is_method(in ck, callee.y, "try_get") {
+    let pass = if is_checked_index(in ck, callee.y) || is_method(in ck, callee.y, "try_get") {
         P_IN
-    } else if is_method(in ck, callee.y, "try_get_mut") {
+    } else if is_checked_index_mut(in ck, callee.y) || is_method(in ck, callee.y, "try_get_mut") {
         P_INOUT
     } else {
         return NO_ELEMENT_VIEW;
@@ -903,6 +916,14 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         }
     }
     if !is_seq_or_slice(in ck, base_ty) {
+        if is_checked_index(in ck, callee.y) || is_checked_index_mut(in ck, callee.y) {
+            if base_ty == hole && !place {
+                ck.skip = true;
+                return typed_as(hole);
+            }
+            error(inout ck, "E1525", ex.start, ex.end);
+            return typed_as(hole);
+        }
         return unhandled();
     }
     if !place && view == NONE32 {
@@ -920,7 +941,8 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         ck.element_view = NO_ELEMENT_VIEW;
     }
     let viewed = element_view != NO_ELEMENT_VIEW;
-    let get_mut = is_method(in ck, callee.y, "try_get_mut");
+    let get_mut = is_checked_index_mut(in ck, callee.y)
+        || is_method(in ck, callee.y, "try_get_mut");
     if op.code == OP_NONE || op.code == SEQ_ATOMIC || (get_mut && !viewed) {
         ck.skip = true;
         return typed_as(hole);

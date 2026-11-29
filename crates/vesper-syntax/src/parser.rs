@@ -3389,7 +3389,7 @@ impl<'a> Parser<'a> {
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
-                ExprKind::Assign(op, Box::new(lhs), Box::new(rhs))
+                self.assignment(op, lhs, rhs, operator_span)
             } else if option_operator {
                 option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
@@ -3404,6 +3404,49 @@ impl<'a> Parser<'a> {
         }
         lhs
     }
+    fn assignment(&mut self, op: String, mut lhs: Expr, rhs: Expr, operator: Span) -> ExprKind {
+        let ExprKind::Call { callee, .. } = &mut lhs.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        let ExprKind::Field(_, method) = &mut callee.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        if method != CHECKED_INDEX || op != "=" {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        }
+        *method = CHECKED_INDEX_MUT.into();
+        let name = format!("$element{}", operator.start);
+        let at = operator.start..operator.start;
+        let (some, none) = option_patterns(&name, &at);
+        let target = Expr {
+            span: at.clone(),
+            kind: ExprKind::Name(name),
+        };
+        let assign = self.record_expr(Expr {
+            span: operator.start..rhs.span.end,
+            kind: ExprKind::Assign(op, Box::new(target), Box::new(rhs)),
+        });
+        let success = Expr {
+            span: operator.end..operator.end,
+            kind: ExprKind::Literal(Literal::Bool(true)),
+        };
+        let yes = self.record_expr(Expr {
+            span: operator.clone(),
+            kind: ExprKind::Block {
+                statements: vec![Statement::Expr(assign)],
+                tail: Some(Box::new(success)),
+            },
+        });
+        let no = Expr {
+            span: at,
+            kind: ExprKind::Literal(Literal::Bool(false)),
+        };
+        ExprKind::Match {
+            value: Box::new(lhs),
+            arms: vec![(some, yes), (none, no)],
+        }
+    }
+
     fn postfix(&mut self, pipeline_rhs: bool) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -3490,6 +3533,24 @@ impl<'a> Parser<'a> {
                             callee: Box::new(e),
                             types,
                             args,
+                        }
+                    } else if self.nth(1) == K::Question {
+                        self.bump_token();
+                        let marker = self.span();
+                        self.bump_token();
+                        let index = self.delimited_expr();
+                        self.expect(K::RBracket);
+                        ExprKind::Call {
+                            callee: Box::new(self.record_expr(Expr {
+                                span: marker,
+                                kind: ExprKind::Field(Box::new(e), CHECKED_INDEX.into()),
+                            })),
+                            types: vec![],
+                            args: vec![Arg {
+                                expr: index,
+                                pass: Pass::In,
+                                explicit: false,
+                            }],
                         }
                     } else {
                         self.bump_token();
@@ -4058,9 +4119,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
-    let bind = format!("$option{}", operator.start);
-    let placeholder = operator.start..operator.start;
+fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
     let pattern = |kind| Pattern {
         kind,
         span: placeholder.clone(),
@@ -4069,7 +4128,7 @@ fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -
     };
     let some = pattern(PatternKind::Constructor {
         name: "Option::Some".into(),
-        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.clone())))],
+        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
         named: false,
     });
     let none = pattern(PatternKind::Constructor {
@@ -4077,6 +4136,13 @@ fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -
         fields: vec![],
         named: false,
     });
+    (some, none)
+}
+
+fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
+    let bind = format!("$option{}", operator.start);
+    let placeholder = operator.start..operator.start;
+    let (some, none) = option_patterns(&bind, &placeholder);
     let payload = Expr {
         kind: ExprKind::Name(bind),
         span: placeholder.clone(),

@@ -1006,6 +1006,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
         r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); b""; }"#,
         "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
+        "fn f(inout s: Slice[u8], i: u64) -> (u8, bool) { (s[?i] ?? 0u8, s[?i +% 1] = 9u8) }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",

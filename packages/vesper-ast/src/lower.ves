@@ -20,6 +20,7 @@
 // paths are transliterated.
 
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use self::{
     Ast, ast_clone_in_heap, ast_new, none, ListRef, Lit, ExprNode, PatNode, TypeNode, StmtNode,
     ArgNode, ClauseNode, ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode,
@@ -3504,11 +3505,43 @@ fn binary(inout l: L, min: u8) -> u32 {
         let e = espan_end(in l, rhs);
         lhs = if option_operator {
             option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
+        } else if k == k_eq() && custom == 0 {
+            assignment(inout l, lhs, rhs, op, operator_start, operator_end)
         } else {
             mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs)
         };
     }
     lhs
+}
+
+fn generated_binder(inout l: L, in prefix: Str, start: u64) -> u32 {
+    l.buf.clear();
+    l.buf.push_str(in prefix);
+    push_decimal(inout l.buf, start);
+    intern_buf(inout l)
+}
+
+fn option_patterns(inout l: L, binder_name: u32, op_start: u64) -> (u32, u32) {
+    let bind = mkp(inout l, 2, op_start, op_start, binder_name, none(), none());
+    let some_name = l.ast.names.intern(in "Option::Some").id();
+    let none_name = l.ast.names.intern(in "Option::None").id();
+    let field = l.ast.names.intern(in "0").id();
+    let fields_mark = mark(in l);
+    push(inout l, field);
+    push(inout l, bind);
+    let fields = list_from(inout l, fields_mark);
+    let some = mkp(inout l, 5, op_start, op_start, some_name, fields, 0);
+    let absent = mkp(inout l, 5, op_start, op_start, none_name, 0, 0);
+    (some, absent)
+}
+
+fn option_arms(inout l: L, some: u32, yes: u32, absent: u32, no: u32) -> u32 {
+    let m = mark(in l);
+    push(inout l, some);
+    push(inout l, yes);
+    push(inout l, absent);
+    push(inout l, no);
+    list_from(inout l, m)
 }
 
 // The arms of an Option fallback. For `!?`, ordinary Result propagation
@@ -3521,20 +3554,8 @@ fn option_fallback(
     op_end: u64,
     require: bool
 ) -> u32 {
-    l.buf.clear();
-    l.buf.push_str(in "$option");
-    push_decimal(inout l.buf, op_start);
-    let binder_name = intern_buf(inout l);
-    let bind = mkp(inout l, 2, op_start, op_start, binder_name, none(), none());
-    let some_name = l.ast.names.intern(in "Option::Some").id();
-    let none_name = l.ast.names.intern(in "Option::None").id();
-    let field = l.ast.names.intern(in "0").id();
-    let fields_mark = mark(in l);
-    push(inout l, field);
-    push(inout l, bind);
-    let fields = list_from(inout l, fields_mark);
-    let some = mkp(inout l, 5, op_start, op_start, some_name, fields, 0);
-    let absent = mkp(inout l, 5, op_start, op_start, none_name, 0, 0);
+    let binder_name = generated_binder(inout l, "$option", op_start);
+    let (some, absent) = option_patterns(inout l, binder_name, op_start);
     let start = espan_start(in l, value);
     let end = espan_end(in l, fallback);
     let payload = mk(inout l, 2, op_start, op_start, binder_name, none(), none());
@@ -3548,12 +3569,7 @@ fn option_fallback(
     } else {
         fallback
     };
-    let arms_mark = mark(in l);
-    push(inout l, some);
-    push(inout l, yes);
-    push(inout l, absent);
-    push(inout l, no);
-    let arms = list_from(inout l, arms_mark);
+    let arms = option_arms(inout l, some, yes, absent, no);
     let selected = mk(inout l, 14, start, if require { op_end } else { end }, value, arms, none());
     if require {
         mk(inout l, 9, start, end, selected, none(), none())
@@ -3562,9 +3578,49 @@ fn option_fallback(
     }
 }
 
+// A checked write borrows and updates the actual element only in Some.
+fn assignment(inout l: L, lhs: u32, rhs: u32, op: u32, op_start: u64, op_end: u64) -> u32 {
+    let value = ex(in l, lhs);
+    let start = widen_u64(value.start);
+    let end = espan_end(in l, rhs);
+    if value.kind != 6 {
+        return mk(inout l, 12, start, end, op, lhs, rhs);
+    }
+    let callee = ex(in l, value.a);
+    if callee.kind != 7 {
+        return mk(inout l, 12, start, end, op, lhs, rhs);
+    }
+    let read = l.ast.names.intern(in CHECKED_INDEX).id();
+    if callee.b != read {
+        return mk(inout l, 12, start, end, op, lhs, rhs);
+    }
+    let write = l.ast.names.intern(in CHECKED_INDEX_MUT).id();
+    let mut field = callee;
+    field.b = write;
+    l.ast.exprs.set(idx_from_raw[ExprNode](value.a), field);
+    let binder = generated_binder(inout l, "$element", op_start);
+    let (some, absent) = option_patterns(inout l, binder, op_start);
+    let target = mk(inout l, 2, op_start, op_start, binder, none(), none());
+    let assign = mk(inout l, 12, op_start, end, op, target, rhs);
+    let yes_lit = lit(inout l, 3, false, 1);
+    let yes_tail = mk(inout l, 1, op_end, op_end, yes_lit, none(), none());
+    let m = mark(in l);
+    push_stmt(inout l, assign);
+    let stmts = list_from(inout l, m);
+    let yes = mk(inout l, 5, op_start, op_end, stmts, yes_tail, none());
+    let no_lit = lit(inout l, 3, false, 0);
+    let no = mk(inout l, 1, op_start, op_start, no_lit, none(), none());
+    let arms = option_arms(inout l, some, yes, absent, no);
+    mk(inout l, 14, start, end, lhs, arms, none())
+}
+
 fn result_arm(inout l: L, in constructor: Str, value: u32, at: u64, start: u64, end: u64) -> u32 {
     let name = l.ast.names.intern(in constructor).id();
     let callee = mk(inout l, 2, at, at, name, none(), none());
+    unary_arg_call(inout l, callee, value, start, end)
+}
+
+fn unary_arg_call(inout l: L, callee: u32, value: u32, start: u64, end: u64) -> u32 {
     let arg = l.ast.args.alloc(ArgNode { pass: 0, explicit: false, expr: value }).raw();
     let m = mark(in l);
     push(inout l, arg);
@@ -3593,7 +3649,18 @@ fn postfix(inout l: L) -> u32 {
             let end = l.last;
             e = mk(inout l, 6, start, end, e, 0, a);
         } else if k == k_l_bracket() {
-            if index_ahead(in l) {
+            if nth(in l, 1) == k_question() {
+                bump(inout l);
+                let marker = cur_start(in l);
+                bump(inout l);
+                let marker_end = l.last;
+                let index = dexpr(inout l);
+                expect(inout l, k_r_bracket());
+                let end = l.last;
+                let name = l.ast.names.intern(in CHECKED_INDEX).id();
+                let callee = mk(inout l, 7, marker, marker_end, e, name, none());
+                e = unary_arg_call(inout l, callee, index, start, end);
+            } else if index_ahead(in l) {
                 bump(inout l);
                 let index = if at(in l, k_dot_dot()) {
                     open_interval(inout l, e, none())
