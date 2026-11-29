@@ -1,6 +1,7 @@
 //! The Stage 2 port builder against `vesper build --lib` (bootstrap switch
 //! slice 3, lane E, #2666): every library a port crate links
-//! (tests/self_host_codegen_export/ports.rs) is built by the Rust compiler
+//! (tests/self_host_codegen_export/ports.rs), and every hybrid module
+//! (crates/vesper-hybrid/modules/*, slice 4d, #2902), is built by the Rust compiler
 //! and by `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the
 //! harness builds it, and the test counts, per output, the libraries whose
 //! file is byte-identical, differs, or was declined (with why).
@@ -32,7 +33,7 @@ use std::process::Command;
 use vesper_port_harness::stage2;
 
 /// Libraries whose interface and binding must be identical.
-const MIN_EXPORTS: usize = 52;
+const MIN_EXPORTS: usize = 86;
 /// Libraries whose object must be identical.
 const MIN_OBJECTS: usize = 3;
 /// The `.vsys` target every library is built for (an explicit triple with
@@ -50,8 +51,18 @@ const EXPORT_DECLINES: &[&str] = &[
     "syntax or assembly errors",
     "a target without .vsys support",
 ];
+/// `OBJECT_DECLINES`' no calls input, whose reason the object path holds.
+const OBJECT_NO_CALLS: u64 = 1;
 /// `OBJECT_DECLINES`' native-lib error, whose text the object path holds.
 const OBJECT_NATIVE_LIB_ERROR: u64 = 2;
+/// The hybrid crate, its module directory, and its committed bindings, as
+/// crates/vesper-hybrid/build.rs's `modules()` and tools/bazel/vesper_hybrid.bzl
+/// name them (library `hybrid_<dir>`).
+const HYBRID_CRATE: &str = "vesper-hybrid";
+const HYBRID_MODULES: &str = "modules";
+const HYBRID_BINDINGS: &str = "port";
+const HYBRID_PREFIX: &str = "hybrid_";
+const MANIFEST: &str = "Loom.toml";
 /// Why @vesper/port-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
     "",
@@ -73,6 +84,35 @@ fn repo() -> PathBuf {
         }
     }
     panic!("no repository root above the test")
+}
+
+/// Every library a port crate links, then each hybrid module that
+/// [`PORTS`] does not list (in directory order).
+fn all_ports(repo: &Path) -> Vec<Port> {
+    let mut all: Vec<Port> = PORTS.to_vec();
+    let modules = repo.join("crates").join(HYBRID_CRATE).join(HYBRID_MODULES);
+    let mut dirs: Vec<String> = std::fs::read_dir(&modules)
+        .unwrap_or_else(|e| panic!("{}: {e}", modules.display()))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join(MANIFEST).exists())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let library = format!("{HYBRID_PREFIX}{dir}");
+        if all.iter().any(|p| p.1 == library) {
+            continue;
+        }
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        all.push((
+            HYBRID_CRATE,
+            leak(library),
+            ports::Source::Path(leak(format!("{HYBRID_MODULES}/{dir}"))),
+            None,
+            leak(format!("{HYBRID_BINDINGS}/{dir}.rs")),
+        ));
+    }
+    all
 }
 
 fn selected(library: &str) -> bool {
@@ -205,7 +245,8 @@ fn stage2_port_builder_matches_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
     let (mut interface, mut binding, mut object) =
         (Tally::default(), Tally::default(), Tally::default());
-    let ports: Vec<&Port> = PORTS.iter().filter(|p| selected(p.1)).collect();
+    let all = all_ports(&repo);
+    let ports: Vec<&Port> = all.iter().filter(|p| selected(p.1)).collect();
     // Each declined object's first error line, so each refusal can go to
     // the lane that owns it.
     let mut refusals: Vec<(&'static str, String)> = Vec::new();
@@ -248,12 +289,14 @@ fn stage2_port_builder_matches_rust() {
             object.compare(library, &rust.object, &ours.object);
         } else {
             object.decline(library, reason(OBJECT_DECLINES, outcome.object));
-            // A refused object's path holds native-lib's error.
-            let error = if outcome.object == OBJECT_NATIVE_LIB_ERROR {
-                std::fs::read(&ours.object).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            // A refused object's path holds native-lib's error, or why
+            // Stage 2's front end made no calls input.
+            let error =
+                if outcome.object == OBJECT_NATIVE_LIB_ERROR || outcome.object == OBJECT_NO_CALLS {
+                    std::fs::read(&ours.object).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
             let error = String::from_utf8_lossy(&error);
             let first = error.lines().next().unwrap_or("").trim();
             if !first.is_empty() {
@@ -291,7 +334,7 @@ fn stage2_port_builder_matches_rust() {
         "stage2_objects.bzl lists libraries whose Stage 2 object is no longer identical \
          (Bazel builds them with the Stage 2 port builder by default): {lost:?}"
     );
-    if ports.len() == PORTS.len() {
+    if ports.len() == all.len() {
         let exports = interface.same.min(binding.same);
         assert!(
             exports >= MIN_EXPORTS,
@@ -306,12 +349,14 @@ fn stage2_port_builder_matches_rust() {
 }
 
 /// Every library tools/bazel/vesper_port.bzl builds with the builder by
-/// default is a port library, so a typo cannot leave a port on Rust.
+/// default is a port library or a hybrid module, so a typo cannot leave a
+/// port on Rust.
 #[test]
 fn default_objects_are_port_libraries() {
+    let all = all_ports(&repo());
     for library in stage2::default_objects() {
         assert!(
-            PORTS.iter().any(|p| p.1 == library),
+            all.iter().any(|p| p.1 == library),
             "stage2_objects.bzl lists {library}, which no port links"
         );
     }
