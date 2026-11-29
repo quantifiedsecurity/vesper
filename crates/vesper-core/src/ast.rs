@@ -601,6 +601,11 @@ pub struct Clause {
     pub pats: Vec<Pattern>,
     pub body: Expr,
 }
+/// Unspellable method name used to elaborate checked sequence indexing.
+pub const CHECKED_INDEX: &str = "$checked_index";
+/// Mutable element loan used for the in-bounds branch of a checked write.
+pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),

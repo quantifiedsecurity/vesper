@@ -311,6 +311,10 @@ fn edge_cases_and_typed_errors() {
                 "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
                 Expect::Seed,
             ),
+            (
+                "fn f(inout s: Slice[u8], i: u64) -> (u8, bool) { (s[?i] ?? 0u8, s[?i +% 1] = 9u8) }",
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",

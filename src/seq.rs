@@ -767,7 +767,10 @@ pub fn resolve(callee_name: &str, receiver_ty: Option<&Type>) -> Option<SeqOp> {
                 "pop" => SeqOp::Pop,
                 "get" => SeqOp::Get,
                 "set" => SeqOp::Set,
-                "try_get" | "try_get_mut" => SeqOp::TryGet,
+                "try_get"
+                | "try_get_mut"
+                | crate::ast::CHECKED_INDEX
+                | crate::ast::CHECKED_INDEX_MUT => SeqOp::TryGet,
                 "last" => SeqOp::Last,
                 "try_set" => SeqOp::TrySet,
                 "clear" => SeqOp::Clear,
@@ -788,7 +791,10 @@ pub fn resolve(callee_name: &str, receiver_ty: Option<&Type>) -> Option<SeqOp> {
                 "len" => SeqOp::SliceLen,
                 "get" => SeqOp::SliceGet,
                 "set" => SeqOp::SliceSet,
-                "try_get" | "try_get_mut" => SeqOp::TryGet,
+                "try_get"
+                | "try_get_mut"
+                | crate::ast::CHECKED_INDEX
+                | crate::ast::CHECKED_INDEX_MUT => SeqOp::TryGet,
                 "last" => SeqOp::Last,
                 "try_set" => SeqOp::TrySet,
                 _ => return shared_method(method),

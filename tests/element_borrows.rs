@@ -232,6 +232,57 @@ fn main() -> u64 {{
     );
 }
 
+#[test]
+fn checked_indices_read_and_write_once() {
+    let source = format!(
+        "{STATE}
+fn index(i: u64, inout calls: u64) -> u64 {{ calls = calls +% 1; i }}
+fn replacement(inout calls: u64) -> u8 {{ calls = calls +% 10; 42 }}
+fn write(inout bytes: Slice[u8], i: u64, inout calls: u64) -> bool {{
+    bytes[?index(i, inout calls)] = replacement(inout calls)
+}}
+fn main() -> u64 {{
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(1);
+    let mut calls = 0u64;
+    let hit = write(inout bytes.as_slice_mut(), 0, inout calls);
+    let miss = write(inout bytes.as_slice_mut(), 1, inout calls);
+    let byte = bytes[?index(0, inout calls)] ?? 0u8;
+    let absent = bytes[?index(1, inout calls)] ?? 8u8;
+    let mut states = ChunkSeq::new[State]();
+    states.push(fresh(3));
+    let borrowed = match states[?0] {{ Some(s) => s.n, None => 0 }};
+    let marker = b\"\\xFF\"[?0] ?? 0u8;
+    if hit && !miss {{
+        calls +% (byte :> u64) +% (absent :> u64) +% borrowed +% (marker :> u64)
+    }} else {{ 0 }}
+}}"
+    );
+    assert_eq!(
+        differential("checked_indices", &source),
+        14 + 42 + 8 + 3 + 255
+    );
+}
+
+#[test]
+fn checked_indices_respect_element_ownership() {
+    for (source, code) in [
+        ("fn write(in s: Slice[u8]) -> bool { s[?0] = 1u8 }", "E0307"),
+        ("fn read(x: u64) -> Option[u64] { x[?0] }", "E1525"),
+        (
+            "fn write() -> bool { let s = b\"A\"; s[?0] = 1u8 }",
+            "E0307",
+        ),
+    ] {
+        let result = checked(source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{source}: {:#?}",
+            result.diagnostics
+        );
+    }
+}
+
 /// `swap` and `replace` exchange elements in place, also through generic
 /// code instantiated with `u8` and `u32` elements, which native code stores
 /// in fewer than 8 bytes.

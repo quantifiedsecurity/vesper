@@ -758,6 +758,26 @@ fn byte_strings_run_like_the_evaluator() {
     "#]);
 }
 
+#[test]
+fn checked_indexes_run_like_the_evaluator() {
+    port_runs_like_evaluator(&["
+        fn bump(inout writes: u64) -> u8 { writes = writes +% 1; 42 }
+        fn put(inout bytes: Slice[u8], i: u64, inout writes: u64) -> bool {
+            bytes[?i] = bump(inout writes)
+        }
+        fn main() -> i64 {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.push(1);
+            let mut writes = 0u64;
+            let yes = put(inout bytes.as_slice_mut(), 0, inout writes);
+            let no = put(inout bytes.as_slice_mut(), 1, inout writes);
+            let first = bytes[?0] ?? 0u8;
+            let fallback = bytes[?1] ?? 7u8;
+            if yes && !no && writes == 1 && first == 42 && fallback == 7 { 1 } else { 0 }
+        }
+    "]);
+}
+
 fn port_runs_like_evaluator(sources: &[&str]) {
     let port = package().entry("wasm_backend_compile", false);
     for &source in sources {
