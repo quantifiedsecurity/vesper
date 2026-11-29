@@ -28,11 +28,15 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, InstRow, Program, read_program};
 use self::blocks::{block_layout};
-use @vesper/codegen-aggregates::{EnumWords, enum_words_none, scalar_enum_words};
+use @vesper/codegen-aggregates::{EnumWords, enum_words_none, read_env, scalar_enum_words};
+use @vesper/codegen-aggregates::homes::{
+    FIELD_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS, split_plan_words
+};
 use self::handlers::{HandlerFacts, read_handler_facts, read_pool_handler_facts};
 use self::foreign::{ForeignFacts, read_foreign_facts};
 use self::body::{NO_LOCAL};
 use self::refusals::{WHY_NONE};
+use self::splits::{Splits, splits_new};
 use @vesper/place-ir::codes::{Lit, Op, Tag, Term};
 
 const NONE32: u32 = 4294967295;
@@ -649,6 +653,13 @@ pub struct Gen {
     // Each function's records in `plan`: plan[plan_from[fi]..plan_to[fi]].
     plan_from: ChunkSeq[u64],
     plan_to: ChunkSeq[u64],
+    // The optimize path's split locals (#2924), @vesper/codegen-aggregates
+    // `split_plan_words`, and each function's entry in them (empty off
+    // the optimize path).
+    splits: ChunkSeq[u64],
+    split_at: ChunkSeq[u64],
+    // The split locals of the function `body` plans (splits.ves).
+    sp: Splits,
 }
 
 impl Gen {
@@ -1530,6 +1541,27 @@ fn read_gen(in bytes: Slice[u8]) -> Gen {
     read_gen_with(in bytes, true, in NO_FOREIGN.as_bytes())
 }
 
+// The start of each function's entry in `split_plan_words` output `words`.
+fn split_entries(in words: ChunkSeq[u64], functions: u64) -> ChunkSeq[u64] {
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    for fi in 0..functions {
+        out.push(at);
+        let n = u64_at(in words, at);
+        at = inc(at);
+        for _ in 0..n {
+            let leaves = u64_at(in words, inc(at));
+            at = add(at, SPLIT_LOCAL_WORDS);
+            for _ in 0..leaves {
+                at = add(at, add(SPLIT_LEAF_WORDS, u64_at(in words, inc(at))));
+            }
+        }
+        at = add(inc(at), u64_at(in words, at));
+        at = add(inc(at), wrapping_mul(FIELD_HOME_WORDS, u64_at(in words, at)));
+    }
+    out
+}
+
 // No separate foreign-call facts: any follow the handler facts.
 const NO_FOREIGN: Str = "";
 
@@ -1568,11 +1600,23 @@ fn read_gen_with(in bytes: Slice[u8], facts: bool, in foreign_bytes: Slice[u8]) 
     };
     // `scalar_enums` facts after the program (the optimize path's body
     // plans): the graphs as the walk lowers them, small enums as words.
-    let enums = if facts && reader.pos < bytes.len() {
+    let facts_at = reader.pos;
+    let has_facts = facts && reader.pos < bytes.len();
+    let enums = if has_facts {
         scalar_enum_words(inout ctx, inout program, inout reader, in bytes)
     } else {
         enum_words_none()
     };
+    // The split locals of the graphs as the walk lowers them (#2924), from
+    // the same facts.
+    let mut splits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut split_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if has_facts {
+        let mut again = Reader { pos: facts_at };
+        let mut env = read_env(inout again, in bytes, inout ctx.names, program.fn_count());
+        splits = split_plan_words(inout env, inout ctx, in program);
+        split_at = split_entries(in splits, program.fn_count());
+    }
     let mut tables = Tables {
         kinds: ChunkSeq::new[u32](),
         conversions: ChunkSeq::new[u32](),
@@ -1605,7 +1649,10 @@ fn read_gen_with(in bytes: Slice[u8], facts: bool, in foreign_bytes: Slice[u8]) 
         why: WHY_NONE,
         fused: ChunkSeq::new[u64](),
         plan_from: ChunkSeq::new[u64](),
-        plan_to: ChunkSeq::new[u64]()
+        plan_to: ChunkSeq::new[u64](),
+        splits: splits,
+        split_at: split_at,
+        sp: splits_new()
     }
 }
 

@@ -1,0 +1,114 @@
+// The storage a value is built in (`Codegen::home_pointer`,
+// src/native_aggregates.rs) on the optimize path (#2924): the result
+// pointer for a value whose home is the result, and for one built in a
+// field of a later constructor (`Home::Field`, listed in the plan's header)
+// its parent's storage plus the field's offset. A parent with no home of
+// its own gets a stack slot of its size when its first field resolves, and
+// each later pointer to it is a new `stack_addr` of that slot. A value
+// built in its home is placed: its consumer skips the copy
+// (`aggregates::placed`), unless it is itself a parent with a slot.
+
+use @vesper/cranelift::{
+    Builder, Module, Slot, Value, create_stack_slot, ins_iadd_imm, ins_stack_addr, invalid,
+    is_invalid, module_pointer_type
+};
+use super::body::{Body};
+
+const NONE64: u64 = 18446744073709551615;
+// A field home's words in the plan's header: value, parent, offset and
+// the parent's size.
+pub const FIELD_HOME_WORDS: u64 = 4;
+const FIELD_HOME_PARENT: u64 = 1;
+const FIELD_HOME_OFFSET: u64 = 2;
+const FIELD_HOME_SIZE: u64 = 3;
+const MIN_SLOT_BYTES: u64 = 8;
+// `resolve_home`'s slot alignment (2^3 bytes).
+const SLOT_ALIGN_SHIFT: u32 = 3;
+
+fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => NONE64,
+    }
+}
+
+fn listed(in s: ChunkSeq[u64], x: u64) -> bool {
+    for k in 0..s.len() {
+        if word_at(in s, k) == x {
+            return true;
+        }
+    }
+    false
+}
+
+impl Body {
+    // The start of value `id`'s field home in `self.fhomes`, or NONE64.
+    fn field_home(in self, id: u64) -> u64 {
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.fhomes.len() {
+                return NONE64;
+            }
+            if word_at(in self.fhomes, at) == id {
+                return at;
+            }
+            at = wrapping_add(at, FIELD_HOME_WORDS);
+        }
+    }
+
+    // `home_pointer`: the storage value `id` is built in, or an invalid
+    // value when it has none here.
+    fn home_pointer(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        id: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let slot = listed(in self.hslot_values, id);
+        let ptr = self.resolve_home(inout b, in m, id);
+        if !is_invalid(ptr) && !slot && listed(in self.homes, id) {
+            self.placed.push(id);
+        }
+        ptr
+    }
+
+    fn resolve_home(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        id: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        for k in 0..self.hslot_values.len() {
+            if word_at(in self.hslot_values, k) == id {
+                let slot = Slot { id: wrapping_u32(word_at(in self.hslots, k)) };
+                return ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            }
+        }
+        if !listed(in self.homes, id) {
+            return Value { id: invalid() };
+        }
+        let at = self.field_home(id);
+        if at == NONE64 {
+            return Value { id: self.sret };
+        }
+        let parent = word_at(in self.fhomes, wrapping_add(at, FIELD_HOME_PARENT));
+        let mut base = self.resolve_home(inout b, in m, parent);
+        if is_invalid(base) {
+            let mut size = word_at(in self.fhomes, wrapping_add(at, FIELD_HOME_SIZE));
+            if size < MIN_SLOT_BYTES {
+                size = MIN_SLOT_BYTES;
+            }
+            let slot = create_stack_slot(inout b, wrapping_u32(size), SLOT_ALIGN_SHIFT);
+            self.hslot_values.push(parent);
+            self.hslots.push(widen_u64(slot.id));
+            base = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+        }
+        let offset = word_at(in self.fhomes, wrapping_add(at, FIELD_HOME_OFFSET));
+        ins_iadd_imm(inout b, base, wrapping_i64(offset))
+    }
+
+    // Whether value `id` was built in its home.
+    fn is_placed(in self, id: u64) -> bool {
+        listed(in self.placed, id)
+    }
+}
