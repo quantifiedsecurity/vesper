@@ -327,6 +327,7 @@ fn small_sources_match_rust() {
         "fn k(c: bool) -> u64 { if c { 1 } else { false } }",
         "fn nb(a: bool) -> bool { a < a }",
         "fn bx(a: u32, b: u64) -> u64 { a & b }",
+        "fn invert(x: u64) -> u64 { !x }",
         "fn a(x: u64) -> u64 { a(x, x) }",
         "struct S { a: u64 } fn g(s: S) -> u64 { s.b }",
     ];

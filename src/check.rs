@@ -413,7 +413,6 @@ impl World {
 
         let mut diagnostics;
         let mut option_tries;
-        let mut integer_nots: BTreeSet<(usize, usize)>;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -463,7 +462,6 @@ impl World {
                 view_sources: vec![],
                 result_ranges: Default::default(),
                 total_operands: 0,
-                integer_nots: BTreeSet::new(),
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -473,10 +471,8 @@ impl World {
                 option_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
-                integer_nots: nots,
                 ..
             } = c;
-            integer_nots = nots;
             option_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
@@ -528,17 +524,6 @@ impl World {
             let desugared = try_option::desugar(&single, &option_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
                 return self.check_isolated_item(&desugared_fn);
-            }
-        }
-        if !integer_nots.is_empty() {
-            // Check the complements `!` on integers means instead.
-            let single = Module {
-                items: vec![Item::Function(Box::new(func_norm.clone()))],
-                ..Module::default()
-            };
-            let rewritten = integer_widths_rules::complement_nots(&single, &integer_nots);
-            if let Some(Item::Function(rewritten_fn)) = rewritten.items.into_iter().next() {
-                return self.check_isolated_item(&rewritten_fn);
             }
         }
         let after = func_norm
@@ -834,7 +819,6 @@ pub(crate) fn check_core(
     let mut diagnostics = vec![];
     let mut iteration = 0;
     let mut option_tries: BTreeSet<(usize, usize)>;
-    let mut integer_nots: BTreeSet<(usize, usize)>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
     loop {
         iteration += 1;
@@ -882,7 +866,6 @@ pub(crate) fn check_core(
             view_sources: vec![],
             result_ranges: Default::default(),
             total_operands: 0,
-            integer_nots: BTreeSet::new(),
         };
         c.declarations();
         for f in world.functions.values() {
@@ -903,10 +886,8 @@ pub(crate) fn check_core(
             resolved: trait_calls,
             option_tries: tries,
             for_sequences: plans,
-            integer_nots: nots,
             ..
         } = c;
-        integer_nots = nots;
         option_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
@@ -962,13 +943,6 @@ pub(crate) fn check_core(
             .unwrap_or(0)
             + 1;
         return check_core(&try_option::desugar(module, &option_tries, after), traits);
-    }
-    if !integer_nots.is_empty() {
-        // Check the complements `!` on integers means instead.
-        return check_core(
-            &integer_widths_rules::complement_nots(module, &integer_nots),
-            traits,
-        );
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1110,9 +1084,6 @@ struct Checker<'a> {
     /// and `*` may be proven in range by range facts
     /// ([`crate::integer_widths`] check rules).
     total_operands: usize,
-    /// Spans of prefix `!` on an integer operand: the bitwise complement,
-    /// rewritten to `~` and checked again.
-    integer_nots: BTreeSet<(usize, usize)>,
 }
 impl Checker<'_> {
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
@@ -2214,8 +2185,6 @@ impl Checker<'_> {
                 let t = crate::numeric::default_type(&t);
                 if op == "~" {
                     self.check_complement(&t, e.span.clone());
-                    t
-                } else if op == "!" && self.integer_not(&t, e.span.clone()) {
                     t
                 } else if op == "!" {
                     self.expect_type(&Type::named("bool"), &t, e.span.clone());
