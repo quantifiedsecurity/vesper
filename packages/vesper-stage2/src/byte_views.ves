@@ -1,0 +1,302 @@
+// Static byte strings lower to a Slice[u8] backed by a Wasm data segment.
+// Track their lexical bindings before lowering so only the read intrinsics
+// below can observe the view. In particular it cannot become a mutable
+// place, an owned argument, a return value, or a closure capture.
+
+use @vesper/check-data::names::{CHECKED_INDEX, Names};
+use @vesper/check-data::types::{TyKind, TyPass, Types};
+use @vesper/check-data::util::{n32};
+use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir-lower::ast::{Ast, Ex, Pt};
+use self::ast_lower::{PT_MUTABLE};
+use self::facts::{children};
+
+const NONE64: u64 = 18446744073709551615;
+const X_LITERAL: u8 = 1;
+const X_NAME: u8 = 2;
+const X_FIELD: u8 = 5;
+const X_BLOCK: u8 = 10;
+const X_CALL: u8 = 11;
+const X_MATCH: u8 = 14;
+const X_FOR: u8 = 16;
+const X_CLOSURE: u8 = 21;
+const BLOCK_WORDS: u64 = 3;
+const PAIR_WORDS: u64 = 2;
+const DEPTH_LIMIT: u64 = 256;
+
+copy struct ViewBinding {
+    name: u32,
+    readonly: bool,
+}
+
+struct ViewCheck {
+    env: ChunkSeq[ViewBinding],
+    closure_env: u64,
+    depth: u64,
+}
+
+fn byte_literal(e: Ex) -> bool {
+    e.kind == X_LITERAL && e.a == Lit::ByteString
+}
+
+fn readonly_index(in check: ViewCheck, e: Ex) -> u64 {
+    if e.kind != X_NAME {
+        return NONE64;
+    }
+    let index = binding_index(in check, n32(e.a));
+    match check.env.try_get(index) {
+        Option::Some(binding) => if binding.readonly { index } else { NONE64 },
+        Option::None => NONE64,
+    }
+}
+
+fn binding_index(in check: ViewCheck, name: u32) -> u64 {
+    let mut i = check.env.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        match check.env.try_get(i) {
+            Option::Some(binding) => {
+                if binding.name == name {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+fn bind_pattern(inout check: ViewCheck, in a: Ast, id: u64, readonly: bool) {
+    if id == NONE64 {
+        return;
+    }
+    let p = a.pt(id);
+    if p.kind == Pat::Bind {
+        check.env.push(ViewBinding { name: n32(p.a), readonly: readonly });
+    } else if p.kind == Pat::Tuple || p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            let at = if p.kind == Pat::Tuple {
+                wrapping_add(p.b, i)
+            } else {
+                wrapping_add(p.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1))
+            };
+            bind_pattern(inout check, in a, a.px(at), false);
+        }
+    }
+}
+
+fn read_intrinsic(in names: Names, callee: Ex, argc: u64) -> bool {
+    let method = n32(callee.b);
+    if argc == 0 {
+        names.spells(method, in "len".as_bytes())
+    } else if argc == 1 {
+        names.spells(method, in "try_get".as_bytes())
+            || names.spells(method, in CHECKED_INDEX.as_bytes())
+    } else {
+        false
+    }
+}
+
+fn read_is_shadowed(in a: Ast, in names: Names, callee: Ex) -> bool {
+    let mut qualified = ChunkSeq::new[u8]();
+    qualified.extend(in "Slice::".as_bytes());
+    names.write(n32(callee.b), inout qualified);
+    let sym = names.lookup(in qualified.as_slice());
+    a.fn_index(sym) != NONE64
+}
+
+fn readonly_annotation(in names: Names, in types: Types, p: Pt) -> bool {
+    if p.c == 0 {
+        return true;
+    }
+    let ty = n32(wrapping_sub(p.c, 1));
+    if types.kind(ty) == TyKind::Infer {
+        return true;
+    }
+    byte_slice(in names, in types, ty)
+}
+
+fn byte_slice(in names: Names, in types: Types, ty: u32) -> bool {
+    if types.kind(ty) != TyKind::Named
+        || types.arity(ty) != 1
+        || !names.spells(types.name(ty), in "Slice".as_bytes())
+    {
+        return false;
+    }
+    let element = types.arg(ty, 0);
+    types.kind(element) == TyKind::Named
+        && types.arity(element) == 0
+        && names.spells(types.name(element), in "u8".as_bytes())
+}
+
+fn check_expr(
+    inout check: ViewCheck,
+    in a: Ast,
+    in names: Names,
+    in types: Types,
+    id: u64
+) -> bool {
+    if id == NONE64 {
+        return true;
+    }
+    if check.depth >= DEPTH_LIMIT {
+        return false;
+    }
+    check.depth = wrapping_add(check.depth, 1);
+    let valid = check_node(inout check, in a, in names, in types, a.ex(id));
+    check.depth = wrapping_sub(check.depth, 1);
+    valid
+}
+
+fn check_node(inout check: ViewCheck, in a: Ast, in names: Names, in types: Types, e: Ex) -> bool {
+    if byte_literal(e) || readonly_index(in check, e) != NONE64 {
+        return false;
+    }
+    if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if callee.kind == X_NAME && binding_index(in check, n32(callee.a)) == NONE64 {
+            let index = a.fn_index(n32(callee.a));
+            if index != NONE64 {
+                let f = a.function(index);
+                if f.has_body && f.generic_count == 0 && e.m == 0 {
+                    for i in 0..e.n {
+                        let at = wrapping_add(e.b, wrapping_mul(i, PAIR_WORDS));
+                        let value = a.x(wrapping_add(at, 1));
+                        let arg = a.ex(value);
+                        let binding = readonly_index(in check, arg);
+                        if byte_literal(arg) || binding != NONE64 {
+                            if (binding != NONE64 && binding < check.closure_env)
+                                || i >= f.param_count
+                                || a.x(at) != widen_u64(TyPass::In)
+                            {
+                                return false;
+                            }
+                            let param = a.param(wrapping_add(f.param_start, i));
+                            if param.pass != TyPass::In
+                                || !byte_slice(in names, in types, param.ty)
+                            {
+                                return false;
+                            }
+                        } else if !check_expr(inout check, in a, in names, in types, value) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        if callee.kind == X_FIELD {
+            let receiver = a.ex(callee.a);
+            let binding = readonly_index(in check, receiver);
+            if byte_literal(receiver) || binding != NONE64 {
+                if (binding != NONE64 && binding < check.closure_env)
+                    || e.m != 0
+                    || !read_intrinsic(in names, callee, e.n)
+                    || read_is_shadowed(in a, in names, callee)
+                {
+                    return false;
+                }
+                for i in 0..e.n {
+                    let arg = a.x(wrapping_add(e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1)));
+                    if !check_expr(inout check, in a, in names, in types, arg) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    } else if e.kind == X_BLOCK {
+        let scope = check.env.len();
+        for i in 0..e.n {
+            let at = wrapping_add(e.a, wrapping_mul(i, BLOCK_WORDS));
+            let is_let = a.x(at) != 0;
+            let pat = a.x(wrapping_add(at, 1));
+            let value = a.x(wrapping_add(at, PAIR_WORDS));
+            let p = a.pt(pat);
+            let readonly = is_let
+                && byte_literal(a.ex(value))
+                && p.kind == Pat::Bind
+                && p.b != PT_MUTABLE
+                && readonly_annotation(in names, in types, p);
+            if !readonly && !check_expr(inout check, in a, in names, in types, value) {
+                return false;
+            }
+            if is_let {
+                bind_pattern(inout check, in a, pat, readonly);
+            }
+        }
+        let valid = check_expr(inout check, in a, in names, in types, e.b);
+        check.env.truncate(scope);
+        return valid;
+    } else if e.kind == X_MATCH {
+        if !check_expr(inout check, in a, in names, in types, e.a) {
+            return false;
+        }
+        let scope = check.env.len();
+        for i in 0..e.n {
+            let at = wrapping_add(e.b, wrapping_mul(i, PAIR_WORDS));
+            bind_pattern(inout check, in a, a.x(at), false);
+            if !check_expr(inout check, in a, in names, in types, a.x(wrapping_add(at, 1))) {
+                return false;
+            }
+            check.env.truncate(scope);
+        }
+        return true;
+    } else if e.kind == X_FOR {
+        if !check_expr(inout check, in a, in names, in types, e.b) {
+            return false;
+        }
+        let scope = check.env.len();
+        bind_pattern(inout check, in a, e.a, false);
+        let valid = check_expr(inout check, in a, in names, in types, e.c);
+        check.env.truncate(scope);
+        return valid;
+    } else if e.kind == X_CLOSURE {
+        let scope = check.env.len();
+        let enclosing = check.closure_env;
+        check.closure_env = scope;
+        for i in 0..e.n {
+            let p = a.param(wrapping_add(e.b, i));
+            check.env.push(ViewBinding { name: p.name, readonly: false });
+        }
+        let valid = check_expr(inout check, in a, in names, in types, e.c);
+        check.env.truncate(scope);
+        check.closure_env = enclosing;
+        return valid;
+    }
+    let mut nested = ChunkSeq::new[u64]();
+    children(in a, e, inout nested);
+    for i in 0..nested.len() {
+        if !check_expr(inout check, in a, in names, in types, nested.try_get(i).unwrap_or(NONE64)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn byte_views_valid(in a: Ast, in names: Names, in types: Types) -> bool {
+    for i in 0..a.pts.len() {
+        let p = a.pt(i);
+        if p.kind == Pat::Literal && p.a == Lit::ByteString {
+            return false;
+        }
+    }
+    let mut check = ViewCheck { env: ChunkSeq::new[ViewBinding](), closure_env: 0, depth: 0 };
+    for i in 0..a.fns.len() {
+        let f = a.function(i);
+        if f.has_body {
+            for pi in 0..f.param_count {
+                let param = a.param(wrapping_add(f.param_start, pi));
+                let readonly = f.generic_count == 0
+                    && param.pass == TyPass::In
+                    && byte_slice(in names, in types, param.ty);
+                check.env.push(ViewBinding { name: param.name, readonly: readonly });
+            }
+            if !check_expr(inout check, in a, in names, in types, f.body) {
+                return false;
+            }
+        }
+        check.env.clear();
+    }
+    true
+}

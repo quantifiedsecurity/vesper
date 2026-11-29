@@ -30,6 +30,7 @@ use self::ast_lower::{
     build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
 };
 use self::collect::{collect_program, collect_program_traits};
+use self::byte_views::{byte_views_valid};
 use self::traits::{
     DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mono_plan, mono_plan_new
 };
@@ -56,6 +57,7 @@ const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
+const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
 const PATTERN_REST_CHECK: Str = "E0211 Stage 2 requires valid named fields and copy types for omitted fields in a rest pattern";
 
 /// Check the sugar policy wire and explicit accesses in assembled modules.
@@ -829,6 +831,34 @@ pub fn stage2_lower_entry(
     inout pairs: ChunkSeq[Pair],
     inout fault: (u64, u64)
 ) -> Option[L] eff [Ffi[StdFs]] {
+    stage2_lower_entry_impl(
+        in root_dir,
+        in out_wasm,
+        in entry_name,
+        want_syms,
+        inout stage_log,
+        inout front_perm_buf,
+        inout entry,
+        inout calls,
+        inout pairs,
+        false,
+        inout fault
+    )
+}
+
+fn stage2_lower_entry_impl(
+    in root_dir: Str,
+    in out_wasm: Str,
+    in entry_name: Str,
+    want_syms: bool,
+    inout stage_log: ChunkSeq[u8],
+    inout front_perm_buf: ChunkSeq[u8],
+    inout entry: u32,
+    inout calls: ChunkSeq[CallRow],
+    inout pairs: ChunkSeq[Pair],
+    allow_byte_views: bool,
+    inout fault: (u64, u64)
+) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
     let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), true) {
         Option::Some(b) => b,
@@ -903,9 +933,16 @@ pub fn stage2_lower_entry(
         return Option::None;
     }
     if contains_byte_strings(in ir_ast0) {
-        write_err_header(in out_wasm, in "typecheck", in BYTE_STRING_CHECK.as_bytes());
-        fault = (2, BYTE_STRING_CHECK.len());
-        return Option::None;
+        if !allow_byte_views || !byte_views_valid(in ir_ast0, in names_seed, in types_seed) {
+            let message = if allow_byte_views {
+                BYTE_STRING_VIEW_CHECK
+            } else {
+                BYTE_STRING_CHECK
+            };
+            write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
+            fault = (2, message.len());
+            return Option::None;
+        }
     }
     if contains_pattern_rests(in ir_ast0, in names_seed) {
         write_err_header(in out_wasm, in "typecheck", in PATTERN_REST_CHECK.as_bytes());
@@ -1036,7 +1073,7 @@ fn stage2_compile_dir_impl(
     let mut call_rows = ChunkSeq::new[CallRow]();
     let mut call_pairs = ChunkSeq::new[Pair]();
     let mut fault: (u64, u64) = (0, 0);
-    let mut low = match stage2_lower_entry(
+    let mut low = match stage2_lower_entry_impl(
         in root_dir,
         in out_wasm,
         in entry_name,
@@ -1046,6 +1083,7 @@ fn stage2_compile_dir_impl(
         inout entry_sym,
         inout call_rows,
         inout call_pairs,
+        true,
         inout fault
     ) {
         Option::Some(low) => low,
