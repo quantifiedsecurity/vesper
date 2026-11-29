@@ -1621,8 +1621,8 @@ pub struct BodyGate {
     /// every capability identity is a failure exit of the `fail_only`
     /// record. (`inout` scalar parameters pass, #2563.)
     pub instance: bool,
-    /// The graph the walk defines from has no fip reuse slots and no `Box`
-    /// drops. (The hook's own refusals come after the gate: sequence
+    /// The graph the walk defines from has no fip reuse slots and lists no
+    /// `Box` drop (a block's drop entry may be empty). (The hook's own refusals come after the gate: sequence
     /// drops and fused reads, #2653, and result homes or split locals.)
     pub graph: bool,
 }
@@ -4389,11 +4389,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 .capabilities
                 .values()
                 .all(|identity| self.fail_record.is_some() && identity.starts_with(FAIL_EXIT));
+        // Drop elaboration keys a `Return` block's entry before it lists
+        // any drop, so an entry with no drops leaves the graph plain.
         let graph = body.fip_call_slots.is_empty()
             && body.fip_join_slots.is_empty()
-            && body.box_drops_before_inst.is_empty()
-            && body.box_drops_after_inst.is_empty()
-            && body.box_drops_before_term.is_empty();
+            && body.box_drops_before_inst.values().all(Vec::is_empty)
+            && body.box_drops_after_inst.values().all(Vec::is_empty)
+            && body.box_drops_before_term.values().all(Vec::is_empty);
         BodyGate { instance, graph }
     }
     /// Asks the `body` hook to emit `body` (`codegen_swap::body`) of a
