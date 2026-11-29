@@ -1,0 +1,171 @@
+"""Seed Bazel's repository cache with GitHub source archives that cloud sessions cannot download."""
+
+load("./lib/process.axl", "capture", "check", "command", "scratch_dir")
+
+# Claude cloud sessions' egress proxy refuses github.com/<owner>/<repo>/archive/
+# URLs. `--config=cloud` (.bazelrc) tries mirror.bazel.build first
+# (tools/bazel/cloud-downloader.cfg), but the mirror lacks many of the archives
+# the GTK stack and aws-lc modules need. Git itself is allowed, and GitHub
+# builds its archives with `git archive` and `gzip -n`, so the same bytes can
+# be made from a shallow fetch of the ref.
+#
+# This task asks Bazel which downloads fail, rebuilds each GitHub archive from
+# Git and files it in the repository cache under its own SHA-256. Bazel looks
+# archives up by the SHA-256 that the module pins, so an archive that does not
+# come out byte-identical is never used: its download keeps failing, and the
+# task reports it.
+
+_USAGE = "usage: aspect maintenance bazel seed-github-archives -- [TARGET ...]"
+_DEFAULT_TARGETS = ["//..."]
+
+# Analysis only: enough for Bazel to fetch every repository the targets need.
+_ANALYZE = ["build", "--config=cloud", "--nobuild", "--keep_going"]
+
+# Fetching one repository can make Bazel evaluate others (module extensions),
+# whose downloads show up only on the next pass.
+_MAX_PASSES = 4
+
+# Bazel's report of a failed download: `Error downloading [<url>, ...] to ...`.
+_ERROR_START = "Error downloading ["
+_ERROR_END = "]"
+_URL_SEPARATOR = ", "
+
+_GITHUB = "https://github.com/"
+_MIRROR_PREFIX = "https://mirror.bazel.build/github.com/"
+_ARCHIVE_DIR = "archive"
+_TAG_REF_PREFIX = "refs/tags/"
+_TAR_GZ = ".tar.gz"
+# GitHub drops a leading "v" before a digit from the archive's top directory.
+_VERSION_PREFIX = "v"
+_DIGITS = "0123456789"
+
+# GitHub's archives compress with `gzip -n` (no name or timestamp in the header).
+_GZIP_CONFIG = "tar.tar.gz.command=gzip -cn"
+
+# Bazel's repository cache files each archive under its SHA-256, beside an
+# empty `id-<SHA-256 of its canonical ID>` marker per canonical ID. A module's
+# canonical ID is its URL list joined by spaces, and Bazel skips a cached file
+# without the matching marker.
+_CACHE_KEY_DIR = "content_addressable/sha256"
+_CACHE_FILE = "file"
+_CANONICAL_ID_MARKER_PREFIX = "id-"
+_CANONICAL_ID_SEPARATOR = " "
+
+def _bazel(ctx: TaskContext) -> str:
+    bazel = ctx.std.process.which("bazel") or ctx.std.process.which("bazelisk")
+    if not bazel:
+        ctx.std.process.exit(1, "Bazel (or Bazelisk) is required")
+    return bazel
+
+def _failed_downloads(ctx: TaskContext, root: str, bazel: str, targets: list[str]) -> list[list[str]]:
+    """The URL lists of the downloads that fail while Bazel analyzes targets."""
+    result = command(ctx, bazel, _ANALYZE + targets, root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    failed = {}
+    for line in (result.stdout + result.stderr).splitlines():
+        start = line.find(_ERROR_START)
+        if start < 0:
+            continue
+        rest = line[start + len(_ERROR_START):]
+        end = rest.find(_ERROR_END)
+        if end > 0:
+            failed[rest[:end]] = True
+    return [urls.split(_URL_SEPARATOR) for urls in sorted(failed.keys())]
+
+def _github_archive(url: str):
+    """The owner, repository and ref of a GitHub .tar.gz source archive URL."""
+    if not url.startswith(_GITHUB) or not url.endswith(_TAR_GZ):
+        return None
+    parts = url[len(_GITHUB):-len(_TAR_GZ)].split("/", 3)
+    if len(parts) != 4 or parts[2] != _ARCHIVE_DIR:
+        return None
+    ref = parts[3]
+    name = ref.removeprefix(_TAG_REF_PREFIX)
+    if "/" in name:
+        return None
+    after_prefix = name[len(_VERSION_PREFIX):len(_VERSION_PREFIX) + 1]
+    if name.startswith(_VERSION_PREFIX) and after_prefix and after_prefix in _DIGITS:
+        directory = name[len(_VERSION_PREFIX):]
+    else:
+        directory = name
+    return struct(owner = parts[0], repo = parts[1], ref = ref, prefix = "%s-%s/" % (parts[1], directory), url = url)
+
+def _sha256_text(ctx: TaskContext, root: str, work: str, text: str) -> str:
+    path = work + "/canonical-id"
+    ctx.std.fs.write(path, text)
+    return _sha256(ctx, root, path)
+
+def _sha256(ctx: TaskContext, root: str, path: str) -> str:
+    digest = capture(ctx, "sha256sum", [path], root).split()
+    return digest[0] if digest else ""
+
+def _seed(ctx: TaskContext, root: str, cache: str, archive, urls: list[str]) -> bool:
+    """Rebuild one archive from Git and cache it. False when Git cannot."""
+    name = "%s/%s %s" % (archive.owner, archive.repo, archive.ref)
+    work = scratch_dir(ctx, "vesper-cloud-archive-")
+    clone = work + "/repo.git"
+    check(ctx, "git", ["init", "--quiet", "--bare", clone], root)
+    repository = "%s%s/%s" % (_GITHUB, archive.owner, archive.repo)
+    fetched = command(ctx, "git", ["-C", clone, "fetch", "--quiet", "--depth", "1", "--filter=blob:none", repository, archive.ref], root).status()
+    if not fetched.success:
+        ctx.std.io.stderr.write("%s: git could not fetch the ref\n" % name)
+        return False
+    tarball = work + "/archive.tar.gz"
+    check(ctx, "git", ["-C", clone, "-c", _GZIP_CONFIG, "archive", "--format=tar.gz", "--prefix=" + archive.prefix, "--output=" + tarball, "FETCH_HEAD"], root)
+    digest = _sha256(ctx, root, tarball)
+    entry = "%s/%s/%s" % (cache, _CACHE_KEY_DIR, digest)
+    ctx.std.fs.create_dir_all(entry)
+    if ctx.std.fs.try_metadata(entry + "/" + _CACHE_FILE) == None:
+        pending = ctx.std.fs.mkdtemp(parent = entry, prefix = ".seed-")
+        ctx.defer(lambda: ctx.std.fs.remove_dir_all(pending))
+        ctx.std.fs.copy(tarball, pending + "/" + _CACHE_FILE)
+        ctx.std.fs.rename(pending + "/" + _CACHE_FILE, entry + "/" + _CACHE_FILE)
+
+    # The module's own URL list is the reported one without the mirror URLs
+    # that cloud-downloader.cfg added. Mark the single URL too.
+    original = [url for url in urls if not url.startswith(_MIRROR_PREFIX)]
+    canonical_ids = [archive.url]
+    if original != [archive.url]:
+        canonical_ids.append(_CANONICAL_ID_SEPARATOR.join(original))
+    for canonical_id in canonical_ids:
+        marker = entry + "/" + _CANONICAL_ID_MARKER_PREFIX + _sha256_text(ctx, root, work, canonical_id)
+        ctx.std.fs.write(marker, "")
+    ctx.std.io.stdout.write("== Cached %s (sha256 %s)\n" % (name, digest))
+    return True
+
+def _seed_archives(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    targets = ctx.args.targets or _DEFAULT_TARGETS
+    if [target for target in targets if target.startswith("-")]:
+        ctx.std.process.exit(2, _USAGE)
+    bazel = _bazel(ctx)
+    cache = capture(ctx, bazel, ["info", "repository_cache"], root).strip()
+    tried = {}
+    for _ in range(_MAX_PASSES):
+        ctx.std.io.stdout.write("== Analyzing %s for failed downloads\n" % " ".join(targets))
+        failed = _failed_downloads(ctx, root, bazel, targets)
+        if not failed:
+            ctx.std.io.stdout.write("== Every download succeeds\n")
+            return 0
+        new = 0
+        for urls in failed:
+            for url in urls:
+                archive = _github_archive(url)
+                if archive == None or url in tried:
+                    continue
+                tried[url] = True
+                if _seed(ctx, root, cache, archive, urls):
+                    new += 1
+        if new == 0:
+            break
+    remaining = _failed_downloads(ctx, root, bazel, targets)
+    for urls in remaining:
+        ctx.std.io.stderr.write("still failing: %s\n" % _URL_SEPARATOR.join(urls))
+    return 1 if remaining else 0
+
+seed_github_archives = task(
+    kind = "seed-github-archives",
+    group = ["maintenance", "bazel"],
+    summary = "Cache GitHub source archives that cloud sessions cannot download (docs/bazel.md)",
+    implementation = _seed_archives,
+    args = {"targets": args.trailing_var_args(description = "Targets whose downloads to check (default //...).")},
+)
