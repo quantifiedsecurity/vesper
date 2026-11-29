@@ -4273,15 +4273,24 @@ impl<M: Module> Codegen<'_, '_, M> {
         // (#2581): `aggregates::enum_shape`'s words, as many as its ABI
         // returns.
         let key = instance_key(callee, &vars);
-        let words_result =
-            aggregates::enum_shape(self.world, &crate::numeric::default_type(&f.result))
-                .is_some_and(|shape| {
-                    self.abi.of(&key).result_words == Some(shape.words.len() as u32)
-                });
+        let result_type = crate::numeric::default_type(&f.result);
+        let shape = aggregates::enum_shape(self.world, &result_type);
+        // A struct result the callee returns in registers (#2893): the
+        // caller stores the words to storage that needs no zeroing, as
+        // `call_function_into` does for `result_words`.
+        let buffer_result = !fails
+            && shape.is_none()
+            && self.abi.of(&key).result_words.is_some()
+            && !contains_function(self.world, &result_type)
+            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
+            && aggregates::plain_data(self.world, &result_type);
+        let words_result = buffer_result
+            || shape.is_some_and(|shape| {
+                self.abi.of(&key).result_words == Some(shape.words.len() as u32)
+            });
         // A struct or enum result written through the result pointer
         // (#2654): the caller passes storage that needs no zeroing on the
         // optimize path (`aggregates::plain_data`).
-        let result_type = crate::numeric::default_type(&f.result);
         let sret_result = !fails
             && self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
