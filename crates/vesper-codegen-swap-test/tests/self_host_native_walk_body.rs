@@ -2809,8 +2809,8 @@ const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 /// fields and whole structs assigned (loaded from a copy), a split local
 /// bound to another (`split_copy`), whole reads passed to a call (fresh
 /// storage), split locals bound by a tuple pattern and a match arm,
-/// compound assignments of their words, and narrow, `bool`, `f32` and
-/// `f64` words. A loop keeps each
+/// compound assignments of their words, and narrow, `bool`, `f32`, `f64`
+/// and `i128` words. A loop keeps each
 /// callee a call and makes splitting the cheaper choice.
 const SPLIT_SOURCE: &str = "
 copy struct Pair {
@@ -2821,6 +2821,10 @@ copy struct Box2 {
     a: Pair,
     b: Pair,
     k: u64,
+}
+copy struct Wide {
+    lo: u64,
+    big: i128,
 }
 copy struct Mix {
     tag: u8,
@@ -2947,6 +2951,35 @@ fn compound(b: Box2, x: u8) -> u64 {
         t.a.hi
     }
 }
+fn wide_lo(w: Wide) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    w.lo
+}
+fn wide_words(x: u64) -> u64 {
+    let mut w = Wide { lo: x, big: 5 };
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w.big = -7;
+        w.lo = wrapping_add(w.lo, i);
+        let u = w;
+        s = wrapping_add(s, wide_lo(u));
+        if w.big < 0 {
+            s = wrapping_add(s, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    s
+}
 fn maybe_pair(x: u64) -> Option[Pair] {
     let mut i: u64 = 0;
     loop {
@@ -2985,7 +3018,8 @@ fn main() -> i64 {
     let d = mixed(5);
     let e = destructure(7);
     let f = compound(x, 9);
-    wrapping_i64(a ^ b ^ c ^ d ^ e ^ f)
+    let g = wide_words(4);
+    wrapping_i64(a ^ b ^ c ^ d ^ e ^ f ^ g)
 }
 ";
 
@@ -3026,9 +3060,9 @@ fn vesper_split_struct_locals_match() {
 /// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`,
 /// `maybe_pair`, `destructure` (whose tuple pattern binds a split local)
 /// and `main` (whose constructors build in their parents) at both
-/// optimizer settings, and `whole_writes`, `mixed` and `compound` (which
-/// split their locals) optimized.
-const MIN_SPLIT_BODIES: u64 = 38;
+/// optimizer settings, and `whole_writes`, `mixed`, `compound` and
+/// `wide_words` (which split their locals) optimized.
+const MIN_SPLIT_BODIES: u64 = 40;
 
 /// Constructors built in a field of a later constructor (#2924,
 /// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
