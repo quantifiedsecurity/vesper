@@ -19,7 +19,7 @@ use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
-use self::facts::{loop_breaks, loop_never_breaks, loop_plain_breaks};
+use self::facts::{loop_break_values, loop_breaks, loop_never_breaks, loop_plain_breaks};
 use self::tables::{int_fits, int_kind};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCalls, TraitInfo, boxed_object, boxed_trait, bound_stub,
@@ -125,6 +125,11 @@ struct Tc {
     // The innermost value loop's expected type, which its `break` values
     // are checked against (`LoopFrame.expected`); NONE32 outside one.
     loop_goal: u32,
+    // The join of the innermost loop's `break` values so far (a literal's
+    // type loses to a typed one's); NONE32 before the first.
+    loop_value: u32,
+    // Whether `loop_value` came from a literal `break` value.
+    loop_value_lit: bool,
 }
 
 fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: PolicyInputs) -> Tc {
@@ -179,6 +184,8 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         lit_peak: 0,
         lit_never: ChunkSeq::new[u64](),
         loop_goal: NONE32,
+        loop_value: NONE32,
+        loop_value_lit: false,
     }
 }
 
@@ -2663,9 +2670,16 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         res
     } else if e.kind == X_LOOP {
         let outer_goal = tc.loop_goal;
+        let outer_value = tc.loop_value;
+        let outer_value_lit = tc.loop_value_lit;
         tc.loop_goal = expected;
+        tc.loop_value = NONE32;
+        tc.loop_value_lit = false;
         let _bt = check_expr(inout tc, in a, e.a, tc.unit_ty);
+        let value = tc.loop_value;
         tc.loop_goal = outer_goal;
+        tc.loop_value = outer_value;
+        tc.loop_value_lit = outer_value_lit;
         // Rust's loop type: the join of its `break` values, `Unit` for
         // plain `break`s and `Never` without any.
         let breaks = loop_breaks(in a, e.a);
@@ -2673,6 +2687,15 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             tc.never_ty
         } else if breaks == loop_plain_breaks() {
             tc.unit_ty
+        } else if tc.types.kind(expected) == TyKind::Infer && value != NONE32 {
+            // `let ordered = loop { .. break true; .. }` is a `bool`; each
+            // literal `break` value takes the joined type (`loop_body`).
+            let mut values = ChunkSeq::new[u64]();
+            loop_break_values(in a, e.a, inout values);
+            for i in 0..values.len() {
+                constrain_literals(inout tc, in a, u64_at(in values, i), value);
+            }
+            value
         } else {
             expected
         }
@@ -2745,7 +2768,14 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             } else {
                 tc.loop_goal
             };
-            let _vt = check_owned_expr(inout tc, in a, e.a, goal);
+            let vt = check_owned_expr(inout tc, in a, e.a, goal);
+            if vt != tc.never_ty && tc.types.kind(vt) != TyKind::Infer {
+                let lit = is_int_lit_expr(in tc, in a, e.a);
+                if tc.loop_value == NONE32 || (!lit && tc.loop_value_lit) {
+                    tc.loop_value = vt;
+                    tc.loop_value_lit = lit;
+                }
+            }
             // The loop's `break` values take its result's literal kinds.
             if tc.types.kind(goal) != TyKind::Infer {
                 constrain_literals(inout tc, in a, e.a, goal);
@@ -3579,6 +3609,8 @@ fn dummy_tc(k: Known) -> Tc {
         lit_peak: 0,
         lit_never: ChunkSeq::new[u64](),
         loop_goal: NONE32,
+        loop_value: NONE32,
+        loop_value_lit: false,
     }
 }
 
@@ -3631,6 +3663,8 @@ fn rebuild_tc(
         lit_peak: tc_lit_peak,
         lit_never: tc_lit_never,
         loop_goal: tc_loop_goal,
+        loop_value: tc_loop_value,
+        loop_value_lit: tc_loop_value_lit,
     } = old_tc;
     let mut tc_spans = tc_spans_in;
     let mut tc_calls = tc_calls_in;
@@ -3726,6 +3760,8 @@ fn rebuild_tc(
         lit_peak: tc_lit_peak,
         lit_never: tc_lit_never,
         loop_goal: tc_loop_goal,
+        loop_value: tc_loop_value,
+        loop_value_lit: tc_loop_value_lit,
     };
     let next_perm = stage2_heap_swap(s_rb);
     if next_perm < tc_perm_end {
