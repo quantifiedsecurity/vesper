@@ -38,7 +38,7 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diags_new};
 use @vesper/front::parse::{
     hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
-    parse_tokens, sugar_operator_at
+    parse_tokens, sugar_operator_at, integer_word, integer_wide
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -570,86 +570,10 @@ fn item_node(inout l: L, kind: u8, node: u32) -> u32 {
 
 // ---------------------------------------------------------------- literals
 
-fn hex_value(c: u8) -> u64 {
-    if c >= 48 && c <= 57 {
-        widen_u64(wrapping_sub(c, 48))
-    } else if c >= 97 && c <= 102 {
-        widen_u64(wrapping_sub(c, 87))
-    } else if c >= 65 && c <= 70 {
-        widen_u64(wrapping_sub(c, 55))
-    } else {
-        16
-    }
-}
-
 // The value of Int token `i` (`_` removed), and whether it is at most
 // `u64::MAX`.
 fn int_value(in l: L, i: u64) -> (bool, u64) {
-    let s = tstart(in l, i);
-    let e = tend(in l, i);
-    let x = u8_at(in l.p.src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && u8_at(in l.p.src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { wrapping_add(s, 2) } else { s };
-    let mut v: u64 = 0;
-    let mut digits: u64 = 0;
-    for j in from..e {
-        let c = u8_at(in l.p.src, j);
-        if c != 95 {
-            let d = hex_value(c);
-            if hex {
-                if v > 1152921504606846975 {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_shl_u64(v, 4), d);
-            } else {
-                if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_mul(v, 10), d);
-            }
-            digits = inc(digits);
-        }
-    }
-    if digits == 0 {
-        return (false, 0);
-    }
-    (true, v)
-}
-
-// The value of Int token `i` (`_` removed) as a 128-bit (high, low) pair,
-// and whether it is at most `u128::MAX`.
-fn int_value_wide(in l: L, i: u64) -> (bool, u64, u64) {
-    let s = tstart(in l, i);
-    let e = tend(in l, i);
-    let x = u8_at(in l.p.src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && u8_at(in l.p.src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { wrapping_add(s, 2) } else { s };
-    let base: u128 = if hex { 16 } else { 10 };
-    let mut v: u128 = 0;
-    let mut digits: u64 = 0;
-    for j in from..e {
-        let c = u8_at(in l.p.src, j);
-        if c != 95 {
-            let d = widen_u128(hex_value(c));
-            v = match checked_mul_u128(v, base) {
-                Option::Some(m) => m,
-                Option::None => {
-                    return (false, 0, 0);
-                }
-            };
-            v = match checked_add_u128(v, d) {
-                Option::Some(a) => a,
-                Option::None => {
-                    return (false, 0, 0);
-                }
-            };
-            digits = inc(digits);
-        }
-    }
-    if digits == 0 {
-        return (false, 0, 0);
-    }
-    (true, wrapping_u64(v >> 64), wrapping_u64(v))
+    integer_word(in l.p.src.as_slice(), tstart(in l, i), tend(in l, i))
 }
 
 // `digits.parse::<u32>()` on the raw text of Int token `i`.
@@ -680,10 +604,13 @@ fn literal(inout l: L) -> u32 {
             return lit(inout l, 1, false, v);
         }
         // `Literal::int`: an Int up to `i128::MAX`, a WideInt above.
-        let (wide, hi, lo) = int_value_wide(in l, i);
-        if !wide {
-            lit(inout l, 1, false, 0)
-        } else if hi >= HI_I128_MIN {
+        let wide = match integer_wide(in l.p.src.as_slice(), tstart(in l, i), tend(in l, i)) {
+            Option::Some(v) => v,
+            Option::None => return lit(inout l, 1, false, 0),
+        };
+        let hi = wrapping_u64(wide >> 64);
+        let lo = wrapping_u64(wide);
+        if hi >= HI_I128_MIN {
             lit_wide(inout l, 5, false, lo, hi)
         } else {
             lit_wide(inout l, 1, false, lo, hi)

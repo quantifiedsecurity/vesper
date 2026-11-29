@@ -15,7 +15,7 @@ use self::kinds::{
     k_whitespace, k_comment, k_block_comment, k_upper, k_lower, k_float, k_int, k_string, k_error,
     k_backtick, k_eof, k_self_kw, k_state, k_linear, k_with
 };
-use self::util::{inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl};
+use self::util::{inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl, integer_radix};
 use self::words::{keyword, lower_word, upper_word};
 use self::diag::{diag_push, diag_push_limit, limit_message, limit_message_observed};
 
@@ -60,11 +60,32 @@ fn space_class() -> u64 {
     4294981120
 }
 
+// The high ASCII mask for underscore at byte 95.
+const SEPARATOR_CLASS: u64 = 2147483648;
+
 fn scan_digits(in b: Slice[u8], from: u64) -> u64 {
-    run_end(in b, from, digit_class(), 0)
+    run_end(in b, from, digit_class(), SEPARATOR_CLASS)
 }
 
-// `[eE][+-]?[0-9]+` at `at`: its end, or `at` when absent.
+fn prefixed_digits(in b: Slice[u8], from: u64, radix: u64) -> u64 {
+    if radix == 16 {
+        let hex_letters_and_separator = 543313363070;
+        return run_end(in b, from, digit_class(), hex_letters_and_separator);
+    }
+    let first = byte(in b, from);
+    if radix == 10 || from >= b.len() || !is_digit(first) {
+        return from;
+    }
+    let zero: u8 = 48;
+    if widen_u64(wrapping_sub(first, zero)) >= radix {
+        return from;
+    }
+    // ASCII digit bits for `0` through the last valid digit.
+    let digit_mask = shl(wrapping_sub(shl(1, narrow(radix)), 1), widen_u32(zero));
+    run_end(in b, inc(from), digit_mask, SEPARATOR_CLASS)
+}
+
+// `[eE][+-]?[0-9][0-9_]*` at `at`: its end, or `at` when absent.
 fn exponent(in b: Slice[u8], at: u64) -> u64 {
     let c = byte(in b, at);
     if at >= b.len() || (c != 101 && c != 69) {
@@ -85,17 +106,17 @@ fn exponent(in b: Slice[u8], at: u64) -> u64 {
 // A token that starts with a digit: (kind, end).
 fn number(in b: Slice[u8], at: u64) -> (u8, u64) {
     let n = b.len();
-    let digits = scan_digits(in b, at);
-    // Int: `0[xX][0-9a-fA-F_]+` or `[0-9][0-9_]*`.
-    let mut int_end = run_end(in b, inc(at), digit_class(), 2147483648);
-    let x = byte(in b, inc(at));
-    if byte(in b, at) == 48 && inc(at) < n && (x == 120 || x == 88) {
-        let h = run_end(in b, add(at, 2), digit_class(), 543313363070);
-        if h > add(at, 2) && h > int_end {
-            int_end = h;
+    let digits = scan_digits(in b, inc(at));
+    let mut int_end = digits;
+    if byte(in b, at) == 48 && inc(at) < n {
+        let from = add(at, 2);
+        let radix = integer_radix(byte(in b, inc(at)));
+        let end = prefixed_digits(in b, from, radix);
+        if end > from && end > int_end {
+            int_end = end;
         }
     }
-    // Float: `[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?` or `[0-9]+[eE][+-]?[0-9]+`.
+    // Float: a decimal run and either a fraction, an exponent, or both.
     let mut float_end = at;
     if digits < n
         && byte(in b, digits) == 46
