@@ -71,9 +71,9 @@ pub fn locate(tool: &str) -> Option<PathBuf> {
             dirs.push(dir);
         }
         for dir in dirs {
-            // Cargo puts the tools beside `vesper`. Bazel builds them as
-            // data of `//:bin/vesper` at `<bin>/crates/vesper-tools/bin/`,
-            // next to `<bin>/bin/vesper` (outputs and runfiles alike).
+            // Cargo puts the tools beside `vesper`. Bazel builds them at
+            // `<bin>/crates/vesper-tools/bin/`, next to `<bin>/bin/vesper`
+            // (outputs and runfiles alike; `//:vesper_shipped` carries them).
             for candidate in [
                 dir.join(&name),
                 dir.join("../crates/vesper-tools/bin").join(&name),
