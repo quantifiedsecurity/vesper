@@ -2166,8 +2166,7 @@ fn insert_name(inout rows: ChunkSeq[u64], in t: Slice[u8], first: u64, row: (u64
 
 // Reads the sugar surface of the modules in `failed` (`ModuleSugar::
 // discover`): their declarations, sorted by name with the last of a name
-// kept, and their `use` items' text. `false` when a module has no sugar
-// or its surface does not parse.
+// kept, and their `use` items' text, skipping modules without sugar.
 fn discover_sugar(inout l: Ld, inout g: Sg, in failed: ChunkSeq[u32]) -> bool {
     for i in 0..failed.len() {
         let m = match failed.try_get(i) {
@@ -2178,12 +2177,14 @@ fn discover_sugar(inout l: Ld, inout g: Sg, in failed: ChunkSeq[u32]) -> bool {
         let ts = file_field(in l, f, FILE_TEXT);
         let te = file_field(in l, f, FILE_TEXT_END);
         let source = tx(in l, ts, te);
+        // A module whose surface does not parse, or that has no sugar,
+        // keeps the loader's own parse errors (`ModuleSugar::discover`).
         let surface = match inspect_module_sugars(in source, module_tests(in l, m)) {
             Option::Some(v) => v,
-            Option::None => return false,
+            Option::None => continue,
         };
         if !surface.has_sugar {
-            return false;
+            continue;
         }
         let first_decl = g.decls.len() / DECL;
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -2852,12 +2853,13 @@ fn sugar_origins(in l: Ld, in g: Sg) -> Option[SugarOrigins] {
 }
 
 // The sugar of a graph whose modules in `failed` do not parse, expanded
-// (see above): the assembler's input and the regions, or `Option::None`
-// for the Rust loader.
+// (see above): the assembler's input, the regions and the modules whose
+// sugar was expanded (none when no failed module has sugar), or
+// `Option::None` for the Rust loader.
 fn expand_graph_sugar(
     inout l: Ld,
     in failed: ChunkSeq[u32]
-) -> Option[(ChunkSeq[u8], SugarOrigins)] {
+) -> Option[(ChunkSeq[u8], SugarOrigins, ChunkSeq[u64])] {
     let mut g = Sg {
         sm: ChunkSeq::new[u64](),
         row_of: ChunkSeq::new[u64](),
@@ -2880,12 +2882,31 @@ fn expand_graph_sugar(
             return Option::None;
         }
     }
+    let mut sugared: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for m in 0..g.row_of.len() {
+        if w(in g.row_of.as_slice(), m) != NO_ROW {
+            sugared.push(m);
+        }
+    }
+    if sugared.len() == 0 {
+        return Option::Some((ChunkSeq::new[u8](), no_sugar_origins(), sugared));
+    }
     rebase_sugar_files(inout l, inout g);
     let origins = match sugar_origins(in l, in g) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    Option::Some((sugar_assembly_input(in l, in g), origins))
+    Option::Some((sugar_assembly_input(in l, in g), origins, sugared))
+}
+
+// Whether `m` is one of `modules`.
+fn has_module(in modules: ChunkSeq[u64], m: u64) -> bool {
+    for k in 0..modules.len() {
+        if w(in modules.as_slice(), k) == m {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------- entry
@@ -3041,13 +3062,24 @@ pub fn read_graph(
     if assembly_parse_errors(in assembly) != 0 {
         let failed = assembly_failed_modules(in assembly);
         match expand_graph_sugar(inout l, in failed) {
-            Option::Some((expanded, regions)) => {
-                assembly = assembly_begin_tests_bytes(in expanded.as_slice(), tests_package);
-                if assembly_parse_errors(in assembly) != 0 {
-                    return GraphRead::GraphHandedBack;
+            Option::Some((expanded, regions, sugared)) => {
+                if sugared.len() != 0 {
+                    assembly = assembly_begin_tests_bytes(in expanded.as_slice(), tests_package);
+                    input = expanded;
+                    origins = regions;
                 }
-                input = expanded;
-                origins = regions;
+                // The parse errors left are the loader's own, unless a
+                // module whose sugar was expanded still has some.
+                let left = assembly_failed_modules(in assembly);
+                for k in 0..left.len() {
+                    let m = match left.try_get(k) {
+                        Option::Some(v) => widen_u64(v),
+                        Option::None => return GraphRead::GraphHandedBack,
+                    };
+                    if has_module(in sugared, m) {
+                        return GraphRead::GraphHandedBack;
+                    }
+                }
             },
             Option::None => return GraphRead::GraphHandedBack,
         }

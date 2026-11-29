@@ -45,6 +45,11 @@ fn assembled_format() -> u64 {
 // A stream the Rust reader takes for a graph with parse errors: the Rust
 // loader loads it again.
 const HANDED_BACK: u64 = 1;
+// A stream of the graph's assembly.
+const ASSEMBLED_HERE: u64 = 0;
+
+// The words of a diagnostic row (`AssemblyMetadata::diagnostic_rows`).
+const DIAGNOSTIC_ROW: u64 = 6;
 
 // The expanded sugar regions of the graph's modules, in module order,
 // their spans already in the joined sources (modules/driver/src/
@@ -210,24 +215,28 @@ pub fn graph_parse_errors(in graph: Slice[u8], tests_package: u64) -> u64 {
 // `assembly_begin`) into the stream above.
 pub fn assembled_words(in graph: Slice[u8]) -> ChunkSeq[u64] {
     let a = assembly_begin_bytes(in graph);
-    assembled_words_from(sink a, in graph, in no_sugar_origins())
+    assembled_words_from(sink a, in graph, in no_sugar_origins(), false)
 }
 
 // `assembled_words` of `graph` begun as `a`, whose modules' expanded
-// sugar regions are `sugar`.
+// sugar regions are `sugar`. With `parse_errors`, the modules' parse
+// diagnostics are the loader's own (no sugar is left in a module that
+// has them) and come before the assembler's; else a graph with any goes
+// back to the Rust loader.
 pub fn assembled_words_from(
     sink begun: Assembly,
     in graph: Slice[u8],
-    in sugar: SugarOrigins
+    in sugar: SugarOrigins,
+    parse_errors: bool
 ) -> ChunkSeq[u64] {
     let mut a = begun;
     let mut o = ChunkSeq::new[u64]();
     o.push(assembled_format());
-    let errors = assembly_parse_errors(in a);
-    o.push(errors);
-    if errors != 0 {
+    if assembly_parse_errors(in a) != 0 && !parse_errors {
+        o.push(HANDED_BACK);
         return o;
     }
+    o.push(ASSEMBLED_HERE);
     // The module count, filled in once every module is written.
     let at = o.len();
     o.push(0);
@@ -275,11 +284,22 @@ pub fn assembled_words_from(
     }
     let rows = meta.diagnostic_rows;
     let text = meta.diagnostic_text.as_slice();
-    let nd = rows.len() / 6;
-    o.push(nd);
+    let nd = rows.len() / DIAGNOSTIC_ROW;
+    let parse_rows = meta.parse_diagnostic_rows;
+    let np2 = parse_rows.len() / DIAGNOSTIC_ROW;
+    o.push(wrapping_add(np2, nd));
+    put_diagnostic_rows(inout o, in parse_rows, in meta.parse_diagnostic_text.as_slice());
+    put_diagnostic_rows(inout o, in rows, in text);
+    o
+}
+
+// Diagnostic rows (file, code, start, end, message length, help length or
+// `none_len()`) and their texts, as the stream writes them.
+fn put_diagnostic_rows(inout o: ChunkSeq[u64], in rows: ChunkSeq[u64], in text: Slice[u8]) {
+    let nd = rows.len() / DIAGNOSTIC_ROW;
     let mut pos: u64 = 0;
     for d in 0..nd {
-        let r = wrapping_mul(d, 6);
+        let r = wrapping_mul(d, DIAGNOSTIC_ROW);
         o.push(row(in rows, r));
         o.push(row(in rows, wrapping_add(r, 1)));
         o.push(row(in rows, wrapping_add(r, 2)));
@@ -296,5 +316,4 @@ pub fn assembled_words_from(
             pos = wrapping_add(pos, hl);
         }
     }
-    o
 }
