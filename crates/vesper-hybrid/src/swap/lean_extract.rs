@@ -14,7 +14,7 @@ mod lean_extract_binding;
 #[path = "../../../../tests/common/lean_words.rs"]
 mod lean_words;
 
-use super::{Registry, Swap, check_words, ir_words, must, on, open};
+use super::{Registry, Swap, check_words, ir_words, must, on, pass};
 
 /// Worlds whose Lean module came from Vesper.
 static LEAN_EXTRACT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -49,10 +49,14 @@ fn decode(words: &[u64]) -> Result<String, String> {
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open(
-    "lean_extract",
-    "flip gate FAIL 1.68x with encoding, 0 diffs (scripts/ci/flip-gate/lean-extract.json, #2289)",
-)];
+///
+/// `lean_extract` is gated by an owner exception, not by the 1.50x bar:
+/// its flip gate measures 1.75x with 0 differences. The swap's path lowers
+/// and lifts the world as Rust does (5.8 s over the corpus, against 5.7 s
+/// for Rust's whole extraction) and then encodes it (2.3 s), and the
+/// project owner accepted that speed on 2026-11-29 instead of a rewrite of
+/// the IR and AST encoders, as the hybrid is being retired (#2289).
+pub(super) const SWAPS: &[Swap] = &[pass("lean_extract", "lean-extract", "#2289")];
 
 pub(super) fn register(_r: &mut Registry) {
     if on("lean_extract") {

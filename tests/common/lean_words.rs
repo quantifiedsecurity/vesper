@@ -54,8 +54,10 @@ pub fn lift(world: &World) -> Lifted<'_> {
     }
     let mut lifted: BTreeMap<String, (Function, FunctionIr)> = BTreeMap::new();
     let mut round = first;
+    let mut inserted: Vec<String> = vec![];
     while !round.is_empty() {
         let names: Vec<String> = round.iter().map(|c| c.name.clone()).collect();
+        inserted.extend(names.iter().cloned());
         for c in round {
             bodiless.functions.insert(c.name, c.function);
         }
@@ -72,13 +74,22 @@ pub fn lift(world: &World) -> Lifted<'_> {
         }
     }
     let mut out = Lifted {
-        world: std::borrow::Cow::Owned(world.clone()),
+        world: std::borrow::Cow::Borrowed(world),
         program: Program::default(),
         closures: vec![],
     };
+    let mut functions = vec![];
     for f in program.functions.values() {
-        add_closures(&bodiless, f, &lifted, &mut out);
+        add_closures(&bodiless, f, &lifted, &mut out, &mut functions);
     }
+    // The lifted world is the bodiless copy (the encoding reads only its
+    // signatures, calls and types) with the closures Rust lifts: those of
+    // the rounds above that lifting does not reach are taken out.
+    for name in &inserted {
+        bodiless.functions.remove(name);
+    }
+    bodiless.functions.extend(functions);
+    out.world = std::borrow::Cow::Owned(bodiless);
     let added = std::mem::take(&mut out.program.functions);
     out.program = program;
     out.program.functions.extend(added);
@@ -164,25 +175,23 @@ pub fn closures_of(world: &World, f: &FunctionIr) -> Vec<Closure> {
 }
 
 /// Adds `f`'s lifted closures to `out` depth first, each followed by its
-/// own: the order Rust lifts them in.
+/// own: the order Rust lifts them in. Their functions go to `functions`.
 pub fn add_closures(
     world: &World,
     f: &FunctionIr,
     lifted: &BTreeMap<String, (Function, FunctionIr)>,
     out: &mut Lifted,
+    functions: &mut Vec<(String, Function)>,
 ) {
     for c in closures_of(world, f) {
         let Some((function, ir)) = lifted.get(&c.name) else {
             continue;
         };
-        out.world
-            .to_mut()
-            .functions
-            .insert(c.name.clone(), function.clone());
+        functions.push((c.name.clone(), function.clone()));
         out.program.functions.insert(c.name.clone(), ir.clone());
         out.closures
             .push((f.name.clone(), c.dest, c.name.clone(), c.captures));
-        add_closures(world, ir, lifted, out);
+        add_closures(world, ir, lifted, out, functions);
     }
 }
 
@@ -337,7 +346,9 @@ pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<
         }
     }
     let enc = &mut t.enc;
-    let w = enc.world(&l.world);
+    // The extractor reads expression types from the AST section, so the
+    // world's own table is left empty.
+    let w = enc.world_untyped(&l.world);
     // A literal type past 64 bits cannot be encoded (`ir_words::encodable`,
     // checked here on what was interned, not by a walk of its own).
     if enc.unfit {
@@ -459,7 +470,7 @@ pub fn seq_code(op: vesper::seq::SeqOp) -> u64 {
     }
 }
 
-impl Ast<'_> {
+impl<'a> Ast<'a> {
     fn name(&mut self, s: &str) -> u64 {
         self.enc.name(s)
     }
@@ -468,11 +479,17 @@ impl Ast<'_> {
         self.enc.ty(t)
     }
 
-    fn type_of(&self, e: &vesper::ast::Expr) -> Option<Type> {
-        self.world
+    fn type_of(&self, e: &vesper::ast::Expr) -> Option<std::borrow::Cow<'a, Type>> {
+        // A type with no literal is its own default: only those with one
+        // are copied.
+        let world: &'a World = self.world;
+        world
             .types
             .get(&(e.span.start, e.span.end))
-            .map(vesper::numeric::default_type)
+            .map(|t| match has_int_literal(t) {
+                true => std::borrow::Cow::Owned(vesper::numeric::default_type(t)),
+                false => std::borrow::Cow::Borrowed(t),
+            })
     }
 
     /// [`Ast::type_of`]'s type word, or NONE. A type with no literal is its
@@ -644,8 +661,7 @@ impl Ast<'_> {
             ExprKind::Field(base, method)
                 if self
                     .type_of(base)
-                    .as_ref()
-                    .is_some_and(vesper::tiled::is_seq_type) =>
+                    .is_some_and(|t| vesper::tiled::is_seq_type(&t)) =>
             {
                 Some((method.as_str(), Some(base.as_ref())))
             }
@@ -855,7 +871,7 @@ impl Ast<'_> {
                         vesper::seq::resolve(n, None).map(|op| (op, args.first().map(|a| &a.expr)))
                     }
                     ExprKind::Field(base, method) => self.type_of(base).and_then(|t| {
-                        vesper::seq::resolve(method, Some(&t))
+                        vesper::seq::resolve(method, Some(&*t))
                             .map(|op| (op.with_arity(args.len()), Some(base.as_ref())))
                     }),
                     _ => None,
