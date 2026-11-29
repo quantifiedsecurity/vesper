@@ -22,7 +22,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-cli",
     "packages/vesper-cli-commands",
     "packages/vesper-cli-engine-commands",
-    "packages/vesper-cli/stage2-override/@vesper/driver-front",
     "packages/vesper-clif",
     "packages/vesper-codegen-aggregates",
     "packages/vesper-codegen-aggregates/emit",
