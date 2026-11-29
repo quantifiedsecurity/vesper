@@ -927,3 +927,96 @@ pub fn seq_check_world(
         }
     }
 }
+
+// `strings::check_world`'s diagnostic code: where `Str` may appear.
+const STR_SECOND_CLASS: Str = "E1530";
+const STR_SECOND_CLASS_MESSAGE: Str = "Str is a second-class borrow and cannot appear in ";
+const STR_SECOND_CLASS_HELP: Str = "take the view as an 'in s: Str' parameter, or own the text as a String";
+
+fn str_second_class_close(
+    inout diags: Diags,
+    code_start: u64,
+    msg_start: u64,
+    start: u64,
+    stop: u64
+) {
+    diags.close(code_start, msg_start, STR_SECOND_CLASS_HELP, start, stop);
+}
+
+// `strings::check_world`'s signature and field rules (E1530): a `Str` only
+// as a top-level `in` parameter. Returns whether a function's result is
+// `Str` itself, whose body rule (`static_result`, every returned value a
+// string literal or a call returning `Str`) reads the body, which `sigs`
+// does not hold: the caller declines such a world.
+pub fn strings_check_world(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    in sigs: Sigs,
+    inout diags: Diags
+) -> bool {
+    let known = world.k;
+    let mut str_result = false;
+    for i in 0..sigs.sigs.len() {
+        let sig = sigs.sig(i);
+        for j in 0..w(sig.param_count) {
+            let param = sigs.param(add(w(sig.param_start), j));
+            let top = is_str_type(in types, known, param.ty) && param.pass == TyPass::In;
+            if !top && mentions_str(in types, known, param.ty) {
+                let code_start = diags.open(STR_SECOND_CLASS);
+                let msg_start = diags.text.len();
+                put(inout diags.text, STR_SECOND_CLASS_MESSAGE);
+                put(inout diags.text, "the ");
+                if param.pass == TyPass::In {
+                    put(inout diags.text, "in");
+                } else if param.pass == TyPass::Inout {
+                    put(inout diags.text, "inout");
+                } else {
+                    put(inout diags.text, "sink");
+                }
+                put(inout diags.text, " parameter '");
+                write_lower(in names, param.name, inout diags.text);
+                diags.text.push(39);
+                str_second_class_close(inout diags, code_start, msg_start, param.start, param.stop);
+            }
+        }
+        if is_str_type(in types, known, sig.result) {
+            str_result = true;
+        } else if mentions_str(in types, known, sig.result) {
+            let code_start = diags.open(STR_SECOND_CLASS);
+            let msg_start = diags.text.len();
+            put(inout diags.text, STR_SECOND_CLASS_MESSAGE);
+            put(inout diags.text, "the result of '");
+            names.write(sig.name, inout diags.text);
+            diags.text.push(39);
+            str_second_class_close(inout diags, code_start, msg_start, sig.start, sig.stop);
+        }
+    }
+    for i in 0..world.adts.len() {
+        let adt = world.adt(n32(i));
+        for variant_index in 0..w(adt.vn) {
+            let variant = world.variant(add(w(adt.va), variant_index));
+            for field_index in 0..w(variant.fc) {
+                let field = world.field(add(w(variant.fa), field_index));
+                if mentions_str(in types, known, field.ty) {
+                    let code_start = diags.open(STR_SECOND_CLASS);
+                    let msg_start = diags.text.len();
+                    put(inout diags.text, STR_SECOND_CLASS_MESSAGE);
+                    put(inout diags.text, "field '");
+                    names.write(adt.name, inout diags.text);
+                    diags.text.push(46);
+                    names.write(field.name, inout diags.text);
+                    diags.text.push(39);
+                    str_second_class_close(
+                        inout diags,
+                        code_start,
+                        msg_start,
+                        sigs.adt_span_start(i),
+                        sigs.adt_span_stop(i)
+                    );
+                }
+            }
+        }
+    }
+    str_result
+}

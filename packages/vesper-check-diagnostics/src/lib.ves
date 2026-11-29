@@ -44,7 +44,8 @@ use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-world::{typing_input_words};
 use @vesper-std/arena::{idx_from_raw};
-use self::effects::{maybe_invalid_rows};
+use self::declarations::{maybe_declaration_error};
+use self::effects::{effectful_fn_types, maybe_invalid_rows};
 use self::linear::{op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic};
 use self::ownership::{maybe_ownership_error};
 use self::scopes::{unscoped_generic};
@@ -113,6 +114,12 @@ const REASON_FRONTEND: Str = "frontend";
 const REASON_SKIPPED: Str = "skipped-function";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
+// A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
+// module rewritten to borrow the whole slice.
+const REASON_VIEW_ARGS: Str = "view-args";
+// A `?` on `Result` that returns the error early: Rust checks the module
+// rewritten to a match.
+const REASON_EARLY_TRY: Str = "early-try";
 const REASON_CLEAN: Str = "post-checks";
 const REASON_UNKNOWN_TYPE: Str = "type-validity";
 const REASON_FROZEN: Str = "frozen-binding";
@@ -121,6 +128,17 @@ const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
 const REASON_MESSAGE: Str = "message";
 const REASON_EFFECTS: Str = "effects";
+// A clean world with `use` imports: `check::check` adds their E0110 after
+// the post-checks, which this chain leaves to its caller.
+const REASON_USE: Str = "use-outside-package";
+// A clean world with a declaration rule core typing does not write
+// (declarations.ves).
+const REASON_DECLARATION: Str = "declarations";
+// A clean world naming `Trace`: the trace rules (E0750-E0754, src/
+// trace_effects) run inside the checker, and core typing does not write
+// them.
+const REASON_TRACE: Str = "trace";
+const TRACE_EFFECT: Str = "Trace";
 
 // The text answer's first line, and its related and help lines.
 const ANSWER_OK: Str = "ok\n";
@@ -501,6 +519,12 @@ fn named_option(inout ck: Ck, ty: u32) -> bool {
 // path through a sequence element
 // (`element_paths`, any field of an index expression).
 fn rewrite_reason(inout ck: Ck) -> Str {
+    if ck.view_rewrite {
+        return REASON_VIEW_ARGS;
+    }
+    if ck.early_try {
+        return REASON_EARLY_TRY;
+    }
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind == E_TRY {
@@ -570,6 +594,23 @@ fn generic_names(in ck: Ck) -> ChunkSeq[u32] {
 // one `valid_type` rejects (E0101, which core typing does not write): an
 // unknown name, or an ADT with the wrong number of arguments. Builtin
 // spellings with checks of their own count as valid.
+// `seq::mentions_slice`: whether `ty` names `Slice` anywhere.
+fn mentions_slice_type(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..widen_u64(node.n) {
+            let item = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), i));
+            if mentions_slice_type(in ck, item) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && mentions_slice_type(in ck, node.r)
+}
+
 fn maybe_invalid_type(in ck: Ck, input_types: u64) -> bool {
     let k = ck.ctx.world.k;
     let generics = generic_names(in ck);
@@ -597,6 +638,20 @@ fn maybe_invalid_type(in ck: Ck, input_types: u64) -> bool {
         // Scalars, `String` and `Str` take no arguments.
         if k.is_scalar(name) || name == k.string || name == k.str_ {
             if node.n != 0 {
+                return true;
+            }
+            continue;
+        }
+        // `valid_seq_type` (E0101, E1524, E1520): one element, neither a
+        // function nor a type mentioning `Slice`.
+        if name == k.chunk_seq || name == k.slice {
+            if node.n != 1 {
+                return true;
+            }
+            let element = u32_at(in ck.ctx.types.items, widen_u64(node.a));
+            if ck.ctx.types.node(element).kind == TyKind::Fn
+                || mentions_slice_type(in ck, element)
+            {
                 return true;
             }
             continue;
@@ -897,9 +952,9 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     if rewrite.len() != 0 {
         return reason_text(in rewrite);
     }
-    if d.rows.len() == 0 {
-        return reason_text(in REASON_CLEAN);
-    }
+    // A world with no diagnostics yet is clean only once the guards below
+    // pass too: the checks after them are `post_checks_from_source`'s.
+    let clean = d.rows.len() == 0;
     if maybe_invalid_type(in ck, input_types) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
@@ -918,6 +973,21 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     let frozen = frozen_names(inout ck, in source, in a);
     if borrows_frozen(inout ck, in frozen) {
         return reason_text(in REASON_FROZEN);
+    }
+    if clean {
+        if effectful_fn_types(in ck, ck.ctx.types.nodes.len()) {
+            return reason_text(in REASON_EFFECTS);
+        }
+        if maybe_declaration_error(in a) {
+            return reason_text(in REASON_DECLARATION);
+        }
+        if has_word(in source.as_bytes(), TRACE_EFFECT) {
+            return reason_text(in REASON_TRACE);
+        }
+        if a.m_uses.len() != 0 {
+            return reason_text(in REASON_USE);
+        }
+        return reason_text(in REASON_CLEAN);
     }
     let unported = world_check_reason(in source, in a);
     if unported.len() != 0 {

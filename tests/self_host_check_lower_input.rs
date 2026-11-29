@@ -45,7 +45,7 @@ use std::sync::OnceLock;
 const PRODUCED: u64 = 1;
 
 /// The decline reasons of lib.ves, by code.
-const REASONS: [&str; 12] = [
+const REASONS: [&str; 18] = [
     "check-world declines",
     "",
     "built-in Region (normalized signatures)",
@@ -58,6 +58,12 @@ const REASONS: [&str; 12] = [
     "the Vesper lowering skipped a function",
     "a call of an open effect row (call-site substitution)",
     "an element view match",
+    "an ADT table the regions input does not line up",
+    "a tile width past the regions input's word",
+    "an atomics shape",
+    "lowered value types out of id order",
+    "a sequence place passed to a shared slice operand (rewritten module)",
+    "a Result `?` that returns the error early (rewritten module)",
 ];
 
 fn input_package() -> &'static Package {

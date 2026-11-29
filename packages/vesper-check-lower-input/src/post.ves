@@ -1,0 +1,455 @@
+// The diagnostics of the checks `check::check_core` runs after a clean
+// front end (`post_checks_from_source`), gathered from each checker's own
+// answer and laid out as @vesper/check-diagnostics' `checked_fields`
+// (`push_diag_fields` of the hybrid): the count as a u64 LE, then per
+// diagnostic its code, message, span, related labels and help.
+//
+// Each checker answers in its own form: @vesper/check-regions-seqs as
+// `Diags` rows, @vesper/check-fip and @vesper/check-loops-atomics as text
+// lines (`code start end message`, then `  help: text` when there is
+// help), and @vesper/ir-check as words (`ir_check_words`).
+
+use @vesper/check-data::diag::{Diags};
+use @vesper/check-data::util::{u8_at};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+// The second line of a text diagnostic with help.
+const HELP_LINE: Str = "  help: ";
+const HELP_LINE_BYTES: u64 = 8;
+// The first line of @vesper/check-loops-atomics' answer: the prelude
+// flags, not a diagnostic.
+const PRELUDE_LINE: Str = "prelude ";
+// `push_diag_fields`' help flag.
+const HELP_ABSENT: u64 = 0;
+const HELP_PRESENT: u64 = 1;
+
+// One diagnostic: every text field is a range of `Post::text`; its related
+// labels are `rels[rel_a..rel_a + rel_n]`. An empty help range is no help.
+copy struct PostRow {
+    code_a: u64,
+    code_b: u64,
+    msg_a: u64,
+    msg_b: u64,
+    start: u64,
+    end: u64,
+    help_a: u64,
+    help_b: u64,
+    rel_a: u64,
+    rel_n: u64
+}
+
+copy struct PostRel {
+    start: u64,
+    end: u64,
+    a: u64,
+    b: u64
+}
+
+pub struct Post {
+    text: ChunkSeq[u8],
+    rows: ChunkSeq[PostRow],
+    rels: ChunkSeq[PostRel]
+}
+
+pub fn post_new() -> Post {
+    Post {
+        text: ChunkSeq::new[u8](),
+        rows: ChunkSeq::new[PostRow](),
+        rels: ChunkSeq::new[PostRel]()
+    }
+}
+
+fn row_at(in rows: ChunkSeq[PostRow], i: u64) -> PostRow {
+    match rows.try_get(i) {
+        Option::Some(row) => row,
+        Option::None =>
+            PostRow {
+                code_a: 0,
+                code_b: 0,
+                msg_a: 0,
+                msg_b: 0,
+                start: 0,
+                end: 0,
+                help_a: 0,
+                help_b: 0,
+                rel_a: 0,
+                rel_n: 0
+            },
+    }
+}
+
+fn rel_at(in rels: ChunkSeq[PostRel], i: u64) -> PostRel {
+    match rels.try_get(i) {
+        Option::Some(rel) => rel,
+        Option::None => PostRel { start: 0, end: 0, a: 0, b: 0 },
+    }
+}
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn word_or(in words: ChunkSeq[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Whether `bytes[at..]` starts with `prefix`.
+fn starts_with(in bytes: Slice[u8], at: u64, in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if wrapping_add(at, p.len()) > bytes.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_at(in bytes, wrapping_add(at, i)) != byte_at(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The end of the line starting at `at` (the index of its newline, or the
+// end of `bytes`).
+fn line_end(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i >= bytes.len() || byte_at(in bytes, i) == NEWLINE {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn put_u64_le(inout out: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for k in 0..WORD_BYTES {
+        out.push(wrapping_u8(word & BYTE_MASK));
+        word = wrapping_shr_u64(word, wrapping_u32(BYTE_BITS));
+    }
+}
+
+// Reads a decimal at `pos`, then skips the space after it.
+fn decimal(in bytes: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    loop {
+        let b = byte_at(in bytes, pos);
+        if pos >= bytes.len() || b < DIGIT_ZERO || b > DIGIT_NINE {
+            break;
+        }
+        value = wrapping_add(
+            wrapping_mul(value, DECIMAL_BASE),
+            widen_u64(wrapping_sub(b, DIGIT_ZERO))
+        );
+        pos = wrapping_add(pos, 1);
+    }
+    if byte_at(in bytes, pos) == SPACE {
+        pos = wrapping_add(pos, 1);
+    }
+    value
+}
+
+impl Post {
+    pub fn len(in self) -> u64 {
+        self.rows.len()
+    }
+
+    // Copies `bytes[a..b]` into the text; its range there.
+    fn copy_range(inout self, in bytes: Slice[u8], a: u64, b: u64) -> (u64, u64) {
+        let start = self.text.len();
+        for i in a..b {
+            self.text.push(byte_at(in bytes, i));
+        }
+        (start, self.text.len())
+    }
+
+    // Every row of `diags`, in order.
+    pub fn add_diags(inout self, in diags: Diags) {
+        let text = diags.text.as_slice();
+        for i in 0..diags.len() {
+            let row = diags.row(i);
+            let (code_a, code_b) = self.copy_range(in text, row.code_a, row.msg_a);
+            let (msg_a, msg_b) = self.copy_range(in text, row.msg_a, row.msg_b);
+            let (help_a, help_b) = self.copy_range(in text, row.help_a, row.end);
+            let rel_a = self.rels.len();
+            for j in 0..widen_u64(row.rn) {
+                let rel = match diags.rel.try_get(wrapping_add(widen_u64(row.ra), j)) {
+                    Option::Some(r) => r,
+                    Option::None => continue,
+                };
+                let (a, b) = self.copy_range(in text, rel.a, rel.b);
+                self.rels.push(PostRel { start: rel.start, end: rel.stop, a: a, b: b });
+            }
+            self.rows.push(PostRow {
+                code_a: code_a,
+                code_b: code_b,
+                msg_a: msg_a,
+                msg_b: msg_b,
+                start: row.start,
+                end: row.stop,
+                help_a: help_a,
+                help_b: help_b,
+                rel_a: rel_a,
+                rel_n: wrapping_sub(self.rels.len(), rel_a)
+            });
+        }
+    }
+
+    // Every text diagnostic of `bytes` (`code start end message` lines,
+    // each with an optional `  help: text` line), skipping the atomics
+    // prelude line.
+    pub fn add_lines(inout self, in bytes: Slice[u8]) {
+        let mut pos: u64 = 0;
+        loop {
+            if pos >= bytes.len() {
+                break;
+            }
+            let end = line_end(in bytes, pos);
+            if starts_with(in bytes, pos, PRELUDE_LINE) || pos == end {
+                pos = wrapping_add(end, 1);
+                continue;
+            }
+            let code_start = pos;
+            loop {
+                if pos >= end || byte_at(in bytes, pos) == SPACE {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            let (code_a, code_b) = self.copy_range(in bytes, code_start, pos);
+            pos = wrapping_add(pos, 1);
+            let start = decimal(in bytes, inout pos);
+            let stop = decimal(in bytes, inout pos);
+            let (msg_a, msg_b) = self.copy_range(in bytes, pos, end);
+            pos = wrapping_add(end, 1);
+            let mut help_a = self.text.len();
+            let mut help_b = help_a;
+            if starts_with(in bytes, pos, HELP_LINE) {
+                let help_start = wrapping_add(pos, HELP_LINE_BYTES);
+                let help_end = line_end(in bytes, help_start);
+                let (a, b) = self.copy_range(in bytes, help_start, help_end);
+                help_a = a;
+                help_b = b;
+                pos = wrapping_add(help_end, 1);
+            }
+            self.rows.push(PostRow {
+                code_a: code_a,
+                code_b: code_b,
+                msg_a: msg_a,
+                msg_b: msg_b,
+                start: start,
+                end: stop,
+                help_a: help_a,
+                help_b: help_b,
+                rel_a: self.rels.len(),
+                rel_n: 0
+            });
+        }
+    }
+
+    // A text field of `ir_check_words`: its byte length, then its bytes
+    // packed eight to a word, little-endian.
+    fn word_range(inout self, in words: ChunkSeq[u64], inout pos: u64) -> (u64, u64) {
+        let n = word_or(in words, pos);
+        pos = wrapping_add(pos, 1);
+        let start = self.text.len();
+        for i in 0..n {
+            let word = word_or(in words, wrapping_add(pos, i / WORD_BYTES));
+            let shift = wrapping_mul(i % WORD_BYTES, BYTE_BITS);
+            self.text.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(shift)) & BYTE_MASK));
+        }
+        pos = wrapping_add(pos, wrapping_add(n, WORD_BYTES - 1) / WORD_BYTES);
+        (start, self.text.len())
+    }
+
+    // The diagnostics of `ir_check_words`' answer at `words[from..]`.
+    pub fn add_ir_words(inout self, in words: ChunkSeq[u64], from: u64) {
+        let mut pos = from;
+        let count = word_or(in words, pos);
+        pos = wrapping_add(pos, 1);
+        for k in 0..count {
+            let (code_a, code_b) = self.word_range(in words, inout pos);
+            let (msg_a, msg_b) = self.word_range(in words, inout pos);
+            let start = word_or(in words, pos);
+            let stop = word_or(in words, wrapping_add(pos, 1));
+            pos = wrapping_add(pos, 2);
+            let (help_a, help_b) = self.word_range(in words, inout pos);
+            let rn = word_or(in words, pos);
+            pos = wrapping_add(pos, 1);
+            let rel_a = self.rels.len();
+            for j in 0..rn {
+                let rel_start = word_or(in words, pos);
+                let rel_stop = word_or(in words, wrapping_add(pos, 1));
+                pos = wrapping_add(pos, 2);
+                let (a, b) = self.word_range(in words, inout pos);
+                self.rels.push(PostRel { start: rel_start, end: rel_stop, a: a, b: b });
+            }
+            self.rows.push(PostRow {
+                code_a: code_a,
+                code_b: code_b,
+                msg_a: msg_a,
+                msg_b: msg_b,
+                start: start,
+                end: stop,
+                help_a: help_a,
+                help_b: help_b,
+                rel_a: rel_a,
+                rel_n: rn
+            });
+        }
+    }
+
+    fn same_range(in self, a: u64, b: u64, c: u64, d: u64) -> bool {
+        if wrapping_sub(b, a) != wrapping_sub(d, c) {
+            return false;
+        }
+        for i in 0..wrapping_sub(b, a) {
+            if u8_at(in self.text, wrapping_add(a, i)) != u8_at(in self.text, wrapping_add(c, i)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `finish_check`'s key: an earlier row with this row's code, span and
+    // message.
+    fn seen_before(in self, i: u64) -> bool {
+        let row = row_at(in self.rows, i);
+        for j in 0..i {
+            let other = row_at(in self.rows, j);
+            if other.start == row.start
+                && other.end == row.end
+                && self.same_range(row.code_a, row.code_b, other.code_a, other.code_b)
+                && self.same_range(row.msg_a, row.msg_b, other.msg_a, other.msg_b)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn put_len_bytes(in self, inout out: ChunkSeq[u8], a: u64, b: u64) {
+        put_u64_le(inout out, wrapping_sub(b, a));
+        for i in a..b {
+            out.push(u8_at(in self.text, i));
+        }
+    }
+
+    // The rows `finish_check` keeps (the first of each code, span and
+    // message), in `checked_fields`' layout after the count: their count
+    // and bytes.
+    pub fn fields(in self) -> (u64, ChunkSeq[u8]) {
+        let mut body = ChunkSeq::new[u8]();
+        let mut count: u64 = 0;
+        for i in 0..self.rows.len() {
+            if self.seen_before(i) {
+                continue;
+            }
+            count = wrapping_add(count, 1);
+            let row = row_at(in self.rows, i);
+            self.put_len_bytes(inout body, row.code_a, row.code_b);
+            self.put_len_bytes(inout body, row.msg_a, row.msg_b);
+            put_u64_le(inout body, row.start);
+            put_u64_le(inout body, row.end);
+            put_u64_le(inout body, row.rel_n);
+            for j in 0..row.rel_n {
+                let rel = rel_at(in self.rels, wrapping_add(row.rel_a, j));
+                put_u64_le(inout body, rel.start);
+                put_u64_le(inout body, rel.end);
+                self.put_len_bytes(inout body, rel.a, rel.b);
+            }
+            if row.help_b != row.help_a {
+                put_u64_le(inout body, HELP_PRESENT);
+                self.put_len_bytes(inout body, row.help_a, row.help_b);
+            } else {
+                put_u64_le(inout body, HELP_ABSENT);
+            }
+        }
+        let mut out = ChunkSeq::new[u8]();
+        put_u64_le(inout out, count);
+        out.extend(in body.as_slice());
+        (count, out)
+    }
+}
+
+const UNDERSCORE: u8 = 95;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+
+fn ident_byte(b: u8) -> bool {
+    (b >= UPPER_A && b <= UPPER_Z)
+        || (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == UNDERSCORE
+}
+
+// Whether `words` (names separated by single spaces, with a space at each
+// end) holds `bytes[a..b]` as one of its names.
+fn listed(in words: Str, in bytes: Slice[u8], a: u64, b: u64) -> bool {
+    let list = words.as_bytes();
+    let n = wrapping_sub(b, a);
+    if wrapping_add(n, 2) > list.len() {
+        return false;
+    }
+    for at in 0..wrapping_sub(list.len(), wrapping_add(n, 1)) {
+        if byte_at(in list, at) != SPACE
+            || byte_at(in list, wrapping_add(wrapping_add(at, n), 1)) != SPACE
+        {
+            continue;
+        }
+        let mut same = true;
+        for i in 0..n {
+            if byte_at(in list, wrapping_add(wrapping_add(at, 1), i))
+                != byte_at(in bytes, wrapping_add(a, i))
+            {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether any identifier-like run of `source` (comments and strings too,
+// so the answer only errs toward yes) is one of `words`' names.
+pub fn mentions_any(in source: Str, in words: Str) -> bool {
+    let bytes = source.as_bytes();
+    let mut pos: u64 = 0;
+    loop {
+        if pos >= bytes.len() {
+            break;
+        }
+        if !ident_byte(byte_at(in bytes, pos)) {
+            pos = wrapping_add(pos, 1);
+            continue;
+        }
+        let start = pos;
+        loop {
+            if pos >= bytes.len() || !ident_byte(byte_at(in bytes, pos)) {
+                break;
+            }
+            pos = wrapping_add(pos, 1);
+        }
+        if listed(in words, in bytes, start, pos) {
+            return true;
+        }
+    }
+    false
+}
