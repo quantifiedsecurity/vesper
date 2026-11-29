@@ -234,6 +234,9 @@ const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
+// `copy_from` and `try_copy_from` (#2653): `seq_fits`, then the source's
+// elements moved in (`seq_move`), behind a raise or a branch on the fit.
+const SEQ_COPY_FROM: u64 = 54;
 // `ChunkSeq::with_capacity` (`seq_make`), then its element stride.
 const SEQ_WITH_CAPACITY: u64 = 41;
 // `SEQ_FUSED_TRY_GET` and `SEQ_TRY_GET` of a `ChunkSeq` receiver.
@@ -2806,6 +2809,9 @@ impl Body {
             self.ensure_runtime(inout b, inout m);
             return str_reserve(inout b, inout m, x, y);
         }
+        if form == SEQ_COPY_FROM {
+            return self.seq_copy_from(inout b, inout m, inout w, x, y, z);
+        }
         if form == SEQ_STR_PUSH_STR {
             // `str_op`'s `PushStr`: the source's length and data, appended.
             self.ensure_runtime(inout b, inout m);
@@ -3529,6 +3535,78 @@ impl Body {
 
     // `extend` from a slice or a sequence `y`: its elements moved after
     // the receiver's once `seq_reserve_then` has the room.
+    // `CopyFrom`: the receiver's view, the source's, `seq_fits(len, at, n)`,
+    // then (`seq_when`) a raise when it does not fit and the move, or for
+    // `try_copy_from` the move on a branch and the fit as the result.
+    fn seq_copy_from(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        at: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let from_seq = w.next() != 0;
+        let stride = w.next();
+        let total = w.next() != 0;
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let (sh, sstart, n) = if from_seq {
+            self.chunk_view(inout b, y)
+        } else {
+            self.seq_view(inout b, y)
+        };
+        let below = ins_icmp(inout b, cc_ule(), at, len);
+        let room = ins_isub(inout b, len, at);
+        let fits = ins_icmp(inout b, cc_ule(), n, room);
+        let valid = ins_band(inout b, below, fits);
+        if !total {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+            self.copy_in(inout b, inout m, h, start, at, sh, sstart, n, stride);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        self.copy_in(inout b, inout m, h, start, at, sh, sstart, n, stride);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, done, in none.as_slice());
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `copy_from`'s write: `n` elements of `stride` bytes from the source's
+    // start to the receiver's element `at`.
+    fn copy_in(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        h: Value,
+        start: Value,
+        at: Value,
+        sh: Value,
+        sstart: Value,
+        n: Value,
+        stride: u64
+    ) eff [Ffi[Cranelift]] {
+        let dst = self.seq_elem_addr(inout b, h, start, at, stride);
+        let z = ins_iconst(inout b, ty_i64(), 0);
+        let src = self.seq_elem_addr(inout b, sh, sstart, z, stride);
+        let bytes = ins_imul_imm(inout b, n, wrapping_i64(stride));
+        seq_move(inout b, in m, dst, src, bytes);
+    }
+
     fn seq_extend(
         inout self,
         inout b: Builder,
