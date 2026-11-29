@@ -121,6 +121,7 @@ fn vsys_matches_rust_across_repo_and_errors() {
     let header = r#"sys library Spellings (target = "@TARGET@", abi = "@ABI@", link = "dynamic", name = "c", artifact = "blake3:@DIGEST@")"#;
     for body in [
         r#"@link_name("_cleanup2") fn close(n: u64); fn flush();"#,
+        r#"@link_name("\x5fcl\u{65}anup2") fn close(n: u64); fn flush();"#,
         r#"#[link_name = "_cleanup2"] fn close(n: u64) -> ForeignVal[Unit]; fn flush() -> ForeignVal[Unit];"#,
         "wire struct Frame { payload: ByteArray[COUNT], padding: ZeroPad[PAD], word: u32 }
          const COUNT: u32 = 3; const PAD: u8 = 1;",
@@ -155,6 +156,9 @@ fn vsys_matches_rust_across_repo_and_errors() {
     }
     for body in [
         r#"@link_name("a-b") fn bad();"#,
+        r#"@link_name("bad\xE9") fn bad();"#,
+        r#"@link_name("bad\n") fn bad();"#,
+        r#"@link_name("bad\u{D800}") fn bad();"#,
         r#"@link_name("bad") callback F() -> ForeignVal[Unit];"#,
         r#"@link_name("a") @link_name("b") fn bad();"#,
         "callback F(); fn good();",

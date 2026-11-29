@@ -531,7 +531,14 @@ impl<'a> AttrStream<'a> {
         let span = start_byte..end_byte;
         let value = match slice {
             [tok] if tok.kind == K::String => {
-                AttrValue::String(unescape_string(&self.source[tok.span.clone()]))
+                let text = &self.source[tok.span.clone()];
+                if let Some(value) = crate::parser::string_literal_value(text) {
+                    AttrValue::String(value)
+                } else {
+                    let raw = text.to_owned();
+                    self.error("invalid string escape", span.clone());
+                    AttrValue::Raw(raw)
+                }
             }
             [tok] if tok.kind == K::True => AttrValue::Bool(true),
             [tok] if tok.kind == K::False => AttrValue::Bool(false),
@@ -583,35 +590,6 @@ fn parse_int(raw: &str, negative: bool) -> Option<i128> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-fn unescape_string(raw: &str) -> String {
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('0') => out.push('\0'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,7 +636,7 @@ pub fn unit_fallible() -> i64 eff [Fail[RuntimeError]] {
         let src = r#"
 @test(cases = 1000)
 @test_case(0, 1)
-@test_case(x = -42, y = 0xFF, label = "edge\ncase", flag = true)
+@test_case(x = -42, y = 0xFF, label = "edge\n\x63\u{61}se", flag = true)
 fn prop_commutative(x: i64, y: i64) -> bool {
     x + y == y + x
 }

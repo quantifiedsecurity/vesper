@@ -416,18 +416,48 @@ fn int_small(t: Tok) -> i64 eff [Fail[ArithOverflow]] {
     small_value(start, t.end, radix, 0)
 }
 
-// `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r` and `\t`.
-fn json_escape(d: i64) -> bool {
+// Simple cooked escapes.
+fn simple_escape(d: i64) -> bool {
     match d {
         34 => true,
+        39 => true,
         92 => true,
-        47 => true,
-        98 => true,
-        102 => true,
+        48 => true,
         110 => true,
         114 => true,
         116 => true,
         _ => false,
+    }
+}
+
+fn escape_digit(c: i64) -> bool {
+    is_hex(c) && c != 95
+}
+
+fn hex_byte_end(start: i64, i: i64, end: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    if i + 2 <= end && escape_digit(source_byte(i)) && escape_digit(source_byte(i + 1)) {
+        i + 2
+    } else {
+        fail_i(Diag::Invalid(start))
+    }
+}
+
+fn braced_scalar_end(
+    start: i64,
+    i: i64,
+    end: i64,
+    digits: i64,
+    value: i64
+) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let c = source_byte(i);
+    if i >= end {
+        fail_i(Diag::Invalid(start))
+    } else if c == 125 && digits != 0 && value <= 1114111 && !(value >= 55296 && value <= 57343) {
+        i + 1
+    } else if digits < 6 && escape_digit(c) {
+        braced_scalar_end(start, i + 1, end, digits + 1, value * 16 + hex_digit(c))
+    } else {
+        fail_i(Diag::Invalid(start))
     }
 }
 
@@ -446,9 +476,11 @@ fn check_escapes(
             fail_i(Diag::Invalid(start))
         } else if c == 92 {
             let d = source_byte(i + 1);
-            if d == 117 {
-                fail_i(Diag::Unsupported(7, start))
-            } else if json_escape(d) {
+            if d == 120 {
+                check_escapes(start, hex_byte_end(start, i + 2, end), end, multiline)
+            } else if d == 117 && source_byte(i + 2) == 123 {
+                check_escapes(start, braced_scalar_end(start, i + 3, end, 0, 0), end, multiline)
+            } else if simple_escape(d) {
                 check_escapes(start, i + 2, end, multiline)
             } else {
                 fail_i(Diag::Invalid(start))

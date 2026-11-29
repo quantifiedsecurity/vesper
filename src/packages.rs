@@ -652,7 +652,7 @@ pub fn expand_includes(text: &str, package_dir: &Path) -> Result<String, String>
                 let contents = fs::read_to_string(&file)
                     .map_err(|error| fail(format!("{}: {error}", file.display())))?;
                 out.push_str(&text[copied..start]);
-                out.push_str(&serde_json::to_string(&contents).expect("a string serializes"));
+                out.push_str(&crate::parser::quote_string_literal(&contents));
                 // A call over several lines keeps its line breaks after the
                 // literal, so the lines after it keep their numbers.
                 let breaks = b[start..j].iter().filter(|&&c| c == b'\n').count();
@@ -3197,7 +3197,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "fn f() -> Str {\n    \"one \\\"two\\\"\\\\\\n\\tthree\\u0001é\\n\"\n}\nfn g() {}\n"
+            "fn f() -> Str {\n    \"one \\\"two\\\"\\\\\\n\\tthree\\u{1}é\\n\"\n}\nfn g() {}\n"
         );
         let parsed = crate::parser::parse(&out);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);

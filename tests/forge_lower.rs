@@ -192,11 +192,11 @@ fn trailing_semicolon_and_empty_block_unit_semantics_are_preserved() {
     assert_eq!(value(&candidate), "42");
 }
 #[test]
-fn integer_bool_and_json_string_values_come_from_actual_ast_literals() {
+fn integer_bool_and_string_values_come_from_actual_ast_literals() {
     for (literal, result, ty) in [
         ("0x2_a", "42", "i64"),
         ("true", "true", "bool"),
-        ("\"é\\n\\uD83D\\uDE00\"", "é\n😀", "String"),
+        ("\"é\\n\\u{1F600}\"", "é\n😀", "String"),
     ] {
         let source =
             format!("macro literal()->expr{{quote{{{literal}}}}} fn main()->{ty}{{literal!()}}");

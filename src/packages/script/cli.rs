@@ -267,7 +267,7 @@ fn field_spec<'a>(
 }
 
 fn quoted(text: &str) -> String {
-    serde_json::to_string(text).expect("string serialization is infallible")
+    crate::parser::quote_string_literal(text)
 }
 
 fn usage(struct_doc: &str, fields: &[Field<'_>]) -> String {

@@ -25,6 +25,86 @@ pub fn byte(in s: Slice[u8], i: u64) -> u8 {
     }
 }
 
+pub fn hex_value(c: u8) -> u64 {
+    if c >= 48 && c <= 57 {
+        widen_u64(wrapping_sub(c, 48))
+    } else if c >= 97 && c <= 102 {
+        widen_u64(wrapping_sub(c, 87))
+    } else if c >= 65 && c <= 70 {
+        widen_u64(wrapping_sub(c, 55))
+    } else {
+        16
+    }
+}
+
+const INVALID_ESCAPE_HEX: u64 = 0x110000;
+
+fn escape_hex(in src: Slice[u8], start: u64, end: u64, digits: u64) -> u64 {
+    if add(start, digits) > end {
+        return INVALID_ESCAPE_HEX;
+    }
+    let mut value: u64 = 0;
+    for i in start..add(start, digits) {
+        let digit = hex_value(byte(in src, i));
+        if digit == 16 {
+            return INVALID_ESCAPE_HEX;
+        }
+        value = add(wrapping_shl_u64(value, 4), digit);
+    }
+    value
+}
+
+fn scalar_escape(value: u64, next: u64) -> Option[(u32, u64)] {
+    if value > 0x10ffff || value >= 0xd800 && value <= 0xdfff {
+        Option::None
+    } else {
+        Option::Some((wrapping_u32(value), next))
+    }
+}
+
+// The Unicode scalar encoded at a backslash and the next source position.
+pub fn text_escape(in src: Slice[u8], start: u64, end: u64) -> Option[(u32, u64)] {
+    let next = add(start, 2);
+    if next > end {
+        return Option::None;
+    }
+    let code = byte(in src, inc(start));
+    if code == 120 {
+        return scalar_escape(escape_hex(in src, next, end, 2), add(next, 2));
+    }
+    if code == 117 {
+        if next < end && byte(in src, next) == 123 {
+            let first = inc(next);
+            let mut at = first;
+            loop {
+                if at >= end || at > add(first, 6) {
+                    return Option::None;
+                }
+                if byte(in src, at) == 125 {
+                    if at == first {
+                        return Option::None;
+                    }
+                    return scalar_escape(
+                        escape_hex(in src, first, end, wrapping_sub(at, first)),
+                        inc(at)
+                    );
+                }
+                at = inc(at);
+            }
+        }
+        return Option::None;
+    }
+    let scalar: u32 = match code {
+        34 | 39 | 92 => widen_u32(code),
+        48 => 0,
+        110 => 10,
+        114 => 13,
+        116 => 9,
+        _ => return Option::None,
+    };
+    Option::Some((scalar, next))
+}
+
 // Radix selected by the byte immediately after an initial zero.
 pub fn integer_radix(prefix: u8) -> u64 {
     let upper_b: u8 = 66;

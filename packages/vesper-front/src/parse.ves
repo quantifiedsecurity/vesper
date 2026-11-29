@@ -26,7 +26,7 @@ use self::words::{
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
-    integer_radix
+    integer_radix, hex_value, text_escape
 };
 use self::tree::{Event, NodeKind};
 use self::diag::{diags_new, diag_push_limit, limit_message};
@@ -521,18 +521,6 @@ fn bind_rows(inout p: P, mark: u64) {
 
 // ---------------------------------------------------------------- literals
 
-fn hex_value(c: u8) -> u64 {
-    if c >= 48 && c <= 57 {
-        widen_u64(wrapping_sub(c, 48))
-    } else if c >= 97 && c <= 102 {
-        widen_u64(wrapping_sub(c, 87))
-    } else if c >= 65 && c <= 70 {
-        widen_u64(wrapping_sub(c, 55))
-    } else {
-        16
-    }
-}
-
 fn integer_start(in src: Slice[u8], s: u64, e: u64) -> (u64, u64) {
     let radix = if wrapping_sub(e, s) >= 2 && byte(in src, s) == 48 {
         integer_radix(byte(in src, inc(s)))
@@ -588,23 +576,6 @@ fn parses_u32(in p: P, i: u64) -> bool {
     true
 }
 
-fn hex4(in src: Slice[u8], at: u64, end: u64) -> u64 {
-    if add(at, 4) > end {
-        return 65536;
-    }
-    let mut v: u64 = 0;
-    for j in at..add(at, 4) {
-        let d = hex_value(byte(in src, j));
-        if d == 16 {
-            return 65536;
-        }
-        v = wrapping_add(shl(v, 4), d);
-    }
-    v
-}
-
-// The cooked text uses JSON escapes and paired surrogates. Multiline
-// content also permits literal tabs after trimming indentation.
 fn cooked_text(in src: Slice[u8], start: u64, end: u64, multiline: bool) -> bool {
     let mut j = start;
     loop {
@@ -616,38 +587,11 @@ fn cooked_text(in src: Slice[u8], start: u64, end: u64, multiline: bool) -> bool
             return false;
         }
         if c == 92 {
-            let d = byte(in src, inc(j));
-            if d == 34
-                || d == 92
-                || d == 47
-                || d == 98
-                || d == 102
-                || d == 110
-                || d == 114
-                || d == 116
-            {
-                j = add(j, 2);
-            } else if d == 117 {
-                let v = hex4(in src, add(j, 2), end);
-                if v == 65536 {
-                    return false;
-                }
-                j = add(j, 6);
-                if v >= 55296 && v <= 56319 {
-                    if byte(in src, j) != 92 || byte(in src, inc(j)) != 117 {
-                        return false;
-                    }
-                    let w = hex4(in src, add(j, 2), end);
-                    if w < 56320 || w > 57343 {
-                        return false;
-                    }
-                    j = add(j, 6);
-                } else if v >= 56320 && v <= 57343 {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+            let (_, next) = match text_escape(in src, j, end) {
+                Option::Some(escape) => escape,
+                Option::None => return false,
+            };
+            j = next;
         } else {
             j = inc(j);
         }

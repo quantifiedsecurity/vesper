@@ -201,6 +201,23 @@ fn malformed_callbacks_and_link_names_are_refused() {
 }
 
 #[test]
+fn manifest_escapes_are_decoded_before_ascii_and_symbol_checks() {
+    let short = linux(r#"@link_name("\x5fcl\u{65}anup") fn close();"#).unwrap();
+    let explicit = linux(r#"@link_name("_cleanup") fn close();"#).unwrap();
+    assert_eq!(short.canonical_bytes(), explicit.canonical_bytes());
+    for symbol in [
+        r"bad\0",
+        r"bad\n",
+        r"bad\xE9",
+        r"bad\u{D800}",
+        r"bad\u{110000}",
+    ] {
+        let error = linux(&format!(r#"@link_name("{symbol}") fn close();"#)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Syntax, "{symbol}");
+    }
+}
+
+#[test]
 fn versioned_link_names_are_bare_names() {
     let body = "fn g_free(x: u64) -> ForeignVal[Unit];";
     assert_eq!(library("glib-2.0", body).unwrap().link().name(), "glib-2.0");

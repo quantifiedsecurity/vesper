@@ -118,8 +118,8 @@ pub(super) fn lower(source: &str, include_tests: bool) -> Result<Option<Lowered>
         }
         let span = usize::from(tag.text_range().start())..usize::from(payload.text_range().end());
         let diagnostic = |error| Diagnostic::new(INVALID_COMMAND, error, span.clone());
-        let decoded: String = serde_json::from_str(payload.text())
-            .map_err(|_| diagnostic("invalid string escape in command literal"))?;
+        let decoded = crate::parser::string_literal_value(payload.text())
+            .ok_or_else(|| diagnostic("invalid string escape in command literal"))?;
         literals.insert(key(&span), decoded);
     }
     if literals.is_empty() {
@@ -455,7 +455,7 @@ fn word_source(parts: Vec<Part<'_>>, prefix: &str, value: &str) -> String {
     for part in parts {
         match part {
             Part::Text(text) => {
-                let encoded = serde_json::to_string(&text).expect("serialize a string");
+                let encoded = crate::parser::quote_string_literal(&text);
                 write!(out, "{value}.extend(in {encoded}.as_bytes()); ").unwrap();
             }
             Part::Expression(expression) => {

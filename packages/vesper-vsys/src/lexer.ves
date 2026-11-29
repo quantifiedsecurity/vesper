@@ -135,6 +135,61 @@ fn is_punct_byte(c: u8) -> bool {
         || c == 45
 }
 
+fn escape_nibble(c: u8) -> u64 {
+    if c >= 48 && c <= 57 {
+        widen_u64(wrapping_sub(c, 48))
+    } else if c >= 65 && c <= 70 {
+        widen_u64(wrapping_sub(c, 55))
+    } else if c >= 97 && c <= 102 {
+        widen_u64(wrapping_sub(c, 87))
+    } else {
+        16
+    }
+}
+
+fn manifest_escape(in bytes: Slice[u8], start: u64) -> Option[(u64, u64)] {
+    let code = byte_at(in bytes, start);
+    let next = wrapping_add(start, 1);
+    if code == 120 {
+        let high = escape_nibble(byte_at(in bytes, next));
+        let low = escape_nibble(byte_at(in bytes, wrapping_add(next, 1)));
+        if high < 16 && low < 16 {
+            return Option::Some((wrapping_add(wrapping_mul(high, 16), low), wrapping_add(next, 2)));
+        }
+        return Option::None;
+    }
+    if code == 117 && byte_at(in bytes, next) == 123 {
+        let first = wrapping_add(next, 1);
+        let mut at = first;
+        let mut scalar: u64 = 0;
+        loop {
+            let c = byte_at(in bytes, at);
+            if c == 125
+                && at > first
+                && scalar <= 0x10ffff
+                && !(scalar >= 0xd800 && scalar <= 0xdfff)
+            {
+                return Option::Some((scalar, wrapping_add(at, 1)));
+            }
+            let digit = escape_nibble(c);
+            if digit == 16 || at == wrapping_add(first, 6) {
+                return Option::None;
+            }
+            scalar = wrapping_add(wrapping_mul(scalar, 16), digit);
+            at = wrapping_add(at, 1);
+        }
+    }
+    let scalar: u64 = match code {
+        34 | 39 | 92 => widen_u64(code),
+        48 => 0,
+        110 => 10,
+        114 => 13,
+        116 => 9,
+        _ => return Option::None,
+    };
+    Option::Some((scalar, next))
+}
+
 fn lex_number(in bytes: Slice[u8], start: u64) -> (u64, u64) eff [Fail[VsysError]] {
     let n = bytes.len();
     let mut at = start;
@@ -297,27 +352,23 @@ pub fn lex(in bytes: Slice[u8]) -> Lexed eff [Fail[VsysError]] {
                     closed = true;
                     break;
                 }
-                let mut text_byte = raw_byte;
-                if raw_byte == 92 {
-                    at = wrapping_add(at, 1);
-                    if at >= n {
-                        return fail_vsys(err_syntax(), start, at, 4);
+                let (scalar, next) = if raw_byte == 92 {
+                    match manifest_escape(in bytes, wrapping_add(at, 1)) {
+                        Option::Some(escape) => escape,
+                        Option::None =>
+                            return fail_vsys(err_syntax(), start, wrapping_add(at, 1), 4),
                     }
-                    let escaped = byte_at(in bytes, at);
-                    if escaped == 34 || escaped == 92 {
-                        text_byte = escaped;
-                    } else {
-                        return fail_vsys(err_syntax(), start, at, 4);
-                    }
-                }
-                if text_byte < 32 || text_byte > 126 {
-                    return fail_vsys(err_syntax(), start, wrapping_add(at, 1), 5);
+                } else {
+                    (widen_u64(raw_byte), wrapping_add(at, 1))
+                };
+                if scalar < 32 || scalar > 126 {
+                    return fail_vsys(err_syntax(), start, next, 5);
                 }
                 if wrapping_sub(arena.len(), text_start) >= 4096 {
                     return fail_vsys(err_limit(), start, at, 13);
                 }
-                arena.push(text_byte);
-                at = wrapping_add(at, 1);
+                arena.push(wrapping_u8(scalar));
+                at = next;
             }
             if !closed {
                 return fail_vsys(err_syntax(), start, at, 6);
