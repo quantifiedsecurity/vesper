@@ -109,6 +109,60 @@ fn eligible(src: &str) -> bool {
 }
 
 #[test]
+fn named_pattern_rests_discard_only_known_copy_fields() {
+    with_large_stack(|| {
+        let dir = fresh("named-pattern-rests");
+        let compiler = stage_a(&dir);
+        let copy_fields = "
+copy struct Cell[T] { value: T }
+copy enum Packet { Data { answer: u64, spare: Cell[u64] }, Empty }
+pub fn main() -> u64 {
+    let packet = Packet::Data { answer: 42, spare: Cell { value: 0u64 } };
+    match packet { Packet::Data { answer, .. } => answer, Packet::Empty => 0 }
+}";
+        let component = build(&compiler, &dir, "copy-rest", copy_fields).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            (
+                "linear-field",
+                "linear struct Pair { answer: u64, linear token: u64 }
+                 pub fn main() -> u64 {
+                     let Pair { answer, .. } = Pair { answer: 42, token: 0 };
+                     answer
+                 }",
+            ),
+            (
+                "unknown-field",
+                "copy struct Pair { answer: u64, spare: u64 }
+                 pub fn main() -> u64 {
+                     let Pair { missing, .. } = Pair { answer: 42, spare: 0 };
+                     missing
+                 }",
+            ),
+            (
+                "concealed-linear-field",
+                "linear struct Token { bits: u64 }
+                 copy struct Payload { copy token: Token }
+                 copy struct Pair { answer: u64, payload: Payload }
+                 pub fn main() -> u64 {
+                     let Pair { answer, .. } = Pair {
+                         answer: 42, payload: Payload { token: Token { bits: 0 } }
+                     };
+                     answer
+                 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0211"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
