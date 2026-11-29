@@ -502,7 +502,7 @@ pub(super) fn plan(
 
 /// True when `home` lies inside the destination of a write
 /// ([`Home::Place`]), through its parents.
-fn in_place(homes: &BTreeMap<ValueId, Home>, home: &Home) -> bool {
+pub(super) fn in_place(homes: &BTreeMap<ValueId, Home>, home: &Home) -> bool {
     let mut home = home;
     for _ in 0..=homes.len() {
         match home {
