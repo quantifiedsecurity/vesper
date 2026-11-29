@@ -506,13 +506,26 @@ pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
 /// @vesper/driver-engines (#1996):
 /// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
 /// and exits with [`DRIVER_REFUSAL_EXIT`].
-pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[(
-    "driver-commands",
-    "@vesper/driver-commands",
-    "packages/vesper-driver-commands",
-    "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
-    DRIVER_REFUSAL_EXIT,
-)];
+pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
+    (
+        "driver-commands",
+        "@vesper/driver-commands",
+        "packages/vesper-driver-commands",
+        "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
+        DRIVER_REFUSAL_EXIT,
+    ),
+    (
+        "tempest",
+        "@vesper-test/tempest",
+        "packages/vesper-tempest",
+        "use @vesper-test/tempest::nemesis::{GrudgeTopology, link_allowed};\npub fn main() -> u64 { if link_allowed(GrudgeTopology::Bisect, 4, 0, 1) && !link_allowed(GrudgeTopology::Bisect, 4, 0, 3) { TEMPEST_PROBE_EXIT } else { 0 } }\nconst TEMPEST_PROBE_EXIT: u64 = 7;\n",
+        TEMPEST_PROBE_EXIT,
+    ),
+];
+
+/// The exit code of the @vesper-test/tempest probe: Bisect on four nodes
+/// links 0 to 1 and cuts 0 from 3.
+pub const TEMPEST_PROBE_EXIT: u64 = 7;
 
 /// The exit code of @vesper/driver-commands when a command is refused on
 /// wasm32-wasip2 and printed cleanly to stderr (#2507).
