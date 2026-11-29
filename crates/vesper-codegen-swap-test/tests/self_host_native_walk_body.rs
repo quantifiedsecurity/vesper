@@ -2808,7 +2808,8 @@ const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 /// `aggregates::split_locals`): scalar fields read and assigned, struct
 /// fields and whole structs assigned (loaded from a copy), a split local
 /// bound to another (`split_copy`), whole reads passed to a call (fresh
-/// storage) and narrow, `bool`, `f32` and `f64` words. A loop keeps each
+/// storage), split locals bound by a tuple pattern and a match arm, and
+/// narrow, `bool`, `f32` and `f64` words. A loop keeps each
 /// callee a call and makes splitting the cheaper choice.
 const SPLIT_SOURCE: &str = "
 copy struct Pair {
@@ -2922,13 +2923,44 @@ fn mixed(x: u8) -> u64 {
     }
     s
 }
+fn maybe_pair(x: u64) -> Option[Pair] {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if x == 1 {
+        return Option::None;
+    }
+    Option::Some(make_pair(x))
+}
+fn destructure(x: u64) -> u64 {
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let (p, q) = (make_pair(i), make_pair(x));
+        let r = match maybe_pair(i) {
+            Option::Some(v) => v,
+            Option::None => q,
+        };
+        s = wrapping_add(s, wrapping_add(p.lo, wrapping_add(q.hi, r.hi)));
+        i = wrapping_add(i, 1);
+    }
+    s
+}
 fn main() -> i64 {
     let x = Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
     let a = sum_fields(x);
     let b = copy_split(x);
     let c = whole_writes(x);
     let d = mixed(5);
-    wrapping_i64(a ^ b ^ c ^ d)
+    let e = destructure(7);
+    wrapping_i64(a ^ b ^ c ^ d ^ e)
 }
 ";
 
@@ -2966,11 +2998,12 @@ fn vesper_split_struct_locals_match() {
 }
 
 /// `SPLIT_SOURCE`'s bodies from Vesper, each compiled for its object and
-/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`
+/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`,
+/// `maybe_pair`, `destructure` (whose tuple pattern binds a split local)
 /// and `main` (whose constructors build in their parents) at both
 /// optimizer settings, and `whole_writes` and `mixed` (which split their
 /// locals) optimized.
-const MIN_SPLIT_BODIES: u64 = 28;
+const MIN_SPLIT_BODIES: u64 = 36;
 
 /// Constructors built in a field of a later constructor (#2924,
 /// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
@@ -3077,11 +3110,10 @@ fn vesper_nested_constructors_match() {
 }
 
 /// `NESTED_SOURCE`'s bodies from Vesper, each compiled for its object and
-/// its run: every function unoptimized, and all but `main` (whose `Some(p)`
-/// arm destructures into a split local) optimized, `make_pair` inlined
-/// into `nest` and `nest_local` through a block parameter built in its
-/// field.
-const MIN_NESTED_BODIES: u64 = 24;
+/// its run, at both optimizer settings: `make_pair` is inlined into `nest`
+/// and `nest_local` through a block parameter built in its field, and
+/// `main`'s `Some(p)` arm destructures into a split local.
+const MIN_NESTED_BODIES: u64 = 26;
 
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
