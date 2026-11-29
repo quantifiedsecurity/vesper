@@ -5175,6 +5175,9 @@ const MIN_HOISTED_READS_EMITTED: u64 = 12;
 /// struct parameter (`bump_twice`), a struct field of one (`outer_bump`),
 /// a struct local (`local_bump`) and a slice parameter (`fill_on`,
 /// `sum_on`), each passed the address of its place (`Codegen::address`).
+/// A struct with a sequence field lent through a wrapper the inliner
+/// folds away (`bag_wrap`, whose read of `b` is left dead), and lent
+/// beside a slice `in` argument (`bag_add_on`).
 const INOUT_LENDS: &str = "
 copy struct Cursor {
     at: u64,
@@ -5225,11 +5228,38 @@ fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
     fill_on(inout v.as_slice_mut(), 9);
     sum_on(inout v.as_slice_mut())
 }
+struct Bag {
+    items: ChunkSeq[u64],
+    count: u64
+}
+fn bag_count(inout b: Bag, k: u64) -> u64 {
+    b.count = wrapping_add(b.count, k);
+    b.count
+}
+fn bag_wrap(inout b: Bag) -> u64 {
+    bag_count(inout b, 2)
+}
+fn bag_add(inout b: Bag, in xs: Slice[u64]) -> u64 {
+    for i in 0..xs.len() {
+        b.count = wrapping_add(b.count, i);
+    }
+    b.count
+}
+fn bag_add_on(inout b: Bag, in xs: Slice[u64], k: u64) -> u64 {
+    let r = bag_add(inout b, in xs);
+    let q = bag_add(inout b, in xs);
+    wrapping_add(wrapping_add(r, q), k)
+}
 fn main() -> u64 {
     let mut o = Outer { id: 7, cur: Cursor { at: 1, hits: 0 } };
     outer_bump(inout o);
+    let mut b = Bag { items: ChunkSeq::new[u64](), count: 1 };
+    let mut vs = ChunkSeq::new[u64]();
+    vs.push(4);
+    vs.push(5);
+    let bc = wrapping_add(bag_wrap(inout b), bag_add_on(inout b, in vs.as_slice(), 3));
     let s = handle Fail[RuntimeError] in { lent(6) } with { return v => v, raise(e, k) => 4141, };
-    wrapping_add(wrapping_add(local_bump(4), s), wrapping_add(o.cur.at, o.cur.hits))
+    wrapping_add(wrapping_add(local_bump(4), s), wrapping_add(o.cur.at, wrapping_add(o.cur.hits, bc)))
 }
 ";
 
@@ -5240,18 +5270,19 @@ fn vesper_inout_lends_match() {
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let checked = vesper::check::check(&parsed.module);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        let before = EMITTED.load(Ordering::Relaxed);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
         let total = both("inout_lends", &checked.world, true);
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "inout_lends: {}; {emitted} functions emitted from Vesper",
             total.summary()
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // bump, bump_twice, outer_bump, local_bump, fill_on and sum_on, at
-        // least once in each build.
-        let min_emitted = if cross() { 6 } else { 12 };
+        // bump, bump_twice, outer_bump, local_bump, fill_on, sum_on,
+        // bag_count, bag_wrap, bag_add and bag_add_on, at least once in
+        // each build.
+        let min_emitted = if cross() { 10 } else { 20 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
