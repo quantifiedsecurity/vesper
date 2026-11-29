@@ -149,12 +149,13 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     let mut saturated = vec![];
     let mut cached_count = 0usize;
     let caching = cache_enabled();
+    let sharp = sharp_screen();
     let clock = std::time::Instant::now();
     for (name, f) in std::mem::take(&mut program.functions) {
-        let candidates = candidate_blocks(&f);
+        let candidates: Vec<_> = candidate_block_indices(&f).collect();
         stats.blocks += f.blocks.len();
-        stats.candidate_blocks += candidates;
-        if candidates == 0 {
+        stats.candidate_blocks += candidates.len();
+        if candidates.is_empty() {
             stats.screened_out += 1;
             rest.functions.insert(name, f);
             continue;
@@ -175,7 +176,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
                 cached_count += n;
                 rest.functions.insert(name, *done);
             }
-            None => saturated.push((name, f, key)),
+            None => saturated.push((name, f, key, candidates)),
         }
     }
     stats.screen_micros = clock.elapsed().as_micros();
@@ -186,25 +187,22 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     if !saturated.is_empty() {
         let mut group = ir::Program::default();
         let mut saved = vec![];
-        for (name, f, key) in saturated {
+        for (name, f, key, candidates) in saturated {
             stats.saturated += 1;
             // One surrogate per candidate block (SH5 lane 9): each block's
             // egglog program then holds `Ref` nodes for its own values only.
             let mut blocks = vec![];
-            if !sharp_screen() {
+            if !sharp {
                 // Lane 5's policy, for measuring: one surrogate per function.
-                let (mut s, reads) = surrogate(&f);
+                let (mut s, reads) = surrogate(&f, candidates.iter().map(|&k| &f.blocks[k]));
                 s.name = block_surrogate_name(&name, 0);
                 group.functions.insert(s.name.clone(), s);
                 blocks.push((0, reads));
                 saved.push((name, f, key, blocks));
                 continue;
             }
-            for (k, b) in f.blocks.iter().enumerate() {
-                if !block_can_improve(&f, b) {
-                    continue;
-                }
-                let (mut s, reads) = surrogate_of(&f, |j, _| j == k);
+            for k in candidates {
+                let (mut s, reads) = surrogate(&f, std::iter::once(&f.blocks[k]));
                 s.name = block_surrogate_name(&name, k);
                 group.functions.insert(s.name.clone(), s);
                 blocks.push((k, reads));
@@ -390,14 +388,9 @@ fn block_surrogate_name(name: &str, k: usize) -> String {
 /// each argument names the value that read was replaced by (or itself).
 /// The surrogate is renamed so `fip_reuse_pass` leaves it alone, and it is
 /// not expected to validate.
-fn surrogate(f: &FunctionIr) -> (FunctionIr, Vec<Vec<ir::ValueId>>) {
-    surrogate_of(f, |_, b| block_can_improve(f, b))
-}
-
-/// [`surrogate`] over the blocks `keep` selects (by index and block).
-fn surrogate_of(
+fn surrogate<'a>(
     f: &FunctionIr,
-    keep: impl Fn(usize, &ir::Block) -> bool,
+    blocks: impl IntoIterator<Item = &'a ir::Block>,
 ) -> (FunctionIr, Vec<Vec<ir::ValueId>>) {
     let mut s = FunctionIr {
         name: surrogate_name(&f.name),
@@ -407,8 +400,8 @@ fn surrogate_of(
         bounds: f.bounds.clone(),
         external_captures: f.external_captures.clone(),
         blocks: vec![],
-        values: f.values.clone(),
-        locals: f.locals.clone(),
+        values: BTreeMap::new(),
+        locals: BTreeMap::new(),
         fip_call_slots: BTreeMap::new(),
         fip_join_slots: BTreeMap::new(),
         box_drops_before_inst: BTreeMap::new(),
@@ -416,18 +409,25 @@ fn surrogate_of(
         box_drops_before_term: BTreeMap::new(),
     };
     let mut reads = vec![];
-    for (k, b) in f.blocks.iter().enumerate() {
-        if !keep(k, b) {
-            continue;
+    let mut used = BTreeSet::new();
+    for b in blocks {
+        let mut watched = vec![];
+        used.extend(b.params.iter().copied());
+        for i in &b.instructions {
+            used.insert(i.dest);
+            used.extend(crate::ir_inline::operands(&i.op));
+            if let Op::Read { pass, root, .. } = &i.op
+                && let Some(ty) = f.locals.get(root)
+            {
+                // Saturation uses local membership for reads of any pass.
+                if !s.locals.contains_key(root) {
+                    s.locals.insert(root.clone(), ty.clone());
+                }
+                if *pass == Pass::Sink {
+                    watched.push(i.dest);
+                }
+            }
         }
-        let watched: Vec<ir::ValueId> = b
-            .instructions
-            .iter()
-            .filter(|i| {
-                matches!(&i.op, Op::Read { pass: Pass::Sink, root, .. } if f.locals.contains_key(root))
-            })
-            .map(|i| i.dest)
-            .collect();
         let mut kept = b.clone();
         kept.terminator = ir::Terminator::Jump {
             block: s.blocks.len(),
@@ -439,15 +439,10 @@ fn surrogate_of(
     // Only the kept blocks' values. The pass gives every function value an
     // opaque `Ref` node in each block's program; a value the block never
     // names is a node nothing points to, so dropping it changes no equality.
-    let mut used = BTreeSet::new();
-    for b in &s.blocks {
-        used.extend(b.params.iter().copied());
-        for i in &b.instructions {
-            used.insert(i.dest);
-            used.extend(crate::ir_inline::operands(&i.op));
-        }
-    }
-    s.values.retain(|v, _| used.contains(v));
+    s.values = used
+        .into_iter()
+        .filter_map(|v| f.values.get(&v).map(|ty| (v, ty.clone())))
+        .collect();
     (s, reads)
 }
 
@@ -560,7 +555,14 @@ fn content_hash(f: &FunctionIr) -> u128 {
 
 /// How many blocks of `f` pass [`block_can_improve`] (the candidates).
 pub fn candidate_blocks(f: &FunctionIr) -> usize {
-    f.blocks.iter().filter(|b| block_can_improve(f, b)).count()
+    candidate_block_indices(f).count()
+}
+
+fn candidate_block_indices(f: &FunctionIr) -> impl Iterator<Item = usize> + '_ {
+    f.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| block_can_improve(f, block).then_some(index))
 }
 
 /// The place an instruction gives `ir_opt::optimize`'s place table, the
@@ -695,7 +697,7 @@ pub fn profile_blocks(world: &World, program: &ir::Program) -> Result<Vec<BlockP
                 continue;
             }
             let screened = !block_can_improve(f, b);
-            let (s, reads) = surrogate_of(f, |j, _| j == k);
+            let (s, reads) = surrogate(f, std::iter::once(b));
             let values = s.values.len();
             let mut one = ir::Program {
                 functions: BTreeMap::from([(s.name.clone(), s)]),
