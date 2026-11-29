@@ -1,0 +1,200 @@
+// Harnesses supply replayable choices and interpret the scheduled commands.
+// Scheduling performs no network, storage, clock, or randomness effects.
+pub copy enum GrudgeTopology {
+    HealAll,
+    IsolateOne(u32),
+    Bisect,
+    Bridge(u32),
+    MajoritiesRing,
+}
+
+// A directional majority ring connects each node to itself and to the next
+// floor(nodes/2) nodes. It deliberately does not make links symmetric.
+pub fn link_allowed(topology: GrudgeTopology, nodes: u32, from: u32, to: u32) -> bool {
+    if from >= nodes || to >= nodes {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    match topology {
+        GrudgeTopology::HealAll => true,
+        GrudgeTopology::IsolateOne(node) => from != node && to != node,
+        GrudgeTopology::Bisect => (from < nodes / 2) == (to < nodes / 2),
+        GrudgeTopology::Bridge(node) => from == node
+            || to == node
+            || (from < nodes / 2) == (to < nodes / 2),
+        GrudgeTopology::MajoritiesRing => {
+            let distance = if to >= from {
+                wrapping_sub(to, from)
+            } else {
+                wrapping_sub(nodes, wrapping_sub(from, to))
+            };
+            distance <= nodes / 2
+        },
+    }
+}
+
+pub copy struct CrashChoice {
+    pub persisted_records: u32,
+    pub torn_bytes: u32,
+}
+
+pub copy struct FaultChoice {
+    pub node: u32,
+    pub clock_offset_ns: i64,
+    pub crash: CrashChoice,
+}
+
+pub copy struct NemesisPackage {
+    pub topology: GrudgeTopology,
+    pub interval_ns: u64,
+    pub max_clock_strobe_ns: u64,
+    pub max_torn_wal_bytes: u32,
+    pub heal_quiesce_ns: u64,
+}
+
+pub copy enum Fault {
+    Partition(GrudgeTopology),
+    ClockStrobe(u32, i64),
+    CrashEpoch(u32, CrashChoice),
+    HealAndRecover,
+    Quiesced,
+}
+
+pub copy struct ScheduledFault {
+    pub virtual_ns: u64,
+    pub fault: Fault,
+}
+
+pub copy enum PlanError {
+    InvalidNemesisConfig,
+    InvalidFaultChoice(u64),
+    FaultTimeOverflow,
+}
+
+pub fn schedule(
+    in config: NemesisPackage,
+    nodes: u32,
+    start_ns: u64,
+    in choices: Slice[FaultChoice]
+) -> Result[ChunkSeq[ScheduledFault], PlanError] {
+    if nodes == 0 || config.interval_ns == 0 || config.heal_quiesce_ns == 0 {
+        return Result::Err(PlanError::InvalidNemesisConfig);
+    }
+    match config.topology {
+        GrudgeTopology::IsolateOne(node) | GrudgeTopology::Bridge(node) => {
+            if node >= nodes {
+                return Result::Err(PlanError::InvalidNemesisConfig);
+            }
+        },
+        _ => {},
+    }
+    let mut faults = ChunkSeq::new[ScheduledFault]();
+    let mut time = start_ns;
+    let mut index: u64 = 0;
+    for choice in choices {
+        let skew = if choice.clock_offset_ns < 0 {
+            wrapping_sub(0, wrapping_u64(choice.clock_offset_ns))
+        } else {
+            wrapping_u64(choice.clock_offset_ns)
+        };
+        if choice.node >= nodes
+            || skew > config.max_clock_strobe_ns
+            || choice.crash.torn_bytes > config.max_torn_wal_bytes {
+            return Result::Err(PlanError::InvalidFaultChoice(index));
+        }
+        faults
+            .push(
+                ScheduledFault {
+                    virtual_ns: time,
+                    fault: Fault::Partition(config.topology)
+                }
+            );
+        faults
+            .push(
+                ScheduledFault {
+                    virtual_ns: time,
+                    fault: Fault::ClockStrobe(choice.node, choice.clock_offset_ns)
+                }
+            );
+        faults
+            .push(
+                ScheduledFault {
+                    virtual_ns: time,
+                    fault: Fault::CrashEpoch(choice.node, choice.crash)
+                }
+            );
+        time = match checked_add_u64(time, config.interval_ns) {
+            Option::Some(next) => next,
+            Option::None => {
+                return Result::Err(PlanError::FaultTimeOverflow);
+            },
+        };
+        index = wrapping_add(index, 1);
+    }
+    faults
+        .push(
+            ScheduledFault {
+                virtual_ns: time,
+                fault: Fault::HealAndRecover
+            }
+        );
+    match checked_add_u64(time, config.heal_quiesce_ns) {
+        Option::Some(next) => {
+            faults
+                .push(
+                    ScheduledFault {
+                        virtual_ns: next,
+                        fault: Fault::Quiesced
+                    }
+                );
+            Result::Ok(faults)
+        },
+        Option::None => Result::Err(PlanError::FaultTimeOverflow),
+    }
+}
+
+test {
+    fn test_majorities_ring_is_directional() -> bool {
+        link_allowed(GrudgeTopology::MajoritiesRing, 5, 4, 1)
+            && !link_allowed(GrudgeTopology::MajoritiesRing, 5, 1, 4)
+    }
+
+    fn test_fault_plan_ends_with_heal_and_quiescence() -> bool {
+        let config = NemesisPackage {
+            topology: GrudgeTopology::Bisect,
+            interval_ns: 3,
+            max_clock_strobe_ns: 5,
+            max_torn_wal_bytes: 6,
+            heal_quiesce_ns: 20,
+        };
+        let mut choices = ChunkSeq::new[FaultChoice]();
+        choices
+            .push(
+                FaultChoice {
+                    node: 1,
+                    clock_offset_ns: -5,
+                    crash: CrashChoice {
+                        persisted_records: 2,
+                        torn_bytes: 6
+                    },
+                }
+            );
+        match schedule(in config, 3, 10, in choices.as_slice()) {
+            Result::Ok(plan) => {
+                if plan.len() != 5 {
+                    return false;
+                }
+                match (plan.try_get(3), plan.try_get(4)) {
+                    (Option::Some(heal), Option::Some(end)) => heal.virtual_ns == 13
+                        && heal.fault == Fault::HealAndRecover
+                        && end.virtual_ns == 33
+                        && end.fault == Fault::Quiesced,
+                    _ => false,
+                }
+            },
+            Result::Err(_) => false,
+        }
+    }
+}

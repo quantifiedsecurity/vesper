@@ -122,8 +122,8 @@ const PROGRAMS: &[(&str, &str)] = &[
         "syntax_unicode.ves",
         "// ünïcödé ✓\nfn main() -> i64 {\n    let ✓ = 1;\n    0\n}\n",
     ),
-    // A line separator the diagnostic port refuses (the session renders
-    // the raw fallback).
+    // A line separator the diagnostic port refuses (the driver prints the
+    // raw fallback).
     ("syntax_vt.ves", "fn main( -> i64 {\x0b\n}\n"),
     // A sugar rule whose expansion does not parse.
     (
@@ -217,6 +217,12 @@ fn front_passes_match_the_default_compiler() {
         (
             "oversize_sugar.ves",
             "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\n// é\nfn main() -> i64 {\n    1 .+ 42\n}\n",
+        ),
+        // `macro` in a comment only: no Forge macro declaration, so the
+        // driver reports the expansion's E0003 itself.
+        (
+            "oversize_sugar_macro_comment.ves",
+            "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\n// macro\nfn main() -> i64 {\n    1 .+ 42\n}\n",
         ),
     ] {
         let path = scratch.join(name);
@@ -356,7 +362,7 @@ fn oversize(head: &str) -> String {
 
 /// `--emit cst` of a standalone source runs no session pass after the
 /// load (Load; the driver decides whether the input is a package itself,
-/// #1896); a package still runs Parse and EmitCst.
+/// #1896), nor does the report of a syntax error, in every swap set.
 #[test]
 fn emit_cst_runs_in_the_vesper_driver() {
     assert_eq!(
@@ -376,10 +382,19 @@ fn emit_cst_runs_in_the_vesper_driver() {
     assert_eq!(passes(&["check", "--json", bad]), 1);
     // Under `--include-tests` too, with test blocks parsed in the driver.
     assert_eq!(passes(&["check", "--include-tests", bad]), 1);
-    // A source over the byte budget: the driver prints its E0003 raw.
+    // A source over the byte budget: the driver prints its E0003 raw, and
+    // dumps its tree.
     let big = scratch.join("big.ves");
     std::fs::write(&big, oversize("fn main() -> i64 {\n    0\n}\n")).unwrap();
     assert_eq!(passes(&["check", big.to_str().unwrap()]), 1);
+    assert_eq!(passes(&["emit", "--emit", "cst", big.to_str().unwrap()]), 1);
+    // A line separator the diagnostics port refuses: the driver prints the
+    // raw fallback with the renderer's reason (#1893).
+    let vt = scratch.join("vt.ves");
+    std::fs::write(&vt, "fn main( -> i64 {\x0b\n}\n").unwrap();
+    let vt = vt.to_str().unwrap();
+    assert_eq!(passes(&["check", vt]), 1);
+    assert_eq!(passes(&["emit", "--emit", "cst", vt]), 1);
     // The sugar expansion's own error is reported by the driver too.
     let sugared = scratch.join("sugared.ves");
     std::fs::write(
@@ -402,13 +417,14 @@ fn emit_cst_runs_in_the_vesper_driver() {
         passes(&["check", expands.to_str().unwrap()]),
         passes(&["check", plain.to_str().unwrap()])
     );
-    let _ = std::fs::remove_dir_all(&scratch);
-    // The driver's parse is the parse swap's: with no swaps, the session
-    // parses and dumps.
+    // With no swaps too: the driver's parse and report are the driver's,
+    // not the parse swap's.
     assert_eq!(
         passes_with(&["emit", "--emit", "cst", "examples/counter.ves"], "none"),
-        3
+        1
     );
+    assert_eq!(passes_with(&["check", bad], "none"), 1);
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// A failing stdout fails `--emit cst` with the write error, as in `cli()`.

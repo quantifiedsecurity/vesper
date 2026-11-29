@@ -1,0 +1,118 @@
+pub const ERR_TIMEOUT: u16 = 0;
+pub const ERR_NODE_NOT_FOUND: u16 = 1;
+pub const ERR_NOT_SUPPORTED: u16 = 10;
+pub const ERR_TEMPORARILY_UNAVAILABLE: u16 = 11;
+pub const ERR_CRASH_UNCERTAIN: u16 = 13;
+pub const ERR_DEFINITE_ABORT: u16 = 14;
+pub const ERR_PRECONDITION_FAILED: u16 = 22;
+pub const ERR_TXN_CONFLICT: u16 = 30;
+
+wire struct TempestOpWireRecord {
+    op_index: u64le,
+    virtual_time_ns: u64le,
+    logical_process: u32le,
+    op_kind_tag: u8,
+    event_phase_tag: u8,
+    error_code: u16le,
+    target_key_hash: u64le,
+    payload_digest: u64le,
+}
+
+pub copy enum OutcomeKind {
+    DefiniteFail(u16),
+    IndeterminateInfo(u16),
+}
+
+pub trait OutcomeClass {
+    fn classify_error(in self) -> OutcomeKind;
+}
+
+// Maelstrom custom and unknown codes are conservatively indeterminate.
+pub fn classify_maelstrom(code: u16) -> OutcomeKind {
+    match code {
+        ERR_NODE_NOT_FOUND | ERR_NOT_SUPPORTED | ERR_TEMPORARILY_UNAVAILABLE | ERR_DEFINITE_ABORT | ERR_PRECONDITION_FAILED | ERR_TXN_CONFLICT => OutcomeKind::DefiniteFail(
+            code
+        ),
+        _ => OutcomeKind::IndeterminateInfo(code),
+    }
+}
+
+pub const RECORD_BYTES: u64 = 40;
+
+pub copy enum EventPhase {
+    Invoke,
+    Succeeded,
+    Failed,
+    Indeterminate
+}
+
+pub copy struct HistoryEvent {
+    pub op_index: u64,
+    pub virtual_time_ns: u64,
+    pub logical_process: u32,
+    pub op_kind_tag: u8,
+    pub phase: EventPhase,
+    pub error_code: u16,
+    pub target_key_hash: u64,
+    pub payload_digest: u64,
+}
+
+// Encode the checked wire layout explicitly, independent of host byte order.
+pub fn encode(in event: HistoryEvent) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(RECORD_BYTES, 0);
+    let phase: u8 = match event.phase {
+        EventPhase::Invoke => 0,
+        EventPhase::Succeeded => 1,
+        EventPhase::Failed => 2,
+        EventPhase::Indeterminate => 3,
+    };
+    bytes.try_write_u64_le(0, event.op_index);
+    bytes.try_write_u64_le(8, event.virtual_time_ns);
+    bytes.try_write_u32_le(16, event.logical_process);
+    bytes.try_set(20, event.op_kind_tag);
+    bytes.try_set(21, phase);
+    bytes.try_write_u16_le(22, event.error_code);
+    bytes.try_write_u64_le(24, event.target_key_hash);
+    bytes.try_write_u64_le(32, event.payload_digest);
+    bytes
+}
+
+test {
+    // @case timeout(0, false)
+    // @case uncertain_crash(13, false)
+    // @case definite_abort(14, true)
+    // @case unknown(991, false)
+    fn test_outcome_classification(code: u16, definite: bool) -> bool {
+        match classify_maelstrom(code) {
+            OutcomeKind::DefiniteFail(c) => definite && c == code,
+            OutcomeKind::IndeterminateInfo(c) => !definite && c == code,
+        }
+    }
+
+    fn test_wire_encoding() -> bool {
+        let event = HistoryEvent {
+            op_index: 258,
+            virtual_time_ns: 513,
+            logical_process: 16909060,
+            op_kind_tag: 9,
+            phase: EventPhase::Indeterminate,
+            error_code: 259,
+            target_key_hash: 23,
+            payload_digest: 65536,
+        };
+        let bytes = encode(in event);
+        bytes.len() == RECORD_BYTES
+            && bytes.try_get(0) == Option::Some(2)
+            && bytes.try_get(1) == Option::Some(1)
+            && bytes.try_read_u64_le(8) == Option::Some(513)
+            && bytes.try_get(16) == Option::Some(4)
+            && bytes.try_get(19) == Option::Some(1)
+            && bytes.try_get(20) == Option::Some(9)
+            && bytes.try_get(21) == Option::Some(3)
+            && bytes.try_get(22) == Option::Some(3)
+            && bytes.try_get(23) == Option::Some(1)
+            && bytes.try_read_u64_le(24) == Option::Some(23)
+            && bytes.try_read_u64_le(32) == Option::Some(65536)
+    }
+}

@@ -1,0 +1,338 @@
+// Freeing Stage 2's heap past each graph of a program (#2837).
+//
+// Stage 2's heap frees nothing on its own, and `graph_of`, the plans and
+// the drop analyses allocate afresh for every graph, so a pass over a
+// large program (lint, the loom ports, the hybrid modules) ran out of its
+// 4 GiB. Each pass now marks the heap before a graph and resets it after
+// when the graph left nothing behind but rows in room reserved before the
+// mark: the tables it fills (`Kept`) have that room, and the tables it only
+// uses for a while (the environment's layouts, the symbol bits) have room
+// to grow and shrink again. A graph that interned a name or type, or grew
+// a cache, keeps its heap.
+//
+// Stage 2 also copies a record on every write to one of its fields, so
+// after a graph the records of the pass's state (the environment, the
+// symbol bits, the context, the outputs) lie past the mark even when no
+// table grew. Before a reset they are moved into a hole reserved with the
+// room (`respine`), whose halves alternate so that a move never
+// overwrites the records it reads.
+//
+// A table whose rows are structs holds pointers to their records, so the
+// rows a graph adds to the program (and the function row it sets) are
+// rebuilt in a kept block first (`rehome_rows`). And a heap intrinsic is
+// never a function's tail expression here: Stage 2 answers 0 for one.
+
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::util::{add, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/place-ir::{Program, RecordRows};
+use super::{EnumWords, Env, Shapes, Syms};
+
+// The rows reserved ahead in each table; once half is used, as much again.
+pub const ROOM_ROWS: u64 = 65536;
+pub const HALF: u64 = 2;
+
+impl Env {
+    pub fn rows(in self) -> u64 {
+        let caches = add(add(self.lcache.len(), self.fns.len()), self.views.len());
+        let free = add(add(self.free_a.len(), self.free_n.len()), self.free.len());
+        let closures = add(add(self.cl_a.len(), self.cl_n.len()), self.cl_lent.len());
+        let used = add(add(self.cua.len(), self.cun.len()), self.cu.len());
+        let facts = add(add(self.digits.len(), self.wide.len()), self.ret.len());
+        let calls = add(self.ca.len(), self.cflag.len());
+        let tables = add(add(caches, free), add(closures, used));
+        add(add(tables, facts), add(calls, self.ls.rows()))
+    }
+
+    fn reserve_rows(inout self, rows: u64) {
+        self.ls.reserve_rows(rows);
+    }
+
+    fn respine(inout self) {
+        let mut cache: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        swap(inout cache, inout self.lcache);
+        swap(inout cache, inout self.lcache);
+        self.ls.respine();
+    }
+}
+
+impl Syms {
+    pub fn rows(in self) -> u64 {
+        add(add(self.local.len(), self.flags.len()), self.touched.len())
+    }
+
+    // The most entries `touched` held since the room was reserved: it
+    // grows within a graph and is cleared again, so its length alone hides
+    // a buffer that outgrew the room.
+    pub fn peak(in self) -> u64 {
+        let n = self.touched.len();
+        if n > self.high { n } else { self.high }
+    }
+
+    fn reserve_rows(inout self, rows: u64) {
+        self.touched.reserve(rows);
+        self.high = self.touched.len();
+    }
+
+    fn respine(inout self) {
+        let mut touched: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        swap(inout touched, inout self.touched);
+        swap(inout touched, inout self.touched);
+    }
+}
+
+impl Shapes {
+    pub fn rows(in self) -> u64 {
+        let words = add(add(self.cache.len(), self.wa.len()), add(self.wn.len(), self.wt.len()));
+        let variants = add(add(self.va.len(), self.vn.len()), self.vname.len());
+        let fields = add(add(self.fa.len(), self.fnum.len()), self.fname.len());
+        add(add(words, variants), add(fields, add(self.fword.len(), self.foff.len())))
+    }
+
+    // A shape that turns out not to be one is truncated away again, so
+    // every table needs room to grow and shrink within a graph.
+    pub fn reserve_rows(inout self, rows: u64) {
+        self.cache.reserve(rows);
+        self.wa.reserve(rows);
+        self.wn.reserve(rows);
+        self.wt.reserve(rows);
+        self.va.reserve(rows);
+        self.vn.reserve(rows);
+        self.vname.reserve(rows);
+        self.fa.reserve(rows);
+        self.fnum.reserve(rows);
+        self.fname.reserve(rows);
+        self.fword.reserve(rows);
+        self.foff.reserve(rows);
+    }
+
+    pub fn respine(inout self) {
+        let mut cache: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        swap(inout cache, inout self.cache);
+        swap(inout cache, inout self.cache);
+    }
+}
+
+impl EnumWords {
+    pub fn rows(in self) -> u64 {
+        let values = add(add(self.base.len(), self.nv.len()), self.start.len());
+        let words = add(add(self.count.len(), self.words.len()), self.ret.len());
+        let temps = add(add(self.tbase.len(), self.tcount.len()), self.tb.len());
+        add(add(values, words), add(temps, add(self.ti.len(), self.tv.len())))
+    }
+
+    pub fn reserve_rows(inout self, rows: u64) {
+        self.base.reserve(rows);
+        self.nv.reserve(rows);
+        self.start.reserve(rows);
+        self.count.reserve(rows);
+        self.words.reserve(rows);
+        self.ret.reserve(rows);
+        self.tbase.reserve(rows);
+        self.tcount.reserve(rows);
+        self.tb.reserve(rows);
+        self.ti.reserve(rows);
+        self.tv.reserve(rows);
+    }
+
+    pub fn respine(inout self) {
+        let mut base: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        swap(inout base, inout self.base);
+        swap(inout base, inout self.base);
+    }
+}
+
+// What a graph must leave as it found it for its heap to be scratch.
+pub copy struct Before {
+    mark: u64,
+    names: u64,
+    types: u64,
+    env: u64,
+    syms: u64,
+    shapes: u64,
+}
+
+// The kept memory the rows a graph adds to the program are rebuilt in
+// (`Program::rehome`), a block at a time, and the bytes reckoned for each
+// row (its record, the match's option and the call's cell, with slack).
+const ARENA_BYTES: u64 = 8388608;
+const ARENA_ROW_BYTES: u64 = 512;
+// A new block is reserved once less than this is left.
+const ARENA_LOW: u64 = 1048576;
+
+// Each half of the hole the records are moved to; they take a few hundred
+// bytes.
+const HOLE_HALF_BYTES: u64 = 65536;
+const HOLE_HALVES: u64 = 2;
+
+// The room of the tables a pass fills: `at` is their rows when it was last
+// reserved, `env_at` the environment's and `shapes_at` the shapes'; and the hole, which ends at
+// `hole_end`, with the half the next move goes to.
+pub struct Room {
+    freeing: bool,
+    at: u64,
+    env_at: u64,
+    shapes_at: u64,
+    layouts_at: u64,
+    touched_at: u64,
+    hole: ChunkSeq[u8],
+    hole_end: u64,
+    half: u64,
+    arena: ChunkSeq[u8],
+    arena_at: u64,
+    arena_end: u64,
+}
+
+// Reserves the room of a pass whose filled tables now hold `kept` rows.
+pub fn room_new(inout e: Env, inout syms: Syms, kept: u64) -> Room {
+    e.reserve_rows(ROOM_ROWS);
+    syms.reserve_rows(ROOM_ROWS);
+    let freeing = stage2_heap_mark() != 0;
+    let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let hole_end = if freeing {
+        hole.reserve(wrapping_mul(HOLE_HALF_BYTES, HOLE_HALVES));
+        let end = stage2_heap_mark();
+        end
+    } else {
+        0
+    };
+    let mut room = Room {
+        freeing,
+        at: kept,
+        env_at: e.rows(),
+        shapes_at: 0,
+        layouts_at: e.ls.rows(),
+        touched_at: syms.touched.len(),
+        hole,
+        hole_end,
+        half: 0,
+        arena: ChunkSeq::new[u8](),
+        arena_at: 0,
+        arena_end: 0,
+    };
+    keep_arena(inout room);
+    room
+}
+
+// Reserves a new block of kept memory for rebuilt rows once little is left.
+pub fn keep_arena(inout room: Room) {
+    if !room.freeing || wrapping_sub(room.arena_end, room.arena_at) >= ARENA_LOW {
+        return;
+    }
+    let mut arena: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    arena.reserve(ARENA_BYTES);
+    let end = stage2_heap_mark();
+    room.arena = arena;
+    room.arena_end = end;
+    room.arena_at = wrapping_sub(end, ARENA_BYTES);
+}
+
+// Whether `rows` rebuilt rows fit in what is left of the kept block.
+pub fn arena_fits(in room: Room, rows: u64) -> bool {
+    rows <= wrapping_sub(room.arena_end, room.arena_at) / ARENA_ROW_BYTES
+}
+
+// Rebuilds the program's rows added since `since` (and function `fi`'s) in
+// the kept block. Called between `enter` and `leave`, so that `room` is
+// written in the hole.
+pub fn rehome_rows(inout room: Room, inout p: Program, since: RecordRows, fi: u64) {
+    let hole = stage2_heap_swap(room.arena_at);
+    p.rehome(since, fi);
+    room.arena_at = stage2_heap_swap(hole);
+}
+
+pub fn before_graph(in c: Ctx, in e: Env, in syms: Syms, shapes: u64) -> Before {
+    Before {
+        mark: stage2_heap_mark(),
+        names: c.names.len(),
+        types: c.types.size(),
+        env: e.rows(),
+        syms: syms.rows(),
+        shapes,
+    }
+}
+
+// Whether the graph since `b` left nothing behind outside the room, so
+// that its heap may be freed once the records are moved.
+pub fn scratch(
+    in room: Room,
+    b: Before,
+    in c: Ctx,
+    in e: Env,
+    in syms: Syms,
+    shapes: u64,
+    kept: u64
+) -> bool {
+    room.freeing
+        && c.names.len() == b.names
+        && c.types.size() == b.types
+        && e.rows() == b.env
+        && syms.rows() == b.syms
+        && shapes == b.shapes
+        && e.ls.peak() <= add(room.layouts_at, ROOM_ROWS)
+        && syms.peak() <= add(room.touched_at, ROOM_ROWS)
+        && kept <= add(room.at, ROOM_ROWS)
+}
+
+// Swaps the heap into the hole's next half; `leave` swaps it back.
+pub fn enter(in room: Room) -> u64 {
+    let back = wrapping_mul(wrapping_sub(HOLE_HALVES, room.half), HOLE_HALF_BYTES);
+    // Bound first: Stage 2 answers 0 for a heap intrinsic in tail position.
+    let outside = stage2_heap_swap(wrapping_sub(room.hole_end, back));
+    outside
+}
+
+// Swaps the heap back from the hole and frees the graph's heap past `mark`
+// (no more frees if the moves overran the half). `room` is written while
+// the heap is still in the hole, since a write copies its record.
+pub fn leave(inout room: Room, outside: u64, mark: u64) {
+    let back = wrapping_mul(wrapping_sub(HOLE_HALVES, room.half), HOLE_HALF_BYTES);
+    let half_end = add(wrapping_sub(room.hole_end, back), HOLE_HALF_BYTES);
+    room.half = wrapping_sub(1, room.half);
+    let moved = stage2_heap_swap(outside);
+    stage2_heap_reset(mark);
+    if moved > half_end {
+        room.freeing = false;
+    }
+}
+
+fn respine_ctx(inout c: Ctx) {
+    let mut tmap: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    swap(inout tmap, inout c.tmap);
+    swap(inout tmap, inout c.tmap);
+    c.names.respine();
+    c.types.respine();
+}
+
+// Moves the records every pass writes (the context, the environment and
+// the symbol bits) to where the heap is now. The caller moves its own
+// outputs too, between `enter` and `leave`, and does all of it in the
+// function that owns the records: an `inout` argument's cell is allocated
+// at the call, so a reset inside a callee would free the cells its
+// caller writes back from.
+pub fn respine_pass(inout c: Ctx, inout e: Env, inout syms: Syms) {
+    respine_ctx(inout c);
+    e.respine();
+    syms.respine();
+}
+
+// Reserves the environment's and the symbol bits' room again once half
+// is used, and says
+// whether the filled tables' room needs the same.
+pub fn keep_room(inout room: Room, inout e: Env, inout syms: Syms, kept: u64) -> bool {
+    if syms.peak() > add(room.touched_at, ROOM_ROWS / HALF) {
+        syms.reserve_rows(ROOM_ROWS);
+        room.touched_at = syms.touched.len();
+    }
+    if e.rows() > add(room.env_at, ROOM_ROWS / HALF)
+        || e.ls.peak() > add(room.layouts_at, ROOM_ROWS / HALF)
+    {
+        e.reserve_rows(ROOM_ROWS);
+        room.env_at = e.rows();
+        room.layouts_at = e.ls.rows();
+    }
+    if kept > add(room.at, ROOM_ROWS / HALF) {
+        room.at = kept;
+        return true;
+    }
+    false
+}

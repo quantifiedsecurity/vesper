@@ -2,18 +2,16 @@
 // for a standalone source the driver parses with the front end v2 and
 // `@vesper/ast`, prints `--emit cst`, and hands the Rust session the AST as
 // the hybrid's `parse_words` stream (modules/parse) for the passes that
-// still run there. Inputs these do not cover go to the session's own
-// `Parse` and `EmitCst` passes (crates/vesper-hybrid/src/driver.rs): a
-// package, `--include-tests` (the test-block parse), a source over the
-// byte budget, and a parse with diagnostics in a source with sugar (the
-// session expands it). The syntax errors of a source with none are
-// reported here too (`parse_front`).
+// still run there, and reports every syntax error itself (`parse_front`),
+// raw when the diagnostics port refuses the source. A package's load
+// parses it; only a source whose sugar expansion declares Forge `macro`s
+// goes to the session's `Parse` (crates/vesper-hybrid/src/driver.rs).
 use @vesper/hybrid-parse::{parse_words, parse_words_tests};
 use @vesper/ast::lower::{lower_source};
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{
-    lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
+    lex, lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
 };
 use @vesper/front::parse::{hard_depth};
 use @vesper/front::source_macro::{macro_limits_default, parse_macro_surface_tokens};
@@ -21,7 +19,7 @@ use @vesper-std/fmt::{fmt, write_str, write_u64};
 use @vesper-std/toml::debug::{put_debug_str};
 use @vesper/sugar::driver::{expand_words, imports_none};
 use @vesper/driver::{remap_diagnostics_stream};
-use @vesper/diagnostics::{prepare_check, terminal, Caps, Failure, Sizes, Totals};
+use @vesper/diagnostics::{prepare_check, terminal, Caps, Failure, Res, Sizes, Totals};
 
 fn word_at(in w: ChunkSeq[u64], i: u64) -> u64 {
     match w.try_get(i) {
@@ -100,7 +98,7 @@ fn put_token_text(inout out: ChunkSeq[u8], in src: Slice[u8], start: u64, end: u
     put_debug_str(inout out, in t.as_slice(), 0, t.len());
 }
 
-// `--emit cst` for a standalone source (driver/front.rs `EmitCst`): the
+// `--emit cst` for a standalone source (`cli()` of src/main.rs): the
 // core parse's tree when it has no diagnostics; else the surface parse's
 // (`parse_surface_with_limits(source, ParseLimits::default())`) when that
 // lexes and has none; else the core parse's diagnostics, reported as
@@ -113,37 +111,37 @@ pub struct CstOut {
     text: ChunkSeq[u8]
 }
 
-// `None` when the session's pass must run instead: a source over the byte
-// budget, or diagnostics the `@vesper/diagnostics` port refuses to render.
-pub fn cst_text(in source: Slice[u8], in file: Slice[u8], json: bool) -> Option[CstOut] {
-    if source.len() > max_source_bytes() {
-        return Option::None;
-    }
+// A source over the byte budget lexes to its bounded prefix token and
+// E0003, which `report_of` prints raw. The input's load
+// (`read_to_string`) already refused a source that is not UTF-8.
+pub fn cst_text(in source: Slice[u8], in file: Slice[u8], json: bool) -> CstOut {
     let text = match String::from_utf8(in source) {
         Option::Some(t) => t,
-        Option::None => return Option::None,
+        Option::None => return CstOut { report: ChunkSeq::new[u8](), text: ChunkSeq::new[u8]() },
     };
+    if source.len() > max_source_bytes() {
+        let words = parse_words(in text);
+        let fields = syntax_fields(in words);
+        return CstOut {
+            report: report_of(in text, in file, in fields, json),
+            text: oversize_tree(in source)
+        };
+    }
     let l = lower_source(in text);
     if l.p.d.code.len() == 0 {
-        return Option::Some(CstOut {
+        return CstOut {
             report: ChunkSeq::new[u8](),
             text: tree_text(in l.p.ev, in l.p.t, in source)
-        });
+        };
     }
     match surface_tree(in source) {
-        Option::Some(tree) => return Option::Some(CstOut {
-            report: ChunkSeq::new[u8](),
-            text: tree
-        }),
+        Option::Some(tree) => return CstOut { report: ChunkSeq::new[u8](), text: tree },
         Option::None => (),
     }
     let words = parse_words(in text);
     let fields = syntax_fields(in words);
-    let report = match report_of(in text, in file, in fields, json) {
-        Option::Some(r) => r,
-        Option::None => return Option::None,
-    };
-    Option::Some(CstOut { report: report, text: tree_text(in l.p.ev, in l.p.t, in source) })
+    let report = report_of(in text, in file, in fields, json);
+    CstOut { report: report, text: tree_text(in l.p.ev, in l.p.t, in source) }
 }
 
 // `ParseLimits::default()`'s expression macro limits
@@ -240,14 +238,41 @@ fn tree_text(in ev: ChunkSeq[u32], in t: Tokens, in source: Slice[u8]) -> ChunkS
     out
 }
 
+// The core parse's tree of a source over the byte budget (`lexer::lex`):
+// the source file node over one error token, the longest UTF-8 prefix
+// within the budget.
+fn oversize_tree(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut retained = max_source_bytes();
+    loop {
+        let b = byte_at(in source, retained);
+        if retained == 0 || b & UTF8_CONT_MASK != UTF8_CONT_TAG {
+            break;
+        }
+        retained = wrapping_sub(retained, 1);
+    }
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_head(inout out, SOURCE_FILE_KIND, 0, retained);
+    out.push(NEWLINE);
+    if retained != 0 {
+        indent(inout out, 1);
+        put_head(inout out, ERROR_TOKEN_KIND, 0, retained);
+        put_token_text(inout out, in source, 0, retained);
+        out.push(NEWLINE);
+    }
+    out.push(NEWLINE);
+    out
+}
+
+// `SyntaxKind`'s numbers of the source file node and the error token.
+const SOURCE_FILE_KIND: u64 = 200;
+const ERROR_TOKEN_KIND: u64 = 69;
+
 // The driver's own parse of a standalone source (`parse_front`).
 pub enum FrontParse {
     // No diagnostics: the `parse_words` stream, for the session's `Parse`
     // (`hd_parsed`).
     ParsedClean(ChunkSeq[u64]),
-    // Syntax errors in a source with no sugar to expand: their count and
-    // the report `ReportSyntax` would leave in the session's text, for
-    // `emit_report`.
+    // Syntax errors: their count and the report, for `emit_report`.
     SyntaxErrors(u64, ChunkSeq[u8]),
     // No diagnostics in the parse of the source's sugar expansion: that
     // `parse_words` stream and the expansion (`expand_words`), for the
@@ -256,17 +281,15 @@ pub enum FrontParse {
     // The sugar expansion's diagnostic: its report, for `emit_report`, and
     // the `Parse` pass's error message (`<code>: <message>`).
     ExpansionError(ChunkSeq[u8], ChunkSeq[u8]),
-    // The session's `Parse` runs instead.
+    // The session's `Parse` runs instead: Forge `macro`s.
     ParseDeclined
 }
 
 // `parse_compiler_input(source, false)` of src/forge_frontend/sugar.rs
-// for a standalone source, with `ReportSyntax`'s report when the parse has
-// diagnostics (crates/vesper-hybrid/src/driver/front.rs) and the `Parse`
-// pass's when the sugar expansion fails. The session keeps what the
-// driver does not cover: an expansion that declares `macro`s and does not
-// parse (Forge), and a report the `@vesper/diagnostics` port refuses (the
-// session's renderer prints the raw diagnostics with its own reason).
+// for a standalone source, with `compiler_diagnostics()`' report when the
+// parse has diagnostics and `diagnostics()`' when the sugar expansion
+// fails (src/main.rs). The session keeps what the driver does not cover:
+// an expansion that declares `macro`s and does not parse (Forge).
 pub fn parse_front(
     in source: ChunkSeq[u8],
     in file: Slice[u8],
@@ -292,10 +315,7 @@ pub fn parse_front(
     let outcome = word_at(in expanded, 0);
     if outcome == SUGAR_NONE {
         let fields = syntax_fields(in words);
-        return match report_of(in text, in file, in fields, json) {
-            Option::Some(report) => FrontParse::SyntaxErrors(count, report),
-            Option::None => FrontParse::ParseDeclined,
-        };
+        return FrontParse::SyntaxErrors(count, report_of(in text, in file, in fields, json));
     }
     if outcome == SUGAR_EXPANDED {
         return parse_expansion(in text, in file, expanded, json, include_tests);
@@ -305,17 +325,13 @@ pub fn parse_front(
     }
     let fields = expansion_fields(in expanded);
     let message = expansion_message(in expanded);
-    match report_of(in text, in file, in fields, json) {
-        Option::Some(report) => FrontParse::ExpansionError(report, message),
-        Option::None => FrontParse::ParseDeclined,
-    }
+    FrontParse::ExpansionError(report_of(in text, in file, in fields, json), message)
 }
 
 // `parse_resolved` of src/forge_frontend/sugar.rs over the expansion of
 // `text`: the parse of the expanded text, reported under the expansion's
 // source map when it has diagnostics. An expanded text that declares
-// `macro`s goes to Forge in the session instead (`has_macro_declaration`
-// is the lexer's check; any `macro` bytes decline here).
+// `macro`s goes to Forge in the session instead (`declares_macro`).
 fn parse_expansion(
     in text: Str,
     in file: Slice[u8],
@@ -335,7 +351,7 @@ fn parse_expansion(
     if count == 0 {
         return FrontParse::ParsedSugar(words, expanded);
     }
-    if has_bytes(in source.as_slice(), in MACRO_KEYWORD.as_bytes()) {
+    if declares_macro(in source.as_slice()) {
         return FrontParse::ParseDeclined;
     }
     let map = expansion_map(in expanded);
@@ -352,13 +368,34 @@ fn parse_expansion(
     }
     // `original_diagnostic` of each, rendered over the source as read.
     let mapped = remap_diagnostics_stream(in map.as_slice(), in fields.as_slice());
-    match report_of(in text, in file, in mapped, false) {
-        Option::Some(report) => FrontParse::SyntaxErrors(count, report),
-        Option::None => FrontParse::ParseDeclined,
-    }
+    FrontParse::SyntaxErrors(count, report_of(in text, in file, in mapped, false))
 }
 
 const MACRO_KEYWORD: Str = "macro";
+// `TokenKind::Lower`, a lower-case identifier.
+const LOWER_TOKEN_KIND: u64 = 4;
+
+// `has_macro_declaration` of src/forge_frontend/sugar.rs: the core lexer
+// gives a lower-case identifier token `macro`.
+fn declares_macro(in source: Slice[u8]) -> bool {
+    if !has_bytes(in source, in MACRO_KEYWORD.as_bytes()) {
+        return false;
+    }
+    let mut d = diags_new();
+    let t = lex(in source, inout d);
+    for i in 0..t.kind.len() {
+        if u8_at(in t.kind, i) == LOWER_TOKEN_KIND {
+            let start = u32_at(in t.start, i);
+            let end = token_end(in t, i);
+            if wrapping_sub(end, start) == MACRO_KEYWORD.len()
+                && has_bytes(in source[start..end], in MACRO_KEYWORD.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 // Whether `needle` occurs in `hay`.
 fn has_bytes(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
@@ -444,30 +481,48 @@ pub fn report_of(
     in file: Slice[u8],
     in fields: ChunkSeq[u8],
     json: bool
-) -> Option[ChunkSeq[u8]] {
+) -> ChunkSeq[u8] {
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if json {
         report.push(DIAG_JSON_SINGLE);
         // No sugar map segments.
         put_u64_le(inout report, 0);
         report.extend(in fields.as_slice());
-        return Option::Some(report);
+        return report;
     }
     // `diagnostics()` of src/main.rs prints a source over the display
     // profile raw.
     if text.len() > HARD_SOURCE_BYTES {
         let raw = raw_report(in fields.as_slice());
-        return Option::Some(text_stream(in raw));
+        return text_stream(in raw);
     }
+    // The input path is an argument, which the Rust CLI reads as UTF-8;
+    // any other name is the renderer's name refusal.
     let name = match String::from_utf8(in file) {
         Option::Some(n) => n,
-        Option::None => return Option::None,
+        Option::None => return raw_stream(in refusal_reason(Failure::Name), in fields),
     };
-    let rendered = match terminal_report(in text, in name, in fields.as_slice()) {
-        Option::Some(r) => r,
-        Option::None => return Option::None,
-    };
-    Option::Some(text_stream(in rendered))
+    let (rendered, out) = terminal_report(in text, in name, in fields.as_slice());
+    if rendered {
+        text_stream(in out)
+    } else {
+        raw_stream(in out, in fields)
+    }
+}
+
+// A `DIAG_TEXT_STREAM` report of one raw chunk: the renderer's refusal
+// `reason` and the diagnostics' `fields`, which `emit_report` prints as
+// `diagnostics()`' raw fallback (`format_raw_diagnostics`).
+fn raw_stream(in reason: ChunkSeq[u8], in fields: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    report.push(DIAG_TEXT_STREAM);
+    put_u64_le(inout report, 1);
+    report.push(DIAG_CHUNK_RAW);
+    put_u64_le(inout report, reason.len());
+    report.extend(in reason.as_slice());
+    put_u64_le(inout report, fields.len());
+    report.extend(in fields.as_slice());
+    report
 }
 
 // A `DIAG_TEXT_STREAM` report of one chunk: `text` as stderr prints it.
@@ -566,6 +621,7 @@ const SUGAR_ERROR: u64 = 2;
 const DIAG_JSON_SINGLE: u8 = 0;
 const DIAG_TEXT_STREAM: u8 = 2;
 const DIAG_CHUNK_LITERAL: u8 = 0;
+const DIAG_CHUNK_RAW: u8 = 1;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
@@ -790,13 +846,92 @@ fn totals_refused(f: Failure) -> Option[Totals] {
     Option::None
 }
 
-fn rendered_ok(sink text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
-    Option::Some(text)
+// No reason: `prepare_check` passed.
+fn prepared_ok() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
 }
 
-fn rendered_refused(f: Failure) -> Option[ChunkSeq[u8]] {
-    Option::None
+// The rendered report, or the refusal's reason (`refusal_reason`).
+fn rendered_ok(sink text: ChunkSeq[u8]) -> (bool, ChunkSeq[u8]) {
+    (true, text)
 }
+
+fn rendered_refused(f: Failure) -> (bool, ChunkSeq[u8]) {
+    (false, refusal_reason(f))
+}
+
+// `error.to_string()` of the Rust renderer's refusal in `diagnostics()`
+// (src/main.rs): `LineIndex::new`'s line budget is the span error's
+// `Debug`; every other refusal is `vesper_diagnostics::Error`'s `Display`,
+// `diagnostic rendering` and the error's `Debug` (src/port.rs maps the
+// port's `Failure` to that error), but for a line separator the shared
+// profile does not support.
+fn refusal_reason(f: Failure) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match f {
+        Failure::UnsupportedLineEnding => {
+            out.extend(in LINE_ENDING_REASON.as_bytes());
+            return out;
+        },
+        Failure::Budget(r) => {
+            match r {
+                Res::Lines => {
+                    out.extend(in LINE_BUDGET_REASON.as_bytes());
+                    return out;
+                },
+                _ => (),
+            }
+            out.extend(in RENDERING_PREFIX.as_bytes());
+            out.extend(in "Span(Budget(".as_bytes());
+            out.extend(in resource_name(r).as_bytes());
+            out.extend(in "))".as_bytes());
+            return out;
+        },
+        _ => (),
+    }
+    out.extend(in RENDERING_PREFIX.as_bytes());
+    out.extend(in error_name(f).as_bytes());
+    out
+}
+
+// `vesper_diagnostics::Error`'s `Debug` of the port's other refusals
+// (src/port.rs `error`).
+fn error_name(f: Failure) -> Str {
+    match f {
+        Failure::SpanLimits => "Span(InvalidLimits)",
+        Failure::ReversedRange => "Span(ReversedRange)",
+        Failure::ByteOutOfBounds => "Span(ByteOutOfBounds)",
+        Failure::Utf8Boundary => "Span(Utf8Boundary)",
+        Failure::LineEndingInterior => "Span(LineEndingInterior)",
+        Failure::InvalidDiagnostic => "Span(InvalidDiagnostic)",
+        Failure::InvalidLimits => "InvalidLimits",
+        Failure::Name => "Name",
+        Failure::Output => "Output",
+        // `refusal_reason` names these.
+        Failure::Budget(_) => "Span(Budget)",
+        Failure::UnsupportedLineEnding => "UnsupportedLineEnding",
+    }
+}
+
+// `vesper_span::Resource`'s `Debug`.
+fn resource_name(r: Res) -> Str {
+    match r {
+        Res::Source => "Source",
+        Res::Lines => "Lines",
+        Res::Metadata => "Metadata",
+        Res::Work => "Work",
+        Res::Edits => "Edits",
+        Res::Output => "Output",
+        Res::Diagnostics => "Diagnostics",
+        Res::Labels => "Labels",
+        Res::Fixes => "Fixes",
+        Res::Text => "Text",
+    }
+}
+
+const LINE_BUDGET_REASON: Str = "Budget(Lines)";
+const LINE_ENDING_REASON: Str = "terminal source contains a line separator unsupported by the shared line profile";
+const RENDERING_PREFIX: Str = "diagnostic rendering ";
 
 copy struct Reader {
     pos: u64
@@ -827,12 +962,12 @@ fn read_text(in b: Slice[u8], inout r: Reader) -> FieldText {
 }
 
 // `vesper_diagnostics::prepare(..).terminal(file)` of `cli()`'s renderer
-// over `fields`, through the port's `prepare_check` and `terminal`; `None`
-// when the port refuses (the session renders instead, with the raw
-// fallback's reason). `prepare_check` passing implies every check of
+// over `fields`, through the port's `prepare_check` and `terminal`: true
+// and the report, or false and the reason of the port's refusal, for the
+// raw fallback. `prepare_check` passing implies every check of
 // `LineIndex::new` and `Diagnostics::new` for a source within
 // `HARD_SOURCE_BYTES`.
-fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> Option[ChunkSeq[u8]] {
+fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> (bool, ChunkSeq[u8]) {
     // `prepare_check`'s input: seven words per diagnostic and three per
     // related label. The model: five words per diagnostic and three per
     // label, the primary label first with no message, and the pool of the
@@ -895,7 +1030,17 @@ fn terminal_report(in text: Str, in file: Str, in fields: Slice[u8]) -> Option[C
     };
     let t = match totals {
         Option::Some(t) => t,
-        Option::None => return Option::None,
+        // The refusal again, for its reason.
+        Option::None => {
+            let reason = handle Fail[Failure] in {
+                prepare_check(in text, in input.as_slice(), count, in caps, in sizes);
+                prepared_ok()
+            } with {
+                return v => v,
+                raise(f, resume) => refusal_reason(f),
+            };
+            return (false, reason);
+        },
     };
     handle Fail[Failure] in {
         rendered_ok(terminal(

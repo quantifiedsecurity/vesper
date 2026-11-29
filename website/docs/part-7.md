@@ -1,4 +1,4 @@
-# 38 Aura native interfaces
+# 39 Aura native interfaces
 
 A stream inspector can receive a row while its user is selecting another. Aura separates the table’s state from its native controls so it can insert the row and preserve the selection without rebuilding the entire view.
 
@@ -8,7 +8,7 @@ A stream inspector can receive live partition rows while its user is filtering t
 
 The `@vesper-ui/aura` design maps a single typed view calculus onto Windows, Linux, and macOS toolkits, while the current workspace implements the core reconciler, slot table, and headless simulator in `crates/vesper-aura`, the GTK 4 and AT-SPI backend in `crates/vesper-aura-gtk`, and formal control-label and close-protocol proofs in `lean/InspectorUiSpecs.lean`. As recorded in `REVIEW-STATUS.md` (`ECO-03`), the WinUI 3 COM and macOS Swift 6 host backends remain proposed `.vsys` designs whose widget coverage and callback lifetimes require target-specific verification.
 
-## 38.1 Define state, view, and lifecycle
+## 39.1 Define state, view, and lifecycle
 
 A view reads application state. An update changes the state in response to input. When the view goes away, its owner must unregister its native event subscriptions. A virtualized table can keep controls only for visible rows while the underlying data set is much larger.
 
@@ -18,7 +18,7 @@ Aura combines Xilem-style typed view-tree reconciliation with generic incrementa
 
 Every native event registration—a 64-bit `EventRegistrationToken` on WinUI 3, a `gulong` signal handler ID on GTK 4, or a reactive slot callback on SwiftUI—is wrapped in a `linear struct` subscription token stored inside `View::State`. Under Theorem 2, tearing down a component in `View::unmount` must consume its state and disconnect every OS listener, turning orphaned callbacks and listener cycles into compile-time linearity errors. Large tabular views bind Vesper Strata `TiledSeq` (`AoSoA`) columns directly to native virtualized list controls (`ItemsRepeater`, `GtkListView`, and `NSTableView`), keeping widget instances proportional to visible viewport rows rather than total dataset cardinality.
 
-## 38.2 Patch the part of a view that changed
+## 39.2 Patch the part of a view that changed
 
 A state lens identifies the portion a subview reads or updates. Computing a view delta produces changes such as replacing one label or inserting a row. Stable identities let a backend retain focus and selection while applying such patches. Two updates may proceed independently when their write footprints are disjoint.
 
@@ -70,7 +70,7 @@ trait View[S, Msg: mod linear, B: UiBackend] {
 }
 ~~~
 
-## 38.3 Lower one view to native controls
+## 39.3 Lower one view to native controls
 
 WinUI 3, GTK 4, and SwiftUI have different object, subscription, and update conventions. A backend maps a common view description to those conventions. Preserve the native ownership and notification rules at each boundary so a deleted widget leaves no active subscription.
 
@@ -111,7 +111,7 @@ On Windows (`AuraWinUi3`), `sys/winui3.vsys` targets Windows App SDK 2.x COM act
         fn aura_swift_unmount_root(sink host: SwiftHostHandle) -> Unit;
     }
 
-## 38.4 Keep UI work on its owning thread
+## 39.4 Keep UI work on its owning thread
 
 A native widget handle can be thread-affine. A background fiber may prepare data and hand an update back to the UI event loop. A close request can carry a linear decision to finish saving and close or to keep the window open. The close handler must consume the decision exactly once, including when a save fails.
 
@@ -135,7 +135,7 @@ Core 0 fuses the native GUI dispatcher with Pulse I/O completion primitives with
     │   └─ None               ──▶ decision.allow_immediate_close()                                           │
     └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-## 38.5 Build the stream inspector’s update path
+## 39.5 Build the stream inspector’s update path
 
 A background source adds records. A reducer updates the table model, and a view delta tells the backend which visible rows changed. The selection can refer to a stable row key even as new records arrive. Closing the inspector must also end its subscriptions.
 
@@ -232,7 +232,7 @@ fn app_update(
 }
 ~~~
 
-## 38.6 Test semantics without opening a window
+## 39.6 Test semantics without opening a window
 
 A headless backend can record a widget tree and accessibility tree for a sequence of inputs. Check a control’s accessible name, focus, and state after a selection change. Such tests exercise the model. Native accessibility integration and appearance still need checks on each toolkit.
 
@@ -276,7 +276,7 @@ On the Rust host side, `crates/vesper-aura` encodes `#[repr(C)]` `NodeOp` instru
         }
     }
 
-# 39 Ignis render graphs and GPU lifetimes
+# 40 Ignis render graphs and GPU lifetimes
 
 A render graph describes which passes read or write each resource on the graphics processing unit (GPU). Ignis uses that information to plan synchronization and identify when memory can safely return to its owner.
 
@@ -286,7 +286,7 @@ A modern renderer overlaps CPU simulation, asynchronous asset decompression, and
 
 The `@vesper-game/ignis` architecture targets DirectX 12 Agility SDK 1.620+ on Windows, Vulkan 1.4 (`VK_EXT_descriptor_heap`) on Linux, and Metal 4 (`MTL4CommandBuffer` and `MTLResidencySet`) on macOS 26+. In the repository, `crates/vesper-ignis` implements the render-graph hazard planner, lifecycle state machines, and multi-backend barrier emitter, `crates/vesper-ignis-vulkan` implements the Vulkan 1.4 backend, timeline sync-fd bridge, and Lavapipe test suite, and `lean/IgnisTriBackendEquiv.lean` proves tri-backend hazard preservation over the modeled barrier tables. Under `REVIEW-STATUS.md` (`ECO-02`), D3D12 Agility SDK 1.620+ Work Graphs, WASI DXC/Slang shader sandboxes, DirectStorage bindings, and Metal 4 native bindings remain proposed targets that require explicit fallback passes where GPU features diverge.
 
-## 39.1 Describe who reads and writes each frame resource
+## 40.1 Describe who reads and writes each frame resource
 
 A component query can name disjoint columns in an entity-component system (ECS). GPU passes similarly declare which buffers and textures they access. A command list moves from recording to closed to submitted. Submission creates an outstanding obligation until the relevant GPU fence completes.
 
@@ -296,7 +296,7 @@ Ignis stores scene entities in 16-wide Vesper Strata `tiled(16)` AoSoA archetype
 
 Command recording and submission follow a linear typestate chain: `begin_cmd_list` borrows a `ReadyCmdAllocator` to yield `CmdList[Queue, Recording]`, `close()` consumes the recording handle to produce `CmdList[Queue, Closed]`, and `submit_and_signal` consumes both the closed list and allocator to return a `linear struct InFlightFrame` fence ticket. Under Theorem 2, neither the `CommandAllocator` nor per-frame upload memory can be reset until hardware fence completion retires the `InFlightFrame` obligation.
 
-## 39.2 Match shader bindings to host data
+## 40.2 Match shader bindings to host data
 
 The proposed build runs the DirectX Shader Compiler (DXC) in isolation, then inspects the reflection metadata it produces for a High-Level Shading Language (HLSL) program. Reflection describes what the compiled shader expects. Compare field offsets and resource types with host declarations. A typed bindless index associates a descriptor slot with its intended resource kind.
 
@@ -320,7 +320,7 @@ wire struct CullNodeRecord {
 }
 ~~~
 
-## 39.3 Keep work-graph backing memory live
+## 40.3 Keep work-graph backing memory live
 
 A Direct3D 12 (D3D12) work graph can schedule nodes on the GPU. Its backing allocation may remain in use after the CPU submits the graph. A lease tracks that storage through submission and fence completion. Reusing it for the next graph too early would overlap two owners.
 
@@ -352,7 +352,7 @@ fn dispatch_visibility_graph(
 }
 ~~~
 
-## 39.4 Insert a barrier at the dependency
+## 40.4 Insert a barrier at the dependency
 
 A pass writing a texture followed by one sampling it needs an ordering and visibility transition appropriate to the target. Two compatible reads may need no transition. A split barrier can begin synchronization near the producer and finish near the consumer while independent work proceeds.
 
@@ -373,7 +373,7 @@ Ignis tracks each render-graph subresource through a compile-time `(LastSync, La
                                           │
                                      IntraListFenceWait(val = k)   ──▶ [Pass 3: in Raytrace]
 
-## 39.5 Keep a streamed asset resident
+## 40.5 Keep a streamed asset resident
 
 Asset streaming can read and decompress content asynchronously before the GPU consumes it. DirectStorage submission, I/O completion, residency, and final GPU use are separate events. Releasing a resource requires evidence for its last relevant event.
 
@@ -409,7 +409,7 @@ impl[T] ResidentAsset[T] {
 }
 ~~~
 
-## 39.6 Walk through one D3D12 frame
+## 40.6 Walk through one D3D12 frame
 
 Update disjoint kinematics columns, record work that consumes them, close the command list, and submit it. The CPU may prepare another frame while the first frame is in flight. Keep per-frame temporary memory attached to the fence that actually covers its final use.
 
@@ -485,7 +485,7 @@ fn step_and_render_frame[P: IsaProfile](
 }
 ~~~
 
-## 39.7 Compile dependencies into barriers
+## 40.7 Compile dependencies into barriers
 
 For each resource, track its last access and the access required by the next pass. A render-graph compiler uses these facts to generate enhanced barriers or fence coordination. Test a write followed by a read on another queue as well as repeated reads on the same queue.
 
@@ -541,7 +541,7 @@ In `crates/vesper-ignis`, `IgnisBarrierCompiler` maintains `TrackedSubresourceSt
         Ok(())
     }
 
-## 39.8 Compile a shared shader interface for several targets
+## 40.8 Compile a shared shader interface for several targets
 
 A Slang pipeline can express a shader once and emit target-specific modules. Compare reflected bindings across outputs and preserve data layouts at the host boundary. A common source file can still require different synchronization or feature selection on each device.
 
@@ -549,9 +549,9 @@ A Slang pipeline can express a shader once and emit target-specific modules. Com
 
 To share shader modules across Windows, Linux, and macOS, the proposed `@gpu_module` macro runs Khronos Slang (`slang-2026.wasm`, `macro_emits_effects = []`) inside `vesper-loom-sandbox` and emits three `mif:blake3`-addressed artifacts into `~/.vesper/store/`: DXIL SM 6.9 plus PSDB archives for D3D12, SPIR-V 1.6 targeting `SPV_EXT_descriptor_heap`, `SPV_EXT_mesh_shader`, `SPV_EXT_shader_invocation_reorder`, and `SPV_KHR_cooperative_matrix` for Vulkan 1.4, and Metal 4 AIR bitcode serialized via `MTL4Compiler` and `MTL4PipelineDataSetSerializer` on macOS. Macro verification checks that every shared `wire struct` keeps identical byte offsets, scalar widths, and total sizes across DXIL scalar block layout, SPIR-V physical storage buffers, and Metal `device const` buffers, while 4-byte `SrvIdx[T]` and `UavIdx[T]` handles map uniformly to D3D12 `ResourceDescriptorHeap`, Vulkan `VK_EXT_descriptor_heap` (`vkWriteResourceDescriptorsEXT` + `vkCmdPushDataEXT`), and a 2-slot `MTL4ArgumentTable` over `MTLTextureViewPool` and `MTLResidencySet`.
 
-As highlighted in `REVIEW-STATUS.md` (`ECO-02`) and Manuscript Section 39.8, single-source shader compilation does not erase structural GPU execution gaps: neither Vulkan 1.4 nor Metal 4 provides a general core equivalent to D3D12 Work Graphs, and cooperative-matrix or neural tensor extensions vary across vendors and devices. Portable render graphs must therefore lower GPU-driven visibility chains into explicit multi-pass compute, task/mesh, or indirect-command-buffer (`ICB`) fallback passes and emit conservative barriers across the entire dynamically indexed bindless resource pool whenever shaders select descriptors at runtime.
+As highlighted in `REVIEW-STATUS.md` (`ECO-02`) and Manuscript Section 40.8, single-source shader compilation does not erase structural GPU execution gaps: neither Vulkan 1.4 nor Metal 4 provides a general core equivalent to D3D12 Work Graphs, and cooperative-matrix or neural tensor extensions vary across vendors and devices. Portable render graphs must therefore lower GPU-driven visibility chains into explicit multi-pass compute, task/mesh, or indirect-command-buffer (`ICB`) fallback passes and emit conservative barriers across the entire dynamically indexed bindless resource pool whenever shaders select descriptors at runtime.
 
-## 39.9 Adapt submission to Vulkan and Metal
+## 40.9 Adapt submission to Vulkan and Metal
 
 Vulkan and Metal expose different resource states, command structures, and synchronization primitives. The proposed native bindings translate a common frame description into each backend’s API. Features such as work graphs and cooperative matrices require capability checks and defined fallback behavior.
 
@@ -611,7 +611,7 @@ Vulkan 1.4 and Metal 4 match Ignis's explicit allocator and unretained command-b
         ) -> Mtl4CmdBufCommitted;
     }
 
-## 39.10 Define equivalence by what a frame observes
+## 40.10 Define equivalence by what a frame observes
 
 A portable frame loop acquires resources, runs passes, presents, and retires work in a defined order. Compare the observable dependencies and results across backends. Equal numbers of barriers are unnecessary if the backends enforce the same required ordering.
 
@@ -649,7 +649,7 @@ In `lean/IgnisTriBackendEquiv.lean`, `Vesper.IgnisTriBackendEquiv` models exact 
         HappensBeforeSound dag (lowerBarriers .vulkan14 dag) ∧
         HappensBeforeSound dag (lowerBarriers .metal4 dag)
 
-## 39.11 Emit and inspect a target plan
+## 40.11 Emit and inspect a target plan
 
 The backend emitter turns abstract hazards into concrete barrier operations. Look up a producer and consumer in the emitted plan and check which operation connects them. Missing transitions risk stale data, while unnecessary transitions can serialize work that was independent.
 
@@ -703,7 +703,7 @@ In `crates/vesper-ignis/src/multi_backend.rs`, `lower_to_target_barrier` transla
         }
     }
 
-# 40 Kinetic deterministic physics and rollback
+# 41 Kinetic deterministic physics and rollback
 
 When a late input arrives, a multiplayer simulation may need to restore an earlier tick and replay it. Reproducing the result requires the saved state, the intervening inputs, and rules for arithmetic and update order.
 
@@ -711,9 +711,9 @@ When a late input arrives, a multiplayer simulation may need to restore an earli
 
 When a remote player's input arrives several ticks late, a networked simulation must restore an earlier world snapshot and replay intervening substeps inside a single frame budget. Reproducing identical state hashes across peers requires strict control over floating-point rounding, spatial broadphase ordering, parallel constraint scheduling, and snapshot lifetimes.
 
-The `@vesper-sim/kinetic` subsystem is implemented in `crates/vesper-kinetic` (covering rigid bodies, `Ball`/`Hinge`/`Prismatic` joints, swept CCD, 4-body soft tetrahedra, Morton LBVH broadphase, CORE-MATH polynomials, and rollback rings), audited by `vesper build --verify-detfloat`, and paired with pure graph-coloring and Morton-code proofs in `lean/KineticColoring.lean`. As noted in `REVIEW-STATUS.md` (`ECO-03`) and Manuscript Section 40.2, `eff [DetFloat]` and Lean coloring proofs do not by themselves establish cross-architecture bit identity across `x86_64`, AArch64, and RISC-V without backend-specific validation of reciprocals, NaNs, and reductions.
+The `@vesper-sim/kinetic` subsystem is implemented in `crates/vesper-kinetic` (covering rigid bodies, `Ball`/`Hinge`/`Prismatic` joints, swept CCD, 4-body soft tetrahedra, Morton LBVH broadphase, CORE-MATH polynomials, and rollback rings), audited by `vesper build --verify-detfloat`, and paired with pure graph-coloring and Morton-code proofs in `lean/KineticColoring.lean`. As noted in `REVIEW-STATUS.md` (`ECO-03`) and Manuscript Section 41.2, `eff [DetFloat]` and Lean coloring proofs do not by themselves establish cross-architecture bit identity across `x86_64`, AArch64, and RISC-V without backend-specific validation of reciprocals, NaNs, and reductions.
 
-## 40.1 Decide what must repeat
+## 41.1 Decide what must repeat
 
 Extended Position-Based Dynamics (XPBD) resolves physical constraints by adjusting predicted positions. Different orders of floating-point operations can produce different answers. A cross-machine replay contract must define rounding, fused operations, NaNs, reductions, and any math functions used by the solver.
 
@@ -721,9 +721,9 @@ Extended Position-Based Dynamics (XPBD) resolves physical constraints by adjusti
 
 Extended Position-Based Dynamics (XPBD) with Temporal Gauss-Seidel (TGS) substeps amplifies single-ULP drift across contact iterations into divergent trajectories within tens of frames. Kinetic gates simulation kernels on `eff [DetFloat]` and `vesper build --verify-detfloat`, constraining Stage 4 (`vesper-opt-egglog`) and Stage 5 (`vesper-codegen-clif`) to IEEE-754 round-to-nearest-even (RNE), separate multiply and add rounding unless `DetFloat::fma` is invoked explicitly, fixed binary-tree SIMD horizontal reductions, canonical quiet-NaN bit patterns, and CORE-MATH (`crates/vesper-kinetic/src/crmath.rs`) polynomials accurate to `<= 0.5` ULP in place of platform `libm` calls.
 
-Hardware floating-point instructions alone still cannot guarantee cross-ISA bit identity (`ECO-03`, Section 40.2): approximate SIMD reciprocal/rsqrt instructions (`rcpss`/`rsqrtss` vs `frecpe`/`frsqrte`), default NaN payload propagation rules, implicit FMA contraction, and lane reduction orders differ across `x86_64`, AArch64, and RISC-V. Achieving identical `world_state_blake3` digests across heterogeneous machines requires lowering reciprocals to IEEE division or fixed Newton-Raphson sequences over software/normalized seeds, normalizing NaNs at operation boundaries, and differentially testing compiled codegen output per target ISA.
+Hardware floating-point instructions alone still cannot guarantee cross-ISA bit identity (`ECO-03`, Section 41.2): approximate SIMD reciprocal/rsqrt instructions (`rcpss`/`rsqrtss` vs `frecpe`/`frsqrte`), default NaN payload propagation rules, implicit FMA contraction, and lane reduction orders differ across `x86_64`, AArch64, and RISC-V. Achieving identical `world_state_blake3` digests across heterogeneous machines requires lowering reciprocals to IEEE division or fixed Newton-Raphson sequences over software/normalized seeds, normalizing NaNs at operation boundaries, and differentially testing compiled codegen output per target ISA.
 
-## 40.2 Save state needed for the next tick
+## 41.2 Save state needed for the next tick
 
 A wire snapshot records the state required for deterministic restoration. AoSoA tiles store the same body attributes together for vector operations. A rollback ticket accounts for the lifetime of a retained snapshot. Asynchronous GPU work must finish before its backing memory is reused.
 
@@ -773,7 +773,7 @@ linear effect KineticRollback {
 }
 ~~~
 
-## 40.3 Solve disjoint constraints together
+## 41.3 Solve disjoint constraints together
 
 Treat bodies as vertices and constraints between them as edges. Give conflicting constraints different colors. Constraints of one color can update disjoint bodies in parallel, then the solver advances to the next color. For a chain A–B–C, the constraints A–B and B–C both update B and need different colors.
 
@@ -842,7 +842,7 @@ fn step_physics_world_deterministic[P: IsaProfile](
 }
 ~~~
 
-## 40.4 Check disjointness and spatial ordering
+## 41.4 Check disjointness and spatial ordering
 
 A graph-coloring property can show that two constraints in one batch share no writable body. A Morton code interleaves coordinate bits to group nearby cells in a spatial index. Validating the physical model requires comparing simulated motion with the behavior of the system being modeled.
 
@@ -874,7 +874,7 @@ In `lean/KineticColoring.lean` (`Vesper.KineticColoring`, model `vesper.kinetic.
         (h : interleave 10 x y z = interleave 10 x' y' z') :
         x = x' ∧ y = y' ∧ z = z'
 
-## 40.5 Inspect the numerical pipeline
+## 41.5 Inspect the numerical pipeline
 
 A deterministic-float verifier checks the operations allowed by the numerical profile. A Morton encoder supports the broad-phase search for candidate contacts, and the colorer schedules the constraints. For rollback testing, compare saved and replayed states tick by tick to locate the first divergence.
 
@@ -925,7 +925,7 @@ In `crates/vesper-kinetic`, `verify_det_float_ir` audits lowered floating-point 
         layers
     }
 
-# 41 Resonance audio and control loops
+# 42 Resonance audio and control loops
 
 An audio callback receives a fixed interval in which to produce its next buffer. Work that waits for a lock or allocates unpredictably can miss that deadline even when its average runtime is small.
 
@@ -935,7 +935,7 @@ A 64-sample audio callback at 48 kHz or a 1 kHz robotics torque loop has roughly
 
 The `@vesper-rt/resonance` design is implemented in `crates/vesper-resonance` alongside stereo/biquad fusion in `crates/vesper-fusion`, verified at compile time with `vesper build --verify-realtime`, and modeled formally in `lean/ResonanceSpsc.lean`, `lean/ResonanceStability.lean`, and `lean/FusionRules.lean`. As cautioned in `REVIEW-STATUS.md`, `@realtime` effect checks and worst-case stack bounds eliminate language-level blocking and allocation hazards inside the callback, but hard real-time deadlines still depend on OS thread scheduling (`SCHED_FIFO`, CoreAudio workgroups, or `PREEMPT_RT`), `mlockall` page residency, and interrupt/DMA isolation on the target machine.
 
-## 41.1 Keep unbounded work outside the callback
+## 42.1 Keep unbounded work outside the callback
 
 A realtime effect policy restricts blocking, allocation, and other unpredictable operations. Prepare new graph state on a control thread and transfer it through a bounded channel. Very small floating-point values can have target-dependent costs, so the design also specifies a subnormal-handling scope.
 
@@ -953,7 +953,7 @@ To hot-swap live DSP patch banks or trajectory splines without running `GlobalAl
     │   and runs GlobalAlloc::dealloc safely   │  (O(1), 0 syscalls)     │ • Commits linear RtOutputLease    │
     └──────────────────────────────────────────┘                         └───────────────────────────────────┘
 
-## 41.2 Lend a buffer for one processing interval
+## 42.2 Lend a buffer for one processing interval
 
 A linear buffer lease accounts for access to a block of samples. A timestamped event identifies its exact position within the block. A single-producer, single-consumer (SPSC) ring carries parameter updates or retired resources between threads without requiring the callback to perform reclamation.
 
@@ -986,7 +986,7 @@ linear effect RtBus {
 }
 ~~~
 
-## 41.3 Split a block at an event
+## 42.3 Split a block at an event
 
 Suppose a filter change falls at sample 17 of a 64-sample block. Process the first 17 samples with the old setting, apply the event, and process the remainder with the new setting. The same timing discipline applies to a periodic controller consuming timestamped measurements. Deadlines need measurements on the actual target.
 
@@ -1031,7 +1031,7 @@ fn process_realtime_quantum[P: IsaProfile](
 }
 ~~~
 
-## 41.4 Align parallel signal paths
+## 42.4 Align parallel signal paths
 
 If one branch of an audio graph delays its output by several samples, summing it directly with a faster branch mixes different instants. Plugin delay compensation adds the missing delay to the faster path. A ring-safety proof concerns publication and reclamation, while a filter stability argument needs its own signal and coefficient assumptions.
 
@@ -1068,7 +1068,7 @@ Three dedicated Lean 4 modules verify Resonance's concurrency, filter/control, a
     theorem cascade_fused_eq_seq (secs : List (C × σ)) (xs : List α) :
         runFused tick secs xs = runSeq tick secs xs
 
-## 41.5 Compile a bounded processing schedule
+## 42.5 Compile a bounded processing schedule
 
 A graph compiler orders dependencies, computes compensation delays, and can fuse compatible buffer operations. An effect verifier checks callbacks for operations outside the realtime policy. A cycle needs an explicit delay or feedback rule before a block schedule is meaningful.
 
@@ -1104,7 +1104,7 @@ In `crates/vesper-resonance`, `verify_realtime_effect_row` enforces the five-eff
         Ok(schedule)
     }
 
-# 42 Tensor shapes, fusion, and the KV cache
+# 43 Tensor shapes, fusion, and the KV cache
 
 During inference, Tensor checks whether the dimensions of a matrix multiply agree. It also tracks leases on pages of cached attention keys and values (the KV cache), so a cancelled request can release its pages.
 
@@ -1114,7 +1114,7 @@ Autoregressive language-model serving combines fixed architecture dimensions wit
 
 The `@vesper-ml/tensor` subsystem is implemented in `crates/vesper-tensor` (including `GGUF` and `Safetensors` zero-copy mappers, `Q4_0`/`Q4_K`/`FP8`/`MXFP4` quantized formats, GQA attention, and paged KV pools) together with `egglog` rewrite saturation in `crates/vesper-fusion`, and is backed by Lean 4 models in `lean/TensorKv.lean` and `lean/FusionRules.lean`. As documented in `REVIEW-STATUS.md`, symbolic runtime dimensions require explicit boundary checks rather than relying on axis labels alone, and reassociating fusion rules proved over `Rat` hold in IEEE-754 `f32` only within floating-point rounding tolerances.
 
-## 42.1 Unify the contracted dimensions
+## 43.1 Unify the contracted dimensions
 
 Multiplying a 2-by-3 matrix by a 3-by-4 matrix gives a 2-by-4 result. The two inner dimensions must agree. Named axes distinguish quantities such as batch, heads, and sequence length even when their sizes happen to match. Unknown dimensions may require a runtime check against the contract.
 
@@ -1122,7 +1122,7 @@ Multiplying a 2-by-3 matrix by a 3-by-4 matrix gives a 2-by-4 result. The two in
 
 Tensor parameterizes views as `TensorView[r: Region, DType, Shape]` over named dimension expressions such as `[Batch: dim, Seq: dim, Heads: 32, HeadDim: 128]`. During compilation, `crates/vesper-tensor` unifies contracted inner axes (`lk == rk` in `[M, K]` times `[K, N]` -> `[M, N]`), enforces even rotary-embedding widths (`HeadDim % 2 == 0` for RoPE), verifies grouped-query head divisibility (`QHeads % KvHeads == 0`, such as 32 query heads over 8 KV heads), and checks quantized super-block divisibility (`K % 32 == 0` for `Q4_0`). Whereas static architectural constants (`4096`, `32`, `8`, `128`) discharge at compile time, dynamic dimensions such as prompt length `Seq`, batch size, or tensor shapes read from external `GGUF`/`Safetensors` headers must be validated at load or request-entry boundaries before constructing typed `TensorView` handles.
 
-## 42.2 Interpret a quantized weight block
+## 43.2 Interpret a quantized weight block
 
 Quantized formats store compact values together with scales or other decoding information. A mapped tensor view must respect the file’s dimensions, block layout, alignment, and lifetime. A `KvPageLease` instead represents ownership of a page of cached attention keys and values for a live sequence.
 
@@ -1175,7 +1175,7 @@ linear effect KvCachePool[KvHeads: dim, HeadDim: dim] {
 }
 ~~~
 
-## 42.3 Trace one token through attention
+## 43.3 Trace one token through attention
 
 A decode step forms queries, keys, and values, appends the new keys and values to the sequence cache, and attends to the retained history. Grouped-query attention lets several query heads share a key/value head. Temporary projections can live in a step arena. Persistent KV pages must survive the step and be returned on completion or cancellation.
 
@@ -1250,7 +1250,7 @@ fn stream_completion_tokens[P: IsaProfile](
 }
 ~~~
 
-## 42.4 Check the shape and the page pool independently
+## 43.4 Check the shape and the page pool independently
 
 A contraction theorem relates input axes to the output shape. A page-conservation property accounts for every page as free or held by a permitted lease. Streaming softmax updates partial statistics across blocks. Its numerical behavior depends on the chosen arithmetic. For a cancelled request, check that its KV pages return to the pool even if every tensor shape was valid.
 
@@ -1284,7 +1284,7 @@ Operator-fusion soundness in `lean/FusionRules.lean` (`Vesper.FusionRules`) expl
     theorem rmsnorm_prologue_refines (n : Nat) (W w x : Nat → Rat) (inv : Rat) :
         inv * dotR n W (fun c => w c * x c) = dotR n W (fun c => w c * (inv * x c))
 
-## 42.5 Fuse operators while preserving the contract
+## 43.5 Fuse operators while preserving the contract
 
 A shape unifier collects dimension equalities and rejects incompatible contractions. An epilogue fuser can combine operations such as a projection and an activation to avoid writing an intermediate tensor. Any rewrite must preserve output shape, layout, and the numerical guarantees promised for that operator.
 
