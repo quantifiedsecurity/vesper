@@ -1,0 +1,636 @@
+// The fip task section of @vesper/check-fip's input (`fip_task` of
+// tests/common/fip_words.rs), written from the collected world's sources
+// (@vesper/check-collect) into a check-data context, as section.ves writes
+// the lowering section: names are its symbols and types its type ids, so
+// the context's tables written in symbol and type-id order (`put_names`,
+// `put_types`) are the stream's.
+//
+// The section is the pool of list words (a value above a two-bit tag: an
+// index, a name or a type), the expression and pattern tables as packed
+// nodes and the functions of `world.functions` in name order (the layout
+// `read_ast` of @vesper/check-fip's ast.ves decodes). Node indices need
+// not be the Rust encoder's: the checker only follows them.
+//
+// A mutant (`FIP_*`) rewrites the functions' `fip` flags and parameter
+// passes as the Rust differential's `mutant` does, so the checker's
+// diagnostics can be compared on worlds that are not clean.
+
+use @vesper/ast::{Ast, ExprNode, ParamNode, expr_at, list_at, list_len, none, pat_at, type_at};
+use @vesper/check-collect::{
+    Collected, Entry, entry_at, key_text, name_is, shift_of, sorted_keys, word32
+};
+use @vesper/check-data::input::{Ctx};
+use self::section::{
+    arg_node, clause_node, effect_node, flag, fn_node, generic_node, impl_node, name, param_node,
+    name_str, record_at, row_of, stmt_node, ty
+};
+
+// The mutants of the Rust differential (`mutant` of
+// tests/self_host_check_fip.rs): the world as written, every function
+// `@fip`, every function `@fip` with every parameter `sink`, and every
+// function's `@fip` flag flipped.
+pub fn fip_as_written() -> u64 {
+    0
+}
+
+pub fn fip_all() -> u64 {
+    1
+}
+
+pub fn fip_all_sink() -> u64 {
+    2
+}
+
+pub fn fip_toggled() -> u64 {
+    3
+}
+
+// The number of mutants, the world as written included.
+pub fn fip_mutant_count() -> u64 {
+    4
+}
+
+// The pass word of `sink` (`pass_word`: 0 In, 1 Inout, 2 Sink).
+const PASS_SINK: u64 = 2;
+
+// Pool word tags: the value sits above them.
+const TAG_INDEX: u64 = 0;
+const TAG_NAME: u64 = 1;
+const TAG_TYPE: u64 = 2;
+const TAG_BITS: u32 = 2;
+
+// A packed node's head: its kind, and above this bit the count of
+// operand words that follow. Its span word: the start, and the end above
+// this bit.
+const OPS_SHIFT: u32 = 8;
+const END_SHIFT: u32 = 32;
+
+// A span past 32 bits does not fit the span word.
+const SPAN_LIMIT: u64 = 4294967296;
+
+// Expression kinds (@vesper/ast's numbering; 1 Literal has no operands).
+const E_NAME: u8 = 2;
+const E_TUPLE: u8 = 3;
+const E_STRUCT: u8 = 4;
+const E_BLOCK: u8 = 5;
+const E_CALL: u8 = 6;
+const E_FIELD: u8 = 7;
+const E_INDEX: u8 = 8;
+const E_TRY: u8 = 9;
+const E_UNARY: u8 = 10;
+const E_BINARY: u8 = 11;
+const E_ASSIGN: u8 = 12;
+const E_IF: u8 = 13;
+const E_MATCH: u8 = 14;
+const E_CLOSURE: u8 = 15;
+const E_HANDLE: u8 = 16;
+const E_LOOP: u8 = 17;
+const E_FOR: u8 = 18;
+const E_RANGE: u8 = 19;
+const E_BREAK: u8 = 20;
+const E_RETURN: u8 = 21;
+const E_CONTINUE: u8 = 22;
+
+// Pattern kinds (@vesper/ast's numbering; 1 Wild and 3 Literal have no
+// operands).
+const P_BIND: u8 = 2;
+const P_TUPLE: u8 = 4;
+const P_CTOR: u8 = 5;
+
+// @vesper/ast statement kind of a `let`, and type kind `Infer`.
+const AST_LET: u8 = 1;
+const T_INFER: u8 = 5;
+
+// @vesper/ast lists of two-word records: a struct expression's fields
+// (name, value), a constructor pattern's fields (name, pattern) and a
+// match's arms (pattern, body).
+const STRUCT_FIELD_WIDTH: u64 = 2;
+const STRUCT_FIELD_VALUE: u64 = 1;
+const CTOR_FIELD_WIDTH: u64 = 2;
+const CTOR_FIELD_NAME: u64 = 0;
+const CTOR_FIELD_PATTERN: u64 = 1;
+const ARM_WIDTH: u64 = 2;
+const ARM_PATTERN: u64 = 0;
+const ARM_BODY: u64 = 1;
+
+// The short-circuit operators (`c = 1` on a Binary node).
+const AND: Str = "&&";
+const OR: Str = "||";
+const SELF_NAME: Str = "self";
+
+// World table sources (`Entry.src` of check-collect).
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_WIDTH: u8 = 4;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+struct Fw {
+    pool: ChunkSeq[u64],
+    exprs: ChunkSeq[u64],
+    expr_count: u64,
+    pats: ChunkSeq[u64],
+    pat_count: u64,
+    // A span past 32 bits was met.
+    wide: bool,
+    // The functions with a body.
+    bodies: u64
+}
+
+fn fw_new() -> Fw {
+    Fw {
+        pool: ChunkSeq::new[u64](),
+        exprs: ChunkSeq::new[u64](),
+        expr_count: 0,
+        pats: ChunkSeq::new[u64](),
+        pat_count: 0,
+        wide: false,
+        bodies: 0
+    }
+}
+
+fn tagged(tag: u64, value: u64) -> u64 {
+    wrapping_shl_u64(value, TAG_BITS) | tag
+}
+
+fn idx(value: u64) -> u64 {
+    tagged(TAG_INDEX, value)
+}
+
+// Moves `items` to the pool: their start there.
+fn close(inout fw: Fw, in items: ChunkSeq[u64]) -> u64 {
+    let at = fw.pool.len();
+    fw.pool.extend(in items.as_slice());
+    at
+}
+
+// Whether a span does not fit the span word.
+fn wide_span(start: u64, end: u64) -> bool {
+    start >= SPAN_LIMIT || end >= SPAN_LIMIT
+}
+
+// Appends one packed node to `out`: its head, its span word, then its
+// operands up to the last nonzero one.
+fn put_node(inout out: ChunkSeq[u64], kind: u8, start: u64, end: u64, in ops: ChunkSeq[u64]) {
+    let mut n: u64 = 0;
+    for i in 0..ops.len() {
+        if word_or(in ops, i) != 0 {
+            n = wrapping_add(i, 1);
+        }
+    }
+    out.push(widen_u64(kind) | wrapping_shl_u64(n, OPS_SHIFT));
+    out.push(start | wrapping_shl_u64(end, END_SHIFT));
+    for i in 0..n {
+        out.push(word_or(in ops, i));
+    }
+}
+
+fn word_or(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn ops1(a: u64) -> ChunkSeq[u64] {
+    let mut o = ChunkSeq::new[u64]();
+    o.push(a);
+    o
+}
+
+fn ops2(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut o = ops1(a);
+    o.push(b);
+    o
+}
+
+fn ops3(a: u64, b: u64, c: u64) -> ChunkSeq[u64] {
+    let mut o = ops2(a, b);
+    o.push(c);
+    o
+}
+
+// An optional index as index + 1, or 0.
+fn opt_plus_one(x: u64, present: bool) -> u64 {
+    if present { wrapping_add(x, 1) } else { 0 }
+}
+
+// ---------------------------------------------------------------- patterns
+
+fn pattern(inout fw: Fw, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) -> u64 {
+    let n = pat_at(in a, p);
+    let s = widen_u64(wrapping_add(n.start, shift));
+    let t = widen_u64(wrapping_add(n.end, shift));
+    let mut ops = ChunkSeq::new[u64]();
+    if n.kind == P_BIND {
+        ops = ops1(name(inout ctx, in a, n.a));
+    } else if n.kind == P_TUPLE {
+        let k = list_len(in a, n.a);
+        let mut items = ChunkSeq::new[u64]();
+        for i in 0..k {
+            items.push(idx(pattern(inout fw, inout ctx, in a, list_at(in a, n.a, i), shift)));
+        }
+        let at = close(inout fw, in items);
+        ops = ops2(at, k);
+    } else if n.kind == P_CTOR {
+        let k = list_len(in a, n.b) / CTOR_FIELD_WIDTH;
+        let mut items = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let field = name(
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, CTOR_FIELD_WIDTH, CTOR_FIELD_NAME)
+            );
+            let sub = pattern(
+                inout fw,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, CTOR_FIELD_WIDTH, CTOR_FIELD_PATTERN),
+                shift
+            );
+            items.push(tagged(TAG_NAME, field));
+            items.push(idx(sub));
+        }
+        let ctor = name(inout ctx, in a, n.a);
+        let at = close(inout fw, in items);
+        ops = ops3(ctor, at, k);
+    }
+    // Wild and Literal carry no operands.
+    if wide_span(s, t) {
+        fw.wide = true;
+    }
+    put_node(inout fw.pats, n.kind, s, t, in ops);
+    fw.pat_count = wrapping_add(fw.pat_count, 1);
+    wrapping_sub(fw.pat_count, 1)
+}
+
+// ---------------------------------------------------------------- expressions
+
+// The expressions of `list` (every word of it an expression), encoded, as
+// one pool list: its start.
+fn expr_list(inout fw: Fw, inout ctx: Ctx, in a: Ast, list: u32, shift: u32) -> u64 {
+    let mut items = ChunkSeq::new[u64]();
+    for i in 0..list_len(in a, list) {
+        items.push(idx(expr(inout fw, inout ctx, in a, list_at(in a, list, i), shift)));
+    }
+    close(inout fw, in items)
+}
+
+// The operands of a loop, `for`, range, `break`, `return` or `continue`:
+// its `control_children` as one pool list, its start and length.
+fn control(inout fw: Fw, inout ctx: Ctx, in a: Ast, n: ExprNode, shift: u32) -> ChunkSeq[u64] {
+    let mut kids = ChunkSeq::new[u32]();
+    if n.kind == E_LOOP {
+        kids.push(n.a);
+    } else if n.kind == E_FOR {
+        kids.push(n.b);
+        kids.push(n.c);
+    } else if n.kind == E_RANGE {
+        kids.push(n.a);
+        kids.push(n.b);
+    } else if (n.kind == E_BREAK || n.kind == E_RETURN) && n.a != none() {
+        kids.push(n.a);
+    }
+    let mut items = ChunkSeq::new[u64]();
+    for i in 0..kids.len() {
+        let kid = match kids.try_get(i) {
+            Option::Some(k) => k,
+            Option::None => none(),
+        };
+        items.push(idx(expr(inout fw, inout ctx, in a, kid, shift)));
+    }
+    let at = close(inout fw, in items);
+    ops2(at, kids.len())
+}
+
+fn expr(inout fw: Fw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
+    let n = expr_at(in a, x);
+    let s = widen_u64(wrapping_add(n.start, shift));
+    let t = widen_u64(wrapping_add(n.end, shift));
+    let mut ops = ChunkSeq::new[u64]();
+    if n.kind == E_NAME {
+        ops = ops1(name(inout ctx, in a, n.a));
+    } else if n.kind == E_TUPLE {
+        let at = expr_list(inout fw, inout ctx, in a, n.a, shift);
+        ops = ops2(at, list_len(in a, n.a));
+    } else if n.kind == E_STRUCT {
+        let k = list_len(in a, n.b) / STRUCT_FIELD_WIDTH;
+        let mut items = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let v = record_at(in a, n.b, i, STRUCT_FIELD_WIDTH, STRUCT_FIELD_VALUE);
+            items.push(idx(expr(inout fw, inout ctx, in a, v, shift)));
+        }
+        let at = close(inout fw, in items);
+        ops = ops2(at, k);
+    } else if n.kind == E_BLOCK {
+        let k = list_len(in a, n.a);
+        let mut items = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let st = stmt_node(in a, list_at(in a, n.a, i));
+            let v = expr(inout fw, inout ctx, in a, st.value, shift);
+            if st.kind == AST_LET {
+                let p = pattern(inout fw, inout ctx, in a, st.pat, shift);
+                let annotated = ty(inout ctx, in a, st.ty);
+                items.push(idx(wrapping_add(p, 1)));
+                items.push(tagged(TAG_TYPE, widen_u64(annotated)));
+            } else {
+                // A statement's type word is unused: any type.
+                items.push(idx(0));
+                items.push(tagged(TAG_TYPE, widen_u64(ctx.types.infer)));
+            }
+            items.push(idx(v));
+        }
+        // The tail's lists go to the pool before the block's own.
+        let has_tail = n.b != none();
+        let tail = if has_tail {
+            expr(inout fw, inout ctx, in a, n.b, shift)
+        } else {
+            0
+        };
+        let at = close(inout fw, in items);
+        ops = ops3(at, k, opt_plus_one(tail, has_tail));
+    } else if n.kind == E_CALL {
+        let c = expr(inout fw, inout ctx, in a, n.a, shift);
+        let m = list_len(in a, n.c);
+        let mut items = ChunkSeq::new[u64]();
+        for i in 0..m {
+            let arg = arg_node(in a, list_at(in a, n.c, i));
+            let v = expr(inout fw, inout ctx, in a, arg.expr, shift);
+            items.push(idx(widen_u64(arg.pass)));
+            items.push(idx(v));
+        }
+        let at = close(inout fw, in items);
+        ops = ops3(c, at, m);
+    } else if n.kind == E_FIELD {
+        let b = expr(inout fw, inout ctx, in a, n.a, shift);
+        ops = ops2(b, name(inout ctx, in a, n.b));
+    } else if n.kind == E_INDEX {
+        let b = expr(inout fw, inout ctx, in a, n.a, shift);
+        let i = expr(inout fw, inout ctx, in a, n.b, shift);
+        ops = ops2(b, i);
+    } else if n.kind == E_TRY {
+        ops = ops1(expr(inout fw, inout ctx, in a, n.a, shift));
+    } else if n.kind == E_UNARY {
+        ops = ops1(expr(inout fw, inout ctx, in a, n.b, shift));
+    } else if n.kind == E_BINARY {
+        let l = expr(inout fw, inout ctx, in a, n.b, shift);
+        let r = expr(inout fw, inout ctx, in a, n.c, shift);
+        let short = name_is(in a, n.a, AND) || name_is(in a, n.a, OR);
+        ops = ops3(l, r, flag(short));
+    } else if n.kind == E_ASSIGN {
+        let l = expr(inout fw, inout ctx, in a, n.b, shift);
+        let r = expr(inout fw, inout ctx, in a, n.c, shift);
+        ops = ops2(l, r);
+    } else if n.kind == E_IF {
+        let c = expr(inout fw, inout ctx, in a, n.a, shift);
+        let th = expr(inout fw, inout ctx, in a, n.b, shift);
+        let has_else = n.c != none();
+        let o = if has_else {
+            expr(inout fw, inout ctx, in a, n.c, shift)
+        } else {
+            0
+        };
+        ops = ops3(c, th, opt_plus_one(o, has_else));
+    } else if n.kind == E_MATCH {
+        let v = expr(inout fw, inout ctx, in a, n.a, shift);
+        let k = list_len(in a, n.b) / ARM_WIDTH;
+        let mut items = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let p = pattern(
+                inout fw,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, ARM_WIDTH, ARM_PATTERN),
+                shift
+            );
+            let b = expr(
+                inout fw,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, ARM_WIDTH, ARM_BODY),
+                shift
+            );
+            items.push(idx(p));
+            items.push(idx(b));
+        }
+        let at = close(inout fw, in items);
+        ops = ops3(v, at, k);
+    } else if n.kind == E_CLOSURE {
+        ops = ops1(expr(inout fw, inout ctx, in a, n.e, shift));
+    } else if n.kind == E_HANDLE {
+        ops = handle(inout fw, inout ctx, in a, n, shift);
+    } else if n.kind >= E_LOOP && n.kind <= E_CONTINUE {
+        ops = control(inout fw, inout ctx, in a, n, shift);
+    }
+    // A literal carries no operands.
+    if wide_span(s, t) {
+        fw.wide = true;
+    }
+    put_node(inout fw.exprs, n.kind, s, t, in ops);
+    fw.expr_count = wrapping_add(fw.expr_count, 1);
+    wrapping_sub(fw.expr_count, 1)
+}
+
+// A handler's operands: the effect name, the state pattern + 1 (or 0), the
+// state value, the body and the clause list (the clause count, then per
+// clause, the return clause first, its body, pattern count and patterns).
+fn handle(inout fw: Fw, inout ctx: Ctx, in a: Ast, n: ExprNode, shift: u32) -> ChunkSeq[u64] {
+    let mut state_pat: u64 = 0;
+    let mut state_value: u64 = 0;
+    if n.b != none() {
+        let p = pattern(inout fw, inout ctx, in a, n.b, shift);
+        state_pat = wrapping_add(p, 1);
+        state_value = expr(inout fw, inout ctx, in a, n.c, shift);
+    }
+    let body = expr(inout fw, inout ctx, in a, n.d, shift);
+    let clause_count = list_len(in a, n.e);
+    let mut items = ChunkSeq::new[u64]();
+    items.push(idx(clause_count));
+    for i in 0..clause_count {
+        let c = clause_node(in a, list_at(in a, n.e, i));
+        let b = expr(inout fw, inout ctx, in a, c.body, shift);
+        let k = list_len(in a, c.pats);
+        items.push(idx(b));
+        items.push(idx(k));
+        for j in 0..k {
+            items.push(idx(pattern(inout fw, inout ctx, in a, list_at(in a, c.pats, j), shift)));
+        }
+    }
+    let list = close(inout fw, in items);
+    let effect = name(inout ctx, in a, effect_node(in a, n.a).name);
+    let mut ops = ops3(effect, state_pat, state_value);
+    ops.push(body);
+    ops.push(list);
+    ops
+}
+
+// ---------------------------------------------------------------- functions
+
+// A parameter: name, pass, type and span. An `impl` method's `self`
+// without a type has the block's type.
+fn param(
+    inout ctx: Ctx,
+    in a: Ast,
+    p: ParamNode,
+    self_ty: u32,
+    shift: u32,
+    mutant: u64,
+    inout out: ChunkSeq[u64]
+) {
+    out.push(name(inout ctx, in a, p.name));
+    if mutant == fip_all_sink() {
+        out.push(PASS_SINK);
+    } else {
+        out.push(widen_u64(p.pass));
+    }
+    let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
+    if self_ty != none() && infer && name_is(in a, p.name, SELF_NAME) {
+        out.push(widen_u64(ty(inout ctx, in a, self_ty)));
+    } else {
+        out.push(widen_u64(ty(inout ctx, in a, p.ty)));
+    }
+    out.push(widen_u64(wrapping_add(p.start, shift)));
+    out.push(widen_u64(wrapping_add(p.end, shift)));
+}
+
+fn generics(inout ctx: Ctx, in a: Ast, list: u32, inout out: ChunkSeq[u64]) {
+    for i in 0..list_len(in a, list) {
+        let g = generic_node(in a, list_at(in a, list, i));
+        out.push(name(inout ctx, in a, g.name));
+        out.push(flag(g.row));
+    }
+}
+
+fn fip_flag(written: bool, mutant: u64) -> bool {
+    if mutant == fip_all() || mutant == fip_all_sink() {
+        true
+    } else if mutant == fip_toggled() {
+        !written
+    } else {
+        written
+    }
+}
+
+// One function: name, fip, span, generics (an `impl` block's first) as
+// (name, row), parameters, result, effects (a Row type) and body + 1.
+fn fn_words(
+    inout fw: Fw,
+    inout ctx: Ctx,
+    in a: Ast,
+    x: Entry,
+    in key: String,
+    shift: u32,
+    mutant: u64,
+    inout out: ChunkSeq[u64]
+) {
+    let n = fn_node(in a, x.node);
+    out.push(widen_u64(name_str(inout ctx, in key.as_str())));
+    out.push(flag(fip_flag(n.fip, mutant)));
+    out.push(widen_u64(wrapping_add(n.start, shift)));
+    out.push(widen_u64(wrapping_add(n.end, shift)));
+    let mut self_ty = none();
+    let mut gcount = list_len(in a, n.generics);
+    if x.imp != none() {
+        let b = impl_node(in a, x.imp);
+        self_ty = b.ty;
+        gcount = wrapping_add(gcount, list_len(in a, b.generics));
+    }
+    out.push(gcount);
+    if x.imp != none() {
+        generics(inout ctx, in a, impl_node(in a, x.imp).generics, inout out);
+    }
+    generics(inout ctx, in a, n.generics, inout out);
+    let k = list_len(in a, n.params);
+    out.push(k);
+    for i in 0..k {
+        param(
+            inout ctx,
+            in a,
+            param_node(in a, list_at(in a, n.params, i)),
+            self_ty,
+            shift,
+            mutant,
+            inout out
+        );
+    }
+    out.push(widen_u64(ty(inout ctx, in a, n.result)));
+    let row = row_of(inout ctx, in a, n.effects);
+    out.push(widen_u64(ctx.types.row_type(row)));
+    if n.body == none() {
+        out.push(0);
+    } else {
+        fw.bodies = wrapping_add(fw.bodies, 1);
+        out.push(wrapping_add(expr(inout fw, inout ctx, in a, n.body, shift), 1));
+    }
+}
+
+fn fn_entry(
+    inout fw: Fw,
+    inout ctx: Ctx,
+    in w: Collected,
+    x: Entry,
+    in key: String,
+    mutant: u64,
+    inout out: ChunkSeq[u64]
+) {
+    let sh = shift_of(in w.s, x.src);
+    if x.src == SRC_BASE {
+        fn_words(inout fw, inout ctx, in w.s.base, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_MODULE {
+        fn_words(inout fw, inout ctx, in w.s.module, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_STRINGS {
+        fn_words(inout fw, inout ctx, in w.s.strings, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_WIDTH {
+        fn_words(inout fw, inout ctx, in w.s.width, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_ATOMICS {
+        fn_words(inout fw, inout ctx, in w.s.atomics, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_FLOATS {
+        fn_words(inout fw, inout ctx, in w.s.floats, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_SECRET {
+        fn_words(inout fw, inout ctx, in w.s.secret, x, in key, sh, mutant, inout out);
+    } else if x.src == SRC_REGION {
+        fn_words(inout fw, inout ctx, in w.s.region, x, in key, sh, mutant, inout out);
+    } else {
+        fn_words(inout fw, inout ctx, in w.s.option, x, in key, sh, mutant, inout out);
+    }
+}
+
+// The fip task section's words; `wide` says whether a span did not fit
+// its word, and `bodies` counts the functions with a body.
+pub struct FipSection {
+    words: ChunkSeq[u64],
+    wide: bool,
+    bodies: u64
+}
+
+pub fn fip_section(inout ctx: Ctx, in w: Collected, mutant: u64) -> FipSection {
+    let mut fw = fw_new();
+    let functions = sorted_keys(in w.c.functions);
+    let mut fns = ChunkSeq::new[u64]();
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        let key = key_text(in w.c.functions, id);
+        fn_entry(
+            inout fw,
+            inout ctx,
+            in w,
+            entry_at(in w.c.functions, id),
+            in key,
+            mutant,
+            inout fns
+        );
+    }
+    let mut out = ChunkSeq::new[u64]();
+    out.push(fw.pool.len());
+    out.extend(in fw.pool.as_slice());
+    out.push(fw.expr_count);
+    out.extend(in fw.exprs.as_slice());
+    out.push(fw.pat_count);
+    out.extend(in fw.pats.as_slice());
+    out.push(functions.len());
+    out.extend(in fns.as_slice());
+    FipSection { words: out, wide: fw.wide, bodies: fw.bodies }
+}
