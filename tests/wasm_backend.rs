@@ -361,6 +361,21 @@ fn failure_selects_its_own_instance() {
     differential("fn main() -> i64 { let xs = (20, 42, 3); let index = 1; xs[index] }");
 }
 
+#[test]
+fn result_try_returns_from_a_pure_function() {
+    differential(
+        "fn next(sink r: Result[u64, u64]) -> Result[bool, u64] {
+             let value = r?;
+             Ok(value == 17)
+         }
+         fn main() -> u64 {
+             let ok = match next(Ok(17)) { Ok(true) => 17, _ => 0 };
+             let err = match next(Err(25)) { Err(e) => e, _ => 0 };
+             wrapping_add(ok, err)
+         }",
+    );
+}
+
 // ---- aggregates ----------------------------------------------------------
 
 #[test]

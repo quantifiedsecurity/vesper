@@ -191,3 +191,77 @@ fn try_option_needs_an_option_result() {
         "'?' requires Result[T, E], or Option[T]",
     );
 }
+
+#[test]
+fn result_err_returns_from_the_enclosing_function() {
+    differential(
+        "result-early-return",
+        "fn make(ok: bool) -> Result[u64, u64] { if ok { Ok(17) } else { Err(25) } }
+         fn next(ok: bool) -> Result[bool, u64] {
+             let value = make(ok)?;
+             Ok(value == 17)
+         }
+         fn main() -> u64 {
+             let yes = match next(true) { Ok(true) => 17, _ => 0 };
+             let err = match next(false) { Err(e) => e, _ => 0 };
+             wrapping_add(yes, err)
+         }",
+        42,
+    );
+}
+
+#[test]
+fn result_try_prefers_a_compatible_fail_capability() {
+    differential(
+        "result-failure-capability",
+        "fn inner() -> Result[bool, u64] {
+             handle Fail[u64] in {
+                 let x: Result[u64, u64] = Err(42);
+                 let y = x?;
+                 let success: Result[bool, u64] = Ok(y == 42);
+                 success
+             } with {
+                 raise(e, k) => {
+                     let recovered: Result[bool, u64] = Ok(e == 42);
+                     recovered
+                 },
+             }
+         }
+         fn main() -> u64 { match inner() { Ok(true) => 42, _ => 0 } }",
+        42,
+    );
+}
+
+#[test]
+fn result_try_can_infer_a_constructor_payload_in_a_closure() {
+    differential(
+        "result-closure",
+        "fn make(flag: bool) -> Result[u64, u64] {
+             let f = |ok: bool| -> Result[u64, u64] eff [] {
+                 if ok { Ok(Ok(42)?) } else { let value = Err(17)?; Ok(0) }
+             };
+             f(flag)
+         }
+         fn main() -> u64 { match make(true) { Ok(x) => x, _ => 0 } }",
+        42,
+    );
+}
+
+#[test]
+fn result_try_rejects_missing_exit_and_live_linear_values() {
+    rejects(
+        "fn f(x: Result[u64, u32]) -> Result[u64, bool] { Ok(x?) }",
+        "E0401",
+        "unhandled effect 'Fail'",
+    );
+    rejects(
+        "linear struct Ticket { } fn finish(sink t: Ticket) { let Ticket {} = t; }
+         fn f(x: Result[u64, u32], sink t: Ticket) -> Result[u64, u32] {
+             let v = x?;
+             finish(t);
+             Ok(v)
+         }",
+        "E0302",
+        "linear",
+    );
+}

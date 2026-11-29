@@ -1,37 +1,24 @@
 //! `?` on `Option[T]` (P3b gaps lane 7, #1092; manuscript `TryExpr`).
 //!
-//! In a function or closure whose result is `Option[U]`, `e?` with
-//! `e: Option[T]` is `T`: it evaluates `e`, continues with the payload of
-//! `Option::Some`, and returns `Option::None` from the enclosing function on
-//! `Option::None`. (`?` on `Result[T, E]` keeps its meaning: it performs
-//! `Fail[E]`.)
-//!
-//! The checker types the form and records its span; the module is then
-//! rewritten to the early exit it means and checked again, so every
-//! backend runs it as an ordinary `match` with a `return`:
-//!
-//! ```text
-//! match e { Option::Some($try) => $try, Option::None => return Option::None }
-//! ```
-//!
-//! The `match` keeps the span of `e?`, and the `return` takes the span of
-//! the `?` token, so the second check reports a `return` it rejects (a live
-//! linear value, an inout loan, a handler clause) at the `?`. The two
-//! expressions no source spells (the payload name and `Option::None`) get
-//! spans after every span of the first check's world.
-use super::Checker;
+//! The checker records which `?` expressions return from the enclosing
+//! function. A second pass uses an ordinary match and return so the early
+//! exit receives the same ownership and control checks as handwritten code.
 use super::loop_rules::ControlFrame;
+use super::{Checker, Env, bound_capabilities, compatible};
 use crate::ast::*;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+pub(super) enum EarlyTry {
+    Option,
+    Result { annotation: Option<Type> },
+}
 
 impl Checker<'_> {
     /// Types `e?` with `e: Option[payload]`: the enclosing function or
     /// closure must return `Option` (E0200).
     pub(super) fn try_option(&mut self, e: &Expr, payload: &Type) -> Type {
-        let result = self.control.iter().rev().find_map(|f| match f {
-            ControlFrame::Function { expected, .. } => Some(expected.clone()),
-            _ => None,
-        });
+        let result = self.try_return_type();
         match result {
             Some(Type::Named(n, args)) if n == "Option" && args.len() == 1 => {}
             Some(Type::Infer) => {}
@@ -44,8 +31,81 @@ impl Checker<'_> {
                 return Type::Infer;
             }
         }
-        self.option_tries.insert((e.span.start, e.span.end));
+        self.early_tries
+            .insert((e.span.start, e.span.end), EarlyTry::Option);
         payload.clone()
+    }
+
+    fn try_return_type(&self) -> Option<Type> {
+        self.control.iter().rev().find_map(|frame| match frame {
+            ControlFrame::Function { expected, .. } => Some(expected.clone()),
+            _ => None,
+        })
+    }
+
+    pub(super) fn try_result(
+        &mut self,
+        e: &Expr,
+        value: &Expr,
+        env: &Env,
+        ok: &Type,
+        error: &Type,
+    ) -> Type {
+        // A bare Err has no success payload to infer; give it a concrete layout.
+        let result = if *ok == Type::Infer {
+            Type::unit()
+        } else {
+            ok.clone()
+        };
+        let effect = Effect {
+            label: None,
+            name: "Fail".into(),
+            args: vec![error.clone()],
+        };
+        let matches = |actual: &Effect| {
+            actual.name == effect.name
+                && actual.args.len() == 1
+                && compatible(&actual.args[0], error)
+                && bound_capabilities(&actual.args[0]) == bound_capabilities(error)
+        };
+        let admits_fail = self.active_effect(&effect).map_or_else(
+            || {
+                self.allowed
+                    .instances
+                    .iter()
+                    .any(|inst| inst.label.is_none() && matches(inst))
+            },
+            |inst| matches(&inst),
+        );
+        if !admits_fail
+            && let Some(Type::Named(name, args)) = self.try_return_type()
+            && name == "Result"
+            && let [_, return_error] = args.as_slice()
+            && compatible(return_error, error)
+            && (*error == Type::Infer
+                || bound_capabilities(return_error) == bound_capabilities(error))
+        {
+            let needs_annotation = *ok == Type::Infer
+                || (*return_error != Type::Infer
+                    && matches!(error, Type::Infer | Type::IntLiteral(_)));
+            let annotation = needs_annotation.then(|| {
+                Type::Named(
+                    "Result".into(),
+                    vec![crate::numeric::default_type(&result), return_error.clone()],
+                )
+            });
+            self.early_tries
+                .insert((e.span.start, e.span.end), EarlyTry::Result { annotation });
+        } else {
+            self.require_effect(&effect, env, e.span.clone());
+            if *ok == Type::Infer {
+                self.constrain_literals(
+                    value,
+                    &Type::Named("Result".into(), vec![result.clone(), error.clone()]),
+                );
+            }
+        }
+        result
     }
 }
 
@@ -56,7 +116,11 @@ fn payload(k: usize) -> String {
 
 /// Rewrites every `?` whose span is in `tries` in `module`. `after` is past
 /// every span the module's checked world uses.
-pub(super) fn desugar(module: &Module, tries: &BTreeSet<(usize, usize)>, after: usize) -> Module {
+pub(super) fn desugar(
+    module: &Module,
+    tries: &BTreeMap<(usize, usize), EarlyTry>,
+    after: usize,
+) -> Module {
     let mut module = module.clone();
     let mut next = after;
     let mut count = 0;
@@ -88,20 +152,20 @@ fn fresh(next: &mut usize) -> Span {
 
 fn rewrite_expr(
     e: &mut Expr,
-    tries: &BTreeSet<(usize, usize)>,
+    tries: &BTreeMap<(usize, usize), EarlyTry>,
     next: &mut usize,
     count: &mut usize,
 ) {
     for child in children(e) {
         rewrite_expr(child, tries, next, count);
     }
-    if !tries.contains(&(e.span.start, e.span.end)) {
+    let Some(exit) = tries.get(&(e.span.start, e.span.end)) else {
         return;
-    }
+    };
     let ExprKind::Try(value) = &mut e.kind else {
         return;
     };
-    let value = std::mem::replace(
+    let mut value = std::mem::replace(
         &mut **value,
         Expr {
             kind: ExprKind::Tuple(vec![]),
@@ -109,37 +173,87 @@ fn rewrite_expr(
         },
     );
     let name = payload(*count);
+    let error = format!("$try_error{count}");
     *count += 1;
-    // The `?` token.
     let question = e.span.end.saturating_sub(1)..e.span.end;
-    let some = Pattern {
-        integer_kind: None,
-        kind: PatternKind::Constructor {
-            name: "Option::Some".into(),
-            fields: vec![(
-                "0".into(),
-                Pattern {
-                    integer_kind: None,
-                    kind: PatternKind::Bind(name.clone()),
-                    span: question.clone(),
+    let (success, failure, err_binder, exit_value) = match exit {
+        EarlyTry::Option => (
+            "Option::Some",
+            "Option::None",
+            None,
+            ExprKind::Name("Option::None".into()),
+        ),
+        EarlyTry::Result { annotation } => {
+            if let Some(ty) = annotation {
+                let scrutinee = format!("$try_value{count}");
+                value = Expr {
+                    kind: ExprKind::Block {
+                        statements: vec![Statement::Let {
+                            pat: Pattern {
+                                integer_kind: None,
+                                kind: PatternKind::Bind(scrutinee.clone()),
+                                span: fresh(next),
+                            },
+                            ty: ty.clone(),
+                            value,
+                            mutable: false,
+                        }],
+                        tail: Some(Box::new(Expr {
+                            kind: ExprKind::Name(scrutinee),
+                            span: fresh(next),
+                        })),
+                    },
+                    span: fresh(next),
+                };
+            }
+            (
+                "Result::Ok",
+                "Result::Err",
+                Some(error.clone()),
+                ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Name("Result::Err".into()),
+                        span: fresh(next),
+                    }),
+                    types: vec![],
+                    args: vec![Arg {
+                        pass: Pass::Sink,
+                        explicit: false,
+                        expr: Expr {
+                            kind: ExprKind::Name(error),
+                            span: fresh(next),
+                        },
+                    }],
                 },
-            )],
-            named: false,
-        },
-        span: e.span.clone(),
+            )
+        }
     };
-    let none = Pattern {
+    let constructor = |constructor: &str, binder: Option<String>, span: Span| Pattern {
         integer_kind: None,
         kind: PatternKind::Constructor {
-            name: "Option::None".into(),
-            fields: vec![],
+            name: constructor.into(),
+            fields: binder
+                .into_iter()
+                .map(|name| {
+                    (
+                        "0".into(),
+                        Pattern {
+                            integer_kind: None,
+                            kind: PatternKind::Bind(name),
+                            span: question.clone(),
+                        },
+                    )
+                })
+                .collect(),
             named: false,
         },
-        span: question.clone(),
+        span,
     };
+    let success = constructor(success, Some(name.clone()), e.span.clone());
+    let failure = constructor(failure, err_binder, question.clone());
     let exit = Expr {
         kind: ExprKind::Return(Some(Box::new(Expr {
-            kind: ExprKind::Name("Option::None".into()),
+            kind: exit_value,
             span: fresh(next),
         }))),
         span: question,
@@ -150,7 +264,7 @@ fn rewrite_expr(
     };
     e.kind = ExprKind::Match {
         value: Box::new(value),
-        arms: vec![(some, use_payload), (none, exit)],
+        arms: vec![(success, use_payload), (failure, exit)],
     };
 }
 
