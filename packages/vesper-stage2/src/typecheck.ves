@@ -12,7 +12,7 @@ use @vesper/check-core-typing::regions::{type_contains_capability};
 use @vesper/check-regions-seqs::regions::{
     box_label, box_type, normalize, watermark_label, watermark_type
 };
-use @vesper/check-core-typing::relations::{infer, refine_annotation};
+use @vesper/check-core-typing::relations::{compatible, infer, refine_annotation};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
@@ -122,6 +122,7 @@ struct Tc {
     region_in_closure_body: bool,
     region_observed: u32,
     region_fault: Option[RegionFault],
+    sequence_view_fault: Option[SequenceViewFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -193,6 +194,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         region_in_closure_body: false,
         region_observed: empty_row,
         region_fault: Option::None,
+        sequence_view_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -1767,6 +1769,144 @@ fn check_region_call_argument(inout tc: Tc, expected: u32, actual: u32, argument
     }
 }
 
+const SEQUENCE_VIEW_MODE: u8 = 1;
+const SEQUENCE_VIEW_PLACE: u8 = 2;
+const SEQUENCE_VIEW_ELEMENT: u8 = 3;
+const SEQUENCE_VIEW_OVERLAP: u8 = 4;
+
+copy struct SequenceViewFault {
+    problem: u8,
+    start: u64,
+    stop: u64,
+}
+
+// A shared implicit view borrows the entire sequence at a local place.
+// Store the field path from leaf to root so a whole-place argument
+// overlaps every projection while distinct fields remain disjoint.
+fn sequence_place(in a: Ast, id: u64, indexed: bool, inout fields: ChunkSeq[u32]) -> u32 {
+    let mut current = id;
+    loop {
+        let expr = a.ex(current);
+        if expr.kind == X_FIELD {
+            fields.push(n32(expr.b));
+            current = expr.a;
+        } else if indexed && expr.kind == X_INDEX {
+            // The implicit view covers the full sequence, including any
+            // explicit element or sub-slice of the same place.
+            current = expr.a;
+        } else if expr.kind == X_NAME {
+            return n32(expr.a);
+        } else {
+            return NONE32;
+        }
+    }
+}
+
+fn sequence_place_overlaps(in a: Ast, id: u64, root: u32, in fields: ChunkSeq[u32]) -> bool {
+    let mut other = ChunkSeq::new[u32]();
+    if sequence_place(in a, id, true, inout other) != root {
+        return false;
+    }
+    let count = if fields.len() < other.len() {
+        fields.len()
+    } else {
+        other.len()
+    };
+    for i in 0..count {
+        let left = wrapping_sub(wrapping_sub(fields.len(), 1), i);
+        let right = wrapping_sub(wrapping_sub(other.len(), 1), i);
+        if u32_at(in fields, left) != u32_at(in other, right) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_sequence_view(in tc: Tc, wanted: u32, actual: u32) -> bool {
+    tc.types.kind(wanted) == TyKind::Named
+        && tc.types.name(wanted) == tc.world.k.slice
+        && tc.types.arity(wanted) == 1
+        && tc.types.kind(actual) == TyKind::Named
+        && tc.types.name(actual) == tc.world.k.chunk_seq
+        && tc.types.arity(actual) == 1
+}
+
+fn check_sequence_view(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    receiver: u64,
+    e: Ex,
+    ai: u64,
+    pm: Pm,
+    wanted: u32,
+    actual: u32
+) {
+    if tc.sequence_view_fault.is_some() || !is_sequence_view(in tc, wanted, actual) {
+        return;
+    }
+    let av = call_arg_expr(in a, e, ai);
+    let expr = a.ex(av);
+    let mut fields = ChunkSeq::new[u32]();
+    let root = sequence_place(in a, av, false, inout fields);
+    let slice_element = tc.types.arg(wanted, 0);
+    let sequence_element = tc.types.arg(actual, 0);
+    let checked = if pm.pass != TyPass::In || !call_arg_is_shared(in a, e, ai) {
+        Option::Some(SEQUENCE_VIEW_MODE)
+    } else if root == NONE32 || lookup_var(in tc, root) == NONE32 {
+        Option::Some(SEQUENCE_VIEW_PLACE)
+    } else if !compatible(in tc.types, tc.world.k, slice_element, sequence_element) {
+        Option::Some(SEQUENCE_VIEW_ELEMENT)
+    } else {
+        let offset: u64 = if receiver == NONE64 { 0 } else { 1 };
+        let mut overlap = receiver != NONE64
+            && a.param(f.param_start).pass != TyPass::In
+            && sequence_place_overlaps(in a, receiver, root, in fields);
+        for i in 0..e.n {
+            let index = wrapping_add(i, offset);
+            if i != ai && index < f.param_count {
+                let other = a.param(wrapping_add(f.param_start, index));
+                if (other.pass != TyPass::In || !call_arg_is_shared(in a, e, i))
+                    && sequence_place_overlaps(in a, call_arg_expr(in a, e, i), root, in fields)
+                {
+                    overlap = true;
+                    break;
+                }
+            }
+        }
+        if overlap {
+            Option::Some(SEQUENCE_VIEW_OVERLAP)
+        } else {
+            Option::None
+        }
+    };
+    match checked {
+        Option::Some(problem) => {
+            tc.sequence_view_fault = Option::Some(SequenceViewFault {
+                problem: problem,
+                start: expr.s0,
+                stop: expr.s1
+            });
+        },
+        Option::None => {},
+    }
+}
+
+fn write_sequence_view_fault(fault: SequenceViewFault, inout output: ChunkSeq[u8]) {
+    let message = match fault.problem {
+        SEQUENCE_VIEW_MODE => "E0403 implicit sequence views require shared in arguments",
+        SEQUENCE_VIEW_PLACE => "E0200 borrow an implicit sequence view from a local place",
+        SEQUENCE_VIEW_ELEMENT => "E0200 implicit sequence views preserve the element type",
+        SEQUENCE_VIEW_OVERLAP => "E0301 implicit sequence view overlaps an exclusive argument",
+        _ => "E0200 invalid implicit sequence view",
+    };
+    output.extend(in message.as_bytes());
+    output.extend(in " at ".as_bytes());
+    push_decimal(inout output, fault.start);
+    output.extend(in "..".as_bytes());
+    push_decimal(inout output, fault.stop);
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -1777,6 +1917,7 @@ fn check_fn_call(
     expected: u32
 ) -> u32 {
     observe_region_call(inout tc, f.effects, false);
+    let receiver = if receiver_ty == NONE32 { NONE64 } else { ce.a };
     check_region_call_row(inout tc, f.effects, e);
     check_sugar_call_access(
         inout tc,
@@ -1791,19 +1932,17 @@ fn check_fn_call(
         check_sugar_call_row(inout tc, e, f.effects);
         let p_off: u64 = if receiver_ty != NONE32 { 1 } else { 0 };
         for ai in 0..e.n {
-            let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
+            let av = call_arg_expr(in a, e, ai);
             let pi = wrapping_add(ai, p_off);
-            let pt = if pi < f.param_count {
-                match a.pms.try_get(wrapping_add(f.param_start, pi)) {
-                    Option::Some(pm) => pm.ty,
-                    Option::None => tc.infer_ty,
-                }
+            if pi < f.param_count {
+                let pm = a.param(wrapping_add(f.param_start, pi));
+                let at = check_expr(inout tc, in a, av, pm.ty);
+                check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, pm.ty, at);
+                check_region_call_argument(inout tc, pm.ty, at, a.ex(av));
+                constrain_literals(inout tc, in a, av, pm.ty);
             } else {
-                tc.infer_ty
-            };
-            let at = check_expr(inout tc, in a, av, pt);
-            check_region_call_argument(inout tc, pt, at, a.ex(av));
-            constrain_literals(inout tc, in a, av, pt);
+                let _at = check_expr(inout tc, in a, av, tc.infer_ty);
+            }
         }
         record_span(inout tc, ce.s0, ce.s1, f.result);
         record_span(inout tc, e.s0, e.s1, f.result);
@@ -1840,7 +1979,7 @@ fn check_fn_call(
         p_off = 1;
     }
     for ai in 0..e.n {
-        let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
+        let av = call_arg_expr(in a, e, ai);
         let pi = wrapping_add(ai, p_off);
         let mut pt = tc.infer_ty;
         if pi < f.param_count {
@@ -1849,9 +1988,17 @@ fn check_fn_call(
                     pt = substitute(inout tc.types, pm.ty, in vars);
                     let at = check_expr(inout tc, in a, av, pt);
                     if f.generic_count > 0 && e.m == 0 {
-                        infer(inout tc.types, tc.world.k, pm.ty, at, in gnames, inout vars);
+                        let inferred = if is_sequence_view(in tc, pt, at) {
+                            let name = tc.world.k.slice;
+                            let elem = tc.types.arg(at, 0);
+                            named1(inout tc, name, elem)
+                        } else {
+                            at
+                        };
+                        infer(inout tc.types, tc.world.k, pm.ty, inferred, in gnames, inout vars);
                     }
                     let target = substitute(inout tc.types, pm.ty, in vars);
+                    check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
                     check_region_call_argument(inout tc, target, at, a.ex(av));
                     constrain_literals(inout tc, in a, av, target);
                 },
@@ -1909,6 +2056,10 @@ const CALL_ARG_STRIDE: u64 = 2;
 
 fn call_arg_expr(in a: Ast, e: Ex, ai: u64) -> u64 {
     u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, CALL_ARG_STRIDE), 1)))
+}
+
+fn call_arg_is_shared(in a: Ast, e: Ex, ai: u64) -> bool {
+    u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(ai, CALL_ARG_STRIDE))) == widen_u64(TyPass::In)
 }
 
 // The name a call `e` calls when it is a plain name not bound as a local
@@ -4161,6 +4312,7 @@ fn check_fn_with_literal_typing(
     tc.lit_mismatch = false;
     let violation = tc.sugar_violation;
     let region_fault = tc.region_fault;
+    let sequence_view_fault = tc.sequence_view_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4178,6 +4330,7 @@ fn check_fn_with_literal_typing(
         tc.lit_probe = true;
         tc.sugar_violation = violation;
         tc.region_fault = region_fault;
+        tc.sequence_view_fault = sequence_view_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4188,6 +4341,7 @@ fn check_fn_with_literal_typing(
     undo_trait_calls(inout tc, n_tcalls);
     tc.sugar_violation = violation;
     tc.region_fault = region_fault;
+    tc.sequence_view_fault = sequence_view_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4227,6 +4381,7 @@ fn dummy_tc(k: Known) -> Tc {
         region_in_closure_body: false,
         region_observed: empty_row,
         region_fault: Option::None,
+        sequence_view_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4287,6 +4442,7 @@ fn rebuild_tc(
         region_in_closure_body: tc_region_in_closure_body,
         region_observed: tc_region_observed,
         region_fault: tc_region_fault,
+        sequence_view_fault: tc_sequence_view_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4390,6 +4546,7 @@ fn rebuild_tc(
         region_in_closure_body: tc_region_in_closure_body,
         region_observed: tc_region_observed,
         region_fault: tc_region_fault,
+        sequence_view_fault: tc_sequence_view_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4512,7 +4669,7 @@ pub fn typecheck_ast_traits(
         let n_effs = tc.types.effs_len();
         tc.cur_fn = f.name;
         check_fn_with_literal_typing(inout tc, in a, f, n_spans, n_calls, n_pairs);
-        if tc.region_fault.is_some() {
+        if tc.region_fault.is_some() || tc.sequence_view_fault.is_some() {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
             m = stage2_heap_mark();
@@ -4619,13 +4776,19 @@ pub fn typecheck_ast_traits(
             );
             Option::None
         },
-        Option::None => {
-            let fault = if tc.sugar_violation != POLICY_OK {
-                tc.sugar_violation
-            } else {
-                primitive_failure(inout context, in a, in tc.sugar, in tc.sugar_checked_calls)
-            };
-            diagnose_policy_fault(in tc.sugar, fault)
+        Option::None => match tc.sequence_view_fault {
+            Option::Some(problem) => {
+                write_sequence_view_fault(problem, inout region_errors);
+                Option::None
+            },
+            Option::None => {
+                let fault = if tc.sugar_violation != POLICY_OK {
+                    tc.sugar_violation
+                } else {
+                    primitive_failure(inout context, in a, in tc.sugar, in tc.sugar_checked_calls)
+                };
+                diagnose_policy_fault(in tc.sugar, fault)
+            },
         },
     };
     (

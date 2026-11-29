@@ -340,6 +340,85 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_checks_implicit_sequence_view_loans() {
+    with_large_stack(|| {
+        let dir = fresh("sequence-view-loans");
+        let compiler = stage_a(&dir);
+        let source = r#"
+struct Buffers { left: ChunkSeq[u8], right: ChunkSeq[u8] }
+fn read[T: copy](in bytes: Slice[T], inout other: ChunkSeq[u8]) -> u64 {
+    other.push(7u8);
+    bytes.len() +% other.len()
+}
+fn main() -> u64 {
+    let mut buffers = Buffers { left: ChunkSeq::new[u8](), right: ChunkSeq::new[u8]() };
+    buffers.left.push(42u8);
+    40 +% read(buffers.left, inout buffers.right)
+}"#;
+        let component = build(&compiler, &dir, "disjoint-fields", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (label, source, diagnostic) in [
+            (
+                "inout-conversion",
+                r#"fn read(inout b: Slice[u8]) -> u64 { b.len() }
+                   fn main() -> u64 { let mut s = ChunkSeq::new[u8](); read(inout s) }"#,
+                "E0403",
+            ),
+            (
+                "overlap",
+                r#"fn read(in b: Slice[u8], inout s: ChunkSeq[u8]) -> u64 { b.len() }
+                   fn main() -> u64 { let mut s = ChunkSeq::new[u8](); read(s, inout s) }"#,
+                "E0301",
+            ),
+            (
+                "overlap-earlier-exclusive",
+                r#"fn read(inout s: ChunkSeq[u8], in b: Slice[u8]) -> u64 { b.len() }
+                   fn main() -> u64 { let mut s = ChunkSeq::new[u8](); read(inout s, s) }"#,
+                "E0301",
+            ),
+            (
+                "overlap-parent-place",
+                r#"struct Buffers { bytes: ChunkSeq[u8] }
+                   fn read(in b: Slice[u8], inout s: Buffers) -> u64 { b.len() }
+                   fn main() -> u64 {
+                       let mut s = Buffers { bytes: ChunkSeq::new[u8]() };
+                       read(s.bytes, inout s)
+                   }"#,
+                "E0301",
+            ),
+            (
+                "overlap-subslice",
+                r#"fn read(in all: Slice[u8], inout part: Slice[u8]) -> u64 { all.len() }
+                   fn main() -> u64 {
+                       let mut s = ChunkSeq::new[u8]();
+                       s.push(1u8);
+                       read(s, inout s[0..1])
+                   }"#,
+                "E0301",
+            ),
+            (
+                "wrong-element",
+                r#"fn read(in b: Slice[u64]) -> u64 { b.len() }
+                   fn main() -> u64 { let s = ChunkSeq::new[u8](); read(s) }"#,
+                "E0200",
+            ),
+            (
+                "temporary-sequence",
+                r#"fn read(in b: Slice[u8]) -> u64 { b.len() }
+                   fn main() -> u64 { read(ChunkSeq::new[u8]()) }"#,
+                "E0200",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains(diagnostic), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
