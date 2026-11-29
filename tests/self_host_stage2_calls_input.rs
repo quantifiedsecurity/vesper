@@ -95,15 +95,15 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 96;
+const MIN_SAME_FUNCTIONS: usize = 98;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option and Beacon preludes parsed from their files as Rust parses them,
-/// handler literal joins, `let` pattern spans compared within the body, and
-/// ebpf once or-pattern arms kept their callees).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21892;
+/// handler literal joins, `let` pattern spans compared within the body,
+/// ebpf once or-pattern arms kept their callees, and tuple arm joins).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21899;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -460,6 +460,14 @@ pub fn part(d: u64, in s: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] { if d !
 fn high(x: u64) -> u64 { wrapping_add(x, 1) }
 pub fn pick(x: u64) -> u64 { match x & 7 { 4 | 7 => low(x), 5 | 6 => high(x), 0 => 1, _ => 0 } }",
         &["high", "low", "pick"],
+    ),
+    // Tuple match arms join elementwise (ebpf's `op_src` and `alu_code`): a
+    // literal element takes another arm's integer kind.
+    (
+        "tuple_arms",
+        "pub fn src(x: u64, k: u8, s: u8, i: i32) -> (u8, u8, i32) { match x { 0 => (k, 0, i), _ => (k, s, 0) } }
+pub fn alu(x: u64, b: i8) -> (u8, i16) { match x { 0 => (1, 0), 1 => (2, 1), _ => (3, widen_i16(b)) } }",
+        &["alu", "src"],
     ),
     // A literal handler type bound to a `let` its uses type (`failed` is
     // `u64`): the handler's span takes that kind.
