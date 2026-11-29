@@ -748,6 +748,14 @@ Gamma = Gamma_0 * Gamma_1 * ... * Gamma_k    Gamma_0 |- p_0 : IntoOsStr ! eps_0 
 Gamma |- cmd"p_0 ... {e_j}" :_(1, linear) ProcCommand ! (eps_0 U ... U eps_k U {Alloc})
 ~~~
 
+## 11.10 Generate modules from interface schemas
+
+The manuscript proposes `[[codegen]]` entries in `Loom.toml` for Protocol Buffers, OpenAPI 3.1, and AsyncAPI 3.0. Each entry names a pinned WASI generator, declares its schema inputs and output limits, and gives the generated modules a path under `self::gen`. Schema-origin maps would connect diagnostics in generated code to the source field or endpoint.
+
+<!-- technical-detail -->
+
+Loom already provides an offline WASI step runner with content-addressed inputs. The proposed integration would reuse it, check the generated modules' effects against both the step declaration and package capability ceiling, and apply linear ownership rules to response handles, stream endpoints, and delivery acknowledgments. The manifest entries, module mounting, and schema generators are under review.
+
 # 12 Will a library change break its callers?
 
 An upgrade is source-compatible if an existing caller can still supply the same inputs, rely on the same results, and stay within its permissions and resource budgets.
