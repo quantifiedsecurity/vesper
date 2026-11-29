@@ -85,7 +85,7 @@ impl Session {
             }
             Step::VerifiedInput => {
                 // `[arch, os]`: the target the Vesper driver parsed
-                // (`verified_target` in modules/driver/src/lib.ves), or
+                // (`verified_target` in packages/vesper-driver-passes/src/lib.ves), or
                 // nothing when it is not one: the check and the refusal still
                 // come first, and 0 leaves the target's error to the driver.
                 // 1: the text holds the code generator's input, or the

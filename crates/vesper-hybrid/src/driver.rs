@@ -314,7 +314,7 @@ pub struct Session {
 }
 
 /// What `check::check` keeps between the parts the Vesper driver
-/// sequences (`check` in modules/driver/src/lib.ves, #1900).
+/// sequences (`check` in packages/vesper-driver-passes/src/lib.ves, #1900).
 #[derive(Default)]
 struct Checking {
     /// The module the next part checks when the untyped value-enum members
@@ -325,7 +325,7 @@ struct Checking {
     pending: Vec<Vec<vesper::ast::Diagnostic>>,
 }
 
-/// The passes (`step_*` in modules/driver/src/lib.ves).
+/// The passes (`step_*` in packages/vesper-driver-passes/src/lib.ves).
 ///
 /// New steps take a number from their group's range, so lanes adding steps
 /// in parallel (#1896) don't collide: 28-39 the front-end passes (#1900),
@@ -361,7 +361,7 @@ enum Step {
     EmitLean = 24,
     EmitClif = 26,
     // `check::check`'s parts, sequenced by `check` in
-    // modules/driver/src/lib.ves (#1900).
+    // packages/vesper-driver-passes/src/lib.ves (#1900).
     CheckUntyped = 28,
     CheckTensor = 29,
     CheckFrontend = 30,
@@ -566,6 +566,23 @@ fn utf8(arg: &[u8]) -> Result<&str, String> {
 /// rust=crate::driver::host` block of modules/driver/src/lib.ves).
 pub mod host {
     use super::*;
+    use std::cell::RefCell;
+
+    std::thread_local! {
+        /// The session between `hd_session` and `hd_free`. The Vesper
+        /// driver (@vesper/driver-passes) holds no session: its
+        /// `DriverHost` handler in modules/driver reaches this one (#2919).
+        /// Every call runs on the CLI thread.
+        static SESSION: RefCell<Option<Box<Session>>> = const { RefCell::new(None) };
+    }
+
+    /// `f` over the open session, or `missing` when none is open.
+    fn with_session<R>(missing: R, f: impl FnOnce(&mut Session) -> R) -> R {
+        SESSION.with(|cell| match cell.borrow_mut().as_deref_mut() {
+            Some(s) => f(s),
+            None => missing,
+        })
+    }
 
     /// The bytes of a lent `nocapture in CSlice[u8]`.
     ///
@@ -619,85 +636,79 @@ pub mod host {
         print!("{}", crate::HELP);
     }
 
-    /// A session over `@vesper/driver`'s record, or NULL when the record
-    /// does not decode.
+    /// Open the session over `@vesper/driver`'s record: 1, or 0 when the
+    /// record does not decode.
     ///
     /// # Safety
     /// `record` is a lent byte slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_session(record: *const u8, len: usize) -> *mut Session {
+    pub unsafe extern "C" fn hd_session(record: *const u8, len: usize) -> u32 {
         if binding::record_format() != RECORD_FORMAT {
-            return std::ptr::null_mut();
+            return 0;
         }
         // SAFETY: lent for the call.
         let record = unsafe { bytes(record, len) };
-        match Options::decode(record) {
-            Some(o) => {
-                // `cli()` sets them once the argument checks reach them; the
-                // driver's checks have all passed here.
-                if let Some(features) = o.slot(TARGET_FEATURES) {
-                    vesper::native::set_target_features(features);
-                }
-                Box::into_raw(Box::new(Session {
-                    o,
-                    loaded: None,
-                    loading: None,
-                    graph: None,
-                    reading: false,
-                    original: String::new(),
-                    source: String::new(),
-                    source_map: Vec::new(),
-                    parsed: None,
-                    checked: None,
-                    checking: Checking::default(),
-                    text: vec![],
-                    wasm_input: false,
-                    ebpf_input: false,
-                }))
-            }
-            None => std::ptr::null_mut(),
+        let Some(o) = Options::decode(record) else {
+            return 0;
+        };
+        // `cli()` sets them once the argument checks reach them; the
+        // driver's checks have all passed here.
+        if let Some(features) = o.slot(TARGET_FEATURES) {
+            vesper::native::set_target_features(features);
         }
+        let s = Box::new(Session {
+            o,
+            loaded: None,
+            loading: None,
+            graph: None,
+            reading: false,
+            original: String::new(),
+            source: String::new(),
+            source_map: Vec::new(),
+            parsed: None,
+            checked: None,
+            checking: Checking::default(),
+            text: vec![],
+            wasm_input: false,
+            ebpf_input: false,
+        });
+        SESSION.with(|cell| *cell.borrow_mut() = Some(s));
+        1
     }
 
-    /// Free a session (`sink`).
-    ///
-    /// # Safety
-    /// `s` came from `hd_session` and is freed once.
+    /// Close the session.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_free(s: *mut Session) {
-        if !s.is_null() {
-            // SAFETY: as documented.
-            drop(unsafe { Box::from_raw(s) });
-        }
+    pub extern "C" fn hd_free() {
+        drop(SESSION.with(|cell| cell.borrow_mut().take()));
     }
+
+    /// The text of a call with no open session.
+    const NO_SESSION: &[u8] = b"driver: no session";
 
     /// Run pass `step` with its argument: its count or 0, `FAIL` (the
     /// message is the session's text) or `PANIC`.
     ///
     /// # Safety
-    /// `s` is a live session lent `inout`; `arg` a lent byte slice.
+    /// `arg` is a lent byte slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_step(
-        s: *mut Session,
-        step: u32,
-        arg: *const u8,
-        len: usize,
-    ) -> i64 {
+    pub unsafe extern "C" fn hd_step(step: u32, arg: *const u8, len: usize) -> i64 {
         // SAFETY: lent for the call.
-        let (s, arg) = unsafe { (&mut *s, bytes(arg, len)) };
+        let arg = unsafe { bytes(arg, len) };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(step) = STEPS.iter().copied().find(|k| *k as u32 == step) else {
-            s.text = format!("driver: unknown pass {step}").into_bytes();
-            return FAIL;
-        };
-        match panic::catch_unwind(AssertUnwindSafe(|| s.step(step, arg))) {
-            Ok(Ok(n)) => n,
-            Ok(Err(message)) => {
-                s.text = message.into_bytes();
-                FAIL
+        with_session(PANIC, |s| {
+            let Some(step) = STEPS.iter().copied().find(|k| *k as u32 == step) else {
+                s.text = format!("driver: unknown pass {step}").into_bytes();
+                return FAIL;
+            };
+            match panic::catch_unwind(AssertUnwindSafe(|| s.step(step, arg))) {
+                Ok(Ok(n)) => n,
+                Ok(Err(message)) => {
+                    s.text = message.into_bytes();
+                    FAIL
+                }
+                Err(_) => PANIC,
             }
-            Err(_) => PANIC,
-        }
+        })
     }
 
     /// The session's `Parse` from a parse the Vesper driver ran over the
@@ -705,29 +716,25 @@ pub mod host {
     /// count. The text compiled is the source as read, with no sugar map.
     ///
     /// # Safety
-    /// `s` is a live session lent `inout`; `words` a lent word slice.
+    /// `words` is a lent word slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_parsed(s: *mut Session, words: *const u64, len: usize) -> i64 {
+    pub unsafe extern "C" fn hd_parsed(words: *const u64, len: usize) -> i64 {
         // SAFETY: lent for the call.
-        let s = unsafe { &mut *s };
-        let words = if len == 0 || words.is_null() {
-            &[][..]
-        } else {
-            // SAFETY: `words` is valid for `len` words for the call.
-            unsafe { std::slice::from_raw_parts(words, len) }
-        };
+        let words = unsafe { lent_words(words, len) };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match panic::catch_unwind(AssertUnwindSafe(|| {
-            let parsed = crate::vesper_hybrid::driver_parse(&s.original, words);
-            let n = count(parsed.diagnostics.len());
-            s.source = s.original.clone();
-            s.source_map = Vec::new();
-            s.parsed = Some(parsed);
-            n
-        })) {
-            Ok(n) => n,
-            Err(_) => PANIC,
-        }
+        with_session(PANIC, |s| {
+            match panic::catch_unwind(AssertUnwindSafe(|| {
+                let parsed = crate::vesper_hybrid::driver_parse(&s.original, words);
+                let n = count(parsed.diagnostics.len());
+                s.source = s.original.clone();
+                s.source_map = Vec::new();
+                s.parsed = Some(parsed);
+                n
+            })) {
+                Ok(n) => n,
+                Err(_) => PANIC,
+            }
+        })
     }
 
     /// The session's `Parse` from a source whose sugar the Vesper driver
@@ -739,101 +746,93 @@ pub mod host {
     /// under its source map. 0, or `FAIL` when `expansion` expands nothing.
     ///
     /// # Safety
-    /// `s` is a live session lent `inout`; `words` and `expansion` lent word
-    /// slices.
+    /// `words` and `expansion` are lent word slices.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn hd_parsed_sugar(
-        s: *mut Session,
         words: *const u64,
         len: usize,
         expansion: *const u64,
         expansion_len: usize,
     ) -> i64 {
         // SAFETY: lent for the call.
-        let (s, words, expansion) = unsafe {
-            (
-                &mut *s,
-                lent_words(words, len),
-                lent_words(expansion, expansion_len),
-            )
-        };
+        let (words, expansion) =
+            unsafe { (lent_words(words, len), lent_words(expansion, expansion_len)) };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match panic::catch_unwind(AssertUnwindSafe(|| {
-            let Ok(Some(expanded)) = crate::vesper_hybrid::driver_expansion(expansion) else {
-                s.text = b"driver: the sugar expansion expands nothing".to_vec();
-                return FAIL;
-            };
-            let mut parsed = crate::vesper_hybrid::driver_parse(&expanded.source, words);
-            let n = count(parsed.diagnostics.len());
-            parsed.module.sugar_origins = expanded.regions;
-            s.source_map = expanded
-                .mappings
-                .iter()
-                .map(|m| vesper::forge_frontend::SourceMapSegment {
-                    expanded: (&m.expanded).into(),
-                    original: (&m.original).into(),
-                    kind: if m.copied {
-                        vesper::forge_frontend::MapKind::Source
-                    } else {
-                        vesper::forge_frontend::MapKind::Generated
-                    },
-                    r#macro: None,
-                })
-                .collect();
-            s.source = expanded.source;
-            s.parsed = Some(parsed);
-            n
-        })) {
-            Ok(n) => n,
-            Err(_) => PANIC,
-        }
+        with_session(PANIC, |s| {
+            match panic::catch_unwind(AssertUnwindSafe(|| {
+                let Ok(Some(expanded)) = crate::vesper_hybrid::driver_expansion(expansion) else {
+                    s.text = b"driver: the sugar expansion expands nothing".to_vec();
+                    return FAIL;
+                };
+                let mut parsed = crate::vesper_hybrid::driver_parse(&expanded.source, words);
+                let n = count(parsed.diagnostics.len());
+                parsed.module.sugar_origins = expanded.regions;
+                s.source_map = expanded
+                    .mappings
+                    .iter()
+                    .map(|m| vesper::forge_frontend::SourceMapSegment {
+                        expanded: (&m.expanded).into(),
+                        original: (&m.original).into(),
+                        kind: if m.copied {
+                            vesper::forge_frontend::MapKind::Source
+                        } else {
+                            vesper::forge_frontend::MapKind::Generated
+                        },
+                        r#macro: None,
+                    })
+                    .collect();
+                s.source = expanded.source;
+                s.parsed = Some(parsed);
+                n
+            })) {
+                Ok(n) => n,
+                Err(_) => PANIC,
+            }
+        })
     }
 
     /// The package graph `LoadPackage` read, as the Vesper driver
-    /// assembled it (`assembled_words` of modules/driver/src/assemble.ves,
-    /// #1986): `LoadPackage`'s result for it.
+    /// assembled it (`assembled_words` of
+    /// packages/vesper-driver-passes/src/assemble.ves, #1986):
+    /// `LoadPackage`'s result for it.
     ///
     /// # Safety
-    /// `s` is a live session lent `inout`; `words` a lent word slice.
+    /// `words` is a lent word slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_assembled(s: *mut Session, words: *const u64, len: usize) -> i64 {
+    pub unsafe extern "C" fn hd_assembled(words: *const u64, len: usize) -> i64 {
         // SAFETY: lent for the call.
-        let s = unsafe { &mut *s };
-        let words = if len == 0 || words.is_null() {
-            &[][..]
-        } else {
-            // SAFETY: `words` is valid for `len` words for the call.
-            unsafe { std::slice::from_raw_parts(words, len) }
-        };
+        let words = unsafe { lent_words(words, len) };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The Vesper assembly between the two timers is the assemble
         // cost's Vesper time; the stats' load time adds it.
         let timer = crate::vesper_hybrid::driver_load_timer();
-        match panic::catch_unwind(AssertUnwindSafe(|| {
-            let o = &s.o;
-            let rust =
-                || packages::load_for_target(Path::new(o.input()), o.target(), o.include_tests);
-            let assembled = if let Some(graph) = s.graph.take() {
-                crate::vesper_hybrid::driver_graph_assembled(graph, words, rust)
-            } else if let Some(loading) = s.loading.take() {
-                crate::vesper_hybrid::driver_assembled(loading, words, rust)
-            } else {
-                s.text = b"driver: no package graph".to_vec();
-                return FAIL;
-            };
-            let n = match assembled {
-                Ok(assembled) => s.package_loaded(assembled),
-                Err(message) => {
-                    s.text = message.into_bytes();
-                    FAIL
-                }
-            };
-            timer.stop();
-            n
-        })) {
-            Ok(n) => n,
-            Err(_) => PANIC,
-        }
+        with_session(PANIC, |s| {
+            match panic::catch_unwind(AssertUnwindSafe(|| {
+                let o = &s.o;
+                let rust =
+                    || packages::load_for_target(Path::new(o.input()), o.target(), o.include_tests);
+                let assembled = if let Some(graph) = s.graph.take() {
+                    crate::vesper_hybrid::driver_graph_assembled(graph, words, rust)
+                } else if let Some(loading) = s.loading.take() {
+                    crate::vesper_hybrid::driver_assembled(loading, words, rust)
+                } else {
+                    s.text = b"driver: no package graph".to_vec();
+                    return FAIL;
+                };
+                let n = match assembled {
+                    Ok(assembled) => s.package_loaded(assembled),
+                    Err(message) => {
+                        s.text = message.into_bytes();
+                        FAIL
+                    }
+                };
+                timer.stop();
+                n
+            })) {
+                Ok(n) => n,
+                Err(_) => PANIC,
+            }
+        })
     }
 
     /// 1 when the Vesper driver parses a standalone source itself (the
@@ -847,32 +846,37 @@ pub mod host {
     /// with the write error as the session's text.
     ///
     /// # Safety
-    /// `s` is a live session lent `inout`; `text` a lent byte slice.
+    /// `text` is a lent byte slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_write(s: *mut Session, text: *const u8, len: usize) -> i64 {
+    pub unsafe extern "C" fn hd_write(text: *const u8, len: usize) -> i64 {
         // SAFETY: lent for the call.
-        let (s, text) = unsafe { (&mut *s, bytes(text, len)) };
-        match crate::write(None, text) {
+        let text = unsafe { bytes(text, len) };
+        with_session(PANIC, |s| match crate::write(None, text) {
             Ok(()) => 0,
             Err(message) => {
                 s.text = message.into_bytes();
                 FAIL
             }
-        }
+        })
     }
 
-    /// Copy the session's text into `buf` when it fits; its length.
+    /// Copy the session's text into `buf` when it fits; its length (the
+    /// text with no open session says so).
     ///
     /// # Safety
-    /// `s` is a live session lent `in`; `buf` a lent writable slice.
+    /// `buf` is a lent writable slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_text(s: *const Session, buf: *mut u8, len: usize) -> i64 {
-        // SAFETY: lent for the call.
-        let s = unsafe { &*s };
-        if s.text.len() <= len && !buf.is_null() {
-            // SAFETY: `buf` holds `len >= text.len()` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(s.text.as_ptr(), buf, s.text.len()) };
-        }
-        count(s.text.len())
+    pub unsafe extern "C" fn hd_text(buf: *mut u8, len: usize) -> i64 {
+        let copy = |text: &[u8]| {
+            if text.len() <= len && !buf.is_null() {
+                // SAFETY: `buf` holds `len >= text.len()` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len()) };
+            }
+            count(text.len())
+        };
+        SESSION.with(|cell| match cell.borrow().as_deref() {
+            Some(s) => copy(&s.text),
+            None => copy(NO_SESSION),
+        })
     }
 }
