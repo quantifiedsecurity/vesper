@@ -282,6 +282,12 @@ const SEQ_COMPARE_BYTES: u64 = 49;
 const BYTES_EQ_LABEL: Str = "BytesEq";
 const EQ_IGNORE_CASE_LABEL: Str = "EqIgnoreAsciiCase";
 const BYTES_CMP_LABEL: Str = "BytesCmp";
+// `s[lo..hi]` of a slice or `ChunkSeq` (`SeqOp::SubSlice`, #2653): the
+// form and whether the receiver is a `ChunkSeq`. Its interval fault calls
+// the sequence runtime.
+const SEQ_SUB_SLICE: u64 = 50;
+const SUB_SLICE_LABEL: Str = "SubSlice";
+const SUB_SLICE_OPERANDS: u64 = 3;
 const FIND_BYTE_LABEL: Str = "FindByte";
 const FIND_EITHER_LABEL: Str = "FindEither";
 const FIND_BYTE_OPERANDS: u64 = 2;
@@ -3736,6 +3742,17 @@ impl Gen {
                 }
             }
         }
+        if n == SUB_SLICE_OPERANDS
+            && (slice || chunk)
+            && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
+        {
+            if kept != 0 || self.body_any_call_lends(widen_u64(i.dest)) {
+                return false;
+            }
+            extra.push(SEQ_SUB_SLICE);
+            extra.push(if chunk { 1 } else { 0 });
+            return true;
+        }
         let fold = self.ctx.names.spells(label, in EQ_IGNORE_CASE_LABEL.as_bytes());
         let order = self.ctx.names.spells(label, in BYTES_CMP_LABEL.as_bytes());
         if n == 2 && (fold || order || self.ctx.names.spells(label, in BYTES_EQ_LABEL.as_bytes())) {
@@ -4157,6 +4174,29 @@ impl Gen {
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
                 if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    if self.program.op(at) == PASS_INOUT && self.program.op(inc(at)) == v {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Whether any call of the function, foreign or not, takes value `v`
+    // `inout`: a `s[lo..hi]` view lent so is lowered from its place
+    // expression by the Rust walk, which the plan does not follow.
+    fn body_any_call_lends(in self, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call {
                     continue;
                 }
                 for k in 0..self.program.op(inc(i.a)) {
@@ -5005,6 +5045,7 @@ impl Gen {
                     || pool.label == self.ops.seq_extend
                     || pool.label == self.ops.seq_str_reserve
                     || pool.label == self.ops.seq_with_capacity
+                    || self.ctx.names.spells(pool.label, in SUB_SLICE_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {

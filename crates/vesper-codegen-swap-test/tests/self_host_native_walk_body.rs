@@ -6541,3 +6541,76 @@ fn vesper_compare_bytes_match() {
 /// `COMPARE_BYTES`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_COMPARE_BYTES_EMITTED: u64 = 12;
+
+/// Interval views (`SeqOp::SubSlice`, #2653): `s[lo..end]` of a slice
+/// handed to a scan, as prism target's `find` reads, and of a
+/// `ChunkSeq`; an interval fault calls the sequence runtime.
+const SUB_SLICES: &str = "
+fn first_byte(in s: Slice[u8], b: u8) -> Option[u64] {
+    s.find_byte(b)
+}
+
+fn find(in s: Slice[u8], lo: u64, hi: u64, b: u8) -> u64 {
+    let end = if hi < s.len() { hi } else { s.len() };
+    if lo < end {
+        match first_byte(in s[lo..end], b) {
+            Option::Some(i) => {
+                return wrapping_add(lo, i);
+            },
+            Option::None => (),
+        }
+    }
+    hi
+}
+
+fn tail_len(in s: ChunkSeq[u64], lo: u64) -> u64 {
+    let t = s[lo..s.len()];
+    t.len()
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..30 {
+        s.push(1);
+    }
+    s.push(9);
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(4);
+    w.push(5);
+    w.push(6);
+    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1))
+}
+";
+
+#[test]
+fn vesper_sub_slices_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SUB_SLICES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("sub_slices", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "sub_slices: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SUB_SLICES_EMITTED / 2
+        } else {
+            MIN_SUB_SLICES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} interval-view functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SUB_SLICES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_SUB_SLICES_EMITTED: u64 = 12;
