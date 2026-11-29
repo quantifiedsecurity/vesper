@@ -831,7 +831,7 @@ fn place_ir_measured_decode(outputs: &[Vec<u64>], inputs: &[(Vec<u8>, ir_words::
 /// in a debug build, so every sixteenth stage (the other tests already
 /// cover every stage; this one checks the harness).
 fn pass_harness(write: &Entry, s: &Stage, position: usize, t: &mut Tally, caught: &mut usize) {
-    if position % HARNESS_STEP == 0 {
+    if position.is_multiple_of(HARNESS_STEP) {
         let same = ir_words::compare_pass(s.world, &s.program, |_| {}, |i| write.words(i));
         t.skipped += same.skipped as usize;
         if !same.agrees() {
