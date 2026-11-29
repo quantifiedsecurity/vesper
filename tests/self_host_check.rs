@@ -358,6 +358,8 @@ fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
             // outside this corpus; its `fmt` sugar hides its loops from the
             // default parse, so it would otherwise join as a loop-free source.
             || path.ends_with("packages/vesper-driver-passes")
+            // Its front (#2922), split out of it.
+            || path.ends_with("packages/vesper-driver-front")
         {
             continue;
         }

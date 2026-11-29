@@ -1,6 +1,6 @@
 //! The Vesper driver's package load (#1986): the driver reads the package
-//! graph itself (packages/vesper-driver-passes/src/load.ves, slice 2) and assembles it
-//! with `@vesper/check-names-packages` (packages/vesper-driver-passes/src/assemble.ves).
+//! graph itself (packages/vesper-driver-front/src/load.ves, slice 2) and assembles it
+//! with `@vesper/check-names-packages` (packages/vesper-driver-front/src/assemble.ves).
 //! For every Loom package of the corpus (the loader's accept and reject
 //! fixtures included), `vesper check` must print what the default compiler
 //! prints, and at `VESPER_HYBRID_STATS=time` the loaded package must equal
