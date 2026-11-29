@@ -6432,6 +6432,65 @@ fn vesper_failing_sret_calls_match() {
 /// both comparisons of a JIT-running host.
 const MIN_FAILING_SRET_EMITTED: u64 = 8;
 
+/// A sequence local lent `inout` to a call (#2909), as flux's `cdc_ingest`
+/// lends its cursor and stats to `cdc_decode`: the handle word goes through
+/// a slot and is read back after the call.
+const LENT_SEQ_CALLS: &str = "
+fn fill(inout out: ChunkSeq[u64], n: u64) {
+    for i in 0..n {
+        out.push(i);
+    }
+}
+fn ingest(inout next: ChunkSeq[u64], inout stats: ChunkSeq[i64], n: u64) {
+    fill(inout next, n);
+    stats.push(wrapping_i64(n));
+}
+fn total(n: u64) -> u64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    fill(inout s, n);
+    s.len()
+}
+fn main() -> i64 {
+    let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stats: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    ingest(inout next, inout stats, 3);
+    wrapping_i64(wrapping_add(wrapping_add(next.len(), total(4)), stats.len()))
+}
+";
+
+#[test]
+fn vesper_lent_seq_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LENT_SEQ_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("lent seq calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "lent seq calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_LENT_SEQ_EMITTED / 2
+        } else {
+            MIN_LENT_SEQ_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} lent seq call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `LENT_SEQ_CALLS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_LENT_SEQ_EMITTED: u64 = 10;
+
 /// Calls whose struct or sequence result owns a sequence (#2909), as
 /// semver's `compare`, aura's `audit_tree` and the hybrid modules'
 /// `*_input_new` hand on their helpers' results: written through the

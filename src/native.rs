@@ -4344,6 +4344,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                     || in_aggregate(p)
                     || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
                     || (p.pass == Pass::Inout && lent_type(&p.ty))
+                    // A sequence local lent `inout` (#2909) is its handle
+                    // word, lent as a scalar local is.
+                    || (p.pass == Pass::Inout && handle_type(&p.ty))
             })
         {
             return None;
