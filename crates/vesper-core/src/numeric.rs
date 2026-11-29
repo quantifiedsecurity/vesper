@@ -95,6 +95,15 @@ pub fn wrapping_name(op: &str) -> Option<&'static str> {
 pub fn wrapping_operator(op: &str) -> Option<&'static str> {
     op.strip_suffix('%').and_then(wrapping_name)
 }
+/// The arithmetic operation of a saturating infix operator.
+pub fn saturating_operator(op: &str) -> Option<&'static str> {
+    match op {
+        "+|" => Some("+"),
+        "-|" => Some("-"),
+        "*|" => Some("*"),
+        _ => None,
+    }
+}
 /// Whether an operator may raise `Fail[ArithOverflow]` on integer operands.
 pub fn may_overflow(op: &str, kind: IntegerKind) -> bool {
     matches!(op, "+" | "-" | "*" | "+=" | "-=" | "*=")
@@ -356,6 +365,26 @@ impl IntegerKind {
         } else {
             Err(ArithFailure::Overflow)
         }
+    }
+    /// Add, subtract or multiply and clamp to the integer kind’s range.
+    /// `u128` values use their full-width bit patterns.
+    pub fn saturating(self, op: &str, a: i128, b: i128) -> Option<i128> {
+        if self == Self::U128 {
+            let (a, b) = (a as u128, b as u128);
+            return Some(match op {
+                "+" => a.saturating_add(b),
+                "-" => a.saturating_sub(b),
+                "*" => a.saturating_mul(b),
+                _ => return None,
+            } as i128);
+        }
+        let result = match op {
+            "+" => a.saturating_add(b),
+            "-" => a.saturating_sub(b),
+            "*" => a.saturating_mul(b),
+            _ => return None,
+        };
+        Some(result.clamp(self.min(), self.max()))
     }
     /// Checked value-level negation.
     pub fn checked_neg(self, a: i128) -> Option<i128> {

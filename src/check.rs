@@ -2264,14 +2264,18 @@ impl Checker<'_> {
             {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
-            ExprKind::Binary(op, l, r) if crate::numeric::wrapping_operator(op).is_some() => self
-                .wrapping_operands(
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::wrapping_operator(op).is_some()
+                    || crate::numeric::saturating_operator(op).is_some() =>
+            {
+                self.total_integer_operands(
                     op,
                     [l.as_ref(), r.as_ref()].into_iter(),
                     env,
                     e.span.clone(),
                     expected,
-                ),
+                )
+            }
             ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
                 let arithmetic = bit || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
@@ -4523,10 +4527,10 @@ impl Checker<'_> {
                 );
             }
         }
-        self.wrapping_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
+        self.total_integer_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
     }
 
-    fn wrapping_operands<'a>(
+    fn total_integer_operands<'a>(
         &mut self,
         spelling: &str,
         operands: impl Iterator<Item = &'a Expr> + Clone,
@@ -4605,6 +4609,8 @@ impl Checker<'_> {
                     .and_then(crate::numeric::wrapping_intrinsic)
                 {
                     k.wrapping(op, a, b)
+                } else if let Some(base) = crate::numeric::saturating_operator(op) {
+                    k.saturating(base, a, b)?
                 } else if crate::numeric::wrapping_shift(op).is_some() {
                     k.shift(op, a, b).ok()?
                 } else {

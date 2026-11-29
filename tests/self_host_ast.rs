@@ -999,6 +999,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
         "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 }",
         "fn f() { -1; - -1; -x; !x; ~x; -1.5; - 0; a = b = c; a += 1; a.b.c?.d(); S { x, y: 1 }; if S {} {}; (1,); (); (1, 2); ((1)) }",

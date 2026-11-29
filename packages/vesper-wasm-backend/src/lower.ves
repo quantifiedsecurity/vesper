@@ -4435,6 +4435,32 @@ impl L {
         if !is_int(lhs_scalar) || !is_int(rhs_scalar) {
             Fail::raise(werr_syms(K_UNSUPPORTED, U_OPERATION, 252, self.cur_fn.inst.base, op_sym));
         }
+        if self.is_op(op_sym, "<<%") || self.is_op(op_sym, ">>%") {
+            let wasm_op = if self.is_op(op_sym, "<<%") {
+                OP_I64_SHL
+            } else if ik_unsigned(lhs_scalar) {
+                OP_I64_SHR_U
+            } else {
+                OP_I64_SHR_S
+            };
+            self.cur_fn.code.get(lhs);
+            self.cur_fn.code.get(rhs);
+            self.cur_fn.code.u64_const(wrapping_sub(ik_bits(lhs_scalar), 1));
+            self.cur_fn.code.op(OP_I64_AND);
+            self.cur_fn.code.op(wasm_op);
+            if ik_unsigned(lhs_scalar) {
+                self.cur_fn.code.u64_const(ik_mask(lhs_scalar));
+                self.cur_fn.code.op(OP_I64_AND);
+            } else if ik_bits(lhs_scalar) < 64 {
+                let shift = wrapping_sub(64, ik_bits(lhs_scalar));
+                self.cur_fn.code.u64_const(shift);
+                self.cur_fn.code.op(OP_I64_SHL);
+                self.cur_fn.code.u64_const(shift);
+                self.cur_fn.code.op(OP_I64_SHR_S);
+            }
+            self.cur_fn.code.set(result);
+            return result;
+        }
         let kind = if ik_unsigned(lhs_scalar) {
             lhs_scalar
         } else {
@@ -4480,6 +4506,41 @@ impl L {
                 self.cur_fn.code.u64_const(shift);
                 self.cur_fn.code.op(OP_I64_SHR_S);
             }
+        } else if self.is_op(op_sym, "+|") || self.is_op(op_sym, "-|") || self.is_op(op_sym, "*|") {
+            let wasm_op = if self.is_op(op_sym, "+|") {
+                OP_I64_ADD
+            } else if self.is_op(op_sym, "-|") {
+                OP_I64_SUB
+            } else {
+                OP_I64_MUL
+            };
+            self.arithmetic_overflow_flag(wasm_op, kind, lhs, rhs);
+            self.cur_fn.code.open_result(OP_IF, vt(VT_I64));
+            if signed {
+                self.cur_fn.code.i64_const(ik_min(kind));
+                self.cur_fn.code.i64_const(ik_max(kind));
+                self.cur_fn.code.get(lhs);
+                if wasm_op == OP_I64_MUL {
+                    self.cur_fn.code.get(rhs);
+                    self.cur_fn.code.op(OP_I64_XOR);
+                }
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.op(OP_I64_LT_S);
+                self.cur_fn.code.op(OP_SELECT);
+            } else {
+                self.cur_fn.code.u64_const(
+                    if wasm_op == OP_I64_SUB {
+                        0
+                    } else {
+                        ik_mask(kind)
+                    }
+                );
+            }
+            self.cur_fn.code.op(OP_ELSE);
+            self.cur_fn.code.get(lhs);
+            self.cur_fn.code.get(rhs);
+            self.cur_fn.code.op(wasm_op);
+            self.cur_fn.code.op(OP_END);
         } else if self.is_op(op_sym, "+") || self.is_op(op_sym, "-") || self.is_op(op_sym, "*") {
             self.overflow_check(op_sym, kind, lhs, rhs);
             let wasm_op = if self.is_op(op_sym, "+") {
@@ -4619,9 +4680,29 @@ impl L {
     }
 
     fn overflow_check(inout self, op_sym: u32, kind: u8, lhs: u32, rhs: u32) eff [Fail[WErr]] {
-        let add_ = self.is_op(op_sym, "+");
-        let sub_ = self.is_op(op_sym, "-");
-        let mul_ = self.is_op(op_sym, "*");
+        let wasm_op = if self.is_op(op_sym, "+") {
+            OP_I64_ADD
+        } else if self.is_op(op_sym, "-") {
+            OP_I64_SUB
+        } else {
+            OP_I64_MUL
+        };
+        self.arithmetic_overflow_flag(wasm_op, kind, lhs, rhs);
+        self.cur_fn.code.open(OP_IF);
+        self.raise_overflow();
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn arithmetic_overflow_flag(
+        inout self,
+        wasm_op: u8,
+        kind: u8,
+        lhs: u32,
+        rhs: u32
+    ) eff [Fail[WErr]] {
+        let add_ = wasm_op == OP_I64_ADD;
+        let sub_ = wasm_op == OP_I64_SUB;
+        let mul_ = wasm_op == OP_I64_MUL;
         if (add_ || mul_) && (kind == SC_U8 || kind == SC_U16 || kind == SC_U32) {
             self.cur_fn.code.get(lhs);
             self.cur_fn.code.get(rhs);
@@ -4718,9 +4799,6 @@ impl L {
         } else {
             Fail::raise(werr(K_INVALID, 0, 254));
         }
-        self.cur_fn.code.open(OP_IF);
-        self.raise_overflow();
-        self.cur_fn.code.op(OP_END);
     }
 
     // ----- sequences, slices and strings (#1506) ---------------------------

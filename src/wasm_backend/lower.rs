@@ -3944,6 +3944,35 @@ impl<'l, 'a> Emit<'l, 'a> {
             "<=" => cmp(&mut self.code, if signed { I::I64LeS } else { I::I64LeU }),
             ">" => cmp(&mut self.code, if signed { I::I64GtS } else { I::I64GtU }),
             ">=" => cmp(&mut self.code, if signed { I::I64GeS } else { I::I64GeU }),
+            _ if let Some(base) = crate::numeric::saturating_operator(op) => {
+                self.arithmetic_overflow_flag(base, kind, x, y)?;
+                self.push(I::If(BlockType::Result(ValType::I64)));
+                if signed {
+                    self.code.extend([
+                        I::I64Const(kind.min() as i64),
+                        I::I64Const(kind.max() as i64),
+                    ]);
+                    self.push(I::LocalGet(x));
+                    if base == "*" {
+                        self.code.extend([I::LocalGet(y), I::I64Xor]);
+                    }
+                    self.code.extend([I::I64Const(0), I::I64LtS, I::Select]);
+                } else {
+                    self.push(I::I64Const(if base == "-" {
+                        0
+                    } else {
+                        kind.mask() as i64
+                    }));
+                }
+                self.push(I::Else);
+                let ins = match base {
+                    "+" => I::I64Add,
+                    "-" => I::I64Sub,
+                    _ => I::I64Mul,
+                };
+                self.code
+                    .extend([I::LocalGet(x), I::LocalGet(y), ins, I::End]);
+            }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                 let ins = match op {
                     "wrapping_add" => I::I64Add,
@@ -4004,6 +4033,20 @@ impl<'l, 'a> Emit<'l, 'a> {
     }
 
     fn overflow_check(
+        &mut self,
+        op: &str,
+        kind: IntegerKind,
+        x: u32,
+        y: u32,
+    ) -> Result<(), WasmError> {
+        self.arithmetic_overflow_flag(op, kind, x, y)?;
+        self.push(I::If(BlockType::Empty));
+        self.raise_overflow()?;
+        self.push(I::End);
+        Ok(())
+    }
+
+    fn arithmetic_overflow_flag(
         &mut self,
         op: &str,
         kind: IntegerKind,
@@ -4102,9 +4145,6 @@ impl<'l, 'a> Emit<'l, 'a> {
                 )));
             }
         }
-        self.push(I::If(BlockType::Empty));
-        self.raise_overflow()?;
-        self.push(I::End);
         Ok(())
     }
 
