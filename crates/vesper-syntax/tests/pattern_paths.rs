@@ -43,3 +43,13 @@ fn incomplete_path_is_diagnosed_and_retained() {
     assert!(!parsed.diagnostics.is_empty());
     assert_eq!(parsed.syntax().text().to_string(), source);
 }
+
+#[test]
+fn named_pattern_rest_is_last_and_lossless() {
+    let source = "fn f() { let Packet { header: Inner { value, .. }, .., } = packet; }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let invalid = parser::parse("fn f() { let Packet { .., header } = packet; }");
+    assert!(!invalid.diagnostics.is_empty());
+}

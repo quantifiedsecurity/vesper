@@ -838,8 +838,9 @@ pub(crate) fn check_core(
     let module = with_consts.as_ref().unwrap_or(module);
     let views = script_ops::prepare_views(module);
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
-    let (mut world, collection_errors) =
+    let (mut world, mut collection_errors) =
         World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    crate::rest_patterns::expand(&mut world, &mut collection_errors);
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
@@ -5064,7 +5065,18 @@ impl Checker<'_> {
                         self.error("E0211", "duplicate pattern field", p.span.clone());
                     }
                     if let Some(f) = v.fields.iter().find(|f| &f.name == n) {
-                        self.bind_mode(p, &substitute(&f.ty, &vars), env, pass);
+                        if pass == Pass::Sink
+                            && f.modality == Some(Mode::Linear)
+                            && matches!(p.kind, PatternKind::Wild)
+                        {
+                            self.error(
+                                "E0302",
+                                "wildcard cannot discard a linear field",
+                                p.span.clone(),
+                            );
+                        } else {
+                            self.bind_mode(p, &substitute(&f.ty, &vars), env, pass);
+                        }
                     } else {
                         self.error("E0211", "unknown pattern field", p.span.clone());
                     }

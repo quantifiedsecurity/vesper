@@ -4270,7 +4270,7 @@ impl<'a> Parser<'a> {
         }
     }
     /// The fields of a constructor pattern after its name: `(p, ..)`,
-    /// `{ f: p, f }` or none.
+    /// `{ f: p, f, .. }` or none.
     fn constructor_pattern(&mut self, name: String) -> PatternKind {
         let named = self.at(K::LBrace);
         let mut fields = vec![];
@@ -4282,6 +4282,19 @@ impl<'a> Parser<'a> {
         } else if self.eat(K::LBrace) {
             while !self.at(K::RBrace) && !self.at(K::Eof) {
                 let start = self.start();
+                if self.eat(K::DotDot) {
+                    fields.push((
+                        PATTERN_REST.into(),
+                        Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            kind: PatternKind::Wild,
+                            span: start..self.end(),
+                        },
+                    ));
+                    self.eat(K::Comma);
+                    break;
+                }
                 let field = self.lower();
                 let p = if self.eat(K::Colon) {
                     self.pattern()
