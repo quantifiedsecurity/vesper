@@ -3096,6 +3096,11 @@ impl Body {
         let stride = w.next();
         let kind = w.next();
         let local = w.next();
+        // A field receiver's offsets from its root local (#2653).
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
         self.ensure_runtime(inout b, inout m);
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let next = ins_iadd_imm(inout b, len, 1);
@@ -3109,7 +3114,7 @@ impl Body {
             desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
             source: (x, x, x),
         };
-        self.reserve_then(inout b, inout m, x, next, local, t);
+        self.reserve_then(inout b, inout m, x, next, local, in steps, t);
         ins_iconst(inout b, ty_i64(), 0)
     }
 
@@ -3149,7 +3154,7 @@ impl Body {
             desc: ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) },
             source: (x, x, x),
         };
-        self.reserve_then(inout b, inout m, x, n, local, t);
+        self.reserve_then(inout b, inout m, x, n, local, in ChunkSeq::new[u64](), t);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
         ins_iconst(inout b, ty_i64(), 0)
@@ -3186,7 +3191,7 @@ impl Body {
             desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
             source: source,
         };
-        self.reserve_then(inout b, inout m, x, needed, local, t);
+        self.reserve_then(inout b, inout m, x, needed, local, in ChunkSeq::new[u64](), t);
         ins_iconst(inout b, ty_i64(), 0)
     }
 
@@ -3200,6 +3205,7 @@ impl Body {
         x: Value,
         needed: Value,
         local: u64,
+        in steps: ChunkSeq[u64],
         t: Tail
     ) eff [Ffi[Cranelift]] {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
@@ -3219,7 +3225,11 @@ impl Body {
         rargs.push(sv.id);
         rargs.push(needed.id);
         let grown = runtime_call(inout b, inout m, in SEQ_GROW, in rargs.as_slice());
-        self.write_back(inout b, local, grown);
+        if steps.len() == 0 {
+            self.write_back(inout b, local, grown);
+        } else {
+            self.write_back_field(inout b, local, in steps, grown);
+        }
         self.tail(inout b, in m, grown, t);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
@@ -3282,6 +3292,27 @@ impl Body {
     fn write_back(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
         self.def_local(inout b, l, v);
         self.store_local(inout b, l, v);
+        let z = ins_iconst(inout b, ty_i64(), 0);
+    }
+
+    // `seq_write_back` to a field place (`Codegen::expr`'s `Assign` of
+    // the place from the grown handle's variable): the variable read, the
+    // field's address from its root local, the store, the unit result.
+    fn write_back_field(
+        inout self,
+        inout b: Builder,
+        l: u64,
+        in steps: ChunkSeq[u64],
+        v: Value
+    ) eff [Ffi[Cranelift]] {
+        let var = declare_var(inout b, ty_i64());
+        def_var(inout b, var, v);
+        let read = use_var(inout b, var);
+        let mut field = self.use_local(inout b, l);
+        for k in 0..steps.len() {
+            field = ins_iadd_imm(inout b, field, wrapping_i64(at64(in steps, k)));
+        }
+        ins_store(inout b, PLAIN, read, field, 0);
         let z = ins_iconst(inout b, ty_i64(), 0);
     }
 
