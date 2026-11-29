@@ -31,6 +31,19 @@ const ELEM_ACTIVE_EXPLICIT_TABLE: u8 = 2;
 const ELEM_DECLARATIVE: u8 = 3;
 const ELEM_KIND_FUNCREF: u8 = 0;
 const DATA_ACTIVE_DEFAULT_MEMORY: u8 = 0;
+// Memory limits flag: the memory takes i64 addresses (memory64).
+const LIMITS_MEMORY64: u8 = 4;
+// A 32-bit memory's most pages (4 GiB). A larger `max_pages` asks for a
+// wide heap: memory 0 becomes a 64-bit memory and memory 1, a 32-bit
+// memory exported as "memory", carries the canonical ABI's bytes.
+pub const WASM32_MAX_PAGES: u64 = 65536;
+const WIDE_MEMORIES: u64 = 2;
+const ABI_MEMORY: u64 = 1;
+const ABI_MIN_PAGES: u64 = 1;
+
+pub fn wide_heap(max_pages: u64) -> bool {
+    max_pages > WASM32_MAX_PAGES
+}
 
 const TD_FUNC: u8 = 0;
 const TD_CONT: u8 = 1;
@@ -381,7 +394,8 @@ impl Builder {
     }
 
     // The module's bytes (`Builder::finish`).
-    pub fn finish(in self, max_pages: u32) -> ChunkSeq[u8] eff [Fail[WErr]] {
+    pub fn finish(in self, max_pages: u64) -> ChunkSeq[u8] eff [Fail[WErr]] {
+        let wide = wide_heap(max_pages);
         let mut out = ChunkSeq::new[u8]();
         // "\0asm", version 1
         out.push(0);
@@ -463,14 +477,24 @@ impl Builder {
         if min_pages == 0 {
             min_pages = 1;
         }
-        if min_pages > widen_u64(max_pages) {
+        if min_pages > max_pages {
             Fail::raise(werr(K_INVALID, 0, 2));
         }
         body.clear();
-        uleb(inout body, 1);
-        body.push(LIMITS_WITH_MAX);
+        if wide {
+            uleb(inout body, WIDE_MEMORIES);
+            body.push(LIMITS_WITH_MAX | LIMITS_MEMORY64);
+        } else {
+            uleb(inout body, 1);
+            body.push(LIMITS_WITH_MAX);
+        }
         uleb(inout body, min_pages);
-        uleb(inout body, widen_u64(max_pages));
+        uleb(inout body, max_pages);
+        if wide {
+            body.push(LIMITS_WITH_MAX);
+            uleb(inout body, ABI_MIN_PAGES);
+            uleb(inout body, WASM32_MAX_PAGES);
+        }
         section(inout out, S_MEMORY, in body);
         if self.tags.len() != 0 {
             body.clear();
@@ -506,7 +530,7 @@ impl Builder {
         uleb(inout body, wrapping_add(self.exports.len(), 1));
         put_bytes(inout body, in "memory".as_bytes());
         body.push(EXPORT_MEMORY);
-        uleb(inout body, 0);
+        uleb(inout body, if wide { ABI_MEMORY } else { 0 });
         for i in 0..self.exports.len() {
             match self.exports.try_get(i) {
                 Option::Some(export_row) => {
@@ -576,7 +600,7 @@ impl Builder {
             body.clear();
             uleb(inout body, 1);
             body.push(DATA_ACTIVE_DEFAULT_MEMORY);
-            body.push(OP_I32_CONST);
+            body.push(if wide { OP_I64_CONST } else { OP_I32_CONST });
             sleb(inout body, wrapping_i64(DATA_START));
             body.push(OP_END);
             uleb(inout body, self.data.len());
