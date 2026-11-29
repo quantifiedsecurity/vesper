@@ -197,6 +197,12 @@ pub enum TokenKind {
     CastWrap,
     #[token("as?")]
     CastCheck,
+    #[token("+|")]
+    SatAdd,
+    #[token("-|")]
+    SatSub,
+    #[token("*|")]
+    SatMul,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

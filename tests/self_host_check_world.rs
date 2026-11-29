@@ -136,6 +136,7 @@ fn small_sources_match_rust() {
     let sources = [
         "fn f(x: u32) -> u32 { x + 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
         "fn f(x: i64) -> u16 { x as% u8 :> u16 +% 3 as? u16 }",
         "struct P { x: i64, y: i64 } fn g(p: P) -> i64 { p.x * p.y }",

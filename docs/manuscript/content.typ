@@ -471,8 +471,8 @@ IntKind        ::= 'u8' | 'u16' | 'u32' | 'u64' | 'u128' | 'usize'
 FloatKind      ::= 'f32' | 'f64' ;
 BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
                  | '|' | '^' | '&' | '<<' | '>>' | '<<%' | '>>%'    (* loosest to tightest *)
-                 | '+' | '-' | '+%' | '-%'             (* additive           *)
-                 | '*' | '/' | '%' | '*%' ;            (* multiplicative, all left-associative *)
+                 | '+' | '-' | '+%' | '-%' | '+|' | '-|'  (* additive *)
+                 | '*' | '/' | '%' | '*%' | '*|' ;      (* multiplicative, all left-associative *)
 DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
@@ -525,6 +525,8 @@ Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, 
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
 
 `+%`, `-%` and `*%` compute addition, subtraction and multiplication modulo $2^w$ for integers of one kind with width $w$. A signed result interprets those bits as two’s complement. These operations are total and share the corresponding checked operator’s precedence and left associativity. The operands evaluate left to right. For example, `250 +% 3 *% 4 -% 1` gives `5` when the result is `u8`. The named wrapping intrinsics continue to use the same arithmetic.
+
+`+|`, `-|` and `*|` clamp the exact sum, difference or product to the bounds of the operands' common integer kind. They are total and have the precedence and associativity of their checked counterparts. For example, adding `10` to a `u8` with value `250` using `+|` gives `255`.
 
 `<<%` and `>>%` shift by the amount modulo the left operand's bit width. The amount may be of any integer kind. A signed negative amount is reduced to its nonnegative residue. An unsuffixed literal amount has type `u32`. The left operand supplies the result type. Right shifts fill with the sign bit for signed values and with zero for unsigned values. Wrapping shifts are total and have the same precedence as checked shifts.
 
@@ -597,7 +599,7 @@ Byte literals use `\xNN` to insert the byte itself. Unicode escapes are for text
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 
-`+|`, `-|` and `*|` saturate at the result type's bounds. `as|` clamps to the target bounds and maps floating NaN to zero. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
+`as|` clamps to the target bounds and maps floating NaN to zero. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
 
 ==== Parameter modes, projections and effects
 

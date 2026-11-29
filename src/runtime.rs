@@ -3391,6 +3391,11 @@ fn binary(op: &str, a: Value, b: Value) -> Result<Value, Fault> {
                 kind.checked(op, x, y)
                     .map_err(|f| Fault::Raise(Failure::Arith(f)))?,
             ),
+            _ if let Some(base) = crate::numeric::saturating_operator(op) => integer_value(
+                kind,
+                kind.saturating(base, x, y)
+                    .ok_or("invalid saturating operator")?,
+            ),
             _ if crate::numeric::wrapping_intrinsic(op).is_some() => integer_value(
                 kind,
                 kind.wrapping(crate::numeric::wrapping_intrinsic(op).unwrap(), x, y),
@@ -3531,6 +3536,11 @@ fn wide_binary(op: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
         "+" | "-" | "*" | "/" | "%" => {
             wide_value(kind, wide::checked(kind, op, x, y).map_err(arith_fault)?)
         }
+        _ if let Some(base) = crate::numeric::saturating_operator(op) => wide_value(
+            kind,
+            kind.saturating(base, x as i128, y as i128)
+                .ok_or("invalid saturating operator")? as u128,
+        ),
         _ if crate::numeric::wrapping_intrinsic(op).is_some() => wide_value(
             kind,
             wide::wrapping(crate::numeric::wrapping_intrinsic(op).unwrap(), x, y),

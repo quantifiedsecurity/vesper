@@ -108,7 +108,7 @@ fn tuple(items: &[String]) -> String {
 #[test]
 fn binary_operators_agree_on_every_kind_at_boundaries() {
     type Reference = fn(IntegerKind, i128, i128) -> Result<i128, ArithFailure>;
-    let operators: [(&str, Reference); 16] = [
+    let operators: [(&str, Reference); 19] = [
         ("a + b", |k, a, b| k.checked("+", a, b)),
         ("a - b", |k, a, b| k.checked("-", a, b)),
         ("a * b", |k, a, b| k.checked("*", a, b)),
@@ -123,6 +123,15 @@ fn binary_operators_agree_on_every_kind_at_boundaries() {
         ("a +% b", |k, a, b| Ok(k.wrapping("+", a, b))),
         ("a -% b", |k, a, b| Ok(k.wrapping("-", a, b))),
         ("a *% b", |k, a, b| Ok(k.wrapping("*", a, b))),
+        ("a +| b", |k, a, b| {
+            Ok(a.saturating_add(b).clamp(k.min(), k.max()))
+        }),
+        ("a -| b", |k, a, b| {
+            Ok(a.saturating_sub(b).clamp(k.min(), k.max()))
+        }),
+        ("a *| b", |k, a, b| {
+            Ok(a.saturating_mul(b).clamp(k.min(), k.max()))
+        }),
         ("if a < b { a } else { b }", |_, a, b| Ok(a.min(b))),
         ("if a == b { a } else { ~b }", |k, a, b| {
             Ok(if a == b { a } else { k.not(b) })
@@ -157,6 +166,22 @@ fn wrapping_infix_is_total_and_uses_arithmetic_precedence() {
     );
     rejects("fn f(a: f64, b: f64) -> f64 { a +% b }", "E0200");
     rejects("fn f(a: u8, b: u16) -> u8 { a *% b }", "E0200");
+}
+
+#[test]
+fn saturating_operators_keep_integer_bounds() {
+    agree(
+        "fn main() -> (u128, u128, i128, i128, u8) {
+             let top: u128 = 340282366920938463463374607431768211455;
+             let zero: u128 = 0;
+             let bottom: i128 = -170141183460469231731687303715884105728;
+             let small: u8 = 250 +| 3 *| 4;
+             (top +| 1, zero -| 1, bottom *| -1, bottom -| 1, small)
+         }",
+        "(340282366920938463463374607431768211455, 0, 170141183460469231731687303715884105727, -170141183460469231731687303715884105728, 255)",
+    );
+    rejects("fn f(a: u8, b: u16) -> u8 { a +| b }", "E0200");
+    rejects("fn f(a: f64, b: f64) -> f64 { a *| b }", "E0200");
 }
 
 #[test]
