@@ -10,13 +10,21 @@ const parts = [
   'Developer tools', 'Operating systems and security', 'Data and distributed systems',
   'Interfaces and compute', 'Proof models and visual identity',
 ];
-const filename = id => /^\d+$/.test(id) ? `chapter-${id.padStart(2, '0')}.html` : `appendix-${id.toLowerCase()}.html`;
+// Preserve existing guide URLs and section fragments when printed numbers move.
+function publishedId(id) {
+  const [chapter, section] = id.toLowerCase().split('.');
+  const number = Number(chapter);
+  const route = number === 25 ? 'tempest' : number > 25 ? String(number - 1) : chapter;
+  return section === undefined ? route : route + '-' + section;
+}
+
+const filename = id => /^\d+$/.test(id) ? `chapter-${publishedId(id).padStart(2, '0')}.html` : `appendix-${id.toLowerCase()}.html`;
 const label = id => /^\d+$/.test(id) ? `Chapter ${id}` : `Appendix ${id}`;
 const pdf = anchor => `../vesper-specification.pdf#nameddest=${anchor}`;
-const sectionId = id => 'section-' + id.toLowerCase().replace('.', '-');
+const sectionId = id => 'section-' + publishedId(id);
 
-// Keep the printed section number and the Typst label separate. In particular,
-// the insertion of chapter 6 preserved older PDF destinations.
+// Printed section numbers and Typst labels are separate. The chapter insertions
+// preserved older PDF destinations.
 function manuscriptOutline(source) {
   const headings = new Map();
   let part = 0;
@@ -111,12 +119,12 @@ const figures = {
   '16.2': '<!-- diagram:wire-struct-layout -->',
   '18.2': '<!-- diagram:lens-early-cutoff -->',
   '23.2': '<!-- diagram:chrono-flight-recorder -->',
-  '25.3': '<!-- diagram:silicon-lifo-mmio -->',
-  '29.3': '<!-- diagram:aegis-bounce-grant -->',
-  '33.2': '<!-- diagram:warp-umem-rings -->',
-  '37.2': '<!-- diagram:flux-dbsp-circuit -->',
-  '39.2': '<!-- diagram:ignis-render-graph -->',
-  '42.4': '<!-- diagram:tensor-kv-paged -->',
+  '26.3': '<!-- diagram:silicon-lifo-mmio -->',
+  '30.3': '<!-- diagram:aegis-bounce-grant -->',
+  '34.2': '<!-- diagram:warp-umem-rings -->',
+  '38.2': '<!-- diagram:flux-dbsp-circuit -->',
+  '40.2': '<!-- diagram:ignis-render-graph -->',
+  '43.4': '<!-- diagram:tensor-kv-paged -->',
   'A.1': '<!-- diagram:metatheory-map -->',
   'B.2': '<!-- diagram:prism-cad-grid -->',
   '1.4': '<!-- diagram:linear-transaction -->',
@@ -159,16 +167,17 @@ const chapterStatus = {
   17: ['Host prototype and mechanized fragment', 'Handle models and tenant checks cover specific operations. They are not an end-to-end plugin-isolation proof.'],
   22: ['Host tooling and mechanized fragments', 'The concolic path covers scalar operations. The shrink model does not establish alias safety for lifted programs.'],
   23: ['Host tooling', 'Replay consumes a recorded transcript. Full treatment of external nondeterminism remains open.'],
-  27: ['Host runtime and design notes', 'Close active network sessions before cloning a VM. Memory snapshots do not independently transfer peer protocol state.'],
-  28: ['Host tooling and design notes', 'The compiler checks selected constant-time properties. Hardware setup, load taint, and spills have separate limits.'],
-  29: ['Host runtime and design notes', 'The binding policy checks full digests, with separate hardware and deployment assumptions.'],
-  35: ['Host prototype and mechanized fragments', 'The quorum model does not establish liveness during a network partition or completion of physical RDMA revocation.'],
-  36: ['Host prototype and mechanized fragments', 'Storage proofs cover modeled operations. Page latching and suspension boundaries depend on runtime enforcement.'],
-  37: ['Host prototype and mechanized fragments', 'The stream model and in-memory operators do not extend their bounds to arbitrary spill effects.'],
-  38: ['Host prototype and design notes', 'UI backend support and foreign view lifetimes vary across targets.'],
-  39: ['Host prototype and mechanized fragments', 'Backend equivalence results cover stated fragments. Work-graph support and resource barriers differ by target.'],
-  40: ['Host prototype and mechanized fragments', 'Deterministic numerical contracts cover selected operations. Cross-ISA simulation needs separate validation.'],
-  41: ['Host prototype and mechanized fragments', 'Rational DSP stability lemmas do not establish floating-point stability for every input.'],
+  25: ['Native Vesper package', 'The model and history checkers and Nightmare storage model run in Vesper. Live cluster and compiler integrations remain proposed.'],
+  28: ['Host runtime and design notes', 'Close active network sessions before cloning a VM. Memory snapshots do not independently transfer peer protocol state.'],
+  29: ['Host tooling and design notes', 'The compiler checks selected constant-time properties. Hardware setup, load taint, and spills have separate limits.'],
+  30: ['Host runtime and design notes', 'The binding policy checks full digests, with separate hardware and deployment assumptions.'],
+  36: ['Host prototype and mechanized fragments', 'The quorum model does not establish liveness during a network partition or completion of physical RDMA revocation.'],
+  37: ['Host prototype and mechanized fragments', 'Storage proofs cover modeled operations. Page latching and suspension boundaries depend on runtime enforcement.'],
+  38: ['Host prototype and mechanized fragments', 'The stream model and in-memory operators do not extend their bounds to arbitrary spill effects.'],
+  39: ['Host prototype and design notes', 'UI backend support and foreign view lifetimes vary across targets.'],
+  40: ['Host prototype and mechanized fragments', 'Backend equivalence results cover stated fragments. Work-graph support and resource barriers differ by target.'],
+  41: ['Host prototype and mechanized fragments', 'Deterministic numerical contracts cover selected operations. Cross-ISA simulation needs separate validation.'],
+  42: ['Host prototype and mechanized fragments', 'Rational DSP stability lemmas do not establish floating-point stability for every input.'],
   A: ['Mechanized fragments', 'Each Lean model states its own assumptions and theorem scope. A proof for the combined language remains open.'],
 };
 

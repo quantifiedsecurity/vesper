@@ -1,0 +1,609 @@
+use self::graph::{
+    Edge,
+    at,
+    tree,
+    path
+};
+
+const ABSENT: u64 = 18446744073709551615;
+pub copy struct Action {
+    // Model-assigned, unique among enabled actions at a state.
+    pub id: u64,
+    // Stable across canonicalization. None exempts this action from fairness.
+    pub fairness: Option[u64],
+}
+
+pub copy struct Limits {
+    pub max_states: u64,
+    pub max_depth: u64,
+}
+
+pub struct ActionPath {
+    pub initial_index: u64,
+    pub action_ids: ChunkSeq[u64],
+}
+
+pub enum ExploreVerdict {
+    Complete(bool),
+    // Whether at least one explored path reached the goal.
+    UnknownLimit,
+    Unsafe(ActionPath),
+    Deadlock(ActionPath),
+    FairLasso(ActionPath, ChunkSeq[u64]),
+    DuplicateAction(ActionPath, u64),
+}
+
+copy struct Node[S] {
+    state: S,
+    pending: bool,
+    depth: u64,
+    initial_index: u64,
+    parent: u64,
+    action: u64,
+}
+
+// Explore the product with a bit that remembers whether the goal ever held.
+// To check safety alone, supply a goal that always holds.
+// Canonicalization must preserve safety, the goal, and the transition and
+// fairness relations. Use the identity function when no symmetry is known.
+pub fn check[S: mod copy + Eq](
+    in initial: Slice[S],
+    limits: Limits,
+    canonical: fn(S) -> S,
+    enabled: fn(S) -> ChunkSeq[Action],
+    step: fn(S, u64) -> S,
+    safe: fn(S) -> bool,
+    goal: fn(S) -> bool,
+) -> ExploreVerdict {
+    let mut nodes = ChunkSeq::new[Node[S]]();
+    let mut edges = ChunkSeq::new[Edge]();
+    let mut actions = ChunkSeq::new[Enabled]();
+    let mut complete = true;
+    let mut reached = false;
+    let mut initial_index: u64 = 0;
+    for raw in initial {
+        let state = canonical(raw);
+        if !safe(state) {
+            return ExploreVerdict::Unsafe(
+                ActionPath {
+                    initial_index: initial_index,
+                    action_ids: ChunkSeq::new[u64]()
+                }
+            );
+        }
+        let pending = !goal(state);
+        reached = reached || !pending;
+        if find(in nodes.as_slice(), state, pending) == ABSENT {
+            if nodes.len() < limits.max_states {
+                nodes
+                    .push(
+                        Node {
+                            state: state,
+                            pending: pending,
+                            depth: 0,
+                            initial_index: initial_index,
+                            parent: ABSENT,
+                            action: 0
+                        }
+                    );
+            } else {
+                complete = false;
+            }
+        }
+        initial_index = wrapping_add(initial_index, 1);
+    }
+
+    let mut current: u64 = 0;
+    let mut deadlock = ABSENT;
+    loop {
+        let node = match nodes.try_get(current) {
+            Option::Some(value) => value,
+            Option::None => {
+                break;
+            },
+        };
+        let mut choices = enabled(node.state);
+        sort(inout choices);
+        let mut previous: Option[u64] = Option::None;
+        if node.pending && choices.len() == 0 && deadlock == ABSENT {
+            deadlock = current;
+        }
+        for choice in choices.as_slice() {
+            if previous == Option::Some(choice.id) {
+                return ExploreVerdict::DuplicateAction(
+                    route(in nodes.as_slice(), current),
+                    choice.id
+                );
+            }
+            previous = Option::Some(choice.id);
+            let next = canonical(step(node.state, choice.id));
+            let pending = node.pending && !goal(next);
+            let mut target = find(in nodes.as_slice(), next, pending);
+            if target == ABSENT && node.depth < limits.max_depth {
+                if !safe(next) {
+                    let mut witness = route(in nodes.as_slice(), current);
+                    witness.action_ids.push(choice.id);
+                    return ExploreVerdict::Unsafe(witness);
+                }
+                if nodes.len() < limits.max_states {
+                    target = nodes.len();
+                    nodes
+                        .push(
+                            Node {
+                                state: next,
+                                pending: pending,
+                                depth: wrapping_add(node.depth, 1),
+                                initial_index: node.initial_index,
+                                parent: current,
+                                action: choice.id
+                            }
+                        );
+                    reached = reached || !pending;
+                }
+            }
+            if target == ABSENT {
+                complete = false;
+            } else {
+                edges
+                    .push(
+                        Edge {
+                            from: current,
+                            to: target,
+                            label: choice.id
+                        }
+                    );
+            }
+            match choice.fairness {
+                Option::Some(class) => {
+                    actions
+                        .push(
+                            Enabled {
+                                node: current,
+                                target: target,
+                                id: choice.id,
+                                class: class
+                            }
+                        );
+                },
+                Option::None => {},
+            }
+        }
+        current = wrapping_add(current, 1);
+    }
+    if deadlock != ABSENT {
+        return ExploreVerdict::Deadlock(route(in nodes.as_slice(), deadlock));
+    }
+
+    let mut pending = ChunkSeq::new[bool]();
+    for node in nodes.as_slice() {
+        pending.push(node.pending);
+    }
+    let mut start: u64 = 0;
+    loop {
+        if start == nodes.len() {
+            break;
+        }
+        if pending.try_get(start) == Option::Some(true) {
+            let forward = tree(in edges.as_slice(), in pending.as_slice(), start, false);
+            let reverse = tree(in edges.as_slice(), in pending.as_slice(), start, true);
+            let mut member = ChunkSeq::new[bool]();
+            let mut i: u64 = 0;
+            loop {
+                if i == nodes.len() {
+                    break;
+                }
+                let contains = at(in forward.as_slice(), i) != ABSENT
+                    && at(in reverse.as_slice(), i) != ABSENT;
+                member.push(contains);
+                if contains {
+                    pending.try_set(i, false);
+                }
+                i = wrapping_add(i, 1);
+            }
+            match fair_cycle(
+                in edges.as_slice(),
+                in actions.as_slice(),
+                in member.as_slice(),
+                start
+            ) {
+                Option::Some(cycle) => {
+                    return ExploreVerdict::FairLasso(route(in nodes.as_slice(), start), cycle);
+                },
+                Option::None => {},
+            }
+        }
+        start = wrapping_add(start, 1);
+    }
+    if complete {
+        ExploreVerdict::Complete(reached)
+    } else {
+        ExploreVerdict::UnknownLimit
+    }
+}
+
+fn find[S: mod copy + Eq](in nodes: Slice[Node[S]], state: S, pending: bool) -> u64 {
+    let mut index: u64 = 0;
+    for node in nodes {
+        if node.pending == pending && node.state.eq(state) {
+            return index;
+        }
+        index = wrapping_add(index, 1);
+    }
+    ABSENT
+}
+
+fn sort(inout choices: ChunkSeq[Action]) {
+    let mut i: u64 = 1;
+    loop {
+        match choices.try_get(i) {
+            Option::None => {
+                break;
+            },
+            Option::Some(action) => {
+                let mut j = i;
+                loop {
+                    if j == 0 {
+                        break;
+                    }
+                    let previous = wrapping_sub(j, 1);
+                    match choices.try_get(previous) {
+                        Option::Some(other) => {
+                            if other.id <= action.id {
+                                break;
+                            }
+                            choices.try_set(j, other);
+                            j = previous;
+                        },
+                        Option::None => {
+                            break;
+                        },
+                    }
+                }
+                choices.try_set(j, action);
+            },
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn route[S: mod copy](in nodes: Slice[Node[S]], target: u64) -> ActionPath {
+    let mut backwards = ChunkSeq::new[u64]();
+    let mut current = target;
+    let mut initial_index: u64 = 0;
+    loop {
+        match nodes.try_get(current) {
+            Option::Some(node) => {
+                initial_index = node.initial_index;
+                if node.parent == ABSENT {
+                    break;
+                }
+                backwards.push(node.action);
+                current = node.parent;
+            },
+            Option::None => {
+                break;
+            },
+        }
+    }
+    let mut result = ChunkSeq::new[u64]();
+    loop {
+        match backwards.pop() {
+            Option::Some(action) => {
+                result.push(action);
+            },
+            Option::None => {
+                break;
+            },
+        }
+    }
+    ActionPath {
+        initial_index: initial_index,
+        action_ids: result
+    }
+}
+
+copy struct Enabled {
+    node: u64,
+    target: u64,
+    id: u64,
+    class: u64
+}
+
+fn inside(in member: Slice[bool], node: u64) -> bool {
+    member.try_get(node) == Option::Some(true)
+}
+
+fn fair_cycle(in edges: Slice[Edge], in actions: Slice[Enabled], in member: Slice[bool], start: u64)
+    -> Option[ChunkSeq[u64]] {
+    let mut needed = ChunkSeq::new[Edge]();
+    for action in actions {
+        if action.node == start && !contains_label(in needed.as_slice(), action.class) {
+            if everywhere_enabled(in actions, in member, action.class) {
+                match internal_action(in actions, in member, action.class) {
+                    Option::Some(edge) => {
+                        needed.push(edge);
+                    },
+                    Option::None => {
+                        return Option::None;
+                    },
+                }
+            }
+        }
+    }
+
+    // Visit every vertex so a class disabled anywhere in the SCC is also
+    // disabled on the witness. Explicitly take an edge for every other class.
+    let mut walk = ChunkSeq::new[u64]();
+    let mut current = start;
+    let mut index: u64 = 0;
+    for yes in member {
+        if yes && index != current {
+            connect(in edges, in member, current, index, inout walk);
+            current = index;
+        }
+        index = wrapping_add(index, 1);
+    }
+    for action in needed.as_slice() {
+        connect(in edges, in member, current, action.from, inout walk);
+        // `needed` stores the class as its label for deduplication.
+        for choice in actions {
+            if choice.node == action.from
+                && choice.target == action.to
+                && choice.class == action.label {
+                walk.push(choice.id);
+                break;
+            }
+        }
+        current = action.to;
+    }
+    connect(in edges, in member, current, start, inout walk);
+    if walk.len() == 0 {
+        for edge in edges {
+            if edge.from == start && edge.to == start {
+                walk.push(edge.label);
+                break;
+            }
+        }
+    }
+    if walk.len() == 0 {
+        Option::None
+    } else {
+        Option::Some(walk)
+    }
+}
+
+fn contains_label(in edges: Slice[Edge], label: u64) -> bool {
+    for edge in edges {
+        if edge.label == label {
+            return true;
+        }
+    }
+    false
+}
+
+fn everywhere_enabled(in actions: Slice[Enabled], in member: Slice[bool], class: u64) -> bool {
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(member.len(), false);
+    for action in actions {
+        if action.class == class {
+            seen.try_set(action.node, true);
+        }
+    }
+    let mut index: u64 = 0;
+    for yes in member {
+        if yes && !inside(in seen.as_slice(), index) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+fn internal_action(in actions: Slice[Enabled], in member: Slice[bool], class: u64) -> Option[Edge] {
+    for action in actions {
+        if action.class == class
+            && inside(in member, action.node)
+            && inside(in member, action.target) {
+            return Option::Some(
+                Edge {
+                    from: action.node,
+                    to: action.target,
+                    label: class
+                }
+            );
+        }
+    }
+    Option::None
+}
+
+fn connect(
+    in edges: Slice[Edge],
+    in member: Slice[bool],
+    from: u64,
+    to: u64,
+    inout walk: ChunkSeq[u64]
+) {
+    if from != to {
+        let parents = tree(in edges, in member, from, false);
+        let segment = path(in edges, in parents.as_slice(), to);
+        for action in segment.as_slice() {
+            walk.push(action);
+        }
+    }
+}
+
+test {
+    // @case unfair(false, 5, 5, 0)
+    // @case fair(true, 5, 5, 1)
+    // @case cut_at_root(false, 1, 0, 2)
+    fn test_weak_fairness(alternative: bool, max_states: u64, max_depth: u64, expected: u64)
+        -> bool {
+        let mut initial = ChunkSeq::new[u64]();
+        initial.push(0);
+        let enabled = | state: u64 | -> ChunkSeq[Action] {
+            let mut actions = ChunkSeq::new[Action]();
+            if state == 0 {
+                actions
+                    .push(
+                        Action {
+                            id: 2,
+                            fairness: Option::Some(9)
+                        }
+                    );
+                actions
+                    .push(
+                        Action {
+                            id: 1,
+                            fairness: Option::None
+                        }
+                    );
+            }
+            if state == 1 {
+                actions
+                    .push(
+                        Action {
+                            id: 3,
+                            fairness: Option::None
+                        }
+                    );
+            }
+            actions
+        };
+        let step = | ignored: u64,
+        action: u64 | -> u64 {
+            if action == 2 {
+                2
+            } else if action == 1 && alternative {
+                1
+            } else {
+                0
+            }
+        };
+        let verdict = check(
+            in initial.as_slice(),
+            Limits {
+                max_states: max_states,
+                max_depth: max_depth
+            },
+            | state: u64 | -> u64 {
+                state
+            },
+            enabled,
+            step,
+            | ignored: u64 | -> bool {
+                true
+            },
+            | state: u64 | -> bool {
+                state == 2
+            }
+        );
+        match verdict {
+            ExploreVerdict::Complete(true) => expected == 0,
+            ExploreVerdict::FairLasso(prefix, loop_actions) => expected == 1
+                && prefix.action_ids.len() == 0
+                && loop_actions.len() == 2
+                && loop_actions.try_get(0) == Option::Some(1)
+                && loop_actions.try_get(1) == Option::Some(3),
+            ExploreVerdict::UnknownLimit => expected == 2,
+            _ => false,
+        }
+    }
+
+    fn test_symmetry_keeps_first_canonical_bfs_witness() -> bool {
+        let mut initial = ChunkSeq::new[u64]();
+        initial.push(9);
+        initial.push(0);
+        let enabled = | state: u64 | -> ChunkSeq[Action] {
+            let mut actions = ChunkSeq::new[Action]();
+            if state == 0 {
+                actions
+                    .push(
+                        Action {
+                            id: 8,
+                            fairness: Option::None
+                        }
+                    );
+                actions
+                    .push(
+                        Action {
+                            id: 2,
+                            fairness: Option::None
+                        }
+                    );
+            }
+            actions
+        };
+        let limits = Limits {
+            max_states: 8,
+            max_depth: 8
+        };
+        match check(
+            in initial.as_slice(),
+            limits,
+            | state: u64 | -> u64 {
+                if state == 9 {
+                    0
+                } else {
+                    state
+                }
+            },
+            enabled,
+            | ignored: u64,
+            id: u64 | -> u64 {
+                id
+            },
+            | state: u64 | -> bool {
+                state == 0
+            },
+            | ignored: u64 | -> bool {
+                true
+            }
+        ) {
+            ExploreVerdict::Unsafe(witness) => witness.initial_index == 0
+                && witness.action_ids.len() == 1
+                && witness.action_ids.try_get(0) == Option::Some(2),
+            _ => false,
+        }
+    }
+
+    fn test_goal_is_remembered_after_leaving_goal_state() -> bool {
+        let mut initial = ChunkSeq::new[u64]();
+        initial.push(1);
+        let enabled = | ignored: u64 | -> ChunkSeq[Action] {
+            let mut actions = ChunkSeq::new[Action]();
+            actions
+                .push(
+                    Action {
+                        id: 0,
+                        fairness: Option::None
+                    }
+                );
+            actions
+        };
+        let limits = Limits {
+            max_states: 8,
+            max_depth: 8
+        };
+        match check(
+            in initial.as_slice(),
+            limits,
+            | state: u64 | -> u64 {
+                state
+            },
+            enabled,
+            | ignored_state: u64,
+            ignored_action: u64 | -> u64 {
+                0
+            },
+            | ignored: u64 | -> bool {
+                true
+            },
+            | state: u64 | -> bool {
+                state == 1
+            }
+        ) {
+            ExploreVerdict::Complete(true) => true,
+            _ => false,
+        }
+    }
+}
