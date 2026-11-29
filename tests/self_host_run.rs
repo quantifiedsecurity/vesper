@@ -389,12 +389,6 @@ const PROGRAMS: &[(&str, &str)] = &[
     ),
 ];
 
-/// One runnable world.
-struct Case {
-    name: String,
-    world: &'static World,
-}
-
 /// Whether the driver's `run` entry checks accept `main`
 /// (`run_entry_*` in packages/vesper-driver-passes/src/lib.ves).
 fn runnable(world: &World) -> bool {
@@ -403,39 +397,58 @@ fn runnable(world: &World) -> bool {
     })
 }
 
-fn cases() -> &'static [Case] {
-    static C: OnceLock<Vec<Case>> = OnceLock::new();
-    C.get_or_init(|| {
-        let mut out = vec![];
-        for c in corpus() {
-            if runnable(&c.world) {
-                out.push(Case {
-                    name: c.name.clone(),
-                    world: &c.world,
-                });
-            }
+/// The worlds of [`PROGRAMS`] that check and are runnable, by name.
+fn programs() -> Vec<(String, World)> {
+    let mut out = vec![];
+    for (name, source) in PROGRAMS {
+        let parsed = vesper::parser::parse(source);
+        if !parsed.diagnostics.is_empty() {
+            eprintln!("program {name} does not parse: {:?}", parsed.diagnostics);
+            continue;
         }
-        for (name, source) in PROGRAMS {
-            let parsed = vesper::parser::parse(source);
-            if !parsed.diagnostics.is_empty() {
-                eprintln!("program {name} does not parse: {:?}", parsed.diagnostics);
-                continue;
-            }
-            let checked = vesper::check::check(&parsed.module);
-            if !checked.diagnostics.is_empty() {
-                // A program the checker rejects says nothing about the
-                // machine; report it so it gets fixed.
-                eprintln!("program {name} does not check: {:?}", checked.diagnostics);
-                continue;
-            }
-            if !runnable(&checked.world) {
-                eprintln!("program {name}: main is not runnable");
-                continue;
-            }
-            out.push(Case {
-                name: format!("program {name}"),
-                world: Box::leak(Box::new(checked.world)),
-            });
+        let checked = vesper::check::check(&parsed.module);
+        if !checked.diagnostics.is_empty() {
+            // A program the checker rejects says nothing about the
+            // machine; report it so it gets fixed.
+            eprintln!("program {name} does not check: {:?}", checked.diagnostics);
+            continue;
+        }
+        if !runnable(&checked.world) {
+            eprintln!("program {name}: main is not runnable");
+            continue;
+        }
+        out.push((format!("program {name}"), checked.world));
+    }
+    out
+}
+
+/// `f(name, world)` of every runnable corpus world, then of
+/// [`programs`]. The corpus streams through: each world is dropped once
+/// `f` returns, where keeping them all took 12.3 GiB, too much for a
+/// Claude cloud session (#3050).
+fn for_each_case(mut f: impl FnMut(&str, &World)) {
+    for_each_corpus_case(|_, c| {
+        if runnable(&c.world) {
+            f(&c.name, &c.world);
+        }
+    });
+    for (name, world) in programs() {
+        f(&name, &world);
+    }
+}
+
+/// The world of every case of [`for_each_case`], kept for the process:
+/// for [`run_cost`], which runs them all repeatedly.
+fn cases() -> &'static [&'static World] {
+    static C: OnceLock<Vec<&'static World>> = OnceLock::new();
+    C.get_or_init(|| {
+        let mut out: Vec<&'static World> = corpus()
+            .iter()
+            .map(|c| &c.world)
+            .filter(|w| runnable(w))
+            .collect();
+        for (_, world) in programs() {
+            out.push(Box::leak(Box::new(world)));
         }
         out
     })
@@ -473,18 +486,20 @@ fn run_matches_rust() {
     let mut example: BTreeMap<String, String> = BTreeMap::new();
     let mut programs_ran = 0usize;
     let mut diffs = vec![];
-    for case in cases() {
+    let mut cases = 0usize;
+    for_each_case(|name, world| {
+        cases += 1;
         let mut any = false;
         for &(optimize, fuel) in CONFIGS {
             let rust = quietly(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rust_answer(case.world, optimize, fuel)
+                    rust_answer(world, optimize, fuel)
                 }))
             });
             let Ok(rust) = rust else {
                 continue;
             };
-            match vesper_answer(case.world, optimize, fuel) {
+            match vesper_answer(world, optimize, fuel) {
                 Answer::Declined(why) => {
                     if fuel == CONFIGS[0].1 && optimize {
                         // Group by the reason's kind, not its function.
@@ -493,7 +508,7 @@ fn run_matches_rust() {
                         *declined.entry(kind.to_string()).or_default() += 1;
                         example
                             .entry(kind.to_string())
-                            .or_insert_with(|| format!("{}: {why}", case.name));
+                            .or_insert_with(|| format!("{}: {why}", name));
                     }
                 }
                 ours => {
@@ -502,7 +517,7 @@ fn run_matches_rust() {
                     if ours != rust {
                         diffs.push(format!(
                             "{} (optimize {optimize}, fuel {fuel}):\n  rust:   {rust:?}\n  vesper: {ours:?}",
-                            case.name
+                            name
                         ));
                     }
                 }
@@ -511,10 +526,9 @@ fn run_matches_rust() {
         if any {
             programs_ran += 1;
         }
-    }
+    });
     eprintln!(
-        "run: {programs_ran} of {} programs ran in Vesper ({ran} runs), {} differences",
-        cases().len(),
+        "run: {programs_ran} of {cases} programs ran in Vesper ({ran} runs), {} differences",
         diffs.len()
     );
     let mut reasons: Vec<_> = declined.into_iter().collect();
@@ -540,26 +554,26 @@ fn run_cost() {
         return;
     }
     let mut ours = vec![];
-    for case in cases() {
+    for &world in cases() {
         if matches!(
-            vesper_answer(case.world, true, CONFIGS[0].1),
+            vesper_answer(world, true, CONFIGS[0].1),
             Answer::Declined(_)
         ) {
             continue;
         }
-        ours.push(case);
+        ours.push(world);
     }
     let mut rust = || {
         time(|| {
-            for c in &ours {
-                std::hint::black_box(rust_answer(c.world, true, CONFIGS[0].1));
+            for &w in &ours {
+                std::hint::black_box(rust_answer(w, true, CONFIGS[0].1));
             }
         })
     };
     let mut vesper = || {
         time(|| {
-            for c in &ours {
-                std::hint::black_box(vesper_answer(c.world, true, CONFIGS[0].1));
+            for &w in &ours {
+                std::hint::black_box(vesper_answer(w, true, CONFIGS[0].1));
             }
         })
     };
