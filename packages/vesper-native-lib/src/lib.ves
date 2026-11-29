@@ -160,6 +160,20 @@ impl Reader {
     }
 
     // The next string's bytes, copied.
+    // Where the next length-prefixed bytes of `req` start and end, read
+    // past; both 0 and `bad` set when they run past its end.
+    pub fn span(inout self, in req: Slice[u8]) -> (u64, u64) {
+        let len = self.word(in req);
+        let start = self.pos;
+        let end = wrapping_add(start, len);
+        if end < start || end > req.len() {
+            self.bad = true;
+            return (0, 0);
+        }
+        self.pos = end;
+        (start, end)
+    }
+
     pub fn bytes(inout self, in req: Slice[u8]) -> ChunkSeq[u8] {
         let len = self.word(in req);
         let start = self.pos;
@@ -1191,7 +1205,9 @@ fn object_of(
         let symbol = r.bytes(in req);
         exports.push(in key.as_slice(), in symbol.as_slice());
     }
-    let calls = r.bytes(in req);
+    // The calls input is read where it is in the request: a copy of a
+    // compiler-sized one is over a hundred MiB of Stage 2's heap (#2931).
+    let (calls_start, calls_end) = r.span(in req);
     if r.bad {
         module_free(m);
         return failure(in MALFORMED.as_bytes());
@@ -1199,9 +1215,9 @@ fn object_of(
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
     let declare_err = if executable {
-        declare_executable(inout m, in calls.as_slice(), in exports, inout d)
+        declare_executable(inout m, in req[calls_start..calls_end], in exports, inout d)
     } else {
-        declare_library(inout m, in calls.as_slice(), in exports, inout d)
+        declare_library(inout m, in req[calls_start..calls_end], in exports, inout d)
     };
     if declare_err.len() != 0 {
         module_free(m);
@@ -1223,7 +1239,7 @@ fn object_of(
             in req,
             inout r,
             in triple.as_slice(),
-            in calls.as_slice(),
+            in req[calls_start..calls_end],
             in exports,
             in d,
             in walk_in[walk_start..walk_end],
@@ -1235,7 +1251,7 @@ fn object_of(
     if phase == PHASE_WALK {
         module_free(m);
         let (status, walk, rest) = library_walk_segment(
-            in calls.as_slice(),
+            in req[calls_start..calls_end],
             d.optimize,
             Walk::Optimize
         );
@@ -1244,7 +1260,10 @@ fn object_of(
         }
         return walk_answer(rest, d.optimize, in walk.as_slice());
     }
-    let (status, walk, rest) = library_walk_calls_input_rest(in calls.as_slice(), d.optimize);
+    let (status, walk, rest) = library_walk_calls_input_rest(
+        in req[calls_start..calls_end],
+        d.optimize
+    );
     if status != IrStatus::Ok {
         module_free(m);
         return walk_failure(status);
@@ -1254,7 +1273,7 @@ fn object_of(
         in req,
         inout r,
         in triple.as_slice(),
-        in calls.as_slice(),
+        in req[calls_start..calls_end],
         in exports,
         in d,
         in walk.as_slice(),
