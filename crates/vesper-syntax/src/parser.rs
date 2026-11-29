@@ -2669,21 +2669,16 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.bump_token();
         let keyword = start..self.end();
+        let pattern = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = Box::new(self.block());
+        let then = self.condition_block(pattern.as_ref());
         let end = self.end();
         let span = condition.span.start..end;
-        let guard = Expr {
-            kind: ExprKind::If {
-                condition,
-                then,
-                otherwise: Some(Box::new(Expr {
-                    kind: ExprKind::Break(None),
-                    span: keyword,
-                })),
-            },
-            span,
-        };
+        let exit = Box::new(Expr {
+            kind: ExprKind::Break(None),
+            span: keyword.clone(),
+        });
+        let guard = Self::conditional(pattern, condition, then, Some(exit), keyword, span);
         Expr {
             kind: ExprKind::Loop(Box::new(guard)),
             span: start..end,
@@ -2797,8 +2792,10 @@ impl<'a> Parser<'a> {
     fn if_expr_inner(&mut self) -> Expr {
         let start = self.start();
         self.expect(K::If);
+        let keyword = start..self.end();
+        let pattern = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = Box::new(self.block());
+        let then = self.condition_block(pattern.as_ref());
         let otherwise = if self.eat(K::Else) {
             Some(Box::new(if self.at(K::If) {
                 self.if_expr()
@@ -2808,14 +2805,66 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Expr {
-            kind: ExprKind::If {
+        Self::conditional(
+            pattern,
+            condition,
+            then,
+            otherwise,
+            keyword,
+            start..self.end(),
+        )
+    }
+
+    fn condition_pattern(&mut self) -> Option<Pattern> {
+        if self.eat(K::Let) {
+            let pattern = self.pattern();
+            self.expect(K::Eq);
+            Some(pattern)
+        } else {
+            None
+        }
+    }
+
+    fn condition_block(&mut self, pattern: Option<&Pattern>) -> Box<Expr> {
+        let outer = self.bound_values.mark();
+        if let Some(pattern) = pattern {
+            pattern_bindings(pattern, &mut self.bound_values);
+        }
+        let block = Box::new(self.block());
+        self.bound_values.restore(outer);
+        block
+    }
+
+    fn conditional(
+        pattern: Option<Pattern>,
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Option<Box<Expr>>,
+        keyword: Span,
+        span: Span,
+    ) -> Expr {
+        let kind = if let Some(pattern) = pattern {
+            let fallback = otherwise.map(|e| *e).unwrap_or_else(|| Expr {
+                kind: ExprKind::Tuple(vec![]),
+                span: keyword.end..keyword.end,
+            });
+            let wild = Pattern {
+                integer_kind: None,
+                kind: PatternKind::Wild,
+                span: keyword,
+            };
+            ExprKind::Match {
+                value: condition,
+                arms: vec![(pattern, *then), (wild, fallback)],
+            }
+        } else {
+            ExprKind::If {
                 condition,
                 then,
                 otherwise,
-            },
-            span: start..self.end(),
-        }
+            }
+        };
+        Expr { kind, span }
     }
     fn match_expr(&mut self) -> Expr {
         let start = self.start();

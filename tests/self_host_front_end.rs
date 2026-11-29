@@ -270,6 +270,14 @@ fn edge_cases_and_typed_errors() {
             ("fn f(x: u64) { x |= 1; x &= 3; x ^= 2; }", Expect::Seed),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
+                "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(x: Option[u64]) { while let Some(x) = x { sink_it(x); } }",
+                Expect::Seed,
+            ),
+            (
                 "fn f() { handle Ask in { 1 } with { ask(k) => k(2), } }",
                 Expect::Seed,
             ),

@@ -177,6 +177,8 @@ Write binary integers with `0b` and octal integers with `0o`. For example, `0b10
 
 Use `|=`, `&=` or `^=` to update a mutable integer place. A handler can omit its `return` clause to forward its body's normal result. A handler that owns linear state still needs an explicit clause to account for that state.
 
+Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block.
+
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Bit reinterpretation lets a program inspect a representation directly. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
 <!-- technical-detail -->
@@ -246,7 +248,7 @@ fn decode_scaled(code: u8, step: u64) -> Option[u64] {
 
 ## 2.3 Read the proposed surface revision
 
-The syntax proposal adds character, byte, raw and multiline literals and specifies total arithmetic spellings alongside the existing checked operators. It makes mutations and moves visible in arguments and method receivers while allowing shared view conversions at calls. It also proposes pattern-based conditional loops, match guards, and a way to return `Result::Err` from pure functions with `?`.
+The syntax proposal adds character, byte, raw and multiline literals and specifies total arithmetic spellings alongside the existing checked operators. It makes mutations and moves visible in arguments and method receivers while allowing shared view conversions at calls. It also proposes `let-else`, match guards, and a way to return `Result::Err` from pure functions with `?`.
 
 <!-- technical-detail -->
 
