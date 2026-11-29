@@ -241,6 +241,35 @@ fn main() -> (u64, u64) {
 }
 
 #[test]
+fn shift_assignments_check_the_amount_before_writing() {
+    let source = "copy struct Word { n: i16 }
+fn shift(inout word: Word, count: u64) {
+    if count < 4 { word.n >>= count * 4; }
+}
+fn main() -> (u8, i16, i16) {
+    let mut value: u8 = 65;
+    value <<= 2;
+    let mut word = Word { n: -1024 };
+    shift(inout word, 2);
+    let mut words: [i16; 2] = [word.n, 32];
+    words[0] <<= 4;
+    words[1] >>= 2;
+    (value, words[0], words[1])
+}";
+    assert!(failing_ops(source).is_empty());
+    agree(source, "(4, -64, 8)");
+    rejects_at("fn f(inout x: u8, n: u64) { x <<= n; }", "E0401", "x <<= n");
+    rejects_at("fn f(inout x: u8) { x >>= true; }", "E0200", "true");
+    let source = "fn main() -> u8 {
+    let mut x: u8 = 4;
+    handle Fail[ArithOverflow] in { x <<= 8; } with { raise(err, k) => (), }
+    x
+}";
+    assert_eq!(failing_ops(source), ["x <<= 8"]);
+    agree(source, "4");
+}
+
+#[test]
 fn integer_not_is_the_complement_on_every_kind() {
     let kinds = [
         ("u8", 0x5a_u128, 0xa5_u128),

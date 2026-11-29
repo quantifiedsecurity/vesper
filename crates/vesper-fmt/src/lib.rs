@@ -388,6 +388,8 @@ fn chain_step(kind: K, text: &str) -> ChainStep {
                 | K::PipeEq
                 | K::AmpEq
                 | K::CaretEq
+                | K::ShlEq
+                | K::ShrEq
                 | K::Arrow
                 | K::FatArrow
         )

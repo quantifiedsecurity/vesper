@@ -3356,6 +3356,7 @@ impl Generator<'_> {
                     let new = if op == "=" {
                         value
                     } else {
+                        let operator = op.trim_end_matches('=');
                         let old = self.place_term(&place)?;
                         let key = (e.span.start, e.span.end);
                         let kind = self
@@ -3372,7 +3373,7 @@ impl Generator<'_> {
                             let_local(&mut statements, left.clone(), old, None, false);
                             let_local(&mut statements, right.clone(), value, None, false);
                             statements.extend(self.failure_checks(
-                                &op[..1],
+                                operator,
                                 kind,
                                 key,
                                 reference(&left),
@@ -3381,7 +3382,7 @@ impl Generator<'_> {
                             let action = sequence(
                                 statements,
                                 pure(arith_term(
-                                    &op[..1],
+                                    operator,
                                     kind,
                                     reference(&left),
                                     reference(&right),
@@ -3390,7 +3391,7 @@ impl Generator<'_> {
                             bind_local(out, t.clone(), action, None);
                             reference(&t)
                         } else {
-                            arith_term(&op[..1], kind, old, value)?
+                            arith_term(operator, kind, old, value)?
                         }
                     };
                     self.assign(&place, new, out)?;

@@ -8058,12 +8058,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                 {
                     self.check_divisor(value)?;
                 }
-                // Checked compound assignment raises before its store.
-                let checked = crate::numeric::IntegerKind::from_type(&ty).filter(|_| {
-                    self.world
-                        .overflow_ops
-                        .contains(&(e.span.start, e.span.end))
-                });
                 let split = self.split_place(l);
                 if let Some((root, path)) = split
                     && (op == "=" || self.split_word(&root, &path).is_some())
@@ -8076,18 +8070,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                             .split_word(&root, &path)
                             .ok_or("native split field lacks a word")?;
                         let old = self.use_var(var);
-                        let unsigned = crate::numeric::IntegerKind::from_type(&ty)
-                            .is_some_and(|k| k.unsigned());
-                        let v = if let Some(kind) = checked {
-                            self.checked_arithmetic(&op[..1], kind, old, value)?
-                        } else {
-                            let flush = self.flushes(&e.span);
-                            let old = self.flush(flush, old);
-                            let value = self.flush(flush, value);
-                            let r = self.binary(&op[..1], old, value, unsigned)?;
-                            self.flush(flush, r)
-                        };
-                        self.coerce(v, Some(&ty))
+                        self.compound_value(op, &ty, old, value, &e.span)?
                     };
                     self.split_write(&root, &path, value)?;
                 } else if let ExprKind::Name(n) = &l.kind {
@@ -8096,18 +8079,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         value
                     } else {
                         let old = self.use_var(var);
-                        let unsigned = crate::numeric::IntegerKind::from_type(&ty)
-                            .is_some_and(|k| k.unsigned());
-                        let v = if let Some(kind) = checked {
-                            self.checked_arithmetic(&op[..1], kind, old, value)?
-                        } else {
-                            let flush = self.flushes(&e.span);
-                            let old = self.flush(flush, old);
-                            let value = self.flush(flush, value);
-                            let r = self.binary(&op[..1], old, value, unsigned)?;
-                            self.flush(flush, r)
-                        };
-                        self.coerce(v, Some(&ty))
+                        self.compound_value(op, &ty, old, value, &e.span)?
                     };
                     if layout.aggregate() {
                         let ptr = self.use_var(var);
@@ -8124,17 +8096,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         value
                     } else {
                         let old = self.load(ptr, &ty)?;
-                        let unsigned = crate::numeric::IntegerKind::from_type(&ty)
-                            .is_some_and(|k| k.unsigned());
-                        if let Some(kind) = checked {
-                            self.checked_arithmetic(&op[..1], kind, old, value)?
-                        } else {
-                            let flush = self.flushes(&e.span);
-                            let old = self.flush(flush, old);
-                            let value = self.flush(flush, value);
-                            let r = self.binary(&op[..1], old, value, unsigned)?;
-                            self.flush(flush, r)
-                        }
+                        self.compound_value(op, &ty, old, value, &e.span)?
                     };
                     self.store(ptr, value, &ty)?;
                 }
@@ -8607,6 +8569,35 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         v
     }
+    /// Combine a compound assignment's operands before storing the result.
+    fn compound_value(
+        &mut self,
+        op: &str,
+        ty: &Type,
+        old: ir::Value,
+        value: ir::Value,
+        span: &Span,
+    ) -> Result<ir::Value, String> {
+        let op = op.strip_suffix('=').ok_or("invalid compound assignment")?;
+        let kind = crate::numeric::IntegerKind::from_type(ty);
+        let result = if crate::numeric::is_shift(op) {
+            let kind = kind.ok_or("native shift of a non-integer value")?;
+            self.shift(op, kind, old, value, span)?
+        } else if let Some(kind) = kind
+            && self.world.overflow_ops.contains(&(span.start, span.end))
+        {
+            self.checked_arithmetic(op, kind, old, value)?
+        } else {
+            let flush = self.flushes(span);
+            let old = self.flush(flush, old);
+            let value = self.flush(flush, value);
+            let unsigned = kind.is_some_and(|k| k.unsigned());
+            let result = self.binary(op, old, value, unsigned)?;
+            self.flush(flush, result)
+        };
+        Ok(self.coerce(result, Some(ty)))
+    }
+
     /// `<<`, `>>` (raising `Fail[ArithOverflow]` when the checker could not
     /// prove the amount in range) and `rotate_left`/`rotate_right` on a
     /// canonical `kind` lane. Callers reduce the result with `coerce`.
