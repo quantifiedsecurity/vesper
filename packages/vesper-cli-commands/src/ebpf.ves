@@ -1,0 +1,231 @@
+// `vesper ebpf check` without `--load` (`src/ebpf_commands.rs`, #2906): the
+// subcommand and flag parsing, the program read, @vesper/ebpf-check's
+// report and the error text. `--load` needs the kernel (`Ffi[EbpfSys]`)
+// and, for some programs, the Rust loader, so `run_ebpf` hands it back with
+// `delegate()`; @vesper/driver-commands loads it from `ebpf_request` and
+// `ebpf_report`.
+use @vesper/driver::{Args, args_count, eq};
+use @vesper/ebpf-check::{Checked, check};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, error_text, read_path, arch, arch_x86_64, arch_aarch64};
+use super::{Ascii, PrintFailed, arg, byte_at, delegate, print, fail, stdout_stream};
+
+const BPF_MAX_STACK_BYTES: u64 = 512;
+// `sizeof(bpf_user_pt_regs_t)` (`verifier::PT_REGS_SIZE`): the kprobe
+// context of the host architecture, 0 where its layout is unknown.
+const PT_REGS_X86_64: i64 = 168;
+const PT_REGS_AARCH64: i64 = 272;
+const PT_REGS_UNKNOWN: i64 = 0;
+// The largest budget `u32` holds, as `u64::from_str` bounds it: a value
+// above U32_MAX_TENTH * 10 + U32_MAX_LAST_DIGIT overflows.
+const U32_MAX_TENTH: u64 = 429496729;
+const U32_MAX_LAST_DIGIT: u64 = 5;
+const DECIMAL_BASE: u64 = 10;
+const STACK_BUDGET_ERROR: Str = "--stack-budget requires a byte count";
+
+// The parsed command line. `done` means help or an error was printed and
+// the command exits with `code`.
+pub struct EbpfRequest {
+    pub done: bool,
+    pub code: i64,
+    pub input: ChunkSeq[u8],
+    pub load: bool,
+    pub disassemble: bool,
+    pub budget: u64,
+}
+
+fn finished(code: i64) -> EbpfRequest {
+    EbpfRequest {
+        done: true,
+        code: code,
+        input: ChunkSeq::new[u8](),
+        load: false,
+        disassemble: false,
+        budget: BPF_MAX_STACK_BYTES,
+    }
+}
+
+// The program file's bytes, or `io::Error`'s text.
+pub struct ProgramRead {
+    pub ok: bool,
+    pub bytes: ChunkSeq[u8],
+    pub error: ChunkSeq[u8],
+}
+
+pub fn read_program(in path: Slice[u8]) -> ProgramRead eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => ProgramRead { ok: true, bytes: v, error: ChunkSeq::new[u8]() },
+        raise(e, _) => ProgramRead { ok: false, bytes: ChunkSeq::new[u8](), error: error_text(e) },
+    }
+}
+
+// "PATH: ERROR" for a program that could not be read.
+pub fn read_error(in path: Slice[u8], in error: Slice[u8]) -> ChunkSeq[u8] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](path.len());
+    err.extend(in path);
+    err.extend(in ": ".as_bytes());
+    err.extend(in error);
+    err
+}
+
+fn pt_regs_size() -> i64 eff [Ffi[StdFs]] {
+    let host = arch();
+    if host == arch_x86_64() {
+        PT_REGS_X86_64
+    } else if host == arch_aarch64() {
+        PT_REGS_AARCH64
+    } else {
+        PT_REGS_UNKNOWN
+    }
+}
+
+// Checks the program's bytes and prints the report on stdout.
+pub fn ebpf_report(
+    in path: Slice[u8],
+    in bytes: Slice[u8],
+    disassemble: bool,
+    budget: u64
+) -> Checked eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+    let checked = check(
+        in path,
+        in bytes,
+        disassemble,
+        budget,
+        pt_regs_size(),
+        os() == os_windows()
+    );
+    print(stdout_stream(), in checked.out.as_slice());
+    checked
+}
+
+pub fn ebpf_request(in args: Args) -> EbpfRequest eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let n = args_count(in args);
+    if n <= 1 {
+        print_help();
+        return finished(0);
+    }
+    let sub_buf = arg(in args, 1);
+    let sub = sub_buf.as_slice();
+    if eq(in sub, in "-h") || eq(in sub, in "--help") {
+        print_help();
+        return finished(0);
+    }
+    if !eq(in sub, in "check") {
+        let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        err.extend(in "unknown ebpf subcommand '".as_bytes());
+        err.extend(in sub);
+        err.extend(in "'; see vesper ebpf --help".as_bytes());
+        return finished(fail(in err.as_slice()));
+    }
+    let mut has_input = false;
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut load = false;
+    let mut disassemble = false;
+    let mut budget: u64 = BPF_MAX_STACK_BYTES;
+    let mut i: u64 = 2;
+    loop {
+        if i >= n {
+            break;
+        }
+        let arg_buf = arg(in args, i);
+        let arg_text = arg_buf.as_slice();
+        if eq(in arg_text, in "-h") || eq(in arg_text, in "--help") {
+            print_help();
+            return finished(0);
+        } else if eq(in arg_text, in "--load") {
+            load = true;
+        } else if eq(in arg_text, in "--disassemble") {
+            disassemble = true;
+        } else if eq(in arg_text, in "--stack-budget") {
+            i = wrapping_add(i, 1);
+            if i >= n {
+                return finished(fail(in STACK_BUDGET_ERROR.as_bytes()));
+            }
+            let value_buf = arg(in args, i);
+            match parse_u64_decimal(in value_buf.as_slice()) {
+                Option::Some(parsed) => budget = parsed,
+                Option::None => return finished(fail(in STACK_BUDGET_ERROR.as_bytes())),
+            }
+        } else if arg_text.len() != 0 && byte_at(in arg_text, 0) == Ascii::Dash {
+            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            err.extend(in "unknown ebpf check option '".as_bytes());
+            err.extend(in arg_text);
+            err.push(Ascii::Apostrophe);
+            return finished(fail(in err.as_slice()));
+        } else {
+            if has_input {
+                return finished(fail(in "only one program is supported".as_bytes()));
+            }
+            has_input = true;
+            input.extend(in arg_text);
+        }
+        i = wrapping_add(i, 1);
+    }
+    if !has_input {
+        return finished(fail(in "missing program; see vesper ebpf --help".as_bytes()));
+    }
+    EbpfRequest {
+        done: false,
+        code: 0,
+        input: input,
+        load: load,
+        disassemble: disassemble,
+        budget: budget,
+    }
+}
+
+// `vesper ebpf`, or `delegate()` for `--load`.
+pub fn run_ebpf(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+    let request = ebpf_request(in args);
+    if request.done {
+        return request.code;
+    }
+    if request.load {
+        return delegate();
+    }
+    let path = request.input.as_slice();
+    let read = read_program(in path);
+    if !read.ok {
+        let err = read_error(in path, in read.error.as_slice());
+        return fail(in err.as_slice());
+    }
+    let checked = ebpf_report(
+        in path,
+        in read.bytes.as_slice(),
+        request.disassemble,
+        request.budget
+    );
+    if checked.error.len() == 0 {
+        return 0;
+    }
+    fail(in checked.error.as_slice())
+}
+
+fn print_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
+    print(
+        stdout_stream(),
+        in "Usage: vesper ebpf check <object.o | program.bin | program.hex> [--load] [--stack-budget <bytes>]\n\nRun the Vesper eBPF pre-flight verifier and report typed findings.\n\nOptions:\n  --load                 Also load into the kernel where bpf() is permitted (Linux)\n  --stack-budget <bytes> Root stack budget for the stack-bound report (default 512)\n  --disassemble          Print the instructions\n"
+            .as_bytes()
+    );
+}
+
+fn parse_u64_decimal(in digits: Slice[u8]) -> Option[u64] {
+    if digits.len() == 0 {
+        return Option::None;
+    }
+    let mut acc: u64 = 0;
+    for i in 0..digits.len() {
+        let byte = byte_at(in digits, i);
+        if byte < Ascii::Digit0 || byte > Ascii::Digit9 {
+            return Option::None;
+        }
+        let digit = wrapping_sub(widen_u64(byte), widen_u64(Ascii::Digit0));
+        if acc > U32_MAX_TENTH || (acc == U32_MAX_TENTH && digit > U32_MAX_LAST_DIGIT) {
+            return Option::None;
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), digit);
+    }
+    Option::Some(acc)
+}
