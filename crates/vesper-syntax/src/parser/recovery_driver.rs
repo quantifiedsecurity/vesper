@@ -69,6 +69,7 @@ fn parser<'a>(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Parser<'a>
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        effect_aliases: vec![],
         extra_items: vec![],
         pending_bounds: vec![],
         limits: limits.parse,
@@ -149,7 +150,10 @@ fn prefix(source: &str, tokens: &[Token], at: usize) -> Option<(DK, Option<Span>
     if saw_fip && token_kind(tokens, i) != K::Fn {
         return None;
     }
-    let n = next(tokens, i + 1);
+    let mut n = next(tokens, i + 1);
+    if token_kind(tokens, i) == K::Effect && word(source, tokens, n, "alias") {
+        n = next(tokens, n + 1);
+    }
     let (kind, namekind) = match token_kind(tokens, i) {
         K::Fn => (DK::Function, Some(K::Lower)),
         K::Struct => (DK::Struct, Some(K::Upper)),
@@ -401,6 +405,7 @@ struct ParsedItem {
     sites: Vec<TraceSite>,
     header: Option<HeaderNote>,
     model_uses: Vec<ModelUse>,
+    effect_aliases: Vec<effect_aliases::Alias>,
     trait_bounds: Vec<TraitBoundSyntax>,
     public_items: Vec<String>,
     exact: bool,
@@ -438,6 +443,7 @@ fn parse_item(source: &str, tokens: Vec<Token>, limits: Limits) -> Result<Parsed
         sites: p.sites,
         header: p.headers.into_iter().next(),
         model_uses: p.model_uses,
+        effect_aliases: p.effect_aliases,
         trait_bounds: p.trait_bounds,
         public_items: p.public_items,
         exact,
@@ -729,6 +735,7 @@ pub fn parse_complete_items(
     let mut work = Work(limits.max_work);
     let lexed = lex(snapshot.source(), limits, &mut work)?;
     let mut out = Module::default();
+    let mut aliases = Vec::new();
     let mut previous = None;
     for &index in indices {
         work.charge(1)?;
@@ -779,13 +786,22 @@ pub fn parse_complete_items(
             out.items.push(item);
             out.items.extend(parsed.extra);
         } else if parsed.model_uses.is_empty()
+            && parsed.effect_aliases.is_empty()
             && !at_test_block(snapshot.source(), &lexed.tokens, start)
         {
             return Err(Error::Unsupported);
         }
+        aliases.extend(parsed.effect_aliases);
         out.model_uses.extend(parsed.model_uses);
         out.trait_bounds.extend(parsed.trait_bounds);
         out.public_items.extend(parsed.public_items);
+    }
+    if !aliases.is_empty() {
+        let parse_limits = ParseLimits {
+            max_tokens: limits.parse.max_tokens.min(work.0),
+            ..limits.parse
+        };
+        effect_aliases::expand(&mut out, aliases, parse_limits).map_err(|_| Error::Unsupported)?;
     }
     Ok(out)
 }
