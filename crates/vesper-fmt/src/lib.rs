@@ -1683,7 +1683,7 @@ fn sequence<'a>(
         }
         let attribute = current.in_item
             && previous.is_some_and(|p| p.kind == K::At)
-            && matches!(current.text, "test" | "test_case" | "fip");
+            && matches!(current.text, "test" | "test_case" | "case" | "fip");
         *pos += 1;
         let inner_start = *pos;
         let mut params = false;

@@ -1,4 +1,4 @@
-//! Token-stream parser for `@test`, `@test(...)`, and `@test_case(...)`
+//! Token-stream parser for `@test`, `@test(...)`, `@test_case(...)` and `@case(...)`
 //! attributes attached to module functions, including functions inside a test block.
 //!
 //! This module extracts structured test metadata directly from the real
@@ -102,7 +102,16 @@ pub struct TestAttr {
     pub extra: BTreeMap<String, AttrValue>,
 }
 
-/// All `@test` / `@test_case` attributes attached to a top-level `fn`.
+/// One repeatable `@case(label(arguments))` attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedCaseAttr {
+    /// Byte span of the complete attribute.
+    pub span: Span,
+    /// Byte span of the invocation inside the attribute's parentheses.
+    pub invocation: Span,
+}
+
+/// All test attributes attached to a top-level `fn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionTestAttrs {
     /// Name of the annotated function.
@@ -115,16 +124,16 @@ pub struct FunctionTestAttrs {
     pub test: Option<TestAttr>,
     /// Repeatable `@test_case(...)` attributes in source order.
     pub test_cases: Vec<TestCaseAttr>,
+    /// Repeatable `@case(...)` attributes in source order.
+    pub named_cases: Vec<NamedCaseAttr>,
 }
 
-/// Extracts all `@test` and `@test_case` attribute sets attached to top-level
-/// `fn` declarations in `source`.
+/// Extracts all test attribute sets attached to top-level `fn` declarations.
 pub fn extract_test_attrs(source: &str) -> Vec<FunctionTestAttrs> {
     extract_test_attrs_with_diagnostics(source).0
 }
 
-/// Extracts all `@test` and `@test_case` attribute sets along with any
-/// attribute-argument parse diagnostics.
+/// Extracts all test attribute sets along with attribute-argument diagnostics.
 pub fn extract_test_attrs_with_diagnostics(
     source: &str,
 ) -> (Vec<FunctionTestAttrs>, Vec<Diagnostic>) {
@@ -200,6 +209,7 @@ impl<'a> AttrStream<'a> {
         let mut test_block = false;
         let mut pending_test: Option<TestAttr> = None;
         let mut pending_cases: Vec<TestCaseAttr> = Vec::new();
+        let mut pending_named_cases: Vec<NamedCaseAttr> = Vec::new();
         let mut first_attr_start: Option<usize> = None;
 
         while self.kind() != K::Eof {
@@ -216,6 +226,7 @@ impl<'a> AttrStream<'a> {
             if !test_block && self.at_word(0, "test") && self.nth_kind(1) == K::LBrace {
                 pending_test = None;
                 pending_cases.clear();
+                pending_named_cases.clear();
                 first_attr_start = None;
                 self.bump();
                 self.bump();
@@ -225,6 +236,7 @@ impl<'a> AttrStream<'a> {
             if test_block && self.kind() == K::RBrace {
                 pending_test = None;
                 pending_cases.clear();
+                pending_named_cases.clear();
                 first_attr_start = None;
                 self.bump();
                 test_block = false;
@@ -247,6 +259,14 @@ impl<'a> AttrStream<'a> {
                 continue;
             }
 
+            if self.kind() == K::At && self.at_word(1, "case") {
+                if let Some(attr) = self.parse_named_case() {
+                    first_attr_start.get_or_insert(attr.span.start);
+                    pending_named_cases.push(attr);
+                }
+                continue;
+            }
+
             if self.kind() == K::At && self.at_word(1, "fip") {
                 // `@fip` may appear before or after `@test` / `@test_case`.
                 self.bump();
@@ -265,7 +285,10 @@ impl<'a> AttrStream<'a> {
                 if matches!(self.kind(), K::Lower | K::Upper) {
                     let name_tok = self.bump();
                     let fn_name = self.source[name_tok.span.clone()].to_owned();
-                    if pending_test.is_some() || !pending_cases.is_empty() {
+                    if pending_test.is_some()
+                        || !pending_cases.is_empty()
+                        || !pending_named_cases.is_empty()
+                    {
                         let start = first_attr_start.unwrap_or(fn_tok.span.start);
                         results.push(FunctionTestAttrs {
                             fn_name,
@@ -273,21 +296,24 @@ impl<'a> AttrStream<'a> {
                             span: start..name_tok.span.end,
                             test: pending_test.take(),
                             test_cases: std::mem::take(&mut pending_cases),
+                            named_cases: std::mem::take(&mut pending_named_cases),
                         });
                         first_attr_start = None;
                     }
                 } else {
                     pending_test = None;
                     pending_cases.clear();
+                    pending_named_cases.clear();
                     first_attr_start = None;
                 }
                 continue;
             }
 
             // Any other top-level token breaks attribute attachment to a following `fn`.
-            if pending_test.is_some() || !pending_cases.is_empty() {
+            if first_attr_start.is_some() {
                 pending_test = None;
                 pending_cases.clear();
+                pending_named_cases.clear();
                 first_attr_start = None;
             }
 
@@ -303,6 +329,36 @@ impl<'a> AttrStream<'a> {
         }
 
         results
+    }
+
+    fn parse_named_case(&mut self) -> Option<NamedCaseAttr> {
+        let start = self.bump().span.start;
+        self.bump();
+        if self.kind() != K::LParen {
+            return None;
+        }
+        self.bump();
+        let invocation_start = self.span_at(0).start;
+        let mut invocation_end = invocation_start;
+        let mut depth = 1;
+        while self.kind() != K::Eof {
+            let token = self.bump();
+            match token.kind {
+                K::LParen => depth += 1,
+                K::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(NamedCaseAttr {
+                            span: start..token.span.end,
+                            invocation: invocation_start..invocation_end,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            invocation_end = token.span.end;
+        }
+        None
     }
 
     fn parse_test_attr(&mut self) -> TestAttr {

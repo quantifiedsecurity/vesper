@@ -210,6 +210,9 @@ const ATTRS: &[&str] = &[
     "// @case\n",
     "// @case la bel()\n",
     "// @case _ok_2(x, y)   \n",
+    "@case(one())\n",
+    "// @case old(1)\n@case(new((2, 3)))\n",
+    "@case(duplicate())\n@case(duplicate())\n",
 ];
 
 /// Attribute rows each source's mutants take: source `i` takes rows
@@ -397,6 +400,54 @@ fn run_differential(r: &Runner, stride: usize) -> Tally {
 #[test]
 fn word_format_matches() {
     assert_eq!(optimized().format, words::FORMAT);
+}
+
+#[test]
+fn named_case_attributes_match_rust() {
+    let source = r#"
+// @case legacy(0)
+pub @case(first((1 + 2)))
+@case(/* start */ second(4) /* end */)
+fn probe(value: i64) -> bool { value >= 0 }
+test {
+    @case(nested(7))
+    fn block_probe(value: i64) -> bool { value > 0 }
+}
+"#;
+    let parsed = parser::parse_for_tests(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let expected = rust_case_rows(source, &parsed.module).unwrap();
+    assert_eq!(
+        expected
+            .rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "probe::legacy",
+            "probe::first",
+            "probe::second",
+            "block_probe::nested"
+        ]
+    );
+    assert_eq!(optimized().case_rows(source, &parsed.module), Ok(expected));
+
+    for (source, message) in [
+        (
+            "// @case same()\n@case(same())\nfn probe() {}",
+            "duplicate test case 'probe::same'",
+        ),
+        (
+            "@case(missing)\nfn probe() {}",
+            "expected @case name(arguments)",
+        ),
+    ] {
+        let parsed = parser::parse_for_tests(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let expected = rust_case_rows(source, &parsed.module).unwrap_err();
+        assert!(expected.contains(message), "{expected}");
+        assert_eq!(optimized().case_rows(source, &parsed.module), Err(expected));
+    }
 }
 
 #[test]

@@ -1179,7 +1179,7 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    /// Consumes a balanced `(...)` argument list for `@test(...)` or `@test_case(...)`.
+    /// Consumes a balanced parenthesized attribute argument list.
     fn attr_paren_args(&mut self) {
         self.expect(K::LParen);
         let mut depth: usize = 1;
@@ -1217,6 +1217,15 @@ impl<'a> Parser<'a> {
                 self.attr_paren_args();
             } else {
                 self.error("@test_case requires an argument list in parentheses");
+            }
+            true
+        } else if self.at(K::At) && self.at_word(1, "case") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+            } else {
+                self.error("@case requires a named invocation in parentheses");
             }
             true
         } else {
@@ -1364,7 +1373,8 @@ impl<'a> Parser<'a> {
                     || (self.nth(1) == K::At
                         && (self.at_word(2, "fip")
                             || self.at_word(2, "test")
-                            || self.at_word(2, "test_case"))))
+                            || self.at_word(2, "test_case")
+                            || self.at_word(2, "case"))))
             {
                 self.bump_token();
                 public = true;
@@ -1376,7 +1386,7 @@ impl<'a> Parser<'a> {
             self.error("@fip may only annotate a fn declaration");
         }
         if has_test_attr && !self.at(K::Fn) {
-            self.error("@test and @test_case may only annotate a fn declaration");
+            self.error("@test, @test_case and @case may only annotate a fn declaration");
         }
         if cli
             && !(self.at(K::Struct)

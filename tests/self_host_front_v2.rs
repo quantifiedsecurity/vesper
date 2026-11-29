@@ -340,6 +340,8 @@ fn test_blocks_match_the_rust_parser() {
     for source in [
         "test { fn example() -> bool { true } } fn main() {}",
         "test /* comment */ { fn break() {} } fn f() { loop { break; } }",
+        "test { @case(edge((2 + 3))) fn probe(value: i64) {} } pub @case(simple(7)) fn input(n: i64) {}",
+        "@case fn missing() {} @case(wrong()) struct Wrong {}",
         "test { fn open() {",
     ] {
         if let Some(difference) = compare(source) {
