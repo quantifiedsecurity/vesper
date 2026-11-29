@@ -55,10 +55,10 @@ use super::refusals::{
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
     DROP_SINK_PARAM, DROP_FAILS, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS,
-    DROP_ARM_PATTERN, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of,
-    SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE,
-    SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT,
-    seq_label_code
+    DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ,
+    TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
+    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
+    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
@@ -108,6 +108,8 @@ pub const RUNTIME_FREES: u64 = 4;
 // A local's kind word bit: the local is a sequence drop slot
 // (`fip::seq_drop_plan`), freed when it is bound again and at each return.
 pub const DROP_SLOT: u64 = 262144;
+// With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
+pub const FIELDS_SLOT: u64 = 524288;
 // The words of each entry of `Gen::temps`: block, instruction, value.
 const TEMP_WORDS: u64 = 3;
 pub const INST_BIND: u64 = 3;
@@ -409,6 +411,8 @@ pub const INST_DATA: u64 = 32;
 pub const INST_PROJECT: u64 = 33;
 pub const INST_READ_FIELD: u64 = 34;
 pub const INST_READ_COPY: u64 = 35;
+// A struct drop slot's copy out, which leaves the slot empty.
+pub const INST_READ_COPY_MOVED: u64 = 127;
 // A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
 // copies its words from the field's address into fresh zeroed storage.
 pub const INST_READ_FIELD_COPY: u64 = 36;
@@ -617,6 +621,8 @@ const CALL_ARG_PATH_OFFSET: u64 = 3;
 pub const PASS_IN: u64 = 0;
 pub const PASS_INOUT: u64 = 1;
 pub const PASS_SINK: u64 = 2;
+// The word of a Read record that holds its passing mode.
+pub const READ_PASS: u64 = 2;
 // How deep `body_pattern_end` reads nested patterns.
 const MAX_PATTERN_DEPTH: u64 = 512;
 // `INST_INOUT_CALL`'s argument tags.
@@ -3337,7 +3343,7 @@ impl Gen {
             } else if path.n == 0 {
                 let local_ty = self.body_local_type(in h, k);
                 if self.body_lane(local_ty) == LANE_PRODUCT {
-                    let pass = self.program.op(add(i.a, 2));
+                    let pass = self.program.op(add(i.a, READ_PASS));
                     if pass == PASS_IN || pass == PASS_INOUT {
                         // An `inout` read lends the storage itself, as an
                         // `in` one does (a foreign handle argument, #2751).
@@ -3368,7 +3374,13 @@ impl Gen {
                             if size == 0 || size % WORD_BYTES != 0 {
                                 return false;
                             }
-                            kind = INST_READ_COPY;
+                            // A struct drop slot moved out is left empty
+                            // (`seq_drop_moved`).
+                            kind = if self.body_drop_bit(root) != 0 {
+                                INST_READ_COPY_MOVED
+                            } else {
+                                INST_READ_COPY
+                            };
                             extra.push(k);
                             extra.push(size);
                         }
@@ -3381,7 +3393,7 @@ impl Gen {
                         return false;
                     }
                     // A drop slot moved out is left empty (`seq_drop_moved`).
-                    kind = if self.program.op(add(i.a, 2)) == PASS_SINK
+                    kind = if self.program.op(add(i.a, READ_PASS)) == PASS_SINK
                         && self.body_drop_bit(root) != 0
                     {
                         INST_READ_MOVED
@@ -3754,6 +3766,7 @@ impl Gen {
             if self.body_lane(i.ty) == LANE_PRODUCT
                 && kind != INST_READ
                 && kind != INST_READ_COPY
+                && kind != INST_READ_COPY_MOVED
                 && kind != INST_READ_FIELD
                 && kind != INST_READ_FIELD_COPY
                 && kind != INST_CALL
@@ -3766,6 +3779,7 @@ impl Gen {
                 && kind != INST_PLACE
                 && kind != INST_SPLIT_READ
                 && kind != INST_SPLIT_COPY
+                && kind != INST_RAISE
             {
                 return false;
             }
@@ -5023,7 +5037,38 @@ impl Gen {
                 // no slot: the plan refuses a string read by `sink`.
                 return false;
             }
+            let mut param = false;
+            for j in 0..h.params.len() {
+                if u64_at(in h.params, j) == name {
+                    param = true;
+                }
+            }
             if !self.body_seq_type(t) {
+                // A struct or enum in memory taken by value that owns
+                // memory (`SeqDrop::Owned`): the walk frees what it owns at
+                // each exit, which this plan does not carry yet.
+                if param
+                    && self.body_adt_type(t)
+                    && !self.body_register(t)
+                    && !self.body_borrowed_param(in h, name)
+                    && type_needs_drop(inout self.ctx, t)
+                {
+                    return self.drop_refused(DROP_OWNED_AGGREGATE);
+                }
+                // A struct local that owns a sequence or string, such as
+                // one bound to a call's result (#2909), is `seq_drop_plan`'s
+                // `SeqDrop::Fields` slot when `seq_drop_slots` keeps it
+                // (`body_fields_kept`): one whose tree the plan encodes
+                // (`body_fields_tree`) is the plan's, any other stays with
+                // the walk. The walk frees no other struct or enum local.
+                if !param && !self.body_string_type(t) && self.body_fields_kept(t) {
+                    let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let mut size: u64 = 0;
+                    if !self.body_fields_tree(t, inout tree, inout size) {
+                        return self.drop_refused(DROP_OWNED_AGGREGATE);
+                    }
+                    slots.push(name);
+                }
                 continue;
             }
             // Only sequences of scalars or of elements that need no drop:
@@ -5082,7 +5127,21 @@ impl Gen {
                     {
                         return self.drop_refused(DROP_WRITE);
                     }
-                    if i.op == Op::Read
+                    // A struct slot's fields are read in place, one that
+                    // owns nothing is copied out, and a move of the whole
+                    // slot leaves it empty (`INST_READ_COPY_MOVED`); a move
+                    // of an owning field (`seq_drop_field_moved`) stays
+                    // with the walk.
+                    let fields = !self.body_seq_type(self.body_slot_type(in h, name));
+                    if i.op == Op::Read && self.program.op(i.a) == name && fields {
+                        let whole = self.program.path(self.program.op(inc(i.a))).n == 0;
+                        if self.program.op(add(i.a, READ_PASS)) == PASS_SINK
+                            && !whole
+                            && type_needs_drop(inout self.ctx, i.ty)
+                        {
+                            return self.drop_refused(DROP_OWNED_AGGREGATE);
+                        }
+                    } else if i.op == Op::Read
                         && self.program.op(i.a) == name
                         && self.program.path(self.program.op(inc(i.a))).n != 0
                     {
@@ -5409,6 +5468,14 @@ impl Gen {
             TY_CODE_I64
         };
         (flags, ty)
+    }
+
+    // Whether `t` names a struct or enum of the world (`seq_drop_plan`'s
+    // `world.adts`).
+    fn body_adt_type(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        n.kind == TyKind::Named && self.ctx.world.lookup(n.name) != NONE32
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).
@@ -6070,7 +6137,20 @@ impl Gen {
             } else {
                 0
             };
-            graph_words.push(self.body_kind(t) | home | self.body_drop_bit(name));
+            let drop = self.body_drop_bit(name);
+            if drop != 0 && !seq && !self.body_string_type(t) {
+                // A struct drop slot (#2909): its storage's size and its
+                // drop tree.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let mut size: u64 = 0;
+                let _ = self.body_fields_tree(t, inout tree, inout size);
+                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                graph_words.push(size);
+                graph_words.push(tree.len());
+                graph_words.extend(in tree.as_slice());
+            } else {
+                graph_words.push(self.body_kind(t) | home | drop);
+            }
             // A split local's words (`split_declare`), each a variable of
             // its lane.
             if split != NONE64 {

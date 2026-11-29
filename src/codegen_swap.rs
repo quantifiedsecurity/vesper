@@ -1380,6 +1380,11 @@ pub mod body {
     /// failure record still follows the arguments.
     pub const SRET_CALL: u64 = 1 << 35;
 
+    /// With [`SRET_CALL`]: the result holds words that are not plain data
+    /// (a sequence, string, box, handle or `f32` half-word, #2962), so the
+    /// fresh storage the caller passes is zeroed (`Codegen::alloc`).
+    pub const ZEROED_CALL: u64 = 1 << 36;
+
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
     /// before the parameter count.
     pub const FLAGS: usize = 2;
