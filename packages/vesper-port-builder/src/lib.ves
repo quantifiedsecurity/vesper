@@ -97,6 +97,22 @@ fn status_line(inout out: ChunkSeq[u8], tag: Str, reason: u64) {
     out.push(NEWLINE);
 }
 
+// Writes the status a run that traps leaves behind: the export outputs'
+// reason, and `OBJECT_TRAPPED` for the object (the harness reads it after
+// a failed run). The builder writes the final status over it.
+fn park_trapped(in status: Slice[u8], export_reason: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    status_line(inout pending, TAG_EXPORT, export_reason);
+    status_line(inout pending, TAG_OBJECT, OBJECT_TRAPPED);
+    handle Fail[IoError] in {
+        write_path(in status, in pending.as_slice());
+        EXIT_OK
+    } with {
+        return v => v,
+        raise(_e, _k) => EXIT_IO,
+    }
+}
+
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     let n = arg_count();
     if n < POSITIONAL_ARGS {
@@ -163,6 +179,12 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     // The calls input's front end is freed in turn before native-lib runs.
     let mut object_reason = OBJECT_SKIPPED;
     if export_reason == widen_u64(DECLINE_NONE) {
+        // The calls input's front end can trap too (Stage 2's memory runs
+        // out on the largest hybrid modules): the status names that until
+        // the step answers.
+        if park_trapped(in status.as_slice(), export_reason) != EXIT_OK {
+            return EXIT_IO;
+        }
         let scratch = stage2_heap_mark();
         object_reason = request_step(
             in root.as_slice(),
@@ -185,17 +207,7 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
         // Stage 2's 4 GiB memory can run out in native-lib, which traps the
         // builder: the status names that until the object is written, and
         // the harness reads it after a failed run.
-        let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        pending.extend(in report.as_slice());
-        status_line(inout pending, TAG_OBJECT, OBJECT_TRAPPED);
-        let written = handle Fail[IoError] in {
-            write_path(in status.as_slice(), in pending.as_slice());
-            EXIT_OK
-        } with {
-            return v => v,
-            raise(_e, _k) => EXIT_IO,
-        };
-        if written != EXIT_OK {
+        if park_trapped(in status.as_slice(), export_reason) != EXIT_OK {
             return EXIT_IO;
         }
         reported = object_step(in object.as_slice());

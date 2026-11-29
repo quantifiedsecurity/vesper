@@ -60,6 +60,9 @@ pub struct Layouts {
     seen: ChunkSeq[u32],
     // Tuple field names "0", "1", ... interned on first use.
     digits: ChunkSeq[u32],
+    // The most rows the tables held before a truncation since the last
+    // `reserve_rows` (`peak`).
+    high: u64,
 }
 
 pub fn layouts_new() -> Layouts {
@@ -70,6 +73,7 @@ pub fn layouts_new() -> Layouts {
         err: ChunkSeq::new[u8](),
         seen: ChunkSeq::new[u32](),
         digits: ChunkSeq::new[u32](),
+        high: 0,
     }
 }
 
@@ -106,7 +110,53 @@ impl Layouts {
         LMark { nodes: self.nodes.len(), fields: self.fields.len(), variants: self.variants.len() }
     }
 
+    // Room for `rows` more nodes, fields and variants and `rows` more
+    // words of the other tables, so that a caller freeing Stage 2's heap
+    // past a mark (@vesper/codegen-scalar `body_plans_why`) keeps tables
+    // that grow less than that in memory allocated before the mark.
+    // The most rows the tables have held since the last `reserve_rows`:
+    // a build that fails truncates its rows away again, so equal `rows`
+    // before and after some work do not show that a table outgrew its
+    // room (and moved its buffer past a caller's heap mark) in between.
+    pub fn peak(in self) -> u64 {
+        let rows = self.rows();
+        if rows > self.high { rows } else { self.high }
+    }
+
+    fn note_peak(inout self) {
+        self.high = self.peak();
+    }
+
+    pub fn reserve_rows(inout self, rows: u64) {
+        self.nodes.reserve(rows);
+        self.fields.reserve(rows);
+        self.variants.reserve(rows);
+        self.err.reserve(rows);
+        self.seen.reserve(rows);
+        self.digits.reserve(rows);
+        self.high = self.rows();
+    }
+
+    // Every table's length together: equal sums before and after some
+    // work mean that the work left no rows behind.
+    pub fn rows(in self) -> u64 {
+        let tables = add(add(self.nodes.len(), self.fields.len()), self.variants.len());
+        add(add(add(tables, self.err.len()), self.seen.len()), self.digits.len())
+    }
+
+    // Moves the tables' record to where the heap is now. Stage 2 copies a
+    // record on every write to one of its fields, so after work past a
+    // mark the record itself may lie past it: a caller that frees that
+    // work first writes a field (twice, leaving it as it was) with the
+    // heap swapped into kept memory.
+    pub fn respine(inout self) {
+        let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        swap(inout seen, inout self.seen);
+        swap(inout seen, inout self.seen);
+    }
+
     pub fn reset(inout self, m: LMark) {
+        self.note_peak();
         self.nodes.truncate(m.nodes);
         self.fields.truncate(m.fields);
         self.variants.truncate(m.variants);
@@ -155,6 +205,7 @@ impl Layouts {
     }
 
     fn fail(inout self, in t: Types, in names: Names, in a: Str, ty: u32, in b: Str) -> u32 {
+        self.note_peak();
         self.err.clear();
         self.err.extend(in a.as_bytes());
         if ty != NONE32 {
@@ -201,6 +252,7 @@ pub fn layout_of(
     ty: u32
 ) -> u32 {
     let d = default_type(inout t, ty);
+    ls.note_peak();
     ls.seen.clear();
     build(inout ls, inout t, inout names, in wd, d, 0)
 }
@@ -373,6 +425,7 @@ fn build(
         vs.push(LVariant { name: v.name, fa: fa, fc: v.fc });
     }
     let last = wrapping_sub(ls.seen.len(), 1);
+    ls.note_peak();
     ls.seen.truncate(last);
     let base = n32(ls.fields.len());
     for i in 0..all.len() {
