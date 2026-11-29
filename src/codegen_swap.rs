@@ -1377,6 +1377,11 @@ pub mod body {
     /// failure record still follows the arguments.
     pub const SRET_CALL: u64 = 1 << 35;
 
+    /// With [`SRET_CALL`] (#2909): the result is not plain data (it owns a
+    /// sequence, string or handle), so the fresh storage is zeroed on the
+    /// optimize path too, as `call_function_into` allocates it.
+    pub const ZEROED_CALL: u64 = 1 << 36;
+
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
     /// before the parameter count.
     pub const FLAGS: usize = 2;
