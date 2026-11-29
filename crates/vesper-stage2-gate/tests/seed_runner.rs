@@ -270,6 +270,76 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_byte_strings_are_read_only() {
+    with_large_stack(|| {
+        let dir = fresh("wasm-byte-strings");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn first(in bytes: Slice[u8]) -> u8 {
+    bytes[?0] ?? 0u8
+}
+fn main() -> u64 {
+    let bytes: Slice[u8] = b"A\xFF\0";
+    let end = { let bytes = 42u64; bytes };
+    if bytes.len() == 3 && first(in bytes) == b'A'
+        && (bytes.try_get(1) ?? 0u8) == 255u8 && (bytes.try_get(2) ?? 1u8) == 0u8
+        && b"".len() == 0 && first(in b"A") == b'A' && first(bytes) == b'A' { end } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "byte-reads", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            (
+                "mutable-binding",
+                r#"fn main() -> u64 { let mut b = b"A"; b.len() }"#,
+            ),
+            (
+                "mutating-method",
+                r#"fn main() -> u64 { let b = b"A"; b.try_set(0, 1u8); 0 }"#,
+            ),
+            (
+                "checked-write",
+                r#"fn main() -> bool { let b = b"A"; b[?0] = 1u8 }"#,
+            ),
+            ("return-view", r#"fn main() -> Slice[u8] { b"A" }"#),
+            (
+                "move-view",
+                r#"fn main() -> u64 { let b = b"A"; let c = b; c.len() }"#,
+            ),
+            (
+                "capture-view",
+                r#"fn main() -> u64 { let b = b"A"; let f = || b.len(); f() }"#,
+            ),
+            (
+                "wrong-element",
+                r#"fn main() -> u64 { let b: Slice[u64] = b"A"; b.len() }"#,
+            ),
+            (
+                "mutation-in-callee",
+                r#"fn write(in b: Slice[u8]) { b.try_set(0, 1u8); }
+                   fn main() -> u64 { write(in b"A"); 0 }"#,
+            ),
+            (
+                "mutating-trait-method",
+                r#"trait Counter { fn len(inout self) -> u64; }
+                   impl Counter for Slice[u8] {
+                       fn len(inout self) -> u64 {
+                           if self.try_set(0, 42u8) { 99 } else { 0 }
+                       }
+                   }
+                   fn main() -> u64 { let b = b"A"; b.len() }"#,
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E1531"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
