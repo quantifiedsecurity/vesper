@@ -66,8 +66,8 @@ impl<M: Module> Codegen<'_, '_, M> {
             .map_err(|e| e.to_string())?;
         let mut data = DataDescription::new();
         data.define(bytes.to_vec().into_boxed_slice());
-        /// The alignment of a native string literal's bytes.
-        const STRING_ALIGNMENT: u64 = 8;
+        // Only the header contains words. The payload is accessed as bytes.
+        const STRING_ALIGNMENT: u64 = 1;
         data.set_align(STRING_ALIGNMENT);
         self.m.define_data(id, &data).map_err(|e| e.to_string())?;
         let global = self.m.declare_data_in_func(id, self.b.func);
