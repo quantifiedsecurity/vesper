@@ -43,7 +43,7 @@ use @vesper/driver::triple::{is_windows as triple_is_windows};
 // `build --lib` of a package in Vesper (#1893).
 use self::lib_build::{LIB_BUILT, LibOutputs, lib_build_package};
 // `vesper emit` and the native object (#2919).
-use self::emit::{emit, write_object};
+use self::emit::{emit, word_at, write_object};
 // The verified build and the semantic check (#2919).
 use self::verified::{starts_with, verified_build};
 // The checked world the driver holds (#2024).
@@ -565,11 +565,13 @@ pub fn unpack(in words: ChunkSeq[u64], at: u64, inout out: ChunkSeq[u8]) -> u64 
     wrapping_add(wrapping_add(at, 1), n)
 }
 
-// `--target bpf`: the session parses and checks the source and encodes
-// the world (the `ebpf` swap's input); @vesper/ebpf-backend compiles,
-// verifies and writes the ELF object here. A program that does not parse,
-// check or encode, a backend or verifier rejection and a failed write all
-// go to the Rust pass, so its messages stay Rust's.
+// The source diagnostic count and length-prefixed code and message
+// fields are in the session text.
+const EBPF_SOURCE_DIAGNOSTICS: i64 = 2;
+const EBPF_WORD_BYTES: u64 = 8;
+
+// `--target bpf`: the session provides source diagnostic fields or the
+// checked input. Vesper reports the diagnostics or builds the ELF.
 fn ebpf_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let r = step(inout s, step_ebpf_input());
     if is_failure(r) {
@@ -579,9 +581,17 @@ fn ebpf_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
         return pass(inout s, step_ebpf_build());
     }
     let input = text(in s);
+    if r == EBPF_SOURCE_DIAGNOSTICS {
+        let source = value(in o, slot_input());
+        return ebpf_source_error(in source.as_slice(), in input.as_slice());
+    }
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if ebpf_backend_build(in input.as_slice(), inout object, inout tail) != 0 {
+        if tail.len() != 0 {
+            let source = value(in o, slot_input());
+            return ebpf_path_error(in source.as_slice(), in tail.as_slice());
+        }
         return pass(inout s, step_ebpf_build());
     }
     let path = if has(in o, slot_output()) {
@@ -598,7 +608,8 @@ fn ebpf_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
         raise(e, _) => error_word(e),
     };
     if failed != 0 {
-        return pass(inout s, step_ebpf_build());
+        let message = io_error_text(failed);
+        return ebpf_path_error(in path.as_slice(), in message.as_slice());
     }
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in "wrote ".as_bytes());
@@ -609,6 +620,34 @@ fn ebpf_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
     line.extend(in tail.as_slice());
     print(stdout_stream(), in line.as_slice());
     0
+}
+
+fn ebpf_source_error(in path: Slice[u8], in fields: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    let count = word_at(in fields, 0);
+    let mut at = EBPF_WORD_BYTES;
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "source has ".as_bytes());
+    write_u64(inout message, count);
+    message.extend(in " diagnostic(s)".as_bytes());
+    for _ in 0..count {
+        let code_start = wrapping_add(at, EBPF_WORD_BYTES);
+        let code_end = wrapping_add(code_start, word_at(in fields, at));
+        let message_start = wrapping_add(code_end, EBPF_WORD_BYTES);
+        at = wrapping_add(message_start, word_at(in fields, code_end));
+        message.extend(in "\n  [".as_bytes());
+        message.extend(in fields[code_start..code_end]);
+        message.extend(in "] ".as_bytes());
+        message.extend(in fields[message_start..at]);
+    }
+    ebpf_path_error(in path, in message.as_slice())
+}
+
+fn ebpf_path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in path);
+    line.extend(in ": ".as_bytes());
+    line.extend(in message);
+    error(in line.as_slice())
 }
 
 fn link_failed(in linker: Slice[u8], failed: u64) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {

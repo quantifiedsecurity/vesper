@@ -1041,7 +1041,7 @@ fn ebpf_build_matches_the_rust_pass() {
                 .collect();
             cases.push((copy.clone(), name, false));
         }
-        // Truncated sources: parse and check errors stay Rust's.
+        // Truncated sources exercise the parse and check diagnostic text.
         for cut in [text.len() / 3, text.len() / 2, text.len() * 9 / 10] {
             let mut cut = cut;
             while !text.is_char_boundary(cut) {
@@ -1052,6 +1052,15 @@ fn ebpf_build_matches_the_rust_pass() {
             cases.push((t, "main".into(), false));
         }
     }
+    let unbounded = scratch.join("unbounded.ves");
+    std::fs::write(
+        &unbounded,
+        "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+         fn spin(i: u32) -> u32 { if i == 4294967295 { i } else { spin(wrapping_add(i, 0)) } }
+         fn main() -> XdpAction { if spin(0) == 0 { XdpAction::Pass } else { XdpAction::Drop } }",
+    )
+    .unwrap();
+    cases.push((unbounded, "main".into(), false));
     let mut corpus = vec![];
     for dir in ["bootstrap/corpus", "examples", "tests/fixtures"] {
         ves_files(&root.join(dir), &mut corpus);
