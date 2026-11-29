@@ -102,6 +102,7 @@ impl Ast {
                     Literal::Float(_) => 2,
                     Literal::Bool(_) => 3,
                     Literal::String(_) => 4,
+                    Literal::ByteString(_) => 5,
                 };
                 self.node(1, e, [k, 0, 0, 0, 0])
             }

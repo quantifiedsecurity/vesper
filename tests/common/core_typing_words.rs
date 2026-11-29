@@ -41,6 +41,7 @@ pub const E_TRY: u64 = 23;
 pub const E_CLOSURE: u64 = 24;
 pub const E_ARRAY_WRITE: u64 = 25;
 pub const E_WIDE_INT: u64 = 26;
+pub const E_BYTE_STRING: u64 = 27;
 pub const E_INDEX: u64 = 40;
 
 // Literal pattern kinds (`LIT_*` in exprs.ves).
@@ -51,6 +52,7 @@ pub const LIT_WIDE_INT: u64 = 3;
 pub const LIT_TYPED_INT: u64 = 4;
 pub const LIT_STRING: u64 = 5;
 pub const LIT_TYPED_FLOAT: u64 = 6;
+pub const LIT_BYTE_STRING: u64 = 7;
 
 const U_CONVERT: u64 = 4;
 
@@ -164,6 +166,7 @@ fn encode_pattern(e: &mut Enc, p: &Pattern, out: &mut Vec<u64>) {
                 Literal::Bool(_) => LIT_BOOL,
                 Literal::Int(_) | Literal::WideInt(_) => LIT_WIDE_INT,
                 Literal::String(_) => LIT_STRING,
+                Literal::ByteString(_) => LIT_BYTE_STRING,
             });
             if let Literal::Int(n) = l
                 && fits_literal(*n)
@@ -310,6 +313,7 @@ fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
         ExprKind::Literal(Literal::Float(_)) => out.extend([E_FLOAT, s, t]),
         ExprKind::Literal(Literal::Bool(b)) => out.extend([E_BOOL, s, t, *b as u64]),
         ExprKind::Literal(Literal::String(_)) => out.extend([E_STRING, s, t]),
+        ExprKind::Literal(Literal::ByteString(_)) => out.extend([E_BYTE_STRING, s, t]),
         ExprKind::Name(n) => {
             out.extend([E_NAME, s, t]);
             name_words(e, n, out);

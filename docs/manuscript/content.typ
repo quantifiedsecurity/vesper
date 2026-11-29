@@ -491,7 +491,7 @@ PrimaryExpr    ::= Literal | TaggedDelimExpr | LowerIdent | FloatBitPath | '(' E
                  | Path ( '{' FieldInitList? '}' )? ;
 ArrayExpr      ::= '[' ( ExprList | Expr ';' IntLit )? ']' ;   (* [a, b, c] or [x; N] *)
 TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;
-TagIdent       ::= LowerIdent ;   (* no trivia between it and the delimiter *)
+TagIdent       ::= LowerIdent ;   (* two leading ASCII letters, adjacent delimiter *)
 Path           ::= PathRoot? UpperIdent ( '::' ( UpperIdent | LowerIdent ) )*
                  | PathRoot LowerIdent ;               (* a function of a module *)
 PathRoot       ::= UseRoot '::' ( LowerIdent '::' )* ;  (* qualified path, ch 11.3 *)
@@ -514,9 +514,11 @@ IntLit         ::= ( DecDigits | /0[xX][0-9a-fA-F_]+/
 FloatLit       ::= DecDigits ( '.' DecDigits Exponent? | Exponent ) FloatKind?
                  | DecDigits FloatKind ;
 Exponent       ::= ( 'e' | 'E' ) ( '+' | '-' )? DecDigits ;
-Literal        ::= IntLit | FloatLit | StringLit | CharacterLit | ByteLit | 'true' | 'false' ;
+Literal        ::= IntLit | FloatLit | StringLit | CharacterLit | ByteLit | ByteStringLit
+                 | 'true' | 'false' ;
 CharacterLit   ::= APOSTROPHE ( RawScalar | Escape ) APOSTROPHE ;
 ByteLit        ::= 'b' APOSTROPHE ( RawASCII | ByteEscape ) APOSTROPHE ;
+ByteStringLit  ::= 'b' '"' ( RawASCII | ByteEscape )* '"' ;
 ```
 
 Within a numeric token, `_` is a separator and contributes no digit. Each decimal float component starts with a digit. For example, `1_000.5_00e-0_3` has the same value as `1000.500e-03`. An adjacent suffix fixes the literal's type in an expression or pattern. Separators may precede the suffix. For example, `0xff_u8` and `1u64` are typed integers, and `1.0f32` and `1f64` are typed floats. A signed integer suffix permits the kind's minimum as a negated literal. The magnitude and sign must fit the stated integer kind. A floating suffix rounds the decimal value directly to its stated width using ties to even, with overflow rounding to infinity.
@@ -524,6 +526,8 @@ Within a numeric token, `_` is a separator and contributes no digit. Each decima
 Binary and octal integer literals require a digit immediately after the radix prefix. For example, `0b10_10` and `0o12` both denote ten. Array lengths can use these same integer spellings.
 
 A character literal such as `'λ'` or `'\u{1F642}'` denotes one Unicode scalar of type `u32`. A byte literal such as `b'/'` or `b'\xFF'` denotes one `u8`. Both forms can appear in patterns. Raw characters exclude the delimiter, backslash, and ASCII bytes below 0x20. A byte literal accepts one ASCII source character or a byte escape. Its `\xNN` denotes the byte itself. Unicode escapes are available in character and text literals. The lexer diagnoses malformed escapes, invalid scalars, and literals containing more than one value.
+
+A byte string such as `b"A\xFF\0"` denotes a read-only `Slice[u8]` over static storage. It accepts ASCII source characters and byte escapes. The example has length three, including one byte with value 255 and a trailing zero. Use byte strings in expressions, such as an immutable `let` initializer or an `in` operand. The lexer recognizes `b"` before adjacent-tag recognition. The standalone Stage 2 source compiler still requires the Rust source checker's read-only view checks for this form.
 
 Raw strings open with `r"` or an `r` followed by one or more `#` characters and a quote. They close at a quote followed by as many hashes as the opener. They copy their contents verbatim, including backslashes and line breaks. For example, `r#"C:\new"#` contains a backslash followed by `new`. The lexer recognizes raw strings before adjacent tagged literals.
 
@@ -567,7 +571,7 @@ during declaration collection and type checking.
 
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
-+ *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
++ *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
 + *Header mode.* The scrutinee of `match`, the condition of `if`, the range of `for`, and every `HeaderExpr` head of a sugar form parse in header mode: the expression ends before a `{` that follows a complete operand and before a `HeadWord`. A struct literal or clause sugar in those positions needs parentheses, as with Rust's restriction on struct literals in conditions. So `if ready { ... }`, `scratch tmp[256] { ... }`, and `decreases hi - lo { ... }` all end their header at the `{`, and `send (AppendReq { entry }) on sink ch;` parenthesizes its struct literal.
 + *Skeleton entry.* At an item or statement start, or where an expression starts, a `LowerIdent` (optionally after `ghost`) begins a skeleton when the next token is a spaced `{`, another identifier, a literal, `let`, `else`, or a pass-mode keyword; none of these can follow an identifier in core syntax. `ghost calc { ... }` is therefore a ghost `TailSugarStmt`, not a `GhostExpr`.
 + *Calls versus parenthesized heads.* `name(args)` is parsed as an argument list in either case. If the token after `)` is a spaced `{` or a skeleton-entry token, the form is a sugar head (`errdefer(e) { ... }`); otherwise it stays a call. So `x;` and `f(x);` remain expression statements without backtracking.
@@ -601,10 +605,6 @@ Stage 1 records the BOM and shebang as lossless `TokenKind::Bom` and `TokenKind:
 <ch-2-surface-revision>
 
 The following additions and migrations are design proposals. They describe how the revised syntax would elaborate into existing operations and where it needs new checking or lowering rules. Sections 2.1 and 2.2 describe the earlier surface.
-
-==== Literals and operators
-
-Reserve `b"..."` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A byte string denotes a read-only `Slice[u8]` over static storage. It accepts ASCII source characters and byte escapes, so UTF-8 encoding cannot change its length.
 
 ==== Parameter modes, projections and effects
 

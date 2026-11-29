@@ -355,6 +355,28 @@ fn numeric_suffixes_fix_width_and_round_once() {
 }
 
 #[test]
+fn byte_strings_borrow_exact_static_bytes() {
+    agree(
+        r#"fn len(in s: Slice[u8]) -> u64 { s.len() }
+           fn main() -> (u8, u64, u64) {
+               let s = b"A\xFF\0";
+               let byte = match s.try_get(1) { Some(x) => x, None => 0u8 };
+               (byte, len(s), len(b""))
+           }"#,
+        "(255, 3, 0)",
+    );
+    rejects(r#"fn f() { let mut bytes = b"A"; }"#, "E1531");
+    rejects(
+        r#"fn f() { let bytes = b"A"; bytes.try_set(0, 1); }"#,
+        "E0307",
+    );
+    rejects(
+        r#"fn sink_bytes(inout s: Slice[u8]) {} fn f() { sink_bytes(inout b"A"); }"#,
+        "E0300",
+    );
+}
+
+#[test]
 fn conversions_agree_between_every_pair_of_kinds() {
     for from in INTEGER_KINDS {
         let values = boundaries(from);

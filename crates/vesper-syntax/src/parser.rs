@@ -914,6 +914,7 @@ impl<'a> Parser<'a> {
             | K::String
             | K::Character
             | K::Byte
+            | K::ByteString
             | K::SuffixedInt
             | K::SuffixedFloat
             | K::True
@@ -3625,6 +3626,12 @@ impl<'a> Parser<'a> {
                     }),
                 ))
             }
+            K::ByteString => {
+                let token = self.bump();
+                Some(Literal::ByteString(
+                    byte_string_value(&token).unwrap_or_default(),
+                ))
+            }
             _ => None,
         }
     }
@@ -4064,7 +4071,12 @@ pub(crate) fn character_scalar(token: &str, kind: K) -> Option<u32> {
     if kind == K::Byte && (!contents.is_ascii() || contents.starts_with("\\u")) {
         return None;
     }
-    let decoded = cooked_string_value(contents, false)?;
+    let mode = if kind == K::Byte {
+        Cooked::Bytes
+    } else {
+        Cooked::Text
+    };
+    let decoded = cooked_string_value(contents, mode)?;
     let mut scalars = decoded.chars();
     let scalar = u32::from(scalars.next()?);
     scalars.next().is_none().then_some(scalar)
@@ -4087,7 +4099,15 @@ pub fn string_literal_value(token: &str) -> Option<String> {
     if token.starts_with("\"\"\"") {
         return multiline_string_value(token);
     }
-    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, false)
+    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, Cooked::Text)
+}
+
+pub fn byte_string_value(token: &str) -> Option<Vec<u8>> {
+    let contents = token.strip_prefix("b\"")?.strip_suffix('"')?;
+    cooked_string_value(contents, Cooked::Bytes)?
+        .chars()
+        .map(|scalar| u8::try_from(u32::from(scalar)).ok())
+        .collect()
 }
 
 /// Size of one scalar when written inside a cooked source string.
@@ -4130,14 +4150,24 @@ fn hex_scalar(bytes: &[u8]) -> Option<u32> {
     })
 }
 
-fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cooked {
+    Text,
+    Multiline,
+    Bytes,
+}
+
+fn cooked_string_value(text: &str, mode: Cooked) -> Option<String> {
+    if mode == Cooked::Bytes && !text.is_ascii() {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut value = String::with_capacity(bytes.len());
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c < 32 && !(multiline && c == b'\t') {
+        if c < 32 && !(mode == Cooked::Multiline && c == b'\t') {
             return None;
         }
         if c != b'\\' {
@@ -4158,7 +4188,7 @@ fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
                 i += 2;
                 char::from_u32(scalar)?
             }
-            b'u' if bytes.get(i) == Some(&b'{') => {
+            b'u' if mode != Cooked::Bytes && bytes.get(i) == Some(&b'{') => {
                 let digits = i + 1;
                 let width = bytes
                     .get(digits..)?
@@ -4201,7 +4231,7 @@ fn multiline_string_value(token: &str) -> Option<String> {
             continue;
         }
         let line = line.strip_prefix(indent)?;
-        result.push_str(&cooked_string_value(line, true)?);
+        result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
     }
     Some(result)
 }

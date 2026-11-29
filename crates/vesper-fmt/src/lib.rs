@@ -882,6 +882,7 @@ fn ends_operand(kind: K) -> bool {
             | K::String
             | K::Character
             | K::Byte
+            | K::ByteString
             | K::SuffixedInt
             | K::SuffixedFloat
             | K::True

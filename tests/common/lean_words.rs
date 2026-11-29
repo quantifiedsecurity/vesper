@@ -515,6 +515,10 @@ impl<'a> Ast<'a> {
                 let n = self.name(s);
                 out.extend([3, n, 0]);
             }
+            Literal::ByteString(bytes) => {
+                let n = self.name(&vesper::ast::byte_string_symbol(bytes));
+                out.extend([5, n, 0]);
+            }
         }
     }
 

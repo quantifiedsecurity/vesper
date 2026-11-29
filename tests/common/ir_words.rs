@@ -312,6 +312,11 @@ impl Tables {
                 self.name(s);
                 self.raw(0);
             }
+            Literal::ByteString(bytes) => {
+                self.raw(5);
+                self.name(&vesper::ast::byte_string_symbol(bytes));
+                self.raw(0);
+            }
             // A literal past `i128::MAX`: two raw words, like an Int.
             Literal::WideInt(n) => {
                 self.raw(4);
@@ -1709,6 +1714,12 @@ impl Dec<'_> {
                 let lo = self.next() as u128;
                 let hi = self.next() as u128;
                 Literal::WideInt(hi << 64 | lo)
+            }
+            5 => {
+                let bytes =
+                    vesper::ast::bytes_from_symbol(&self.name()).expect("byte string symbol");
+                self.next();
+                Literal::ByteString(bytes)
             }
             _ => {
                 let s = self.name();

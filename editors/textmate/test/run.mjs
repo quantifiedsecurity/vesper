@@ -46,6 +46,7 @@ const CONTEXTUAL_FUNCTION_NAMES = new Set([
 const RULES = [
   ["ws", /[ \t\r\n\x0C]+/y],
   ["string", /b?'(?:[^\\'\r\n]|\\[^\r\n])*'/uy],
+  ["string", /b"(?:[^"\\\r\n]|\\[^\r\n])*"/uy],
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
   ["lower", /[a-z_][A-Za-z0-9_]*/y],
@@ -188,6 +189,12 @@ assert(characterScopes[characterProbe.indexOf("λ")].includes("string.quoted.sin
 assert(characterScopes[characterProbe.indexOf("b'")].includes("string.quoted.byte.vesper"));
 assert(characterScopes[characterProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
 assert(characterScopes[characterProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
+const byteStringProbe = 'b"\\xFF\\0" b"\\u{65}" b"λ"';
+const byteStringScopes = scopes(byteStringProbe);
+assert(byteStringScopes[0].includes("string.quoted.double.byte.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("λ")].includes("invalid.illegal.character.vesper"));
 const castProbe = "value as% u8 :> u64 as? u32 as| u16";
 const castScopes = scopes(castProbe);
 for (const operator of ["as%", ":>", "as?", "as|"]) {

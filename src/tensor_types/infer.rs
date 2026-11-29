@@ -1015,15 +1015,15 @@ impl Body<'_> {
     }
     fn expr(&mut self, e: &Expr, expected: Option<&Ty>) -> Ty {
         match &e.kind {
-            ExprKind::Literal(l) => Ty::Base(
-                match l {
-                    Literal::Int(_) | Literal::WideInt(_) => "int",
-                    Literal::Float(_) => "f64",
-                    Literal::Bool(_) => "bool",
-                    Literal::String(_) => "String",
+            ExprKind::Literal(l) => match l {
+                Literal::Int(_) | Literal::WideInt(_) => Ty::Base("int".into()),
+                Literal::Float(_) => Ty::Base("f64".into()),
+                Literal::Bool(_) => Ty::Base("bool".into()),
+                Literal::String(_) => Ty::Base("String".into()),
+                Literal::ByteString(_) => {
+                    Ty::Adt("Slice".into(), vec![Arg::Ty(Ty::Base("u8".into()))])
                 }
-                .into(),
-            ),
+            },
             ExprKind::Name(n) => match self.lookup(n) {
                 Some(t) => t.clone(),
                 None => self.function_value(n, e),

@@ -402,13 +402,13 @@ fn prelude() -> Result<Vec<Declaration>, String> {
                 BinaryOp::And,
                 Term::binary(
                     BinaryOp::Le,
-                    literal(&Literal::Int(i64::MIN.into())),
+                    literal(&Literal::Int(i64::MIN.into()))?,
                     named("x"),
                 ),
                 Term::binary(
                     BinaryOp::Le,
                     named("x"),
-                    literal(&Literal::Int(i64::MAX.into())),
+                    literal(&Literal::Int(i64::MAX.into()))?,
                 ),
             )],
         ),
@@ -2657,6 +2657,7 @@ impl Generator<'_> {
                 }
                 Literal::Bool(b) => LP::Bool(*b),
                 Literal::String(s) => LP::String(s.clone()),
+                Literal::ByteString(_) => return Err("byte string pattern".into()),
                 Literal::Float(_) => {
                     return Err(
                         "Lean extraction does not support floating-point literal patterns".into(),
@@ -2901,7 +2902,7 @@ impl Generator<'_> {
                 let term = match self.type_of(e) {
                     Some(t) => crate::lean_nodes::typed_literal(l, &t),
                     None => literal(l),
-                };
+                }?;
                 if let Some(t) = self.type_of(e) {
                     ascribe(term, self.ty(&t)?)
                 } else {

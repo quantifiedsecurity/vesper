@@ -1217,6 +1217,7 @@ impl<'a> Runtime<'a> {
                 Literal::Float(n) => Value::Float(n),
                 Literal::Bool(b) => Value::Bool(b),
                 Literal::String(s) => Value::String(s),
+                Literal::ByteString(bytes) => seq::byte_string(&bytes),
             },
             Op::Unit => Value::Tuple(vec![]),
             Op::Read { root, path, .. } => {
@@ -1694,6 +1695,7 @@ impl<'a> Runtime<'a> {
                             Literal::Float(n) => Value::Float(n),
                             Literal::Bool(b) => Value::Bool(b),
                             Literal::String(s) => Value::String(s),
+                            Literal::ByteString(bytes) => seq::byte_string(&bytes),
                         }),
                         ExprKind::Name(n) => {
                             let value = if let Some(slot) = env.get(&n) {

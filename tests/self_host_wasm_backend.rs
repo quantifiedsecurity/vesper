@@ -728,7 +728,6 @@ const LOOP_PROGRAMS: &[&str] = &[
 
 #[test]
 fn saturating_casts_run_like_the_evaluator() {
-    let port = package().entry("wasm_backend_compile", false);
     let sources = [
         "fn cast(x: i64) -> u8 { x as| u8 }
          fn main() -> i64 { if cast(-1) == 0 && cast(300) == 255 { 1 } else { 0 } }",
@@ -744,7 +743,24 @@ fn saturating_casts_run_like_the_evaluator() {
                  && small(-129) == -128 && small(128) == 127 { 1 } else { 0 }
          }",
     ];
-    for source in sources {
+    port_runs_like_evaluator(&sources);
+}
+
+#[test]
+fn byte_strings_run_like_the_evaluator() {
+    port_runs_like_evaluator(&[r#"
+        fn len(in bytes: Slice[u8]) -> u64 { bytes.len() }
+        fn main() -> i64 {
+            let bytes = b"A\xFF\0";
+            let byte = match bytes.try_get(1) { Some(x) => x, None => 0u8 };
+            if byte == 255 && len(bytes) == 3 && len(b"") == 0 { 1 } else { 0 }
+        }
+    "#]);
+}
+
+fn port_runs_like_evaluator(sources: &[&str]) {
+    let port = package().entry("wasm_backend_compile", false);
+    for &source in sources {
         let parsed = vesper::parser::parse(source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let checked = vesper::check::check(&parsed.module);

@@ -32,8 +32,8 @@ use self::floats::{float_call, float_widen_expr, retype_float_literal, to_bits_m
 use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
-    conversion_call, conversion_expr, conversion_of, is_conversion, element_view_scrutinee,
-    seq_finish, is_seq_or_slice, seq_elem
+    byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
+    element_view_scrutinee, seq_finish, is_seq_or_slice, seq_elem
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
@@ -211,9 +211,11 @@ const LIT_BOOL: u8 = 2;
 const LIT_WIDE_INT: u8 = 3;
 // An integer literal past u64::MAX in magnitude: sign, low and high words.
 const E_WIDE_INT: u8 = 26;
+pub const E_BYTE_STRING: u8 = 27;
 const LIT_TYPED_INT: u8 = 4;
 const LIT_STRING: u8 = 5;
 const LIT_TYPED_FLOAT: u8 = 6;
+const LIT_BYTE_STRING: u8 = 7;
 // An extra type row (`Ck::extra_rows`): start, end, type.
 const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
@@ -1520,6 +1522,8 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         match_expr(inout ck, ex, expected)
     } else if ex.kind == E_STRING {
         string_literal(inout ck, expected)
+    } else if ex.kind == E_BYTE_STRING {
+        byte_string_type(inout ck)
     } else if ex.kind == E_INDEX {
         index_expr(inout ck, ex)
     } else if ex.kind == E_RETURN {
@@ -2527,7 +2531,20 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     pat_extra.end
                 );
             }
-            bind_mode(inout ck, stmt.pat, let_ty, P_SINK);
+            let pass = if value_ex.kind == E_BYTE_STRING {
+                if stmt.mutable || ck.pats.pat(stmt.pat).kind != P_BIND {
+                    error(
+                        inout ck,
+                        "E1531 a byte string is a read-only slice; bind it with let or borrow it in",
+                        value_ex.start,
+                        value_ex.end
+                    );
+                }
+                P_IN
+            } else {
+                P_SINK
+            };
+            bind_mode(inout ck, stmt.pat, let_ty, pass);
         } else {
             let stmt_ty = expr(inout ck, stmt.value);
             if ck.skip {
@@ -2757,6 +2774,10 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     if pat.kind == P_TRUE || pat.kind == P_FALSE || pat.kind == P_LIT {
+        if pat.kind == P_LIT && extra.lit_kind == LIT_BYTE_STRING {
+            error(inout ck, "E0210 a byte string cannot be a pattern", extra.start, extra.end);
+            return;
+        }
         let lit_ty = if pat.kind == P_LIT && extra.lit_kind == LIT_TYPED_INT {
             let value = Lit { neg: extra.neg, mag: extra.mag, hi: extra.hi };
             if !fits(known, extra.name, value) {

@@ -741,7 +741,7 @@ fn preflight_ir(
                         local_calls.push(callee.clone());
                         todo.push(callee.clone());
                     }
-                    Op::Constant(Literal::String(_))
+                    Op::Constant(Literal::String(_) | Literal::ByteString(_))
                     | Op::Indirect { .. }
                     | Op::Closure { .. }
                     | Op::Handle { .. }

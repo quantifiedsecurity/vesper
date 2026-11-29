@@ -6774,6 +6774,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     let literal = self.string(s)?;
                     self.equal(value, literal, ty)?
                 }
+                Literal::ByteString(_) => return Err("byte string pattern".into()),
             },
             PatternKind::Tuple(ps) => {
                 let layout = Layout::of(self.world, ty)?;
@@ -7810,6 +7811,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 Literal::Float(n) => self.b.ins().f64const(*n),
                 Literal::Bool(b) => self.b.ins().iconst(types::I64, i64::from(*b)),
                 Literal::String(s) => self.string(s)?,
+                Literal::ByteString(s) => self.byte_string_literal(s)?,
             },
             ExprKind::Name(n) if self.split_of(n).is_some() => self.split_read(n, &[], None)?,
             ExprKind::Name(n) => {

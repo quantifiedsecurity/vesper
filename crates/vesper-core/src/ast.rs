@@ -550,6 +550,8 @@ pub enum Literal {
     /// `u128` holds it. Every other integer literal is an [`Literal::Int`]
     /// (`Literal::int` picks the variant).
     WideInt(u128),
+    /// A read-only slice of exact bytes held in static storage.
+    ByteString(Vec<u8>),
 }
 impl Literal {
     /// The literal for magnitude `n`: an [`Literal::Int`] up to `i128::MAX`,
@@ -560,6 +562,19 @@ impl Literal {
             Err(_) => Literal::WideInt(n),
         }
     }
+}
+
+/// Encode exact bytes for formats that intern UTF-8 symbols. Each byte is
+/// the scalar of the same value, so the representation is reversible.
+pub fn byte_string_symbol(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+pub fn bytes_from_symbol(symbol: &str) -> Option<Vec<u8>> {
+    symbol
+        .chars()
+        .map(|byte| u8::try_from(u32::from(byte)).ok())
+        .collect()
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Arg {

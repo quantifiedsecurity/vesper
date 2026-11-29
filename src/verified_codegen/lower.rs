@@ -1249,6 +1249,9 @@ impl FnLower<'_> {
             Op::Constant(Literal::String(_)) => {
                 Err(self.err(Unsupported::String, "string literal"))
             }
+            Op::Constant(Literal::ByteString(_)) => {
+                Err(self.err(Unsupported::String, "byte string literal"))
+            }
             Op::Unit => {
                 self.value_of(i.dest, &Type::unit())?;
                 Ok(())

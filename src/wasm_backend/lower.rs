@@ -3078,6 +3078,9 @@ impl<'l, 'a> Emit<'l, 'a> {
             Literal::Bool(b) => i64::from(*b),
             Literal::Float(x) => x.to_bits() as i64,
             Literal::String(_) => return Err(self.err(Unsupported::String, "string literal")),
+            Literal::ByteString(_) => {
+                return Err(self.err(Unsupported::String, "byte string literal"));
+            }
         })
     }
 
