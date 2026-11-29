@@ -195,6 +195,8 @@ Use `use @demo::geometry::shapes as geom;` to refer to public items in the modul
 
 Usage qualifiers lead their declarations, as in `copy struct Scratch`, `copy id: u32`, and `linear fn()`. A type parameter can combine a usage bound with trait bounds, as in `T: copy + Ord`.
 
+A call expecting `in Slice[T]` can borrow a `ChunkSeq[T]` binding directly. The borrow lasts for the call, so the sequence can be changed again after the call returns.
+
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Use `x.to_bits()` to read an `f32` as `u32` or an `f64` as `u64`. Use `f32::from_bits(bits)` or `f64::from_bits(bits)` to reinterpret the corresponding unsigned kind. These operations preserve every bit, including the sign of zero and NaN payloads. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
 <!-- technical-detail -->

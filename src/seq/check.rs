@@ -552,8 +552,12 @@ impl Checker<'_> {
                 }
                 self.slice_args
                     .insert((a.expr.span.start, a.expr.span.end), Pass::In);
-                let t = self.expr(&a.expr, env, Usage::Borrow(Pass::In));
-                self.expect_type(&slice_of(elem_ty.clone()), &t, a.expr.span.clone());
+                self.expr_expected(
+                    &a.expr,
+                    env,
+                    Usage::Borrow(Pass::In),
+                    &slice_of(elem_ty.clone()),
+                );
                 // `eq` only reads, so it may compare two views of one sequence.
                 // Distinct field paths are disjoint, as for call arguments.
                 if let (true, Some(src), Some(dst)) = (
