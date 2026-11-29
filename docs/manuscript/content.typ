@@ -509,6 +509,10 @@ Exponent       ::= ( 'e' | 'E' ) ( '+' | '-' )? DecDigits ;
 
 Within a numeric token, `_` is a separator and contributes no digit. Each decimal float component starts with a digit. For example, `1_000.5_00e-0_3` has the same value as `1000.500e-03`. Binary and octal integer literals require a digit immediately after the radix prefix. For example, `0b10_10` and `0o12` both denote ten. Array lengths can use these same integer spellings.
 
+Raw strings open with `r"` or an `r` followed by one or more `#` characters and a quote. They close at a quote followed by as many hashes as the opener. They copy their contents verbatim, including backslashes and line breaks. For example, `r#"C:\new"#` contains a backslash followed by `new`. The lexer recognizes raw strings before adjacent tagged literals.
+
+Cooked multiline strings open with three quotes and a line break. The closing triple quote begins a line after optional spaces or tabs. Each nonblank content line must start with that exact indentation, which is stripped. Blank lines contribute empty lines. Content line breaks become LF, and the opening and closing delimiters contribute no line breaks. Interior double quotes may be unescaped. Cooked escapes apply within each content line.
+
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
 
 `<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
@@ -567,9 +571,9 @@ The following additions and migrations are design proposals. They describe how t
 
 ==== Literals and operators
 
-Reserve `b"..."`, `b'c'`, `r"..."` and `r#"..."#` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A character literal `'c'` denotes one Unicode scalar of type `u32`. A byte literal `b'c'` denotes one `u8`, and a byte string denotes a read-only `Slice[u8]` over static storage. Byte literals accept ASCII source characters and byte escapes, so no UTF-8 encoding step changes their length. Invalid scalars, multiple characters in a character literal and out-of-range byte escapes receive lexical diagnostics.
+Reserve `b"..."` and `b'c'` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A character literal `'c'` denotes one Unicode scalar of type `u32`. A byte literal `b'c'` denotes one `u8`, and a byte string denotes a read-only `Slice[u8]` over static storage. Byte literals accept ASCII source characters and byte escapes, so no UTF-8 encoding step changes their length. Invalid scalars, multiple characters in a character literal and out-of-range byte escapes receive lexical diagnostics.
 
-Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape. Raw strings copy their contents verbatim and close at a quote followed by the number of hashes in the opener. An indentation-stripping cooked triple-quoted string uses the closing delimiter's indentation as the exact prefix stripped from nonblank content lines. Opening and closing delimiter lines contribute no text, and a nonblank line missing the prefix is an error.
+Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape.
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 

@@ -1211,6 +1211,24 @@ fn bitwise_compound_assignments_match_rust_parse() {
 }
 
 #[test]
+fn raw_strings_match_rust_parse() {
+    let source = r###"fn f() { (r"\n", r##"λ\n"#
+// raw string content"##) }"###;
+    assert_eq!(compare(source), None);
+}
+
+#[test]
+fn multiline_strings_match_rust_parse() {
+    for source in [
+        "fn f() { \"\"\"\r\n\t\"first\"\\n\r\n\t\tsecond\r\n  \r\n\t\"\"\" }",
+        "fn f() { \"\"\"\n  \"\"\" }",
+        "fn f() { \"\"\"\nindented incorrectly\n  \"\"\" }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
 fn prefixed_integer_literals_match_rust_parse() {
     let wide = format!("0B1{}", "0".repeat(127));
     let source = format!("fn f(x: [u8; 0b10]) {{ 0o7_7; 0B10_11; 0O10; [0b1; 0o2]; {wide} }}");

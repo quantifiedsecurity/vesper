@@ -3421,6 +3421,18 @@ impl<'a> Parser<'a> {
             }
             K::String => {
                 let s = self.bump();
+                if s.starts_with('r') {
+                    let quote = s.find('"').expect("raw string token has an opening quote");
+                    return Some(Literal::String(s[quote + 1..s.len() - quote].to_owned()));
+                }
+                if s.starts_with("\"\"\"") {
+                    return Some(Literal::String(multiline_string_value(&s).unwrap_or_else(
+                        || {
+                            self.error("invalid multiline string indentation or escape");
+                            String::new()
+                        },
+                    )));
+                }
                 Some(Literal::String(serde_json::from_str(&s).unwrap_or_else(
                     |_| {
                         self.error("invalid string escape");
@@ -3797,6 +3809,48 @@ impl<'a> Parser<'a> {
             named,
         }
     }
+}
+
+fn multiline_string_value(token: &str) -> Option<String> {
+    let text = &token[3..token.len() - 3];
+    let text = text
+        .strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))?;
+    let (body, indent) = text.rsplit_once('\n').unwrap_or(("", text));
+    let blank = |line: &str| line.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+    if !blank(indent) {
+        return None;
+    }
+    let mut result = String::with_capacity(body.len());
+    let mut quoted = String::new();
+    for (i, line) in body.split('\n').enumerate() {
+        if i != 0 {
+            result.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if blank(line) {
+            continue;
+        }
+        let line = line.strip_prefix(indent)?;
+        // Interior quotes need no escapes in a triple-quoted string.
+        quoted.clear();
+        quoted.push('"');
+        let mut escaped = false;
+        for ch in line.chars() {
+            if !escaped && ch == '\t' {
+                quoted.push_str("\\t");
+                continue;
+            }
+            if !escaped && ch == '"' {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
+            escaped = !escaped && ch == '\\';
+        }
+        quoted.push('"');
+        result.push_str(&serde_json::from_str::<String>(&quoted).ok()?);
+    }
+    Some(result)
 }
 
 fn pattern_bindings(p: &Pattern, names: &mut scope::ScopedNames) {

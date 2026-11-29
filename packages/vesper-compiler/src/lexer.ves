@@ -225,6 +225,108 @@ fn scan_string(start: i64, i: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] 
     }
 }
 
+fn raw_quote(i: i64) -> i64 eff [Fail[ArithOverflow]] {
+    if source_byte(i) == 35 {
+        raw_quote(i + 1)
+    } else {
+        i
+    }
+}
+
+fn scan_raw_string(start: i64, i: i64, hashes: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let c = source_byte(i);
+    if c == -1 {
+        fail_i(Diag::Lex(start))
+    } else if c == 34 {
+        let end = raw_quote(i + 1);
+        let close = i + 1 + hashes;
+        if end >= close {
+            close
+        } else {
+            scan_raw_string(start, end, hashes)
+        }
+    } else {
+        scan_raw_string(start, i + 1, hashes)
+    }
+}
+
+fn triple_quote(i: i64) -> bool eff [Fail[ArithOverflow]] {
+    source_byte(i) == 34 && source_byte(i + 1) == 34 && source_byte(i + 2) == 34
+}
+
+fn scan_multiline(start: i64, i: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let c = source_byte(i);
+    if c == -1 {
+        fail_i(Diag::Lex(start))
+    } else if triple_quote(i) {
+        i + 3
+    } else if c == 92 {
+        scan_multiline(start, i + 2)
+    } else {
+        scan_multiline(start, i + 1)
+    }
+}
+
+fn indent_space(c: i64) -> bool {
+    c == 32 || c == 9
+}
+
+fn indent_left(i: i64) -> i64 eff [Fail[ArithOverflow]] {
+    if indent_space(source_byte(i - 1)) {
+        indent_left(i - 1)
+    } else {
+        i
+    }
+}
+
+fn indent_right(i: i64) -> i64 eff [Fail[ArithOverflow]] {
+    if indent_space(source_byte(i)) {
+        indent_right(i + 1)
+    } else {
+        i
+    }
+}
+
+fn same_indent(line: i64, indent: i64, end: i64) -> bool eff [Fail[ArithOverflow]] {
+    if indent == end {
+        true
+    } else if source_byte(line) == source_byte(indent) {
+        same_indent(line + 1, indent + 1, end)
+    } else {
+        false
+    }
+}
+
+fn multiline_rows(line: i64, indent: i64, end: i64) -> bool eff [Fail[ArithOverflow]] {
+    if line >= indent {
+        true
+    } else {
+        let first = indent_right(line);
+        let c = source_byte(first);
+        let blank = c == 10 || c == 13 && source_byte(first + 1) == 10;
+        if blank || same_indent(line, indent, end) {
+            multiline_rows(scan_line(first) + 1, indent, end)
+        } else {
+            false
+        }
+    }
+}
+
+fn valid_multiline_indent(t: Tok) -> bool eff [Fail[ArithOverflow]] {
+    let start = t.start + 3;
+    let opening_break = if source_byte(start) == 13 {
+        start + 1
+    } else {
+        start
+    };
+    let end = t.end - 3;
+    let indent = indent_left(end);
+    source_byte(opening_break) == 10
+        && indent > opening_break
+        && source_byte(indent - 1) == 10
+        && multiline_rows(opening_break + 1, indent, end)
+}
+
 // Big-endian packed bytes of a word of at most six bytes, else -1.
 fn pack(i: i64, end: i64, acc: i64) -> i64 eff [Fail[ArithOverflow]] {
     if i >= end {
@@ -456,11 +558,23 @@ fn lex_at(i: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     } else if is_upper(c) {
         tok(3, i, scan_ident(i))
     } else if is_lower_start(c) {
+        if c == 114 {
+            let quote = raw_quote(i + 1);
+            if source_byte(quote) == 34 {
+                return tok(7, i, scan_raw_string(i, quote + 1, quote - i - 1));
+            }
+            if quote > i + 1 {
+                return fail_tok(Diag::Lex(i));
+            }
+        }
         let end = scan_ident(i);
         tok(keyword(i, end), i, end)
     } else if is_digit(c) {
         number(i)
     } else if c == 34 {
+        if triple_quote(i) {
+            return tok(7, i, scan_multiline(i, i + 3));
+        }
         tok(7, i, scan_string(i, i + 1))
     } else {
         punct(i, c)
