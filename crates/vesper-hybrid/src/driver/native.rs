@@ -44,7 +44,12 @@ impl Session {
                     .ok_or("driver: no check yet")?
                     .expression_types;
                 let parsed = self.parsed.as_mut().ok_or("driver: no parse yet")?;
-                if !optimize::optimize(&mut parsed.module, expression_types) {
+                let changed = crate::vesper_hybrid::driver_optimize_module(
+                    &mut parsed.module,
+                    expression_types,
+                )
+                .unwrap_or_else(|| optimize::optimize(&mut parsed.module, expression_types));
+                if !changed {
                     return Ok(0);
                 }
                 let checked = check::check(&parsed.module);

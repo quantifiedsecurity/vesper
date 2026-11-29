@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn vesper_hybrid_optimize_live_allocations() -> i64;
     fn vesper_hybrid_optimize_box_new(size: i64) -> i64;
     fn vesper_hybrid_optimize_format() -> i64;
+    fn vesper_hybrid_optimize_module_words(input: *mut u64) -> i64;
     fn vesper_hybrid_optimize_propose_words(input: *mut u64, names: *mut u64) -> i64;
     fn vesper_hybrid_optimize_verify_words(input: *mut u64, names: *mut u64) -> i64;
 }
@@ -42,6 +43,15 @@ pub fn format() -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_hybrid_optimize_format() };
     raw as u64
+}
+
+/// Calls `module_words` of the Vesper library `hybrid_optimize` (`vesper_hybrid_optimize_module_words`).
+pub fn module_words(input: &[u8]) -> Vec<u64> {
+    // SAFETY: `vesper_hybrid_optimize_module_words` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(input, |view_input| unsafe { vesper_hybrid_optimize_module_words(view_input) });
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `propose_words` of the Vesper library `hybrid_optimize` (`vesper_hybrid_optimize_propose_words`).

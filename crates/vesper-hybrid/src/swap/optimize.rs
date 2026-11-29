@@ -10,9 +10,12 @@ mod optimize_binding;
 
 // The AST optimizer swap's input encoder and answer readers (#1249),
 // shared with the root package's tests/self_host_optimize*.rs.
+#[path = "../../../../tests/common/ast_words.rs"]
+mod ast_words;
 #[path = "../../../../tests/common/optimize_words.rs"]
 mod optimize_words;
 
+use super::parse::parse_words;
 use super::{Registry, Swap, must, on, pass};
 
 /// Expressions the Vesper optimizer proposed for, and proposals it checked.
@@ -101,6 +104,41 @@ const VESPER_OPTIMIZE: vesper::optimize::OptimizeTable = vesper::optimize::Optim
     propose: Some(vesper_propose),
 };
 
+fn rust_producer() -> bool {
+    std::env::var_os("VESPER_HYBRID_RUST_PRODUCER").is_some_and(|v| v == "1")
+}
+
+/// Run the Vesper module walk on the driver's checked AST.
+pub(crate) fn driver_optimize_module(
+    module: &mut vesper::ast::Module,
+    types: &vesper::ast::TypeMap,
+) -> Option<bool> {
+    if !on("optimize") || rust_producer() || cfg!(feature = "divergent-optimize") {
+        return None;
+    }
+    let input = ast_words::optimize_module_input(
+        module,
+        types,
+        optimize_words::type_code,
+        vesper::optimize::witness::WitnessLimits::default(),
+    );
+    let words = optimize_binding::module_words(&input);
+    let [changed, proposed, checked, ast @ ..] = words.as_slice() else {
+        panic!("Vesper module optimizer returned a truncated response");
+    };
+    OPTIMIZE_PROPOSE_CALLS.fetch_add(*proposed, Relaxed);
+    OPTIMIZE_VERIFY_CALLS.fetch_add(*checked, Relaxed);
+    if *changed == 0 {
+        return Some(false);
+    }
+    let mut at = 0;
+    let mut replacement = parse_words::read_ast_section(ast, &mut at).module;
+    replacement.sugar_origins.clone_from(&module.sugar_origins);
+    let differs = *module != replacement;
+    *module = replacement;
+    Some(differs)
+}
+
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[pass("optimize", "optimize", "#1501")];
 
@@ -108,7 +146,7 @@ pub(super) fn register(_r: &mut Registry) {
     // `VESPER_HYBRID_RUST_PRODUCER=1` keeps the Rust producer behind the
     // Vesper gate: the differential's check of the optimizer's accepted
     // equal-cost ties (tests/differential.rs).
-    let table = if std::env::var_os("VESPER_HYBRID_RUST_PRODUCER").is_some_and(|v| v == "1") {
+    let table = if rust_producer() {
         vesper::optimize::OptimizeTable {
             propose: None,
             ..VESPER_OPTIMIZE

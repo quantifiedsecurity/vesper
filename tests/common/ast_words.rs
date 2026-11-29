@@ -84,6 +84,7 @@ struct Writer<'m> {
     names: Vec<Cow<'m, str>>,
     lits: Arena<4>,
     exprs: Arena<8>,
+    expression_caps: Option<Vec<[u64; 2]>>,
     pats: Arena<6>,
     types: Arena<5>,
     stmts: Arena<5>,
@@ -125,6 +126,7 @@ impl<'m> Writer<'m> {
             names: Vec::new(),
             lits: Arena::new(),
             exprs: Arena::new(),
+            expression_caps: None,
             pats: Arena::new(),
             types: Arena::new(),
             stmts: Arena::new(),
@@ -353,6 +355,15 @@ impl<'m> Writer<'m> {
 
     fn expr(&mut self, e: &'m Expr) -> u64 {
         let at = self.exprs.reserve();
+        if let Some(caps) = &mut self.expression_caps {
+            caps.push(match &e.kind {
+                ExprKind::Name(name) | ExprKind::Binary(name, ..) => [name.capacity() as u64, 0],
+                ExprKind::Call { types, args, .. } => {
+                    [types.capacity() as u64, args.capacity() as u64]
+                }
+                _ => [0, 0],
+            });
+        }
         let (kind, a, bb, c, d, x) = match &e.kind {
             ExprKind::Literal(l) => (1, self.lit(l), 0, 0, 0, 0),
             ExprKind::Name(n) => (2, self.name(n), 0, 0, 0, 0),
@@ -780,6 +791,10 @@ fn seq(out: &mut Vec<u64>, words: &[u64]) {
 pub fn put_module(out: &mut Vec<u64>, m: &Module) {
     let mut w = Writer::new();
     let lists = w.module(m);
+    write_module(out, &w, &lists);
+}
+
+fn write_module(out: &mut Vec<u64>, w: &Writer<'_>, lists: &[Vec<u64>; 5]) {
     // Names: count, count + 1 offsets, then the text packed eight bytes
     // per word.
     out.push(w.names.len() as u64);
@@ -842,9 +857,55 @@ pub fn put_module(out: &mut Vec<u64>, m: &Module) {
         w.type_aliases.write(out);
     }
     seq(out, &w.pool);
-    for l in &lists {
+    for l in lists {
         seq(out, l);
     }
+}
+
+/// Encode the module, its expression metadata and the witness budget for
+/// the Vesper module optimizer. The AST itself keeps the normal wire format.
+pub fn optimize_module_input(
+    module: &Module,
+    types: &TypeMap,
+    type_code: impl Fn(&Type) -> u64,
+    limits: vesper::optimize::witness::WitnessLimits,
+) -> Vec<u8> {
+    let defaulted: Vec<_> = types
+        .iter()
+        .map(|(&span, ty)| (span, vesper::numeric::default_type(ty)))
+        .filter(|(_, ty)| *ty != Type::Infer)
+        .collect();
+    let mut w = Writer::new();
+    w.expression_caps = Some(Vec::new());
+    let lists = w.module(module);
+    let mut out = vec![
+        limits.max_terms as u64,
+        limits.max_proofs as u64,
+        limits.max_input_nodes as u64,
+        limits.max_output_nodes as u64,
+        limits.max_depth as u64,
+        limits.max_variables as u64,
+        limits.max_name_bytes as u64,
+        limits.max_metadata_bytes as u64,
+        limits.max_work as u64,
+        0,
+        0,
+        0,
+        types.len() as u64,
+    ];
+    for (&(start, end), ty) in types {
+        out.extend([start as u64, end as u64, type_code(ty)]);
+    }
+    out.push(defaulted.len() as u64);
+    for ((start, end), ty) in &defaulted {
+        out.extend([*start as u64, *end as u64, w.ty(ty)]);
+    }
+    if let Some(caps) = &w.expression_caps {
+        out.push(caps.len() as u64);
+        out.extend(caps.iter().flatten());
+    }
+    write_module(&mut out, &w, &lists);
+    out.into_iter().flat_map(u64::to_le_bytes).collect()
 }
 
 /// The `ast` section of `m` on its own.
