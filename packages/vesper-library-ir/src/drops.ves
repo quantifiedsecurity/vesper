@@ -828,40 +828,61 @@ fn targets(in p: Program, bk: BlockRow) -> ChunkSeq[u64] {
 
 fn graph(in p: Program, inout cx: Cx) {
     let nb = cx.f.bc;
-    let mut lists: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ls: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut seen_at = ChunkSeq::with_capacity[u64](nb);
+    seen_at.resize(nb, 0);
+    let mut predecessor_at = ChunkSeq::with_capacity[u64](nb);
+    predecessor_at.resize(nb, 0);
     // per block: its distinct successors, in order
     for b in 0..nb {
+        let mark = inc(b);
         let ts = targets(in p, p.block(add(cx.f.b0, b)));
         cx.sa.push(cx.succ.len());
         let start = cx.succ.len();
         for i in 0..ts.len() {
             let t = u64_at(in ts, i);
-            let mut seen = false;
-            for k in start..cx.succ.len() {
-                if u64_at(in cx.succ, k) == t {
-                    seen = true;
+            if t < nb {
+                if u64_at(in seen_at, t) == mark {
+                    continue;
+                }
+                let marked = seen_at.try_set(t, mark);
+                let count = u64_at(in predecessor_at, t);
+                let counted = predecessor_at.try_set(t, inc(count));
+            } else {
+                // Retain the distinct successor list for malformed IR too.
+                let mut seen = false;
+                for k in start..cx.succ.len() {
+                    if u64_at(in cx.succ, k) == t {
+                        seen = true;
+                        break;
+                    }
+                }
+                if seen {
+                    continue;
                 }
             }
-            if !seen {
-                cx.succ.push(t);
-            }
+            cx.succ.push(t);
         }
         cx.sc.push(wrapping_sub(cx.succ.len(), start));
     }
-    // predecessors: for each target in source order
+    // Turn the predecessor counts into write cursors for the packed table.
+    let mut end: u64 = 0;
     for b in 0..nb {
-        cx.pra.push(cx.pred.len());
-        let start = cx.pred.len();
-        for s in 0..nb {
-            let a = u64_at(in cx.sa, s);
-            for k in a..add(a, u64_at(in cx.sc, s)) {
-                if u64_at(in cx.succ, k) == b {
-                    cx.pred.push(s);
-                }
+        let count = u64_at(in predecessor_at, b);
+        cx.pra.push(end);
+        cx.prc.push(count);
+        let indexed = predecessor_at.try_set(b, end);
+        end = add(end, count);
+    }
+    cx.pred.resize(end, 0);
+    for source in 0..nb {
+        for k in 0..succ_count(in cx, source) {
+            let target = succ_of(in cx, source, k);
+            if target < nb {
+                let at = u64_at(in predecessor_at, target);
+                let stored = cx.pred.try_set(at, source);
+                let advanced = predecessor_at.try_set(target, inc(at));
             }
         }
-        cx.prc.push(wrapping_sub(cx.pred.len(), start));
     }
 }
 
