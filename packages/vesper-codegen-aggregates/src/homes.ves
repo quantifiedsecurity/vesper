@@ -1,7 +1,7 @@
 // The result homes of the native walk's `body` request (#2843): on the
 // optimize path `NativeCodegen::body_hook` (src/native.rs) plans the
-// graph `ir_graph_at` lowers (small enums kept as words) and asks the
-// hook only when the graph has no split locals and every home
+// graph `ir_graph_at` lowers (small enums kept as words), with its split
+// locals (#2924), and asks the hook only when every home
 // `aggregates::plan` picks is the result (`Home::Result`); the request
 // lists those values by their index in the graph's values.
 //
@@ -11,20 +11,23 @@
 //     status, n, n value indexes
 //
 // where status is `HOMES_LISTED` (the walk asks the hook with these
-// homes), `HOMES_SPLIT` (split locals), `HOMES_ELSEWHERE` (a home other
-// than the result) or `HOMES_UNPLANNED` (an `@fip` graph, which
-// the plain gate keeps from the hook).
+// homes, and the planner finds the fields of constructors itself in
+// `split_plan_words`), `HOMES_ELSEWHERE` (a home inside the destination
+// of a write) or
+// `HOMES_UNPLANNED` (an `@fip` graph, which the plain gate keeps from the
+// hook).
 
-use @vesper/check-data::util::{inc, n32, u32_at, u8_at};
-use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/place-ir::{read_program};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::types::{default_type};
+use @vesper/place-ir::{Program, read_program};
+use @vesper/place-ir::codes::{Op, Pat};
 use super::{
-    FN_FIP, H_NONE, H_RESULT, NONE32, graph_of, plan, read_env, scalar_enum_words, split_locals,
-    syms_new
+    END, Env, FN_FIP, H_FIELD, H_PLACE, H_RESULT, NONE32, graph_of, in_place, leaves_new, plan,
+    read_env, scalar_enum_words, split_locals, split_words, starts_with, syms_new
 };
 
 pub const HOMES_LISTED: u64 = 0;
-pub const HOMES_SPLIT: u64 = 1;
 pub const HOMES_ELSEWHERE: u64 = 2;
 pub const HOMES_UNPLANNED: u64 = 3;
 
@@ -59,19 +62,8 @@ pub fn result_home_words_of(in bytes: Slice[u8], in want: Slice[u8], only: bool)
             continue;
         }
         let mut g = graph_of(in p, inout c, inout syms, fi);
+        // A split local's graph plans its homes around the split (#2924).
         let reads = split_locals(inout e, inout c, in p, inout g, in syms);
-        let mut split = false;
-        for li in 0..g.lsym.len() {
-            if u8_at(in g.split, li) != 0 {
-                split = true;
-            }
-        }
-        if split {
-            out.push(HOMES_SPLIT);
-            out.push(0);
-            syms.reset();
-            continue;
-        }
         plan(inout e, inout c, in p, inout g, in syms);
         let status_at = out.len();
         out.push(HOMES_LISTED);
@@ -85,7 +77,7 @@ pub fn result_home_words_of(in bytes: Slice[u8], in want: Slice[u8], only: bool)
             if home.kind == H_RESULT && listed {
                 out.push(index);
                 count = inc(count);
-            } else if home.kind != H_NONE {
+            } else if home.kind == H_PLACE || (home.kind == H_FIELD && in_place(in g, home)) {
                 let ok = out.try_set(status_at, HOMES_ELSEWHERE);
             }
             if listed {
@@ -93,6 +85,122 @@ pub fn result_home_words_of(in bytes: Slice[u8], in want: Slice[u8], only: bool)
             }
         }
         let ok = out.try_set(inc(status_at), count);
+        syms.reset();
+    }
+    out
+}
+
+// The words before a split local's leaves (symbol, leaf count) and before
+// a leaf's path (live, path length) in `split_plan_words`, and the words
+// of a field home (value, parent, offset, parent type).
+pub const SPLIT_LOCAL_WORDS: u64 = 2;
+pub const SPLIT_LEAF_WORDS: u64 = 2;
+pub const FIELD_HOME_WORDS: u64 = 4;
+
+// A pattern's words before its body: kind, span start, span end.
+const PATTERN_BODY: u64 = 3;
+
+// The split locals of every graph (`aggregates::split_locals`, #2924), for
+// the body hook's planner on the optimize path, per program function in
+// order:
+//
+//     n, n locals: symbol, m, m leaves: live, k, k path symbols
+//     s, s source values (`aggregates::split_sources`)
+//     h, h field homes: value, parent, offset, parent type
+//
+// A leaf is live when some use reads it (`SplitLeaf::live`); a source is a
+// read whose one use is the next instruction's binding of a split local.
+// A field home is a value `aggregates::plan` builds in a field of the
+// later constructor `parent` (`Home::Field`).
+pub fn split_plan_words(inout e: Env, inout c: Ctx, in p: Program) -> ChunkSeq[u64] {
+    let mut syms = syms_new();
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..p.fn_count() {
+        if (e.fn_bits(p.function(fi).name) & FN_FIP) != 0 {
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            continue;
+        }
+        let mut g = graph_of(in p, inout c, inout syms, fi);
+        let reads = split_locals(inout e, inout c, in p, inout g, in syms);
+        let count_at = out.len();
+        out.push(0);
+        let mut count: u64 = 0;
+        for li in 0..g.lsym.len() {
+            let mut leaves = leaves_new();
+            let ty = default_type(inout c.types, u32_at(in g.lty, li));
+            if u8_at(in g.split, li) == 0 || !split_words(inout e, inout c, ty, inout leaves) {
+                continue;
+            }
+            count = inc(count);
+            out.push(w(u32_at(in g.lsym, li)));
+            out.push(leaves.pa.len());
+            for leaf in 0..leaves.pa.len() {
+                let xa = u64_at(in leaves.pa, leaf);
+                let xn = u64_at(in leaves.pn, leaf);
+                let mut live: u64 = 0;
+                let mut read = u64_at(in reads.head, li);
+                loop {
+                    if read == END {
+                        break;
+                    }
+                    let ya = u64_at(in reads.ra, read);
+                    let yn = u64_at(in reads.rn, read);
+                    if starts_with(in leaves.syms, xa, xn, in reads.rs, ya, yn)
+                        || starts_with(in reads.rs, ya, yn, in leaves.syms, xa, xn)
+                    {
+                        live = 1;
+                    }
+                    read = u64_at(in reads.next, read);
+                }
+                out.push(live);
+                out.push(xn);
+                for j in 0..xn {
+                    out.push(w(u32_at(in leaves.syms, add(xa, j))));
+                }
+            }
+        }
+        let ok = out.try_set(count_at, count);
+        let sources_at = out.len();
+        out.push(0);
+        let mut sources: u64 = 0;
+        for b in 0..g.nb {
+            let blk = p.block(add(g.b0, b));
+            for at in 1..blk.ic {
+                let first = p.inst(add(blk.i0, wrapping_sub(at, 1)));
+                let second = p.inst(add(blk.i0, at));
+                if first.op != Op::Read || second.op != Op::Bind {
+                    continue;
+                }
+                let value = n32(p.op(second.a));
+                let pattern = inc(second.a);
+                if value == first.dest
+                    && g.uses_of(value) == 1
+                    && p.op(pattern) == Pat::Bind
+                    && g.split_local(in syms, n32(p.op(add(pattern, PATTERN_BODY))))
+                {
+                    out.push(w(value));
+                    sources = inc(sources);
+                }
+            }
+        }
+        let ok = out.try_set(sources_at, sources);
+        plan(inout e, inout c, in p, inout g, in syms);
+        let fields_at = out.len();
+        out.push(0);
+        let mut fields: u64 = 0;
+        for v in 0..g.nv {
+            let home = g.home(n32(v));
+            if home.kind == H_FIELD {
+                out.push(v);
+                out.push(home.a);
+                out.push(home.b);
+                out.push(home.c);
+                fields = inc(fields);
+            }
+        }
+        let ok = out.try_set(fields_at, fields);
         syms.reset();
     }
     out

@@ -1,0 +1,530 @@
+// Split struct locals in the native walk's body plans (#2924). On the
+// optimize path the walk keeps a struct local of scalar words that no use
+// writes through an address in one variable per word
+// (`aggregates::split_locals`, `Codegen::split_declare`). The planner
+// takes the same decision from the optimize path's facts
+// (@vesper/codegen-aggregates `split_plan_words`): such a local's entry
+// lists its words' lanes (`LANE_SPLIT`), and its uses are planned as the
+// walk lowers them:
+//
+// - a scalar field read is its word's variable (`INST_SPLIT_WORD`);
+// - an aggregate read stores the words into the result's home or fresh
+//   storage (`split_read`, `INST_SPLIT_READ`), or, when the next
+//   instruction binds it to another split local of its type, copies the
+//   words straight across (`split_copy`, `INST_SPLIT_COPY`) and that
+//   binding emits nothing;
+// - a binding, or an assignment of a whole struct (copied first, as
+//   `Codegen::expr` copies a name), loads the words some use reads from
+//   the value's storage (`split_write`, `INST_SPLIT_LOAD`);
+// - an assignment of a scalar field defines its word's variable
+//   (`INST_SPLIT_SET`).
+//
+// A compound assignment, a destructuring pattern, a call that may take
+// the local's address and an `i128` word stay on the walk.
+//
+// The same facts give the values `aggregates::plan` builds in a field of a
+// later constructor (`Home::Field`), which the plan's header lists for the
+// emitter's `home_pointer` (`body_field_homes`).
+
+use @vesper/check-data::util::{add, inc, n32, u64_at};
+use @vesper/check-data::types::{default_type};
+use @vesper/place-ir::{FnRow, InstRow};
+use @vesper/place-ir::codes::{Op, Pat};
+use @vesper/codegen-aggregates::homes::{FIELD_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS};
+use super::{Gen};
+use super::body::{
+    CALL_ARGS, CALL_ARG_ROOT_OFFSET, CALL_ARG_WORDS, Header, INST_ICONST, LANE_F32, LANE_F64,
+    LANE_I64, LANE_PRODUCT, PASS_IN, PASS_INOUT, WORD_BYTES
+};
+
+const NONE64: u64 = 18446744073709551615;
+const NONE32: u32 = 4294967295;
+// The offsets of a read's pass and projection count in its words (root,
+// path, pass, projections).
+const READ_PASS: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
+// The offset of a `Bind` pattern's name in a `Bind` instruction's words
+// (the value, then the pattern's kind and span).
+const BIND_NAME_OFFSET: u64 = 4;
+// The offset of a `Write`'s value operand in its words (place, operator,
+// value).
+const WRITE_VALUE_OFFSET: u64 = 2;
+// The offsets of a field home's offset and parent type in its words.
+const FIELD_HOME_OFFSET: u64 = 2;
+const FIELD_HOME_PARENT_TYPE: u64 = 3;
+
+// The split locals of the function being planned.
+pub struct Splits {
+    // by local: its split's index, NONE64 for a local kept whole
+    slot: ChunkSeq[u64],
+    // by split: its first leaf and leaf count
+    first: ChunkSeq[u64],
+    count: ChunkSeq[u64],
+    // by leaf: its path syms[pa..pa+pn], whether a use reads it, its
+    // offset in the local, type and lane
+    pa: ChunkSeq[u64],
+    pn: ChunkSeq[u64],
+    syms: ChunkSeq[u64],
+    live: ChunkSeq[u64],
+    off: ChunkSeq[u64],
+    ty: ChunkSeq[u64],
+    lane: ChunkSeq[u64],
+    // the reads `split_sources` lends to a split local, and those of them
+    // whose words `split_copy` moved (their binding emits nothing)
+    sources: ChunkSeq[u64],
+    early: ChunkSeq[u64],
+    // the field homes: value, parent, offset, parent type
+    fh: ChunkSeq[u64],
+}
+
+pub fn splits_new() -> Splits {
+    Splits {
+        slot: ChunkSeq::new[u64](),
+        first: ChunkSeq::new[u64](),
+        count: ChunkSeq::new[u64](),
+        pa: ChunkSeq::new[u64](),
+        pn: ChunkSeq::new[u64](),
+        syms: ChunkSeq::new[u64](),
+        live: ChunkSeq::new[u64](),
+        off: ChunkSeq::new[u64](),
+        ty: ChunkSeq::new[u64](),
+        lane: ChunkSeq::new[u64](),
+        sources: ChunkSeq::new[u64](),
+        early: ChunkSeq::new[u64](),
+        fh: ChunkSeq::new[u64](),
+    }
+}
+
+fn has(in list: ChunkSeq[u64], x: u64) -> bool {
+    for k in 0..list.len() {
+        if u64_at(in list, k) == x {
+            return true;
+        }
+    }
+    false
+}
+
+impl Gen {
+    // The current function's split locals into `self.sp`; false when the
+    // plan cannot model them.
+    fn body_splits(inout self, f: FnRow, in h: Header) -> bool {
+        self.sp = splits_new();
+        for _ in 0..h.lname.len() {
+            self.sp.slot.push(NONE64);
+        }
+        if self.fi >= self.split_at.len() {
+            return true;
+        }
+        let mut at = u64_at(in self.split_at, self.fi);
+        let n = u64_at(in self.splits, at);
+        at = inc(at);
+        let mut last: u64 = 0;
+        for s in 0..n {
+            let k = self.body_local(in h, u64_at(in self.splits, at));
+            let leaves = u64_at(in self.splits, inc(at));
+            at = add(at, SPLIT_LOCAL_WORDS);
+            // Leaves are numbered in the locals' (name) order.
+            if k == NONE64 || (s != 0 && k <= last) {
+                return false;
+            }
+            last = k;
+            let ok = self.sp.slot.try_set(k, s);
+            self.sp.first.push(self.sp.pa.len());
+            self.sp.count.push(leaves);
+            let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
+            for _ in 0..leaves {
+                let live = u64_at(in self.splits, at);
+                let pn = u64_at(in self.splits, inc(at));
+                at = add(at, SPLIT_LEAF_WORDS);
+                let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for j in 0..pn {
+                    path.push(u64_at(in self.splits, add(at, j)));
+                }
+                at = add(at, pn);
+                let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let ty = self.body_field_offsets(local_ty, in path, inout offs);
+                if ty == NONE32 {
+                    return false;
+                }
+                let lane = self.body_lane(ty);
+                if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
+                    return false;
+                }
+                let mut off: u64 = 0;
+                for j in 0..offs.len() {
+                    off = add(off, u64_at(in offs, j));
+                }
+                self.sp.pa.push(self.sp.syms.len());
+                self.sp.pn.push(pn);
+                self.sp.syms.extend(in path.as_slice());
+                self.sp.live.push(live);
+                self.sp.off.push(off);
+                self.sp.ty.push(widen_u64(ty));
+                self.sp.lane.push(lane);
+            }
+        }
+        let ns = u64_at(in self.splits, at);
+        for j in 0..ns {
+            self.sp.sources.push(u64_at(in self.splits, add(inc(at), j)));
+        }
+        at = add(inc(at), ns);
+        let nf = u64_at(in self.splits, at);
+        for j in 0..wrapping_mul(nf, FIELD_HOME_WORDS) {
+            self.sp.fh.push(u64_at(in self.splits, add(inc(at), j)));
+        }
+        n == 0 || self.body_split_uses_ok(f, in h)
+    }
+
+    // The field homes into the plan's header `o`: their count, then each
+    // one's value, its parent's, the field's offset and the parent's size
+    // (`resolve_home`'s stack slot). False when a value with one is not
+    // made by a constructor, a direct call, a read or a block parameter.
+    fn body_field_homes(inout self, f: FnRow, in h: Header, inout o: ChunkSeq[u64]) -> bool {
+        let n = self.sp.fh.len() / FIELD_HOME_WORDS;
+        o.push(n);
+        for j in 0..n {
+            let at = wrapping_mul(j, FIELD_HOME_WORDS);
+            let v = u64_at(in self.sp.fh, at);
+            let value = self.body_value(in h, v);
+            let parent = self.body_value(in h, u64_at(in self.sp.fh, inc(at)));
+            if value == NONE64 || parent == NONE64 || !self.body_made(f, v) {
+                return false;
+            }
+            o.push(value);
+            o.push(parent);
+            o.push(u64_at(in self.sp.fh, add(at, FIELD_HOME_OFFSET)));
+            let size = self.body_product_size(n32(u64_at(
+                in self.sp.fh,
+                add(at, FIELD_HOME_PARENT_TYPE)
+            )));
+            if size == 0 {
+                return false;
+            }
+            o.push(size);
+        }
+        true
+    }
+
+    // Whether value `v` is made by a constructor, a direct call or a read,
+    // or is a block parameter (which the walk resolves at its block's
+    // entry).
+    fn body_made(in self, f: FnRow, v: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if widen_u64(i.dest) == v {
+                    return i.op == Op::Data
+                        || i.op == Op::Tuple
+                        || i.op == Op::Call
+                        || i.op == Op::Read;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether read value `v` is one a split local's binding loads from
+    // (`split_sources`).
+    fn split_source(in self, v: u64) -> bool {
+        has(in self.sp.sources, v)
+    }
+
+    // The split of local `k`, or NONE64.
+    fn split_of(in self, k: u64) -> u64 {
+        if k >= self.sp.slot.len() {
+            return NONE64;
+        }
+        u64_at(in self.sp.slot, k)
+    }
+
+    // Whether the walk lowers every use of the split locals as the plan
+    // models it: no destructuring binds one, and a call takes one only by
+    // value (`plain_call` and `call_function_into` read an `in` place
+    // argument's value; any other callee reads its place).
+    fn body_split_uses_ok(inout self, f: FnRow, in h: Header) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Bind && self.program.op(inc(i.a)) != Pat::Bind {
+                    for k in 0..h.lname.len() {
+                        if self.split_of(k) != NONE64
+                            && self.body_binds(inc(i.a), u64_at(in h.lname, k), 0)
+                        {
+                            return false;
+                        }
+                    }
+                } else if i.op == Op::Call || i.op == Op::Indirect {
+                    let direct = i.op == Op::Call
+                        && self.body_function(n32(self.program.op(i.a))) != NONE64;
+                    for m in 0..self.program.op(inc(i.a)) {
+                        let base = add(add(i.a, CALL_ARGS), wrapping_mul(m, CALL_ARG_WORDS));
+                        let root = self.program.op(add(base, CALL_ARG_ROOT_OFFSET));
+                        if root != 0
+                            && self.split_of(self.body_local(in h, wrapping_sub(root, 1))) != NONE64
+                            && (!direct || self.program.op(base) != PASS_IN)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    // The leaves of split `s` under field path `fields` (contiguous, in
+    // layout order) as `(first, n)`; n is 0 for none.
+    fn split_under(in self, s: u64, in fields: ChunkSeq[u64]) -> (u64, u64) {
+        let first = u64_at(in self.sp.first, s);
+        let mut from = NONE64;
+        let mut n: u64 = 0;
+        for j in 0..u64_at(in self.sp.count, s) {
+            let leaf = add(first, j);
+            let pa = u64_at(in self.sp.pa, leaf);
+            let mut under = u64_at(in self.sp.pn, leaf) >= fields.len();
+            for q in 0..fields.len() {
+                if under && u64_at(in self.sp.syms, add(pa, q)) != u64_at(in fields, q) {
+                    under = false;
+                }
+            }
+            if under {
+                if from == NONE64 {
+                    from = leaf;
+                } else if add(from, n) != leaf {
+                    return (0, 0);
+                }
+                n = inc(n);
+            }
+        }
+        (from, n)
+    }
+
+    // The field path of a read's path id into `out`.
+    fn split_path(in self, path_id: u64, inout out: ChunkSeq[u64]) {
+        let path = self.program.path(path_id);
+        for s in 0..path.n {
+            out.push(widen_u64(self.program.path_name(path_id, s)));
+        }
+    }
+
+    // The type of field path `fields` of local `k`, and its offset in the
+    // local, or NONE32.
+    fn split_field(inout self, in h: Header, k: u64, in fields: ChunkSeq[u64]) -> (u32, u64) {
+        let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
+        let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let ty = self.body_field_offsets(local_ty, in fields, inout offs);
+        let mut base: u64 = 0;
+        for j in 0..offs.len() {
+            base = add(base, u64_at(in offs, j));
+        }
+        if ty == NONE32 {
+            return (NONE32, 0);
+        }
+        (default_type(inout self.ctx.types, ty), base)
+    }
+
+    // The words `[leaf, offset, lane]` of the leaves from `first` some use
+    // reads (`split_write` loads only those), counted first.
+    fn split_live(in self, first: u64, n: u64, base: u64, inout extra: ChunkSeq[u64]) {
+        let count_at = extra.len();
+        extra.push(0);
+        let mut live: u64 = 0;
+        for j in 0..n {
+            let leaf = add(first, j);
+            if u64_at(in self.sp.live, leaf) != 0 {
+                extra.push(leaf);
+                extra.push(wrapping_sub(u64_at(in self.sp.off, leaf), base));
+                extra.push(u64_at(in self.sp.lane, leaf));
+                live = inc(live);
+            }
+        }
+        let ok = extra.try_set(count_at, live);
+    }
+
+    // `Op::Read` of split local `k` (`split_read`, `split_copy`): the kind
+    // and its words, false when the plan cannot model it.
+    fn body_read_split(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        k: u64,
+        inout kind: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let s = self.split_of(k);
+        let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        self.split_path(self.program.op(inc(i.a)), inout fields);
+        let (ty, base) = self.split_field(in h, k, in fields);
+        let (first, n) = self.split_under(s, in fields);
+        // An `inout` read lends a place, which a split local does not have.
+        if ty == NONE32
+            || n == 0
+            || self.program.op(add(i.a, READ_PROJECTIONS)) != 0
+            || self.program.op(add(i.a, READ_PASS)) == PASS_INOUT
+        {
+            return false;
+        }
+        if self.body_lane(ty) != LANE_PRODUCT {
+            // A scalar field is its word's variable.
+            if n != 1 || u64_at(in self.sp.pn, first) != fields.len() {
+                return false;
+            }
+            kind = INST_SPLIT_WORD;
+            extra.push(first);
+            return true;
+        }
+        let v = widen_u64(i.dest);
+        if has(in self.sp.sources, v) {
+            // The read's one use binds another split local (`split_copy`
+            // when it has this field's type and words).
+            let to = self.split_of(self.body_local(in h, self.split_bound(v)));
+            if to != NONE64 {
+                let to_k = self.split_local(to);
+                let to_ty = default_type(inout self.ctx.types, self.body_local_type(in h, to_k));
+                if to_ty == ty && u64_at(in self.sp.count, to) == n {
+                    kind = INST_SPLIT_COPY;
+                    extra.push(first);
+                    extra.push(u64_at(in self.sp.first, to));
+                    extra.push(n);
+                    self.sp.early.push(v);
+                    return true;
+                }
+            }
+        }
+        let size = self.body_product_size(ty);
+        if size == 0 || size % WORD_BYTES != 0 {
+            return false;
+        }
+        // Words that cover the layout with full-width stores leave storage
+        // uninitialized (`plain_data`); an `f32` store writes part of its
+        // word, so such storage is zeroed first.
+        let mut full = wrapping_mul(n, WORD_BYTES) == size;
+        for j in 0..n {
+            if u64_at(in self.sp.lane, add(first, j)) == LANE_F32 {
+                full = false;
+            }
+        }
+        kind = INST_SPLIT_READ;
+        extra.push(size);
+        extra.push(if full { 1 } else { 0 });
+        extra.push(n);
+        for j in 0..n {
+            let leaf = add(first, j);
+            extra.push(leaf);
+            extra.push(wrapping_sub(u64_at(in self.sp.off, leaf), base));
+            extra.push(self.body_kind(n32(u64_at(in self.sp.ty, leaf))));
+        }
+        true
+    }
+
+    // The local index of split `s`.
+    fn split_local(in self, s: u64) -> u64 {
+        for k in 0..self.sp.slot.len() {
+            if u64_at(in self.sp.slot, k) == s {
+                return k;
+            }
+        }
+        NONE64
+    }
+
+    // The name a `Bind` of value `v` binds, or NONE64.
+    fn split_bound(in self, v: u64) -> u64 {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Bind
+                    && self.program.op(i.a) == v
+                    && self.program.op(inc(i.a)) == Pat::Bind
+                {
+                    return self.program.op(add(i.a, BIND_NAME_OFFSET));
+                }
+            }
+        }
+        NONE64
+    }
+
+    // `Op::Bind` of split local `k` from the value at `ops[0]`: nothing
+    // when its read already moved the words (`bound_early`), else the
+    // words some use reads loaded from the value's storage.
+    fn body_bind_split(inout self, k: u64, v: u64, inout kind: u64, inout extra: ChunkSeq[u64]) {
+        if has(in self.sp.early, v) {
+            kind = INST_ICONST;
+            extra.push(0);
+            return;
+        }
+        let s = self.split_of(k);
+        kind = INST_SPLIT_LOAD;
+        extra.push(NO_STATEMENT);
+        extra.push(0);
+        self.split_live(u64_at(in self.sp.first, s), u64_at(in self.sp.count, s), 0, inout extra);
+    }
+
+    // `Op::Write` of split local `k` (or its field `fields`) of the value
+    // at `ops[0]`: a scalar field's word defined, a struct's words loaded
+    // from a copy of the value. `Codegen::expr`'s `Assign` of a split place.
+    fn body_write_split(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        k: u64,
+        in fields: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout kind: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let s = self.split_of(k);
+        let (ty, base) = self.split_field(in h, k, in fields);
+        let (first, n) = self.split_under(s, in fields);
+        if n32(self.program.op(inc(i.a))) != self.ops.assign
+            || ty == NONE32
+            || n == 0
+            || !self.body_operand(in h, add(i.a, WRITE_VALUE_OFFSET), inout ops)
+        {
+            return false;
+        }
+        let val_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        let lane = self.body_lane(ty);
+        let temp = self.body_kind(val_ty);
+        let stated = self.body_expr_kind(i.s0, i.s1);
+        if lane == 0 || self.body_lane(val_ty) != lane || temp == NONE64 || stated == NONE64 {
+            return false;
+        }
+        if lane != LANE_PRODUCT {
+            if n != 1 || u64_at(in self.sp.pn, first) != fields.len() {
+                return false;
+            }
+            kind = INST_SPLIT_SET;
+            extra.push(first);
+            extra.push(self.body_kind(ty));
+            extra.push(temp);
+            extra.push(stated);
+            return true;
+        }
+        let size = self.body_product_size(ty);
+        if size == 0 || size % WORD_BYTES != 0 {
+            return false;
+        }
+        kind = INST_SPLIT_LOAD;
+        extra.push(stated);
+        extra.push(size);
+        self.split_live(first, n, base, inout extra);
+        true
+    }
+}
+
+// The instruction kinds of split locals (see above).
+pub const INST_SPLIT_WORD: u64 = 38;
+pub const INST_SPLIT_READ: u64 = 39;
+pub const INST_SPLIT_COPY: u64 = 42;
+pub const INST_SPLIT_LOAD: u64 = 43;
+pub const INST_SPLIT_SET: u64 = 45;
+// A split local's entry among the locals: its own word, then its leaves'
+// lanes.
+pub const LANE_SPLIT: u64 = 7;
+// `INST_SPLIT_LOAD`'s statement kind for a binding, which yields the
+// walk's plain zero.
+pub const NO_STATEMENT: u64 = 18446744073709551615;

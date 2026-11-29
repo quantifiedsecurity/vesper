@@ -522,6 +522,10 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
+        "vesper-tour",
+        "the language tour's engine, built by stage A as a bare core module and run under Wasmtime with no imports (tests/tour.rs, #2978)",
+    ),
+    (
         "vesper-compiler",
         "Stage 1 front end, checked as one unit; bootstrap/stage1.lock under the seed C runner (tests/seed_runner.rs)",
     ),
@@ -544,6 +548,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-export-build",
         "`vesper build --lib`'s interface and binding from Stage 2's front end (#2270) as a native executable beside the Rust CLI (tests/self_host_codegen_export.rs); Stage 2 builds it inside @vesper/port-builder (//:vesper-port-builder.wasm, #2666)",
+    ),
+    (
+        "vesper-driver-passes",
+        "the compile commands' pass sequence over its host seam (src/host.ves, #2919): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
     ),
     (
         "vesper-cli",

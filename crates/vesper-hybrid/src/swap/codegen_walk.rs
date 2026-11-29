@@ -104,7 +104,7 @@ const DRIVER_NATIVE_ON: &str = "1";
 
 /// The @vesper/native-lib executable request the Vesper driver builds the
 /// object of `vesper build` and `vesper emit --format object` from
-/// (`native_exe_object` in modules/driver/src/native.ves, #1894): the
+/// (`native_exe_object` in packages/vesper-driver-passes/src/native.ves, #1894): the
 /// target triple (empty for the host), the ISA flags, the module name, no
 /// CLIF text kept, source locations on, the entry exported as `main`, then
 /// the calls input of the entry's first lowering. `None` leaves the build

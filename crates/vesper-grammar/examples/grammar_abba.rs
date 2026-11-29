@@ -6,7 +6,7 @@
 //! ```sh
 //! cargo build --release -p vesper-grammar-seed --example grammar_abba_seed
 //! cp target/release/examples/grammar_abba_seed /tmp/rust_arm
-//! cargo build --release -p vesper-grammar --example grammar_abba
+//! cargo build --release -p vesper-grammar --features vesper-port --example grammar_abba
 //! cp target/release/examples/grammar_abba /tmp/port_arm
 //! /tmp/rust_arm driver /tmp/rust_arm /tmp/port_arm
 //! ```

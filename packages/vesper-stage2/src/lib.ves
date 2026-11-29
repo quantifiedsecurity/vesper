@@ -695,7 +695,7 @@ pub fn stage2_compile_dir(
     in out_wasm: Str,
     in entry_name: Str
 ) -> (u64, u64) eff [Ffi[StdFs]] {
-    stage2_compile_dir_impl(in root_dir, in out_wasm, in entry_name, false)
+    stage2_compile_dir_impl(in root_dir, in out_wasm, in entry_name, false, false)
 }
 
 /// Stage 2's front end for `entry_name` in the package at `root_dir`, up to
@@ -864,7 +864,8 @@ fn stage2_compile_dir_impl(
     in root_dir: Str,
     in out_wasm: Str,
     in entry_name: Str,
-    want_syms: bool
+    want_syms: bool,
+    want_core: bool
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let mut stage_log = ChunkSeq::new[u8]();
     stage_log.reserve(4096);
@@ -1134,6 +1135,11 @@ fn stage2_compile_dir_impl(
     if want_syms {
         write_sidecar(in out_wasm, in ".syms", in syms_out.as_slice());
     }
+    if want_core {
+        // A core module for hosts without the component model, such as a
+        // browser: the canonical-ABI exports, `cabi_realloc` and `memory`.
+        return write_wasm(in out_wasm, in core.as_slice());
+    }
     write_stage(want_syms, in out_wasm, in "wit_component", inout stage_log);
     let parsed_wit = parse_wit(in wit.as_slice());
     if parsed_wit.err != 0 {
@@ -1152,9 +1158,14 @@ fn stage2_compile_dir_impl(
         write_err_header(in out_wasm, in "wit_component", in d.as_slice());
         return (6, enc_err);
     }
-    let clen = component.len();
+    write_wasm(in out_wasm, in component.as_slice())
+}
+
+/// Writes the finished module or component to `out_wasm`: `(0, its length)`,
+/// or `(OUTPUT_WRITE_FAILED, 0)` with a diagnostic.
+fn write_wasm(in out_wasm: Str, in bytes: Slice[u8]) -> (u64, u64) eff [Ffi[StdFs]] {
     let wrote = handle Fail[IoError] in {
-        write_path(in out_wasm.as_bytes(), in component.as_slice());
+        write_path(in out_wasm.as_bytes(), in bytes);
         true
     } with {
         return v => v,
@@ -1167,7 +1178,7 @@ fn stage2_compile_dir_impl(
         write_err_header(in out_wasm, in "write_wasm", in d.as_slice());
         return (OUTPUT_WRITE_FAILED, 0);
     }
-    (0, clen)
+    (0, bytes.len())
 }
 
 /// CLI entry point for standalone Stage 2 Wasm execution (`vwasm stage2.wasm -- <pkg_dir> <out_wasm> [entry]`).
@@ -1192,23 +1203,35 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(v) => v.as_bytes().len() > 0,
         Option::None => false,
     };
+    let want_core = match var(in "VESPER_STAGE2_CORE") {
+        Option::Some(v) => v.as_bytes().len() > 0,
+        Option::None => false,
+    };
     let (code, val) = if n >= 4 {
         match arg(3) {
             Option::Some(s) => stage2_compile_dir_impl(
                 in root_dir.as_str(),
                 in out_wasm.as_str(),
                 in s.as_str(),
-                want_syms
+                want_syms,
+                want_core
             ),
             Option::None => stage2_compile_dir_impl(
                 in root_dir.as_str(),
                 in out_wasm.as_str(),
                 in "main",
-                want_syms
+                want_syms,
+                want_core
             ),
         }
     } else {
-        stage2_compile_dir_impl(in root_dir.as_str(), in out_wasm.as_str(), in "main", want_syms)
+        stage2_compile_dir_impl(
+            in root_dir.as_str(),
+            in out_wasm.as_str(),
+            in "main",
+            want_syms,
+            want_core
+        )
     };
     if code == 0 {
         0

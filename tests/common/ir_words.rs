@@ -929,6 +929,41 @@ pub fn program_input(w: &World, program: &Program) -> Option<(Vec<u8>, Pool)> {
     Some((t.enc.finish(&world, &section), t.pool))
 }
 
+/// [`program_input`] with the pool rows Stage 2 makes instead of the
+/// walk's: a [`SeqOp::Hoisted`] as kind 5 with its access code (the
+/// [`made_payload`] numbering) and every other sequence operation as
+/// kind 7 (`POOL_MAKE_SEQ`, its `Debug` text), as @vesper/place-ir-lower
+/// and @vesper/bounds-hoist leave them.
+pub fn program_input_made(w: &World, program: &Program) -> Option<(Vec<u8>, Pool)> {
+    use vesper::seq::Access;
+    if !encodable(w, program) {
+        return None;
+    }
+    let mut t = Tables::of(program);
+    t.label_names();
+    let mut section = t.section();
+    for (k, p) in t.pool.items.iter().enumerate() {
+        let Payload::Seq(op) = p else {
+            continue;
+        };
+        let at = 1 + 2 * k;
+        if let SeqOp::Hoisted(access) = op {
+            section[at] = HOISTED_KIND;
+            section[at + 1] = match access {
+                Access::Get => 0,
+                Access::Set => 1,
+                Access::TryGet => 2,
+                Access::TrySet => 3,
+                Access::Wide(wide) => HOISTED_WIDE_BASE + u64::from(wide.code()),
+            };
+        } else {
+            section[at] = POOL_MAKE_SEQ;
+        }
+    }
+    let world = t.enc.world(w);
+    Some((t.enc.finish(&world, &section), t.pool))
+}
+
 /// [`program_input`] with an empty world section, for a pass that takes
 /// no world (bounds hoisting) and for the identity round trip.
 pub fn program_only_input(program: &Program) -> Option<(Vec<u8>, Pool)> {
@@ -1106,8 +1141,12 @@ pub fn program_words(program: &Program) -> Option<(Vec<u64>, Pool)> {
 //
 // packages/vesper-bounds-hoist/src/encode.ves (`POOL_HOISTED`,
 // `POOL_GUARD`) and packages/vesper-place-ir-lower/src/lower.ves
-// (`PoolKind::Make*`) write them. The input encoding never has them.
+// (`PoolKind::Make*`) write them. The input encoding has them only from
+// [`program_input_made`].
 
+/// `SeqOp::Hoisted`'s pool kind, and the code of its first `Wide` access.
+pub const HOISTED_KIND: u64 = 5;
+pub const HOISTED_WIDE_BASE: u64 = 32;
 pub const POOL_MAKE_SEQ: u64 = 7;
 pub const POOL_MAKE_VECTOR: u64 = 8;
 pub const POOL_MAKE_TILED: u64 = 9;
@@ -1515,11 +1554,13 @@ fn parse_fip_op(s: &str) -> Option<FipOp> {
 fn made_payload(kind: u64, label: u64, names: &[String]) -> Option<Payload> {
     use vesper::seq::{Access, IndexForm, Wide};
     match kind {
-        5 => Some(Payload::Seq(SeqOp::Hoisted(match label {
+        HOISTED_KIND => Some(Payload::Seq(SeqOp::Hoisted(match label {
             0 => Access::Get,
             1 => Access::Set,
             2 => Access::TryGet,
-            32..56 => Access::Wide(Wide::from_code((label - 32) as u8)?),
+            HOISTED_WIDE_BASE..56 => {
+                Access::Wide(Wide::from_code((label - HOISTED_WIDE_BASE) as u8)?)
+            }
             _ => Access::TrySet,
         }))),
         6 => Some(Payload::Seq(SeqOp::BoundsGuard {
