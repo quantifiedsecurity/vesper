@@ -375,6 +375,27 @@ pub struct Host {
     fns: ChunkSeq[u32],
 }
 
+// The most one `descriptor.read` or `descriptor.write` call moves. The
+// component model meters what a host call copies between host and guest
+// (wasmtime's hostcall fuel), and a compiler-sized request written or read
+// in one call runs out of it (#2931), so a file is moved in chunks.
+const FS_IO_CHUNK: i64 = 16777216;
+
+// `out = min(len - done, FS_IO_CHUNK)`: the bytes the next call moves.
+fn io_chunk(inout asm: A, len: u32, done: u32, out: u32) {
+    asm.get(len);
+    asm.get(done);
+    asm.op(OP_I64_SUB);
+    asm.set(out);
+    asm.get(out);
+    asm.k(FS_IO_CHUNK);
+    asm.get(out);
+    asm.k(FS_IO_CHUNK);
+    asm.op(OP_I64_LT_U);
+    asm.op(OP_SELECT);
+    asm.set(out);
+}
+
 const NSLOT: u64 = 32;
 const SLOT: u64 = 304;
 const NPRE: u64 = 16;
@@ -2122,10 +2143,9 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.get(buf_len);
         asm.op(OP_I64_GE_U);
         asm.br_if(1);
+        io_chunk(inout asm, buf_len, done, read_len);
         asm.w32(desc);
-        asm.get(buf_len);
-        asm.get(done);
-        asm.op(OP_I64_SUB);
+        asm.get(read_len);
         asm.ld(0, 8);
         asm.i32k(host.ret_area);
         asm.call(host.i_read);
@@ -2208,14 +2228,13 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
         asm.get(buf_len);
         asm.op(OP_I64_GE_U);
         asm.br_if(1);
+        io_chunk(inout asm, buf_len, done, n);
         asm.w32(desc);
         asm.get(buf_addr);
         asm.get(done);
         asm.op(OP_I64_ADD);
         asm.op(OP_I32_WRAP_I64);
-        asm.get(buf_len);
-        asm.get(done);
-        asm.op(OP_I64_SUB);
+        asm.get(n);
         asm.op(OP_I32_WRAP_I64);
         asm.get(off);
         asm.get(done);

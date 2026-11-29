@@ -22,7 +22,7 @@
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types};
-use @vesper/check-data::util::{n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, w};
 use @vesper/check-data::world::{Bounds, SpanRow, World, bounds_new, constructor, mode_of};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd, Pm, Pt};
@@ -3396,6 +3396,64 @@ fn sort_dedup(inout rows: ChunkSeq[SpanRow]) {
     swap(inout out, inout rows);
 }
 
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
+// How much the failure-op walk may allocate before `compact_facts` frees
+// it (#2931).
+const FACTS_COMPACT_BYTES: u64 = 134217728;
+
+// The rows of the name and type tables, which grow only when the walk
+// interns: equal counts mean the tables have not moved.
+fn table_rows(in fw: Fw) -> u64 {
+    let names = wrapping_add(fw.names.len(), fw.names.text_len());
+    let types = wrapping_add(
+        wrapping_add(fw.types.nodes.len(), fw.types.items_len()),
+        wrapping_add(fw.types.rows.len(), fw.types.effs_len())
+    );
+    wrapping_add(names, types)
+}
+
+// Frees what the walk allocated since `base`, keeping its facts: they are
+// copied to the top of the heap, the heap is reset to `base`, and they are
+// copied from there down to `base` (`keep_first_pass` in lib.ves). The
+// walk's other tables are emptied, since their rows are freed. The name,
+// type and world tables and `ranges` were allocated below `base` and are
+// only read or written in place since. Returns the new base; when the
+// copy would reach the first one, nothing is freed.
+fn compact_facts(inout fw: Fw, base: u64) -> u64 {
+    let top = stage2_heap_mark();
+    let partial_t = copy_rows(in fw.partial);
+    let overflow_t = copy_rows(in fw.overflow);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < base || need > wrapping_sub(top, base) {
+        fw.partial = partial_t;
+        fw.overflow = overflow_t;
+        let next_base = stage2_heap_mark();
+        return next_base;
+    }
+    stage2_heap_reset(base);
+    fw.partial = copy_rows(in partial_t);
+    fw.overflow = copy_rows(in overflow_t);
+    fw.env = ChunkSeq::new[FB]();
+    fw.marks = ChunkSeq::new[u64]();
+    fw.frames = ChunkSeq::new[Fr]();
+    fw.exits = ChunkSeq::new[FB]();
+    fw.bounds = bounds_new();
+    let next_base = stage2_heap_mark();
+    next_base
+}
+
+fn copy_rows(in rows: ChunkSeq[SpanRow]) -> ChunkSeq[SpanRow] {
+    let mut out = ChunkSeq::with_capacity[SpanRow](rows.len());
+    for i in 0..rows.len() {
+        match rows.try_get(i) {
+            Option::Some(r) => out.push(r),
+            Option::None => {},
+        }
+    }
+    out
+}
+
 // Records `world.partial_ops` and `world.overflow_ops` for every function
 // body of `a`, over the expression types the checker left in `world`.
 pub fn record_failure_ops(
@@ -3427,6 +3485,13 @@ pub fn record_failure_ops(
     for fi in 0..a.fns.len() {
         let _r = callee_range(inout fw, in a, fi);
     }
+    // Stage 2's self-built heap frees nothing the walk allocates (`ev`
+    // takes `fw` inout), and a compiler-sized program's walk allocates
+    // more than the rest of the front end (#2931): between functions, once
+    // the walk has allocated `FACTS_COMPACT_BYTES`, the facts found so far
+    // are kept and the rest is freed (`compact_facts`).
+    let mut base = stage2_heap_mark();
+    let mut tables = table_rows(in fw);
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
             Option::Some(f) => f,
@@ -3435,10 +3500,22 @@ pub fn record_failure_ops(
         if !f.has_body || f.body == NONE64 {
             continue;
         }
-        fw.env.clear();
-        fw.marks.clear();
-        fw.frames.clear();
-        fw.exits.clear();
+        if base != NO_HEAP_MARK && wrapping_sub(stage2_heap_mark(), base) > FACTS_COMPACT_BYTES {
+            let rows_now = table_rows(in fw);
+            if rows_now == tables {
+                base = compact_facts(inout fw, base);
+            } else {
+                // The walk grew a name or type table, which may have moved
+                // above `base`: nothing below here can be freed.
+                base = stage2_heap_mark();
+                tables = rows_now;
+            }
+        }
+        // Fresh tables, not cleared ones: a compaction frees their rows.
+        fw.env = ChunkSeq::new[FB]();
+        fw.marks = ChunkSeq::new[u64]();
+        fw.frames = ChunkSeq::new[Fr]();
+        fw.exits = ChunkSeq::new[FB]();
         fw.dead = 0;
         fw.total_operands = 0;
         fw.bounds = bounds_new();

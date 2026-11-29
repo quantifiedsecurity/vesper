@@ -18,7 +18,7 @@
 
 use @vesper/place-ir::codes::{Op, Pat, Tag};
 use @vesper/check-data::types::{TyPass};
-use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, w};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/egraph::graph::{EGraph, egraph_new};
@@ -34,6 +34,8 @@ use self::view::{
 // package too.
 const C_SCALAR: u8 = 1;
 const NONE: u32 = 4294967295;
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
 
 // @vesper/egraph's memory terms (its `V_*` constants). They are copied, not
 // imported: the Vesper package assembler (@vesper/check-names-packages)
@@ -383,6 +385,13 @@ pub fn forward_program_kept(
 ) -> (u8, u64) {
     let mut sc = scratch_new(names.len());
     let mut total: u64 = 0;
+    // Stage 2's self-built heap frees nothing a function with an inout
+    // parameter allocates, and one function's views, aliases and e-graphs
+    // are dead once it is rewritten (in place): the heap is reset to here
+    // after each function, which a compiler-sized program needs to fit in
+    // 4 GiB (#2931). The place texts are interned again per function
+    // (`sc.pn`): their symbols only name places within a block.
+    let mut base = stage2_heap_mark();
     for fi in 0..p.fn_count() {
         let f = p.function(fi);
         let v = fn_view(in p, f);
@@ -406,10 +415,21 @@ pub fn forward_program_kept(
         for k in 0..v.locals.len() {
             sc.lmark.try_set(w(at32(in v.locals, k)), 0);
         }
+        let before_rewrite = stage2_heap_mark();
         if found != 0 {
             rewrite(inout p, f, in aliases, inout orig);
         }
         total = add(total, found);
+        if base != NO_HEAP_MARK && stage2_heap_mark() != before_rewrite {
+            // The rewrite allocated: what it wrote may live past `base`.
+            base = stage2_heap_mark();
+        }
+        if base != NO_HEAP_MARK {
+            stage2_heap_reset(base);
+            sc.pn = names_new();
+            sc.buf = ChunkSeq::new[u8]();
+            sc.pidx = ChunkSeq::new[u32]();
+        }
     }
     (S_OK, total)
 }
