@@ -126,6 +126,10 @@ const ARM_BODY: u64 = 1;
 // A labeled effect instance of the section: (label, effect name).
 const CAP_WIDTH: u64 = 2;
 
+// The element view methods (`element_view_scrutinee`).
+const TRY_GET: Str = "try_get";
+const TRY_GET_MUT: Str = "try_get_mut";
+
 // World table sources (`Entry.src` of check-collect).
 const SRC_BASE: u8 = 0;
 const SRC_MODULE: u8 = 1;
@@ -143,6 +147,9 @@ pub struct Lw {
     pat_count: u64,
     // A closure or handler was written as a foreign row.
     foreign: bool,
+    // A `match` over an element view (`s.try_get(i)` or `s.try_get_mut(i)`,
+    // `world.element_views`), which @vesper/ir-check does not check yet.
+    element_views: bool,
     // The functions with a body.
     bodies: u64
 }
@@ -154,6 +161,7 @@ fn lw_new() -> Lw {
         pats: ChunkSeq::new[u64](),
         pat_count: 0,
         foreign: false,
+        element_views: false,
         bodies: 0
     }
 }
@@ -447,6 +455,20 @@ fn opt_expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 
     }
 }
 
+// Whether a `match` scrutinee may be an element view: a one-argument
+// `try_get` or `try_get_mut` method call (`element_view_scrutinee` of
+// src/seq/check.rs, which also asks for a sequence or slice base and,
+// for `try_get`, a non-copy element: this over-approximates it).
+fn element_view_scrutinee(in a: Ast, x: u32) -> bool {
+    let call = expr_at(in a, x);
+    if call.kind != A_CALL || list_len(in a, call.c) != 1 {
+        return false;
+    }
+    let callee = expr_at(in a, call.a);
+    callee.kind == A_FIELD
+        && (name_is(in a, callee.b, TRY_GET) || name_is(in a, callee.b, TRY_GET_MUT))
+}
+
 // An expression row, children first; its index (`Lw::expr`).
 fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
     let n = expr_at(in a, x);
@@ -578,6 +600,9 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         w.push(o);
         kind = X_IF;
     } else if n.kind == A_MATCH {
+        if element_view_scrutinee(in a, n.a) {
+            lw.element_views = true;
+        }
         let v = expr(inout lw, inout ctx, in a, n.a, shift);
         let k = list_len(in a, n.b) / ARM_WIDTH;
         let mut kids = ChunkSeq::new[u64]();
@@ -851,6 +876,7 @@ fn effect_entry(
 pub struct Section {
     words: ChunkSeq[u64],
     foreign: bool,
+    element_views: bool,
     bodies: u64
 }
 
@@ -880,5 +906,5 @@ pub fn lowering_section(inout ctx: Ctx, in w: Collected) -> Section {
     out.extend(in lw.pats.as_slice());
     out.push(lw.expr_count);
     out.extend(in lw.exprs.as_slice());
-    Section { words: out, foreign: lw.foreign, bodies: lw.bodies }
+    Section { words: out, foreign: lw.foreign, element_views: lw.element_views, bodies: lw.bodies }
 }
