@@ -683,6 +683,71 @@ While `content.typ:3193` sketches five Loom crates backed by a `redb` database (
     // 3. crates/vesper-loom-sandbox: zero-network, fuel-metered wasm32-wasip2 build.ves execution
     pub fn run_hermetic_build_step(cfg: &HermeticBuildConfig<'_>) -> anyhow::Result<()>;
 
+
+## 11.6 Launch a single-file script on Linux, macOS, or Windows
+
+Run a script with `vesper SCRIPT.ves [ARGS...]`. On POSIX, an executable file can use `#!/usr/bin/env vesper` at byte zero. Where `env -S` is available, `#!/usr/bin/env -S vesper --sandbox` selects the sandbox. Explicit Vesper invocation also accepts a BOM and CRLF. `vesper fmt` preserves the header bytes.
+
+On Windows, run `vesper.exe SCRIPT.ves` at a console or `vesperw.exe SCRIPT.ves` for an unattended task. Ctrl+C and Ctrl+Break terminate the script's Job Object. The optional `scripts/windows/register-vesper-scripts.ps1` entry point registers the current user's `.ves` association.
+
+<!-- technical-detail -->
+
+Before any `use` or top-level item, a script may embed one `loom` TOML fence in leading `//!` comments. Duplicate, malformed, and misplaced blocks produce `E0115`. Headerless native scripts can import `@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`. Other dependencies require a declared local path. `vesper resolve --embed SCRIPT.ves` records dependency source and interface digests for `--locked` runs.
+
+~~~rule [Script-Ceiling]
+header(S) = (C_S, D_1..D_n)    C_S <= C_cli    forall i, verify_edge(C_S, D_i) = Ok    |- e_main : tau ! eps    eps <= C_S
+---
+C_cli |- S : ConfinedScript(tau, eps)
+~~~
+
+## 11.7 Cache compiled scripts or confine them in WASI
+
+Vesper caches native executables and WASI components in the per-user Loom store. The derivation includes normalized script source, host target, compiler identity, execution tier, effective capability ceiling, and resolved dependency implementation digests.
+
+<!-- technical-detail -->
+
+The derivation ignores the BOM and interpreter line and normalizes CRLF in trivia. Literal bytes remain part of the source identity. Vesper verifies the cached artifact's BLAKE3 digest before launch.
+
+AOT can compile eligible leaf dependencies separately. For these packages, the caller object uses the dependency's interface fingerprint. Editing only a function body reuses the caller object and relinks the executable against the new body. An interface change invalidates the caller object.
+
+- `--aot`, the default, compiles and caches a native executable. POSIX launch replaces the compiler process with `execve`. Windows starts the executable as a child. macOS ARM64 linking requests an ad hoc signature.
+- `--jit` executes Cranelift-compiled code in the compiler process and supplies script-local arguments to `@vesper-std/env`.
+- `--sandbox` runs a `wasm32-wasip2` component through `vesper-script-sandbox`. It accepts `--allow-read`, `--allow-write`, `--allow-env`, and `--fuel`. For scripts the Rust backend cannot lower, the shipped compiler tries the Vesper WASI backend, which supports filesystem and environment imports. `VESPER_AGENT_MODE=1` defaults to this tier.
+
+Set `VESPER_STD_PATH` if the installation keeps the standard packages outside the compiler's checkout or share directory.
+
+## 11.8 Handle paths, encodings, atomic files, and child processes
+
+Use `@vesper-std/env` for OS argument and environment bytes, `@vesper-std/fs` for directory traversal and atomic file replacement, and `@vesper-std/process` for building commands and managing child handles.
+
+<!-- technical-detail -->
+
+The filesystem package provides byte-oriented path APIs and uses sibling staging files for atomic replacement. Windows uses wide-character Win32 filesystem calls. The native environment package also provides UTF-8 accessors when the application requires text.
+
+Declare an `in OsStrView` parameter to borrow native path bytes. Calls can lend a byte slice, `Str`, or `String`. Native calls borrow the original text bytes in place.
+
+`ProcCommand` and `ProcChild` are linear. Call `wait(inout child)` or another wait operation to observe the result, and `release(child)` to discharge ownership. `process_group(inout command)` enables POSIX process-group or Windows Job Object handling.
+
+## 11.9 Run external commands without shell injection
+
+Build a `ProcCommand` with `command` and append each argument with `arg` or `arg_bytes`. `spawn` rejects `.bat` and `.cmd` targets on Windows. For a drive-absolute batch path, `win_cmd_batch` selects the system interpreter and validates the arguments before launch.
+
+<!-- technical-detail -->
+
+`cmd"..."` splits static words at compile time. A `{value}` stays in its argument slot and a standalone `*{values}` adds one argument per slice element. `@vesper-std/script` supplies typed conversion and an owned `OsStr` for platform bytes.
+
+Join command literals or configured `ProcCommand` values with `|` to connect them through kernel pipes. Each additional `|` appends a stage. `run_checked` waits for the stages and reports launch errors and nonzero exits. `run_checked_timeout` also accepts a shared deadline.
+
+On Linux and macOS, a checked pipeline forwards `SIGINT` and `SIGTERM` to its running stage groups. It reaps the children before allowing the script to receive the pending signal.
+
+Put `@cli` before a script's configuration struct and pass that struct to `main`. Fields produce long options and unambiguous short options. Boolean fields are switches, `Option[T]` fields may be omitted, and integer fields accept inclusive bounds such as `retries: u8 is 1..=10`. `--` starts positional-only parsing, and `--help` uses `///` comments from the struct and its fields. A `String` field requires UTF-8 and an `OsStr` field preserves native argument bytes.
+
+~~~rule [T-Cmd-NoSplit]
+Gamma = Gamma_0 * Gamma_1 * ... * Gamma_k    Gamma_0 |- p_0 : IntoOsStr ! eps_0    forall j, Gamma_j |- e_j : CmdArg ! eps_j
+---
+Gamma |- cmd"p_0 ... {e_j}" :_(1, linear) ProcCommand ! (eps_0 U ... U eps_k U {Alloc})
+~~~
+
 # 12 Will a library change break its callers?
 
 An upgrade is source-compatible if an existing caller can still supply the same inputs, rely on the same results, and stay within its permissions and resource budgets.

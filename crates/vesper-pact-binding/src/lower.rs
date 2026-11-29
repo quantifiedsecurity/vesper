@@ -8,7 +8,7 @@ use crate::source::SourcePackage;
 use crate::source::SourceWorld;
 use crate::tables::*;
 use std::collections::{BTreeMap, BTreeSet};
-use vesper_core::ast::{Adt, Mode};
+use vesper_core::ast::{Adt, Mode, OS_STR_VIEW_TYPE};
 use vesper_pact::{
     AssocBound, AssocDecl, AssocIdx, Brand, ConformanceDecl, EffectDecl, EffectId, EffectLabel,
     EffectRow, GenericArg, Goal, ImplDecl, ImplId, ModeScheme, ModeTerm, ModelDecl, ModelId,
@@ -19,7 +19,7 @@ use vesper_pact::{
 /// Largest tuple arity with a builtin constructor.
 pub const MAX_TUPLE_ARITY: usize = 12;
 
-const PRIMITIVES: [(&str, Mode); 8] = [
+const PRIMITIVES: &[(&str, Mode)] = &[
     ("u8", Mode::Copy),
     ("u32", Mode::Copy),
     ("u64", Mode::Copy),
@@ -28,6 +28,8 @@ const PRIMITIVES: [(&str, Mode); 8] = [
     ("bool", Mode::Copy),
     ("Never", Mode::Copy),
     ("String", Mode::Affine),
+    ("Str", Mode::Affine),
+    (OS_STR_VIEW_TYPE, Mode::Affine),
 ];
 
 /// Translation failure of one term.
@@ -133,7 +135,7 @@ pub(crate) fn lower(
 
     // Types.
     let mut pending: Vec<PendingType<'_>> = vec![];
-    for (name, _) in PRIMITIVES {
+    for &(name, _) in PRIMITIVES {
         pending.push(PendingType {
             path: DefPath::new(builtin.clone(), DefKind::Type, name),
             origin: TypeOrigin::Primitive,

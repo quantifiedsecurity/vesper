@@ -343,6 +343,10 @@ fn native_agrees() {
         }
     });
 }
+/// Largest repository source the differential encodes: its byte module
+/// stays under `lexer::HARD_TOKENS`.
+const MAX_SOURCE_BYTES: u64 = 40 << 10;
+
 fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -369,6 +373,10 @@ fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
         if path.is_dir() {
             walk(&path, paths)
         } else if path.extension().is_some_and(|e| e == "ves")
+            // A source's byte module (`source_module`) takes about six
+            // tokens a byte, so larger sources pass the parser's token
+            // limit (crates/vesper-flux/vesper/src/lib.ves, 43,521 bytes).
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_SOURCE_BYTES)
             // Loops, early exits and `let mut` (lane F6, #876) are not in
             // the self-hosted front end yet; such sources join this corpus
             // once it parses them.

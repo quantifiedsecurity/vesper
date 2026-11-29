@@ -487,7 +487,11 @@ impl DriverGraph {
         }
         Assembled {
             module,
-            sources: SourceMap { files, qualified },
+            sources: SourceMap {
+                files,
+                qualified,
+                expansions: Default::default(),
+            },
             diagnostics,
             manifest_errors: vec![],
             package,

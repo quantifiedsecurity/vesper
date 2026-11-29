@@ -243,8 +243,15 @@ impl Checker<'_> {
         if !self.array_index_total(index, env, n) {
             self.primitive_failure(env, at.clone());
         }
-        let actual = self.expr_expected(value, env, Usage::Own, element_ty);
-        self.expect_type(element_ty, &actual, value.span.clone());
+        if let Some(base_op) = op
+            .strip_suffix('=')
+            .filter(|op| crate::numeric::is_shift(op))
+        {
+            self.check_shift_assignment_amount(base_op, element_ty, value, env, at.clone());
+        } else {
+            let actual = self.expr_expected(value, env, Usage::Own, element_ty);
+            self.expect_type(element_ty, &actual, value.span.clone());
+        }
         if self.holds_function(element_ty, 0) {
             self.error(
                 ARRAY_OPERATION,

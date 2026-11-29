@@ -62,30 +62,24 @@ impl<M: Module> Codegen<'_, '_, M> {
             return Err("native array write requires an array".into());
         };
         let mut element = fs.first().ok_or("write into an empty array")?.clone();
-        element.ty = crate::numeric::default_type(element_ty);
+        let assign = &op[crate::arrays::WRITE_PREFIX.len()..];
+        element.ty = if assign
+            .strip_suffix('=')
+            .is_some_and(crate::numeric::is_shift)
+        {
+            crate::numeric::default_type(&element.ty)
+        } else {
+            crate::numeric::default_type(element_ty)
+        };
         let base = self.address(l)?;
         self.index_check(span, index, fs.len() as u64)?;
         let offset = self.b.ins().imul_imm(index, element.layout.size as i64);
         let address = self.b.ins().iadd(base, offset);
-        let assign = &op[crate::arrays::WRITE_PREFIX.len()..];
         let value = if assign == "=" {
             value
         } else {
             let old = self.load(address, &element.ty)?;
-            let unsigned =
-                crate::numeric::IntegerKind::from_type(&element.ty).is_some_and(|k| k.unsigned());
-            let checked = crate::numeric::IntegerKind::from_type(&element.ty)
-                .filter(|_| self.world.overflow_ops.contains(&(span.start, span.end)));
-            let v = if let Some(kind) = checked {
-                self.checked_arithmetic(&assign[..1], kind, old, value)?
-            } else {
-                let flush = self.flushes(span);
-                let old = self.flush(flush, old);
-                let value = self.flush(flush, value);
-                let r = self.binary(&assign[..1], old, value, unsigned)?;
-                self.flush(flush, r)
-            };
-            self.coerce(v, Some(&element.ty))
+            self.compound_value(assign, &element.ty, old, value, span)?
         };
         self.store(address, value, &element.ty)?;
         Ok(self.zero())
