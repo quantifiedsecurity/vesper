@@ -7082,9 +7082,8 @@ const MIN_CLEAR_SEQS_EMITTED: u64 = 6;
 /// body (`bumped`), a struct error whose narrow field the `raise` clause
 /// reads (`kind_of`), narrow field reads of a parameter and a local
 /// (`kinded`, `local_kind`), and a `raise(error, resume)` clause taken at
-/// two raises (`resumed`). `probe` reads a narrow field of a call's
-/// struct result, which the plan leaves to the walk
-/// (`body_opaque_products`).
+/// two raises (`resumed`), and narrow field reads of a call's struct
+/// result inside and outside a handler (`probe`, `tag_kind`).
 const HANDLED_PRODUCTS: &str = "
 copy struct Status {
     code: i32,
@@ -7165,12 +7164,19 @@ fn local_kind(x: u8) -> u64 {
     let g = Tag { t: x, n: 1 };
     wrapping_add(g.n, widen_u64(g.t))
 }
+fn tag_of(x: u64) -> Tag {
+    Tag { t: 7, n: x }
+}
+fn tag_kind(x: u64) -> u64 {
+    let g = tag_of(x);
+    wrapping_add(g.n, widen_u64(g.t))
+}
 fn kinded(in e: Err) -> u64 {
     wrapping_add(1000, widen_u64(e.kind))
 }
 fn main() -> u64 {
     let e = Err { kind: 2, at: 3 };
-    kinded(in e) ^ local_kind(200) ^ resumed(0) ^ resumed(3) ^ probe(0) ^ probe(1) ^ probe(2) ^ bumped(0) ^ bumped(5) ^ kind_of(2) ^ kind_of(9)
+    kinded(in e) ^ local_kind(200) ^ resumed(0) ^ resumed(3) ^ probe(0) ^ probe(1) ^ probe(2) ^ bumped(0) ^ bumped(5) ^ kind_of(2) ^ kind_of(9) ^ tag_kind(5)
 }
 ";
 
@@ -7190,9 +7196,9 @@ fn vesper_handled_products_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // bumped, kind_of, kinded, local_kind and resumed, at least once
-        // in each build.
-        let min_emitted = if cross() { 5 } else { 10 };
+        // bumped, kind_of, kinded, local_kind, probe, resumed and tag_kind,
+        // at least once in each build.
+        let min_emitted = if cross() { 7 } else { 14 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} handled-product functions came from Vesper (expected {min_emitted})"
@@ -7418,3 +7424,73 @@ fn vesper_sub_slices_match() {
 /// `SUB_SLICES`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_SUB_SLICES_EMITTED: u64 = 12;
+
+/// Scalars lent `in` to calls that are not pure (#1330, `keeps_in_home`):
+/// `base` and `step` are lent inside a loop and also read apart from those
+/// loans, so the walk keeps them in home slots; `once` lends `base` outside
+/// the loop only, so it stays a register. The body plan keeps the same
+/// homes (`body_homed`), which Cranelift lays out as frame slots even after
+/// promoting them (Aegis `cbor::string`, `cca::platform_claims_node`).
+const LENT_IN_LOOPS: &str = "
+fn bound(x: u64, i: u64) -> u64 eff [Fail[ArithOverflow]] {
+    if i == 0 {
+        x + 1
+    } else {
+        bound(x, i - 1)
+    }
+}
+fn looped(base: u64, n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let mut s = base;
+    let step = wrapping_add(base, 2);
+    let mut i = 0;
+    loop {
+        if i == n {
+            break;
+        }
+        s = wrapping_add(s, bound(base, i));
+        s = wrapping_add(s, bound(step, 1));
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(wrapping_add(s, base), step)
+}
+fn once(base: u64, n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let s = bound(base, n);
+    wrapping_add(s, base)
+}
+fn main() -> u64 {
+    handle Fail[ArithOverflow] in {
+        wrapping_add(looped(5, 3), once(7, 2))
+    } with {
+        return v => v,
+        raise(_, _) => 0,
+    }
+}
+";
+
+#[test]
+fn vesper_lent_in_loops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LENT_IN_LOOPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("lent_in_loops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "lent_in_loops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let looped = EMITTED_NAMES.with(|n| n.borrow().iter().filter(|f| *f == "looped").count());
+        // `looped` in each build, from the optimize path's home rule.
+        let min_looped = if cross() { 1 } else { 2 };
+        assert!(
+            looped >= min_looped,
+            "`looped` came from Vesper {looped} times (expected {min_looped})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
