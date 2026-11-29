@@ -133,7 +133,7 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         input.extend(handler_facts::facts(world, program));
         // The foreign operations it calls (#2751), from the library plan
         // the compile installed.
-        let foreign_target = target().or_else(host_target).unwrap_or_default();
+        let foreign_target = body_target();
         input.extend(foreign_facts::facts(world, program, foreign_target));
         if optimize {
             input.extend(aggregate_facts::facts(world, program));
@@ -3618,7 +3618,7 @@ fn foreign_bodies(vsys: &str, source: &str, label: &str) -> (Diff, u64) {
     // Compile the planner and hook first: their own compile would
     // replace the foreign-call plan the builds below install.
     vesper();
-    let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+    let target = body_target();
     let vsys = vsys
         .replace("@TARGET@", target)
         .replace("@ABI@", ffi_abi(target));
@@ -3635,13 +3635,15 @@ fn foreign_bodies(vsys: &str, source: &str, label: &str) -> (Diff, u64) {
     checked_bodies(&checked, "main", label)
 }
 
-/// The triple `checked_bodies` builds its objects for: the job's cross
-/// target, else Linux x86-64.
+/// The triple `checked_bodies` and `foreign_bodies` build their objects
+/// for: the job's cross target, else the host's, the triple `plan_of`
+/// reads the foreign-call facts for (an errno read is `__errno_location`
+/// on Linux but `GetLastError` on Windows), else Linux x86-64.
 fn body_target() -> &'static str {
-    target().unwrap_or(DEFAULT_BODY_TARGET)
+    target().or_else(host_target).unwrap_or(DEFAULT_BODY_TARGET)
 }
 
-/// `body_target` off a cross job.
+/// `body_target` on a host with no known triple.
 const DEFAULT_BODY_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Builds `checked` from `entry` with and without the body hook at both
