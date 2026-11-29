@@ -36,6 +36,17 @@ fn handle_index(value: &Value, ty: &str, region: u64) -> Result<u64, String> {
 }
 
 impl Runtime<'_> {
+    pub(super) fn region_deref_value(&mut self, value: Value) -> Result<Control, String> {
+        let Value::Data { ty, fields, .. } = &value else {
+            return Err("dereference requires a RegionBox".into());
+        };
+        let Some(Value::UInt(id, _)) = fields.get("region").filter(|_| ty == BOX_TYPE) else {
+            return Err("dereference requires a RegionBox".into());
+        };
+        let id = *id;
+        self.region_perform("get", vec![value], Some(id))
+    }
+
     pub(super) fn region_capacity_for(&self, id: u64) -> Option<usize> {
         self.stack.iter().rev().find_map(|f| match f {
             Frame::Handler(h) if h.id == id => crate::regions::block_capacity(&h.effect, &h.ret),

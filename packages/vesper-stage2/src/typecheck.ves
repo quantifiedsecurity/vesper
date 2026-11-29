@@ -4,9 +4,7 @@
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use self::region_flow::{builtin_region};
-use self::region_signatures::{
-    RegionFault, RegionProblem, function_region_name, has_region, write_region_fault
-};
+use self::region_signatures::{RegionFault, RegionProblem, has_region, write_region_fault};
 use self::handler_facts::{region_block};
 use @vesper/check-core-typing::regions::{type_contains_capability};
 use @vesper/check-regions-seqs::regions::{
@@ -14,7 +12,7 @@ use @vesper/check-regions-seqs::regions::{
 };
 use @vesper/check-core-typing::relations::{compatible, infer, refine_annotation};
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::names::{Names, function_region_name, names_new, region_identity};
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
     substitute_row, vars_new
@@ -995,10 +993,7 @@ fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
 }
 
 fn region_handler_alias(inout tc: Tc, label: u32, start: u64) -> u32 {
-    let mut text = ChunkSeq::new[u8]();
-    text.extend(in "$cap".as_bytes());
-    push_decimal(inout text, start);
-    let cap = tc.names.intern(in text.as_slice());
+    let cap = region_identity(inout tc.names, start);
     let current = tc.types.row(tc.region_aliases);
     let mut aliases = ChunkSeq::new[EffNode]();
     for i in 0..w(current.n) {
@@ -1283,6 +1278,32 @@ fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, meth
     }
 }
 
+fn check_region_deref(inout tc: Tc, in a: Ast, e: Ex) -> u32 {
+    let boxed = check_expr(inout tc, in a, e.b, tc.infer_ty);
+    let label = box_label(in tc.types, tc.world.k, boxed);
+    if label == 0 {
+        note_region_form(inout tc, RegionProblem::RegionDerefOperand, 0, a.ex(e.b));
+        return tc.infer_ty;
+    }
+    let aliases = tc.types.row(tc.region_aliases);
+    let cap = wrapping_sub(label, 1);
+    for i in 0..w(aliases.n) {
+        let alias = tc.types.effect_at(wrapping_add(w(aliases.a), i));
+        if alias.name == cap {
+            if tc.region_closure {
+                tc.region_observed = observed_region_row(inout tc, label, 0);
+            }
+            let payload = tc.types.arg(boxed, 1);
+            let method = tc.names.intern(in "get".as_bytes());
+            check_value_place(inout tc, in a, e.b, boxed, false);
+            check_region_payload(inout tc, in a, payload, a.ex(e.b), method);
+            return payload;
+        }
+    }
+    note_region_form(inout tc, RegionProblem::RegionDerefCapability, 0, e);
+    tc.infer_ty
+}
+
 // The region prelude's parameter and result types are placeholders. Stage 2
 // needs the concrete payload type for the Place IR even when the backend
 // will trap because no Wasm host implements the region operations.
@@ -1373,7 +1394,19 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
             expected
         };
         if is_op(in tc, method, in "set") {
-            let _ = check_owned_expr(inout tc, in a, call_arg_expr(in a, e, 1), payload);
+            let arg = call_arg_expr(in a, e, 1);
+            let actual = check_owned_expr(inout tc, in a, arg, payload);
+            if tc.region_fault.is_none() && !compatible(in tc.types, tc.world.k, payload, actual) {
+                let value = a.ex(arg);
+                tc.region_fault = Option::Some(RegionFault {
+                    problem: RegionProblem::RegionSetPayloadMismatch(payload),
+                    name: method,
+                    ty: actual,
+                    mode: TyMode::Copy,
+                    start: value.s0,
+                    stop: value.s1,
+                });
+            }
             tc.unit_ty
         } else {
             payload
@@ -3068,7 +3101,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         }
     } else if e.kind == X_UNARY {
         let op = n32(e.a);
-        if is_op(in tc, op, in "!") {
+        if is_op(in tc, op, in "*") {
+            check_region_deref(inout tc, in a, e)
+        } else if is_op(in tc, op, in "!") {
             let _ty = check_expr(inout tc, in a, e.b, tc.bool_ty);
             tc.bool_ty
         } else {

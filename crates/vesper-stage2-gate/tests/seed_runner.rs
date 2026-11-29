@@ -456,6 +456,86 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_dereferences_region_boxes() {
+    with_large_stack(|| {
+        let dir = fresh("region-deref");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(b: RegionBox[r, u64]) -> u64 eff [r: Region] { *b }
+fn main() -> u64 {
+    region r(cap = 8) {
+        let outer = r.box(0u64);
+        r.set(outer, 20u64);
+        if r.used() == 8 {
+            region r(cap = 8) {
+                let inner = r.box(22u64);
+                *outer +% read(in inner)
+            }
+        } else { 0 }
+    }
+}"#;
+        let component = build(&compiler, &dir, "region-deref-shadowing", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let aggregate = r#"
+copy struct Pair { left: u64, right: u64 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let mut source = Pair { left: 20, right: 22 };
+        let boxed = r.box(source);
+        source.left = 0;
+        let mut copied = *boxed;
+        copied.right = 0;
+        let kept = *boxed;
+        kept.left +% kept.right
+    }
+}"#;
+        let component = build(&compiler, &dir, "region-deref-copy", aggregate).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let zero = build(
+            &compiler,
+            &dir,
+            "zero-capacity-region",
+            "fn main() -> u64 { region r(cap = 0) { r.used() } }",
+        )
+        .unwrap();
+        assert_eq!(support::run(&zero, &support::Ctx::default()).unwrap(), 0);
+        let wrong = build(
+            &compiler,
+            &dir,
+            "region-set-type",
+            "fn main() -> i64 { region r { let b = r.box(1); r.set(b, true); *b } }",
+        )
+        .unwrap_err();
+        assert!(
+            wrong.contains("E0200: region set expects i64, found bool"),
+            "{wrong}"
+        );
+        let overflow = build(
+            &compiler,
+            &dir,
+            "region-capacity",
+            "fn main() -> u64 { region r(cap = 7) { let boxed = r.box(42u64); *boxed } }",
+        )
+        .unwrap();
+        assert!(support::run(&overflow, &support::Ctx::default()).is_err());
+        let error = build(
+            &compiler,
+            &dir,
+            "non-box-dereference",
+            "fn main() -> u64 { *42 }",
+        )
+        .unwrap_err();
+        assert!(error.contains("E0798"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_resolves_named_array_type_lengths() {
     with_large_stack(|| {
         let dir = fresh("symbolic-array-lengths");
@@ -583,6 +663,23 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 fuel_skips += 1;
                 continue;
             };
+            if let Some(value) = match region_fixture {
+                Some("accounting.ves") => Some(56),
+                Some("aggregates.ves") => Some(39),
+                Some("commit_reclaim.ves") => Some(17),
+                Some("linear_take.ves") => Some(8),
+                Some("nested_functions.ves") => Some(32),
+                Some("recursion.ves") => Some(165),
+                _ => None,
+            } && !matches!(&expected, Outcome::Ok { results, .. } if results == &[value])
+            {
+                diffs.push(format!("{name}: expected {value}, got {expected:?}"));
+            }
+            if matches!(region_fixture, Some("fault_bound.ves" | "fault_stale.ves"))
+                && expected != Outcome::Trap
+            {
+                diffs.push(format!("{name}: expected a region fault, got {expected:?}"));
+            }
             let got = vwasm_run(&runner, &dir, &component, &export, tag);
             if expected == Outcome::Trap {
                 traps += 1;
@@ -593,7 +690,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
             }
         }
         for (tag, (name, src, scalar)) in [
-            ("region-closures", REGION_CLOSURES, None),
+            ("region-closures", REGION_CLOSURES, Some(42)),
             (
                 "region-scalar",
                 "fn main() -> i64 { region r { 42 } }",

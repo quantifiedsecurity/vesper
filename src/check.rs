@@ -2259,6 +2259,7 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if op == "*" => self.region_deref(v, env, e.span.clone()),
             ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
                 self.conversion_expr(op, conversion, v, env, e.span.clone())
             }
@@ -6234,7 +6235,7 @@ pub fn clause_free_names(c: &Clause) -> BTreeSet<String> {
     free
 }
 
-fn function_capability(name: &str, index: usize) -> String {
+pub(crate) fn function_capability(name: &str, index: usize) -> String {
     format!("$fncap:{name}:{index}")
 }
 fn required_label(label: &Option<String>) -> Option<String> {

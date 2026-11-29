@@ -645,7 +645,7 @@ The following additions and migrations are design proposals. They describe how t
 
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
 
-Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
+Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions.
 
 A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
@@ -4311,9 +4311,11 @@ Three invariants follow directly from `[T-RegionAlloc]` and `[T-RegionScope]`:
 + *Escape Freedom Without Lifetimes:* `r ∉ free_caps(τ_out)` prevents any `RegionBox[r, T]`, `RegionSlice[r, T]`, or closure capturing `r` from escaping `Region::scoped`.
 + *Substructural Modal Preservation:* `RegionBox[r, T]` inherits mode `m` from `T`:
   - When `T : mod copy`, `RegionBox[r, T]` crosses via `[T-Cross]` to `copy`, permitting unrestricted intra-region DAG/graph aliasing and `O(1)` bulk pointer reset with zero destructor traversal.
-  - When `T : mod linear` (such as `WriteTxn`), `RegionBox[r, T]` has mode `linear`—statically forbidding region exit or `rewind` until `T` is explicitly unpacked and consumed, preserving *Theorem 2 (Total Linear Exhaustion)*.
-  - When `T : mod affine` holds external OS handles, it registers on the region's LIFO finalizer list; if `T` owns only allocations within the same region `r`, its finalizer is elided completely.
+  - When `T : mod linear` (such as `WriteTxn`), `RegionBox[r, T]` has mode `linear`—statically forbidding region exit or `rewind` until `T` is explicitly unpacked and consumed, preserving *Theorem 2 (Total Linear Exhaustion)*.  - When `T : mod affine` holds external OS handles, it registers on the region's LIFO finalizer list; if `T` owns only allocations within the same region `r`, its finalizer is elided completely.
 + *Vesper Loom Pure Scratchpads:* Because `[T-RegionScope]` discharges `r` from the outer effect row `ε`, a pure library with `effects = []` in `Loom.toml` can safely execute bounded local `Region::scoped(64.kib(), ...)` scratchpads without acquiring ambient global heap authority.
+
+A dereference `*box` reads a copy payload through the box's allocating capability. The capability identity survives source label shadowing and the call of a function that declares the region in its effect row. Standalone Stage 2 Wasm charges each payload its native layout size with a minimum of eight bytes. It uses the region's allocation and watermark order to account for `take`, `commit`, and `rewind`. Copy reads snapshot the payload, and a stale handle or an allocation beyond the capacity traps.
+
 
 === 13.3 Two-Tier Hardware-Sympathetic Allocator (ShardSlab and VirtualArena)
 <ch-12-3>

@@ -3725,7 +3725,7 @@ impl<'a> Parser<'a> {
     fn binary_inner(&mut self, min: u8, pipeline_rhs: bool) -> Expr {
         const CAST_PRECEDENCE: u8 = 23;
         let checkpoint = self.builder.checkpoint();
-        let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
+        let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde | K::Star) {
             let start = self.start();
             let op = self.bump();
             let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
@@ -5132,7 +5132,7 @@ fn expr_leaves(e: &Expr) -> usize {
 fn pure_operand(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Literal(_) | ExprKind::Name(_) => true,
-        ExprKind::Unary(_, v) => pure_operand(v),
+        ExprKind::Unary(op, v) => op != "*" && pure_operand(v),
         ExprKind::Binary(_, a, b) => pure_operand(a) && pure_operand(b),
         _ => false,
     }

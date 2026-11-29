@@ -1,13 +1,11 @@
 // The Region part of src/check.rs declaration and signature validation.
 use @vesper/check-data::diag::{Diags, diags_new};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, function_region_name};
 use @vesper/check-data::types::{TyKind, TyMode, Types, vars_new};
 use @vesper/check-data::util::{add, push_decimal, u8_at, w};
 use @vesper/check-data::world::{Known};
 use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, region_display, validate_type};
 use self::collect::{CollectedProgram, FnInfo};
-
-const COLON: u8 = 58;
 
 // Whether validation can report a Region type error anywhere in this type.
 pub fn has_region(in types: Types, known: Known, ty: u32) -> bool {
@@ -78,15 +76,6 @@ fn valid_region_type(
             valid_region_type(in types, in names, known, node.r, start, stop, inout diags);
         }
     }
-}
-
-pub fn function_region_name(inout names: Names, function: u32, index: u64) -> u32 {
-    let mut key = ChunkSeq::new[u8]();
-    key.extend(in "$fncap:".as_bytes());
-    names.write(function, inout key);
-    key.push(COLON);
-    push_decimal(inout key, index);
-    names.intern(in key.as_slice())
 }
 
 fn check_type(
@@ -215,10 +204,13 @@ pub copy enum RegionProblem {
     RegionUnknownOperation,
     RegionWrongOperationArity(u64, u64),
     RegionDirectOperation,
+    RegionDerefOperand,
+    RegionDerefCapability,
     RegionManualHandler,
     RegionUnboundReceiver,
     RegionUnhandledCall,
     RegionCallArgumentMismatch(u32),
+    RegionSetPayloadMismatch(u32),
 }
 
 pub copy struct RegionFault {
@@ -291,6 +283,10 @@ pub fn write_region_fault(
                 in "E0790: region operations are called through their capability, as in `r.box(value)`"
                     .as_bytes()
             ),
+        RegionProblem::RegionDerefOperand =>
+            out.extend(in "E0798: dereference requires a RegionBox".as_bytes()),
+        RegionProblem::RegionDerefCapability =>
+            out.extend(in "E0401: the region box's capability is not in scope".as_bytes()),
         RegionProblem::RegionManualHandler =>
             out.extend(in "E0797: the built-in Region effect cannot be handled by hand".as_bytes()),
         RegionProblem::RegionUnboundReceiver => {
@@ -302,6 +298,12 @@ pub fn write_region_fault(
             out.extend(in "E0401: unhandled effect 'Region' at '".as_bytes());
             names.write(fault.name, inout out);
             out.extend(in "'; add it to the effect row or install a lexical handler".as_bytes());
+        },
+        RegionProblem::RegionSetPayloadMismatch(expected) => {
+            out.extend(in "E0200: region set expects ".as_bytes());
+            region_display(in types, in names, known, expected, inout out);
+            out.extend(in ", found ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
         },
         RegionProblem::RegionCallArgumentMismatch(expected) => {
             out.extend(in "E0792: expected ".as_bytes());
@@ -338,11 +340,14 @@ pub fn write_region_fault(
         RegionProblem::RegionUnknownOperation => write_operations_help(inout out),
         RegionProblem::RegionWrongOperationArity(_, _) => write_operations_help(inout out),
         RegionProblem::RegionDirectOperation => {},
+        RegionProblem::RegionDerefOperand => {},
+        RegionProblem::RegionDerefCapability => {},
         RegionProblem::RegionManualHandler =>
             out.extend(in "open a lexical region with `region r { ... }`\n".as_bytes()),
         RegionProblem::RegionUnboundReceiver => {},
         RegionProblem::RegionUnhandledCall => {},
         RegionProblem::RegionCallArgumentMismatch(_) => {},
+        RegionProblem::RegionSetPayloadMismatch(_) => {},
         RegionProblem::RegionEscapesBlock =>
             out.extend(
                 in "[T-RegionScope] requires r not to occur in the block's result type; copy the payload out with get or take\n"

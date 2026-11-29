@@ -53,6 +53,42 @@ fn region_block_allocates_and_reads() {
 }
 
 #[test]
+fn region_dereference_uses_lexical_evidence() {
+    assert_eq!(
+        both(
+            "fn read(b: RegionBox[r, u64]) -> u64 eff [r: Region] { *b }
+             fn main() -> u64 {
+                 region r(cap = 64) {
+                     let outer = r.box(20u64);
+                     region r(cap = 64) {
+                         let inner = r.box(22u64);
+                         *outer +% read(in inner)
+                     }
+                 }
+             }"
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn region_dereference_requires_a_copy_payload() {
+    rejects("fn main() -> i64 { *42 }", "E0798");
+    rejects(
+        "linear struct Ticket { id: u64 }
+         fn main() -> u64 {
+             region r(cap = 64) {
+                 let ticket = r.box(Ticket { id: 42 });
+                 let Ticket { id } = *ticket;
+                 let Ticket { id: _ } = r.take(ticket);
+                 id
+             }
+         }",
+        "E0793",
+    );
+}
+
+#[test]
 fn functions_allocate_in_the_callers_region_without_lifetimes() {
     let source = "fn alloc(x: i64) -> RegionBox[r, i64] eff [r: Region] { r.box(x) }
 fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] { r.get(b) }

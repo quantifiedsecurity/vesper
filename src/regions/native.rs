@@ -130,6 +130,17 @@ impl<M: Module> Codegen<'_, '_, M> {
         Ok(())
     }
 
+    pub(super) fn region_deref(&mut self, operand: &Expr) -> Result<ir::Value, String> {
+        let ty = self.ty(operand);
+        let (label, _) = regions::box_parts(&ty).ok_or("dereference requires a RegionBox")?;
+        let arg = Arg {
+            pass: Pass::In,
+            explicit: false,
+            expr: operand.clone(),
+        };
+        self.region_perform(Some(label), "get", &[arg])
+    }
+
     /// `label.op(args)` on a region capability.
     pub(super) fn region_perform(
         &mut self,
@@ -140,7 +151,11 @@ impl<M: Module> Codegen<'_, '_, M> {
         let label = label.ok_or("native region operations need their capability label")?;
         let identity = self
             .capabilities
-            .get(&format!("$label:{label}"))
+            .get(&effect_key(&Effect {
+                label: Some(label.into()),
+                name: REGION_EFFECT.into(),
+                args: vec![],
+            }))
             .ok_or("native region operation lacks scoped evidence")?
             .clone();
         let region = self
