@@ -1,14 +1,93 @@
+use @vesper-test/anvil::{FRESH_CASE_PREFIX};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex, token_end};
 use @vesper/front::kinds::{
-    k_whitespace, k_comment, k_block_comment, k_fn, k_lower, k_l_paren, k_r_paren, k_arrow, k_eff,
-    k_l_brace, k_r_brace, k_at, k_mod, k_semi, k_slash, k_eof
+    k_whitespace, k_comment, k_block_comment, k_fn, k_lower, k_l_paren, k_r_paren, k_l_bracket,
+    k_r_bracket, k_l_brace, k_r_brace, k_at, k_mod, k_semi, k_slash, k_eof
 };
 
 copy struct FreshToken {
     kind: u8,
     start: u64,
     end: u64,
+}
+
+copy struct Label {
+    start: u64,
+    end: u64,
+}
+
+enum RowByte: _ {
+    Tab = 9,
+    CarriageReturn = 13,
+    Space = 32,
+    Slash = 47,
+    Zero = 48,
+    Nine = 57,
+    UpperA = 65,
+    UpperZ = 90,
+    Underscore = 95,
+    LowerA = 97,
+    LowerZ = 122,
+}
+
+const CASE_MARKER: Str = "@case";
+const TEST_MARKER: Str = "@test";
+
+fn comment_space(byte: u8) -> bool {
+    byte == RowByte::Space || byte == RowByte::Tab || byte == RowByte::CarriageReturn
+}
+
+fn comment_body(in source: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut first = start;
+    while first < end && source.try_get(first) == Option::Some(RowByte::Slash) {
+        first = wrapping_add(first, 1);
+    }
+    while first < end {
+        match source.try_get(first) {
+            Option::Some(byte) => if !comment_space(byte) {
+                break;
+            },
+            Option::None => break,
+        }
+        first = wrapping_add(first, 1);
+    }
+    first
+}
+
+fn legacy_test(in source: Slice[u8], start: u64, end: u64) -> bool {
+    let first = comment_body(in source, start, end);
+    let marker = TEST_MARKER.as_bytes();
+    let after = wrapping_add(first, marker.len());
+    if after > end || !source[first..after].eq(in marker) {
+        return false;
+    }
+    if after < end && source.try_get(after) != Option::Some(RowByte::Space) {
+        return false;
+    }
+    for byte in source[after..end] {
+        if !comment_space(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn legacy_payload(in source: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let first = comment_body(in source, start, end);
+    let marker = CASE_MARKER.as_bytes();
+    let after = wrapping_add(first, marker.len());
+    if after > end || !source[first..after].eq(in marker) {
+        return Option::None;
+    }
+    match source.try_get(after) {
+        Option::Some(byte) => if after == end || comment_space(byte) {
+            Option::Some(after)
+        } else {
+            Option::None
+        },
+        Option::None => Option::Some(after),
+    }
 }
 
 fn at(in tokens: ChunkSeq[FreshToken], index: u64) -> FreshToken {
@@ -37,19 +116,30 @@ fn tokenize(in source: Slice[u8]) -> Option[ChunkSeq[FreshToken]] {
         return Option::None;
     }
     let mut tokens = ChunkSeq::new[FreshToken]();
+    let mut legacy_pending = false;
     for index in 0..lexed.kind.len() {
         match (lexed.kind.try_get(index), lexed.start.try_get(index)) {
             (Option::Some(kind), Option::Some(start)) => {
                 let end = token_end(in lexed, index);
                 if kind == k_comment() || kind == k_block_comment() {
                     let comment = source[widen_u64(start)..end];
-                    if contains(in comment, in "@test".as_bytes())
-                        || contains(in comment, in "@case".as_bytes())
+                    if kind == k_block_comment() && legacy_pending {
+                        return Option::None;
+                    }
+                    if kind == k_comment()
+                        && (legacy_payload(in source, widen_u64(start), end).is_some()
+                            || legacy_test(in source, widen_u64(start), end))
+                    {
+                        tokens.push(FreshToken { kind: kind, start: widen_u64(start), end: end });
+                        legacy_pending = true;
+                    } else if contains(in comment, in TEST_MARKER.as_bytes())
+                        || contains(in comment, in CASE_MARKER.as_bytes())
                     {
                         return Option::None;
                     }
                 } else if kind != k_whitespace() {
                     tokens.push(FreshToken { kind: kind, start: widen_u64(start), end: end });
+                    legacy_pending = false;
                 }
             },
             _ => {
@@ -60,42 +150,306 @@ fn tokenize(in source: Slice[u8]) -> Option[ChunkSeq[FreshToken]] {
     Option::Some(tokens)
 }
 
-fn plain_bool(in source: Slice[u8], in tokens: ChunkSeq[FreshToken], name_index: u64) -> bool {
-    let result = at(in tokens, wrapping_add(name_index, 4));
-    let next = at(in tokens, wrapping_add(name_index, 5)).kind;
-    at(in tokens, wrapping_add(name_index, 1)).kind == k_l_paren()
-        && at(in tokens, wrapping_add(name_index, 2)).kind == k_r_paren()
-        && at(in tokens, wrapping_add(name_index, 3)).kind == k_arrow()
-        && source[result.start..result.end].eq(in "bool".as_bytes())
-        && (next == k_l_brace() || next == k_eff())
+pub struct FreshEntry {
+    pub name: String,
+    signature_start: u64,
+    signature_end: u64,
+    row: Option[Label],
 }
 
-/// Discover the ordinary nullary Boolean tests in a loose source file.
-/// Attribute-driven tests and case expansion require the compiler test harness.
-pub fn entries(in source: Slice[u8]) -> Option[ChunkSeq[String]] {
+pub struct FreshPlan {
+    pub entries: ChunkSeq[FreshEntry],
+    pub filter: String,
+}
+
+pub const FILTER_ATTEMPTS: u64 = 64;
+
+fn signature_end(in tokens: ChunkSeq[FreshToken], name_index: u64) -> Option[u64] {
+    let params = wrapping_add(name_index, 1);
+    if at(in tokens, params).kind != k_l_paren() {
+        return Option::None;
+    }
+    let mut nested: u64 = 0;
+    for index in params..tokens.len() {
+        let token = at(in tokens, index);
+        if token.kind == k_l_paren() || token.kind == k_l_bracket() {
+            nested = wrapping_add(nested, 1);
+        } else if token.kind == k_r_paren() || token.kind == k_r_bracket() {
+            if nested == 0 {
+                return Option::None;
+            }
+            nested = wrapping_sub(nested, 1);
+        } else if token.kind == k_l_brace() && nested == 0 {
+            return Option::Some(token.start);
+        } else if token.kind == k_semi() || token.kind == k_r_brace() {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn fresh_filter(in source: Slice[u8]) -> Option[String] {
+    let mut filter = String::new();
+    filter.push_str(in FRESH_CASE_PREFIX);
+    for _ in 0..FILTER_ATTEMPTS {
+        if !contains(in source, in filter.as_bytes()) {
+            return Option::Some(filter);
+        }
+        filter.push_str(in "_");
+    }
+    Option::None
+}
+
+pub fn selector_absent(in source: Slice[u8], in selector: Str) -> bool {
+    !contains(in source, in selector.as_bytes())
+}
+
+// Parse the invocation's boundaries while leaving argument syntax and types
+// to the compiler. The returned index follows the invocation's closing paren.
+fn valid_label(in name: Slice[u8]) -> bool {
+    for index in 0..name.len() {
+        match name.try_get(index) {
+            Option::Some(byte) => {
+                let letter = (byte >= RowByte::UpperA && byte <= RowByte::UpperZ)
+                    || (byte >= RowByte::LowerA && byte <= RowByte::LowerZ);
+                let digit = byte >= RowByte::Zero && byte <= RowByte::Nine;
+                if !letter && byte != RowByte::Underscore && !(index > 0 && digit) {
+                    return false;
+                }
+            },
+            Option::None => {
+                return false;
+            },
+        }
+    }
+    name.len() != 0
+}
+
+fn invocation(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[FreshToken],
+    index: u64
+) -> Option[(Label, u64)] {
+    let name = at(in tokens, index);
+    let open = wrapping_add(index, 1);
+    if !valid_label(in source[name.start..name.end]) || at(in tokens, open).kind != k_l_paren() {
+        return Option::None;
+    }
+    let mut depth: u64 = 1;
+    for cursor in wrapping_add(open, 1)..tokens.len() {
+        let token = at(in tokens, cursor);
+        if token.kind == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if token.kind == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return Option::Some(
+                    (Label { start: name.start, end: name.end }, wrapping_add(cursor, 1))
+                );
+            }
+        }
+    }
+    Option::None
+}
+
+fn legacy_label(in source: Slice[u8], token: FreshToken) -> Option[Label] {
+    let payload = match legacy_payload(in source, token.start, token.end) {
+        Option::Some(start) => start,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let row = source[payload..token.end];
+    let tokens = match tokenize(in row) {
+        Option::Some(tokens) => tokens,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    match invocation(in row, in tokens, 0) {
+        Option::Some((label, after)) => {
+            if at(in tokens, after).kind != k_eof() {
+                return Option::None;
+            }
+            for byte in row[at(in tokens, wrapping_sub(after, 1)).end..row.len()] {
+                if !comment_space(byte) {
+                    return Option::None;
+                }
+            }
+            Option::Some(Label {
+                start: wrapping_add(payload, label.start),
+                end: wrapping_add(payload, label.end),
+            })
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn add_label(inout labels: ChunkSeq[Label], in source: Slice[u8], label: Label) -> bool {
+    for previous in labels {
+        if source[previous.start..previous.end].eq(in source[label.start..label.end]) {
+            return false;
+        }
+    }
+    labels.push(label);
+    true
+}
+
+fn row_entry(in source: Slice[u8], in name: Slice[u8], row: Label) -> Option[FreshEntry] {
+    let mut display = ChunkSeq::new[u8]();
+    display.extend(in name);
+    display.extend(in "::".as_bytes());
+    display.extend(in source[row.start..row.end]);
+    match String::from_utf8(in display.as_slice()) {
+        Option::Some(name) =>
+            Option::Some(FreshEntry {
+                name: name,
+                signature_start: 0,
+                signature_end: 0,
+                row: Option::Some(row),
+            }),
+        Option::None => Option::None,
+    }
+}
+
+/// Stage a single compiler test that forwards to the selected function.
+pub fn wrap(in source: Slice[u8], in entry: FreshEntry, in filter: Str) -> ChunkSeq[u8] {
+    let mut staged = ChunkSeq::new[u8]();
+    if let Option::Some(row) = entry.row {
+        // The compiler expands and checks the selected row using the original
+        // parameter types, return type, effect row, and argument expressions.
+        staged.extend(in source[0..row.start]);
+        staged.extend(in filter.as_bytes());
+        staged.extend(in source[row.end..source.len()]);
+        return staged;
+    }
+    staged.extend(in source);
+    staged.extend(in "\ntest { fn ".as_bytes());
+    staged.extend(in filter.as_bytes());
+    staged.extend(in source[entry.signature_start..entry.signature_end]);
+    staged.extend(in "{ ".as_bytes());
+    staged.extend(in entry.name.as_bytes());
+    staged.extend(in "() } }\n".as_bytes());
+    staged
+}
+
+/// Discover ordinary nullary tests and named case rows in a loose source file.
+pub fn entries(in source: Slice[u8]) -> Option[FreshPlan] {
+    let found = match discover(in source, false) {
+        Option::Some(found) => found,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    if found.len() == 0 {
+        return Option::None;
+    }
+    match fresh_filter(in source) {
+        Option::Some(filter) => Option::Some(FreshPlan { entries: found, filter: filter }),
+        Option::None => Option::None,
+    }
+}
+
+pub fn package_entries(in source: Slice[u8]) -> Option[ChunkSeq[FreshEntry]] {
+    discover(in source, true)
+}
+
+fn discover(in source: Slice[u8], packaged: bool) -> Option[ChunkSeq[FreshEntry]] {
     let tokens = match tokenize(in source) {
         Option::Some(tokens) => tokens,
         Option::None => {
             return Option::None;
         },
     };
-    let mut found = ChunkSeq::new[String]();
+    let mut found = ChunkSeq::new[FreshEntry]();
     let mut depth: u64 = 0;
     let mut test_block = false;
+    let mut explicit_test = false;
+    let mut labels = ChunkSeq::new[Label]();
+    let mut skip_until: u64 = 0;
     for index in 0..tokens.len() {
+        if index < skip_until {
+            continue;
+        }
         let token = at(in tokens, index);
         let next = at(in tokens, wrapping_add(index, 1));
         let after = at(in tokens, wrapping_add(index, 2)).kind;
+        let declaration = depth == 0 || (depth == 1 && test_block);
+        if token.kind == k_comment() {
+            if legacy_test(in source, token.start, token.end) {
+                if !declaration || explicit_test || labels.len() != 0 {
+                    return Option::None;
+                }
+                explicit_test = true;
+                continue;
+            }
+            match legacy_label(in source, token) {
+                Option::Some(label) => {
+                    if !declaration || explicit_test || !add_label(inout labels, in source, label) {
+                        return Option::None;
+                    }
+                },
+                Option::None => {
+                    return Option::None;
+                },
+            }
+            continue;
+        }
         if token.kind == k_at()
             && after != k_slash()
-            && (source[next.start..next.end].eq(in "test".as_bytes())
-                || source[next.start..next.end].eq(in "case".as_bytes()))
+            && source[next.start..next.end].eq(in "test_case".as_bytes())
+        {
+            return Option::None;
+        }
+        if token.kind == k_at()
+            && after != k_slash()
+            && source[next.start..next.end].eq(in "test".as_bytes())
+        {
+            if !declaration || explicit_test || labels.len() != 0 {
+                return Option::None;
+            }
+            skip_until = wrapping_add(index, 2);
+            if after == k_l_paren() {
+                if at(in tokens, wrapping_add(index, 3)).kind != k_r_paren() {
+                    return Option::None;
+                }
+                skip_until = wrapping_add(index, 4);
+            }
+            explicit_test = true;
+            continue;
+        }
+        if token.kind == k_at()
+            && after != k_slash()
+            && source[next.start..next.end].eq(in "case".as_bytes())
+        {
+            if !declaration || explicit_test || after != k_l_paren() {
+                return Option::None;
+            }
+            match invocation(in source, in tokens, wrapping_add(index, 3)) {
+                Option::Some((label, close)) => {
+                    if at(in tokens, close).kind != k_r_paren()
+                        || !add_label(inout labels, in source, label)
+                    {
+                        return Option::None;
+                    }
+                    skip_until = wrapping_add(close, 1);
+                },
+                Option::None => {
+                    return Option::None;
+                },
+            }
+            continue;
+        }
+        if (explicit_test || labels.len() != 0)
+            && token.kind != k_fn()
+            && !source[token.start..token.end].eq(in "pub".as_bytes())
         {
             return Option::None;
         }
         if depth == 0
             && next.kind == k_lower()
-            && ((token.kind == k_mod() && (after == k_l_brace() || after == k_semi()))
+            && ((token.kind == k_mod()
+                && (after == k_l_brace() || (!packaged && after == k_semi())))
                 || source[token.start..token.end].eq(in "macro".as_bytes()))
         {
             return Option::None;
@@ -106,27 +460,54 @@ pub fn entries(in source: Slice[u8]) -> Option[ChunkSeq[String]] {
         {
             test_block = true;
         }
-        if token.kind == k_fn()
-            && (depth == 0 || (depth == 1 && test_block))
-            && next.kind == k_lower()
-        {
+        if token.kind == k_fn() && declaration && next.kind == k_lower() {
             let name = source[next.start..next.end];
             let prefix = "test_".as_bytes();
-            if name.len() >= prefix.len() && name[0..prefix.len()].eq(in prefix) {
-                if !plain_bool(in source, in tokens, wrapping_add(index, 1)) {
+            if labels.len() != 0 {
+                if signature_end(in tokens, wrapping_add(index, 1)).is_none() {
                     return Option::None;
                 }
+                for row in labels {
+                    match row_entry(in source, in name, row) {
+                        Option::Some(entry) => found.push(entry),
+                        Option::None => {
+                            return Option::None;
+                        },
+                    }
+                }
+                labels.clear();
+            } else if explicit_test
+                || (name.len() >= prefix.len() && name[0..prefix.len()].eq(in prefix))
+            {
+                if after != k_l_paren()
+                    || at(in tokens, wrapping_add(index, 3)).kind != k_r_paren()
+                {
+                    return Option::None;
+                }
+                let end = match signature_end(in tokens, wrapping_add(index, 1)) {
+                    Option::Some(end) => end,
+                    Option::None => {
+                        return Option::None;
+                    },
+                };
                 for previous in found {
-                    if previous.as_bytes().eq(in name) {
+                    if previous.name.as_bytes().eq(in name) {
                         return Option::None;
                     }
                 }
                 match String::from_utf8(in name) {
-                    Option::Some(text) => found.push(text),
+                    Option::Some(text) =>
+                        found.push(FreshEntry {
+                            name: text,
+                            signature_start: next.end,
+                            signature_end: end,
+                            row: Option::None,
+                        }),
                     Option::None => {
                         return Option::None;
                     },
                 }
+                explicit_test = false;
             }
         }
         if token.kind == k_l_brace() {
@@ -141,7 +522,7 @@ pub fn entries(in source: Slice[u8]) -> Option[ChunkSeq[String]] {
             }
         }
     }
-    if depth == 0 && found.len() != 0 {
+    if depth == 0 && labels.len() == 0 && !explicit_test {
         Option::Some(found)
     } else {
         Option::None
@@ -152,7 +533,7 @@ test {
     fn test_discovers_overlapping_names_without_substring_selection() -> bool {
         let source = "test { fn test_broker() -> bool { true } fn test_broker_extra() -> bool { false } }";
         match entries(in source.as_bytes()) {
-            Option::Some(names) => names.len() == 2,
+            Option::Some(plan) => plan.entries.len() == 2,
             Option::None => false,
         }
     }
@@ -165,9 +546,27 @@ test {
     }
 
     fn test_ineligible_cases_are_rejected_during_discovery() -> bool {
-        let attributed = "@test fn test_broker() -> bool { true }";
+        let attributed = "@test(expect_error = E0302) fn test_broker() -> bool { true }";
         let rows = "// @case sample: 1\nfn test_broker(value: u64) -> bool { value == 1 }";
-        let invalid = "test { fn test_broker() -> u64 { 1 } }";
-        rejects(in attributed) && rejects(in rows) && rejects(in invalid)
+        let invalid = "test { fn test_broker(value: u64) -> u64 { value } }";
+        let duplicate = "// @case same(1)\n@case(same(2))\nfn run_case(value: u64) -> bool { value == 1 }";
+        rejects(in attributed) && rejects(in rows) && rejects(in invalid) && rejects(in duplicate)
+    }
+
+    fn test_explicit_test_markers_require_an_attached_nullary_function() -> bool {
+        let parameters = "@test fn sample(value: u64) -> bool { value > 0 }";
+        let detached = "// @test\n/* detached */\nfn sample() -> bool { true }";
+        let tab = "// @test\t\nfn sample() -> bool { true }";
+        let combined = "@test() @case(sample()) fn sample() -> bool { true }";
+        let source = "// @test\nfn legacy() -> bool { true }\n@test() fn ordinary() {}\ntest { @test fn nested() -> bool { false } }";
+        match entries(in source.as_bytes()) {
+            Option::Some(plan) =>
+                plan.entries.len() == 3
+                    && rejects(in parameters)
+                    && rejects(in detached)
+                    && rejects(in tab)
+                    && rejects(in combined),
+            Option::None => false,
+        }
     }
 }

@@ -5,7 +5,9 @@ use @vesper-std/fs::{
     IoError, kind_dir, read_nofollow_limit, symlink_metadata, write_stderr, write_stdout
 };
 use @vesper-std/toml::{put_u64};
-use @vesper-test/anvil::{POD_WORKSPACE_PREFIX};
+use @vesper-test/anvil::{FRESH_CASE_PREFIX, POD_WORKSPACE_PREFIX};
+use @vesper-test/anvil::oci::{VERIFY_IMAGES_FLAG};
+use @vesper-test/anvil-oci-layout::{verify_image};
 use @vesper-std/process::{
     arg as process_arg, command, inherit, release, spawn, stderr_stream, stdio, stdout_stream, wait
 };
@@ -24,6 +26,7 @@ use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, p
 const WORKSPACE: u64 = 1;
 const LAYOUT: u64 = 2;
 const BWRAP: u64 = 3;
+const FIRST_IMAGE: u64 = 3;
 const UMOCI: u64 = 4;
 const TCP_PROBE: u64 = 5;
 const CONFIG: u64 = 6;
@@ -67,12 +70,8 @@ fn export_artifact(in variable: Slice[u8], inout suite: CommandSpec) -> bool eff
         String::from_utf8(in variable[0..split]),
         String::from_utf8(in variable[wrapping_add(split, 1)..variable.len()])
     ) {
-        (Option::Some(key), Option::Some(value)) => set_env(
-            inout suite,
-            in key.as_str(),
-            in value.as_str()
-        )
-            == Result::Ok(()),
+        (Option::Some(key), Option::Some(value)) =>
+            set_env(inout suite, in key.as_str(), in value.as_str()) == Result::Ok(()),
         _ => false,
     }
 }
@@ -87,8 +86,8 @@ fn endpoint(
     let mut bytes = ChunkSeq::new[u8]();
     put_u64(inout bytes, widen_u64(port));
     match String::from_utf8(in bytes.as_slice()) {
-        Option::Some(value) => set_env(inout suite, in key.as_str(), in value.as_str())
-            == Result::Ok(()),
+        Option::Some(value) =>
+            set_env(inout suite, in key.as_str(), in value.as_str()) == Result::Ok(()),
         Option::None => false,
     }
 }
@@ -121,18 +120,8 @@ fn configure_default(
     in executable: Str
 ) -> bool eff [Ffi[StdProcess]] {
     for flag in [
-        "--unshare-user",
-        "--disable-userns",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--cap-drop",
-        "ALL",
-        "--dev-bind",
-        "/",
-        "/",
-        "--proc",
-        "/proc",
-        "--chdir"
+        "--unshare-user", "--disable-userns", "--unshare-pid", "--die-with-parent", "--cap-drop",
+        "ALL", "--dev-bind", "/", "/", "--proc", "/proc", "--chdir"
     ] {
         if add_arg(inout suite, in flag) != Result::Ok(()) {
             return false;
@@ -192,10 +181,10 @@ fn exact_case_command() -> bool eff [Ffi[StdEnv]] {
     let include = argv(wrapping_add(start, 2));
     let selector = argv(wrapping_add(start, 3));
     let name = argv(wrapping_add(start, 4));
-    verb.as_bytes().eq(in "run".as_bytes())
-        && include.as_bytes().eq(in "--include-tests".as_bytes())
-        && selector.as_bytes().eq(in "--entry".as_bytes())
-        && name.as_bytes().len() > 0
+    verb.as_bytes().eq(in "test".as_bytes())
+        && include.as_bytes().eq(in "--no-cache".as_bytes())
+        && selector.as_bytes().eq(in "--filter".as_bytes())
+        && starts_with(in name.as_bytes(), in FRESH_CASE_PREFIX.as_bytes())
 }
 
 fn descriptors(
@@ -401,9 +390,29 @@ fn run_in_cgroup() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[St
     }
 }
 
+fn verify_layout_images() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let layout = argv(LAYOUT);
+    if layout.as_bytes().try_get(0) != Option::Some(SLASH) || arg_count() <= FIRST_IMAGE {
+        return POD_FAILED;
+    }
+    for index in FIRST_IMAGE..arg_count() {
+        let reference = argv(index);
+        if let Result::Err(_) = verify_image(in layout.as_str(), in reference.as_str()) {
+            write_stderr(in "Anvil could not verify OCI image ".as_bytes());
+            write_stderr(in reference.as_bytes());
+            write_stderr(in "\n".as_bytes());
+            return POD_FAILED;
+        }
+    }
+    0
+}
+
 fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     handle Fail[IoError] in {
         let flag = argv(WORKSPACE);
+        if flag.as_bytes().eq(in VERIFY_IMAGES_FLAG.as_bytes()) {
+            return verify_layout_images();
+        }
         if join_flag(in flag.as_str()) {
             return run_in_cgroup();
         }

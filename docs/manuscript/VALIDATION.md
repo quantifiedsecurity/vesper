@@ -129,6 +129,20 @@ A compiled Linux black-box client initialized and shut down `vesper lsp --stdio`
 
 Three loose Boolean functions ran in three separately launched native pods with two pinned services. Anvil selected overlapping names independently and reported a single false return as one JUnit failure. The same cases retained filesystem isolation when requested. A case-row project was rejected before starting services.
 
+Per-test Linux pods delegated Boolean, Unit, and Result verdicts to `vesper test`. Six pods ran one compiler test each. JUnit reported four passes and two failures, including the deliberate `Err`. The generated selector avoided an existing test with the default wrapper name.
+
+Per-test rootless Podman runs created, started, and removed three separate leases with the compiled runtime mock. The runner retained endpoint bindings and failure logs and reported two passes and one deliberate failure in JUnit. A removal failure stopped the run after one lease, and an unsupported signature prevented container creation. A live two-service Linux namespace run preserved all six compiler verdicts. The Chapter 26 backend description is flagged for manuscript owner review.
+
+The Anvil runner rejected a manifested suite whose ceiling exceeded the configured test ceiling. The regression covered an omitted consumer ceiling, exact foreign-interface names, compatible ceilings, legacy configurations without a test ceiling, and malformed declarations. The Chapter 26 capability description is flagged for manuscript owner review.
+
+Four named Anvil rows used separate service lifecycles with the compiled Podman mock. Both case spellings preserved their original JUnit labels, including overlapping labels and one deliberate assertion failure. Duplicate labels failed before container creation. A live Linux namespace run launched eight separate pods for ordinary tests and named rows and reported five passes and three deliberate failures. The Chapter 26 case description is flagged for manuscript owner review.
+
+Fresh manifested Anvil suites ran six isolated cases on the Podman mock and in live Linux namespace pods. The cases covered a root consumer, a nested consumer, and a loose file. A package-local dependency and fixture, a parent-relative dependency, the native source directory, and named row verdicts survived staging. Each backend recorded one deliberate failure. An excessive capability ceiling and a linked input both blocked service startup. The Chapter 26 staging description is flagged for manuscript owner review.
+
+The Anvil fresh runner isolated bare `@test`, `@test()`, and `// @test` declarations and reported their original names. The Podman mock recorded three separate lifecycles and one deliberate failure. The Linux namespace regression ran eleven cases, including all three marker forms. Attribute options selecting another harness were rejected before service startup. The Chapter 26 marker description is flagged for manuscript owner review.
+
+Anvil prewarming used the compiled Podman mock to check a cold pull, a cache hit, a rootful runtime, a failed pull, and a post-pull digest mismatch. A bad manifest for the second service blocked all runtime calls. An intact native OCI layout passed verification, while a same-size corrupt layer failed. A normal suite still used `--pull=never`. The Chapter 26 prewarming description is flagged for manuscript owner review.
+
 ## Tempest insertion: 28 November 2026
 
 Chapter 25 adds Tempest to Part IV, including the Nightmare Mode storage model in Section 25.6. The original code listings and anchors remain in place. Typst 0.15.1 produced a 265-page PDF with 43 chapters, 329 bookmarks, 670 links, and 182 preserved code blocks. The verifier reported no layout errors. The HTML reference and all 45 guide pages also generated successfully with existing guide URLs and PDF destinations preserved.

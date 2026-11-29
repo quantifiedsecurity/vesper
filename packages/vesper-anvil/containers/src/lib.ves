@@ -1,4 +1,4 @@
-use @vesper-test/anvil::{ConfigError};
+use @vesper-test/anvil::{ConfigError, image_digest_offset};
 use @vesper-test/anvil::oci::{verify_manifest};
 use @vesper-test/blackbox::{Limits, Captured, Completion, prepare, add_arg, discard, run, set_env};
 use @vesper-std/fs::{IoError, read_path_limit, write};
@@ -6,6 +6,8 @@ use @vesper-std/toml::{put_u64};
 use self::recovery::{Scope, stale_runner, untracked};
 
 const COMMAND_TIMEOUT_MS: u64 = 30000;
+const IMAGE_PULL_TIMEOUT_MS: u64 = 300000;
+const IMAGE_DIGEST_FORMAT: Str = "{{.Digest}}";
 const MAX_BANNER_BYTES: u64 = 256;
 const NUL: u8 = 0;
 const CAPTURE_BYTES: u64 = 65536;
@@ -176,9 +178,12 @@ fn log_start_failure(inout logs: ContainerLogs, in service: Str, in captured: Ca
     }
 }
 
-fn capture_logs(in runtime: Podman, in id: Str, in service: Str, inout logs: ContainerLogs) eff [
-    Ffi[StdProcess]
-] {
+fn capture_logs(
+    in runtime: Podman,
+    in id: Str,
+    in service: Str,
+    inout logs: ContainerLogs
+) eff [Ffi[StdProcess]] {
     if !logs.enabled || logs.data.len() >= PROJECT_LOG_LIMIT {
         return;
     }
@@ -407,6 +412,54 @@ pub fn rootless(in runtime: Podman) -> bool eff [Ffi[StdProcess]] {
     push(inout args, in "{{.Host.Security.Rootless}}");
     match output(in runtime, in args, COMMAND_TIMEOUT_MS) {
         Option::Some(value) => same(in value.as_str(), in "true"),
+        Option::None => false,
+    }
+}
+
+fn cached_image_matches(
+    in runtime: Podman,
+    in reference: Str,
+    in digest: Slice[u8]
+) -> bool eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "image");
+    push(inout args, in "inspect");
+    push(inout args, in "--format");
+    push(inout args, in IMAGE_DIGEST_FORMAT);
+    push(inout args, in "--");
+    push(inout args, in reference);
+    match output(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(value) => value.as_bytes().eq(in digest),
+        Option::None => false,
+    }
+}
+
+/// Prepare a verified pin for later offline container creation.
+pub fn prewarm_image(in runtime: Podman, in reference: Str) -> bool eff [Ffi[StdProcess]] {
+    let first_hex = match image_digest_offset(in reference) {
+        Result::Ok(offset) => offset,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    if !rootless(in runtime) {
+        return false;
+    }
+    let pin = reference.as_bytes();
+    let digest_label = "sha256:".as_bytes();
+    let expected = pin[wrapping_sub(first_hex, digest_label.len())..pin.len()];
+    if cached_image_matches(in runtime, in reference, in expected) {
+        return true;
+    }
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "pull");
+    push(inout args, in "--quiet");
+    push(inout args, in "--");
+    push(inout args, in reference);
+    match invoke(in runtime, in args, IMAGE_PULL_TIMEOUT_MS) {
+        Option::Some(capture) =>
+            code(in capture) == Option::Some(0)
+                && cached_image_matches(in runtime, in reference, in expected),
         Option::None => false,
     }
 }
@@ -971,12 +1024,13 @@ pub fn acquire_scoped(
         in service,
         inout logs
     ) {
-        Result::Ok(ports) => Result::Ok(ContainerLease {
-            runtime: clone_runtime(in runtime),
-            id: id,
-            legacy_port: options.limits.container_port != 0,
-            ports: ports,
-        }),
+        Result::Ok(ports) =>
+            Result::Ok(ContainerLease {
+                runtime: clone_runtime(in runtime),
+                id: id,
+                legacy_port: options.limits.container_port != 0,
+                ports: ports,
+            }),
         Result::Err(error) => {
             capture_logs(in runtime, in id.as_str(), in service, inout logs);
             if remove(in runtime, in id.as_str()) {

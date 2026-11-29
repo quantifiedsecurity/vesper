@@ -6,12 +6,13 @@ use self::affected::{print_affected};
 use self::execution::{parse};
 use self::report::{SuiteResult, memory_budget_detail, message, report, save};
 use @vesper-std/toml::{put_u64};
-use self::suite::{project_plan, run_project};
+use self::suite::{prewarm_project, project_plan, run_project};
 
-const USAGE: Str = "Usage: vesper-anvil [--require-all-capabilities] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] <PROJECT> [COMPILER]\n       vesper-anvil --plan <PROJECT>\nRuns loose PROJECT/tests/*.ves files and explicitly manifested consumer packages.\nCOMPILER defaults to VESPER_COMPILER when launched as vesper anvil.\nSet ANVIL_JUNIT to a report file path to emit JUnit XML.\nSet ANVIL_CONTAINER_LOG to save container logs on failures.\nSet ANVIL_TRACE_DIR to preserve new replay capsules from failed suites.\nSet ANVIL_MEMORY_BUDGET_MIB to cap planned harness, scratch, and service memory.\nOn Linux, set ANVIL_TCP_PROBE, ANVIL_WATCHDOG, and ANVIL_NETNS to the corresponding helper executable paths. ANVIL_BWRAP overrides the Bubblewrap path for filesystem isolation.\n";
+const USAGE: Str = "Usage: vesper-anvil [--require-all-capabilities] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] <PROJECT> [COMPILER]\n       vesper-anvil --plan <PROJECT>\n       vesper-anvil --prewarm <PROJECT>\nRuns loose PROJECT/tests/*.ves files and explicitly manifested consumer packages.\nCOMPILER defaults to VESPER_COMPILER when launched as vesper anvil.\nSet ANVIL_JUNIT to a report file path to emit JUnit XML.\nSet ANVIL_CONTAINER_LOG to save container logs on failures.\nSet ANVIL_TRACE_DIR to preserve new replay capsules from failed suites.\nSet ANVIL_MEMORY_BUDGET_MIB to cap planned harness, scratch, and service memory.\nOn Linux, set ANVIL_TCP_PROBE, ANVIL_WATCHDOG, and ANVIL_NETNS to the corresponding helper executable paths. ANVIL_BWRAP overrides the Bubblewrap path for filesystem isolation.\n";
 const FAILURE: i64 = 1;
 const UNSUPPORTED: i64 = 77;
 const PLAN_FLAG: Str = "--plan";
+const PREWARM_FLAG: Str = "--prewarm";
 const USAGE_ERROR: i64 = 2;
 const EXPECTED_ARG_COUNT_WITH_COMPILER: u64 = 3;
 
@@ -85,11 +86,24 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
             },
         }
     }
-    if same(in first.as_str(), in PLAN_FLAG) {
+    let prewarm = same(in first.as_str(), in PREWARM_FLAG);
+    if prewarm || same(in first.as_str(), in PLAN_FLAG) {
         if arg_count() == EXPECTED_ARG_COUNT_WITH_COMPILER {
             match arg(2) {
                 Option::Some(project) => {
-                    return print_plan(in project.as_str());
+                    if !prewarm {
+                        return print_plan(in project.as_str());
+                    }
+                    let outcome = prewarm_project(in project.as_str());
+                    if outcome == SuiteResult::AllPassed {
+                        return 0;
+                    }
+                    print_error(in message(outcome));
+                    return if outcome == SuiteResult::InvalidManifest {
+                        USAGE_ERROR
+                    } else {
+                        FAILURE
+                    };
                 },
                 Option::None => {},
             }
@@ -158,10 +172,9 @@ fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError
             line.extend(in "\n".as_bytes());
             write_stderr(in line.as_slice());
             match outcome {
-                SuiteResult::InvalidManifest
-                    | SuiteResult::InvalidArtifactBinding
-                    | SuiteResult::InvalidCompiler
-                    | SuiteResult::InvalidMemoryBudget => USAGE_ERROR,
+                SuiteResult::InvalidManifest | SuiteResult::InvalidArtifactBinding
+                | SuiteResult::InvalidCompiler | SuiteResult::InvalidMemoryBudget =>
+                    USAGE_ERROR,
                 SuiteResult::UnsupportedServices => UNSUPPORTED,
                 _ => FAILURE,
             }
