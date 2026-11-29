@@ -215,6 +215,9 @@ fn encode_package_diagnostics_json_stream(
     out
 }
 
+/// `Parse` left one Forge diagnostic's fields in the session text.
+const FORGE_DIAGNOSTIC: i64 = -4;
+
 impl Session {
     pub(super) fn front_step(&mut self, step: Step, _arg: &[u8]) -> Result<i64, String> {
         let o = &self.o;
@@ -224,19 +227,19 @@ impl Session {
                     // A package's load parses it (`package_loaded`).
                     Some(_) => return Err("driver: a package is parsed by its load".into()),
                     None => {
-                        let (source, parsed, map) = vesper::forge_frontend::parse_compiler_input(
-                            &self.original,
-                            o.include_tests,
-                        )
-                        .map_err(|diagnostic| {
-                            crate::diagnostics(
-                                o.input(),
+                        let (source, parsed, map) =
+                            match vesper::forge_frontend::parse_compiler_input(
                                 &self.original,
-                                std::slice::from_ref(&diagnostic),
-                                o.json,
-                            );
-                            format!("{}: {}", diagnostic.code, diagnostic.message)
-                        })?;
+                                o.include_tests,
+                            ) {
+                                Ok(expansion) => expansion,
+                                Err(diagnostic) => {
+                                    let mut text = 1u64.to_le_bytes().to_vec();
+                                    push_diag_fields(&mut text, &diagnostic);
+                                    self.text = text;
+                                    return Ok(FORGE_DIAGNOSTIC);
+                                }
+                            };
                         self.source = source.into_owned();
                         self.source_map = map;
                         parsed

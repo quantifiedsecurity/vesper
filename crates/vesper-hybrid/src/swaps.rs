@@ -14,8 +14,6 @@
 //!   its own gate passes. This is the set the default `vesper` switches to
 //!   (docs/maintenance/rust-exit-plan.md, "The retirement checklist").
 //!   `VESPER_HYBRID_GATED=1` means the same.
-//! - `none`: no swap; the hybrid then runs the Rust compiler behind the
-//!   Vesper driver.
 //!
 //! The per-swap opt-outs (`VESPER_HYBRID_SEQ=0` and the rest) still turn a
 //! swap off inside any set. The Vesper driver and its command layers
@@ -70,7 +68,6 @@ pub(crate) fn all() -> impl Iterator<Item = &'static Swap> {
 pub(crate) enum Set {
     All,
     Gated,
-    None,
 }
 
 impl Set {
@@ -78,7 +75,6 @@ impl Set {
         match self {
             Set::All => "all",
             Set::Gated => "gated",
-            Set::None => "none",
         }
     }
 }
@@ -113,13 +109,10 @@ fn read() -> Result<Set, String> {
             "" => Ok(default_set()),
             "all" => Ok(Set::All),
             "gated" => Ok(Set::Gated),
-            "none" => Ok(Set::None),
-            _ => Err(format!(
-                "VESPER_HYBRID_SWAPS={v} is not one of all, gated, none"
-            )),
+            _ => Err(format!("VESPER_HYBRID_SWAPS={v} is not one of all, gated")),
         },
         Err(std::env::VarError::NotUnicode(_)) => {
-            Err("VESPER_HYBRID_SWAPS is not one of all, gated, none".into())
+            Err("VESPER_HYBRID_SWAPS is not one of all, gated".into())
         }
         Err(std::env::VarError::NotPresent) => {
             if std::env::var_os("VESPER_HYBRID_GATED").is_some_and(|v| v == "1") {
@@ -154,7 +147,6 @@ pub(crate) fn on(name: &str) -> bool {
     match set() {
         Set::All => true,
         Set::Gated => matches!(swap.gate, Gate::Pass { .. }),
-        Set::None => false,
     }
 }
 

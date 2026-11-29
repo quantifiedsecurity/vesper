@@ -135,6 +135,10 @@ const PROGRAMS: &[(&str, &str)] = &[
         "sugar_syntax.ves",
         "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nfn main( -> i64 {\n    1 .+ 42\n}\n",
     ),
+    (
+        "forge_expansion_failure.ves",
+        "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nmacro bad()->expr{quote{missing()}}\nfn main() -> i64 { 1 .+ bad!() }\n",
+    ),
     ("semantic.ves", "fn main() -> i64 {\n    nope\n}\n"),
     (
         "sugar.ves",
@@ -417,13 +421,12 @@ fn emit_cst_runs_in_the_vesper_driver() {
         passes(&["check", expands.to_str().unwrap()]),
         passes(&["check", plain.to_str().unwrap()])
     );
-    // With no swaps too: the driver's parse and report are the driver's,
-    // not the parse swap's.
+    // The shipped compiler's gated set follows the same pass sequence.
     assert_eq!(
-        passes_with(&["emit", "--emit", "cst", "examples/counter.ves"], "none"),
+        passes_with(&["emit", "--emit", "cst", "examples/counter.ves"], "gated"),
         1
     );
-    assert_eq!(passes_with(&["check", bad], "none"), 1);
+    assert_eq!(passes_with(&["check", bad], "gated"), 1);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

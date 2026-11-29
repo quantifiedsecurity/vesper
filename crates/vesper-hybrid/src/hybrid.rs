@@ -20,10 +20,10 @@
 //! which swaps were on.
 //!
 //! Set `VESPER_HYBRID_SWAPS=gated` to install only the swaps whose flip gate
-//! passed, or `none` for none (`swaps`).
+//! passed (`swaps`).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-// Which swaps `install` installs: all, the flip-gated ones, or none
+// Which swaps `install` installs: all or the flip-gated ones
 // (`VESPER_HYBRID_SWAPS`, SH6 lane 2, #1397).
 #[path = "swaps.rs"]
 mod swaps;
