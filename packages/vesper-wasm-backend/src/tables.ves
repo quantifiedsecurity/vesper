@@ -14,14 +14,14 @@ use self::host::{
 };
 use self::err::{WErr, werr, werr_syms};
 use self::enc::{
-    Code, OP_ELSE, OP_END, OP_I32_AND, OP_I32_EQ, OP_I32_OR, OP_I32_WRAP_I64, OP_I64_ADD,
-    OP_I64_AND, OP_I64_EXTEND_I32_U, OP_I64_GE_U, OP_I64_GT_U, OP_I64_LE_U, OP_I64_LT_U, OP_I64_NE,
-    OP_I64_OR, OP_I64_SHL, OP_I64_SHR_U, OP_I64_SUB, OP_IF, OP_LOOP, OP_RETURN, OP_SELECT,
-    OP_UNREACHABLE, code_new
+    Code, OP_ELSE, OP_END, OP_I32_AND, OP_I32_EQ, OP_I32_OR, OP_I64_ADD, OP_I64_AND,
+    OP_I64_EXTEND_I32_U, OP_I64_GE_U, OP_I64_GT_U, OP_I64_LE_U, OP_I64_LT_U, OP_I64_NE, OP_I64_OR,
+    OP_I64_SHL, OP_I64_SHR_U, OP_I64_SUB, OP_IF, OP_LOOP, OP_RETURN, OP_SELECT, OP_I64_EQ,
+    OP_UNREACHABLE, code_for
 };
 use self::ir::{FnInfo, empty_facts, ir_new};
 use self::lower::{L, lowerer_new, set64};
-use self::module::{Builder};
+use self::module::{Builder, wide_heap};
 use self::plan::{Cx, Inst, SH_ENUM, SH_SCALAR, SH_STR, SH_STRUCT, SH_TUPLE, Syms, empty_plan};
 
 // Consts do not cross modules: src/err.ves, src/lower.ves.
@@ -529,11 +529,11 @@ impl L {
             self.cur_fn.code.op(OP_SELECT);
             self.cur_fn.code.set(copy_size);
             self.cur_fn.code.get(self.cur_fn.heap_mark);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.get(ret_val);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.get(copy_size);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.memory_copy();
             self.cur_fn.code.get(self.cur_fn.heap_mark);
             self.cur_fn.code.get(copy_size);
@@ -548,8 +548,10 @@ impl L {
     }
 }
 
-pub fn alloc_code(heap: u32) -> Code {
-    let mut code = code_new();
+// `memory.size` and `memory.grow` take and give i64 page counts on a wide
+// heap and i32 ones otherwise.
+pub fn alloc_code(heap: u32, wide: bool) -> Code {
+    let mut code = code_for(wide);
     code.global_get(heap);
     code.tee(1);
     code.get(0);
@@ -560,14 +562,14 @@ pub fn alloc_code(heap: u32) -> Code {
     code.op(OP_I64_ADD);
     code.tee(2);
     code.memory_size();
-    code.op(OP_I64_EXTEND_I32_U);
+    pages_to_i64(inout code);
     code.i64_const(16);
     code.op(OP_I64_SHL);
     code.op(OP_I64_GT_U);
     code.open(OP_IF);
     code.get(2);
     code.memory_size();
-    code.op(OP_I64_EXTEND_I32_U);
+    pages_to_i64(inout code);
     code.i64_const(16);
     code.op(OP_I64_SHL);
     code.op(OP_I64_SUB);
@@ -575,10 +577,15 @@ pub fn alloc_code(heap: u32) -> Code {
     code.op(OP_I64_ADD);
     code.i64_const(16);
     code.op(OP_I64_SHR_U);
-    code.op(OP_I32_WRAP_I64);
+    code.addr();
     code.memory_grow();
-    code.i32_const(-1);
-    code.op(OP_I32_EQ);
+    if wide {
+        code.i64_const(-1);
+        code.op(OP_I64_EQ);
+    } else {
+        code.i32_const(-1);
+        code.op(OP_I32_EQ);
+    }
     code.open(OP_IF);
     code.op(OP_UNREACHABLE);
     code.op(OP_END);
@@ -588,6 +595,13 @@ pub fn alloc_code(heap: u32) -> Code {
     code.get(1);
     code.op(OP_END);
     code
+}
+
+// Widens `memory.size`'s page count to i64 on a 32-bit heap.
+fn pages_to_i64(inout code: Code) {
+    if !code.is_wide() {
+        code.op(OP_I64_EXTEND_I32_U);
+    }
 }
 
 pub fn sym_contains(in names: Names, sym: u32, in sub: Slice[u8]) -> bool {
@@ -636,6 +650,11 @@ pub fn sym_ends_with(in names: Names, sym: u32, in suffix: Slice[u8]) -> bool {
 }
 
 impl L {
+    // Whether the heap is a 64-bit memory (`module::wide_heap`).
+    pub fn heap_wide(in self) -> bool {
+        wide_heap(self.ctx.facts.max_pages)
+    }
+
     pub fn pre_reserve_define_all(inout self) -> ChunkSeq[u64] {
         let m_types = wrapping_add(self.builder.types.len(), 2048);
         let m_vals = wrapping_add(self.builder.vals.len(), 16384);
@@ -825,11 +844,11 @@ impl L {
             self.cur_fn.code.get(dst);
             self.cur_fn.code.get(off);
             self.cur_fn.code.op(OP_I64_ADD);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.get(arr);
             self.cur_fn.code.get(off);
             self.cur_fn.code.op(OP_I64_ADD);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.load(0);
             self.cur_fn.code.store(0);
             self.cur_fn.code.get(off);
@@ -860,7 +879,7 @@ impl L {
             self.cur_fn.code.i64_const(3);
             self.cur_fn.code.op(OP_I64_SHL);
             self.cur_fn.code.op(OP_I64_ADD);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.load(0);
             self.cur_fn.code.set(old);
             let elem_ty = self.ctx.types.arg(arr_ty, 0);
@@ -872,7 +891,7 @@ impl L {
         self.cur_fn.code.i64_const(3);
         self.cur_fn.code.op(OP_I64_SHL);
         self.cur_fn.code.op(OP_I64_ADD);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.get(new_val);
         self.cur_fn.code.store(0);
         self.write_place(root, in segs, dst);
