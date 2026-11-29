@@ -33,6 +33,11 @@ use self::util::{
     integer_radix, hex_value, text_escape
 };
 use self::tree::{Event, NodeKind};
+use self::aliases::{
+    ALIAS_DEFINITION, ALIAS_EFFECT, ALIAS_USE, ALIAS_HANDLE, ALIAS_NO_SYM, ALIAS_END_WORD,
+    alias_record, alias_next_id, alias_define, alias_patch, alias_uses_span, check_aliases,
+    has_aliases
+};
 use self::diag::{diags_new, diag_push_limit, limit_message};
 use self::lex::{
     multiline_layout, multiline_line, triple_quote_at, trivia_kind, max_diagnostics, token_end,
@@ -1250,12 +1255,18 @@ fn declaration(inout p: P) -> bool {
         if public {
             err(inout p, in "effect-row aliases are local to their module");
         }
+        // The definition owns the uses its row records.
+        p.alias_owner = alias_next_id(in p);
+        let at = alias_record(inout p, ALIAS_DEFINITION, false, 0, p.item_start, 0);
         bump(inout p);
         bump(inout p);
-        upper(inout p);
+        let name = upper(inout p);
         expect(inout p, k_eq());
         effect_row(inout p);
         expect(inout p, k_semi());
+        p.alias_owner = 0;
+        let end = last_end(in p);
+        alias_define(inout p, at, widen_u64(tsym(in p, name)), end);
         return false;
     }
     if at_word(in p, 0, w_trait()) {
@@ -1362,7 +1373,8 @@ fn declaration(inout p: P) -> bool {
         true
     } else if k == k_effect() {
         bump(inout p);
-        upper(inout p);
+        let name = upper(inout p);
+        alias_record(inout p, ALIAS_EFFECT, false, widen_u64(tsym(in p, name)), 0, 0);
         let mark = p.binds.len();
         generics(inout p);
         p.binds.truncate(mark);
@@ -1530,6 +1542,7 @@ fn params(inout p: P, end: u8) {
             return;
         }
         let start = cur_start(in p);
+        let uses = p.aliases.len();
         pass_in(inout p, true);
         let name = lower(inout p);
         let sym = tsym(in p, name);
@@ -1541,6 +1554,8 @@ fn params(inout p: P, end: u8) {
         if eat(inout p, k_colon()) {
             ty(inout p);
         }
+        // A parameter's alias errors point at the parameter.
+        alias_uses_span(inout p, uses, start, last_end(in p));
         if p.notes && end == k_r_paren() {
             p.param_notes.push(start);
             p.param_notes.push(last_end(in p));
@@ -1745,6 +1760,7 @@ fn ty_inner(inout p: P) -> u8 {
     } else if brackets == BracketType::ArrayBracket {
         // A fixed-size array `[T; N]`: the homogeneous `N`-tuple.
         bump(inout p);
+        let uses = p.aliases.len();
         ty(inout p);
         let element = p.leaves;
         expect(inout p, k_semi());
@@ -1753,6 +1769,10 @@ fn ty_inner(inout p: P) -> u8 {
         if wrapping_mul(element, n) > max_array_length() {
             err(inout p, in "a nested array type holds more than 65536 elements in all");
             n = 0;
+        }
+        // `[T; 0]` is the empty tuple: `T`'s alias uses are gone.
+        if n == 0 {
+            p.aliases.truncate(uses);
         }
         leaves = max64(wrapping_mul(element, n), 1);
         t_tuple()
@@ -2137,6 +2157,7 @@ fn effects(inout p: P) {
 }
 
 fn effect_row(inout p: P) {
+    let mut tail = false;
     expect(inout p, k_l_bracket());
     loop {
         if at(in p, k_r_bracket()) || at(in p, k_eof()) {
@@ -2144,29 +2165,39 @@ fn effect_row(inout p: P) {
         }
         if eat(inout p, k_pipe()) {
             lower(inout p);
+            tail = true;
             break;
         }
         let root = at_path_root(in p);
         if at(in p, k_lower()) && nth(in p, 1) != k_colon() && !root {
             lower(inout p);
+            tail = true;
             break;
         }
+        let mut labeled = false;
         if at(in p, k_lower()) && !root {
             lower(inout p);
             expect(inout p, k_colon());
+            labeled = true;
         }
         // `eff [self::m::E]`: a qualified effect name.
+        let mut name = ALIAS_NO_SYM;
         if at_path_root(in p) {
             qualified_path(inout p);
         } else {
-            upper(inout p);
+            let token = upper(inout p);
+            name = widen_u64(tsym(in p, token));
         }
+        // `A[]` has no type arguments.
+        let flag = labeled || at(in p, k_l_bracket()) && nth(in p, 1) != k_r_bracket();
+        alias_record(inout p, ALIAS_USE, flag, name, 0, 0);
         type_args(inout p);
         if !eat(inout p, k_comma()) && !at(in p, k_pipe()) {
             break;
         }
     }
     expect(inout p, k_r_bracket());
+    p.row_tail = tail;
 }
 
 // ---------------------------------------------------------------- blocks
@@ -2683,11 +2714,14 @@ fn handle_expr(inout p: P) -> Ex {
         lower(inout p);
         expect(inout p, k_colon());
     }
+    let mut name = ALIAS_NO_SYM;
     if at_path_root(in p) {
         qualified_path(inout p);
     } else {
-        upper(inout p);
+        let token = upper(inout p);
+        name = widen_u64(tsym(in p, token));
     }
+    let handler = alias_record(inout p, ALIAS_HANDLE, false, name, start, 0);
     type_args(inout p);
     let mut h: u32 = 0;
     if eat(inout p, k_state()) {
@@ -2735,6 +2769,7 @@ fn handle_expr(inout p: P) -> Ex {
         eat(inout p, k_comma());
     }
     expect(inout p, k_r_brace());
+    alias_patch(inout p, handler, ALIAS_END_WORD, last_end(in p));
     ex(x_handle(), start, last_end(in p), h)
 }
 
@@ -3554,7 +3589,18 @@ fn parse_core_tokens(
     }
     trivia(inout p);
     finish_node(inout p);
+    if !p.halted && has_aliases(in p) {
+        report_alias_error(inout p);
+    }
     p
+}
+
+// The first effect-row alias error (`effect_aliases::expand`).
+fn report_alias_error(inout p: P) {
+    let c = check_aliases(in p);
+    if c.failed && diag_open(inout p, c.start, c.end) {
+        p.d.text.extend(in c.text.as_slice());
+    }
 }
 
 // `Parser::at_test_block`: `test { ... }`.
@@ -3626,7 +3672,10 @@ fn parse_tokens_new(
         group_end: ChunkSeq::new[u32](),
         notes: false,
         param_notes: ChunkSeq::new[u64](),
-        bounds: 0
+        bounds: 0,
+        aliases: ChunkSeq::new[u64](),
+        alias_owner: 0,
+        row_tail: false
     };
     p.src.extend(in source);
     p.rows.resize(nsyms, 0);
@@ -4824,9 +4873,12 @@ fn parse_profile_tokens(
 // `Parser::push_item`.
 fn push_item(inout p: P) {
     let before = p.pos;
+    let uses = p.aliases.len();
+    let start = cur_start(in p);
     start_node(inout p, NodeKind::Item);
     declaration(inout p);
     finish_node(inout p);
+    alias_uses_span(inout p, uses, start, last_end(in p));
     if p.pos == before {
         err(inout p, in "expected a declaration");
         bump(inout p);
