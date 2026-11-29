@@ -218,6 +218,10 @@ const SEQ_EXTEND: u64 = 39;
 // `SeqOp::BoundsGuard` (#2653), and where its form's terms start among
 // its operands (after `lo`, `hi` and the sequence).
 const SEQ_BOUNDS_GUARD: u64 = 51;
+// A `ChunkSeq`'s `pop`, its `Option` as `SEQ_LAST`'s words (#2653).
+const SEQ_POP: u64 = 52;
+// `SEQ_PUSH`'s kind of a struct or enum element, copied word by word.
+const PUSH_KIND_PRODUCT: u64 = 1000;
 const GUARD_TERMS_AT: u64 = 3;
 // What `seq_reserve_then` stores once the room is there (`Tail::form`).
 const TAIL_PUSH: u64 = 0;
@@ -2861,7 +2865,11 @@ impl Body {
         if form == SEQ_FIND {
             return self.seq_find(inout b, inout m, inout w, x, y, z, dest);
         }
-        if form == SEQ_LAST || form == SEQ_TRY_GET_WORDS || form == SEQ_CHUNK_TRY_GET_WORDS {
+        if form == SEQ_LAST
+            || form == SEQ_POP
+            || form == SEQ_TRY_GET_WORDS
+            || form == SEQ_CHUNK_TRY_GET_WORDS
+        {
             return self.seq_last(inout b, inout w, x, y, form, hoisted);
         }
         if form == SEQ_AS_SLICE {
@@ -3556,7 +3564,11 @@ impl Body {
     ) eff [Ffi[Cranelift]] {
         let zero = ins_iconst(inout b, ty_i64(), 0);
         let addr = self.seq_elem_addr(inout b, h, zero, len, stride);
-        self.store_elem(inout b, addr, v, stride, kind);
+        if kind == PUSH_KIND_PRODUCT {
+            self.copy_words(inout b, v, addr, stride);
+        } else {
+            self.store_elem(inout b, addr, v, stride, kind);
+        }
         ins_store(inout b, PLAIN, next, h, HEADER_LEN);
     }
 
@@ -3641,12 +3653,16 @@ impl Body {
         let stride = w.next();
         let none_tag = w.next();
         let some_tag = w.next();
-        let (handle, start, len) = if form == SEQ_CHUNK_TRY_GET_WORDS {
+        // `pop`: only the length before the branch (`seq_word`); its
+        // zero start is made in the `Some` block.
+        let (handle, start, len) = if form == SEQ_POP {
+            (x, x, self.seq_word(inout b, x, HEADER_LEN))
+        } else if form == SEQ_CHUNK_TRY_GET_WORDS {
             self.chunk_view(inout b, x)
         } else {
             self.seq_view(inout b, x)
         };
-        let present = if form == SEQ_LAST {
+        let present = if form == SEQ_LAST || form == SEQ_POP {
             ins_icmp_imm(inout b, cc_ne(), len, 0)
         } else if hoisted {
             ins_iconst(inout b, ty_i8(), 1)
@@ -3667,10 +3683,15 @@ impl Body {
         none_args.push(zero.id);
         ins_jump(inout b, done, in none_args.as_slice());
         switch_to_block(inout b, some);
-        let at = if form == SEQ_LAST {
+        let at = if form == SEQ_LAST || form == SEQ_POP {
             ins_iadd_imm(inout b, len, -1)
         } else {
             y
+        };
+        let start = if form == SEQ_POP {
+            ins_iconst(inout b, ty_i64(), 0)
+        } else {
+            start
         };
         let addr = self.seq_elem_addr(inout b, handle, start, at, stride);
         let value = if stride == STRIDE_BYTE {
@@ -3682,6 +3703,10 @@ impl Body {
         } else {
             ins_load(inout b, ty_i64(), PLAIN, addr, 0)
         };
+        if form == SEQ_POP {
+            // `seq_set_word(h, LEN, last)` after the element's load.
+            ins_store(inout b, PLAIN, at, handle, HEADER_LEN);
+        }
         let some_value = ins_iconst(inout b, ty_i64(), wrapping_i64(some_tag));
         let mut some_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         some_args.push(some_value.id);

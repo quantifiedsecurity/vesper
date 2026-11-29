@@ -277,6 +277,13 @@ const SEQ_FIND: u64 = 47;
 // 0 when it was not.
 const SEQ_CLEAR: u64 = 48;
 const CLEAR_LABEL: Str = "Clear";
+// A `ChunkSeq`'s `pop` (#2653) with its `Option` kept as tag and payload
+// words, as `SEQ_LAST`'s is.
+const SEQ_POP: u64 = 52;
+// `SEQ_PUSH`'s element kind for a struct or enum element: its words
+// copied from the pushed value's storage (above any `body_kind`).
+const PUSH_KIND_PRODUCT: u64 = 1000;
+const POP_LABEL: Str = "Pop";
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (`byte_scan_op`, #2653): the form, whether the receiver and the source
 // are `ChunkSeq`s, whether folding case, whether `cmp`.
@@ -4057,6 +4064,9 @@ impl Gen {
         if slice && n == 1 && label == ops_s.seq_last {
             return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_LAST, inout extra);
         }
+        if chunk && n == 1 && self.ctx.names.spells(label, in POP_LABEL.as_bytes()) {
+            return self.body_seq_option(in h, i, dest, kept, receiver, SEQ_POP, inout extra);
+        }
         if (slice || chunk) && n == 2 && label == ops_s.seq_try_get && kept != 0 {
             let form = add(
                 unchecked,
@@ -4148,19 +4158,31 @@ impl Gen {
             );
         }
         if chunk && n == 2 && label == ops_s.seq_push {
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, lane) = self.body_elem(receiver);
             let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut l = self.body_receiver_local(in h, i);
             if l == NONE64 {
                 l = self.body_receiver_field(in h, i, inout steps);
             }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let mut stride = word_stride;
+            let mut kind = self.body_kind(elem);
+            if stride == 0 {
+                // A struct or enum element with nothing to drop, copied a
+                // word at a time (`seq_store_elem`'s `copy_bytes`,
+                // connection's `plan.push(Action::Abandon { .. })`).
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+                kind = PUSH_KIND_PRODUCT;
+            }
             if stride == 0 || l == NONE64 {
                 return false;
             }
-            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             extra.push(SEQ_PUSH);
             extra.push(stride);
-            extra.push(self.body_kind(elem));
+            extra.push(kind);
             extra.push(l);
             extra.push(steps.len());
             extra.extend(in steps.as_slice());
@@ -4169,11 +4191,18 @@ impl Gen {
         if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
             let (stride, _) = self.body_elem(receiver);
             if stride == 0 {
-                return false;
+                // A struct or enum element with nothing to drop: the
+                // walk's `seq_drop_range` emits nothing (serde's
+                // `doc.tokens.clear()`).
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
             }
             extra.push(SEQ_CLEAR);
             return true;
         }
+
         if chunk && n == 3 && label == ops_s.seq_resize {
             let (stride, lane) = self.body_elem(receiver);
             let l = self.body_receiver_local(in h, i);

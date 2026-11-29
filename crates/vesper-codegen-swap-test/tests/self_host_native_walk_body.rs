@@ -6438,6 +6438,121 @@ fn vesper_guarded_loops_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_GUARDED_LOOPS_EMITTED: u64 = 14;
 
+/// `pop` on a `ChunkSeq` whose `Option` is matched at once (forge's
+/// delimiter stack, #2653); `clear` of a `ChunkSeq` of copy structs, of a
+/// field (serde's `doc.tokens.clear()`) and of a local; and `push` of copy
+/// struct and enum elements (connection's `plan.push(Action::Abandon {
+/// .. })`).
+const POP_CLEAR: &str = "
+copy struct Tok {
+    start: u64,
+    end: u64,
+}
+
+struct Doc {
+    tokens: ChunkSeq[Tok],
+    work: u64,
+}
+
+fn unwind(inout stack: ChunkSeq[u64], n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    for _ in 0..n {
+        let top = match stack.pop() {
+            Option::Some(x) => x,
+            Option::None => 7,
+        };
+        acc = wrapping_add(wrapping_mul(acc, 3), top);
+    }
+    acc
+}
+
+fn reset(inout doc: Doc) -> u64 {
+    let before = doc.tokens.len();
+    doc.tokens.clear();
+    wrapping_add(before, doc.tokens.len())
+}
+
+fn reset_local(n: u64) -> u64 {
+    let mut toks: ChunkSeq[Tok] = ChunkSeq::new[Tok]();
+    for i in 0..n {
+        toks.push(Tok { start: i, end: wrapping_add(i, 1) });
+    }
+    toks.clear();
+    toks.len()
+}
+
+copy enum Action {
+    Abandon {
+        sequence: u64
+    },
+    Discard {
+        sequence: u64,
+        id: bool
+    },
+}
+
+fn plan_close(inout plan: ChunkSeq[Action], n: u64) {
+    for i in 0..n {
+        if i % 2 == 0 {
+            plan.push(Action::Abandon { sequence: i });
+        } else {
+            plan.push(Action::Discard { sequence: i, id: true });
+        }
+    }
+}
+
+fn main() -> i64 {
+    let mut plan: ChunkSeq[Action] = ChunkSeq::new[Action]();
+    plan_close(inout plan, 11);
+    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..9 {
+        stack.push(wrapping_mul(i, 5));
+    }
+    let a = unwind(inout stack, 12);
+    let mut doc = Doc { tokens: ChunkSeq::new[Tok](), work: 0 };
+    doc.tokens.push(Tok { start: 1, end: 2 });
+    let r = reset(inout doc);
+    wrapping_i64(a ^ r ^ reset_local(5) ^ stack.len() ^ plan.len())
+}
+";
+
+#[test]
+fn vesper_pop_clear_match() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(POP_CLEAR);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("pop_clear", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "pop_clear (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_POP_CLEAR_EMITTED / 2
+            } else {
+                MIN_POP_CLEAR_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} pop/clear functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `POP_CLEAR`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_POP_CLEAR_EMITTED: u64 = 12;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
