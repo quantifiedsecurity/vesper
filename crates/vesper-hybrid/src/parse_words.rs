@@ -796,7 +796,9 @@ impl<'a> Ast<'a> {
             type_aliases: self
                 .type_aliases
                 .rows
-                .chunks_exact(TYPE_ALIAS_WORDS)
+                .as_chunks::<TYPE_ALIAS_WORDS>()
+                .0
+                .iter()
                 .map(|r| TypeAlias {
                     name: self.name(r[ALIAS_NAME]),
                     params: self

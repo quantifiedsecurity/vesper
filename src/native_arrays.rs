@@ -210,16 +210,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         let bytes =
             crate::arrays::constant_bytes(self.world, f)?.ok_or("non-constant native table")?;
         let size = bytes.len() as u32;
-        let id = self
-            .m
-            .declare_anonymous_data(false, false)
-            .map_err(|e| e.to_string())?;
-        let mut data = cranelift_module::DataDescription::new();
-        data.define(bytes.into_boxed_slice());
         /// The alignment of a native constant table's bytes.
         const TABLE_ALIGNMENT: u64 = 8;
-        data.set_align(TABLE_ALIGNMENT);
-        self.m.define_data(id, &data).map_err(|e| e.to_string())?;
+        let id = crate::codegen_swap::intern_readonly_data(self.m, &bytes, TABLE_ALIGNMENT)?;
         let global = self.m.declare_data_in_func(id, self.b.func);
         let pointer = self.m.target_config().pointer_type();
         let table = self.b.ins().symbol_value(pointer, global);

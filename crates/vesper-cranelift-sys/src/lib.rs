@@ -60,9 +60,9 @@ pub use extras::{
     vcl_module_last_frame_size, vcl_module_last_relocs, vcl_sig_param_ext, vcl_sig_return_ext,
 };
 pub use lend::{
-    Crossing, lend, lend_as, lend_module, lend_module_as, vcl_call_arg, vcl_call_arg_count,
-    vcl_call_args, vcl_call_builder, vcl_call_module, vcl_call_op, vcl_call_result,
-    vcl_call_return_builder, vcl_call_return_module,
+    Crossing, lend, lend_as, lend_module, lend_module_as, lend_with_readonly_data, vcl_call_arg,
+    vcl_call_arg_count, vcl_call_args, vcl_call_builder, vcl_call_module, vcl_call_op,
+    vcl_call_result, vcl_call_return_builder, vcl_call_return_module,
 };
 pub use seam::{
     vcl_apply_edits, vcl_builder_finalize, vcl_cold_helper_func, vcl_define_with_cold_helpers,
@@ -83,8 +83,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -142,6 +142,8 @@ pub struct Module {
     sigs: Vec<Signature>,
     funcs: Vec<FuncId>,
     datas: Vec<DataId>,
+    readonly_data: ReadOnlyData,
+    lent_readonly_data: Option<NonNull<RefCell<ReadOnlyData>>>,
     /// Made on first use, so a lent module costs no allocation.
     ctx: Option<Context>,
     error: Option<String>,
@@ -170,6 +172,9 @@ pub struct Module {
     last_frame_size: u64,
     last_clif: String,
 }
+
+/// Pool of data declarations for immutable payloads and their alignments.
+pub type ReadOnlyData = HashMap<u64, HashMap<Box<[u8]>, DataId>>;
 
 /// What kind of module a handle is (`vcl_module_kind`): Cranelift's
 /// modules only differ in how they link, which a lowering must know to
@@ -254,6 +259,8 @@ impl Module {
             sigs: Vec::new(),
             funcs: Vec::new(),
             datas: Vec::new(),
+            readonly_data: ReadOnlyData::new(),
+            lent_readonly_data: None,
             ctx: None,
             error: None,
             keep_clif: false,
@@ -1239,6 +1246,53 @@ pub unsafe extern "C" fn vcl_define_data(m: *mut Module, data: u32, d: *mut Data
             .define_data(id, &d.d)
             .map_err(|e| e.to_string())?;
         Ok(0)
+    })
+}
+
+/// Return the data index for immutable, relocation-free bytes at `align`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_intern_readonly_data(
+    m: *mut Module,
+    bytes: *const u8,
+    len: usize,
+    align: u64,
+) -> u32 {
+    with_module(m, INVALID, |m| {
+        if !align.is_power_of_two() {
+            return Err("read-only data alignment must be a power of two".into());
+        }
+        // SAFETY: the `.vsys` CSlice contract.
+        let bytes = unsafe { slice(bytes, len) };
+        let lookup = |pool: &ReadOnlyData| pool.get(&align)?.get(bytes).copied();
+        // SAFETY: a lent pool lives for the whole call to `lend_parts`.
+        let lent = m.lent_readonly_data.map(|pool| unsafe { pool.as_ref() });
+        let existing = match lent {
+            Some(pool) => lookup(&pool.borrow()),
+            None => lookup(&m.readonly_data),
+        };
+        if let Some(id) = existing {
+            return Ok(data_index(m, id));
+        }
+        let backend = m.get_mut();
+        let id = backend
+            .declare_anonymous_data(false, false)
+            .map_err(|error| error.to_string())?;
+        let bytes: Box<[u8]> = bytes.into();
+        let mut description = DataDescription::new();
+        description.define(bytes.clone());
+        description.set_align(align);
+        backend
+            .define_data(id, &description)
+            .map_err(|error| error.to_string())?;
+        match lent {
+            Some(pool) => pool
+                .borrow_mut()
+                .entry(align)
+                .or_default()
+                .insert(bytes, id),
+            None => m.readonly_data.entry(align).or_default().insert(bytes, id),
+        };
+        Ok(data_index(m, id))
     })
 }
 
@@ -3513,6 +3567,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_module_last_call_sites,
         vcl_module_last_frame_size,
         vcl_declare_anonymous_data,
+        vcl_intern_readonly_data,
         vcl_call_memset,
         vcl_call_memmove,
         vcl_isa_triple_arch,

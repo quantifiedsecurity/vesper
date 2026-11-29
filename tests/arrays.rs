@@ -232,6 +232,35 @@ fn main() -> u64 {
 }
 
 #[test]
+fn native_constant_tables_share_storage_and_keep_mutable_copies() {
+    use object::{Object, ObjectSection};
+
+    let source = "
+const FIRST: [u64; 3] = [4321, 5678, 9012];
+const SECOND: [u64; 3] = [4321, 5678, 9012];
+fn updated() -> u64 {
+    let mut table = FIRST;
+    table[0] = 20;
+    table[0]
+}
+fn main() -> u64 { wrapping_add(updated(), wrapping_sub(SECOND[0], 4299)) }
+";
+    differential("constant_table_copies", source, 42);
+    let checked = accepted(source);
+    let (bytes, _) =
+        native::object_for_target(&checked.world, "main", Some("x86_64-unknown-linux-gnu"))
+            .unwrap();
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    let section = object.section_by_name(".rodata").unwrap();
+    let payload: Vec<_> = [4321u64, 5678, 9012]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    assert_eq!(section.data().unwrap(), payload);
+    assert_eq!(section.align(), u64::BITS as u64 / u8::BITS as u64);
+}
+
+#[test]
 fn struct_elements_nested_arrays_and_returned_arrays() {
     differential(
         "nested",

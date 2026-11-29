@@ -202,10 +202,11 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
     args.extend_from_slice(lent.args);
     args.extend(words);
     let hook = &vesper().hook;
-    let (answer, crossing) = vesper_cranelift_sys::lend_as(
+    let (answer, crossing) = vesper_cranelift_sys::lend_with_readonly_data(
         kind(lent),
         lent.builder,
         &mut *lent.module,
+        lent.readonly_data,
         codegen_swap::body::FUNCTION,
         &args,
         |call| {

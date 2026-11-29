@@ -1800,6 +1800,7 @@ fn define_instances_observed_with_trace<M: Module>(
     abi: &NativeAbi,
     frames: Option<&BTreeMap<String, FramePlan>>,
 ) -> Result<String, String> {
+    let _readonly_data = crate::codegen_swap::readonly_data_scope();
     let _module_kind = crate::codegen_swap::module_kind_scope(
         std::any::type_name::<M>().ends_with("JITModule"),
         abi.optimize,

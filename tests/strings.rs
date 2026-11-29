@@ -56,14 +56,16 @@ fn accepted(source: &str) -> check::Checked {
 fn native_string_literal_payloads_are_packed() {
     use object::{Object, ObjectSection};
 
-    let checked = accepted(r#"fn main() -> i64 { if "petal" == "silk" { 1 } else { 0 } }"#);
+    let checked = accepted(
+        r#"fn first() -> i64 { if "petal" == "silk" { 1 } else { 0 } }
+           fn main() -> i64 { if "petal" == "linen" { 2 } else { first() } }"#,
+    );
     let (bytes, _) =
         native::object_for_target(&checked.world, "main", Some("x86_64-unknown-linux-gnu"))
             .unwrap();
     let object = object::File::parse(bytes.as_slice()).unwrap();
     let rodata = object.section_by_name(".rodata").unwrap().data().unwrap();
-    let packed = b"petalsilk";
-    assert!(rodata.windows(packed.len()).any(|bytes| bytes == packed));
+    assert_eq!(rodata, b"petalsilklinen");
 }
 
 fn links_executables() -> bool {
