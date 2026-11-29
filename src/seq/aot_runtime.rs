@@ -54,6 +54,7 @@ const MESSAGES: [&str; 3] = [
 /// The local data word holding the number of live sequence allocations
 /// (headers plus separate element buffers).
 pub(crate) const LIVE_COUNTER: &str = "vesper_seq_live";
+const LIVE_COUNTER_BYTES: usize = size_of::<u64>();
 
 /// The local data symbol of the shared empty header `{0, 0, null}`.
 pub(crate) const EMPTY_HEADER: &str = "vesper_seq_empty";
@@ -66,7 +67,18 @@ struct Imports {
     malloc: FuncId,
     realloc: FuncId,
     fault: FuncId,
-    live: cranelift_module::DataId,
+    live: Option<cranelift_module::DataId>,
+}
+
+pub(crate) fn enable_live_counter<M: Module>(m: &mut M) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let live = m
+        .declare_data(LIVE_COUNTER, Linkage::Local, true, false)
+        .map_err(e)?;
+    let mut zero_word = DataDescription::new();
+    zero_word.define_zeroinit(LIVE_COUNTER_BYTES);
+    zero_word.set_align(LIVE_COUNTER_BYTES as u64);
+    m.define_data(live, &zero_word).map_err(e)
 }
 
 pub fn define<M: Module>(m: &mut M) -> Result<(), String> {
@@ -95,13 +107,10 @@ pub fn define<M: Module>(m: &mut M) -> Result<(), String> {
         let s = sig(m, params, true);
         m.declare_function(name, Linkage::Local, &s).map_err(e)
     };
-    let live = m
-        .declare_data(LIVE_COUNTER, Linkage::Local, true, false)
-        .map_err(e)?;
-    let mut zero_word = DataDescription::new();
-    zero_word.define_zeroinit(8);
-    zero_word.set_align(8);
-    m.define_data(live, &zero_word).map_err(e)?;
+    let live = match m.get_name(LIVE_COUNTER) {
+        Some(cranelift_module::FuncOrDataId::Data(id)) => Some(id),
+        _ => None,
+    };
     let empty = m
         .declare_data(EMPTY_HEADER, Linkage::Local, false, false)
         .map_err(e)?;
@@ -405,12 +414,9 @@ fn separate_buffer(
 
 /// Add `delta` to the live-allocation counter.
 fn count<M: Module>(b: &mut FunctionBuilder, m: &mut M, im: &Imports, delta: i64) {
+    let Some(live) = im.live else { return };
     let delta = b.ins().iconst(types::I64, delta);
-    count_value(b, m, im, delta);
-}
-
-fn count_value<M: Module>(b: &mut FunctionBuilder, m: &mut M, im: &Imports, delta: ir::Value) {
-    let data = m.declare_data_in_func(im.live, b.func);
+    let data = m.declare_data_in_func(live, b.func);
     let address = b.ins().symbol_value(types::I64, data);
     b.ins().atomic_rmw(
         types::I64,

@@ -14,8 +14,9 @@
 //         words of tests/self_host_codegen_export/words.rs, as a string.
 use @vesper/cranelift::{
     FuncId, SigId, Ty, Value, append_block_params_for_function_params, block_param, builder_new,
-    call_conv_default, create_block, declare_function, define_function, import_function, ins_call,
-    ins_iconst, ins_load, ins_return1, ins_store, inst_result, linkage_export, mem_trusted,
+    call_conv_default, create_block, data_align, data_new, data_zeroinit, declare_data,
+    declare_function, define_data, define_function, import_function, ins_call, ins_iconst, ins_load,
+    ins_return1, ins_store, inst_result, linkage_export, linkage_local, mem_trusted,
     module_error_len, module_error_text, module_get_data, module_get_function, module_pointer_type,
     seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_i128, ty_i64
 };
@@ -37,6 +38,56 @@ const BOX_ALLOC: Str = "vesper_box_alloc";
 const BOX_FREE: Str = "vesper_box_free";
 const SEQ_LIVE: Str = "vesper_seq_live";
 const BOX_LIVE: Str = "vesper_box_live";
+const COUNTER_BYTES: u64 = 8;
+
+// The v2 flag follows the wide-entry records. Read it without advancing
+// the caller's reader or allocating the adapters' parameter arrays.
+fn expects_live_counters(in req: Slice[u8], in reader: Reader) -> bool {
+    let mut r = Reader { pos: reader.pos, bad: reader.bad };
+    let entries = r.word(in req);
+    for _ in 0..entries {
+        let _ = r.span(in req);
+        let _ = r.word(in req); // result pointer
+        let _ = r.word(in req); // wide result
+        let _ = r.word(in req); // failure record
+        let params = r.word(in req);
+        for _ in 0..params {
+            let _ = r.word(in req); // parameter pointer
+            let _ = r.word(in req); // parameter load
+            if r.bad {
+                return false;
+            }
+        }
+        if r.bad {
+            return false;
+        }
+    }
+    r.word(in req) == SET && !r.bad
+}
+
+fn define_counter(inout m: Module, in name: Str) -> bool eff [Ffi[Cranelift]] {
+    let id = declare_data(inout m, in name.as_bytes(), linkage_local(), true);
+    let mut data = match data_new() {
+        Some(data) => data,
+        None => return false,
+    };
+    data_zeroinit(inout data, COUNTER_BYTES);
+    data_align(inout data, COUNTER_BYTES);
+    define_data(inout m, id, data)
+}
+
+pub fn prime_live_counters(
+    inout m: Module,
+    in req: Slice[u8],
+    in r: Reader
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    if expects_live_counters(in req, in r)
+        && (!define_counter(inout m, in SEQ_LIVE) || !define_counter(inout m, in BOX_LIVE))
+    {
+        return module_failure(in m, in GLUE_FAILED);
+    }
+    ChunkSeq::new[u8]()
+}
 
 // One parameter of a wide entry: whether the export symbol takes it as a
 // pointer, and whether the entry loads its 128-bit value from there.

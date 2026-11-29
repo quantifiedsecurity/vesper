@@ -17,12 +17,12 @@ use @vesper/cranelift::{
     Block, DataId, FuncId, SigId, Value, append_block_param,
     append_block_params_for_function_params, block_of_word, block_param, builder_new, call_arg,
     call_builder, call_conv_default, call_module, call_op, call_return_builder, call_return_module,
-    cc_eq, cc_ne, cc_ugt, cc_ule, create_block, data_align, data_define, data_new, data_zeroinit,
-    declare_data, declare_function, define_data, define_function, import_data, import_function,
-    inst_result, ins_atomic_rmw, ins_band, ins_bor, ins_brif, ins_brif0, ins_call, ins_iadd_imm,
-    ins_iconst, ins_icmp, ins_icmp_imm, ins_imul, ins_jump, ins_jump0, ins_load, ins_overflow,
-    ins_return1, ins_select, ins_store, ins_symbol_value, ins_trap, ins_udiv, ins_umax,
-    linkage_import, linkage_local, mem_trusted, seal_all_blocks, seal_block, sig_new, sig_param,
+    cc_eq, cc_ne, cc_ugt, cc_ule, create_block, data_align, data_define, data_new, declare_data,
+    declare_function, define_data, define_function, import_data, import_function, inst_result,
+    ins_atomic_rmw, ins_band, ins_bor, ins_brif, ins_brif0, ins_call, ins_iadd_imm, ins_iconst,
+    ins_icmp, ins_icmp_imm, ins_imul, ins_jump, ins_jump0, ins_load, ins_overflow, ins_return1,
+    ins_select, ins_store, ins_symbol_value, ins_trap, ins_udiv, ins_umax, linkage_import,
+    linkage_local, mem_trusted, module_get_data, seal_all_blocks, seal_block, sig_new, sig_param,
     sig_return, switch_to_block, trap_user, ty_i64, vals1, vals2, vals3
 };
 
@@ -71,7 +71,7 @@ copy struct Rt {
     malloc: FuncId,
     realloc: FuncId,
     fault: FuncId,
-    live: DataId,
+    live: Option[DataId],
     empty: DataId,
     inline_bytes: i64,
     new_inline_bytes: i64,
@@ -235,9 +235,14 @@ fn non_null(inout b: Builder, inout m: Module, rt: Rt, ptr: Value) eff [Ffi[Cran
 
 // Add `delta` to the live-allocation counter.
 fn count(inout b: Builder, inout m: Module, rt: Rt, delta: i64) eff [Ffi[Cranelift]] {
-    let d = iconst(inout b, delta);
-    let address = data_address(inout b, in m, rt.live);
-    ins_atomic_rmw(inout b, ATOMIC_ADD, ty_i64(), mem_trusted(), address, d);
+    match rt.live {
+        Some(live) => {
+            let d = iconst(inout b, delta);
+            let address = data_address(inout b, in m, live);
+            ins_atomic_rmw(inout b, ATOMIC_ADD, ty_i64(), mem_trusted(), address, d);
+        },
+        None => {},
+    }
 }
 
 // `cap * max(stride, 1)`, faulting on overflow past `isize::MAX`.
@@ -588,16 +593,7 @@ fn runtime_arg(in args: Slice[u64], k: u64) -> u64 {
 // `HEADER_BYTES`. False when a definition failed; the error is on `m`.
 pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool eff [Ffi[Cranelift]] {
     let windows = runtime_arg(in args, ARG_WINDOWS) != 0;
-    let live = declare_data(inout m, in "vesper_seq_live".as_bytes(), linkage_local(), true);
-    let mut zero_word = match data_new() {
-        Some(d) => d,
-        None => return false,
-    };
-    data_zeroinit(inout zero_word, 8);
-    data_align(inout zero_word, WORD_ALIGN);
-    if !define_data(inout m, live, zero_word) {
-        return false;
-    }
+    let live = module_get_data(inout m, in "vesper_seq_live".as_bytes());
     let empty = declare_data(inout m, in "vesper_seq_empty".as_bytes(), linkage_local(), false);
     let header = wrapping_i64(runtime_arg(in args, ARG_HEADER_BYTES));
     let mut empty_header = match data_new() {
@@ -630,9 +626,9 @@ pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool eff [Ffi
     };
     let exit = import(inout m, in "exit", 1, false);
     let mut write = exit;
-    let mut d0 = live;
-    let mut d1 = live;
-    let mut d2 = live;
+    let mut d0 = empty;
+    let mut d1 = empty;
+    let mut d2 = empty;
     if !windows {
         write = import(inout m, in "write", 3, true);
         for code in 0..MESSAGES {

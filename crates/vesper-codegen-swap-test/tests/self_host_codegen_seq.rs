@@ -78,7 +78,7 @@ fn big_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 /// The corpus worlds with a `main` whose host object defines the
-/// sequence runtime (its live counter symbol), every `step()`-th.
+/// sequence runtime (its fault symbol), every `step()`-th.
 fn worlds() -> &'static [&'static check_harness::Case] {
     static W: OnceLock<Vec<&'static check_harness::Case>> = OnceLock::new();
     W.get_or_init(|| {
@@ -95,8 +95,8 @@ fn worlds() -> &'static [&'static check_harness::Case] {
             .filter(|c| {
                 build(&c.world, "main", true).is_ok_and(|b| {
                     b.object
-                        .windows(b"vesper_seq_live".len())
-                        .any(|w| w == b"vesper_seq_live")
+                        .windows(b"vesper_seq_fault".len())
+                        .any(|w| w == b"vesper_seq_fault")
                 })
             })
             .take(if under_bazel() {

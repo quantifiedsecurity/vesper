@@ -9,6 +9,7 @@ use vesper::native::export::{
 
 const PILOT: &str = include_str!("../crates/vesper-port-pilot/vesper/pilot.ves");
 const KIT: &str = include_str!("../crates/vesper-port-pilot/vesper/kit.ves");
+const LIVE_COUNTERS: [&str; 2] = ["vesper_seq_live", "vesper_box_live"];
 
 fn options(library: &'static str, target: Option<&'static str>) -> LibraryOptions<'static> {
     LibraryOptions {
@@ -49,6 +50,8 @@ fn v1_libraries_keep_the_v1_interface_and_binding() {
 
 #[test]
 fn kit_interface_lists_every_form() {
+    use object::{Object, ObjectSymbol};
+
     let kit = compile_source("kit.ves", KIT, &options("kit", None)).unwrap();
     let i = &kit.interface;
     assert_eq!(i.abi, export::EXPORT_ABI_V2);
@@ -56,6 +59,15 @@ fn kit_interface_lists_every_form() {
     assert_eq!(runtime.seq_new, "vesper_kit_seq_new");
     assert_eq!(runtime.seq_free, "vesper_kit_seq_free");
     assert_eq!(runtime.live_allocations, "vesper_kit_live_allocations");
+    let object = object::File::parse(kit.object.as_slice()).unwrap();
+    for counter in LIVE_COUNTERS {
+        let mach_name = format!("_{counter}");
+        assert!(object.symbols().any(|symbol| {
+            symbol
+                .name()
+                .is_ok_and(|name| name == counter || name == mach_name)
+        }));
+    }
     let f = |name: &str| i.functions.iter().find(|f| f.name == name).unwrap();
     assert!(matches!(&f("squares").result, AbiType::Seq { .. }));
     assert!(matches!(&f("sum").params[0].ty, AbiType::Slice { .. }));
@@ -83,6 +95,49 @@ fn kit_interface_lists_every_form() {
     let json = export::interface_json(i).unwrap();
     let back: export::LibraryInterface = serde_json::from_str(&json).unwrap();
     assert_eq!(&back, i);
+}
+
+#[test]
+fn standalone_runtime_has_no_allocation_counters() {
+    use object::{Object, ObjectSymbol};
+    use vesper::{check, native, parser};
+
+    let parsed = parser::parse(
+        "fn main() -> u64 {
+            let mut items = ChunkSeq::new[u64]();
+            items.push(42);
+            let boxed = Box::new(items.len());
+            let Box(length) = boxed;
+            length
+        }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let (bytes, _) = native::object_with_options(
+        &checked.world,
+        "main",
+        Some("x86_64-unknown-linux-gnu"),
+        false,
+    )
+    .unwrap();
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    for runtime in ["vesper_seq_new", "vesper_box_alloc", "vesper_box_free"] {
+        assert!(
+            object
+                .symbols()
+                .any(|s| s.name().is_ok_and(|name| name == runtime)),
+            "{runtime}"
+        );
+    }
+    for counter in LIVE_COUNTERS {
+        assert!(
+            !object
+                .symbols()
+                .any(|s| s.name().is_ok_and(|name| name == counter)),
+            "{counter}"
+        );
+    }
 }
 
 #[test]
