@@ -6,6 +6,33 @@ use super::*;
 use crate::regions::{self, REGION_EFFECT};
 
 impl Checker<'_> {
+    pub(super) fn region_deref(&mut self, operand: &Expr, env: &mut Env, span: Span) -> Type {
+        let boxed = self.expr(operand, env, Usage::Borrow(Pass::In));
+        let Some((label, payload)) = regions::box_parts(&boxed) else {
+            if boxed != Type::Infer {
+                self.error(
+                    "E0798",
+                    "dereference requires a RegionBox",
+                    operand.span.clone(),
+                );
+            }
+            return Type::Infer;
+        };
+        let Some(effect) = self.region_capability(label) else {
+            self.error("E0401", "the region box's capability is not in scope", span);
+            return Type::Infer;
+        };
+        if self.mode(payload) != Mode::Copy {
+            self.error(
+                "E0793",
+                "dereference requires a copy region payload",
+                operand.span.clone(),
+            );
+        }
+        self.require_effect(&effect, env, span);
+        payload.clone()
+    }
+
     /// The built-in region capability a source label names, if any.
     pub(super) fn region_capability(&self, label: &str) -> Option<Effect> {
         if !crate::regions::active(self.world) {

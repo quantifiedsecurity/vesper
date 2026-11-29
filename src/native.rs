@@ -8043,6 +8043,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 self.local_types = type_scope;
                 out
             }
+            ExprKind::Unary(op, v) if op == "*" => self.region_deref(v)?,
             ExprKind::Unary(op, v) if op == "~" => {
                 let v = self.expr(v)?;
                 self.b.ins().bnot(v)

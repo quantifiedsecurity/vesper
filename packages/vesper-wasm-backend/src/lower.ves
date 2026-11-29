@@ -7,11 +7,13 @@
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use @vesper/check-data::util::{add, inc, n32, u8_at, u32_at, u64_at, w};
+use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, ValTy, code_for, function_bytes, vt};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
+use self::region_ops::{REGION_STATE_BYTES};
 use self::ir::{FnInfo, pattern_end};
 use self::module::{Builder, builder_new, wide_heap};
 use self::atomics::{atomic_op};
@@ -29,13 +31,13 @@ use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
-const OP_UNREACHABLE: u8 = 0;
+pub const OP_UNREACHABLE: u8 = 0;
 const OP_NOP: u8 = 1;
-const OP_BLOCK: u8 = 2;
-const OP_LOOP: u8 = 3;
-const OP_IF: u8 = 4;
-const OP_ELSE: u8 = 5;
-const OP_END: u8 = 11;
+pub const OP_BLOCK: u8 = 2;
+pub const OP_LOOP: u8 = 3;
+pub const OP_IF: u8 = 4;
+pub const OP_ELSE: u8 = 5;
+pub const OP_END: u8 = 11;
 const OP_BR: u8 = 12;
 const OP_BR_IF: u8 = 13;
 const OP_RETURN: u8 = 15;
@@ -75,13 +77,13 @@ const OP_I32_EQZ: u8 = 69;
 const OP_I32_LT_U: u8 = 73;
 const OP_I32_EQ: u8 = 70;
 const OP_I32_NE: u8 = 71;
-const OP_I64_EQZ: u8 = 80;
-const OP_I64_EQ: u8 = 81;
-const OP_I64_NE: u8 = 82;
+pub const OP_I64_EQZ: u8 = 80;
+pub const OP_I64_EQ: u8 = 81;
+pub const OP_I64_NE: u8 = 82;
 const OP_I64_LT_S: u8 = 83;
 const OP_I64_LT_U: u8 = 84;
 const OP_I64_GT_S: u8 = 85;
-const OP_I64_GT_U: u8 = 86;
+pub const OP_I64_GT_U: u8 = 86;
 const OP_I64_LE_S: u8 = 87;
 const OP_I64_LE_U: u8 = 88;
 const OP_I64_GE_S: u8 = 89;
@@ -95,8 +97,8 @@ const OP_I32_MUL: u8 = 108;
 const OP_I32_AND: u8 = 113;
 const OP_I32_OR: u8 = 114;
 const OP_I64_CLZ: u8 = 121;
-const OP_I64_ADD: u8 = 124;
-const OP_I64_SUB: u8 = 125;
+pub const OP_I64_ADD: u8 = 124;
+pub const OP_I64_SUB: u8 = 125;
 const OP_I64_MUL: u8 = 126;
 const OP_I64_DIV_S: u8 = 127;
 const OP_I64_DIV_U: u8 = 128;
@@ -225,8 +227,11 @@ const IK_NONE: u8 = 0;
 // operation, its arguments, then (`HFns`) the pending list, the evidence
 // snapshot, the captures and the body's cells.
 const F_DISPATCH: u64 = 0;
-const F_STATE: u64 = 8;
+pub const F_STATE: u64 = 8;
 const F_ARGS: u64 = 24;
+
+// A call starts with its callee, argument count, and the first argument's mode.
+const CALL_FIRST_VALUE: u64 = 3;
 
 // Callable block slots.
 const C_EVIDENCE: u64 = 8;
@@ -360,6 +365,7 @@ pub struct L {
     non_aborting: ChunkSeq[u8],
     cps: u32,
     tail_mark: u32,
+    region_free: u32,
     // the evidence globals, in key order (`env`)
     env_keys: ChunkSeq[u32],
     env_globals: ChunkSeq[u32],
@@ -517,6 +523,13 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let abort = builder.global(0);
     let cps = builder.global(0);
     let tail_mark = builder.global(0);
+    let mut region_free = NONE32;
+    for i in 0..plan.handlers.len() {
+        if plan.handler(i).region_identity != NONE32 {
+            region_free = builder.global(0);
+            break;
+        }
+    }
     let mut env_keys = ChunkSeq::new[u32]();
     let mut env_globals = ChunkSeq::new[u32]();
     for i in 0..plan.keys.len() {
@@ -547,6 +560,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         non_aborting: non_aborting,
         cps: cps,
         tail_mark: tail_mark,
+        region_free: region_free,
         env_keys: env_keys,
         env_globals: env_globals,
         alloc: alloc,
@@ -1234,7 +1248,7 @@ impl L {
     // ----- helpers generated on first use ----------------------------------
 
     // `copy_fn`: `$copy<ty>(v, mark, delta)`.
-    fn copy_fn(inout self, raw_ty: u32) -> u32 eff [Fail[WErr]] {
+    pub fn copy_fn(inout self, raw_ty: u32) -> u32 eff [Fail[WErr]] {
         let ty = self.ctx.default_ty(raw_ty);
         let key = self.type_key(ty);
         let cached = get32(in self.copy_fns, key);
@@ -1359,7 +1373,10 @@ impl L {
             code.load(offset);
             code.set(field_value);
             let shape = self.ctx.shape(field_ty);
-            if shape.kind != SH_SCALAR {
+            let node = self.ctx.types.node(field_ty);
+            if shape.kind != SH_SCALAR
+                && !(node.kind == TyKind::Named && node.name == self.ctx.known.region_box)
+            {
                 let copy_idx = self.copy_fn(field_ty);
                 code.get(field_value);
                 code.get(mark);
@@ -3754,6 +3771,22 @@ impl L {
         } else {
             n32(wrapping_sub(cap, 1))
         };
+        if ename == self.ctx.known.region {
+            let result_ty = self.subst(instr.ty);
+            let first_ty = if n_args == 0 {
+                self.infer()
+            } else {
+                let first_value = self.ctx.ir.word(add(operands, CALL_FIRST_VALUE));
+                self.vty(first_value)
+            };
+            match self.region_operation(opname, label, result_ty, first_ty, in vals) {
+                Option::Some(result) => {
+                    self.set_value(dest_val, result);
+                    return;
+                },
+                Option::None => {},
+            }
+        }
         let result = self.perform_unchecked(ename, opname, in types, label, in vals);
         self.writeback(in cells);
         self.abort_check();
@@ -4060,6 +4093,14 @@ impl L {
             if inst_global != NONE32 {
                 out.targets.push(inst_global);
             }
+            if eff_row.name == self.ctx.known.region {
+                let identity = function_region_name(inout self.ctx.names, base, i);
+                let key = prefixed_key(inout self.ctx, true, identity);
+                let region_global = self.env_global(key);
+                if region_global != NONE32 {
+                    out.targets.push(region_global);
+                }
+            }
             out.tn.push(wrapping_sub(
                 out.targets.len(),
                 u64_at(in out.t0, wrapping_sub(out.t0.len(), 1))
@@ -4162,7 +4203,16 @@ impl L {
     fn handle(inout self, id: u64, state_val: u64) -> u32 eff [Fail[WErr]] {
         let handler_row = self.plan.handler(id);
         let hfns = self.hfn(id);
-        let frame = self.alloc_block(hfns.frame_size);
+        let frame = self.alloc_block(
+            if handler_row.region_identity == NONE32 {
+                hfns.frame_size
+            } else {
+                wrapping_add(hfns.frame_size, REGION_STATE_BYTES)
+            }
+        );
+        if handler_row.region_identity != NONE32 {
+            self.open_region(frame, hfns.frame_size, handler_row.region_capacity);
+        }
         let scratch = self.local();
         self.cur_fn.code.u64_const(widen_u64(hfns.dispatch_slot));
         self.cur_fn.code.set(scratch);
@@ -4232,6 +4282,9 @@ impl L {
             self.cur_fn.code.get(frame);
             self.cur_fn.code.call(hfns.run);
             self.cur_fn.code.set(out);
+            if handler_row.region_identity != NONE32 {
+                self.close_region(frame);
+            }
             self.writeback_handler_cells(in cells, in cell_slots);
             self.abort_check();
             return out;
@@ -4247,6 +4300,9 @@ impl L {
         }
         self.cur_fn.code.call(self.func_of(handler_row.body));
         self.cur_fn.code.set(body_result);
+        if handler_row.region_identity != NONE32 {
+            self.close_region(frame);
+        }
         let base = hfns.env_offset;
         for n in 0..self.env_globals.len() {
             self.cur_fn.code.get(frame);
@@ -4406,7 +4462,13 @@ impl L {
         let frame = self.local();
         if label != NONE32 {
             if !self.plan.has_label(self.cur_fn.inst, label) {
-                Fail::raise(werr(K_UNSUPPORTED, U_LABELLED_EFFECT_ROW, 243));
+                Fail::raise(werr_syms(
+                    K_UNSUPPORTED,
+                    U_LABELLED_EFFECT_ROW,
+                    243,
+                    self.cur_fn.inst.key,
+                    label
+                ));
             }
             let key = prefixed_key(inout self.ctx, true, label);
             let env_g = self.env_global(key);

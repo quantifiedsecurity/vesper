@@ -1556,13 +1556,18 @@ impl<'a> Runtime<'a> {
                     state.values.insert(instruction.dest, value);
                     return Ok(Control::Ir(Box::new(state)));
                 } else if let Some((effect, op)) = callee.split_once("::") {
+                    let target = match capability.as_deref() {
+                        Some(label) if label.starts_with('$') => {
+                            crate::runtime::capability(&state.env, &format!("$static:{label}"))
+                        }
+                        Some(label) => {
+                            crate::runtime::capability(&state.env, &format!("$label:{label}"))
+                                .or_else(|| instance_capability(&state.env, effect, &types))
+                        }
+                        None => instance_capability(&state.env, effect, &types),
+                    };
                     Value::EffectOp {
-                        target: capability
-                            .as_ref()
-                            .and_then(|l| {
-                                crate::runtime::capability(&state.env, &format!("$label:{l}"))
-                            })
-                            .or_else(|| instance_capability(&state.env, effect, &types)),
+                        target,
                         effect: effect.into(),
                         label: capability,
                         op: op.into(),
@@ -2035,6 +2040,7 @@ impl<'a> Runtime<'a> {
                             self.qualify_value(value, &ty, &env, false),
                             &ty,
                         )),
+                        Frame::Unary(op, _, _) if op == "*" => self.region_deref_value(value)?,
                         Frame::Unary(op, flush, evidence) => match unary_at(flush, &op, value) {
                             Err(Fault::Raise(failure)) => {
                                 self.raise_primitive(&evidence, failure)?

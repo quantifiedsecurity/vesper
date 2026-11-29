@@ -919,6 +919,26 @@ impl Lower<'_> {
                 let i = self.expr(index);
                 self.emit(Op::Index(b, i), e, false)
             }
+            ExprKind::Unary(op, v)
+                if op == "*"
+                    && let Some((capability, _)) = self
+                        .types
+                        .get(&(v.span.start, v.span.end))
+                        .and_then(crate::regions::box_parts) =>
+            {
+                let capability = Some(capability.to_owned());
+                let arg = self.argument(v, Pass::In, vec![]);
+                self.emit(
+                    Op::Call {
+                        callee: format!("{}::get", crate::regions::REGION_EFFECT),
+                        args: vec![arg],
+                        types: vec![],
+                        capability,
+                    },
+                    e,
+                    true,
+                )
+            }
             ExprKind::Unary(op, v) => {
                 let v = self.expr(v);
                 self.emit(Op::Unary(op.clone(), v), e, false)

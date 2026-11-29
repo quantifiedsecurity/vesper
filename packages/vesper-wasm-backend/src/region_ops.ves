@@ -1,0 +1,407 @@
+// A region's timeline orders allocations and watermarks. Every slot stays
+// associated with its region until scope exit so discarded handles stay stale.
+use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::util::{u32_at};
+use @vesper/check-data::world::{bounds_new, mode_of};
+use @vesper/check-fip::layout::{NO_SIZE, layout_size, sizes_new};
+use self::err::{K_NOT_PORTED, WErr, werr_syms};
+use self::lower::{
+    F_STATE, L, OP_BLOCK, OP_ELSE, OP_END, OP_I64_ADD, OP_I64_EQ, OP_I64_EQZ, OP_I64_GT_U,
+    OP_I64_NE, OP_I64_SUB, OP_IF, OP_LOOP, OP_UNREACHABLE
+};
+use self::plan::{SH_SCALAR, prefixed_key};
+
+const NONE32: u32 = 4294967295;
+const STATE_LIMIT: u64 = 0;
+const STATE_USED: u64 = 8;
+const STATE_TOP: u64 = 16;
+const STATE_SLOTS: u64 = 24;
+const STATE_OLDEST_SLOT: u64 = 32;
+const STATE_ALLOCS: u64 = 40;
+const STATE_MARKS: u64 = 48;
+const STATE_LINEAR: u64 = 56;
+pub const REGION_STATE_BYTES: u64 = 64;
+
+const SLOT_OWNER: u64 = 0;
+const SLOT_VALUE: u64 = 8;
+const SLOT_PREVIOUS: u64 = 16;
+const SLOT_NEXT_OWNED: u64 = 24;
+const SLOT_CHARGE: u64 = 32;
+const SLOT_KIND: u64 = 40;
+const SLOT_BYTES: u64 = 48;
+const MOVED: u64 = 0;
+const BOX: u64 = 1;
+const LINEAR_BOX: u64 = 2;
+const MARK: u64 = 3;
+
+const MAX_ALLOCATIONS: u64 = 1048576;
+const MAX_CHECKPOINTS: u64 = 256;
+const UNSUPPORTED_PAYLOAD_SITE: u64 = 641;
+
+impl L {
+    fn trap_if(inout self) {
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.op(OP_UNREACHABLE);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn region_word(inout self, value: u64) -> u32 {
+        let local = self.local();
+        self.cur_fn.code.u64_const(value);
+        self.cur_fn.code.set(local);
+        local
+    }
+
+    fn region_field(inout self, ptr: u32, offset: u64) -> u32 {
+        let local = self.local();
+        self.load(ptr, offset);
+        self.cur_fn.code.set(local);
+        local
+    }
+
+    fn adjust_region(inout self, state: u32, offset: u64, amount: u32, op: u8) -> u32 {
+        let next = self.local();
+        self.load(state, offset);
+        self.cur_fn.code.get(amount);
+        self.cur_fn.code.op(op);
+        self.cur_fn.code.set(next);
+        self.store(state, offset, next);
+        next
+    }
+
+    pub fn open_region(inout self, frame: u32, offset: u64, bytes: u64) {
+        let state = self.local();
+        self.cur_fn.code.get(frame);
+        self.cur_fn.code.u64_const(offset);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(state);
+        let zero = self.region_word(0);
+        let limit = self.region_word(bytes);
+        self.store(frame, F_STATE, state);
+        self.store(state, STATE_LIMIT, limit);
+        self.store(state, STATE_USED, zero);
+        self.store(state, STATE_TOP, zero);
+        self.store(state, STATE_SLOTS, zero);
+        self.store(state, STATE_OLDEST_SLOT, zero);
+        self.store(state, STATE_ALLOCS, zero);
+        self.store(state, STATE_MARKS, zero);
+        self.store(state, STATE_LINEAR, zero);
+    }
+
+    pub fn close_region(inout self, frame: u32) {
+        let state = self.region_field(frame, F_STATE);
+        self.load(state, STATE_LINEAR);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.trap_if();
+        let head = self.local();
+        self.load(state, STATE_SLOTS);
+        self.cur_fn.code.tee(head);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.open(OP_IF);
+        let tail = self.region_field(state, STATE_OLDEST_SLOT);
+        let previous = self.local();
+        self.cur_fn.code.global_get(self.region_free);
+        self.cur_fn.code.set(previous);
+        self.store(tail, SLOT_NEXT_OWNED, previous);
+        self.cur_fn.code.get(head);
+        self.cur_fn.code.global_set(self.region_free);
+        self.cur_fn.code.op(OP_END);
+        let zero = self.region_word(0);
+        self.store(frame, F_STATE, zero);
+    }
+
+    fn region_slot(inout self, state: u32, kind: u64, value: u32, charge: u32) -> u32 {
+        let slot = self.local();
+        self.cur_fn.code.global_get(self.region_free);
+        self.cur_fn.code.tee(slot);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        let fresh = self.alloc_block(SLOT_BYTES);
+        self.cur_fn.code.get(fresh);
+        self.cur_fn.code.set(slot);
+        self.cur_fn.code.op(OP_ELSE);
+        self.load(slot, SLOT_NEXT_OWNED);
+        self.cur_fn.code.global_set(self.region_free);
+        self.cur_fn.code.op(OP_END);
+
+        let previous_owned = self.local();
+        self.load(state, STATE_SLOTS);
+        self.cur_fn.code.tee(previous_owned);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        self.store(state, STATE_OLDEST_SLOT, slot);
+        self.cur_fn.code.op(OP_END);
+        let previous = self.region_field(state, STATE_TOP);
+        let tag = self.region_word(kind);
+        self.store(slot, SLOT_OWNER, state);
+        self.store(slot, SLOT_VALUE, value);
+        self.store(slot, SLOT_CHARGE, charge);
+        self.store(slot, SLOT_KIND, tag);
+        self.store(slot, SLOT_PREVIOUS, previous);
+        self.store(slot, SLOT_NEXT_OWNED, previous_owned);
+        self.store(state, STATE_TOP, slot);
+        self.store(state, STATE_SLOTS, slot);
+        slot
+    }
+
+    fn region_snapshot(inout self, value: u32, ty: u32) -> u32 eff [Fail[WErr]] {
+        let node = self.ctx.types.node(ty);
+        if node.kind == TyKind::Named && node.name == self.ctx.known.region_box {
+            return value;
+        }
+        let shape = self.ctx.shape(ty);
+        if shape.kind == SH_SCALAR {
+            return value;
+        }
+        let copy = self.copy_fn(ty);
+        let result = self.local();
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.call(copy);
+        self.cur_fn.code.set(result);
+        result
+    }
+
+    fn enforce_region_limit(inout self, value: u32, limit: u64) {
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.u64_const(limit);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.trap_if();
+    }
+
+    fn make_region_box(
+        inout self,
+        state: u32,
+        value: u32,
+        ty: u32,
+        op: u32
+    ) -> u32 eff [Fail[WErr]] {
+        let mut sizes = sizes_new();
+        let charge = layout_size(
+            inout sizes,
+            inout self.ctx.types,
+            in self.ctx.names,
+            in self.ctx.world,
+            ty
+        );
+        if charge == NO_SIZE {
+            Fail::raise(werr_syms(
+                K_NOT_PORTED,
+                0,
+                UNSUPPORTED_PAYLOAD_SITE,
+                self.cur_fn.inst.key,
+                op
+            ));
+        }
+        let bytes = self.region_word(charge);
+        let used = self.adjust_region(state, STATE_USED, bytes, OP_I64_ADD);
+        self.cur_fn.code.get(used);
+        self.load(state, STATE_LIMIT);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.trap_if();
+        let one = self.region_word(1);
+        let allocations = self.adjust_region(state, STATE_ALLOCS, one, OP_I64_ADD);
+        self.enforce_region_limit(allocations, MAX_ALLOCATIONS);
+        let bounds = bounds_new();
+        let mode = mode_of(
+            inout self.ctx.types,
+            in self.ctx.names,
+            in self.ctx.world,
+            ty,
+            in bounds
+        );
+        let stored = if mode == TyMode::Copy {
+            self.region_snapshot(value, ty)
+        } else {
+            value
+        };
+        let kind = if mode == TyMode::Linear {
+            let _ = self.adjust_region(state, STATE_LINEAR, one, OP_I64_ADD);
+            LINEAR_BOX
+        } else {
+            BOX
+        };
+        self.region_slot(state, kind, stored, bytes)
+    }
+
+    fn check_region_slot(inout self, state: u32, slot: u32) {
+        self.cur_fn.code.get(slot);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.trap_if();
+        self.load(slot, SLOT_OWNER);
+        self.cur_fn.code.get(state);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.trap_if();
+    }
+
+    // A popped entry is still on the owner's list, but is permanently stale.
+    fn pop_region_entry(inout self, state: u32, top: u32, one: u32, zero: u32) {
+        let charge = self.local();
+        self.load(top, SLOT_CHARGE);
+        self.cur_fn.code.tee(charge);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.open(OP_IF);
+        let _ = self.adjust_region(state, STATE_USED, charge, OP_I64_SUB);
+        let _ = self.adjust_region(state, STATE_ALLOCS, one, OP_I64_SUB);
+        self.cur_fn.code.op(OP_END);
+        let previous = self.region_field(top, SLOT_PREVIOUS);
+        self.store(top, SLOT_OWNER, zero);
+        self.store(state, STATE_TOP, previous);
+    }
+
+    fn reclaim_region_tail(inout self, state: u32) {
+        let one = self.region_word(1);
+        let zero = self.region_word(0);
+        let top = self.local();
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.load(state, STATE_TOP);
+        self.cur_fn.code.tee(top);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.br_if(1);
+        self.load(top, SLOT_KIND);
+        self.cur_fn.code.u64_const(MOVED);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.br_if(1);
+        self.pop_region_entry(state, top, one, zero);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn rewind_region(inout self, state: u32, mark: u32, one: u32, zero: u32) {
+        let top = self.local();
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.load(state, STATE_TOP);
+        self.cur_fn.code.tee(top);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.br_if(1);
+        self.cur_fn.code.get(top);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.trap_if();
+        self.load(top, SLOT_KIND);
+        self.cur_fn.code.u64_const(LINEAR_BOX);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.trap_if();
+        self.load(top, SLOT_KIND);
+        self.cur_fn.code.u64_const(MARK);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
+        let _ = self.adjust_region(state, STATE_MARKS, one, OP_I64_SUB);
+        self.cur_fn.code.op(OP_END);
+        self.pop_region_entry(state, top, one, zero);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        self.pop_region_entry(state, mark, one, zero);
+        self.reclaim_region_tail(state);
+    }
+
+    pub fn region_operation(
+        inout self,
+        op: u32,
+        label: u32,
+        result_type: u32,
+        first_type: u32,
+        in args: ChunkSeq[u32]
+    ) -> Option[u32] eff [Fail[WErr]] {
+        if self.region_free == NONE32 || label == NONE32 {
+            return Option::None;
+        }
+        let key = prefixed_key(inout self.ctx, true, label);
+        let evidence = self.env_global(key);
+        if evidence == NONE32 {
+            return Option::None;
+        }
+        let frame = self.local();
+        self.cur_fn.code.global_get(evidence);
+        self.cur_fn.code.tee(frame);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.trap_if();
+        let state = self.local();
+        self.load(frame, F_STATE);
+        self.cur_fn.code.tee(state);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.trap_if();
+        if self.ctx.names.spells(op, in "box".as_bytes()) && args.len() == 1 {
+            let ty = self.ctx.types.arg(result_type, 1);
+            return Option::Some(self.make_region_box(state, u32_at(in args, 0), ty, op));
+        }
+        if self.ctx.names.spells(op, in "used".as_bytes()) && args.len() == 0 {
+            return Option::Some(self.region_field(state, STATE_USED));
+        }
+        if self.ctx.names.spells(op, in "checkpoint".as_bytes()) && args.len() == 0 {
+            let one = self.region_word(1);
+            let marks = self.adjust_region(state, STATE_MARKS, one, OP_I64_ADD);
+            self.enforce_region_limit(marks, MAX_CHECKPOINTS);
+            let zero = self.region_word(0);
+            return Option::Some(self.region_slot(state, MARK, zero, zero));
+        }
+        if args.len() == 0 {
+            return Option::None;
+        }
+        let slot = u32_at(in args, 0);
+        self.check_region_slot(state, slot);
+        let kind = self.region_field(slot, SLOT_KIND);
+        let rewind = self.ctx.names.spells(op, in "rewind".as_bytes());
+        let commit = self.ctx.names.spells(op, in "commit".as_bytes());
+        if (rewind || commit) && args.len() == 1 {
+            self.cur_fn.code.get(kind);
+            self.cur_fn.code.u64_const(MARK);
+            self.cur_fn.code.op(OP_I64_NE);
+            self.trap_if();
+            let one = self.region_word(1);
+            let zero = self.region_word(0);
+            let _ = self.adjust_region(state, STATE_MARKS, one, OP_I64_SUB);
+            if rewind {
+                self.rewind_region(state, slot, one, zero);
+            } else {
+                self.store(slot, SLOT_KIND, zero);
+                self.reclaim_region_tail(state);
+            }
+            return Option::Some(zero);
+        }
+        let ty = self.ctx.types.arg(first_type, 1);
+        if self.ctx.names.spells(op, in "take".as_bytes()) && args.len() == 1 {
+            self.cur_fn.code.get(kind);
+            self.cur_fn.code.op(OP_I64_EQZ);
+            self.trap_if();
+            self.cur_fn.code.get(kind);
+            self.cur_fn.code.u64_const(MARK);
+            self.cur_fn.code.op(OP_I64_EQ);
+            self.trap_if();
+            self.cur_fn.code.get(kind);
+            self.cur_fn.code.u64_const(LINEAR_BOX);
+            self.cur_fn.code.op(OP_I64_EQ);
+            self.cur_fn.code.open(OP_IF);
+            let one = self.region_word(1);
+            let _ = self.adjust_region(state, STATE_LINEAR, one, OP_I64_SUB);
+            self.cur_fn.code.op(OP_END);
+            let value = self.region_field(slot, SLOT_VALUE);
+            let zero = self.region_word(0);
+            self.store(slot, SLOT_KIND, zero);
+            self.reclaim_region_tail(state);
+            return Option::Some(value);
+        }
+        self.cur_fn.code.get(kind);
+        self.cur_fn.code.u64_const(BOX);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.trap_if();
+        if self.ctx.names.spells(op, in "get".as_bytes()) && args.len() == 1 {
+            let value = self.region_field(slot, SLOT_VALUE);
+            return Option::Some(self.region_snapshot(value, ty));
+        }
+        if self.ctx.names.spells(op, in "set".as_bytes()) && args.len() == 2 {
+            let stored = self.region_snapshot(u32_at(in args, 1), ty);
+            self.store(slot, SLOT_VALUE, stored);
+            return Option::Some(self.region_word(0));
+        }
+        Option::None
+    }
+}
