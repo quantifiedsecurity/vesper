@@ -668,7 +668,10 @@ pub fn assemble(source: &Path, output: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn find_ml64() -> Option<Command> {
-    find_msvc_tools::find_tool(MSVC_TARGET, "ml64.exe").map(|t| t.to_command())
+    static TOOL: std::sync::OnceLock<Option<find_msvc_tools::Tool>> = std::sync::OnceLock::new();
+    TOOL.get_or_init(|| find_msvc_tools::find_tool(MSVC_TARGET, "ml64.exe"))
+        .as_ref()
+        .map(find_msvc_tools::Tool::to_command)
 }
 
 #[cfg(not(windows))]
@@ -678,7 +681,10 @@ fn find_ml64() -> Option<Command> {
 
 #[cfg(windows)]
 fn find_cl() -> Option<Command> {
-    find_msvc_tools::find_tool(MSVC_TARGET, "cl.exe").map(|t| t.to_command())
+    static TOOL: std::sync::OnceLock<Option<find_msvc_tools::Tool>> = std::sync::OnceLock::new();
+    TOOL.get_or_init(|| find_msvc_tools::find_tool(MSVC_TARGET, "cl.exe"))
+        .as_ref()
+        .map(find_msvc_tools::Tool::to_command)
 }
 
 #[cfg(not(windows))]
