@@ -244,10 +244,10 @@ pub fn rust_validate(world: &World, program: &ir::Program) -> Vec<Diagnostic> {
             diagnostics: vec![],
             origins: Origins::build(f),
             local_consumes: BTreeMap::new(),
-            reservable: reservable(f),
-            scrutinees: scrutinees(f),
-            callees: callees(f),
-            views: element_views(world, f),
+            reservable: BTreeSet::new(),
+            scrutinees: BTreeSet::new(),
+            callees: BTreeSet::new(),
+            views: BTreeMap::new(),
             param_types: BTreeMap::new(),
             result_types: BTreeMap::new(),
         };
@@ -395,13 +395,13 @@ struct Flow<'a> {
     // A witness is local to one straight-line block visit, never propagated
     // through a join or guessed from the last static assignment/consumption.
     local_consumes: BTreeMap<ValueId, Span>,
-    /// The `inout` loans that a call takes as an argument ([`reservable`]).
+    /// The `inout` loans that a call takes as an argument (two-phase borrows).
     reservable: BTreeSet<ValueId>,
-    /// The values that a `match` terminator inspects ([`scrutinees`]).
+    /// The values that a `match` terminator inspects.
     scrutinees: BTreeSet<ValueId>,
-    /// The values `f` calls indirectly ([`callees`]).
+    /// The function values called indirectly.
     callees: BTreeSet<ValueId>,
-    /// The `try_get` values of element view matches ([`element_views`]).
+    /// The `try_get` values of element view matches and the pass of their borrow.
     views: BTreeMap<ValueId, Pass>,
     /// Block parameters' and instruction results' types, each made once:
     /// the dataflow visits a block many times, and every visit puts the
@@ -411,73 +411,40 @@ struct Flow<'a> {
     param_types: BTreeMap<ValueId, Rc<Type>>,
     result_types: BTreeMap<usize, Rc<Type>>,
 }
-/// The `try_get`/`try_get_mut` values of `f` that element view matches
-/// (§13) inspect, with how their `Some(x)` binds the element: an `in` or
-/// `inout` borrow its sequence keeps owning.
-fn element_views(world: &World, f: &FunctionIr) -> BTreeMap<ValueId, Pass> {
-    if world.element_views.is_empty() {
-        return BTreeMap::new();
-    }
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i.op, Op::Seq { .. }))
-        .filter_map(|i| {
-            world
-                .element_views
-                .get(&(i.span.start, i.span.end))
-                .map(|pass| (i.dest, *pass))
-        })
-        .collect()
-}
-/// The values `f` matches on. A by-value read of a borrowed slot's
-/// non-copy place that only a `match` inspects is a borrow (§4.3): the
-/// match binds `in` borrows of its payloads.
-fn scrutinees(f: &FunctionIr) -> BTreeSet<ValueId> {
-    f.blocks
-        .iter()
-        .filter_map(|b| match &b.terminator {
-            crate::ir::Terminator::Match { value, .. } => Some(*value),
-            _ => None,
-        })
-        .collect()
-}
-/// The function values `f` calls. Calling a borrowed slot of a function
-/// type that is not `copy` (a lent function parameter, §4.2) reads it.
-fn callees(f: &FunctionIr) -> BTreeSet<ValueId> {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .filter_map(|i| match &i.op {
-            Op::Indirect { callee, .. } => Some(*callee),
-            _ => None,
-        })
-        .collect()
-}
-/// The values that some call, sequence, tiled or `Box` operation of `f`
-/// takes as an `inout` argument. Only their loans are reserved before the
-/// call (two-phase borrows); an `inout` loan that no call consumes is
-/// active from the start.
-fn reservable(f: &FunctionIr) -> BTreeSet<ValueId> {
-    let mut out = BTreeSet::new();
-    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
-        let args = match &i.op {
-            Op::Call { args, .. }
-            | Op::Indirect { args, .. }
-            | Op::Tiled { args, .. }
-            | Op::Seq { args, .. }
-            | Op::Fip { args, .. } => args,
-            _ => continue,
-        };
-        out.extend(
-            args.iter()
-                .filter(|a| a.pass == Pass::Inout)
-                .map(|a| a.value),
-        );
-    }
-    out
-}
 impl<'a> Flow<'a> {
+    fn collect_uses(&mut self, f: &FunctionIr) {
+        for block in &f.blocks {
+            if let Terminator::Match { value, .. } = &block.terminator {
+                self.scrutinees.insert(*value);
+            }
+            for inst in &block.instructions {
+                let args = match &inst.op {
+                    Op::Indirect { callee, args, .. } => {
+                        self.callees.insert(*callee);
+                        args
+                    }
+                    Op::Seq { args, .. } => {
+                        if let Some(&pass) = self
+                            .world
+                            .element_views
+                            .get(&(inst.span.start, inst.span.end))
+                        {
+                            self.views.insert(inst.dest, pass);
+                        }
+                        args
+                    }
+                    Op::Call { args, .. } | Op::Tiled { args, .. } | Op::Fip { args, .. } => args,
+                    _ => continue,
+                };
+                self.reservable.extend(
+                    args.iter()
+                        .filter(|a| a.pass == Pass::Inout)
+                        .map(|a| a.value),
+                );
+            }
+        }
+    }
+
     fn mode(&self, t: &Type) -> Mode {
         self.world.mode(t, self.bounds)
     }
@@ -1184,6 +1151,12 @@ impl<'a> Flow<'a> {
         if f.blocks.is_empty() {
             return;
         }
+        self.collect_uses(f);
+        let terminal_entry = f.blocks.len() == 1
+            && matches!(
+                f.blocks[0].terminator,
+                Terminator::Return(_) | Terminator::Unreachable
+            );
         let mut initial = State::default();
         // A lent closure's body (§4.2) borrows its captures `in`.
         let lent = self.world.lent_closures.get(&f.name);
@@ -1214,7 +1187,13 @@ impl<'a> Flow<'a> {
                 self.error("IR ownership dataflow did not converge", 0..0);
                 break;
             }
-            let mut state = incoming[block].clone().expect("queued block has input");
+            // A terminal entry cannot be revisited, so it can take its input.
+            let mut state = if terminal_entry {
+                incoming[block].take()
+            } else {
+                incoming[block].clone()
+            }
+            .expect("queued block has input");
             self.local_consumes.clear();
             let b = &f.blocks[block];
             let mut diverges = false;
