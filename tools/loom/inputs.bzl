@@ -3,5 +3,5 @@
 LOOM_SOURCE_DIRS = ["src", "src-linux", "src-macos", "src-windows", "src-wasip2"]
 LOOM_SOURCE_GLOBS = [directory + "/**/*.ves" for directory in LOOM_SOURCE_DIRS]
 
-# Package-relative include_str inputs, including Vesper prelude fragments.
-LOOM_ASSET_GLOBS = ["**/*.ves", "data/**"]
+# Package-relative include_str inputs and Stage 2 override manifests.
+LOOM_ASSET_GLOBS = ["**/*.ves", "data/**", "stage2-override/**/Loom.toml"]
