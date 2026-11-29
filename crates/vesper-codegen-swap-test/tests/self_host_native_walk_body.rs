@@ -4654,11 +4654,26 @@ fn picked(n: u64) -> u64 eff [Fail[RuntimeError]] {
     let t = fresh(wrapping_add(n, 1));
     wrapping_add(s[n], t[0])
 }
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+fn ordered(n: u64, k: u64) -> Pair {
+    let p = match n < k {
+        true => Pair { lo: n, hi: k },
+        false => return Pair { lo: k, hi: n },
+    };
+    p
+}
+fn spread(n: u64, k: u64) -> u64 {
+    let p = ordered(n, k);
+    wrapping_sub(p.hi, p.lo)
+}
 fn main() -> i64 {
     let h = handed(4);
     let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
         ^ temp_len(2) ^ temp_pair(5) ^ discarded(6) ^ chosen(2) ^ chosen(8) ^ matched(0)
-        ^ matched(1) ^ matched(6);
+        ^ matched(1) ^ matched(6) ^ spread(3, 9) ^ spread(9, 3);
     let raised = handle Fail[u64] in {
         too_long(2) ^ too_long(9) ^ relayed(1) ^ relayed(7)
     } with {
@@ -4705,7 +4720,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 44;
+const MIN_SEQ_DROPS_EMITTED: u64 = 52;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
