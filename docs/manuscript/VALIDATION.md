@@ -169,3 +169,5 @@ Named-field pattern rests passed all 115 language tests, the Rust syntax suite, 
 Folded integer constant patterns passed all nine constant-item tests, all 15 value-enum tests, the AST differential, and the package-assembly comparison. The checks covered a constant imported from another package, an overflowing intermediate value, and a shift at the declared width. The rebuilt site and 275-page PDF passed publication checks. The constant pattern rules are flagged for manuscript owner review.
 
 Explicit `in` on scalar and vector intrinsics passed all 20 integer-width tests, all 16 host vector tests, and the Rust and Vesper checker comparison. Exclusive and consuming operand markers still report `E0308`. The rebuilt site and 275-page PDF passed publication checks. The pass-mode documentation is flagged for manuscript owner review.
+
+Mutable conditional patterns passed all 116 language tests, both frontend comparisons, and the AST differential. The evaluator and JIT both returned `(42, 7, 42)` for the branch and loop scope test. The rebuilt site and 275-page PDF passed publication checks. The conditional pattern rules are flagged for manuscript owner review.

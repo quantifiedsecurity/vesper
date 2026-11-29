@@ -284,6 +284,10 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             (
+                "fn f() { if let Some(mut x) = option { x = 42; x } else { 0 }; while let A { field: Some(mut x), .. } = value { x = 42; } }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,
             ),

@@ -466,6 +466,7 @@ fn parse_module_profile(
         uses: vec![],
         public_items: vec![],
         effect_aliases: vec![],
+        conditional_bindings: None,
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -566,6 +567,7 @@ struct Parser<'a> {
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
     effect_aliases: Vec<effect_aliases::Alias>,
+    conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -3003,9 +3005,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.bump_token();
         let keyword = start..self.end();
-        let pattern = self.condition_pattern();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = self.condition_block(pattern.as_ref());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let end = self.end();
         let span = condition.span.start..end;
         let exit = Box::new(Expr {
@@ -3127,9 +3129,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.expect(K::If);
         let keyword = start..self.end();
-        let pattern = self.condition_pattern();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = self.condition_block(pattern.as_ref());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let otherwise = if self.eat(K::Else) {
             Some(Box::new(if self.at(K::If) {
                 self.if_expr()
@@ -3149,24 +3151,56 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn condition_pattern(&mut self) -> Option<Pattern> {
+    fn condition_pattern(&mut self) -> (Option<Pattern>, Vec<ConditionalBinding>) {
         if self.eat(K::Let) {
+            let previous = self.conditional_bindings.replace(vec![]);
             let pattern = self.pattern();
+            let bindings =
+                std::mem::replace(&mut self.conditional_bindings, previous).unwrap_or_default();
             self.expect(K::Eq);
-            Some(pattern)
+            (Some(pattern), bindings)
         } else {
-            None
+            (None, vec![])
         }
     }
 
-    fn condition_block(&mut self, pattern: Option<&Pattern>) -> Box<Expr> {
+    fn condition_block(
+        &mut self,
+        pattern: Option<&Pattern>,
+        mutable: Vec<ConditionalBinding>,
+    ) -> Box<Expr> {
         let outer = self.bound_values.mark();
         if let Some(pattern) = pattern {
             pattern_bindings(pattern, &mut self.bound_values);
         }
-        let block = Box::new(self.block());
+        for binding in &mutable {
+            self.bound_values.insert(binding.name.clone());
+        }
+        let mut block = self.block();
         self.bound_values.restore(outer);
-        block
+        if let ExprKind::Block { statements, .. } = &mut block.kind
+            && !mutable.is_empty()
+        {
+            statements.splice(
+                0..0,
+                mutable.into_iter().map(|binding| Statement::Let {
+                    pat: Pattern {
+                        kind: PatternKind::Bind(binding.name),
+                        integer_kind: None,
+                        float_kind: None,
+                        span: binding.span.clone(),
+                    },
+                    ty: Type::Infer,
+                    value: Expr {
+                        kind: ExprKind::Name(binding.temporary),
+                        span: binding.span,
+                    },
+                    mutable: true,
+                }),
+            );
+            block = self.record_expr(block);
+        }
+        Box::new(block)
     }
 
     fn conditional(
@@ -4195,7 +4229,28 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let kind = if !negative && self.surface && self.at_pattern_phrase() {
+        let kind = if !negative
+            && self.conditional_bindings.is_some()
+            && self.at_word(0, "mut")
+            && (self.nth(1) == K::Lower || contextual_kind(self.nth(1)))
+        {
+            self.bump_token();
+            let span = self.span();
+            if self.at_word(0, "_") {
+                self.error("expected pattern");
+            }
+            let name = self.lower();
+            let temporary = format!("$mut_pat_{}", span.start);
+            self.conditional_bindings
+                .as_mut()
+                .expect("conditional pattern bindings are active")
+                .push(ConditionalBinding {
+                    name,
+                    temporary: temporary.clone(),
+                    span,
+                });
+            PatternKind::Bind(temporary)
+        } else if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
         } else if let Some(l) = self.literal() {
@@ -4575,6 +4630,12 @@ fn multiline_string_value(token: &str) -> Option<String> {
         result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
     }
     Some(result)
+}
+
+struct ConditionalBinding {
+    name: String,
+    temporary: String,
+    span: Span,
 }
 
 fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {
