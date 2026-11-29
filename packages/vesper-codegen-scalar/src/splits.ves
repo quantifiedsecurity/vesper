@@ -17,10 +17,12 @@
 //   `Codegen::expr` copies a name), loads the words some use reads from
 //   the value's storage (`split_write`, `INST_SPLIT_LOAD`);
 // - an assignment of a scalar field defines its word's variable
-//   (`INST_SPLIT_SET`).
+//   (`INST_SPLIT_SET`), and a compound one combines it with the operand
+//   first (`INST_SPLIT_OP`, as `Codegen::expr`'s `Assign` of a split word);
+// - a destructuring pattern that binds one loads its live words from the
+//   field (`split_write` through `bind_ir`, `PNODE_SPLIT`).
 //
-// A compound assignment, a destructuring pattern, a call that may take
-// the local's address and an `i128` word stay on the walk.
+// A call that may take the local's address stays on the walk.
 //
 // The same facts give the values `aggregates::plan` builds in a field of a
 // later constructor (`Home::Field`), which the plan's header lists for the
@@ -34,7 +36,7 @@ use @vesper/codegen-aggregates::homes::{FIELD_HOME_WORDS, SPLIT_LEAF_WORDS, SPLI
 use super::{Gen};
 use super::body::{
     CALL_ARGS, CALL_ARG_ROOT_OFFSET, CALL_ARG_WORDS, Header, INST_ICONST, LANE_F32, LANE_F64,
-    LANE_I64, LANE_PRODUCT, PASS_IN, PASS_INOUT, WORD_BYTES
+    LANE_I128, LANE_I64, LANE_PRODUCT, PASS_IN, PASS_INOUT, WORD_BYTES
 };
 
 const NONE64: u64 = 18446744073709551615;
@@ -147,7 +149,7 @@ impl Gen {
                     return false;
                 }
                 let lane = self.body_lane(ty);
-                if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
+                if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 && lane != LANE_I128 {
                     return false;
                 }
                 let mut off: u64 = 0;
@@ -239,23 +241,15 @@ impl Gen {
     }
 
     // Whether the walk lowers every use of the split locals as the plan
-    // models it: no destructuring binds one, and a call takes one only by
-    // value (`plain_call` and `call_function_into` read an `in` place
-    // argument's value; any other callee reads its place).
+    // models it: a call takes one only by value (`plain_call` and
+    // `call_function_into` read an `in` place argument's value; any other
+    // callee reads its place).
     fn body_split_uses_ok(inout self, f: FnRow, in h: Header) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op == Op::Bind && self.program.op(inc(i.a)) != Pat::Bind {
-                    for k in 0..h.lname.len() {
-                        if self.split_of(k) != NONE64
-                            && self.body_binds(inc(i.a), u64_at(in h.lname, k), 0)
-                        {
-                            return false;
-                        }
-                    }
-                } else if i.op == Op::Call || i.op == Op::Indirect {
+                if i.op == Op::Call || i.op == Op::Indirect {
                     let direct = i.op == Op::Call
                         && self.body_function(n32(self.program.op(i.a))) != NONE64;
                     for m in 0..self.program.op(inc(i.a)) {
@@ -479,8 +473,8 @@ impl Gen {
         let s = self.split_of(k);
         let (ty, base) = self.split_field(in h, k, in fields);
         let (first, n) = self.split_under(s, in fields);
-        if n32(self.program.op(inc(i.a))) != self.ops.assign
-            || ty == NONE32
+        let assign = n32(self.program.op(inc(i.a)));
+        if ty == NONE32
             || n == 0
             || !self.body_operand(in h, add(i.a, WRITE_VALUE_OFFSET), inout ops)
         {
@@ -497,12 +491,31 @@ impl Gen {
             if n != 1 || u64_at(in self.sp.pn, first) != fields.len() {
                 return false;
             }
+            if assign != self.ops.assign {
+                // A compound assignment: the word's old value combined
+                // with the operand, coerced to the place's type and again
+                // as `split_write` defines the word.
+                let wop = self.body_compound_op(i, assign, ty, val_ty);
+                if wop == 0 {
+                    return false;
+                }
+                kind = INST_SPLIT_OP;
+                extra.push(first);
+                extra.push(wop);
+                extra.push(temp);
+                extra.push(self.body_kind(ty));
+                extra.push(stated);
+                return true;
+            }
             kind = INST_SPLIT_SET;
             extra.push(first);
             extra.push(self.body_kind(ty));
             extra.push(temp);
             extra.push(stated);
             return true;
+        }
+        if assign != self.ops.assign {
+            return false;
         }
         let size = self.body_product_size(ty);
         if size == 0 || size % WORD_BYTES != 0 {
@@ -522,6 +535,7 @@ pub const INST_SPLIT_READ: u64 = 39;
 pub const INST_SPLIT_COPY: u64 = 42;
 pub const INST_SPLIT_LOAD: u64 = 43;
 pub const INST_SPLIT_SET: u64 = 45;
+pub const INST_SPLIT_OP: u64 = 46;
 // A split local's entry among the locals: its own word, then its leaves'
 // lanes.
 pub const LANE_SPLIT: u64 = 7;

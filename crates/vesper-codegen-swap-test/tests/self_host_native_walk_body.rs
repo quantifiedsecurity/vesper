@@ -2808,7 +2808,9 @@ const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 /// `aggregates::split_locals`): scalar fields read and assigned, struct
 /// fields and whole structs assigned (loaded from a copy), a split local
 /// bound to another (`split_copy`), whole reads passed to a call (fresh
-/// storage) and narrow, `bool`, `f32` and `f64` words. A loop keeps each
+/// storage), split locals bound by a tuple pattern and a match arm,
+/// compound assignments of their words, and narrow, `bool`, `f32`, `f64`
+/// and `i128` words. A loop keeps each
 /// callee a call and makes splitting the cheaper choice.
 const SPLIT_SOURCE: &str = "
 copy struct Pair {
@@ -2819,6 +2821,10 @@ copy struct Box2 {
     a: Pair,
     b: Pair,
     k: u64,
+}
+copy struct Wide {
+    lo: u64,
+    big: i128,
 }
 copy struct Mix {
     tag: u8,
@@ -2922,13 +2928,98 @@ fn mixed(x: u8) -> u64 {
     }
     s
 }
+fn compound(b: Box2, x: u8) -> u64 {
+    let mut t = b;
+    let mut m = make_mix(x);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.k %= 7;
+        t.b.hi %= 5;
+        t.a.hi /= 2;
+        m.tag /= 3;
+        m.w += 1.5;
+        m.w -= 0.25;
+        m.h *= 2.0;
+        i = wrapping_add(i, 1);
+    }
+    if m.w > 2.0 && m.h > 2.0 {
+        wrapping_add(t.k, wrapping_add(t.b.hi, widen_u64(m.tag)))
+    } else {
+        t.a.hi
+    }
+}
+fn wide_lo(w: Wide) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    w.lo
+}
+fn wide_words(x: u64) -> u64 {
+    let mut w = Wide { lo: x, big: 5 };
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w.big = -7;
+        w.lo = wrapping_add(w.lo, i);
+        let u = w;
+        s = wrapping_add(s, wide_lo(u));
+        if w.big < 0 {
+            s = wrapping_add(s, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    s
+}
+fn maybe_pair(x: u64) -> Option[Pair] {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if x == 1 {
+        return Option::None;
+    }
+    Option::Some(make_pair(x))
+}
+fn destructure(x: u64) -> u64 {
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let (p, q) = (make_pair(i), make_pair(x));
+        let r = match maybe_pair(i) {
+            Option::Some(v) => v,
+            Option::None => q,
+        };
+        s = wrapping_add(s, wrapping_add(p.lo, wrapping_add(q.hi, r.hi)));
+        i = wrapping_add(i, 1);
+    }
+    s
+}
 fn main() -> i64 {
     let x = Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
     let a = sum_fields(x);
     let b = copy_split(x);
     let c = whole_writes(x);
     let d = mixed(5);
-    wrapping_i64(a ^ b ^ c ^ d)
+    let e = destructure(7);
+    let f = compound(x, 9);
+    let g = wide_words(4);
+    wrapping_i64(a ^ b ^ c ^ d ^ e ^ f ^ g)
 }
 ";
 
@@ -2966,11 +3057,12 @@ fn vesper_split_struct_locals_match() {
 }
 
 /// `SPLIT_SOURCE`'s bodies from Vesper, each compiled for its object and
-/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`
+/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`,
+/// `maybe_pair`, `destructure` (whose tuple pattern binds a split local)
 /// and `main` (whose constructors build in their parents) at both
-/// optimizer settings, and `whole_writes` and `mixed` (which split their
-/// locals) optimized.
-const MIN_SPLIT_BODIES: u64 = 28;
+/// optimizer settings, and `whole_writes`, `mixed`, `compound` and
+/// `wide_words` (which split their locals) optimized.
+const MIN_SPLIT_BODIES: u64 = 40;
 
 /// Constructors built in a field of a later constructor (#2924,
 /// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
@@ -3077,11 +3169,10 @@ fn vesper_nested_constructors_match() {
 }
 
 /// `NESTED_SOURCE`'s bodies from Vesper, each compiled for its object and
-/// its run: every function unoptimized, and all but `main` (whose `Some(p)`
-/// arm destructures into a split local) optimized, `make_pair` inlined
-/// into `nest` and `nest_local` through a block parameter built in its
-/// field.
-const MIN_NESTED_BODIES: u64 = 24;
+/// its run, at both optimizer settings: `make_pair` is inlined into `nest`
+/// and `nest_local` through a block parameter built in its field, and
+/// `main`'s `Some(p)` arm destructures into a split local.
+const MIN_NESTED_BODIES: u64 = 26;
 
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
