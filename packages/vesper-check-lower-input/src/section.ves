@@ -4,13 +4,19 @@
 // symbols and types its type ids, so the context's tables written in
 // symbol and type-id order (`put_names`, `put_types`) are the stream's.
 //
-// A closure or handler expression is written as a foreign row and marks
-// the section (`Lw.foreign`): its payload, captured moves and inferred
-// effects are not produced here, so such a world is declined.
+// A closure or handler names its expression by a payload pool entry, in
+// the order the Rust encoder's `Lw::payload` allocates them (after its
+// children). Its moves (`world.moves`) and a handler's outgoing effects
+// (`world.handler_effects`) are core typing's (`Facts`): a closure's moves
+// are exact; a handler's are written only when its state and handled body
+// use none of the outer bindings they could move but to borrow them (none
+// then). Any other closure or handler marks the section (`Lw.foreign`),
+// and such a world is declined.
 
 use @vesper/ast::{
-    ArgNode, Ast, EffectDeclNode, EffectNode, EffectsNode, FnNode, GenericNode, ImplNode, Lit,
-    ParamNode, StmtNode, expr_at, list_at, list_len, lit_at, none, pat_at, type_at
+    ArgNode, Ast, ClauseNode, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FnNode,
+    GenericNode, ImplNode, Lit, ParamNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
+    pat_at, type_at
 };
 use @vesper/check-collect::{
     Collected, Entry, entry_at, key_text, name_is, name_text, shift_of, sorted_keys, word32
@@ -21,6 +27,7 @@ use @vesper-std/arena::{idx_from_raw};
 use self::intrinsics::{intrinsic_class};
 
 const NONE64: u64 = 18446744073709551615;
+const NONE32: u32 = 4294967295;
 
 // Expression kinds of the section (`X_*` of ir_lower_words.rs).
 const X_FOREIGN: u64 = 0;
@@ -44,6 +51,11 @@ const X_RANGE: u64 = 17;
 const X_BREAK: u64 = 18;
 const X_CONTINUE: u64 = 19;
 const X_RETURN: u64 = 20;
+const X_CLOSURE: u64 = 21;
+const X_HANDLE: u64 = 22;
+
+// @vesper/ast argument pass of `sink`.
+const PASS_SINK: u8 = 2;
 
 // Statement kinds of a block row.
 const ST_EXPR: u64 = 0;
@@ -78,6 +90,8 @@ const A_BINARY: u8 = 11;
 const A_ASSIGN: u8 = 12;
 const A_IF: u8 = 13;
 const A_MATCH: u8 = 14;
+const A_CLOSURE: u8 = 15;
+const A_HANDLE: u8 = 16;
 const A_LOOP: u8 = 17;
 const A_FOR: u8 = 18;
 const A_RANGE: u8 = 19;
@@ -140,29 +154,112 @@ const SRC_FLOATS: u8 = 7;
 const SRC_SECRET: u8 = 8;
 const SRC_REGION: u8 = 9;
 
+// Core typing's facts of the closures and handlers, by span: a closure's
+// moves (`exact`, the names at `names[first..first + count]`, each moved
+// whole) or a handler's outer bindings its state or body could move, and a
+// handler's outgoing effects (an empty function type carrying the row, or
+// NONE32 when unknown).
+pub struct Facts {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    exact: ChunkSeq[bool],
+    firsts: ChunkSeq[u64],
+    counts: ChunkSeq[u64],
+    names: ChunkSeq[u32],
+    rows: ChunkSeq[u32]
+}
+
+pub fn facts_new() -> Facts {
+    Facts {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        exact: ChunkSeq::new[bool](),
+        firsts: ChunkSeq::new[u64](),
+        counts: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[u32](),
+        rows: ChunkSeq::new[u32]()
+    }
+}
+
+// Adds the facts of the closure or handler at `start..end`.
+pub fn add_fact(
+    inout f: Facts,
+    start: u64,
+    end: u64,
+    exact: bool,
+    in names: ChunkSeq[u32],
+    row: u32
+) {
+    f.starts.push(start);
+    f.ends.push(end);
+    f.exact.push(exact);
+    f.firsts.push(f.names.len());
+    f.counts.push(names.len());
+    f.names.extend(in names.as_slice());
+    f.rows.push(row);
+}
+
+// The index of the facts at `start..end` (the last added), or NONE64.
+fn fact_at(in f: Facts, start: u64, end: u64) -> u64 {
+    let n = f.starts.len();
+    for k in 0..n {
+        let i = wrapping_sub(wrapping_sub(n, 1), k);
+        if u64_or(in f.starts, i) == start && u64_or(in f.ends, i) == end {
+            return i;
+        }
+    }
+    NONE64
+}
+
+fn u64_or(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn u32_or(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => NONE32,
+    }
+}
+
+fn fact_exact(in f: Facts, i: u64) -> bool {
+    match f.exact.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
 pub struct Lw {
     exprs: ChunkSeq[u64],
     expr_count: u64,
     pats: ChunkSeq[u64],
     pat_count: u64,
-    // A closure or handler was written as a foreign row.
+    // The closures and handlers written (the payload pool's length).
+    pool_count: u64,
+    // A closure or handler whose moves or outgoing effects are unknown.
     foreign: bool,
     // A `match` over an element view (`s.try_get(i)` or `s.try_get_mut(i)`,
     // `world.element_views`), which @vesper/ir-check does not check yet.
     element_views: bool,
     // The functions with a body.
-    bodies: u64
+    bodies: u64,
+    facts: Facts
 }
 
-fn lw_new() -> Lw {
+fn lw_new(sink facts: Facts) -> Lw {
     Lw {
         exprs: ChunkSeq::new[u64](),
         expr_count: 0,
         pats: ChunkSeq::new[u64](),
         pat_count: 0,
+        pool_count: 0,
         foreign: false,
         element_views: false,
-        bodies: 0
+        bodies: 0,
+        facts: facts
     }
 }
 
@@ -243,6 +340,13 @@ fn stmt_node(in a: Ast, i: u32) -> StmtNode {
 // Word `field` of record `i` of a list of `width`-word records.
 fn record_at(in a: Ast, list: u32, i: u64, width: u64, field: u64) -> u32 {
     list_at(in a, list, wrapping_add(wrapping_mul(i, width), field))
+}
+
+fn clause_node(in a: Ast, i: u32) -> ClauseNode {
+    a.clauses.get_or(
+        idx_from_raw[ClauseNode](i),
+        ClauseNode { name: none(), pats: none(), body: none() }
+    )
 }
 
 fn arg_node(in a: Ast, i: u32) -> ArgNode {
@@ -651,8 +755,13 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         kind = if n.kind == A_BREAK { X_BREAK } else { X_RETURN };
     } else if n.kind == A_CONTINUE {
         kind = X_CONTINUE;
+    } else if n.kind == A_CLOSURE {
+        closure(inout lw, inout ctx, in a, n, shift, inout w);
+        kind = X_CLOSURE;
+    } else if n.kind == A_HANDLE {
+        handler(inout lw, inout ctx, in a, n, shift, inout w);
+        kind = X_HANDLE;
     } else {
-        // A closure (15) or handler (16): not produced.
         lw.foreign = true;
     }
     lw.exprs.push(kind);
@@ -661,6 +770,232 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
     lw.exprs.extend(in w.as_slice());
     lw.expr_count = wrapping_add(lw.expr_count, 1);
     wrapping_sub(lw.expr_count, 1)
+}
+
+// ---------------------------------------------------------------- closures and handlers
+
+// The next payload pool entry (`Lw::payload`).
+fn payload(inout lw: Lw) -> u64 {
+    lw.pool_count = wrapping_add(lw.pool_count, 1);
+    wrapping_sub(lw.pool_count, 1)
+}
+
+// A closure row's payload (`Lw::expr`): pool entry, n, n params, body,
+// moves (each a whole binding: root, empty path).
+fn closure(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    n: ExprNode,
+    shift: u32,
+    inout w: ChunkSeq[u64]
+) {
+    let body = expr(inout lw, inout ctx, in a, n.e, shift);
+    w.push(payload(inout lw));
+    let k = list_len(in a, n.a);
+    w.push(k);
+    for i in 0..k {
+        param(inout ctx, in a, param_node(in a, list_at(in a, n.a, i)), none(), shift, inout w);
+    }
+    w.push(body);
+    let start = widen_u64(wrapping_add(n.start, shift));
+    let end = widen_u64(wrapping_add(n.end, shift));
+    let at = fact_at(in lw.facts, start, end);
+    if at == NONE64 || !fact_exact(in lw.facts, at) {
+        lw.foreign = true;
+        w.push(0);
+        return;
+    }
+    let count = u64_or(in lw.facts.counts, at);
+    let first = u64_or(in lw.facts.firsts, at);
+    w.push(count);
+    for i in 0..count {
+        w.push(widen_u64(u32_or(in lw.facts.names, wrapping_add(first, i))));
+        w.push(0);
+    }
+}
+
+// Whether expression `x` is a place: a name or a field of a place.
+fn is_place(in a: Ast, x: u32) -> bool {
+    if x == none() {
+        return false;
+    }
+    let n = expr_at(in a, x);
+    if n.kind == A_NAME {
+        return true;
+    }
+    n.kind == A_FIELD && is_place(in a, n.a)
+}
+
+// Whether expression `x` (or one inside it) is a name of
+// `names[first..first + count]` (context symbols): a use that may move an
+// outer binding.
+fn mentions(in lw: Lw, in ctx: Ctx, in a: Ast, x: u32, first: u64, count: u64) -> bool {
+    if x == none() {
+        return false;
+    }
+    let n = expr_at(in a, x);
+    if n.kind == A_NAME {
+        let t = name_text(in a, n.a);
+        let s = ctx.names.lookup(in t.as_bytes());
+        for i in 0..count {
+            if u32_or(in lw.facts.names, wrapping_add(first, i)) == s {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut kids = ChunkSeq::new[u32]();
+    if n.kind == A_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            kids.push(list_at(in a, n.a, i));
+        }
+    } else if n.kind == A_STRUCT {
+        for i in 0..list_len(in a, n.b) / STRUCT_FIELD_WIDTH {
+            kids.push(record_at(in a, n.b, i, STRUCT_FIELD_WIDTH, STRUCT_FIELD_VALUE));
+        }
+    } else if n.kind == A_BLOCK {
+        for i in 0..list_len(in a, n.a) {
+            kids.push(stmt_node(in a, list_at(in a, n.a, i)).value);
+        }
+        kids.push(n.b);
+    } else if n.kind == A_CALL {
+        kids.push(n.a);
+        for i in 0..list_len(in a, n.c) {
+            let arg = arg_node(in a, list_at(in a, n.c, i));
+            // An explicit `in` or `inout` place argument borrows its place
+            // (`Lower::argument`'s `Usage::Borrow`): no move.
+            if !(arg.explicit && arg.pass != PASS_SINK && is_place(in a, arg.expr)) {
+                kids.push(arg.expr);
+            }
+        }
+    } else if n.kind == A_FIELD
+        || n.kind == A_TRY
+        || n.kind == A_LOOP
+        || n.kind == A_BREAK
+        || n.kind == A_RETURN
+    {
+        kids.push(n.a);
+    } else if n.kind == A_UNARY {
+        kids.push(n.b);
+    } else if n.kind == A_BINARY || n.kind == A_ASSIGN {
+        kids.push(n.b);
+        kids.push(n.c);
+    } else if n.kind == A_INDEX || n.kind == A_RANGE {
+        kids.push(n.a);
+        kids.push(n.b);
+    } else if n.kind == A_IF {
+        kids.push(n.a);
+        kids.push(n.b);
+        kids.push(n.c);
+    } else if n.kind == A_MATCH {
+        kids.push(n.a);
+        for i in 0..list_len(in a, n.b) / ARM_WIDTH {
+            kids.push(record_at(in a, n.b, i, ARM_WIDTH, ARM_BODY));
+        }
+    } else if n.kind == A_FOR {
+        kids.push(n.b);
+        kids.push(n.c);
+    } else if n.kind == A_CLOSURE {
+        kids.push(n.e);
+    } else if n.kind == A_HANDLE {
+        kids.push(n.c);
+        kids.push(n.d);
+        for i in 0..list_len(in a, n.e) {
+            kids.push(clause_node(in a, list_at(in a, n.e, i)).body);
+        }
+    } else if n.kind != A_LITERAL && n.kind != A_CONTINUE {
+        // A kind this walk does not know: assume a use.
+        return true;
+    }
+    for i in 0..kids.len() {
+        let kid = match kids.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => none(),
+        };
+        if mentions(in lw, in ctx, in a, kid, first, count) {
+            return true;
+        }
+    }
+    false
+}
+
+// A handler row's payload (`Lw::expr`): pool entry, effect label, effect
+// name, n, n argument types, has state, state pattern, state expression,
+// body, the operation count, then the return clause and the operation
+// clauses (name, k, k patterns, body), the outgoing effects (a Row type),
+// moves.
+fn handler(
+    inout lw: Lw,
+    inout ctx: Ctx,
+    in a: Ast,
+    n: ExprNode,
+    shift: u32,
+    inout w: ChunkSeq[u64]
+) {
+    let has_state = n.b != none();
+    let mut state_pattern = NONE64;
+    let mut state_expr = NONE64;
+    if has_state {
+        state_pattern = pattern(inout lw, inout ctx, in a, n.b, shift);
+        state_expr = expr(inout lw, inout ctx, in a, n.c, shift);
+    }
+    let body = expr(inout lw, inout ctx, in a, n.d, shift);
+    let clause_count = list_len(in a, n.e);
+    let mut clauses = ChunkSeq::new[u64]();
+    for i in 0..clause_count {
+        let c = clause_node(in a, list_at(in a, n.e, i));
+        let k = list_len(in a, c.pats);
+        let mut pats = ChunkSeq::new[u64]();
+        for j in 0..k {
+            pats.push(pattern(inout lw, inout ctx, in a, list_at(in a, c.pats, j), shift));
+        }
+        let b = expr(inout lw, inout ctx, in a, c.body, shift);
+        clauses.push(name(inout ctx, in a, c.name));
+        clauses.push(k);
+        clauses.extend(in pats.as_slice());
+        clauses.push(b);
+    }
+    w.push(payload(inout lw));
+    let eff = effect_node(in a, n.a);
+    w.push(widen_u64(opt_sym(inout ctx, in a, eff.label)));
+    w.push(name(inout ctx, in a, eff.name));
+    let arg_count = list_len(in a, eff.args);
+    w.push(arg_count);
+    for i in 0..arg_count {
+        w.push(widen_u64(ty(inout ctx, in a, list_at(in a, eff.args, i))));
+    }
+    w.push(flag(has_state));
+    w.push(state_pattern);
+    w.push(state_expr);
+    w.push(body);
+    // The operation clauses follow the return clause.
+    w.push(wrapping_sub(clause_count, 1));
+    w.extend(in clauses.as_slice());
+    let start = widen_u64(wrapping_add(n.start, shift));
+    let end = widen_u64(wrapping_add(n.end, shift));
+    let at = fact_at(in lw.facts, start, end);
+    let row = if at == NONE64 {
+        NONE32
+    } else {
+        u32_or(in lw.facts.rows, at)
+    };
+    if at == NONE64 || fact_exact(in lw.facts, at) || row == NONE32 {
+        lw.foreign = true;
+        w.push(0);
+        w.push(0);
+        return;
+    }
+    let first = u64_or(in lw.facts.firsts, at);
+    let count = u64_or(in lw.facts.counts, at);
+    if mentions(in lw, in ctx, in a, n.c, first, count)
+        || mentions(in lw, in ctx, in a, n.d, first, count)
+    {
+        lw.foreign = true;
+    }
+    let outgoing = ctx.types.node(row).r2;
+    w.push(widen_u64(ctx.types.row_type(outgoing)));
+    w.push(0);
 }
 
 // ---------------------------------------------------------------- functions
@@ -870,9 +1205,9 @@ fn effect_entry(
     }
 }
 
-// The section's words (no payload pool: closures and handlers are not
-// produced); `foreign` says whether a closure or handler was met, and
-// `bodies` counts the functions with a body.
+// The section's words; `foreign` says whether a closure or handler with
+// unknown moves or effects was met, and `bodies` counts the functions
+// with a body.
 pub struct Section {
     words: ChunkSeq[u64],
     foreign: bool,
@@ -880,8 +1215,8 @@ pub struct Section {
     bodies: u64
 }
 
-pub fn lowering_section(inout ctx: Ctx, in w: Collected) -> Section {
-    let mut lw = lw_new();
+pub fn lowering_section(inout ctx: Ctx, in w: Collected, sink facts: Facts) -> Section {
+    let mut lw = lw_new(sink facts);
     let functions = sorted_keys(in w.c.functions);
     let mut fns = ChunkSeq::new[u64]();
     fns.push(functions.len());
@@ -899,7 +1234,7 @@ pub fn lowering_section(inout ctx: Ctx, in w: Collected) -> Section {
         effect_entry(inout ctx, in w, entry_at(in w.c.effects, id), in key, inout effs);
     }
     let mut out = ChunkSeq::new[u64]();
-    out.push(0);
+    out.push(lw.pool_count);
     out.extend(in fns.as_slice());
     out.extend(in effs.as_slice());
     out.push(lw.pat_count);

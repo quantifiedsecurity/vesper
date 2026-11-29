@@ -1,5 +1,5 @@
 //! `copy` and `affine` used as names space like names (self-hosting SH5
-//! lane 4, #1327), while the modes keep their spacing: `fn @copy (u64)`,
+//! lane 4, #1327), while the modes keep their spacing: `fn @copy(u64)`,
 //! `T: mod copy`, `p: P @@ copy` and `copy struct` are unchanged.
 use vesper_fmt::{Limits, format_source};
 
@@ -34,5 +34,5 @@ fn modes_keep_their_spacing() {
     assert!(out.contains("copy struct P"), "{out}");
     assert!(out.contains("p: P @@copy"), "{out}");
     assert!(out.contains("T: mod copy + Ord"), "{out}");
-    assert!(out.contains("fn @copy (u64) -> u64"), "{out}");
+    assert!(out.contains("fn @copy(u64) -> u64"), "{out}");
 }

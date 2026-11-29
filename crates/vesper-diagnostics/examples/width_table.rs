@@ -34,17 +34,37 @@ fn runs(value: impl Fn(char) -> u64, skip: u64) -> Vec<(u32, u32, u64)> {
 }
 
 fn table(name: &str, rows: &[(u32, u32, u64)], with_value: bool) -> String {
-    // `vesper fmt`'s layout: one line when it fits in 100 columns, else one
-    // element per line.
+    // `vesper fmt` packs scalar lists into rows when the whole list breaks.
+    const WIDTH: usize = 100;
+    const INDENT: &str = "    ";
     let array = |suffix: &str, f: &dyn Fn(&(u32, u32, u64)) -> u64| {
         let items: Vec<String> = rows.iter().map(|r| f(r).to_string()).collect();
         let head = format!("const {name}_{suffix}: [u64; {}] = [", rows.len());
         let line = format!("{head}{}];\n", items.join(", "));
-        if line.len() <= 101 {
-            line
-        } else {
-            format!("{head}\n    {}\n];\n", items.join(",\n    "))
+        if line.trim_end().len() <= WIDTH {
+            return line;
         }
+        let mut output = head;
+        let mut column = WIDTH;
+        for (i, item) in items.iter().enumerate() {
+            let comma = i + 1 < items.len();
+            let width = item.len() + usize::from(comma);
+            if column + 1 + width > WIDTH {
+                output.push('\n');
+                output.push_str(INDENT);
+                column = INDENT.len();
+            } else {
+                output.push(' ');
+                column += 1;
+            }
+            output.push_str(item);
+            if comma {
+                output.push(',');
+            }
+            column += width;
+        }
+        output.push_str("\n];\n");
+        output
     };
     let mut s = array("LO", &|r| r.0 as u64);
     s += &array("HI", &|r| r.1 as u64);

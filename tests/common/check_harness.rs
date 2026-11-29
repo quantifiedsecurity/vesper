@@ -60,6 +60,19 @@ pub struct Case {
     pub world: World,
 }
 
+/// Packages the Rust checker rejects (thousands of diagnostics, starting
+/// with the `Ffi` effect it does not know), so [`corpus`] would drop them
+/// anyway. Each takes 20 to 30 seconds and 1 to 3 GB to reject, and when
+/// the corpus workers check two or three of them at once the load passes
+/// 14 GB, more than a 15 GB cloud session has. Adding
+/// `packages/vesper-tempest` (#3031) moved them onto overlapping workers.
+/// Remove an entry once the Rust checker accepts that package.
+const RUST_CHECKER_REJECTS: &[&str] = &[
+    "crates/vesper-hybrid/modules/driver",
+    "packages/vesper-cli",
+    "packages/vesper-driver-passes",
+];
+
 /// The corpus files and package directories, in path order.
 fn corpus_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
     fn walk(dir: &Path, files: &mut Vec<PathBuf>, pkgs: &mut Vec<PathBuf>) {
@@ -78,7 +91,9 @@ fn corpus_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
                     continue;
                 }
                 if p.join("Loom.toml").exists() {
-                    pkgs.push(p.clone());
+                    if !RUST_CHECKER_REJECTS.contains(&relative(&p).as_str()) {
+                        pkgs.push(p.clone());
+                    }
                     continue;
                 }
                 walk(&p, files, pkgs);

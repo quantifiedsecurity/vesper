@@ -11,7 +11,9 @@
 //   id order, @vesper/place-ir's `put_names` and `put_types`), its world
 //   with the expression types and failing operations core typing found
 //   (rows.ves), then
-// - the lowering section over the collected sources (section.ves).
+// - the lowering section over the collected sources (section.ves), with
+//   the moves of closures and handlers and the handlers' outgoing effects
+//   core typing recorded.
 //
 // - rows.ves: core typing's text rows as the world's span tables.
 // - section.ves: the function, effect, pattern and expression rows.
@@ -28,7 +30,9 @@
 // IR check's diagnostics to Rust's (`lower_check_words`).
 
 use @vesper/check-collect::{checked_collected, region_active};
-use @vesper/check-core-typing::exprs::{check_exprs, ck_new};
+use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-core-typing::handlers::{handler_row};
+use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
 use @vesper/check-data::input::{Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind};
 use @vesper/check-data::util::{copy_seq};
@@ -39,7 +43,7 @@ use @vesper/place-ir-lower::ast::{read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use self::ircheck::{ir_body, name_ranks};
 use self::rows::{read_rows, set_world_rows};
-use self::section::{lowering_section};
+use self::section::{Facts, add_fact, facts_new, lowering_section};
 
 // The first word of `lower_input_words`: the stream follows `PRODUCED`;
 // any other value names why the module is declined.
@@ -54,8 +58,9 @@ const DECLINED_UNCHECKED: u64 = 3;
 // Core typing skipped a function or reported a diagnostic: not a clean
 // world.
 const DECLINED_TYPING: u64 = 4;
-// A closure or handler: its payload, captured moves and inferred effects
-// are not produced.
+// A closure or handler whose moves or outgoing effects are not known: a
+// handler whose state or body names an outer binding it could move, or
+// one whose outgoing effects core typing did not infer.
 const DECLINED_FOREIGN: u64 = 5;
 // A recorded type no type id spells, or a span past 32 bits.
 const DECLINED_ROWS: u64 = 6;
@@ -133,6 +138,21 @@ fn declined(code: u64) -> LowerInput {
     LowerInput { words: status(code), element_views: false }
 }
 
+// Core typing's moves of every closure and handler (moves.ves of
+// @vesper/check-core-typing) and each handler's outgoing effects.
+fn closure_facts(in ck: Ck) -> Facts {
+    let mut facts = facts_new();
+    for i in 0..moves_len(in ck.moves) {
+        let start = moves_start(in ck.moves, i);
+        let end = moves_end(in ck.moves, i);
+        let exact = moves_exact(in ck.moves, i);
+        let names = moves_names(in ck.moves, i);
+        let row = handler_row(in ck, start, end);
+        add_fact(inout facts, start, end, exact, in names, row);
+    }
+    facts
+}
+
 fn lower_input(in source: Str) -> LowerInput {
     let typing = typing_input_words(in source);
     if word_at(in typing, 0) != PRODUCED {
@@ -162,7 +182,8 @@ fn lower_input(in source: Str) -> LowerInput {
         return declined(DECLINED_ROWS);
     }
     set_world_rows(inout ck.ctx, in rows);
-    let section = lowering_section(inout ck.ctx, in w);
+    let facts = closure_facts(in ck);
+    let section = lowering_section(inout ck.ctx, in w, sink facts);
     if section.foreign {
         return declined(DECLINED_FOREIGN);
     }

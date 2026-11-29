@@ -33,6 +33,10 @@
 //!    `<target dir>/vesper-port-compiler`, so a plain
 //!    `cargo test -p <crate>` works with nothing installed.
 //!
+//! Under `cargo clippy`, or with [`CHECK_ONLY_ENV`] set to `1`, no object
+//! is built (nothing links one) and no binding is checked; the crate still
+//! gets [`CFG`], so the same code is linted and type-checked.
+//!
 //! In `build.rs` (under `#[cfg(feature = "vesper-port")]` for a crate whose
 //! port is optional):
 //!
@@ -66,6 +70,36 @@ pub const OBJECT_PACKAGES_ENV: &str = "VESPER_PORT_OBJECT_PACKAGES";
 pub const IN_COMPILER_BUILD_ENV: &str = "VESPER_PORT_IN_COMPILER_BUILD";
 /// The cfg [`Port::build`] sets on the crate being built.
 pub const CFG: &str = "vesper_port";
+/// Set to `1` for a check-only build (`cargo check`): no port is compiled,
+/// archived or linked, and no binding is checked. [`Port::build`] still
+/// sets [`CFG`], so the crate type-checks as it builds. `cargo clippy`
+/// gets the same without it (see [`CLIPPY_ENV`]).
+pub const CHECK_ONLY_ENV: &str = "VESPER_PORT_CHECK_ONLY";
+/// Set by `cargo clippy` for the whole build, build scripts included.
+/// Clippy links nothing, so a port object would go unused; skipping the
+/// compile keeps `cargo clippy` on a crate with many ports (vesper-hybrid
+/// has one per swapped module) within a cloud session's time. Bazel's
+/// clippy targets get prebuilt objects and are unaffected, and every
+/// `cargo build` or `cargo test` still compiles the ports and checks the
+/// bindings.
+pub const CLIPPY_ENV: &str = "CLIPPY_ARGS";
+/// The [`CHECK_ONLY_ENV`] value that turns check-only builds on.
+const CHECK_ONLY_ON: &str = "1";
+
+/// Whether a build script should skip compiling ports: under
+/// `cargo clippy` (`clippy` is [`CLIPPY_ENV`]) or with [`CHECK_ONLY_ENV`]
+/// (`check_only`) set to `1`.
+pub fn check_only(clippy: Option<&std::ffi::OsStr>, check_only: Option<&str>) -> bool {
+    clippy.is_some() || check_only == Some(CHECK_ONLY_ON)
+}
+
+/// [`check_only`] for the environment of the running build script.
+fn check_only_build() -> bool {
+    check_only(
+        std::env::var_os(CLIPPY_ENV).as_deref(),
+        std::env::var(CHECK_ONLY_ENV).ok().as_deref(),
+    )
+}
 
 /// One Vesper library linked into the crate being built.
 #[derive(Debug, Clone)]
@@ -137,6 +171,10 @@ impl Port {
             OBJECT_ENV,
             GENERATED_BINDING_ENV,
             IN_COMPILER_BUILD_ENV,
+            CHECK_ONLY_ENV,
+            // So a `cargo build` after `cargo clippy` reruns this script
+            // and compiles the ports a clippy run skipped.
+            CLIPPY_ENV,
             OBJECT_PACKAGES_ENV,
             stage2::BUILDER_ENV,
             stage2::WASMTIME_ENV,
@@ -163,6 +201,9 @@ impl Port {
         let source = dir.join(&self.source);
         for input in inputs(&source)? {
             println!("cargo:rerun-if-changed={}", input.display());
+        }
+        if check_only_build() {
+            return Ok(());
         }
         let extension = if target.contains("windows") {
             "obj"
@@ -795,7 +836,18 @@ fn env(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::vsys_target;
+    use super::{check_only, vsys_target};
+
+    #[test]
+    fn clippy_and_the_check_only_flag_skip_port_builds() {
+        let clippy = std::ffi::OsStr::new("[]");
+        assert!(check_only(Some(clippy), None));
+        assert!(check_only(Some(clippy), Some("0")));
+        assert!(check_only(None, Some("1")));
+        assert!(!check_only(None, None));
+        assert!(!check_only(None, Some("0")));
+        assert!(!check_only(None, Some("")));
+    }
 
     #[test]
     fn rust_targets_map_to_vsys_targets_by_arch_and_os() {
