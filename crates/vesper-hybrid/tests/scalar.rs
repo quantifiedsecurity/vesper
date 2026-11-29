@@ -219,6 +219,19 @@ fn emitted(stderr: &str, what: &str) -> u64 {
         .unwrap_or_else(|| panic!("no {what} report in {stderr:?}"))
 }
 
+/// The count of the hybrid's `driver built N native objects with
+/// @vesper/native-lib` line: objects whose every body came from Vesper
+/// without Rust's code generator (#1894).
+fn native_objects(stderr: &str) -> u64 {
+    stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("vesper-hybrid: driver built "))
+        .filter(|l| l.contains(" native objects with @vesper/native-lib"))
+        .and_then(|l| l.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no native-lib object report in {stderr:?}"))
+}
+
 /// The count of the hybrid's `codegen emitted N scalar requests` line.
 fn scalar_requests(stderr: &str) -> u64 {
     emitted(stderr, " scalar requests")
@@ -251,7 +264,7 @@ fn scalar_programs_match_the_default_compiler() {
             );
             let n = scalar_requests(&stderr);
             assert!(
-                n > 0,
+                n > 0 || native_objects(&stderr) > 0,
                 "{name} (optimize {optimize}): no scalar request answered from Vesper"
             );
             eprintln!(
@@ -277,9 +290,15 @@ fn scalar_bodies_match_the_default_compiler() {
             d == h,
             "bodies (optimize {optimize}): the hybrid object differs from the default compiler's"
         );
+        // Either the body hook lends Rust's code generator the bodies, or
+        // @vesper/native-lib builds the whole object.
         let n = emitted(&stderr, " function bodies");
+        let native = native_objects(&stderr);
         if optimize {
-            assert!(n >= 4, "only {n} function bodies from Vesper");
+            assert!(
+                n >= 4 || native > 0,
+                "only {n} function bodies from Vesper, {native} native-lib objects"
+            );
         }
         eprintln!("bodies (optimize {optimize}): {n} function bodies from Vesper, objects equal");
     }

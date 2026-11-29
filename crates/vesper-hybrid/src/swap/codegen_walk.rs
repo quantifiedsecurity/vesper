@@ -32,6 +32,11 @@ static FRAME_DECLINED: AtomicU64 = AtomicU64::new(0);
 /// Graphs whose block plan came from Vesper, and declined.
 static BLOCK_CALLS: AtomicU64 = AtomicU64::new(0);
 static BLOCK_DECLINED: AtomicU64 = AtomicU64::new(0);
+/// `vesper build` objects the Vesper driver asked @vesper/native-lib for
+/// (`driver_exe_request` made a request), and those that fell back to
+/// Rust's code generator because native-lib refused (#1894).
+pub(crate) static DRIVER_NATIVE_REQUESTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRIVER_NATIVE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// The `register_locals` hook of `vesper::codegen_swap` from `modules/codegen_walk`
 /// (#1509): `@vesper/native-walk` decides which scalar/parameter locals stay in
@@ -97,10 +102,9 @@ const EXE_SOURCE_LOCATIONS: u64 = 1;
 const EXE_EXPORTS: u64 = 1;
 // The calls task flag of an optimized entry (@vesper/codegen-calls `Task`).
 const TASK_OPTIMIZE: u64 = 1;
-// The opt-in switch of the executable path: Rust's object stays the default
-// until the path clears its flip gate (AGENTS.md, Rust-exit rules).
+// The opt-out switch of the executable path, `=0` for Rust's object (the
+// baseline of scripts/ci/flip-gate/driver-native.json).
 const DRIVER_NATIVE_SWITCH: &str = "VESPER_HYBRID_DRIVER_NATIVE";
-const DRIVER_NATIVE_ON: &str = "1";
 
 /// The @vesper/native-lib executable request the Vesper driver builds the
 /// object of `vesper build` and `vesper emit --format object` from
@@ -112,8 +116,8 @@ const DRIVER_NATIVE_ON: &str = "1";
 /// path does not cover (traces, a Windows target, an `inout` parameter,
 /// whose calls @vesper/native-lib does not lower as Rust does yet, or
 /// explicit `--target-features`, which native-lib's ISA does not read), a
-/// calls input that does not encode, or no `VESPER_HYBRID_DRIVER_NATIVE=1`
-/// (opt-in until the path clears its flip gate).
+/// calls input that does not encode, or `VESPER_HYBRID_DRIVER_NATIVE=0`
+/// (the baseline; the path cleared its flip gate, driver-native.json).
 pub(crate) fn driver_exe_request(
     world: &vesper::check::World,
     entry: &str,
@@ -121,8 +125,7 @@ pub(crate) fn driver_exe_request(
     optimize: bool,
     target_features: bool,
 ) -> Option<Vec<u8>> {
-    let opted_in = std::env::var_os(DRIVER_NATIVE_SWITCH).is_some_and(|v| v == DRIVER_NATIVE_ON);
-    if !opted_in || target_features || entry != EXE_ENTRY {
+    if env_off(DRIVER_NATIVE_SWITCH) || target_features || entry != EXE_ENTRY {
         return None;
     }
     let f = world.functions.get(entry)?;
@@ -246,5 +249,10 @@ pub(super) fn report() {
         "vesper-hybrid: native walk planned blocks for {} graphs from Vesper ({} declined)",
         BLOCK_CALLS.load(Relaxed),
         BLOCK_DECLINED.load(Relaxed),
+    );
+    eprintln!(
+        "vesper-hybrid: driver built {} native objects with @vesper/native-lib ({} fell back to Rust)",
+        DRIVER_NATIVE_REQUESTS.load(Relaxed) - DRIVER_NATIVE_FALLBACKS.load(Relaxed),
+        DRIVER_NATIVE_FALLBACKS.load(Relaxed),
     );
 }
