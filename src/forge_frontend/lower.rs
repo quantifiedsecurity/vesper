@@ -608,8 +608,8 @@ impl<'a> Builder<'a> {
                         Literal::Int(i128::from(value))
                     }
                     TokenKind::Str => Literal::String(
-                        serde_json::from_str::<String>(raw)
-                            .map_err(|_| LowerError::InvalidLiteral)?,
+                        crate::parser::string_literal_value(raw)
+                            .ok_or(LowerError::InvalidLiteral)?,
                     ),
                     TokenKind::Ident if raw == "true" => Literal::Bool(true),
                     TokenKind::Ident if raw == "false" => Literal::Bool(false),
@@ -930,11 +930,7 @@ impl Emitter<'_> {
                     let mut length = 2usize;
                     for ch in value.chars() {
                         self.budget.charge(ch.len_utf8())?;
-                        let n = match ch {
-                            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-                            c if c < '\u{20}' => 6,
-                            c => c.len_utf8(),
-                        };
+                        let n = crate::parser::string_scalar_source_len(ch);
                         length = checked_add(length, n)?;
                     }
                     let remaining = self
@@ -947,8 +943,7 @@ impl Emitter<'_> {
                         return Err(LowerError::Budget(Resource::Output));
                     }
                     self.budget.charge(length)?;
-                    let text =
-                        serde_json::to_string(value).map_err(|_| LowerError::InvalidLiteral)?;
+                    let text = crate::parser::quote_string_literal(value);
                     if text.len() != length {
                         return Err(LowerError::InvalidInventory("string rendering"));
                     }

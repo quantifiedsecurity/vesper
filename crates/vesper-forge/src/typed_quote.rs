@@ -426,7 +426,7 @@ fn lexical(kind: TokenKind, text: &str) -> Result<(), TypedError> {
         parsed.map_err(|_| TypedError::Lexical)?;
     }
     if kind == TokenKind::Str {
-        serde_json::from_str::<String>(text).map_err(|_| TypedError::Lexical)?;
+        vesper_syntax::parser::string_literal_value(text).ok_or(TypedError::Lexical)?;
     }
     Ok(())
 }

@@ -513,6 +513,8 @@ Raw strings open with `r"` or an `r` followed by one or more `#` characters and 
 
 Cooked multiline strings open with three quotes and a line break. The closing triple quote begins a line after optional spaces or tabs. Each nonblank content line must start with that exact indentation, which is stripped. Blank lines contribute empty lines. Content line breaks become LF, and the opening and closing delimiters contribute no line breaks. Interior double quotes may be unescaped. Cooked escapes apply within each content line.
 
+Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN`, and `\u{H}`. In a text literal, `\xNN` inserts the scalar U+00NN and `\u{H}` takes one to six hexadecimal digits. Surrogates and values above U+10FFFF are invalid in braced escapes. For example, migrate a JSON surrogate pair for U+1F600 to `\u{1f600}`.
+
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
 
 `<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
@@ -573,7 +575,7 @@ The following additions and migrations are design proposals. They describe how t
 
 Reserve `b"..."` and `b'c'` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A character literal `'c'` denotes one Unicode scalar of type `u32`. A byte literal `b'c'` denotes one `u8`, and a byte string denotes a read-only `Slice[u8]` over static storage. Byte literals accept ASCII source characters and byte escapes, so no UTF-8 encoding step changes their length. Invalid scalars, multiple characters in a character literal and out-of-range byte escapes receive lexical diagnostics.
 
-Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape.
+Byte literals use `\xNN` to insert the byte itself. Unicode escapes are for text and character literals.
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 
@@ -4551,7 +4553,7 @@ sys library LibLz4 (pkg_config = "liblz4 ^1.9.4", header = "lz4frame.h") {
 }
 ```
 
-`@link_name("symbol")` on a foreign `fn` supplies the C symbol as a C identifier. The declaration's own name remains its Vesper name. `fn flush();` is equivalent to `fn flush() -> ForeignVal[Unit];`. Callback type declarations require an explicit result. Existing manifests can also use `#[link_name = "symbol"]`.
+`@link_name("symbol")` on a foreign `fn` supplies the C symbol as a C identifier. The declaration's own name remains its Vesper name. `fn flush();` is equivalent to `fn flush() -> ForeignVal[Unit];`. Callback type declarations require an explicit result. Existing manifests can also use `#[link_name = "symbol"]`. Manifest strings recognize the cooked escapes and require the decoded value to contain only printable ASCII.
 
 A fixed byte count in a wire field such as `ByteArray[PAYLOAD_SIZE]` or `ZeroPad[PAD_SIZE]` may name an integer constant from the same `.vsys` library. The constant can be declared in either order relative to the wire struct. The compiler resolves the constant before checking field alignment and the wire layout. The byte count must be in `1..=1048576`.
 

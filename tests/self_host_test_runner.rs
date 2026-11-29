@@ -400,6 +400,24 @@ fn word_format_matches() {
 }
 
 #[test]
+fn escaped_attribute_strings_match_rust() {
+    let source = r##"
+@test
+@test_case("\0\xE9\u{1F642}\'")
+@test_case(r#"\n"#)
+fn probe(in value: Str) -> bool { value.len() > 0 }
+"##;
+    let parsed = parser::parse_for_tests(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let expected = rust_discover(source, &parsed.module.items, &[]).unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        optimized().discover(source, &parsed.module.items, &[]),
+        Ok(expected)
+    );
+}
+
+#[test]
 fn discovery_matches_rust_on_the_corpus() {
     let t = run_differential(optimized(), 1);
     assert_eq!(t.differ, 0, "{t:?}");

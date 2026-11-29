@@ -1012,7 +1012,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f() { if a {} b; loop {} c; for x in 0..n {} d; match x {} e; (if a {} else {}) f; if a { 1 } else if b { 2 } else { 3 } }",
         "fn f() -> self::m::T[u8] eff [self::E, a: super::F, @a/b::G[u8] | r] { g[self::T](x); self::m::f(); super::P { a: 1 }; @a/b::E::V }",
         // Literal values.
-        "fn f() { 0x1f; 1_000; 18446744073709551615; 18446744073709551616; 0x_; \"a\\n\\t\\\"\\\\\\/\\b\\f\\r\"; \"\\u00e9\\uD834\\uDD1E\"; \"\\uD800\"; \"\\q\"; \"é\" }",
+        "fn f() { 0x1f; 1_000; 18446744073709551615; 18446744073709551616; 0x_; \"a\\n\\t\\\"\\\\/\\u{8}\\u{c}\\r\"; \"\\u{e9}\\u{1D11E}\"; \"\\uD800\"; \"\\q\"; \"é\" }",
         "fn f() { 1.5; 0.1; 1e10; 1E-5; 2.5e+3; 1e400; 1e-400; 4.9e-324; 2.4e-324; 2.5e-324; 1.7976931348623157e308; 1.7976931348623159e308; 0.000; 00.5e-3 }",
         // Or-patterns (#1163): one arm per alternative sharing the body.
         "fn f(x: E) -> u8 { match x { E::A | E::B => 1, E::C(n) | E::D(n) => n, _ => { let y = 2; y } } }",
@@ -1229,6 +1229,18 @@ fn multiline_strings_match_rust_parse() {
 }
 
 #[test]
+fn cooked_escapes_match_rust_parse() {
+    for source in [
+        r#"fn f() { "\0\xE9\u{1F642}\'" }"#,
+        r#"fn f() { "\u{1F642}\u{10FFFF}" }"#,
+        "fn f() { \"\"\"\n  \\0\\x41\\u{1F642}\n  \"\"\" }",
+        r#"fn f() { "\u{D800}" }"#,
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
 fn prefixed_integer_literals_match_rust_parse() {
     let wide = format!("0B1{}", "0".repeat(127));
     let source = format!("fn f(x: [u8; 0b10]) {{ 0o7_7; 0B10_11; 0O10; [0b1; 0o2]; {wide} }}");
@@ -1347,7 +1359,7 @@ const FRAGMENTS: &[&str] = &[
     "\"s\"",
     "\"\\q\"",
     "\"\\uD800\"",
-    "\"\\u00e9\"",
+    "\"\\u{e9}\"",
     "\"",
     "\\",
     "/*",
@@ -1724,7 +1736,7 @@ const SMALL: &[&str] = &[
     "trait T[A: Tr] { type X: mod copy; fn f(in self); } model M: T for X { type X = i64; fn f(in self) {} }",
     "fn f() { match x { -1 => 0, S { a, b: _ } => 1, (c, D(e)) => 2 } handle E state s = 0 in { op() } with { return v => v, op(k) => k(1) } }",
     "fn f() { for i in 0..n { if a { continue; } else { break; } } loop {} region r(16) { x[a..b]; s[..]; f[u8](1); |y| y + 1 } }",
-    "fn f() { 1.5; 2e-3; \"a\\u00e9\\n\"; -1; [f(); 2] }",
+    "fn f() { 1.5; 2e-3; \"a\\u{e9}\\n\"; -1; [f(); 2] }",
 ];
 
 /// The JIT without optimization, the evaluator and an executable agree

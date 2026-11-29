@@ -3420,25 +3420,17 @@ impl<'a> Parser<'a> {
                 Some(Literal::Bool(false))
             }
             K::String => {
-                let s = self.bump();
-                if s.starts_with('r') {
-                    let quote = s.find('"').expect("raw string token has an opening quote");
-                    return Some(Literal::String(s[quote + 1..s.len() - quote].to_owned()));
-                }
-                if s.starts_with("\"\"\"") {
-                    return Some(Literal::String(multiline_string_value(&s).unwrap_or_else(
-                        || {
+                let token = self.bump();
+                Some(Literal::String(
+                    string_literal_value(&token).unwrap_or_else(|| {
+                        if token.starts_with("\"\"\"") {
                             self.error("invalid multiline string indentation or escape");
-                            String::new()
-                        },
-                    )));
-                }
-                Some(Literal::String(serde_json::from_str(&s).unwrap_or_else(
-                    |_| {
-                        self.error("invalid string escape");
+                        } else {
+                            self.error("invalid string escape");
+                        }
                         String::new()
-                    },
-                )))
+                    }),
+                ))
             }
             _ => None,
         }
@@ -3811,8 +3803,119 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Decode a complete string token from the Vesper lexer.
+pub fn string_literal_value(token: &str) -> Option<String> {
+    if token.starts_with('r') {
+        let quote = token.find('"')?;
+        let hashes = token.get(1..quote)?;
+        if !hashes.bytes().all(|byte| byte == b'#') {
+            return None;
+        }
+        return token
+            .get(quote + 1..)?
+            .strip_suffix(hashes)?
+            .strip_suffix('"')
+            .map(str::to_owned);
+    }
+    if token.starts_with("\"\"\"") {
+        return multiline_string_value(token);
+    }
+    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, false)
+}
+
+/// Size of one scalar when written inside a cooked source string.
+pub fn string_scalar_source_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\0' | '\n' | '\r' | '\t' => 2,
+        ch if ch < '\u{20}' => {
+            // A braced escape with one or two hex digits.
+            5 + usize::from(ch >= '\u{10}')
+        }
+        ch => ch.len_utf8(),
+    }
+}
+
+/// Write a cooked Vesper source literal for a string value.
+pub fn quote_string_literal(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::with_capacity(text.len() + 2);
+    literal.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => literal.push_str("\\\""),
+            '\\' => literal.push_str("\\\\"),
+            '\0' => literal.push_str("\\0"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            ch if ch < '\u{20}' => write!(literal, "\\u{{{:x}}}", ch as u32).unwrap(),
+            ch => literal.push(ch),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+fn hex_scalar(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().try_fold(0, |value, byte| {
+        Some(value * 16 + char::from(*byte).to_digit(16)?)
+    })
+}
+
+fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut value = String::with_capacity(bytes.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c < 32 && !(multiline && c == b'\t') {
+            return None;
+        }
+        if c != b'\\' {
+            i += 1;
+            continue;
+        }
+        value.push_str(&text[start..i]);
+        let escape = *bytes.get(i + 1)?;
+        i += 2;
+        let decoded = match escape {
+            b'"' | b'\'' | b'\\' => char::from(escape),
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'0' => '\0',
+            b'x' => {
+                let scalar = hex_scalar(bytes.get(i..i + 2)?)?;
+                i += 2;
+                char::from_u32(scalar)?
+            }
+            b'u' if bytes.get(i) == Some(&b'{') => {
+                let digits = i + 1;
+                let width = bytes
+                    .get(digits..)?
+                    .iter()
+                    .take(7)
+                    .position(|byte| *byte == b'}')?;
+                if width == 0 {
+                    return None;
+                }
+                let scalar = hex_scalar(bytes.get(digits..digits + width)?)?;
+                i = digits + width + 1;
+                char::from_u32(scalar)?
+            }
+            _ => return None,
+        };
+        value.push(decoded);
+        start = i;
+    }
+    value.push_str(&text[start..]);
+    Some(value)
+}
+
 fn multiline_string_value(token: &str) -> Option<String> {
-    let text = &token[3..token.len() - 3];
+    let text = token.strip_prefix("\"\"\"")?.strip_suffix("\"\"\"")?;
     let text = text
         .strip_prefix("\r\n")
         .or_else(|| text.strip_prefix('\n'))?;
@@ -3822,7 +3925,6 @@ fn multiline_string_value(token: &str) -> Option<String> {
         return None;
     }
     let mut result = String::with_capacity(body.len());
-    let mut quoted = String::new();
     for (i, line) in body.split('\n').enumerate() {
         if i != 0 {
             result.push('\n');
@@ -3832,23 +3934,7 @@ fn multiline_string_value(token: &str) -> Option<String> {
             continue;
         }
         let line = line.strip_prefix(indent)?;
-        // Interior quotes need no escapes in a triple-quoted string.
-        quoted.clear();
-        quoted.push('"');
-        let mut escaped = false;
-        for ch in line.chars() {
-            if !escaped && ch == '\t' {
-                quoted.push_str("\\t");
-                continue;
-            }
-            if !escaped && ch == '"' {
-                quoted.push('\\');
-            }
-            quoted.push(ch);
-            escaped = !escaped && ch == '\\';
-        }
-        quoted.push('"');
-        result.push_str(&serde_json::from_str::<String>(&quoted).ok()?);
+        result.push_str(&cooked_string_value(line, true)?);
     }
     Some(result)
 }

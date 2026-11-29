@@ -1,10 +1,11 @@
 // Literal text: the values `vesper_syntax::parser` gives Float and String
 // tokens. A Float is `str::parse::<f64>` (correctly rounded, ties to even,
 // overflow to infinity), ignoring `_` separators and rounding with a small
-// big-integer type. A String is `serde_json::from_str` of the token (JSON
-// escapes, surrogate pairs), or the empty string when that fails.
+// big-integer type. Strings follow the cooked and raw literal rules of
+// the front end; an invalid string yields an empty value.
 
 use @vesper/front::lex::{multiline_layout, multiline_line, triple_quote_at};
+use @vesper/front::util::{text_escape};
 
 // ---------------------------------------------------------------- strings
 
@@ -15,49 +16,19 @@ fn tb(in s: String, i: u64) -> u8 {
     }
 }
 
-fn hex_digit(c: u8) -> u64 {
-    if c >= 48 && c <= 57 {
-        widen_u64(wrapping_sub(c, 48))
-    } else if c >= 97 && c <= 102 {
-        widen_u64(wrapping_sub(c, 87))
-    } else if c >= 65 && c <= 70 {
-        widen_u64(wrapping_sub(c, 55))
-    } else {
-        16
-    }
-}
-
-// Four hex digits at `at` before `end`, or 65536.
-fn hex4(in s: String, at: u64, end: u64) -> u64 {
-    if wrapping_add(at, 4) > end {
-        return 65536;
-    }
-    let mut v: u64 = 0;
-    for j in at..wrapping_add(at, 4) {
-        let d = hex_digit(tb(in s, j));
-        if d == 16 {
-            return 65536;
-        }
-        v = wrapping_add(wrapping_shl_u64(v, 4), d);
-    }
-    v
-}
-
-fn push_cp(inout out: String, cp: u64) {
-    let ok = out.push_char(wrapping_u32(cp));
-    if !ok {
+// Appends the value of the token in start..end to the cleared output.
+pub fn decode_string(in s: String, start: u64, end: u64, inout out: String) {
+    if !try_decode_string(in s, start, end, inout out) {
         out.clear();
     }
 }
 
-// Appends the JSON value of String token `start..end` of `s` to `out` (which
-// the caller cleared); leaves `out` empty for an invalid string.
-pub fn decode_string(in s: String, start: u64, end: u64, inout out: String) {
+pub fn try_decode_string(in s: String, start: u64, end: u64, inout out: String) -> bool {
     if tb(in s, start) == 114 {
         let mut quote = wrapping_add(start, 1);
         loop {
             if quote >= end {
-                return;
+                return false;
             }
             if tb(in s, quote) == 34 {
                 break;
@@ -68,16 +39,15 @@ pub fn decode_string(in s: String, start: u64, end: u64, inout out: String) {
         let stop = wrapping_sub(end, wrapping_sub(quote, start));
         if content <= stop && stop <= end {
             out.push_str(in s[content..stop]);
+            return true;
         }
-        return;
+        return false;
     }
     let bytes = s.as_bytes();
     if triple_quote_at(in bytes, start) {
-        if !decode_multiline(in s, in bytes, start, end, inout out) {
-            out.clear();
-        }
-    } else if !decode_cooked(in s, wrapping_add(start, 1), wrapping_sub(end, 1), false, inout out) {
-        out.clear();
+        decode_multiline(in s, in bytes, start, end, inout out)
+    } else {
+        decode_cooked(in s, wrapping_add(start, 1), wrapping_sub(end, 1), false, inout out)
     }
 }
 
@@ -118,6 +88,7 @@ fn decode_multiline(
 }
 
 fn decode_cooked(in s: String, start: u64, stop: u64, multiline: bool, inout out: String) -> bool {
+    let bytes = s.as_bytes();
     let mut j = start;
     let mut run = j;
     loop {
@@ -135,60 +106,14 @@ fn decode_cooked(in s: String, start: u64, stop: u64, multiline: bool, inout out
             if run < j {
                 out.push_str(in s[run..j]);
             }
-            let d = tb(in s, wrapping_add(j, 1));
-            let simple: u64 = if d == 34 {
-                34
-            } else if d == 92 {
-                92
-            } else if d == 47 {
-                47
-            } else if d == 98 {
-                8
-            } else if d == 102 {
-                12
-            } else if d == 110 {
-                10
-            } else if d == 114 {
-                13
-            } else if d == 116 {
-                9
-            } else {
-                0
+            let (scalar, next) = match text_escape(in bytes, j, stop) {
+                Option::Some(escape) => escape,
+                Option::None => return false,
             };
-            if simple != 0 {
-                push_cp(inout out, simple);
-                j = wrapping_add(j, 2);
-            } else if d == 117 {
-                let v = hex4(in s, wrapping_add(j, 2), stop);
-                if v == 65536 {
-                    return false;
-                }
-                j = wrapping_add(j, 6);
-                if v >= 55296 && v <= 56319 {
-                    if tb(in s, j) != 92 || tb(in s, wrapping_add(j, 1)) != 117 {
-                        return false;
-                    }
-                    let lo = hex4(in s, wrapping_add(j, 2), stop);
-                    if lo < 56320 || lo > 57343 {
-                        return false;
-                    }
-                    j = wrapping_add(j, 6);
-                    let cp = wrapping_add(
-                        65536,
-                        wrapping_add(
-                            wrapping_shl_u64(wrapping_sub(v, 55296), 10),
-                            wrapping_sub(lo, 56320)
-                        )
-                    );
-                    push_cp(inout out, cp);
-                } else if v >= 56320 && v <= 57343 {
-                    return false;
-                } else {
-                    push_cp(inout out, v);
-                }
-            } else {
+            if !out.push_char(scalar) {
                 return false;
             }
+            j = next;
             run = j;
         } else {
             j = wrapping_add(j, 1);
@@ -622,9 +547,9 @@ test {
     // @case empty(in "\"\"", in "")
     // @case ascii_run(in "\"abc\"", in "abc")
     // @case utf8_run(in "\"é水\"", in "é水")
-    // @case simple_escapes(in "\"a\\n\\t\\r\\b\\f\\/\\\\\\\"z\"", in "a\n\t\r\b\f/\\\"z")
-    // @case bmp_escape(in "\"x\\u4E2Dy\"", in "x中y")
-    // @case surrogate_pair(in "\"\\uD83D\\uDE00\"", in "😀")
+    // @case simple_escapes(in "\"a\\n\\t\\r\\u{8}\\u{c}/\\\\\\\"z\"", in "a\n\t\r\u{8}\u{c}/\\\"z")
+    // @case bmp_escape(in "\"x\\u{4E2D}y\"", in "x中y")
+    // @case supplementary_scalar(in "\"\\u{1F600}\"", in "😀")
     // @case invalid_escape_clears_prefix(in "\"abc\\q\"", in "")
     // @case truncated_hex_clears_prefix(in "\"abc\\u12\"", in "")
     // @case invalid_hex_clears_prefix(in "\"abc\\u00x1\"", in "")
@@ -633,16 +558,16 @@ test {
     // @case invalid_second_surrogate(in "\"abc\\uD83D\\u0041\"", in "")
     // @case raw_control_character(in "\"a\nb\"", in "")
     // @case space_is_not_control(in "\"a b\"", in "a b")
-    // @case hex_digit_boundaries(in "\"\\u004A\\u004F\\u006a\\u006f\\u0039\"", in "JOjo9")
-    // @case first_surrogate_pair(in "\"\\uD800\\uDC00\"", in "𐀀")
-    // @case last_surrogate_pair(in "\"\\uDBFF\\uDFFF\"", in "􏿿")
+    // @case hex_digit_boundaries(in "\"\\u{4A}\\u{4F}\\u{6a}\\u{6f}\\u{39}\"", in "JOjo9")
+    // @case first_supplementary_scalar(in "\"\\u{10000}\"", in "𐀀")
+    // @case largest_unicode_scalar(in "\"\\u{10FFFF}\"", in "􏿿")
     // @case surrogate_at_lower_boundary_is_invalid(in "\"before\\uD800\"", in "")
     // @case surrogate_at_upper_boundary_is_invalid(in "\"before\\uDFFF\"", in "")
     // @case surrogate_followed_by_non_escape(in "\"before\\uD800abc\"", in "")
     // @case surrogate_followed_by_wrong_escape(in "\"before\\uD800\\n\"", in "")
-    // @case second_surrogate_above_maximum(in "\"before\\uD800\\uE000\"", in "")
-    // @case before_surrogates(in "\"\\uD7FF\"", in "퟿")
-    // @case after_surrogates(in "\"\\uE000\"", in "")
+    // @case second_surrogate_above_maximum(in "\"before\\uD800\\u{E000}\"", in "")
+    // @case before_surrogates(in "\"\\u{D7FF}\"", in "퟿")
+    // @case after_surrogates(in "\"\\u{E000}\"", in "")
     // @case high_surrogate_wrong_escape_with_low_digits(in "\"\\uD800\\tDC00\"", in "")
     // @case first_isolated_low_with_suffix(in "\"before\\uDC00after\"", in "")
     // @case last_isolated_low_with_suffix(in "\"before\\uDFFFafter\"", in "")

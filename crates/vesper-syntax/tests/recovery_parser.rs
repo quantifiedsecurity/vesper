@@ -128,9 +128,44 @@ fn multiline_strings_strip_the_closing_indentation() {
     for source in [
         "fn f() { \"\"\"inline\n\"\"\" }",
         "fn f() { \"\"\"\nless indentation\n  \"\"\" }",
-        "fn f() { \"\"\"\n  invalid \\x41\n  \"\"\" }",
+        "fn f() { \"\"\"\n  invalid \\x4\n  \"\"\" }",
     ] {
         assert!(!parser::parse(source).diagnostics.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn cooked_escape_values_preserve_scalars_and_nul() {
+    use vesper_syntax::ast::{ExprKind, Item, Literal};
+
+    let source = r#"fn f() { "\0\xE9\u{1F642}\'" }"#;
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected a function");
+    };
+    let ExprKind::Block {
+        tail: Some(tail), ..
+    } = &function.body.as_ref().unwrap().kind
+    else {
+        panic!("expected a block with a tail expression");
+    };
+    assert!(matches!(&tail.kind, ExprKind::Literal(Literal::String(text)) if text == "\0é🙂'"));
+    for escape in [
+        r"\x4",
+        r"\xGG",
+        r"\u{}",
+        r"\u{D800}",
+        r"\u{110000}",
+        r"\u{0000000}",
+        r"\u0041",
+        r"\uD83D\uDE42",
+        r"\/",
+        r"\b",
+        r"\f",
+    ] {
+        let source = format!(r#"fn f() {{ "{escape}" }}"#);
+        assert!(!parser::parse(&source).diagnostics.is_empty(), "{source}");
     }
 }
 

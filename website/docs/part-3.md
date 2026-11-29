@@ -721,7 +721,7 @@ Packages declare foreign C or Rust bindings in `.vsys` files listed under `[pack
         fn LZ4F_freeDecompressionContext(sink ctx: Lz4DecompressCtx) -> ForeignVal[usize];
     }
 
-`@link_name("symbol")` lets a foreign `fn` use a different C symbol from its Vesper name. An import such as `fn flush();` has result `ForeignVal[Unit]`. Callback type declarations require an explicit result.
+`@link_name("symbol")` lets a foreign `fn` use a different C symbol from its Vesper name. An import such as `fn flush();` has result `ForeignVal[Unit]`. Callback type declarations require an explicit result. Manifest strings accept cooked escapes such as `\x5f` for `_` and require printable ASCII after decoding.
 
 `ByteArray[SIZE]` and `ZeroPad[SIZE]` may refer to an integer constant declared anywhere in the same `.vsys` library. The resolved byte counts go through the usual wire-layout checks.
 

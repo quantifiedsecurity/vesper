@@ -83,6 +83,43 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(u64, usize), Error> {
     }
     Ok((value, at))
 }
+fn manifest_escape(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let code = *bytes.get(start)?;
+    let next = start + 1;
+    let simple = match code {
+        b'"' | b'\'' | b'\\' => u32::from(code),
+        b'0' => 0,
+        b'n' => u32::from(b'\n'),
+        b'r' => u32::from(b'\r'),
+        b't' => u32::from(b'\t'),
+        b'x' | b'u' => {
+            let (digits, end) = if code == b'x' {
+                (bytes.get(next..next + 2)?, next + 2)
+            } else {
+                if bytes.get(next) != Some(&b'{') {
+                    return None;
+                }
+                let first = next + 1;
+                let width = bytes
+                    .get(first..)?
+                    .iter()
+                    .take(7)
+                    .position(|byte| *byte == b'}')?;
+                if width == 0 {
+                    return None;
+                }
+                (bytes.get(first..first + width)?, first + width + 1)
+            };
+            let scalar = digits.iter().try_fold(0, |value, byte| {
+                Some(value * 16 + char::from(*byte).to_digit(16)?)
+            })?;
+            return char::from_u32(scalar).map(|_| (scalar, end));
+        }
+        _ => return None,
+    };
+    Some((simple, next))
+}
+
 fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
     if source.len() > limits.source_bytes {
         return Err(Error::new(
@@ -143,26 +180,21 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                         closed = true;
                         break;
                     }
-                    let c = if bytes[at] == b'\\' {
-                        at += 1;
-                        match bytes.get(at) {
-                            Some(b'"') => b'"',
-                            Some(b'\\') => b'\\',
-                            _ => {
-                                return Err(Error::new(
-                                    ErrorKind::Syntax,
-                                    start..at,
-                                    "only quote/backslash string escapes are supported",
-                                ));
-                            }
-                        }
+                    let (scalar, next) = if bytes[at] == b'\\' {
+                        manifest_escape(bytes, at + 1).ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Syntax,
+                                start..at + 1,
+                                "invalid manifest string escape",
+                            )
+                        })?
                     } else {
-                        bytes[at]
+                        (u32::from(bytes[at]), at + 1)
                     };
-                    if !(0x20..=0x7e).contains(&c) {
+                    if !(0x20..=0x7e).contains(&scalar) {
                         return Err(Error::new(
                             ErrorKind::Syntax,
-                            start..at + 1,
+                            start..next,
                             "manifest strings must be printable ASCII",
                         ));
                     }
@@ -173,8 +205,8 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                             "string byte budget exceeded",
                         ));
                     }
-                    s.push(c as char);
-                    at += 1;
+                    s.push(char::from_u32(scalar).expect("checked ASCII"));
+                    at = next;
                 }
                 if !closed {
                     return Err(Error::new(

@@ -142,7 +142,7 @@ fn small_sources_match_rust() {
         // A variant named like a builtin trait is no path call of it.
         "enum K { Hash, Lru } fn n(k: K) -> u64 { match k { K::Hash => 1, K::Lru => 2 } }",
         // An escape outside a string literal spells nothing.
-        "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
+        "// a \\u{45}q:: escape\nfn p() -> u64 { 1 }",
         // The Beacon prelude's declarations come first, at their own spans.
         "fn t() -> u64 eff [Trace] { let s = Trace::start_span(1, \"t\"); Trace::emit_ok(s, 0); 1 }",
         // A module declaring a prelude name keeps its own.
@@ -165,8 +165,8 @@ fn elaborated_sources_decline() {
     let sources = [
         "fn f(a: u64, b: u64) -> bool { Eq::eq(a, b) }",
         // An escape spells a path call's needle in a decoded literal.
-        "fn g() -> u64 { let s = \"\\u0045q::eq\"; 1 }",
-        "fn h() -> u64 { let s = \"\\u004frdering\"; 1 }",
+        "fn g() -> u64 { let s = \"\\u{45}q::eq\"; 1 }",
+        "fn h() -> u64 { let s = \"\\u{4f}rdering\"; 1 }",
         // The Beacon prelude's `Telemetrable` trait.
         "fn r(x: u64) -> u64 eff [Trace] { Telemetrable::attr(x); 1 }",
     ];
