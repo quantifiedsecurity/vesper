@@ -2,7 +2,10 @@
 // The plan, layout and lowering produce a core Wasm module and WIT.
 
 use self::enc::{Code, code_new};
-use self::err::{WErr, E_MISSING_ENTRY, E_GENERIC_ENTRY, E_INOUT_ENTRY, werr, werr_syms};
+use self::err::{
+    WErr, E_MISSING_ENTRY, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_OPEN_ENTRY_ROW,
+    E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT, werr, werr_syms
+};
 use @vesper/check-data::util::{push_decimal, w};
 use self::module::{Builder, builder_new};
 use self::ir::{Facts, read_facts, ir_new};
@@ -282,6 +285,9 @@ pub enum WasmModuleResult {
     WasmMissingEntry,
     WasmGenericEntry,
     WasmInoutEntry,
+    WasmOpenEntryRow,
+    WasmInvalidHostCapability(ChunkSeq[u8], String),
+    WasmUnhandledEntryEffect(ChunkSeq[u8]),
     WasmDeclined,
 }
 
@@ -292,26 +298,58 @@ pub fn wasm_backend_module(
     inout core: ChunkSeq[u8],
     inout wit: ChunkSeq[u8]
 ) -> WasmModuleResult {
-    handle Fail[WErr] in {
+    let no_error: u8 = 255;
+    let e = handle Fail[WErr] in {
         let (core_bytes, wit_bytes, functions, handlers) = compile(in input);
         core = core_bytes;
         wit = wit_bytes;
-        WasmModuleResult::WasmModule
+        werr(no_error, 0, 0)
     } with {
         return value => value,
-        raise(e, resume) => {
-            if e.kind == K_ENTRY {
-                match e.site {
-                    E_MISSING_ENTRY => WasmModuleResult::WasmMissingEntry,
-                    E_GENERIC_ENTRY => WasmModuleResult::WasmGenericEntry,
-                    E_INOUT_ENTRY => WasmModuleResult::WasmInoutEntry,
-                    _ => WasmModuleResult::WasmDeclined,
-                }
-            } else {
-                WasmModuleResult::WasmDeclined
-            }
-        },
+        raise(e, _) => e,
+    };
+    if e.kind == no_error {
+        return WasmModuleResult::WasmModule;
     }
+    if e.kind == K_ENTRY {
+        match e.site {
+            E_MISSING_ENTRY => WasmModuleResult::WasmMissingEntry,
+            E_GENERIC_ENTRY => WasmModuleResult::WasmGenericEntry,
+            E_INOUT_ENTRY => WasmModuleResult::WasmInoutEntry,
+            E_OPEN_ENTRY_ROW => WasmModuleResult::WasmOpenEntryRow,
+            E_INVALID_HOST_CAPABILITY => {
+                let mut reader = Reader { pos: 0 };
+                let ctx = read_ctx(inout reader, in input);
+                let signature = if ctx.names.spells(e.detail_sym, in "Stdout".as_bytes()) {
+                    "`fn write(s: String);`"
+                } else if ctx.names.spells(e.detail_sym, in "Clock".as_bytes()) {
+                    "`fn now_ns() -> u64;`"
+                } else {
+                    "the built-in Beacon `Trace` prelude"
+                };
+                let mut name = ChunkSeq::new[u8]();
+                ctx.names.write(e.detail_sym, inout name);
+                WasmModuleResult::WasmInvalidHostCapability(name, signature)
+            },
+            E_UNHANDLED_ENTRY_EFFECT => {
+                WasmModuleResult::WasmUnhandledEntryEffect(entry_effect_name(
+                    in input,
+                    e.detail_sym
+                ))
+            },
+            _ => WasmModuleResult::WasmDeclined,
+        }
+    } else {
+        WasmModuleResult::WasmDeclined
+    }
+}
+
+fn entry_effect_name(in input: Slice[u8], effect: u32) -> ChunkSeq[u8] {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in input);
+    let mut name = ChunkSeq::new[u8]();
+    ctx.names.write(effect, inout name);
+    name
 }
 
 pub fn wasm_backend_compile_diag(in input: Str) -> ChunkSeq[u64] {
