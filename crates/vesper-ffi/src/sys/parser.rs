@@ -626,13 +626,55 @@ impl Parser {
         if !c_identifier(&symbol) {
             return Err(self.error(ErrorKind::Syntax, "link_name must be a C identifier"));
         }
-        if !self.is_word("fn") {
-            return Err(self.error(
-                ErrorKind::Syntax,
-                "link_name applies to the `fn` that follows it",
-            ));
-        }
         Ok(symbol)
+    }
+
+    fn cfg_attribute(&mut self, target: Target) -> Result<bool, Error> {
+        self.expect(b'@')?;
+        self.keyword("cfg")?;
+        self.expect(b'(')?;
+        let mut os = None;
+        let mut arch = None;
+        loop {
+            let key = self.word()?;
+            self.expect(b'=')?;
+            let value = self.text()?;
+            let (condition, matches) = match key.as_str() {
+                "os" => {
+                    let matches = match value.as_str() {
+                        "linux" => matches!(target, Target::LinuxX86_64 | Target::LinuxAarch64),
+                        "macos" => target == Target::DarwinAarch64,
+                        "windows" => target == Target::WindowsX86_64,
+                        _ => {
+                            return Err(
+                                self.error(ErrorKind::Target, "unknown @cfg operating system")
+                            );
+                        }
+                    };
+                    (&mut os, matches)
+                }
+                "arch" => {
+                    let matches = match value.as_str() {
+                        "x86_64" => matches!(target, Target::LinuxX86_64 | Target::WindowsX86_64),
+                        "aarch64" => matches!(target, Target::LinuxAarch64 | Target::DarwinAarch64),
+                        _ => return Err(self.error(ErrorKind::Target, "unknown @cfg architecture")),
+                    };
+                    (&mut arch, matches)
+                }
+                _ => return Err(self.error(ErrorKind::Syntax, "@cfg accepts os and arch")),
+            };
+            if condition.replace(matches).is_some() {
+                return Err(self.error(ErrorKind::Duplicate, "duplicate @cfg option"));
+            }
+            if self.eat(b')') {
+                break;
+            }
+            self.expect(b',')?;
+            if self.eat(b')') {
+                break;
+            }
+        }
+        Ok(os.unwrap_or(true) && arch.unwrap_or(true))
     }
     /// `fn symbol(..) -> ForeignVal[T];`, or with `keyword` "callback",
     /// `callback Name(..) -> ForeignVal[T];`: the signature of a C
@@ -1469,38 +1511,57 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
     let mut extern_types: Vec<ExternTypeDescriptor> = vec![];
     let mut consts = vec![];
     while !p.eat(b'}') {
+        let mut active = true;
+        let mut link_name = None;
+        while matches!(p.peek_punct(0), Some(b'#' | b'@')) {
+            if p.peek_punct(0) == Some(b'@') && p.peek_word(1) == Some("cfg") {
+                active &= p.cfg_attribute(target)?;
+            } else if link_name.replace(p.link_attribute()?).is_some() {
+                return Err(p.error(ErrorKind::Duplicate, "duplicate link_name attribute"));
+            }
+        }
+        if link_name.is_some() && !p.is_word("fn") {
+            return Err(p.error(
+                ErrorKind::Syntax,
+                "link_name applies to the `fn` that follows it",
+            ));
+        }
         if p.is_word("wire") {
-            if raw_structs.len() >= limits.wire_structs {
+            if active && raw_structs.len() >= limits.wire_structs {
                 return Err(p.error(ErrorKind::Limit, "wire struct declaration budget exceeded"));
             }
-            raw_structs.push(p.wire_struct()?);
+            let declaration = p.wire_struct()?;
+            if active {
+                raw_structs.push(declaration);
+            }
         } else if p.is_word("enum") {
-            if enums.len() >= limits.enums {
+            if active && enums.len() >= limits.enums {
                 return Err(p.error(ErrorKind::Limit, "enum declaration budget exceeded"));
             }
-            enums.push(p.enumeration()?);
+            let declaration = p.enumeration()?;
+            if active {
+                enums.push(declaration);
+            }
         } else if p.is_word("const") {
-            if consts.len() >= limits.variants {
+            if active && consts.len() >= limits.variants {
                 return Err(p.error(ErrorKind::Limit, "constant declaration budget exceeded"));
             }
-            consts.push(p.constant()?);
+            let declaration = p.constant()?;
+            if active {
+                consts.push(declaration);
+            }
         } else if (p.is_word("linear") || p.is_word("affine")) && p.peek_word(1) == Some("extern") {
-            if extern_types.len() >= limits.enums {
+            if active && extern_types.len() >= limits.enums {
                 return Err(p.error(ErrorKind::Limit, "extern type declaration budget exceeded"));
             }
-            extern_types.push(p.extern_type()?);
-        } else if p.is_word("fn")
-            || p.is_word("callback")
-            || matches!(p.peek_punct(0), Some(b'#' | b'@'))
-        {
-            if raw_functions.len() >= limits.functions {
+            let declaration = p.extern_type()?;
+            if active {
+                extern_types.push(declaration);
+            }
+        } else if p.is_word("fn") || p.is_word("callback") {
+            if active && raw_functions.len() >= limits.functions {
                 return Err(p.error(ErrorKind::Limit, "function declaration budget exceeded"));
             }
-            let link_name = if matches!(p.peek_punct(0), Some(b'#' | b'@')) {
-                Some(p.link_attribute()?)
-            } else {
-                None
-            };
             let keyword = if p.is_word("callback") {
                 "callback"
             } else {
@@ -1511,7 +1572,9 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
             if f.indirect && f.variadic.is_some() {
                 return Err(p.error(ErrorKind::Unsupported, "a callback type cannot be variadic"));
             }
-            raw_functions.push(f);
+            if active {
+                raw_functions.push(f);
+            }
         } else {
             return Err(p.error(
                 ErrorKind::Unsupported,
