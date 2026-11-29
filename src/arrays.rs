@@ -358,7 +358,14 @@ fn lower_expr(e: &mut Expr, types: &mut TypeMap) {
                 return;
             };
             let at = l.span.clone();
-            pair(types, &at, index, &element_ty);
+            let value_ty = if op.strip_suffix('=').is_some_and(crate::numeric::is_shift) {
+                type_at(types, r)
+                    .map(crate::numeric::default_type)
+                    .unwrap_or(Type::Infer)
+            } else {
+                element_ty
+            };
+            pair(types, &at, index, &value_ty);
             let operands = Expr {
                 kind: ExprKind::Tuple(vec![(**index).clone(), (**r).clone()]),
                 span: at,

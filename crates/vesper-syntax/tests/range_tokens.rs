@@ -1,6 +1,25 @@
 use vesper_syntax::lexer::{TokenKind as K, lex};
 
 #[test]
+fn script_prefix_is_lossless_and_only_allowed_at_the_start() {
+    let source = "\u{feff}#!/usr/bin/env vesper\r\n//! script\r\nfn main() -> i64 { 0 }";
+    let (tokens, diagnostics) = lex(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(tokens[0].kind, K::Bom);
+    assert_eq!(tokens[1].kind, K::Shebang);
+    assert_eq!(&source[tokens[1].span.clone()], "#!/usr/bin/env vesper");
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| &source[token.span.clone()])
+            .collect::<String>(),
+        source
+    );
+    assert!(!lex("\n#!/usr/bin/env vesper").1.is_empty());
+    assert!(!lex(" \u{feff}fn main() -> i64 { 0 }").1.is_empty());
+}
+
+#[test]
 fn range_punctuation_is_lossless_and_uses_longest_match() {
     let source = "a[0..mid] u64 is 1..=4096 1.25 1..2 ... ..== .";
     let (tokens, diagnostics) = lex(source);

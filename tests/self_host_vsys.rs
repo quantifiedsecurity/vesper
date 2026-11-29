@@ -118,6 +118,41 @@ fn vsys_matches_rust_across_repo_and_errors() {
         "expected >= 10 valid .vsys cases, got {checked_ok}"
     );
 
+    let header = r#"sys library Spellings (target = "@TARGET@", abi = "@ABI@", link = "dynamic", name = "c", artifact = "blake3:@DIGEST@")"#;
+    for body in [
+        r#"@link_name("_cleanup2") fn close(n: u64); fn flush();"#,
+        r#"#[link_name = "_cleanup2"] fn close(n: u64) -> ForeignVal[Unit]; fn flush() -> ForeignVal[Unit];"#,
+        "wire struct Frame { payload: ByteArray[COUNT], padding: ZeroPad[PAD], word: u32 }
+         const COUNT: u32 = 3; const PAD: u8 = 1;",
+    ] {
+        let src = fill_placeholders(&format!("{header} {{ {body} }}"), TARGETS[0]);
+        let rust = sys::parse(&src, Limits::default()).unwrap();
+        let vesper = unpack_bytes(&entry.words(src.as_bytes()));
+        assert_eq!(vesper.first(), Some(&0), "{body}");
+        assert_eq!(&vesper[1..], rust.canonical_bytes(), "{body}");
+    }
+    for body in [
+        r#"@link_name("a-b") fn bad();"#,
+        r#"@link_name("bad") callback F() -> ForeignVal[Unit];"#,
+        r#"@link_name("a") @link_name("b") fn bad();"#,
+        "callback F(); fn good();",
+        "fn bad() -> Unit;",
+        "wire struct Frame { payload: ByteArray[UNKNOWN] } fn good();",
+        "wire struct Frame { payload: ByteArray[COUNT] } const COUNT: i8 = -1;",
+        "wire struct Frame { payload: ByteArray[COUNT] } const COUNT: u8 = 0;",
+        "wire struct Frame { payload: ByteArray[COUNT] } const COUNT: u32 = 1048577;",
+        "wire struct Frame { payload: ByteArray[COUNT], tail: u8 } const COUNT: u32 = 1048576;",
+        "wire struct Frame { payload: ByteArray[COUNT] } const COUNT: u8 = 1; const COUNT: u8 = 2;",
+    ] {
+        let src = fill_placeholders(&format!("{header} {{ {body} }}"), TARGETS[0]);
+        assert!(sys::parse(&src, Limits::default()).is_err(), "{body}");
+        assert_eq!(
+            unpack_bytes(&entry.words(src.as_bytes())).first(),
+            Some(&1),
+            "{body}"
+        );
+    }
+
     let negatives = [
         // Missing required header option.
         r#"sys library Bad (target = "x86_64-unknown-linux-gnu", abi = "sysv64") {}"#,

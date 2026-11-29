@@ -267,7 +267,10 @@ fn edge_cases_and_typed_errors() {
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),
             ("fn f() -> u64 { 0B10_10 + 0o7_6 }", Expect::Seed),
-            ("fn f(x: u64) { x |= 1; x &= 3; x ^= 2; }", Expect::Seed),
+            (
+                "fn f(x: u64) { x |= 1; x &= 3; x ^= 2; x <<= 1; x >>= 3; }",
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",

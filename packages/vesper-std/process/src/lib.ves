@@ -44,6 +44,12 @@
 use @vesper-std/fs::{IoError, invalid_input, write_zero};
 use @vesper-std/fs::sys::os_error_word;
 
+const NO_PIPE_FD: i32 = -1;
+const FIRST_PRIVATE_FD: i32 = 3;
+const PIPE_FD_BITS: u32 = 32;
+const PIPE_FD_MASK: u64 = 0xffffffff;
+const PIPELINE_POLL_INTERVAL_MS: i32 = 10;
+
 // How a child ended: `exited` with `code`, or (Unix) killed by `signal`.
 pub copy struct ExitStatus {
     pub code: i64,
@@ -617,6 +623,30 @@ fn close_fd(fd: i32) eff [Ffi[StdProcess]] {
     }
 }
 
+// Keep both ends above the standard streams. An `adddup2` onto stdin or
+// stdout then cannot change the source of another file action.
+fn private_pipe_fd(fd: i32) -> Result[i32, u32] eff [Ffi[StdProcess]] {
+    if fd < FIRST_PRIVATE_FD {
+        let (duplicate, error) = StdProcess::fcntl(
+            fd,
+            StdProcess::F_DUPFD_CLOEXEC,
+            widen_i64(FIRST_PRIVATE_FD)
+        );
+        if duplicate < 0 {
+            return Result::Err(error);
+        }
+        close_fd(fd);
+        return Result::Ok(duplicate);
+    }
+    if StdProcess::PIPE_CLOEXEC == 0 {
+        let (marked, error) = StdProcess::fcntl(fd, StdProcess::F_SETFD, StdProcess::FD_CLOEXEC);
+        if marked < 0 {
+            return Result::Err(error);
+        }
+    }
+    Result::Ok(fd)
+}
+
 // A close-on-exec pipe: `(read end, write end)`, or `Err(errno)`.
 fn pipe() -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
     let mut fds: u64 = 0;
@@ -624,26 +654,59 @@ fn pipe() -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
     if r < 0 {
         return Result::Err(e);
     }
-    let rd = wrapping_i32(fds & 4294967295);
-    let wr = wrapping_i32(fds >> 32);
-    if StdProcess::PIPE_CLOEXEC == 0 {
-        let _ = StdProcess::fcntl(rd, StdProcess::F_SETFD, StdProcess::FD_CLOEXEC);
-        let _ = StdProcess::fcntl(wr, StdProcess::F_SETFD, StdProcess::FD_CLOEXEC);
-    }
+    let raw_read = wrapping_i32(fds & PIPE_FD_MASK);
+    let raw_write = wrapping_i32(wrapping_shr_u64(fds, PIPE_FD_BITS));
+    let rd = match private_pipe_fd(raw_read) {
+        Result::Ok(fd) => fd,
+        Result::Err(error) => {
+            close_fd(raw_read);
+            close_fd(raw_write);
+            return Result::Err(error);
+        },
+    };
+    let wr = match private_pipe_fd(raw_write) {
+        Result::Ok(fd) => fd,
+        Result::Err(error) => {
+            close_fd(rd);
+            close_fd(raw_write);
+            return Result::Err(error);
+        },
+    };
     Result::Ok((rd, wr))
+}
+
+fn dup_stream(fa: u64, fd: i32, target: i32) -> u32 eff [Ffi[StdProcess]] {
+    wrapping_u32(StdProcess::posix_spawn_file_actions_adddup2(fa, fd, target))
 }
 
 // Set up stream `fd` of the child for `mode` in `fa`: a null device, or
 // for a captured output stream a new pipe whose write end becomes `fd`.
 // `(read end, write end)` of that pipe (-1 when there is none), or
 // `Err(errno)`.
-fn stream(fa: u64, fd: i32, mode: u32) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
+fn stream(
+    fa: u64,
+    fd: i32,
+    mode: u32,
+    redirect: i32
+) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
+    if redirect != NO_PIPE_FD {
+        let error = dup_stream(fa, redirect, fd);
+        if error != 0 {
+            return Result::Err(error);
+        }
+        return Result::Ok((NO_PIPE_FD, NO_PIPE_FD));
+    }
     if mode == capture() && fd != 0 {
         let (rd, wr) = match pipe() {
             Result::Ok(p) => p,
             Result::Err(e) => return Result::Err(e),
         };
-        let _ = StdProcess::posix_spawn_file_actions_adddup2(fa, wr, fd);
+        let error = dup_stream(fa, wr, fd);
+        if error != 0 {
+            close_fd(rd);
+            close_fd(wr);
+            return Result::Err(error);
+        }
         return Result::Ok((rd, wr));
     }
     if mode == null() || mode == capture() {
@@ -652,19 +715,35 @@ fn stream(fa: u64, fd: i32, mode: u32) -> Result[(i32, i32), u32] eff [Ffi[StdPr
         } else {
             StdProcess::O_WRONLY
         };
-        let _ = StdProcess::posix_spawn_file_actions_addopen(
+        let opened = StdProcess::posix_spawn_file_actions_addopen(
             fa,
             fd,
             in "/dev/null".as_bytes(),
             flags,
             0
         );
+        let error = match opened {
+            Result::Ok(error) => wrapping_u32(error),
+            Result::Err(_) => StdProcess::EINVAL,
+        };
+        if error != 0 {
+            return Result::Err(error);
+        }
     }
-    Result::Ok((-1, -1))
+    Result::Ok((NO_PIPE_FD, NO_PIPE_FD))
 }
 
 // Start the command. The command is consumed either way.
 pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
+    spawn_redirected(c, NO_PIPE_FD, NO_PIPE_FD)
+}
+
+// The redirect descriptors remain owned by the caller on every path.
+fn spawn_redirected(
+    sink c: ProcCommand,
+    stdin_fd: i32,
+    stdout_fd: i32
+) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     if c.nul {
         discard(c);
         return Result::Err(io_kind(invalid_input()));
@@ -703,7 +782,7 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     let (_, _) = if failed != 0 {
         (-1, -1)
     } else {
-        match stream(fa, 0, c.stdin) {
+        match stream(fa, wrapping_i32(stdin_stream()), c.stdin, stdin_fd) {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
@@ -714,7 +793,7 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     let (out_rd, out_wr) = if failed != 0 {
         (-1, -1)
     } else {
-        match stream(fa, 1, c.stdout) {
+        match stream(fa, wrapping_i32(stdout_stream()), c.stdout, stdout_fd) {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
@@ -725,7 +804,7 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     let (err_rd, err_wr) = if failed != 0 {
         (-1, -1)
     } else {
-        match stream(fa, 2, c.stderr) {
+        match stream(fa, wrapping_i32(stderr_stream()), c.stderr, NO_PIPE_FD) {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
@@ -1183,6 +1262,305 @@ pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
             let _ = reap(pid);
         }
     }
+}
+
+// Stages are stored in script order. Popping them starts downstream readers
+// first, so the launcher only needs to retain one unconnected pipe end.
+pub linear struct Pipeline {
+    stages: ChunkSeq[ProcCommand],
+}
+
+pub enum PipelineError {
+    PipelineSpawnFailed(u64, IoError),
+    PipelineWaitFailed(u64, IoError),
+    PipelineStageFailed(u64, ExitStatus),
+    PipelineTimedOut,
+    PipelineInterrupted(u32),
+}
+
+pub fn pipeline(sink first: ProcCommand) -> Pipeline {
+    let mut stages = ChunkSeq::new[ProcCommand]();
+    stages.push(first);
+    Pipeline { stages: stages }
+}
+
+pub fn pipe_append(inout pipeline: Pipeline, sink next: ProcCommand) {
+    pipeline.stages.push(next);
+}
+
+// The compiler resolves the pipe operator to these consuming builders.
+fn pipe_commands(sink first: ProcCommand, sink next: ProcCommand) -> Pipeline {
+    pipe_command(pipeline(first), next)
+}
+
+fn pipe_command(sink previous: Pipeline, sink next: ProcCommand) -> Pipeline {
+    let mut previous = previous;
+    pipe_append(inout previous, next);
+    previous
+}
+
+pub fn discard_pipeline(sink pipeline: Pipeline) eff [Ffi[StdProcess]] {
+    let Pipeline { stages } = pipeline;
+    discard_stages(stages);
+}
+
+fn discard_stages(sink stages: ChunkSeq[ProcCommand]) eff [Ffi[StdProcess]] {
+    let mut stages = stages;
+    loop {
+        match stages.pop() {
+            Option::Some(command) => discard(command),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(stages);
+    } with {
+        return unit => unit,
+        raise(error, resume) => (),
+    }
+}
+
+fn release_stages(sink children: ChunkSeq[ProcChild]) eff [Ffi[StdProcess]] {
+    let mut children = children;
+    loop {
+        match children.pop() {
+            Option::Some(child) => release(child),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(children);
+    } with {
+        return unit => unit,
+        raise(error, resume) => (),
+    }
+}
+
+fn block_pipeline_signals(inout previous: SigSet) -> i32 eff [Ffi[StdProcess]] {
+    let mut signals = new_sigset();
+    let _ = StdProcess::sigemptyset(inout signals);
+    let _ = StdProcess::sigaddset(inout signals, StdProcess::SIGINT);
+    let _ = StdProcess::sigaddset(inout signals, StdProcess::SIGTERM);
+    StdProcess::pthread_sigmask(StdProcess::SIG_BLOCK, in signals, inout previous)
+}
+
+// Leave the signal pending so restoring the mask after cleanup delivers it
+// according to the caller's disposition. Respect signals blocked at entry.
+fn pending_pipeline_signal(in previous: SigSet) -> i32 eff [Ffi[StdProcess]] {
+    let mut pending = new_sigset();
+    let (status, _) = StdProcess::sigpending(inout pending);
+    if status != 0 {
+        return 0;
+    }
+    if StdProcess::sigismember(in previous, StdProcess::SIGINT) == 0
+        && StdProcess::sigismember(in pending, StdProcess::SIGINT) == 1
+    {
+        return StdProcess::SIGINT;
+    }
+    if StdProcess::sigismember(in previous, StdProcess::SIGTERM) == 0
+        && StdProcess::sigismember(in pending, StdProcess::SIGTERM) == 1
+    {
+        return StdProcess::SIGTERM;
+    }
+    0
+}
+
+fn forward_pipeline_signal(in children: ChunkSeq[ProcChild], signal: i32) eff [Ffi[StdProcess]] {
+    for index in 0..children.len() {
+        match children.try_get(index) {
+            Option::Some(child) => {
+                if child.pid > 0 && !child.reaped {
+                    let _ = StdProcess::kill(wrapping_sub(0, child.pid), signal);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn start_pipeline(
+    inout stages: ChunkSeq[ProcCommand],
+    inout children: ChunkSeq[ProcChild],
+    in previous: SigSet
+) -> Result[(), PipelineError] eff [Ffi[StdProcess]] {
+    let mut next_write = NO_PIPE_FD;
+    let result = loop {
+        let signal = pending_pipeline_signal(in previous);
+        if signal != 0 {
+            break Result::Err(PipelineError::PipelineInterrupted(wrapping_u32(signal)));
+        }
+        let mut command = match stages.pop() {
+            Option::Some(command) => command,
+            Option::None => break Result::Ok(()),
+        };
+        let stage = stages.len();
+        let current_write = next_write;
+        next_write = NO_PIPE_FD;
+        let current_read = if stage == 0 {
+            NO_PIPE_FD
+        } else {
+            match pipe() {
+                Result::Ok((rd, wr)) => {
+                    next_write = wr;
+                    rd
+                },
+                Result::Err(error) => {
+                    close_fd(current_write);
+                    discard(command);
+                    break Result::Err(PipelineError::PipelineSpawnFailed(stage, io_errno(error)));
+                },
+            }
+        };
+        process_group(inout command);
+        let spawned = spawn_redirected(command, current_read, current_write);
+        close_fd(current_read);
+        close_fd(current_write);
+        match spawned {
+            Result::Ok(child) => children.push(child),
+            Result::Err(error) =>
+                break Result::Err(PipelineError::PipelineSpawnFailed(stage, error)),
+        }
+    };
+    close_fd(next_write);
+    result
+}
+
+fn wait_pipeline(
+    inout children: ChunkSeq[ProcChild],
+    started: u64,
+    timeout: Option[u64],
+    in previous: SigSet
+) -> Result[ExitStatus, PipelineError] eff [Ffi[StdProcess]] {
+    let count = children.len();
+    let mut remaining = count;
+    let mut final_status = ExitStatus { code: 0, signal: 0, exited: true };
+    let mut no_fds = ChunkSeq::new[u64]();
+    loop {
+        let signal = pending_pipeline_signal(in previous);
+        if signal != 0 {
+            return Result::Err(PipelineError::PipelineInterrupted(wrapping_u32(signal)));
+        }
+        for index in 0..count {
+            match children.try_get_mut(index) {
+                Option::Some(child) => {
+                    let stage = wrapping_sub(wrapping_sub(count, index), 1);
+                    if child_id(in child) != 0 {
+                        match wait_timeout(inout child, 0) {
+                            Result::Ok(Option::Some(status)) => {
+                                if !success(status) {
+                                    return Result::Err(PipelineError::PipelineStageFailed(
+                                        stage,
+                                        status
+                                    ));
+                                }
+                                if index == 0 {
+                                    final_status = status;
+                                }
+                                remaining = wrapping_sub(remaining, 1);
+                            },
+                            Result::Ok(Option::None) => {
+                                // A descendant can still hold a captured pipe
+                                // after this stage has already failed.
+                                if child.reaped {
+                                    let status = decode(child.status);
+                                    if !success(status) {
+                                        return Result::Err(PipelineError::PipelineStageFailed(
+                                            stage,
+                                            status
+                                        ));
+                                    }
+                                }
+                            },
+                            Result::Err(error) =>
+                                return Result::Err(PipelineError::PipelineWaitFailed(stage, error)),
+                        }
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if remaining == 0 {
+            return Result::Ok(final_status);
+        }
+        let sleep = match timeout {
+            Option::Some(deadline) => {
+                let elapsed = wrapping_sub(now_ms(), started);
+                if elapsed >= deadline {
+                    return Result::Err(PipelineError::PipelineTimedOut);
+                }
+                let left = wrapping_sub(deadline, elapsed);
+                if left < widen_u64(wrapping_u32(PIPELINE_POLL_INTERVAL_MS)) {
+                    wrapping_i32(left)
+                } else {
+                    PIPELINE_POLL_INTERVAL_MS
+                }
+            },
+            Option::None => PIPELINE_POLL_INTERVAL_MS,
+        };
+        let _ = StdProcess::poll(inout no_fds[0..0], sleep);
+    }
+}
+
+// Run all stages with a shared timeout. Captured output in the result
+// belongs to the last stage. Errors carry a zero-based index in script order.
+pub fn run_checked_timeout(
+    sink pipeline: Pipeline,
+    timeout: Option[u64]
+) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    let mut previous = new_sigset();
+    let blocked = block_pipeline_signals(inout previous);
+    if blocked != 0 {
+        discard_pipeline(pipeline);
+        return Result::Err(PipelineError::PipelineWaitFailed(0, io_errno(wrapping_u32(blocked))));
+    }
+    let started = now_ms();
+    let Pipeline { stages } = pipeline;
+    let mut stages = stages;
+    let mut children = ChunkSeq::new[ProcChild]();
+    let launched = start_pipeline(inout stages, inout children, in previous);
+    discard_stages(stages);
+    let waited = match launched {
+        Result::Ok(()) => wait_pipeline(inout children, started, timeout, in previous),
+        Result::Err(error) => Result::Err(error),
+    };
+    let signal = pending_pipeline_signal(in previous);
+    let result = if signal != 0 {
+        forward_pipeline_signal(in children, signal);
+        Result::Err(PipelineError::PipelineInterrupted(wrapping_u32(signal)))
+    } else {
+        pipeline_output(in children, waited)
+    };
+    release_stages(children);
+    let mut saved = new_sigset();
+    let _ = StdProcess::pthread_sigmask(StdProcess::SIG_SETMASK, in previous, inout saved);
+    result
+}
+
+fn pipeline_output(
+    in children: ChunkSeq[ProcChild],
+    sink waited: Result[ExitStatus, PipelineError]
+) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    match waited {
+        Result::Ok(status) => match children.try_get(0) {
+            Option::Some(child) =>
+                Result::Ok(Output {
+                    status: status,
+                    stdout: stdout(in child),
+                    stderr: stderr(in child),
+                }),
+            Option::None =>
+                Result::Ok(Output {
+                    status: status,
+                    stdout: ChunkSeq::new[u8](),
+                    stderr: ChunkSeq::new[u8](),
+                }),
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn run_checked(sink pipeline: Pipeline) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    run_checked_timeout(pipeline, Option::None)
 }
 
 // Run the command to completion with stdout and stderr captured and stdin

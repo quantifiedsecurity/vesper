@@ -1293,7 +1293,7 @@ impl<'a> Runtime<'a> {
                     let value = if assign == "=" {
                         value
                     } else {
-                        match binary_at(flush, &assign[..1], old, value) {
+                        match binary_at(flush, assign.trim_end_matches('='), old, value) {
                             Err(Fault::Raise(failure)) => {
                                 return self.primitive_failure(
                                     state,
@@ -1311,7 +1311,7 @@ impl<'a> Runtime<'a> {
                     let value = if op == "=" {
                         value
                     } else {
-                        match binary_at(flush, &op[..1], slot.get()?, value) {
+                        match binary_at(flush, op.trim_end_matches('='), slot.get()?, value) {
                             Err(Fault::Raise(failure)) => {
                                 return self.primitive_failure(
                                     state,
@@ -2062,7 +2062,7 @@ impl<'a> Runtime<'a> {
                             let value = if op == "=" {
                                 Ok(value)
                             } else {
-                                binary_at(flush, &op[..1], slot.get()?, value)
+                                binary_at(flush, op.trim_end_matches('='), slot.get()?, value)
                             };
                             match value {
                                 Err(Fault::Raise(failure)) => {

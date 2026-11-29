@@ -30,6 +30,8 @@ mod layered;
 mod literal_typing;
 #[path = "loops/check.rs"]
 mod loop_rules;
+#[path = "check/script_ops.rs"]
+mod script_ops;
 #[path = "check/sugar.rs"]
 mod sugar;
 #[path = "loops/try_option.rs"]
@@ -408,7 +410,6 @@ impl World {
 
         let mut diagnostics;
         let mut option_tries;
-        let mut integer_nots: BTreeSet<(usize, usize)>;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -458,7 +459,9 @@ impl World {
                 view_sources: vec![],
                 result_ranges: Default::default(),
                 total_operands: 0,
-                integer_nots: BTreeSet::new(),
+                script_pipes: None,
+                os_view_params: None,
+                os_view_args: BTreeSet::new(),
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -468,10 +471,8 @@ impl World {
                 option_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
-                integer_nots: nots,
                 ..
             } = c;
-            integer_nots = nots;
             option_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
@@ -523,17 +524,6 @@ impl World {
             let desugared = try_option::desugar(&single, &option_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
                 return self.check_isolated_item(&desugared_fn);
-            }
-        }
-        if !integer_nots.is_empty() {
-            // Check the complements `!` on integers means instead.
-            let single = Module {
-                items: vec![Item::Function(Box::new(func_norm.clone()))],
-                ..Module::default()
-            };
-            let rewritten = integer_widths_rules::complement_nots(&single, &integer_nots);
-            if let Some(Item::Function(rewritten_fn)) = rewritten.items.into_iter().next() {
-                return self.check_isolated_item(&rewritten_fn);
             }
         }
         let after = func_norm
@@ -774,6 +764,27 @@ pub fn check(module: &Module) -> Checked {
     checked
 }
 
+thread_local! {
+    // These declarations have ordinary Vesper signatures and a separately
+    // linked native definition. Source callers cannot opt into this scope.
+    static NATIVE_IMPORTS: std::cell::RefCell<BTreeSet<String>> = const {
+        std::cell::RefCell::new(BTreeSet::new())
+    };
+}
+
+pub(crate) fn with_native_imports<R>(names: BTreeSet<String>, check: impl FnOnce() -> R) -> R {
+    struct Restore(BTreeSet<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_IMPORTS.with(|imports| {
+                imports.replace(std::mem::take(&mut self.0));
+            });
+        }
+    }
+    let _restore = Restore(NATIVE_IMPORTS.with(|imports| imports.replace(names)));
+    check()
+}
+
 /// Whether `t` is a builtin scalar (an integer, float, `bool` or `Unit`),
 /// which every backend passes as one word by value. Two-phase argument
 /// loans (§4.3) let such a value be read from a reserved `inout` place.
@@ -812,14 +823,17 @@ pub(crate) fn check_core(
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
+    let views = script_ops::prepare_views(module);
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
-    let (mut world, collection_errors) = World::collect(module);
+    let (mut world, collection_errors) =
+        World::collect(views.as_ref().map_or(module, |(view, _)| view));
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
     let mut option_tries: BTreeSet<(usize, usize)>;
-    let mut integer_nots: BTreeSet<(usize, usize)>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
+    let mut script_pipes;
+    let mut os_view_args;
     loop {
         iteration += 1;
         let mut c = Checker {
@@ -866,7 +880,9 @@ pub(crate) fn check_core(
             view_sources: vec![],
             result_ranges: Default::default(),
             total_operands: 0,
-            integer_nots: BTreeSet::new(),
+            script_pipes: Some(BTreeMap::new()),
+            os_view_params: views.as_ref().map(|(_, sites)| sites),
+            os_view_args: BTreeSet::new(),
         };
         c.declarations();
         for f in world.functions.values() {
@@ -887,10 +903,12 @@ pub(crate) fn check_core(
             resolved: trait_calls,
             option_tries: tries,
             for_sequences: plans,
-            integer_nots: nots,
+            script_pipes: pipes,
+            os_view_args: borrowed,
             ..
         } = c;
-        integer_nots = nots;
+        script_pipes = pipes;
+        os_view_args = borrowed;
         option_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
@@ -935,6 +953,25 @@ pub(crate) fn check_core(
             + 1;
         return check_core(&for_sequences::desugar(module, &for_plans, after), traits);
     }
+    if let Some(module) = script_pipes
+        .as_ref()
+        .and_then(|sites| script_ops::lower_pipes(module, sites))
+    {
+        return check_core(&module, traits);
+    }
+    if !os_view_args.is_empty() {
+        let after = world
+            .functions
+            .values()
+            .map(|f| f.span.end)
+            .chain(world.types.keys().map(|k| k.1))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if let Some(module) = script_ops::lower_view_args(module, &os_view_args, after) {
+            return check_core(&module, traits);
+        }
+    }
     if !option_tries.is_empty() {
         // Check the early exits `?` on `Option` means instead (`try_option`).
         let after = world
@@ -946,13 +983,6 @@ pub(crate) fn check_core(
             .unwrap_or(0)
             + 1;
         return check_core(&try_option::desugar(module, &option_tries, after), traits);
-    }
-    if !integer_nots.is_empty() {
-        // Check the complements `!` on integers means instead.
-        return check_core(
-            &integer_widths_rules::complement_nots(module, &integer_nots),
-            traits,
-        );
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1068,6 +1098,9 @@ struct Checker<'a> {
     traits: Option<&'a dyn TraitCalls>,
     current: String,
     resolved: BTreeMap<(usize, usize), String>,
+    script_pipes: Option<BTreeMap<(usize, usize), String>>,
+    os_view_params: Option<&'a BTreeSet<(usize, usize)>>,
+    os_view_args: BTreeSet<(usize, usize)>,
     /// Loop, function and handler boundaries for `break`/`return`.
     control: Vec<loop_rules::ControlFrame>,
     /// Bindings each enclosing block has shadowed, innermost last.
@@ -1094,9 +1127,6 @@ struct Checker<'a> {
     /// and `*` may be proven in range by range facts
     /// ([`crate::integer_widths`] check rules).
     total_operands: usize,
-    /// Spans of prefix `!` on an integer operand: the bitwise complement,
-    /// rewritten to `~` and checked again.
-    integer_nots: BTreeSet<(usize, usize)>,
 }
 impl Checker<'_> {
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
@@ -1562,7 +1592,7 @@ impl Checker<'_> {
                 env.bindings.keys().cloned().collect(),
                 body.span.clone(),
             );
-        } else {
+        } else if !NATIVE_IMPORTS.with(|imports| imports.borrow().contains(&f.name)) {
             self.error(
                 "E0103",
                 "a function outside an effect declaration requires a body",
@@ -2199,8 +2229,6 @@ impl Checker<'_> {
                 if op == "~" {
                     self.check_complement(&t, e.span.clone());
                     t
-                } else if op == "!" && self.integer_not(&t, e.span.clone()) {
-                    t
                 } else if op == "!" {
                     self.expect_type(&Type::named("bool"), &t, e.span.clone());
                     Type::named("bool")
@@ -2228,7 +2256,7 @@ impl Checker<'_> {
             ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
-            ExprKind::Binary(op, l, r) => {
+            ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
                 let arithmetic = bit || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
                 let goal = if matches!(op.as_str(), "&&" | "||") {
@@ -2245,8 +2273,13 @@ impl Checker<'_> {
                 let left_bounds = self.integer_bounds(l, env);
                 let left_index = Self::loop_index(l, env);
                 let left_operand = self.total_operand_bounds(l, env);
+                let pipe = (op == script_ops::PIPE_OPERATOR && self.script_pipes.is_some())
+                    .then(|| script_ops::pipe_function(self.world, &a))
+                    .flatten();
                 let right_goal = if goal != Type::Infer {
                     goal
+                } else if let Some(pipe) = pipe {
+                    pipe.params[1].ty.clone()
                 } else if float_math_rules::float_literal_tree(l) {
                     // `2.0 * x`: the right operand decides the float kind.
                     Type::Infer
@@ -2277,6 +2310,12 @@ impl Checker<'_> {
                 } else {
                     self.expr_expected(r, env, Usage::Own, &right_goal)
                 };
+                if let (Some(pipe), Some(sites)) = (pipe, &mut self.script_pipes)
+                    && b == pipe.params[1].ty
+                {
+                    sites.insert((e.span.start, e.span.end), pipe.name.clone());
+                    break 'binary pipe.result.clone();
+                }
                 // A float literal left operand takes an f32 right operand's
                 // kind (`2.0 * x`).
                 let a = self.retype_float_literal(l, env, &a, &b);
@@ -2397,15 +2436,20 @@ impl Checker<'_> {
                 let bounds_before = state_before
                     .as_ref()
                     .and_then(|_| self.integer_bounds(l, env));
-                let goal = self.literal_assignment(&p, r, env, &expected);
-                let actual = self.expr_expected(r, env, Usage::Own, &goal);
-                self.expect_type(&expected, &actual, r.span.clone());
-                if bound_capabilities(&expected) != bound_capabilities(&actual) {
-                    self.error(
-                        "E0403",
-                        "assignment cannot change a place's lexical capability scope",
-                        r.span.clone(),
-                    );
+                let base_op = op.strip_suffix('=').unwrap_or(op);
+                if crate::numeric::is_shift(base_op) {
+                    self.check_shift_assignment_amount(base_op, &expected, r, env, e.span.clone());
+                } else {
+                    let goal = self.literal_assignment(&p, r, env, &expected);
+                    let actual = self.expr_expected(r, env, Usage::Own, &goal);
+                    self.expect_type(&expected, &actual, r.span.clone());
+                    if bound_capabilities(&expected) != bound_capabilities(&actual) {
+                        self.error(
+                            "E0403",
+                            "assignment cannot change a place's lexical capability scope",
+                            r.span.clone(),
+                        );
+                    }
                 }
                 if self.mode(&expected) == Mode::Linear {
                     self.error(
@@ -2431,8 +2475,8 @@ impl Checker<'_> {
                 if let Some(kind) = kind
                     && op != "="
                     && crate::numeric::may_overflow(op, kind)
-                    && !self.in_range(&op[..1], kind, old, value)
-                    && !Self::quotient_in_range(&op[..1], kind, old_bounds, value_bounds)
+                    && !self.in_range(base_op, kind, old, value)
+                    && !Self::quotient_in_range(base_op, kind, old_bounds, value_bounds)
                 {
                     self.overflow_failure(env, e.span.clone());
                 }
@@ -2440,7 +2484,7 @@ impl Checker<'_> {
                     value
                 } else {
                     kind.zip(old).zip(value).and_then(|((k, a), b)| {
-                        integer_widths_rules::fact_checked(k, &op[..1], a, b).ok()
+                        integer_widths_rules::fact_checked(k, base_op, a, b).ok()
                     })
                 };
                 let nonzero = fact.is_some_and(|n| n != 0) || (op == "=" && self.nonzero(r, env));
@@ -3739,6 +3783,9 @@ impl Checker<'_> {
                 self.lent_closures.insert((expr.span.start, expr.span.end));
             }
             let captures_base = self.lent_captures.len();
+            let os_view = self
+                .os_view_params
+                .is_some_and(|sites| sites.contains(&(param.span.start, param.span.end)));
             let mut actual = if !param.projections.is_empty() {
                 if let Some(p) = &place {
                     for path in &param.projections {
@@ -3753,7 +3800,7 @@ impl Checker<'_> {
             } else {
                 if param.pass == Pass::Inout {
                     self.expr(expr, env, usage)
-                } else if crate::strings::is_str_type(&target) {
+                } else if os_view || crate::strings::is_str_type(&target) {
                     // A String argument is coerced to its view below.
                     self.expr(expr, env, usage)
                 } else {
@@ -3849,6 +3896,10 @@ impl Checker<'_> {
                 && crate::strings::is_str_type(&target)
                 && crate::strings::is_string_type(&actual)
             {
+                actual = target.clone();
+            }
+            if os_view && crate::strings::is_text(&actual) {
+                self.os_view_args.insert((expr.span.start, expr.span.end));
                 actual = target.clone();
             }
             infer(&param.ty, &actual, &f.generics, vars);

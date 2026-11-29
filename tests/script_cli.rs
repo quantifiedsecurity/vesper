@@ -1,0 +1,681 @@
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const SHEBANG: &str = "#!/usr/bin/env vesper";
+const ARGUMENT_SCRIPT: &str = r#"use @vesper-std/env::{arg_count, arg_bytes};
+fn main() -> u64 eff [Ffi[StdEnv]] {
+    match arg_bytes(1) {
+        Option::Some(arg) => wrapping_add(arg_count(), arg.len()),
+        Option::None => 100,
+    }
+}
+"#;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "vesper-script-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn script(&self, name: &str, source: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, source).unwrap();
+        path
+    }
+
+    fn vesper(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vesper"));
+        command.env_remove("VESPER_AGENT_MODE");
+        command.env("VESPER_SCRIPT_CACHE", self.0.join("cache"));
+        if let Some(root) = option_env!("CARGO_MANIFEST_DIR") {
+            let std = PathBuf::from(root).join("packages/vesper-std");
+            if std.is_dir() {
+                command.env("VESPER_STD_PATH", std);
+            }
+        }
+        command
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn assert_code(output: Output, code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn aot_reuses_the_caller_object_across_leaf_implementation_changes() {
+    let scratch = Scratch::new();
+    let leaf = scratch.0.join("leaf");
+    fs::create_dir_all(leaf.join("src")).unwrap();
+    fs::write(
+        leaf.join("Loom.toml"),
+        "[package]\nname = '@test/leaf'\nversion = '1.0.0'\nedition = '2026'\n",
+    )
+    .unwrap();
+    let dependency = leaf.join("src/lib.ves");
+    fs::write(&dependency, "pub fn value(in x: i64) -> i64 { x }\n").unwrap();
+    let script = scratch.script(
+        "interface-cache.ves",
+        r#"//! ```loom
+//! [dependencies."@test/leaf"]
+//! version = "1"
+//! path = "leaf"
+//! ```
+use @test/leaf::value;
+fn main() -> i64 { value(10) }
+"#,
+    );
+    let invoke = || scratch.vesper().arg(&script).output().unwrap();
+    let records = || {
+        fs::read_dir(scratch.0.join("cache/cas/derivations"))
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|shard| fs::read_dir(shard.path()).unwrap().count())
+            .sum::<usize>()
+    };
+    assert_code(invoke(), 10);
+    assert_eq!(records(), 2);
+
+    fs::write(
+        &dependency,
+        "fn private() -> i64 { 1 }\npub fn value(in x: i64) -> i64 { wrapping_add(x, private()) }\n",
+    )
+    .unwrap();
+    assert_code(invoke(), 11);
+    assert_eq!(records(), 3);
+
+    fs::write(
+        &dependency,
+        "pub fn value(in x: i64) -> i64 { wrapping_add(x, 2) }\npub fn new_export() -> i64 { 0 }\n",
+    )
+    .unwrap();
+    assert_code(invoke(), 12);
+    assert_eq!(records(), 5);
+}
+
+#[test]
+fn script_object_uses_the_windows_standard_library_sources() {
+    let scratch = Scratch::new();
+    let script = scratch.script(
+        "windows-target.ves",
+        &format!("{SHEBANG}\npub {ARGUMENT_SCRIPT}"),
+    );
+    assert_code(
+        scratch
+            .vesper()
+            .args(["build", "--lib", "--target", "x86_64-pc-windows-msvc", "-o"])
+            .arg(scratch.0.join("windows-target.obj"))
+            .arg(&script)
+            .output()
+            .unwrap(),
+        0,
+    );
+}
+
+#[test]
+fn jit_forwards_arguments_and_embedded_source_locks_round_trip() {
+    let scratch = Scratch::new();
+    let headerless = scratch.script("headerless.ves", ARGUMENT_SCRIPT);
+    assert_code(
+        scratch
+            .vesper()
+            .arg("jit")
+            .arg(headerless)
+            .output()
+            .unwrap(),
+        100,
+    );
+    let script = scratch.script(
+        "script with spaces.ves",
+        &format!("{SHEBANG}\n{ARGUMENT_SCRIPT}"),
+    );
+    assert_code(
+        scratch
+            .vesper()
+            .arg("--jit")
+            .arg(&script)
+            .args(["--a b", "tail"])
+            .output()
+            .unwrap(),
+        8,
+    );
+    assert_code(
+        scratch
+            .vesper()
+            .args(["resolve", "--embed"])
+            .arg(&script)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let locked = fs::read_to_string(&script).unwrap();
+    assert!(locked.contains("[lock.\"@vesper-std/env\"]"));
+    assert!(locked.contains("interface_mif = \"mif:blake3:"));
+    assert!(locked.ends_with(ARGUMENT_SCRIPT));
+    assert_code(
+        scratch
+            .vesper()
+            .args(["run", "--jit", "--locked"])
+            .arg(&script)
+            .args(["--", "--a b", "tail"])
+            .output()
+            .unwrap(),
+        8,
+    );
+    fs::write(
+        &script,
+        locked.replacen("source_blake3 = \"", "source_blake3 = \"0", 1),
+    )
+    .unwrap();
+    let rejected = scratch
+        .vesper()
+        .args(["run", "--jit", "--locked"])
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("source lock mismatch"));
+}
+
+#[test]
+fn an_explicit_ceiling_and_malformed_frontmatter_fail_before_launch() {
+    let scratch = Scratch::new();
+    let denied = scratch.script("denied.ves", &format!("{SHEBANG}\n//! ```loom\n//! capability_ceiling = [\"Ffi[StdProcess]\"]\n//! ```\nfn main() -> i64 {{ 0 }}\n"));
+    let rejected = scratch
+        .vesper()
+        .args(["run", "--sandbox"])
+        .arg(&denied)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("outside its capability ceiling"));
+    let agent = scratch
+        .vesper()
+        .env("VESPER_AGENT_MODE", "1")
+        .arg("--jit")
+        .arg(&denied)
+        .output()
+        .unwrap();
+    assert!(!agent.status.success());
+    assert!(String::from_utf8_lossy(&agent.stderr).contains("outside its capability ceiling"));
+    let malformed = scratch.script(
+        "malformed.ves",
+        &format!("{SHEBANG}\n//! ```loom\nfn main() -> i64 {{ 0 }}\n"),
+    );
+    let rejected = scratch.vesper().arg(malformed).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("E0115: unterminated loom fence"));
+}
+
+#[test]
+fn typed_cli_checks_values_and_generates_help_in_aot_and_jit() {
+    let scratch = Scratch::new();
+    let source = r#"/// Count or report an input.
+@cli
+struct Arguments {
+    /// A bounded signed count.
+    count: i8 is -4..=12,
+    /// Preserve the path as an OS string.
+    path: OsStr,
+    quiet: bool,
+    tag: Option[String],
+}
+
+use @vesper-std/script::OsStr;
+
+fn main(in config: Arguments) -> i64 {
+    if !config.quiet { return 90; }
+    match config.path.to_utf8() {
+        Result::Ok(path) => { if path != "--help" { return 91; } },
+        Result::Err(_) => return 92,
+    }
+    match config.tag {
+        Option::Some(tag) => { if tag != "two words" { return 93; } },
+        Option::None => return 94,
+    }
+    wrapping_i64(config.count)
+}
+"#;
+    let script = scratch.script("typed-cli.ves", source);
+    assert_code(
+        scratch.vesper().arg("fmt").arg(&script).output().unwrap(),
+        0,
+    );
+    assert_code(
+        scratch
+            .vesper()
+            .args(["fmt", "--check"])
+            .arg(&script)
+            .output()
+            .unwrap(),
+        0,
+    );
+    for tier in ["--aot", "--jit"] {
+        let run = |args: &[&str]| {
+            scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .arg("--")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert_code(
+            run(&["-q", "--count=7", "--tag", "two words", "--", "--help"]),
+            7,
+        );
+        assert_code(
+            run(&["--quiet", "-c", "9", "-t=two words", "--path=--help"]),
+            9,
+        );
+        let help = run(&["--help"]);
+        assert!(
+            help.status.success(),
+            "{}",
+            String::from_utf8_lossy(&help.stderr)
+        );
+        let text = String::from_utf8(help.stdout).unwrap();
+        assert!(text.contains("Count or report an input."));
+        assert!(text.contains("A bounded signed count."));
+        assert!(text.contains("[-4..=12]"));
+        let invalid = run(&["--count=13", "--path=x"]);
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid value for --count"));
+        assert_code(invalid, 2);
+        assert_code(run(&["--path=x"]), 2);
+        assert_code(run(&["--bogus"]), 2);
+        assert_code(run(&["--quiet", "--quiet"]), 2);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn typed_cli_passes_native_bytes_to_command_literals() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let scratch = Scratch::new();
+    let source = r#"use @vesper-std/fs::IoError;
+use @vesper-std/process::{output, success};
+use @vesper-std/script::OsStr;
+
+fn original_byte(in bytes: ChunkSeq[u8]) -> bool {
+    bytes.len() == 1 && bytes.try_get(0) == Option::Some(255)
+}
+
+fn main(in options: Config) -> i64 eff [Ffi[StdProcess]] {
+    if !options.input.with_bytes(original_byte) { return 95; }
+    handle Fail[IoError] in {
+        let result = output(cmd"/usr/bin/printf '%s' {options.input}");
+        if success(result.status) {
+            match result.stdout.try_get(0) {
+                Option::Some(byte) => if byte == 255 && result.stdout.len() == 1 { 0 } else { 99 },
+                Option::None => 97,
+            }
+        } else {
+            98
+        }
+    } with {
+        return status => status,
+        raise(error, resume) => 96,
+    }
+}
+
+@cli
+struct Config { input: OsStr }
+"#;
+    let script = scratch.script("native-args.ves", source);
+    for tier in ["--aot", "--jit"] {
+        assert_code(
+            scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .arg("--")
+                .arg(OsString::from_vec(vec![255]))
+                .output()
+                .unwrap(),
+            0,
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn command_literals_preserve_argument_boundaries_and_splices() {
+    let scratch = Scratch::new();
+    let source = r#"use @vesper-std/process::{capture, release, spawn, stdio, stdout, stdout_stream, wait};
+use @vesper-std/script::{OsStr, os_text};
+fn main() -> i64 eff [Ffi[StdProcess]] {
+    let value = ";two words|";
+    let count: i64 = 7;
+    let mut more = ChunkSeq::new[OsStr]();
+    more.push(os_text(in "one two"));
+    more.push(os_text(in "three"));
+    let mut command = cmd"/usr/bin/printf '<%s>' {value} --label={value} *{more.as_slice()} '' {{tag}} {count}";
+    stdio(inout command, stdout_stream(), capture());
+    match spawn(command) {
+        Result::Ok(child) => {
+            let mut child = child;
+            let _ = wait(inout child);
+            let bytes = stdout(in child);
+            release(child);
+            match String::from_utf8(in bytes.as_slice()) {
+                Option::Some(text) => {
+                    if text == "<;two words|><--label=;two words|><one two><three><><{tag}><7>" {
+                        0
+                    } else {
+                        1
+                    }
+                },
+                Option::None => 2,
+            }
+        },
+        Result::Err(_) => 3,
+    }
+}
+"#;
+    let script = scratch.script("argv.ves", source);
+    for tier in ["--jit", "--aot"] {
+        assert_code(
+            scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .output()
+                .unwrap(),
+            0,
+        );
+    }
+}
+
+#[test]
+fn borrowed_os_strings_accept_text_and_native_bytes() {
+    let scratch = Scratch::new();
+    let script = scratch.script(
+        "os-view.ves",
+        r#"fn byte_count(in path: OsStrView) -> u64 { path.len() }
+
+fn from_text(in path: Str) -> u64 { byte_count(in path) }
+
+fn main() -> u64 {
+    let text = "hé";
+    let mut raw = ChunkSeq::new[u8]();
+    raw.push(255);
+    let total = wrapping_add(byte_count(in text), from_text(in text));
+    wrapping_add(total, byte_count(in raw.as_slice()))
+}
+"#,
+    );
+    assert_code(
+        scratch.vesper().arg("check").arg(&script).output().unwrap(),
+        0,
+    );
+    for tier in ["--aot", "--jit"] {
+        assert_code(
+            scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .output()
+                .unwrap(),
+            7,
+        );
+    }
+    let escape = scratch.script(
+        "escaping-os-view.ves",
+        "fn escape(in path: OsStrView) -> Slice[u8] { path }\nfn main() -> i64 { 0 }\n",
+    );
+    let checked = scratch.vesper().arg("check").arg(escape).output().unwrap();
+    assert!(!checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("E1520"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn process_pipelines_stream_and_clean_up_on_failure() {
+    let scratch = Scratch::new();
+    let headerless = scratch.script(
+        "configured-pipeline.ves",
+        r#"use @vesper-std/process::{command, run_checked};
+
+fn main() -> i64 eff [Ffi[StdProcess]] {
+    let first = command(in "/usr/bin/true");
+    let next = command(in "/usr/bin/cat");
+    match run_checked(first | next) {
+        Result::Ok(_) => 0,
+        Result::Err(_) => 1,
+    }
+}
+"#,
+    );
+    assert_code(
+        scratch
+            .vesper()
+            .arg("run")
+            .arg(headerless)
+            .output()
+            .unwrap(),
+        0,
+    );
+    let source = r#"use @vesper-std/process::{capture, pipe_append, pipeline, PipelineError, run_checked, run_checked_timeout, stdio, stdout_stream};
+
+fn main() -> i64 eff [Ffi[StdProcess]] {
+    if (1 | 2) != 3 { return 16; }
+    let first = cmd"/usr/bin/head -c 262144 /dev/zero";
+    let middle = cmd"/usr/bin/cat";
+    let mut last = cmd"/usr/bin/wc -c";
+    stdio(inout last, stdout_stream(), capture());
+    match run_checked(first | middle | last) {
+        Result::Ok(output) => match String::from_utf8(in output.stdout.as_slice()) {
+            Option::Some(count) => { if count != "262144\n" { return 8; } },
+            Option::None => return 9,
+        },
+        Result::Err(_) => return 10,
+    }
+
+    let fails = cmd"/usr/bin/false" | cmd"/usr/bin/sleep 30";
+    match run_checked_timeout(fails, Option::Some(1000)) {
+        Result::Err(PipelineError::PipelineStageFailed(stage, status)) => {
+            if stage != 0 || status.code != 1 { return 11; }
+        },
+        _ => return 12,
+    }
+
+    let mut missing = pipeline(cmd"/vesper-no-such-pipeline-executable");
+    pipe_append(inout missing, cmd"/usr/bin/sleep 30");
+    match run_checked(missing) {
+        Result::Err(PipelineError::PipelineSpawnFailed(stage, _)) => { if stage != 0 { return 13; } },
+        _ => return 14,
+    }
+
+    let mut times_out = pipeline(cmd"/usr/bin/sleep 30");
+    pipe_append(inout times_out, cmd"/usr/bin/cat");
+    match run_checked_timeout(times_out, Option::Some(20)) {
+        Result::Err(PipelineError::PipelineTimedOut) => 0,
+        _ => 15,
+    }
+}
+"#;
+    let script = scratch.script("pipeline.ves", source);
+    for tier in ["--aot", "--jit"] {
+        assert_code(
+            scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .output()
+                .unwrap(),
+            0,
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn checked_pipelines_reap_their_stages_on_interrupt_and_termination() {
+    use std::{
+        os::unix::process::ExitStatusExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+    const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+    fn sleeping_stages(parent: u32) -> Vec<u32> {
+        fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|process| {
+                let pid = process.file_name().to_str()?.parse().ok()?;
+                let stat = fs::read_to_string(process.path().join("stat")).ok()?;
+                let (name, fields) = stat.rsplit_once(") ")?;
+                let mut fields = fields.split_ascii_whitespace();
+                let _state = fields.next()?;
+                let owner: u32 = fields.next()?.parse().ok()?;
+                (name.ends_with(" (sleep") && owner == parent).then_some(pid)
+            })
+            .collect()
+    }
+
+    let scratch = Scratch::new();
+    let script = scratch.script(
+        "interrupt-pipeline.ves",
+        r#"use @vesper-std/process::run_checked;
+fn main() -> i64 eff [Ffi[StdProcess]] {
+    match run_checked(cmd"/usr/bin/sleep 30" | cmd"/usr/bin/sleep 30") {
+        Result::Ok(_) => 0,
+        Result::Err(_) => 1,
+    }
+}
+"#,
+    );
+    for tier in ["--aot", "--jit"] {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let mut script_child = scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + STARTUP_TIMEOUT;
+            let stages = loop {
+                let stages = sleeping_stages(script_child.id());
+                if stages.len() == 2 {
+                    break stages;
+                }
+                assert_eq!(script_child.try_wait().unwrap(), None, "{tier}");
+                if Instant::now() >= deadline {
+                    let _ = script_child.kill();
+                    let _ = script_child.wait();
+                    panic!("{tier}: pipeline stages did not start");
+                }
+                thread::sleep(CHECK_INTERVAL);
+            };
+            // SAFETY: the child is still owned and unwaited, so its PID cannot be reused.
+            assert_eq!(unsafe { libc::kill(script_child.id() as i32, signal) }, 0);
+            let status = script_child.wait().unwrap();
+            assert_eq!(status.signal(), Some(signal), "{tier}");
+            for pid in stages {
+                assert!(
+                    !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                    "{tier}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_pipeline_passes_only_the_connected_streams() {
+    let scratch = Scratch::new();
+    let input = scratch.script("input with spaces.txt", "beta\r\nalpha\r\n");
+    let source = r#"use @vesper-std/env::arg_bytes;
+use @vesper-std/process::{capture, run_checked, stdio, stdout_stream};
+use @vesper-std/script::os_bytes;
+
+fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let path = match arg_bytes(1) {
+        Option::Some(path) => os_bytes(in path.as_slice()),
+        Option::None => return 1,
+    };
+    let first = cmd"findstr.exe . {path}";
+    let mut sorter = cmd"sort.exe";
+    stdio(inout sorter, stdout_stream(), capture());
+    match run_checked(first | sorter) {
+        Result::Ok(output) => match String::from_utf8(in output.stdout.as_slice()) {
+            Option::Some(sorted) => {
+                if sorted == "alpha\r\nbeta\r\n" || sorted == "alpha\nbeta\n" { 0 } else { 2 }
+            },
+            Option::None => 3,
+        },
+        Result::Err(error) => 4,
+    }
+}
+"#;
+    let script = scratch.script("windows-pipeline.ves", source);
+    for tier in ["--aot", "--jit"] {
+        assert_code(
+            scratch
+                .vesper()
+                .args(["run", tier])
+                .arg(&script)
+                .arg("--")
+                .arg(&input)
+                .output()
+                .unwrap(),
+            0,
+        );
+    }
+}
+
+#[test]
+fn malformed_command_literal_is_rejected_at_its_source_line() {
+    let scratch = Scratch::new();
+    let script = scratch.script(
+        "bad-cmd.ves",
+        &format!("{SHEBANG}\nfn main() -> i64 {{ let _ = cmd\"tool *{{args}}suffix\"; 0 }}\n"),
+    );
+    let output = scratch.vesper().arg(&script).output().unwrap();
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("E0116"), "{diagnostic}");
+    assert!(diagnostic.contains("bad-cmd.ves:2:"), "{diagnostic}");
+}
+
+#[test]
+#[cfg(unix)]
+fn direct_launch_reuses_aot_artifact_after_line_ending_and_shebang_changes() {
+    let scratch = Scratch::new();
+    let main = "fn main() -> i64 { 7 }";
+    let script = scratch.script("extensionless", &format!("{SHEBANG}\n{main}\n"));
+    assert_code(scratch.vesper().arg(&script).output().unwrap(), 7);
+    let derivations = scratch.0.join("cache/cas/derivations");
+    let initial = fs::read_dir(&derivations).unwrap().count();
+    assert!(initial > 0);
+    fs::write(&script, format!("\u{feff}#!vesper\r\n{main}\r\n")).unwrap();
+    assert_code(scratch.vesper().arg(&script).output().unwrap(), 7);
+    assert_eq!(fs::read_dir(derivations).unwrap().count(), initial);
+}

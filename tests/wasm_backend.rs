@@ -229,6 +229,43 @@ fn unsupported(source: &str, construct: Unsupported) {
     }
 }
 
+#[test]
+fn script_fallback_runs_only_for_unsupported_constructs() {
+    use vesper::codegen_swap::{CodegenHooks, WasmHook, with_hooks};
+
+    let fallback: WasmHook = |_, entry, options| {
+        assert_eq!(options.effects, EffectLowering::Portable);
+        Some(wasm_backend::compile(
+            &world("fn main() -> i64 { 6 }"),
+            entry,
+            options,
+        ))
+    };
+    let hooks = CodegenHooks {
+        script_wasm_fallback: Some(fallback),
+        ..Default::default()
+    };
+    let supported = world("fn main() -> i64 { 42 }");
+    let view = world(
+        r#"fn size(in path: OsStrView) -> i64 { wrapping_i64(path.len()) }
+           fn main() -> i64 { size(in "hé") }"#,
+    );
+    with_hooks(hooks, || {
+        let artifact = wasm_backend::compile_script(&supported, "main").unwrap();
+        assert_eq!(run(&supported, &artifact).unwrap(), "42");
+        assert!(matches!(
+            wasm_backend::compile_script(&supported, "missing"),
+            Err(WasmError::Entry(_))
+        ));
+        assert!(matches!(
+            compile(&view, &WasmOptions::default()),
+            Err(WasmError::Unsupported { .. })
+        ));
+        let artifact = wasm_backend::compile_script(&view, "main").unwrap();
+        assert_eq!(run(&view, &artifact).unwrap(), "6");
+    });
+}
+
 // ---- scalars and checked arithmetic ---------------------------------------
 
 #[test]

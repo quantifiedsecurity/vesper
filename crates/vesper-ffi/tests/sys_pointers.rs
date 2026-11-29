@@ -138,6 +138,21 @@ fn every_scalar_direction_and_struct_pointee_has_a_typed_layout() {
 }
 
 #[test]
+fn wire_array_lengths_resolve_constants_declared_later() {
+    let named = r#"
+        wire struct Frame { payload: ByteArray[COUNT], padding: ZeroPad[PAD], word: u32 }
+        const COUNT: u32 = 3;
+        const PAD: u8 = 1;
+    "#;
+    let lib = library(named);
+    let literal = library(&named.replace("[COUNT]", "[3]").replace("[PAD]", "[1]"));
+    let frame = lib.wire_struct("Frame").unwrap();
+    assert_eq!(frame.layout().size(), 8);
+    assert_eq!(frame.layout().field("word").unwrap().offset(), 4);
+    assert_eq!(lib.canonical_bytes(), literal.canonical_bytes());
+}
+
+#[test]
 fn old_forms_keep_their_exact_canonical_identity() {
     // Pinned from main before single pointers existed (baseline 07322e3):
     // a descriptor using only the earlier forms must keep its identity.

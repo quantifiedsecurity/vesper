@@ -172,6 +172,13 @@ pub enum TokenKind {
     Backtick,
     #[token("^=")]
     CaretEq,
+    #[token("<<=")]
+    ShlEq,
+    #[token(">>=")]
+    ShrEq,
+    /// Leading UTF-8 byte order mark and interpreter line, respectively.
+    Bom,
+    Shebang,
 }
 fn block_comment(lex: &mut logos::Lexer<TokenKind>) -> bool {
     let rest = lex.remainder();
@@ -199,7 +206,10 @@ fn block_comment(lex: &mut logos::Lexer<TokenKind>) -> bool {
 }
 impl TokenKind {
     pub fn trivia(self) -> bool {
-        matches!(self, Self::Whitespace | Self::Comment | Self::BlockComment)
+        matches!(
+            self,
+            Self::Whitespace | Self::Comment | Self::BlockComment | Self::Bom | Self::Shebang
+        )
     }
 }
 
@@ -308,6 +318,52 @@ pub fn sugar_lex_with_limits(source: &str, limits: LexLimits) -> Result<Lexed, L
     lex_profile(source, limits, true)
 }
 
+pub const UTF8_BOM: &str = "\u{feff}";
+pub const SHEBANG_PREFIX: &str = "#!";
+pub const INNER_DOC_PREFIX: &str = "//!";
+
+/// Byte lengths of the initial BOM and shebang. The shebang excludes its line ending.
+pub fn script_prefix(source: &str) -> (usize, usize) {
+    let bom = if source.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let rest = &source[bom..];
+    let shebang = if rest.starts_with(SHEBANG_PREFIX) {
+        rest.find(['\r', '\n']).unwrap_or(rest.len())
+    } else {
+        0
+    };
+    (bom, shebang)
+}
+
+/// End of the contiguous file header, including the original line endings.
+pub fn script_header_end(source: &str) -> usize {
+    let (bom, shebang) = script_prefix(source);
+    let mut end = bom + shebang;
+    if shebang != 0 {
+        end += script_line_ending(&source[end..]);
+    }
+    for line in source[end..].split_inclusive('\n') {
+        if !line.starts_with(INNER_DOC_PREFIX) {
+            break;
+        }
+        end += line.len();
+    }
+    end
+}
+
+pub fn script_line_ending(source: &str) -> usize {
+    if source.starts_with("\r\n") {
+        "\r\n".len()
+    } else if source.starts_with('\n') {
+        '\n'.len_utf8()
+    } else {
+        0
+    }
+}
+
 fn lex_profile(source: &str, limits: LexLimits, sugar: bool) -> Result<Lexed, LexLimit> {
     limits.validate()?;
     if source.len() > limits.max_source_bytes {
@@ -321,7 +377,19 @@ fn lex_profile(source: &str, limits: LexLimits, sugar: bool) -> Result<Lexed, Le
     let mut tokens: Vec<Token> = Vec::with_capacity(source.len().min(limits.max_tokens) + 1);
     let mut diagnostics = Vec::with_capacity(limits.max_diagnostics);
     let mut limit = None;
-    for (kind, span) in TokenKind::lexer(source).spanned() {
+    let (bom, shebang) = script_prefix(source);
+    let start = bom + shebang;
+    let leading = [(TokenKind::Bom, 0..bom), (TokenKind::Shebang, bom..start)];
+    let stream = leading
+        .into_iter()
+        .filter(|(_, span)| !span.is_empty())
+        .map(|(kind, span)| (Ok(kind), span))
+        .chain(
+            TokenKind::lexer(&source[start..])
+                .spanned()
+                .map(|(kind, span)| (kind, span.start + start..span.end + start)),
+        );
+    for (kind, span) in stream {
         let kind = match kind {
             Ok(kind) => kind,
             Err(()) if sugar && &source[span.clone()] == "`" => TokenKind::Backtick,

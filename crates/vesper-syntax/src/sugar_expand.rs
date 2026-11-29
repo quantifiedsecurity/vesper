@@ -40,24 +40,25 @@ pub struct ExpandedSugar {
 
 impl ExpandedSugar {
     pub fn original_span(&self, span: Span) -> Span {
-        let i = self
-            .mappings
-            .partition_point(|m| m.expanded.end <= span.start);
-        if let Some(first) = self.mappings.get(i) {
-            let start = first.project(span.start..span.start);
-            if span.is_empty() {
-                return start;
-            }
-            let j = self
-                .mappings
-                .partition_point(|m| m.expanded.start < span.end);
-            let end = self.mappings[j.saturating_sub(1)].project(span.end..span.end);
-            return start.start.min(end.start)..start.end.max(end.end);
-        }
-        self.mappings
-            .last()
-            .map_or(0..0, |m| m.original.end..m.original.end)
+        original_span(&self.mappings, span)
     }
+}
+
+/// Project a span from generated text through its ordered expansion segments.
+pub fn original_span(mappings: &[SugarSourceSpan], span: Span) -> Span {
+    let i = mappings.partition_point(|m| m.expanded.end <= span.start);
+    if let Some(first) = mappings.get(i) {
+        let start = first.project(span.start..span.start);
+        if span.is_empty() {
+            return start;
+        }
+        let j = mappings.partition_point(|m| m.expanded.start < span.end);
+        let end = mappings[j.saturating_sub(1)].project(span.end..span.end);
+        return start.start.min(end.start)..start.end.max(end.end);
+    }
+    mappings
+        .last()
+        .map_or(0..0, |m| m.original.end..m.original.end)
 }
 
 impl SugarSourceSpan {
@@ -103,9 +104,15 @@ fn token_words(
     node.descendants_with_tokens()
         .filter_map(|e| e.into_token())
         .filter(|t| {
-            ![K::Whitespace, K::Comment, K::BlockComment]
-                .iter()
-                .any(|k| t.kind().0 == *k as u16)
+            ![
+                K::Whitespace,
+                K::Comment,
+                K::BlockComment,
+                K::Bom,
+                K::Shebang,
+            ]
+            .iter()
+            .any(|k| t.kind().0 == *k as u16)
         })
 }
 
@@ -1009,9 +1016,15 @@ pub fn rust_expand_sugar(
             if node.kind() == parser::SUGAR_STMT && !rule.tail && !text.trim_end().ends_with(';') {
                 let next = node.last_token().and_then(|t| t.next_token());
                 let next = std::iter::successors(next, |t| t.next_token()).find(|t| {
-                    ![K::Whitespace, K::Comment, K::BlockComment]
-                        .iter()
-                        .any(|k| t.kind().0 == *k as u16)
+                    ![
+                        K::Whitespace,
+                        K::Comment,
+                        K::BlockComment,
+                        K::Bom,
+                        K::Shebang,
+                    ]
+                    .iter()
+                    .any(|k| t.kind().0 == *k as u16)
                 });
                 if inv.trim_end().ends_with(';')
                     || next.is_some_and(|t| t.kind().0 != K::RBrace as u16)

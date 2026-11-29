@@ -128,9 +128,15 @@ impl ModuleSugar {
 }
 
 fn is_significant(kind: u16) -> bool {
-    ![K::Whitespace, K::Comment, K::BlockComment]
-        .iter()
-        .any(|k| *k as u16 == kind)
+    ![
+        K::Whitespace,
+        K::Comment,
+        K::BlockComment,
+        K::Bom,
+        K::Shebang,
+    ]
+    .iter()
+    .any(|k| *k as u16 == kind)
 }
 
 struct Imported {
