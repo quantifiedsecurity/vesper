@@ -35,7 +35,7 @@ use vesper_port_harness::stage2;
 /// Libraries whose interface and binding must be identical.
 const MIN_EXPORTS: usize = 86;
 /// Libraries whose object must be identical.
-const MIN_OBJECTS: usize = 3;
+const MIN_OBJECTS: usize = 4;
 /// The `.vsys` target every library is built for (an explicit triple with
 /// no extra CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
@@ -69,7 +69,7 @@ const OBJECT_DECLINES: &[&str] = &[
     "Stage 2's front end made no calls input",
     "native-lib answered with an error",
     "the interface was declined",
-    "native-lib ran out of Stage 2's memory",
+    "the object step ran out of Stage 2's memory",
 ];
 
 fn repo() -> PathBuf {
