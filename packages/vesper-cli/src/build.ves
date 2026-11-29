@@ -1,0 +1,344 @@
+// `vesper build` for a package's native executable in the Rust-free
+// `vesper` (hybrid deletion lane E3, #2918).
+//
+// The arguments are @vesper/driver's (`parse`, the Rust CLI's compile
+// options and messages). The object is @vesper/exe-builder's: Stage 2's
+// front end makes the calls input of `main`, and @vesper/native-lib's
+// executable mode defines it. The link is the Rust CLI's,
+// `<linker> <object> -o <path> -lm` through @vesper-std/process, with the
+// object at `<path>` with the extension `vesper.o`, removed once the link
+// succeeds.
+//
+// Everything else `build` takes says it is not here yet: `--lib`, a single
+// source file, `--target bpf` and `wasm32-wasip2`, Windows targets,
+// `--no-opt` and the split optimizer flags, `--target-features`, the
+// verifier flags, `--tee`, `--codegen` and `--link-search`.
+use @vesper/driver::{
+    Args, Options, cmd_build, eq, exclusive, has, item_count, lib_mode, parse, parsed_help,
+    parsed_ok, slot_entry, slot_input, slot_linker, slot_output, slot_target, slot_target_features,
+    value_end, value_start, with_extension
+};
+use @vesper/driver::cli::cli_help;
+use @vesper/driver::triple::is_windows;
+use @vesper/exe-builder::object::{
+    OBJECT_BUILT, STEP_IO, object_from_request, park_request, parked_text
+};
+use @vesper-std/env::os_name;
+use @vesper-std/fs::{
+    IoError, arch_name, error_text, is_file_path, remove_file, write_stderr, write_stdout
+};
+use @vesper-std/process::{ProcCommand, arg_bytes, command_path, release, spawn, success, wait};
+
+// Exit statuses: Rust's for a failed command.
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+const ERROR_PREFIX: Str = "vesper: ";
+const NOT_YET: Str = ": not yet in the Rust-free vesper (#2918)\n";
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+
+// `vesper build`'s defaults: the executable's path, and the object's
+// extension beside it.
+const DEFAULT_OUTPUT: Str = "a.out";
+const OBJECT_EXTENSION: Str = "vesper.o";
+// The entry `vesper build` requires.
+const ENTRY: Str = "main";
+// A package is a directory with this manifest.
+const MANIFEST: Str = "/Loom.toml";
+// The link's arguments after the object.
+const LINK_OUTPUT_FLAG: Str = "-o";
+const LINK_LIBM: Str = "-lm";
+
+// The targets `build` takes elsewhere: the eBPF object, the Wasm component.
+const TARGET_BPF: Str = "bpf";
+const TARGET_WASI: Str = "wasm32-wasip2";
+
+// The host's triple, as the Rust compiler's native backend takes it with
+// no `--target`, by `std::env::consts::{ARCH, OS}`.
+const ARCH_X86_64: Str = "x86_64";
+const ARCH_AARCH64: Str = "aarch64";
+const OS_LINUX: Str = "linux";
+const OS_MACOS: Str = "macos";
+const OS_WINDOWS: Str = "windows";
+const LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
+const LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
+const MACOS_AARCH64: Str = "aarch64-apple-darwin";
+const WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
+
+// The Rust CLI's messages.
+const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
+const LINKER_NOT_INVOKED: Str = "could not invoke native linker '";
+const LINKER_NOT_INVOKED_END: Str = "': ";
+const LINKER_FAILED: Str = "native linker failed";
+const BUILT: Str = "built ";
+
+// What did not come from the Rust CLI: why a build stopped here.
+const WHAT_NOT_YET: Str = "build";
+const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
+// What `build` does not take yet, after `vesper: build `.
+const NOT_YET_LIB: Str = "--lib";
+const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
+const NOT_YET_NO_OPT: Str = "--no-opt";
+const NOT_YET_FEATURES: Str = "--target-features";
+const NOT_YET_LINK_SEARCH: Str = "--link-search";
+const NOT_YET_TARGET: Str = "--target ";
+const NOT_YET_WINDOWS: Str = "for Windows targets";
+const NOT_YET_COMMAND: Str = "of another command";
+const NOT_YET_FILE: Str = "of a single source file";
+const NOT_YET_HOST: Str = "for this host";
+
+fn str_bytes(in s: Str) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in s.as_bytes());
+    out
+}
+
+// The value of option slot `k`.
+fn value(in o: Options, k: u64) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in o.text[value_start(in o, k)..value_end(in o, k)]);
+    out
+}
+
+// `vesper: <message>` on stderr; the failed command's exit status.
+fn error(in message: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    line.extend(in message);
+    line.push(NEWLINE);
+    write_stderr(in line.as_slice());
+    EXIT_FAILED
+}
+
+// `vesper: build <what>: not yet ...` on stderr.
+fn not_yet(in what: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    line.extend(in WHAT_NOT_YET.as_bytes());
+    line.push(SPACE);
+    line.extend(in what);
+    line.extend(in NOT_YET.as_bytes());
+    write_stderr(in line.as_slice());
+    EXIT_FAILED
+}
+
+fn not_yet_str(in what: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    not_yet(in what.as_bytes())
+}
+
+// The host's triple, or empty for a host with no native target.
+fn host_triple() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let arch = arch_name();
+    let os = os_name();
+    if eq(in os.as_bytes(), in OS_LINUX) && eq(in arch.as_bytes(), in ARCH_X86_64) {
+        return str_bytes(in LINUX_X86_64);
+    }
+    if eq(in os.as_bytes(), in OS_LINUX) && eq(in arch.as_bytes(), in ARCH_AARCH64) {
+        return str_bytes(in LINUX_AARCH64);
+    }
+    if eq(in os.as_bytes(), in OS_MACOS) && eq(in arch.as_bytes(), in ARCH_AARCH64) {
+        return str_bytes(in MACOS_AARCH64);
+    }
+    if eq(in os.as_bytes(), in OS_WINDOWS) && eq(in arch.as_bytes(), in ARCH_X86_64) {
+        return str_bytes(in WINDOWS_X86_64);
+    }
+    ChunkSeq::new[u8]()
+}
+
+// Remove `path`, quietly (a failed build's object).
+fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let p = match String::from_utf8(in path) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    handle Fail[IoError] in {
+        remove_file(in p);
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
+
+// Remove `path` as `fs::remove_file` does in the Rust CLI: 0, or the
+// failed command's status once the error is printed.
+fn remove(in path: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let p = match String::from_utf8(in path) {
+        Option::Some(p) => p,
+        Option::None => return EXIT_OK,
+    };
+    let failed = handle Fail[IoError] in {
+        remove_file(in p);
+        Option::None
+    } with {
+        return v => v,
+        raise(e, _k) => Option::Some(e),
+    };
+    match failed {
+        Option::Some(e) => {
+            let text = error_text(e);
+            error(in text.as_slice())
+        },
+        Option::None => EXIT_OK,
+    }
+}
+
+// `<linker> <object> -o <path> -lm`, with the CLI's standard streams.
+fn link(
+    in linker: Slice[u8],
+    in object: Slice[u8],
+    in path: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut command: ProcCommand = command_path(in linker);
+    arg_bytes(inout command, in object);
+    arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout command, in path);
+    arg_bytes(inout command, in LINK_LIBM.as_bytes());
+    let mut child = match spawn(command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return not_invoked(in linker, e),
+    };
+    let waited = wait(inout child);
+    release(child);
+    match waited {
+        Result::Ok(status) => {
+            if success(status) {
+                EXIT_OK
+            } else {
+                error(in LINKER_FAILED.as_bytes())
+            }
+        },
+        Result::Err(e) => not_invoked(in linker, e),
+    }
+}
+
+// `could not invoke native linker '<linker>': <error>`.
+fn not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in LINKER_NOT_INVOKED.as_bytes());
+    m.extend(in linker);
+    m.extend(in LINKER_NOT_INVOKED_END.as_bytes());
+    let text = error_text(e);
+    m.extend(in text.as_slice());
+    error(in m.as_slice())
+}
+
+// What `build` does not take here yet, or empty.
+fn declined(in o: Options) -> ChunkSeq[u8] {
+    if lib_mode(in o) {
+        return str_bytes(in NOT_YET_LIB);
+    }
+    if exclusive(in o) {
+        return str_bytes(in NOT_YET_EXCLUSIVE);
+    }
+    if !o.optimize || !o.ast_optimize {
+        return str_bytes(in NOT_YET_NO_OPT);
+    }
+    if has(in o, slot_target_features()) {
+        return str_bytes(in NOT_YET_FEATURES);
+    }
+    if item_count(in o) != 0 {
+        return str_bytes(in NOT_YET_LINK_SEARCH);
+    }
+    if has(in o, slot_target()) {
+        let target = value(in o, slot_target());
+        if eq(in target.as_slice(), in TARGET_BPF) || eq(in target.as_slice(), in TARGET_WASI) {
+            let mut what = str_bytes(in NOT_YET_TARGET);
+            what.extend(in target.as_slice());
+            return what;
+        }
+        if is_windows(in target.as_slice()) {
+            return str_bytes(in NOT_YET_WINDOWS);
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// `vesper build` with `args` (the command first). The exit status.
+pub fn run_build(
+    in args: Args
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
+    let parsed = parse(in args);
+    if parsed.status == parsed_help() {
+        write_stdout(in cli_help().as_bytes());
+        return EXIT_OK;
+    }
+    if parsed.status != parsed_ok() {
+        return error(in parsed.message.as_slice());
+    }
+    let o = parsed.options;
+    if o.command != cmd_build() {
+        return not_yet_str(in NOT_YET_COMMAND);
+    }
+    let what = declined(in o);
+    if what.len() != 0 {
+        return not_yet(in what.as_slice());
+    }
+    let input = value(in o, slot_input());
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    manifest.extend(in input.as_slice());
+    manifest.extend(in MANIFEST.as_bytes());
+    if !is_file_path(in manifest.as_slice()) {
+        return not_yet_str(in NOT_YET_FILE);
+    }
+    let entry = value(in o, slot_entry());
+    if !eq(in entry.as_slice(), in ENTRY) {
+        return error(in ENTRY_REQUIRED.as_bytes());
+    }
+    let triple = if has(in o, slot_target()) {
+        value(in o, slot_target())
+    } else {
+        host_triple()
+    };
+    if triple.len() == 0 {
+        return not_yet_str(in NOT_YET_HOST);
+    }
+    if is_windows(in triple.as_slice()) {
+        return not_yet_str(in NOT_YET_WINDOWS);
+    }
+    let path = if has(in o, slot_output()) {
+        value(in o, slot_output())
+    } else {
+        str_bytes(in DEFAULT_OUTPUT)
+    };
+    let object = with_extension(in path.as_slice(), in OBJECT_EXTENSION, false);
+    let linker = value(in o, slot_linker());
+    let reason = park_request(in input.as_slice(), in triple.as_slice(), in object.as_slice());
+    if reason == STEP_IO {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        m.extend(in object.as_slice());
+        m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+        return error(in m.as_slice());
+    }
+    if reason != OBJECT_BUILT {
+        // Stage 2's front end declined: its error was parked at the object.
+        let text = parked_text(in object.as_slice());
+        remove_quietly(in object.as_slice());
+        return error(in text.as_slice());
+    }
+    let built = object_from_request(in object.as_slice());
+    if built.reason != OBJECT_BUILT {
+        remove_quietly(in object.as_slice());
+        if built.reason == STEP_IO {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            m.extend(in object.as_slice());
+            m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+            return error(in m.as_slice());
+        }
+        return error(in built.error.as_slice());
+    }
+    let linked = link(in linker.as_slice(), in object.as_slice(), in path.as_slice());
+    if linked != EXIT_OK {
+        return linked;
+    }
+    let removed = remove(in object.as_slice());
+    if removed != EXIT_OK {
+        return removed;
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in BUILT.as_bytes());
+    line.extend(in path.as_slice());
+    line.push(NEWLINE);
+    write_stdout(in line.as_slice());
+    EXIT_OK
+}

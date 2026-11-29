@@ -101,6 +101,13 @@ pub struct CallsInput {
     // whether a function's row names `DetFloat` (`needs_nan_canonicalization`:
     // the ISA then canonicalizes NaNs)
     det_float: bool,
+    // whether a function's row names a capability whose backend verifier
+    // the Rust CLI runs on every native build (`capability_verifiers`:
+    // `ConstTime`, `Realtime`, `DetFloat`)
+    verified: bool,
+    // whether the program performs a foreign (`.vsys`) operation, which a
+    // native executable links against its host library or package objects
+    foreign: bool,
 }
 
 fn row_kind(kind: u8) -> u64 {
@@ -320,7 +327,9 @@ fn calls_input_of(
                 declined: CALLS_FRONT_END,
                 err: err,
                 bytes: ChunkSeq::new[u8](),
-                det_float: false
+                det_float: false,
+                verified: false,
+                foreign: false
             };
         },
     };
@@ -337,7 +346,9 @@ fn calls_input_of(
                 declined: CALLS_FRONT_END,
                 err: err,
                 bytes: ChunkSeq::new[u8](),
-                det_float: false
+                det_float: false,
+                verified: false,
+                foreign: false
             };
         },
     };
@@ -359,11 +370,17 @@ fn calls_input_of(
             declined: CALLS_NO_ROOT,
             err: err,
             bytes: ChunkSeq::new[u8](),
-            det_float: false
+            det_float: false,
+            verified: false,
+            foreign: false
         };
     }
     let views = has_element_views(inout lw);
-    let det_float = names_det_float(in lw);
+    let det_float = names_effect(in lw, in DET_FLOAT);
+    let verified = det_float
+        || names_effect(in lw, in CONST_TIME)
+        || names_effect(in lw, in REALTIME);
+    let foreign = lw.foreign.order.len() != 0;
     let effect_types = effect_types(inout lw);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
@@ -375,7 +392,9 @@ fn calls_input_of(
             declined: CALLS_FEATURES,
             err: err,
             bytes: ChunkSeq::new[u8](),
-            det_float: false
+            det_float: false,
+            verified: false,
+            foreign: false
         };
     }
     // The foreign-call facts after the calls section, which
@@ -388,7 +407,14 @@ fn calls_input_of(
     for i in 0..o.len() {
         let ok = bytes.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in o, i));
     }
-    CallsInput { declined: CALLS_OK, err: err, bytes: bytes, det_float: det_float }
+    CallsInput {
+        declined: CALLS_OK,
+        err: err,
+        bytes: bytes,
+        det_float: det_float,
+        verified: verified,
+        foreign: foreign
+    }
 }
 
 const NEWLINE: u8 = 10;
@@ -527,11 +553,12 @@ fn put_section(
     true
 }
 
-// `needs_nan_canonicalization`: whether some function's row (closures
-// and handlers are functions of their own here) names `DetFloat`.
-fn names_det_float(in lw: Lowered) -> bool {
-    let det_float = lw.low.ctx.names.lookup(in DET_FLOAT.as_bytes());
-    if det_float == NO_NAME {
+// Whether some function's row (closures and handlers are functions of
+// their own here) names the effect `effect` (for `DetFloat`,
+// `needs_nan_canonicalization`).
+fn names_effect(in lw: Lowered, in effect: Str) -> bool {
+    let wanted = lw.low.ctx.names.lookup(in effect.as_bytes());
+    if wanted == NO_NAME {
         return false;
     }
     for fi in 0..lw.low.ast.fns.len() {
@@ -541,7 +568,7 @@ fn names_det_float(in lw: Lowered) -> bool {
         };
         let row = lw.low.ctx.types.row(effects);
         for i in 0..widen_u64(row.n) {
-            if lw.low.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i)).name == det_float {
+            if lw.low.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i)).name == wanted {
                 return true;
             }
         }
@@ -550,6 +577,8 @@ fn names_det_float(in lw: Lowered) -> bool {
 }
 
 const DET_FLOAT: Str = "DetFloat";
+const CONST_TIME: Str = "ConstTime";
+const REALTIME: Str = "Realtime";
 // `Names::lookup` of a name never interned.
 const NO_NAME: u32 = 4294967295;
 
