@@ -1,0 +1,373 @@
+// Module-local effect-row aliases (`effect alias Name = [..];`), checked
+// as crates/vesper-syntax/src/parser/effect_aliases.rs `expand` checks
+// them after the parse: every alias needs a closed row and a name no
+// effect or earlier alias has; the aliases then resolve in name order
+// (`BTreeMap`), through the rows of function types too, and an alias use
+// in a declaration may take no label or type arguments and no handler may
+// name an alias. Only the first error is kept.
+//
+// The parser records what the check needs in `P::aliases`, four words per
+// record: the tag, flag and owner packed in the first word, then the
+// symbol, start and end. A record's id is its position plus 1.
+
+use self::{P};
+use self::util::{inc, add, shl, u64_at, w32};
+
+pub const ALIAS_DEFINITION: u64 = 1;
+pub const ALIAS_EFFECT: u64 = 2;
+pub const ALIAS_USE: u64 = 3;
+pub const ALIAS_HANDLE: u64 = 4;
+// The symbol of a qualified effect name, which never names an alias.
+pub const ALIAS_NO_SYM: u64 = 18446744073709551615;
+const ALIAS_START_WORD: u64 = 2;
+pub const ALIAS_END_WORD: u64 = 3;
+
+const RECORD_WORDS: u64 = 4;
+const RECORD_SHIFT: u32 = 2;
+const SYM_WORD: u64 = 1;
+const TAG_MASK: u64 = 255;
+const FLAG_SHIFT: u32 = 8;
+const OWNER_SHIFT: u32 = 16;
+const NO_RECORD: u64 = 18446744073709551615;
+// The `'` that quotes a name in a message.
+const QUOTE: u8 = 39;
+
+// An alias's place in the resolution walk.
+const ALIAS_UNSEEN: u8 = 0;
+const ALIAS_ACTIVE: u8 = 1;
+const ALIAS_RESOLVED: u8 = 2;
+
+pub struct AliasCheck {
+    state: ChunkSeq[u8],
+    // Per symbol: the definition record plus 1 (0 none), and whether an
+    // effect declares the name.
+    defs: ChunkSeq[u64],
+    effects: ChunkSeq[bool],
+    // The definition records in source order.
+    aliases: ChunkSeq[u64],
+    active: u64,
+    failed: bool,
+    start: u64,
+    end: u64,
+    text: ChunkSeq[u8]
+}
+
+// Records `tag` under the alias being read and returns the record's first
+// word, for `alias_patch`. A definition's flag is its row's tail, a use's
+// its label or type arguments.
+pub fn alias_record(inout p: P, tag: u64, flag: bool, sym: u64, start: u64, end: u64) -> u64 {
+    let at = p.aliases.len();
+    let f: u64 = if flag { 1 } else { 0 };
+    p.aliases.push(tag | shl(f, FLAG_SHIFT) | shl(p.alias_owner, OWNER_SHIFT));
+    p.aliases.push(sym);
+    p.aliases.push(start);
+    p.aliases.push(end);
+    at
+}
+
+// Completes definition `at` once its row is read: the row's tail, the
+// name's symbol and the end of the declaration.
+pub fn alias_define(inout p: P, at: u64, name: u64, end: u64) {
+    let f: u64 = if p.row_tail { 1 } else { 0 };
+    let first = ALIAS_DEFINITION | shl(f, FLAG_SHIFT) | shl(alias_next_id_of(at), OWNER_SHIFT);
+    alias_patch(inout p, at, 0, first);
+    alias_patch(inout p, at, SYM_WORD, name);
+    alias_patch(inout p, at, ALIAS_END_WORD, end);
+}
+
+fn alias_next_id_of(at: u64) -> u64 {
+    inc(at >> RECORD_SHIFT)
+}
+
+// The id that the next record will have.
+pub fn alias_next_id(in p: P) -> u64 {
+    inc(p.aliases.len() >> RECORD_SHIFT)
+}
+
+pub fn alias_patch(inout p: P, at: u64, word: u64, value: u64) {
+    p.aliases.try_set(add(at, word), value);
+}
+
+// Gives the declaration-level uses recorded from `mark` on that have no
+// span yet the span `start..end` of their parameter or declaration.
+pub fn alias_uses_span(inout p: P, mark: u64, start: u64, end: u64) {
+    let n = p.aliases.len() >> RECORD_SHIFT;
+    for r in (mark >> RECORD_SHIFT)..n {
+        let open = word(in p, r, ALIAS_END_WORD) == 0;
+        if tag(in p, r) == ALIAS_USE && owner(in p, r) == 0 && open {
+            alias_patch(inout p, shl(r, RECORD_SHIFT), ALIAS_START_WORD, start);
+            alias_patch(inout p, shl(r, RECORD_SHIFT), ALIAS_END_WORD, end);
+        }
+    }
+}
+
+fn word(in p: P, r: u64, w: u64) -> u64 {
+    u64_at(in p.aliases, add(shl(r, RECORD_SHIFT), w))
+}
+
+fn tag(in p: P, r: u64) -> u64 {
+    word(in p, r, 0) & TAG_MASK
+}
+
+fn flagged(in p: P, r: u64) -> bool {
+    (word(in p, r, 0) >> FLAG_SHIFT) & 1 == 1
+}
+
+fn owner(in p: P, r: u64) -> u64 {
+    word(in p, r, 0) >> OWNER_SHIFT
+}
+
+fn sym(in p: P, r: u64) -> u64 {
+    word(in p, r, SYM_WORD)
+}
+
+fn records(in p: P) -> u64 {
+    p.aliases.len() >> RECORD_SHIFT
+}
+
+fn name_start(in p: P, s: u64) -> u64 {
+    if s == 0 || s == ALIAS_NO_SYM {
+        0
+    } else {
+        w32(in p.t.sym_start, wrapping_sub(s, 1))
+    }
+}
+
+fn name_end(in p: P, s: u64) -> u64 {
+    if s == 0 || s == ALIAS_NO_SYM {
+        0
+    } else {
+        w32(in p.t.sym_end, wrapping_sub(s, 1))
+    }
+}
+
+// Whether the name of symbol `a` sorts before that of `b` (`String`'s
+// byte order).
+fn name_less(in p: P, a: u64, b: u64) -> bool {
+    let a0 = name_start(in p, a);
+    let b0 = name_start(in p, b);
+    let la = wrapping_sub(name_end(in p, a), a0);
+    let lb = wrapping_sub(name_end(in p, b), b0);
+    let n = if la < lb { la } else { lb };
+    let mut decided = false;
+    let mut less = false;
+    for i in 0..n {
+        if !decided {
+            let x = u8_of(in p, add(a0, i));
+            let y = u8_of(in p, add(b0, i));
+            if x != y {
+                decided = true;
+                less = x < y;
+            }
+        }
+    }
+    if decided { less } else { la < lb }
+}
+
+fn u8_of(in p: P, i: u64) -> u8 {
+    match p.src.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn fail(inout c: AliasCheck, in p: P, r: u64, in message: Str) {
+    c.failed = true;
+    c.start = word(in p, r, ALIAS_START_WORD);
+    c.end = word(in p, r, ALIAS_END_WORD);
+    c.text.extend(in message.as_bytes());
+}
+
+// `fail` with the message `head'name'`, the name being that of record
+// `named`.
+fn fail_named(inout c: AliasCheck, in p: P, r: u64, in head: Str, named: u64) {
+    fail(inout c, in p, r, in head);
+    let s = sym(in p, named);
+    c.text.push(QUOTE);
+    for i in name_start(in p, s)..name_end(in p, s) {
+        c.text.push(u8_of(in p, i));
+    }
+    c.text.push(QUOTE);
+}
+
+// The first alias error of the module, `failed` false when there is none.
+pub fn check_aliases(in p: P) -> AliasCheck {
+    let mut c = AliasCheck {
+        state: ChunkSeq::new[u8](),
+        defs: ChunkSeq::new[u64](),
+        effects: ChunkSeq::new[bool](),
+        aliases: ChunkSeq::new[u64](),
+        active: 0,
+        failed: false,
+        start: 0,
+        end: 0,
+        text: ChunkSeq::new[u8]()
+    };
+    let syms = inc(p.t.sym_start.len());
+    c.state.resize(records(in p), ALIAS_UNSEEN);
+    c.defs.resize(syms, 0);
+    c.effects.resize(syms, false);
+    index_records(in p, inout c);
+    declare_aliases(in p, inout c);
+    resolve_in_name_order(in p, inout c);
+    check_declaration_uses(in p, inout c);
+    c
+}
+
+// The effect names and the definitions, in source order.
+fn index_records(in p: P, inout c: AliasCheck) {
+    for r in 0..records(in p) {
+        let t = tag(in p, r);
+        if t == ALIAS_EFFECT {
+            c.effects.try_set(sym(in p, r), true);
+        } else if t == ALIAS_DEFINITION {
+            c.aliases.push(r);
+        }
+    }
+}
+
+// The definition named by symbol `s`, else NO_RECORD.
+fn alias_named(in c: AliasCheck, s: u64) -> u64 {
+    let d = u64_at(in c.defs, s);
+    if d == 0 {
+        NO_RECORD
+    } else {
+        wrapping_sub(d, 1)
+    }
+}
+
+fn alias_at(in c: AliasCheck, i: u64) -> u64 {
+    u64_at(in c.aliases, i)
+}
+
+fn effect_named(in c: AliasCheck, s: u64) -> bool {
+    match c.effects.try_get(s) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
+// Each definition in source order: a closed row and a name no effect or
+// earlier alias has. Registers the names for `alias_named`.
+fn declare_aliases(in p: P, inout c: AliasCheck) {
+    for i in 0..c.aliases.len() {
+        let r = alias_at(in c, i);
+        let s = sym(in p, r);
+        if !c.failed {
+            if flagged(in p, r) {
+                fail(inout c, in p, r, in "an effect-row alias requires a closed row");
+            } else if effect_named(in c, s) || alias_named(in c, s) != NO_RECORD {
+                fail_named(inout c, in p, r, in "duplicate effect name ", r);
+            }
+        }
+        if alias_named(in c, s) == NO_RECORD {
+            c.defs.try_set(s, inc(r));
+        }
+    }
+}
+
+// The number of definitions whose names sort before that of `r`.
+fn name_rank(in p: P, in c: AliasCheck, r: u64) -> u64 {
+    let s = sym(in p, r);
+    let mut rank: u64 = 0;
+    for i in 0..c.aliases.len() {
+        if name_less(in p, sym(in p, alias_at(in c, i)), s) {
+            rank = inc(rank);
+        }
+    }
+    rank
+}
+
+fn resolve_in_name_order(in p: P, inout c: AliasCheck) {
+    if c.failed {
+        return;
+    }
+    // Names are distinct once `declare_aliases` passes, so ranks are too.
+    let mut order = ChunkSeq::new[u64]();
+    order.resize(c.aliases.len(), NO_RECORD);
+    for i in 0..c.aliases.len() {
+        let r = alias_at(in c, i);
+        order.try_set(name_rank(in p, in c, r), r);
+    }
+    for i in 0..order.len() {
+        let r = u64_at(in order, i);
+        if !c.failed && r != NO_RECORD {
+            resolve(in p, inout c, r);
+        }
+    }
+}
+
+// `Resolver::resolve` for definition `r`: the alias uses of its row, which
+// are the records right after it.
+fn resolve(in p: P, inout c: AliasCheck, r: u64) {
+    let state = match c.state.try_get(r) {
+        Option::Some(v) => v,
+        Option::None => ALIAS_UNSEEN,
+    };
+    if state == ALIAS_RESOLVED {
+        return;
+    }
+    if c.active >= p.max_depth {
+        fail(inout c, in p, r, in "effect-row alias nesting exceeds the parse depth limit");
+        return;
+    }
+    if state == ALIAS_ACTIVE {
+        fail_named(inout c, in p, r, in "recursive effect-row alias ", r);
+        return;
+    }
+    c.state.try_set(r, ALIAS_ACTIVE);
+    c.active = inc(c.active);
+    let id = inc(r);
+    let n = records(in p);
+    let mut u = id;
+    loop {
+        if c.failed || u >= n || tag(in p, u) != ALIAS_USE || owner(in p, u) != id {
+            break;
+        }
+        let target = alias_named(in c, sym(in p, u));
+        if target != NO_RECORD {
+            if flagged(in p, u) {
+                fail(inout c, in p, r, in "an effect-row alias takes no label or type arguments");
+            } else {
+                resolve(in p, inout c, target);
+            }
+        }
+        u = inc(u);
+    }
+    c.active = wrapping_sub(c.active, 1);
+    c.state.try_set(r, ALIAS_RESOLVED);
+}
+
+// Declarations: alias uses with a label or type arguments, and handlers
+// of an alias.
+fn check_declaration_uses(in p: P, inout c: AliasCheck) {
+    for u in 0..records(in p) {
+        let t = tag(in p, u);
+        let use_error = t == ALIAS_USE && owner(in p, u) == 0 && flagged(in p, u);
+        if !c.failed && (use_error || t == ALIAS_HANDLE) {
+            if alias_named(in c, sym(in p, u)) != NO_RECORD {
+                if t == ALIAS_HANDLE {
+                    fail(inout c, in p, u, in "an effect-row alias names a row");
+                } else {
+                    fail(
+                        inout c,
+                        in p,
+                        u,
+                        in "an effect-row alias takes no label or type arguments"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Whether the module defines an alias (`expand` runs only then).
+pub fn has_aliases(in p: P) -> bool {
+    let mut any = false;
+    for r in 0..records(in p) {
+        if tag(in p, r) == ALIAS_DEFINITION {
+            any = true;
+        }
+    }
+    any
+}

@@ -589,6 +589,14 @@ fn edge_cases_and_limits_match_the_rust_parser() {
     let mut cases: Vec<String> = [
         "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
         "pub effect alias Private = [];",
+        // Alias errors (`effect_aliases::expand`): name order, arguments,
+        // erased array elements and handlers.
+        "effect alias A = [F[[fn() eff [A]; 0]]]; effect alias B = []; fn f() eff [B[]] {}",
+        "effect alias Z = [Y]; effect alias Y = [Z]; effect alias A = [l: B]; effect alias B = [];",
+        "effect alias A = []; fn f(x: fn() eff [A[u8]]) {}",
+        "effect alias A = []; pub fn f() eff [l: A] {} fn g(y: u8) -> fn() eff [A[u8]] {}",
+        "effect alias A = []; fn f() { handle l: A in {} with {} }",
+        "effect alias A = [| r]; effect alias A = [];",
         "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
         "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
         "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
