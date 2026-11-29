@@ -1,17 +1,21 @@
-//! #1179 Stage 2 slice 4f: the Place IR lowering input built in Vesper from
-//! the source alone (packages/vesper-check-lower-input), in place of the
-//! Rust encoding of the Rust checked world (`lower_input` of
-//! tests/common/ir_lower_words.rs).
+//! #1179 Stage 2 slice 4f: the Place IR lowering input and the IR check
+//! built in Vesper from the source alone (packages/vesper-check-lower-input),
+//! in place of the Rust encodings of the Rust checked world (`lower_input`
+//! of tests/common/ir_lower_words.rs) and of the lowered program
+//! (`check_words::ir_input`).
 //!
 //! The chain is check-collect, check-world's core typing input, core
-//! typing, then the package's context and lowering section. For every
-//! corpus file the package does not decline, `@vesper/place-ir-lower`
-//! lowers the Vesper stream, and
+//! typing, then the package's context and lowering section;
+//! `@vesper/place-ir-lower` lowers that stream in-process, the package
+//! writes `@vesper/ir-check`'s program section from the lowered tables and
+//! the Vesper world, and the IR check runs over it (`lower_check_words`,
+//! the program and `ir_check_from_source`'s answer). For every corpus file
+//! the package does not decline,
 //!
 //! - the program must be `Debug`-equal, function by function, to Rust's
 //!   `ir::lower_world` of the checked world, with the same functions;
-//! - `@vesper/ir-check` over that program must report what
-//!   `ir_check::validate` reports over Rust's (none: the corpus is clean).
+//! - the IR check's diagnostics must be `ir_check::validate`'s over Rust's
+//!   program (none: the corpus is clean), unless the IR check is declined.
 //!
 //! The streams are not compared byte for byte: the Vesper context writes
 //! names and types in symbol and type-id order, the Rust encoder in order
@@ -27,14 +31,14 @@ mod ir_words;
 use check_harness::*;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use vesper::ir::Program;
 
-/// The first word of `lower_input_words` (lib.ves): the stream follows
-/// `PRODUCED`; any other value is a decline reason.
+/// The first word of `lower_check_words` (lib.ves): the program follows
+/// `PRODUCED`; any other value is a decline reason. The IR check's status
+/// after the program is `PRODUCED` or a decline reason too.
 const PRODUCED: u64 = 1;
 
 /// The decline reasons of lib.ves, by code.
-const REASONS: [&str; 9] = [
+const REASONS: [&str; 12] = [
     "check-world declines",
     "",
     "built-in Region (normalized signatures)",
@@ -44,21 +48,14 @@ const REASONS: [&str; 9] = [
     "an unknown type or a wide span",
     "check-collect reports a diagnostic",
     "an integer literal type past 64 bits",
+    "the Vesper lowering skipped a function",
+    "a call of an open effect row (call-site substitution)",
+    "an element view match",
 ];
 
 fn input_package() -> &'static Package {
     static P: OnceLock<Package> = OnceLock::new();
     P.get_or_init(|| Package::load("packages/vesper-check-lower-input"))
-}
-
-fn lower_package() -> &'static Package {
-    static P: OnceLock<Package> = OnceLock::new();
-    P.get_or_init(|| Package::load("packages/vesper-place-ir-lower"))
-}
-
-fn check_package() -> &'static Package {
-    static P: OnceLock<Package> = OnceLock::new();
-    P.get_or_init(|| Package::load("packages/vesper-ir-check"))
 }
 
 /// The Vesper lowering input of `source`, or its decline code.
@@ -71,43 +68,128 @@ fn vesper_input(entry: &Entry, source: &str) -> Result<Vec<u8>, u64> {
     }
 }
 
-/// The corpus files (single sources) with their text.
-fn corpus_files() -> Vec<(&'static Case, String)> {
-    corpus()
-        .iter()
-        .filter(|c| !c.name.ends_with('/'))
-        .filter_map(|c| {
-            let source = std::fs::read_to_string(repo().join(&c.name)).ok()?;
-            Some((c, source))
-        })
-        .collect()
+/// The corpus's single source files (`corpus` of the harness, without its
+/// packages), in path order and sampled by `CHECK_HARNESS_STRIDE`.
+///
+/// The files are checked one at a time as the test reaches them, and each
+/// world is dropped after its file: the harness's `corpus` keeps every
+/// checked world, packages included, which with the Vesper chain's working
+/// tables went past the test's memory.
+fn corpus_paths() -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.path());
+        for e in entries {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                let skipped = matches!(&*name, "target" | ".git" | "node_modules")
+                    || name.starts_with("bazel-")
+                    || p.join("Loom.toml").exists();
+                if !skipped {
+                    walk(&p, files);
+                }
+            } else if p.extension().is_some_and(|e| e == "ves") {
+                files.push(p);
+            }
+        }
+    }
+    let mut files = vec![];
+    for d in ["tests/fixtures", "examples", "packages", "crates"] {
+        walk(&repo().join(d), &mut files);
+    }
+    let stride = std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    files.into_iter().step_by(stride).collect()
+}
+
+/// The largest source the harness's corpus takes.
+const MAX_SOURCE_BYTES: usize = 1 << 20;
+
+/// A corpus file that parses and checks with no diagnostics: its
+/// repository-relative name, text and checked world.
+fn checked_file(path: &std::path::Path) -> Option<(String, String, vesper::check::World)> {
+    let source = std::fs::read_to_string(path).ok()?;
+    if source.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let parsed = vesper::parser::parse(&source);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let checked = quietly(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vesper::check::check(&parsed.module)
+        }))
+    })
+    .ok()?;
+    if !checked.diagnostics.is_empty() {
+        return None;
+    }
+    let name = path
+        .strip_prefix(repo())
+        .unwrap_or(path)
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    Some((name, source, checked.world))
+}
+
+/// The stack of the thread that checks and lowers the corpus (the
+/// harness's corpus workers' size: deep programs recurse far).
+const CORPUS_STACK_BYTES: usize = 256 << 20;
+
+fn reason(code: u64) -> &'static str {
+    REASONS
+        .get(code as usize)
+        .copied()
+        .unwrap_or("Rust lowering panics")
 }
 
 #[test]
-fn lowering_over_vesper_input_matches_rust() {
+fn lowering_and_ir_check_from_source_match_rust() {
+    std::thread::Builder::new()
+        .stack_size(CORPUS_STACK_BYTES)
+        .spawn(lowering_differential)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn lowering_differential() {
     let _quiet = quiet_panics();
-    let input = input_package().entry("lower_input_words", true);
-    let lower = lower_package().entry("ir_lower_words", true);
-    let check = check_package().entry("check_ir_words", true);
-    let (mut matched, mut functions) = (0usize, 0usize);
+    let entry = input_package().entry("lower_check_words", true);
+    let (mut matched, mut functions, mut checked) = (0usize, 0usize, 0usize);
     let mut declined: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut check_declined: BTreeMap<u64, usize> = BTreeMap::new();
     let mut differ = vec![];
-    for (c, source) in corpus_files() {
-        let Ok(rust) = std::panic::catch_unwind(|| vesper::ir::lower_world(&c.world)) else {
+    for path in corpus_paths() {
+        let Some((name, source, world)) = checked_file(&path) else {
+            continue;
+        };
+        let Ok(rust) = std::panic::catch_unwind(|| vesper::ir::lower_world(&world)) else {
             *declined.entry(u64::MAX).or_default() += 1;
             continue;
         };
-        let bytes = match vesper_input(&input, &source) {
-            Ok(bytes) => bytes,
-            Err(code) => {
-                *declined.entry(code).or_default() += 1;
+        let words = entry.words(source.as_bytes());
+        match words.first() {
+            Some(&PRODUCED) => {}
+            code => {
+                *declined.entry(code.copied().unwrap_or(0)).or_default() += 1;
                 continue;
             }
-        };
-        let words = lower.words(&bytes);
-        let n = words.len();
-        let skipped = words[n - 1];
-        let program = ir_words::decode_program(&words, &ir_words::Pool::default());
+        }
+        let n = words[1] as usize;
+        let lowered = &words[2..2 + n];
+        let answer = &words[2 + n..];
+        let skipped = lowered[n - 1];
+        let program = ir_words::decode_program(lowered, &ir_words::Pool::default());
         let difference = if skipped != 0 {
             Some(format!("{skipped} functions skipped"))
         } else if let Some(name) = rust
@@ -122,58 +204,52 @@ fn lowering_over_vesper_input_matches_rust() {
             first_difference(&format!("{r:#?}"), &format!("{v:#?}")).map(|d| (name, d))
         }) {
             Some(format!("function {name} differs at {d}"))
+        } else if answer[0] != PRODUCED {
+            *check_declined.entry(answer[0]).or_default() += 1;
+            None
         } else {
-            ir_check_difference(&check, c, &rust, &program)
+            // `ir_check_from_source`'s diagnostics against Rust's IR check of
+            // Rust's program: no Rust encoding between source and answer.
+            let expected = vesper::ir_check::validate(&world, &rust);
+            let found = check_words::decode_diagnostics(&answer[1..]);
+            checked += 1;
+            (found != expected).then(|| format!("IR check: rust {expected:?}, vesper {found:?}"))
         };
         match difference {
             None => {
                 matched += 1;
                 functions += program.functions.len();
             }
-            Some(d) => differ.push(format!("{}: {d}", c.name)),
+            Some(d) => differ.push(format!("{name}: {d}")),
         }
     }
     let total: usize = declined.values().sum();
+    let check_total: usize = check_declined.values().sum();
     eprintln!(
-        "lowering input: {matched} match ({functions} functions), {total} declined, {} differ",
+        "lowering input: {matched} match ({functions} functions), {total} declined, {} differ; \
+         IR check from source: {checked} agree, {check_total} declined",
         differ.len()
     );
     for (code, count) in &declined {
-        let reason = REASONS
-            .get(*code as usize)
-            .copied()
-            .unwrap_or("Rust lowering panics");
-        eprintln!("  declined {count}: {reason}");
+        eprintln!("  declined {count}: {}", reason(*code));
+    }
+    for (code, count) in &check_declined {
+        eprintln!("  IR check declined {count}: {}", reason(*code));
     }
     for d in differ.iter().take(12) {
         eprintln!("  {d}");
     }
     assert!(differ.is_empty());
-    // A coverage floor on the whole corpus (BUILD.bazel samples every
-    // fourth file): more files lowered from the Vesper input than declined.
+    // Coverage floors on the whole corpus (BUILD.bazel samples every fourth
+    // file): more files lowered from the Vesper input than declined, and
+    // the IR check from source for most of those.
     if !sampled() {
         assert!(matched > total, "{matched} match, {total} declined");
+        assert!(
+            checked > check_total,
+            "{checked} checked, {check_total} declined"
+        );
     }
-}
-
-/// `@vesper/ir-check` over the Vesper program against `ir_check::validate`
-/// over Rust's.
-fn ir_check_difference(
-    check: &Entry,
-    c: &Case,
-    rust: &Program,
-    program: &Program,
-) -> Option<String> {
-    let expected = vesper::ir_check::validate(&c.world, rust);
-    let Some(input) = check_words::ir_input(&c.world, program) else {
-        // A literal past 64 bits: the census IR encoding refuses Rust's
-        // program too, so the check stays Rust's (the programs are equal).
-        return check_words::ir_input(&c.world, rust)
-            .is_some()
-            .then(|| "the IR check input is not encodable".into());
-    };
-    let found = check_words::decode_diagnostics(&check.words(&input));
-    (found != expected).then(|| format!("IR check: rust {expected:?}, vesper {found:?}"))
 }
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
@@ -191,13 +267,69 @@ const DECLINED_COLLECT: u64 = 7;
 /// The decline code of a context holding an integer literal type past 64
 /// bits (lib.ves `DECLINED_WIDE_LITERAL`).
 const DECLINED_WIDE_LITERAL: u64 = 8;
+/// The IR check's decline code of an element view `match` (lib.ves
+/// `DECLINED_ELEMENT_VIEW`).
+const DECLINED_ELEMENT_VIEW: u64 = 11;
 
 #[test]
 fn rejected_and_wide_literal_sources_are_declined() {
     let input = input_package().entry("lower_input_words", true);
+    let check = input_package().entry("ir_check_from_source", true);
     let duplicate = "fn f() -> i64 { 1 }\nfn f() -> i64 { 2 }\nfn main() -> i64 { f() }\n";
     let wide = "fn main() -> i128 { let x = 18446744073709551616; x }\n";
     for (source, code) in [(duplicate, DECLINED_COLLECT), (wide, DECLINED_WIDE_LITERAL)] {
         assert_eq!(vesper_input(&input, source).err(), Some(code), "{source}");
+        assert_eq!(
+            check.words(source.as_bytes()).first(),
+            Some(&code),
+            "{source}"
+        );
+    }
+}
+
+/// `ir_check_from_source` over a clean source: `PRODUCED` and no
+/// diagnostics, as `ir_check::validate` reports.
+#[test]
+fn ir_check_from_source_of_a_clean_source() {
+    let check = input_package().entry("ir_check_from_source", true);
+    let source = "struct P { x: i64, y: i64 }\nfn sum(p: P) -> i64 { p.x + p.y }\n\
+                  fn main() -> i64 { let p = P { x: 1, y: 2 }; sum(p) }\n";
+    assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
+}
+
+/// Element view matches (`world.element_views`, #1173) are not in
+/// `@vesper/ir-check` yet, and Rust's census encoder refuses them too
+/// (`program_encodable`): `ir_check_from_source` declines any program with
+/// one, over linear and over copy elements alike.
+#[test]
+fn element_view_programs_are_declined() {
+    let check = input_package().entry("ir_check_from_source", true);
+    let linear = "linear struct Ticket { id: u64 }
+fn id(in t: Ticket) -> u64 { t.id }
+fn main() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[Ticket]();
+    s.push(Ticket { id: 1 });
+    let seen = match s.try_get(0) { Some(t) => id(in t), None => 0 };
+    let back = match s.pop() { Some(Ticket { id }) => id, None => 0 };
+    ChunkSeq::finish(sink s);
+    wrapping_add(seen, back)
+}
+";
+    let mutable = "fn bump(inout x: u64) { x = wrapping_add(x, 1); }
+fn main() -> u64 {
+    let mut s = ChunkSeq::new[u64]();
+    s.push(1);
+    match s.try_get_mut(0) { Some(x) => bump(inout x), None => {} }
+    match s.pop() { Some(x) => x, None => 0 }
+}
+";
+    for source in [linear, mutable] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        assert!(!checked.world.element_views.is_empty(), "{source}");
+        let answer = check.words(source.as_bytes());
+        assert_eq!(answer.first(), Some(&DECLINED_ELEMENT_VIEW), "{source}");
     }
 }
