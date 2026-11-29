@@ -11,17 +11,19 @@
 // is not here yet and exits with 1, except `build` of a package's native
 // executable (build.ves, #2918) and `check` and `emit` through the compile
 // commands' front (front.ves, #2922), which answers what its Vesper host
-// runs and says the rest is not here yet. The commands whose engines are already
-// Vesper join as Stage 2 builds them natively: `fmt` (@vesper/fmt, waiting
-// on sequence and string bodies in the native walk), then `run`, `emit ir`,
-// `ebpf check`, the verified build and the `lsp` loop.
+// runs and says the rest is not here yet. `fmt` and `graph` run in Vesper
+// end to end through @vesper/cli-commands, as the hybrid's driver runs them
+// (#2906); `run`, `emit ir`, `ebpf check`, the verified build and the `lsp`
+// loop join as they leave the Rust engines.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper-std/env::{arg_bytes, arg_count, os_name};
 use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
 use self::build::run_build;
 use self::front::front_command;
-use @vesper/cli-commands::{PrintFailed, print_panic};
+use @vesper/cli-commands::{PrintFailed, delegate, print_panic};
+use @vesper/cli-commands::fmt::{run_fmt};
+use @vesper/cli-commands::graph::{run_graph};
 use @vesper/cli-engine-commands::doc::{run_doc};
 use @vesper/cli-engine-commands::forge::{run_forge};
 use @vesper/cli-engine-commands::lint::{run_lint};
@@ -49,6 +51,9 @@ const DOC: Str = "doc";
 const FORGE: Str = "forge";
 const LINT: Str = "lint";
 const TEST: Str = "test";
+// The commands that run in Vesper end to end (@vesper/cli-commands, #2906).
+const FMT: Str = "fmt";
+const GRAPH: Str = "graph";
 
 fn arg(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     match arg_bytes(i) {
@@ -108,6 +113,27 @@ fn engine_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[H
     wrapping_u64(code)
 }
 
+// The exit status of the Vesper command `name` (`FMT` or `GRAPH`): a
+// failed print panics as Rust's `print!` does, and a hand-back to the Rust
+// CLI (`delegate`, as for an argument that is not UTF-8) is not here yet.
+fn shared_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    let args = command_args();
+    let code = handle Fail[PrintFailed] in {
+        if eq(in name, in FMT) {
+            run_fmt(in args)
+        } else {
+            run_graph(in args)
+        }
+    } with {
+        return v => v,
+        raise(failure, _) => print_panic(failure),
+    };
+    if code == delegate() {
+        return not_yet(in name);
+    }
+    wrapping_u64(code)
+}
+
 fn route()
     -> u64 eff [
         Ffi[StdFs],
@@ -146,6 +172,9 @@ fn route()
         || eq(in name, in TEST)
     {
         return engine_command(in name);
+    }
+    if eq(in name, in FMT) || eq(in name, in GRAPH) {
+        return shared_command(in name);
     }
     not_yet(in name)
 }
