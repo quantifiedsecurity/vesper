@@ -758,23 +758,27 @@ fn effectful_row(w: &World, row: &Effects) -> bool {
 }
 
 /// Whether every type the IR check reads can be encoded.
+/// Instruction flag: an element view `try_get` whose match binds `in`
+/// (`F_VIEW_IN` in packages/vesper-ir-check/src/lib.ves).
+const FLAG_VIEW_IN: u64 = 32;
+/// Instruction flag: an element view `try_get_mut` whose match binds `inout`
+/// (`F_VIEW_INOUT`).
+const FLAG_VIEW_INOUT: u64 = 64;
+
 fn program_encodable(w: &World, p: &vesper::ir::Program) -> bool {
-    // Element view matches (#1173) are not in `@vesper/ir-check` yet: Rust
-    // checks the worlds that have them (as on #1232's head; this guard also
-    // covers the encode-once `WorldLog::ir_part`).
-    w.element_views.is_empty()
-        && w.adts.values().all(|a| {
-            a.variants
+    // Element view matches (#1173) travel as instruction flags
+    // ([`FLAG_VIEW_IN`], [`FLAG_VIEW_INOUT`]).
+    w.adts.values().all(|a| {
+        a.variants
+            .iter()
+            .all(|v| v.fields.iter().all(|f| encodable(&f.ty)))
+    }) && p.functions.values().all(|f| {
+        f.params.iter().all(|p| encodable(&p.ty))
+            && f.values.values().all(encodable)
+            && f.blocks
                 .iter()
-                .all(|v| v.fields.iter().all(|f| encodable(&f.ty)))
-        })
-        && p.functions.values().all(|f| {
-            f.params.iter().all(|p| encodable(&p.ty))
-                && f.values.values().all(encodable)
-                && f.blocks
-                    .iter()
-                    .all(|b| b.instructions.iter().all(|i| encodable(&i.ty)))
-        })
+                .all(|b| b.instructions.iter().all(|i| encodable(&i.ty)))
+    })
 }
 
 /// The input of `ir_check_words`: the world, then the census's IR encoding
@@ -934,6 +938,16 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
                 }
                 if i.ty.name() == "Never" {
                     flags |= 16;
+                }
+                // An element view's `try_get` (§13, `ir_check::element_views`)
+                // names an element its sequence keeps owning; its match binds
+                // the element with this pass.
+                if matches!(i.op, Op::Seq { .. }) {
+                    match w.element_views.get(&span) {
+                        Some(Pass::In) => flags |= FLAG_VIEW_IN,
+                        Some(Pass::Inout) => flags |= FLAG_VIEW_INOUT,
+                        _ => {}
+                    }
                 }
                 let (tin, tout) = i.token.unwrap_or((0, 0));
                 body.push(i.dest as u64);
