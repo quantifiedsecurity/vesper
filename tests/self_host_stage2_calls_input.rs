@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 102;
+const MIN_SAME_FUNCTIONS: usize = 108;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -103,8 +103,9 @@ const MIN_SAME_FUNCTIONS: usize = 102;
 /// the option and Beacon preludes parsed from their files as Rust parses them,
 /// handler literal joins, `let` pattern spans compared within the body,
 /// ebpf once or-pattern arms kept their callees, tuple arm joins, hex SWAR masks,
-/// and string constants read as text).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21929;
+/// string constants read as text, literals typed by their context, and
+/// element writes typed as Rust types them).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21952;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -535,6 +536,43 @@ enum Cmp { Eq, Ne, Hash }
 pub fn same(x: u32) -> bool { Eq::eq(Edge { a: x }, Edge { a: x }) }
 pub fn cmp_code(c: Cmp) -> u64 { match c { Cmp::Eq => 1, Cmp::Ne => 2, Cmp::Hash => 3 } }",
         &["same", "cmp_code"],
+    ),
+    // Literals typed by their context: a widening's target, a tuple branch
+    // beside a typed one, and a written tuple type past a diverging arm.
+    (
+        "literal_contexts",
+        "copy struct Span { start: u32, h: u32 }
+enum Mark: _ { Missing = 255 }
+const KIND: u64 = 3;
+fn tag() -> u8 { 7 }
+pub fn top(v: u128) -> bool { v <= widen_u128(1) << 127 }
+pub fn bounds(has: bool, s: Span, dots: u64) -> u64 {
+    let (lo, h) = if has {
+        (widen_u64(s.start), s.h)
+    } else {
+        (dots, 1)
+    };
+    wrapping_add(lo, widen_u64(h))
+}
+pub fn kinds(x: u64) -> u64 {
+    let (k, m): (u64, u8) = if x == 0 {
+        (KIND, tag())
+    } else if x == 1 {
+        (KIND, Mark::Missing)
+    } else {
+        return 0;
+    };
+    wrapping_add(k, widen_u64(m))
+}
+pub fn ends(at_end: bool, named: bool, s: Span, dots: u64) -> u64 {
+    let (end, h) = if at_end {
+        if named { (dots, 1) } else { (wrapping_add(dots, 2), 1) }
+    } else {
+        (widen_u64(s.start), s.h)
+    };
+    wrapping_add(end, widen_u64(h))
+}",
+        &["top", "bounds", "kinds", "ends"],
     ),
 ];
 
