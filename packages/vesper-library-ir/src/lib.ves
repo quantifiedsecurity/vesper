@@ -25,7 +25,7 @@
 // the program as `put_program` words (names, types, program section),
 // which tests/common/ir_words.rs `decode_program` reads back.
 
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u64_at};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/place-ir::{
     Program, put_names, put_program, put_program_section, put_types, read_program
@@ -120,7 +120,12 @@ pub fn library_walk_calls_input_rest(
     // 4 GiB memory (#2735). Between passes the state is written into a
     // hole reserved here and read back past it, which drops every
     // temporary before (`compact`).
-    let size = wrapping_add(wrapping_mul(input.len(), HOLE_INPUT_FACTOR), HOLE_SLACK_BYTES);
+    let factor = if wrapping_mul(input.len(), HOLE_INPUT_FACTOR) > HOLE_CAP_BYTES {
+        HOLE_BIG_INPUT_FACTOR
+    } else {
+        HOLE_INPUT_FACTOR
+    };
+    let size = wrapping_add(wrapping_mul(input.len(), factor), HOLE_SLACK_BYTES);
     let mut reserved: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let hole_end = if stage2_heap_mark() != 0 {
         reserved.reserve(size);
@@ -152,6 +157,13 @@ pub fn library_walk_calls_input_rest(
         return (status, ChunkSeq::new[u8](), rest);
     }
     let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
+    // The optimizer's token threading, which `run_optimize` leaves to this
+    // budgeted loop: a compiler-sized program's threading outgrew the
+    // 4 GiB memory in one go (#2931).
+    if optimize {
+        let _ = thread_budgeted(inout c, inout p, inout calls, hole_start, hole_end);
+        let _ = compact(inout c, inout p, inout calls, hole_start, hole_end);
+    }
     let status = run_inline(inout c, inout p, in calls, Stage::Hoist, optimize);
     if status != Status::Ok {
         return (status, ChunkSeq::new[u8](), rest);
@@ -162,24 +174,14 @@ pub fn library_walk_calls_input_rest(
     // compaction that did not fit ends the budget: the rest runs as it
     // would with no hole.
     if optimize {
-        let mut limit = budget_mark(hole_end);
-        let n = p.fn_count();
-        let mut next: u64 = 0;
-        loop {
-            next = thread_tokens_until(inout p, in c.names, next, limit);
-            if next >= n || limit == 0 {
-                break;
-            }
-            let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
-            if compaction != Compaction::Done {
-                limit = 0;
-            }
-        }
+        let mut limit = thread_budgeted(inout c, inout p, inout calls, hole_start, hole_end);
         if limit != 0 {
             let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
-            if compaction != Compaction::Done {
-                limit = 0;
-            }
+            limit = if compaction == Compaction::Done {
+                budget_mark(hole_end)
+            } else {
+                0
+            };
         }
         let n = p.fn_count();
         let mut next: u64 = 0;
@@ -190,25 +192,62 @@ pub fn library_walk_calls_input_rest(
                 break;
             }
             let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
-            if compaction != Compaction::Done {
-                limit = 0;
-            }
+            limit = if compaction == Compaction::Done {
+                budget_mark(hole_end)
+            } else {
+                0
+            };
         }
     }
     (Status::Ok, calls_input_bytes(in c, in p, in calls), rest)
 }
 
+// Token threading function by function, with the state compacted
+// whenever the heap outgrows the budget. A compaction that did not fit
+// ends the budget: the rest runs as it would with no hole. The budget's
+// mark when it ends (0 once it has ended).
+fn thread_budgeted(
+    inout c: Ctx,
+    inout p: Program,
+    inout calls: Calls,
+    hole_start: u64,
+    hole_end: u64
+) -> u64 {
+    let mut limit = budget_mark(hole_end);
+    let n = p.fn_count();
+    let mut next: u64 = 0;
+    loop {
+        next = thread_tokens_until(inout p, in c.names, next, limit);
+        if next >= n || limit == 0 {
+            break;
+        }
+        let compaction = compact(inout c, inout p, inout calls, hole_start, hole_end);
+        limit = if compaction == Compaction::Done {
+            budget_mark(hole_end)
+        } else {
+            0
+        };
+    }
+    limit
+}
+
 // The calls input of `c`, `p` and `calls`: check-data's names, types and
 // world, the place-ir program section and the calls section, as bytes.
 fn calls_input_bytes(in c: Ctx, in p: Program, in calls: Calls) -> ChunkSeq[u8] {
-    let o = calls_input_words(in c, in p, in calls);
+    calls_input_bytes_sized(in c, in p, in calls, 0)
+}
+
+// `calls_input_bytes` with room for `words` words reserved first, so a
+// big encoding is not copied each time its words outgrow their rows.
+fn calls_input_bytes_sized(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u8] {
+    let o = calls_input_words(in c, in p, in calls, words);
     let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(o.len(), WORD_BYTES));
     words_into(in o, inout out);
     out
 }
 
-fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls) -> ChunkSeq[u64] {
-    let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
+fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u64] {
+    let mut o: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](words);
     put_names(inout o, in c.names);
     put_types(inout o, in c.types);
     put_world(in c.world, inout o);
@@ -217,38 +256,61 @@ fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls) -> ChunkSeq[u64]
     o
 }
 
-// Appends `o`'s words to `out`, little-endian.
+// Appends `o`'s words to `out`, little-endian: written into place, word
+// by word, so the copy allocates nothing per word (Stage 2's heap frees
+// nothing here, and a compiler-sized program has tens of millions, #2931).
 fn words_into(in o: ChunkSeq[u64], inout out: ChunkSeq[u8]) {
+    let at = out.len();
+    out.resize(wrapping_add(at, wrapping_mul(o.len(), WORD_BYTES)), 0);
     for i in 0..o.len() {
-        let v = o.try_get(i).unwrap_or(0);
-        for k in 0..WORD_BYTES {
-            out.push(wrapping_u8(
-                wrapping_shr_u64(v, wrapping_u32(wrapping_mul(k, BYTE_BITS))) & BYTE_MASK
-            ));
-        }
+        let _ok = out.try_write_u64_le(
+            wrapping_add(at, wrapping_mul(i, WORD_BYTES)),
+            u64_at(in o, i)
+        );
     }
 }
-
-const BYTE_BITS: u64 = 8;
-const BYTE_MASK: u64 = 255;
 
 // The hole's size: the input's bytes this many times over, plus the slack,
 // for the pipeline's state as the passes grow it (the inliner most).
 const HOLE_INPUT_FACTOR: u64 = 8;
+// An input whose hole would pass this many bytes (a compiler-sized
+// program's, #2931) gets this smaller factor: its decoded state alone is
+// about a GiB, and the hole comes out of the same 4 GiB.
+const HOLE_CAP_BYTES: u64 = 1073741824;
+const HOLE_BIG_INPUT_FACTOR: u64 = 4;
 const HOLE_SLACK_BYTES: u64 = 67108864;
 
 // Heap a pass may use past the hole before the state is compacted.
 const COMPACT_BUDGET_BYTES: u64 = 1073741824;
 
 // The heap mark past which a pass stops for `compact` (0: never, when
-// there is no hole).
+// there is no hole): the heap may grow by `COMPACT_BUDGET_BYTES` past
+// where it is now, or by a third of what is left of Stage 2's memory when
+// that is less, since a compaction itself needs room for the state's
+// encoding (#2931). Taken again after each compaction.
 fn budget_mark(hole_end: u64) -> u64 {
     if hole_end == 0 {
-        0
-    } else {
-        wrapping_add(hole_end, COMPACT_BUDGET_BYTES)
+        return 0;
     }
+    let now = stage2_heap_mark();
+    let left = if now < STAGE2_MEMORY_BYTES {
+        wrapping_sub(STAGE2_MEMORY_BYTES, now)
+    } else {
+        0
+    };
+    let room = left / BUDGET_SHARE_OF_LEFT;
+    let budget = if room < COMPACT_BUDGET_BYTES {
+        room
+    } else {
+        COMPACT_BUDGET_BYTES
+    };
+    wrapping_add(now, budget)
 }
+
+// Stage 2's memory: a wasm32 memory's 4 GiB.
+const STAGE2_MEMORY_BYTES: u64 = 4294967296;
+// `budget_mark`'s share of the memory left.
+const BUDGET_SHARE_OF_LEFT: u64 = 3;
 
 // What `compact` did.
 pub enum Compaction: _ {
@@ -278,7 +340,10 @@ fn compact(
     if hole_end == 0 {
         return Compaction::NoHole;
     }
-    let bytes = calls_input_bytes(in c, in p, in calls);
+    // An encoding bigger than the hole is not kept, so the hole's words
+    // bound what it needs.
+    let hole_words = wrapping_sub(hole_end, hole_start) / WORD_BYTES;
+    let bytes = calls_input_bytes_sized(in c, in p, in calls, hole_words);
     let size = bytes.len();
     if wrapping_add(size, HOLE_SLACK_BYTES) > wrapping_sub(hole_end, hole_start) {
         return Compaction::TooBig;
@@ -304,7 +369,7 @@ fn run(inout c: Ctx, inout p: Program, in calls: Calls, stage: u64, optimize: bo
     lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
     if stage >= Stage::Optimize {
-        let st = optimize_step(inout c, inout p, in calls, optimize);
+        let st = optimize_step(inout c, inout p, in calls, optimize, true);
         if st != Status::Ok {
             return st;
         }
@@ -340,7 +405,8 @@ fn run_optimize(
     lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
     if stage >= Stage::Optimize {
-        return optimize_step(inout c, inout p, in calls, optimize);
+        // The caller threads the tokens, with compactions (`thread_budgeted`).
+        return optimize_step(inout c, inout p, in calls, optimize, false);
     }
     Status::Ok
 }
@@ -356,8 +422,15 @@ fn run_inline(inout c: Ctx, inout p: Program, in calls: Calls, stage: u64, optim
 }
 
 // `ir_opt::optimize` through the native policy then `thread_tokens`
-// (optimized), or `fip_reuse_pass` alone: the status.
-fn optimize_step(inout c: Ctx, inout p: Program, in calls: Calls, optimize: bool) -> u64 {
+// (optimized, unless the caller threads them: `tokens` false), or
+// `fip_reuse_pass` alone: the status.
+fn optimize_step(
+    inout c: Ctx,
+    inout p: Program,
+    in calls: Calls,
+    optimize: bool,
+    tokens: bool
+) -> u64 {
     let cls = type_classes(in c.types, in c.names);
     let facts = reuse_facts(in p, inout c.names, inout c.types, in c.world, in calls);
     let n = p.insts.len();
@@ -384,7 +457,7 @@ fn optimize_step(inout c: Ctx, inout p: Program, in calls: Calls, optimize: bool
     if st != Status::Ok {
         return st;
     }
-    if optimize {
+    if optimize && tokens {
         thread_tokens(inout p, in c.names);
     }
     Status::Ok
@@ -404,7 +477,7 @@ pub fn library_inline_input_text(in input: Str) -> ChunkSeq[u64] {
     let calls = read_calls(inout r, in b, in c);
     lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
-    let st = optimize_step(inout c, inout p, in calls, optimize);
+    let st = optimize_step(inout c, inout p, in calls, optimize, true);
     if st != Status::Ok {
         return refused(st);
     }

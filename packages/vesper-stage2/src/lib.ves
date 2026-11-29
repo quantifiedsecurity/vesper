@@ -367,6 +367,52 @@ fn move_front_to_perm(
     }
 }
 
+// The front end's permanent region (`stage2_lower_entry`,
+// `stage2_lower_dir_with`).
+const FRONT_PERM_BYTES: u64 = 268435456;
+
+// `move_front_to_perm` for `stage2_lower_dir_with`, with the `dyn` tables
+// too: the tables are copied into the region `front_perm..m_front`, and
+// the heap after `m_front` is freed. When they do not fit, or without
+// Stage 2's heap, nothing moves.
+fn move_lowered_front(
+    sink ir_ast0: IrAst,
+    sink names0: Names,
+    sink types0: Types,
+    sink world0: World,
+    sink sugar0: PolicyInputs,
+    sink dyn0: DynOut,
+    front_perm: u64,
+    m_front: u64
+) -> (IrAst, Names, Types, World, PolicyInputs, DynOut) {
+    if m_front == 0 {
+        return (ir_ast0, names0, types0, world0, sugar0, dyn0);
+    }
+    // Copied to the top of the heap first, which measures them, so that
+    // a copy that would not fit the region never writes past it.
+    let top = stage2_heap_mark();
+    let ir_t = ir_ast0.deep_clone_in_heap();
+    let names_t = names0.deep_clone_in_heap();
+    let types_t = types0.deep_clone_in_heap();
+    let world_t = world0.deep_clone_in_heap();
+    let sugar_t = copy_inputs(in sugar0);
+    let dyn_t = copy_dyn_out(in dyn0);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if need >= FRONT_PERM_BYTES {
+        return (ir_t, names_t, types_t, world_t, sugar_t, dyn_t);
+    }
+    let s_front = stage2_heap_swap(front_perm);
+    let ir_c = ir_t.deep_clone_in_heap();
+    let names_c = names_t.deep_clone_in_heap();
+    let types_c = types_t.deep_clone_in_heap();
+    let world_c = world_t.deep_clone_in_heap();
+    let sugar_c = copy_inputs(in sugar_t);
+    let dyn_c = copy_dyn_out(in dyn_t);
+    let _ = stage2_heap_swap(s_front);
+    stage2_heap_reset(m_front);
+    (ir_c, names_c, types_c, world_c, sugar_c, dyn_c)
+}
+
 // A package lowered to @vesper/place-ir by Stage 2's front end, for the
 // native library build (bootstrap switch slice 3d of #2349): the lowering
 // state (context, IR AST, program) and the call instantiations the checker
@@ -430,6 +476,18 @@ pub fn stage2_lower_dir_with(
             return Option::None;
         },
     };
+    // The front end's tables are moved into this region once the assembly
+    // is done, and everything after it is freed (#2931): assembling a
+    // compiler-sized package allocates more than a GiB that is dead once
+    // its modules are collected.
+    let mut front_perm_buf = ChunkSeq::new[u8]();
+    let m_front = if stage2_heap_mark() == 0 {
+        0
+    } else {
+        front_perm_buf.reserve(FRONT_PERM_BYTES);
+        stage2_heap_mark()
+    };
+    let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     let mut mods = ChunkSeq::new[AssembledModule]();
     loop {
@@ -469,6 +527,16 @@ pub fn stage2_lower_dir_with(
         err.extend(in meta.diagnostics.as_slice());
         return Option::None;
     }
+    let (ir_ast, names0, types0, world0, sugar, dyn_out) = move_lowered_front(
+        sink ir_ast,
+        sink names0,
+        sink types0,
+        sink world0,
+        sink sugar,
+        sink dyn_out,
+        front_perm,
+        m_front
+    );
     let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
         in ir_ast,
         sink names0,
@@ -485,6 +553,8 @@ pub fn stage2_lower_dir_with(
     }
     // Native lowering reads the operations that may fail.
     let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
+    // The later passes rewrite the moved AST in place.
+    let mut ir_ast = ir_ast;
     // Each handler's outgoing row, from the effects its body and clauses use.
     let (names, types) = infer_handler_rows(
         inout ir_ast,
@@ -661,13 +731,13 @@ pub fn stage2_lower_entry(
     write_stage(want_syms, in out_wasm, in "assembly_begin", inout stage_log);
     let has_front_perm = stage2_heap_mark() != 0;
     let front_perm_end = if has_front_perm {
-        front_perm_buf.reserve(268435456);
+        front_perm_buf.reserve(FRONT_PERM_BYTES);
         stage2_heap_mark()
     } else {
         0
     };
     let front_perm = if has_front_perm {
-        wrapping_sub(front_perm_end, 268435456)
+        wrapping_sub(front_perm_end, FRONT_PERM_BYTES)
     } else {
         0
     };

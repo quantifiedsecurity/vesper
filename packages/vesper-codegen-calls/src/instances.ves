@@ -20,8 +20,16 @@ use @vesper/place-ir::{Program};
 use self::data::{Calls, ExprKind, ExprNode, FnInfo, ParamInfo, VarsRow};
 
 const NONE32: u32 = 4294967295;
-// `MAX_NATIVE_INSTANCES` of src/native.rs.
-const MAX_NATIVE_INSTANCES: u64 = 4096;
+// `MAX_NATIVE_INSTANCE_TYPE_SIZE` of src/native.rs: the type nodes one
+// instance's type arguments may hold. There is no cap on the number of
+// instances (#1246); only polymorphic recursion makes it unbounded, by
+// growing the type arguments.
+const MAX_NATIVE_INSTANCE_TYPE_SIZE: u64 = 256;
+// `polymorphic_recursion_error`'s text around the cycle.
+const RECURSION_HEAD: Str = "native monomorphization of '";
+const RECURSION_CYCLE: Str = "' creates unboundedly many instances (polymorphic recursion through ";
+const RECURSION_TAIL: Str = "): its type arguments passed 256 type nodes";
+const RECURSION_ARROW: Str = " -> ";
 
 // Names the decisions compare against, interned once.
 pub copy struct Syms {
@@ -872,6 +880,21 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
 
 // `ffi_lowering::drops::drop_callees(world, program, name)`, pushed onto
 // `out` (no repeats, in program order).
+// Whether graph `i`'s drops are `name`'s: its own, or a nested graph's
+// (closure or handler) inside `name`'s span `s0..s1`. A scalar answer, so
+// Stage 2's heap frees what the reads allocate as this returns: the caller
+// asks once per graph and instance, which on a compiler-sized program
+// allocated more than its 4 GiB (#2931).
+fn drops_of(in facts: ProgramFacts, i: u64, name: u32, s0: u64, s1: u64) -> bool {
+    if u32_at(in facts.fn_names, i) == name {
+        return true;
+    }
+    let nested = facts.nested.try_get(i).unwrap_or(false);
+    let span_start = facts.nested_starts.try_get(i).unwrap_or(0);
+    let span_end = facts.nested_ends.try_get(i).unwrap_or(0);
+    nested && span_start >= s0 && span_end <= s1
+}
+
 fn drop_callees(in calls: Calls, in facts: ProgramFacts, name: u32, inout out: ChunkSeq[u32]) {
     let func_index = calls.function(name);
     if func_index == NONE32 {
@@ -880,11 +903,7 @@ fn drop_callees(in calls: Calls, in facts: ProgramFacts, name: u32, inout out: C
     let info = calls.fn_info(func_index);
     let start = out.len();
     for i in 0..facts.fn_names.len() {
-        let fn_name = u32_at(in facts.fn_names, i);
-        let nested = facts.nested.try_get(i).unwrap_or(false);
-        let span_start = facts.nested_starts.try_get(i).unwrap_or(0);
-        let span_end = facts.nested_ends.try_get(i).unwrap_or(0);
-        if fn_name != name && !(nested && span_start >= info.s0 && span_end <= info.s1) {
+        if !drops_of(in facts, i, name, info.s0, info.s1) {
             continue;
         }
         let drop_start = w(u32_at(in facts.drop_starts, i));
@@ -949,11 +968,16 @@ struct Todo {
     var_counts: ChunkSeq[u32],
     keys: ChunkSeq[u32],
     tys: ChunkSeq[u32],
+    // The instance key each entry was reached from (`NONE32` for a root),
+    // and the key the walk is visiting now, which `push` records.
+    froms: ChunkSeq[u32],
+    from: u32,
 }
 
 impl Todo {
     fn push(inout self, name: u32, in vars: IVars) {
         self.names.push(name);
+        self.froms.push(self.from);
         self.var_starts.push(n32(self.keys.len()));
         self.var_counts.push(n32(vars.len()));
         for i in 0..vars.len() {
@@ -1225,6 +1249,114 @@ pub fn is_root(in roots: ChunkSeq[u32], key: u32) -> bool {
     false
 }
 
+// `instance_type_size`: the type nodes in an instance's type arguments,
+// effect arguments included (polymorphic recursion can grow a type through
+// `eff [E[T]]` too), counted up to just past the bound.
+fn instance_type_size(in types: Types, in vars: IVars) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..vars.len() {
+        total = type_size(in types, vars.ty(i), total);
+        if total > MAX_NATIVE_INSTANCE_TYPE_SIZE {
+            break;
+        }
+    }
+    total
+}
+
+// `total` plus the nodes of `ty`, stopping once past the bound (the table
+// shares nodes, so a type's tree can be far larger than its table rows).
+fn type_size(in types: Types, ty: u32, total: u64) -> u64 {
+    let mut t = inc(total);
+    if t > MAX_NATIVE_INSTANCE_TYPE_SIZE {
+        return t;
+    }
+    let node = types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            t = type_size(in types, types.arg(ty, i), t);
+            if t > MAX_NATIVE_INSTANCE_TYPE_SIZE {
+                return t;
+            }
+        }
+    }
+    if node.kind == TyKind::Fn {
+        t = type_size(in types, node.r, t);
+        t = row_size(in types, node.r2, t);
+    } else if node.kind == TyKind::Row {
+        t = row_size(in types, node.r2, t);
+    }
+    t
+}
+
+// `total` plus each effect of row `row_id` and its arguments' nodes.
+fn row_size(in types: Types, row_id: u32, total: u64) -> u64 {
+    let row = types.row(row_id);
+    let mut t = total;
+    for i in 0..w(row.n) {
+        if t > MAX_NATIVE_INSTANCE_TYPE_SIZE {
+            return t;
+        }
+        t = inc(t);
+        let e = types.effect_at(add(w(row.a), i));
+        for j in 0..w(e.n) {
+            t = type_size(in types, u32_at(in types.items, add(w(e.a), j)), t);
+        }
+    }
+    t
+}
+
+// `polymorphic_recursion_error`: the chain of instances from the nearest
+// enclosing instance of `name`'s function to `name`.
+fn recursion_error(
+    inout err: ChunkSeq[u8],
+    in names: Names,
+    name: u32,
+    parent: u32,
+    in parents: ChunkSeq[u32],
+    in functions: ChunkSeq[u32]
+) {
+    let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    chain.push(name);
+    let mut at = parent;
+    loop {
+        // Both tables hold a symbol plus one, 0 where the walk recorded
+        // nothing (and, in `parents`, for a root).
+        let function1 = if at == NONE32 {
+            0
+        } else {
+            u32_at(in functions, w(at))
+        };
+        if function1 == 0 {
+            break;
+        }
+        let function = wrapping_sub(function1, 1);
+        chain.push(function);
+        if function == name {
+            break;
+        }
+        let up = u32_at(in parents, w(at));
+        if up == 0 {
+            break;
+        }
+        at = wrapping_sub(up, 1);
+    }
+    err.extend(in RECURSION_HEAD.as_bytes());
+    names.write(name, inout err);
+    err.extend(in RECURSION_CYCLE.as_bytes());
+    let mut i = chain.len();
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = wrapping_sub(i, 1);
+        names.write(u32_at(in chain, i), inout err);
+        if i != 0 {
+            err.extend(in RECURSION_ARROW.as_bytes());
+        }
+    }
+    err.extend(in RECURSION_TAIL.as_bytes());
+}
+
 // `instances_for_roots`: the instances every root reaches, from one walk
 // (a library's exports, `native_export::compile_exports`).
 pub fn discover_roots(
@@ -1249,6 +1381,8 @@ pub fn discover_roots(
         var_counts: ChunkSeq::new[u32](),
         keys: ChunkSeq::new[u32](),
         tys: ChunkSeq::new[u32](),
+        froms: ChunkSeq::new[u32](),
+        from: NONE32,
     };
     let none = ivars_new();
     // `roots.iter().rev()`: the first root is walked first.
@@ -1262,7 +1396,11 @@ pub fn discover_roots(
     }
     let stamp: u32 = 1;
     let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut seen_count: u64 = 0;
+    // Instance key -> the instance that first reached it, plus one (0 for
+    // a root), and its function plus one, to report a polymorphic-recursion
+    // cycle.
+    let mut parents: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut functions: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut drops: ChunkSeq[u32] = ChunkSeq::new[u32]();
     loop {
         let top = todo.names.len();
@@ -1271,6 +1409,7 @@ pub fn discover_roots(
         }
         let last = wrapping_sub(top, 1);
         let name = u32_at(in todo.names, last);
+        let parent = u32_at(in todo.froms, last);
         let var_start = w(u32_at(in todo.var_starts, last));
         let var_count = w(u32_at(in todo.var_counts, last));
         let mut vars = ivars_new();
@@ -1279,6 +1418,7 @@ pub fn discover_roots(
             vars.tys.push(u32_at(in todo.tys, add(var_start, i)));
         }
         todo.names.truncate(last);
+        todo.froms.truncate(last);
         todo.var_starts.truncate(last);
         todo.var_counts.truncate(last);
         todo.keys.truncate(var_start);
@@ -1287,14 +1427,14 @@ pub fn discover_roots(
         if u32_at(in seen, w(key)) == stamp {
             continue;
         }
-        set_by_symbol(inout seen, key, stamp);
-        seen_count = inc(seen_count);
-        if seen_count > MAX_NATIVE_INSTANCES {
-            found
-                .err
-                .extend(in "native monomorphization exceeds 4096 function instances".as_bytes());
+        if instance_type_size(in types, in vars) > MAX_NATIVE_INSTANCE_TYPE_SIZE {
+            recursion_error(inout found.err, in names, name, parent, in parents, in functions);
             return found;
         }
+        set_by_symbol(inout seen, key, stamp);
+        set_by_symbol(inout parents, key, inc32(parent));
+        set_by_symbol(inout functions, key, inc32(name));
+        todo.from = key;
         let func_index = calls.function(name);
         if func_index == NONE32 {
             found.err.extend(in "unknown function '".as_bytes());
