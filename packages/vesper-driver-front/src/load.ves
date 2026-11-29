@@ -28,8 +28,8 @@
 // (cli-commands' `join`).
 
 use @vesper-std/fs::{
-    IoError, read_path, canonicalize_path, metadata_path, is_dir_path, is_file_path, kind_dir,
-    kind_file, kind_symlink, arch, arch_x86_64, arch_aarch64
+    IoError, error_text, read_path, canonicalize_path, metadata_path, is_dir_path, is_file_path,
+    kind_dir, kind_file, kind_symlink, arch, arch_x86_64, arch_aarch64
 };
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
 use @vesper/front::lex::{
@@ -44,13 +44,13 @@ use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
 use self::host::{HostSession, dh_step, dh_text};
-use self::includes::{IncludeText, expand_includes};
+use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal};
 // The parse errors of a graph with manifest errors, and the sugar regions
 // of an expanded graph.
 use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse (#2529).
 use @vesper/check-names-packages::{
-    Assembly, assembly_begin_bytes, assembly_failed_modules, assembly_parse_errors,
+    Assembly, assembly_begin_tests_bytes, assembly_failed_modules, assembly_parse_errors,
     resolve_sugar_imports_bytes
 };
 use @vesper/sugar::{sugar_expand_scoped_words};
@@ -94,6 +94,9 @@ fn no_target() -> u64 {
 // The state of one read. Every string is a range of `t`.
 struct Ld {
     wasi: bool,
+    // `--include-tests`: the root package's modules parse with their test
+    // blocks.
+    tests: bool,
     host: u64,
     max_src: u64,
     os: ChunkSeq[u8],
@@ -140,17 +143,22 @@ struct Ld {
     // The files holding the original texts of the modules whose sugar was
     // expanded.
     originals: ChunkSeq[u64],
+    // The Rust loader's error (`Err` of `Loader::package`) that ended the
+    // read, or empty when a `failed` read goes back to it instead.
+    error: ChunkSeq[u8],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
 // without an offset here is a record's first, at 0.
 const RANGE: u64 = 2;
-const PKG: u64 = 6;
+const PKG: u64 = 8;
 const PKG_NAME_END: u64 = 1;
 const PKG_CANON: u64 = 2;
 const PKG_CANON_END: u64 = 3;
 const PKG_VERSION: u64 = 4;
 const PKG_VERSION_END: u64 = 5;
+const PKG_SHOWN: u64 = 6;
+const PKG_SHOWN_END: u64 = 7;
 const DEP: u64 = 4;
 const DEP_NAME: u64 = 1;
 const DEP_NAME_END: u64 = 2;
@@ -337,6 +345,22 @@ const INVALID_PACKAGE: Str = "E0115";
 // The message of a dependency with no `path`, after its name.
 const REGISTRY_DEPENDENCY: Str = " has no `path`; registry dependencies are not supported yet";
 
+// The manifest errors of `[package] vsys` and `[package] objects` paths
+// (`package_vsys` and `package_objects`): each message is the field, the
+// path as written, then one of these.
+const VSYS_FIELD: Str = "package.vsys";
+const OBJECTS_FIELD: Str = "package.objects";
+const NOT_VSYS: Str = "expected a .vsys file";
+const NOT_OBJECT: Str = "expected a C source (.c), an assembly source (.s, .S, .asm) or an object (.o, .obj)";
+const NOT_RELATIVE: Str = "expected a relative path inside the package, with `/` separators and no `..`";
+const NAMED_TWICE: Str = "named twice";
+const NO_FILE: Str = "no such file";
+const NO_TARGET_FILE: Str = "no such file for any target";
+const NO_STATIC_LIBRARY: Str = "objects provide a `link = \"static\"` .vsys library of this package, and it names none";
+
+// What joins the root modules of a package with more than one.
+const ROOTS_JOIN: Str = " and ";
+
 // The result of `package` for a package that is not loaded (`Ok(None)`):
 // its dependent goes on with its next dependency.
 const NO_PACKAGE: u64 = 18446744073709551615;
@@ -361,8 +385,25 @@ fn manifest_shown(in shown: Slice[u8]) -> ChunkSeq[u8] {
 // prints, with the span 0..0 and no related labels or help.
 fn manifest_error(inout l: Ld, in shown: Slice[u8], in code: Str, in message: Slice[u8]) {
     let file = manifest_shown(in shown);
+    file_error(inout l, in file.as_slice(), code, in message);
+}
+
+// `bad` of `package_vsys` and `package_objects`: the manifest error
+// `<field> '<written>': <why>`.
+fn path_error(inout l: Ld, in shown: Slice[u8], in field: Str, in written: Slice[u8], in why: Str) {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in field.as_bytes());
+    message.extend(in " '".as_bytes());
+    message.extend(in written);
+    message.extend(in "': ".as_bytes());
+    message.extend(in why.as_bytes());
+    manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+}
+
+// Records the manifest error `message` of the file shown as `file`.
+fn file_error(inout l: Ld, in file: Slice[u8], in code: Str, in message: Slice[u8]) {
     l.manifest_errors = wrapping_add(l.manifest_errors, 1);
-    put_stream_text(inout l.manifest_json, in file.as_slice());
+    put_stream_text(inout l.manifest_json, in file);
     put_stream_text(inout l.manifest_json, in code.as_bytes());
     put_stream_text(inout l.manifest_json, in message);
     // span start, span end, related count, has help
@@ -375,7 +416,7 @@ fn manifest_error(inout l: Ld, in shown: Slice[u8], in code: Str, in message: Sl
     l.manifest_text.extend(in "]: ".as_bytes());
     l.manifest_text.extend(in message);
     l.manifest_text.extend(in " (".as_bytes());
-    l.manifest_text.extend(in file.as_slice());
+    l.manifest_text.extend(in file);
     l.manifest_text.extend(in ")\n".as_bytes());
 }
 
@@ -483,41 +524,68 @@ fn host_text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
 
 // ---------------------------------------------------------- the file system
 
+// Ends the read with the loader's error `message`, unless it already
+// ended.
+fn fail_with(inout l: Ld, in message: Slice[u8]) {
+    if !l.failed {
+        l.error.extend(in message);
+    }
+    l.failed = true;
+}
+
+// Ends the read with the loader's error `<path>: <why>`.
+fn fail_at(inout l: Ld, in path: Slice[u8], in why: Slice[u8]) {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    message.extend(in why);
+    fail_with(inout l, in message.as_slice());
+}
+
+// Ends the read with the I/O error of `path` (`format!("{}: {e}", ...)`).
+fn fail_io(inout l: Ld, in path: Slice[u8], e: IoError) eff [Ffi[StdFs]] {
+    let why = error_text(e);
+    fail_at(inout l, in path, in why.as_slice());
+}
+
 fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
-        Option::Some(read_path(in path))
+        bytes = read_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(bytes) => {
-            match String::from_utf8(in bytes.as_slice()) {
-                Option::Some(_) => bytes,
-                Option::None => {
-                    l.failed = true;
-                    ChunkSeq::new[u8]()
-                },
-            }
+        IoEnd::IoDone => {},
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
+            return ChunkSeq::new[u8]();
         },
+    }
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(_) => bytes,
         Option::None => {
-            l.failed = true;
+            fail_at(inout l, in path, in NOT_UTF8.as_bytes());
             ChunkSeq::new[u8]()
         },
     }
 }
 
 fn canonical(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
-        Option::Some(canonicalize_path(in path))
+        c = canonicalize_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(c) => c,
-        Option::None => {
-            l.failed = true;
+        IoEnd::IoDone => c,
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
             ChunkSeq::new[u8]()
         },
     }
@@ -528,16 +596,18 @@ fn no_entries() -> Entries {
 }
 
 fn listing(inout l: Ld, in path: Slice[u8]) -> Entries eff [Ffi[StdFs]] {
+    let mut entries = no_entries();
     let r = handle Fail[IoError] in {
-        Option::Some(list_dir_path(in path))
+        entries = list_dir_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(e) => e,
-        Option::None => {
-            l.failed = true;
+        IoEnd::IoDone => entries,
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
             no_entries()
         },
     }
@@ -545,16 +615,18 @@ fn listing(inout l: Ld, in path: Slice[u8]) -> Entries eff [Ffi[StdFs]] {
 
 // The kind of `path`, following symbolic links (`fs::metadata`).
 fn kind_of(inout l: Ld, in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
+    let mut kind: u32 = 0;
     let r = handle Fail[IoError] in {
-        Option::Some(metadata_path(in path).kind)
+        kind = metadata_path(in path).kind;
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(k) => k,
-        Option::None => {
-            l.failed = true;
+        IoEnd::IoDone => kind,
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
             0
         },
     }
@@ -896,7 +968,10 @@ fn walk(
     inout rel_ends: ChunkSeq[u64]
 ) eff [Ffi[StdFs]] {
     if depth > max_depth() {
-        l.failed = true;
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in "module tree deeper than ".as_bytes());
+        push_decimal(inout why, max_depth());
+        fail_at(inout l, in dir, in why.as_slice());
         return;
     }
     let e = listing(inout l, in dir);
@@ -938,7 +1013,11 @@ fn walk(
             }
         } else if kind == kind_file() && ends_with(in name, in ".ves".as_bytes()) {
             if path_ends.len() >= max_files() {
-                l.failed = true;
+                let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                why.extend(in "more than ".as_bytes());
+                push_decimal(inout why, max_files());
+                why.extend(in " sources".as_bytes());
+                fail_at(inout l, in dir, in why.as_slice());
                 return;
             }
             // A name that is not UTF-8 (`to_string_lossy`) is left to Rust.
@@ -1002,7 +1081,11 @@ fn package(
         }
     }
     if np >= max_packages() {
-        l.failed = true;
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "more than ".as_bytes());
+        push_decimal(inout message, max_packages());
+        message.extend(in " packages".as_bytes());
+        fail_with(inout l, in message.as_slice());
         return 0;
     }
     let manifest_path = join(in dir, in "Loom.toml".as_bytes(), l.windows);
@@ -1026,8 +1109,22 @@ fn package(
         let s0 = w(in l.pkgs.as_slice(), wrapping_mul(p, PKG));
         let e0 = w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_NAME_END));
         if same_text(in l, s0, e0, in name) {
-            l.failed = true;
-            return 0;
+            let other = tx(
+                in l,
+                w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_SHOWN)),
+                w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_SHOWN_END))
+            );
+            let here = display(in shown);
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in "package ".as_bytes());
+            message.extend(in name);
+            message.extend(in " is loaded from two directories (".as_bytes());
+            message.extend(in other.as_slice());
+            message.extend(in " and ".as_bytes());
+            message.extend(in here.as_slice());
+            message.extend(in ")".as_bytes());
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+            return NO_PACKAGE;
         }
     }
     let index = np;
@@ -1071,6 +1168,7 @@ fn package(
         }
     }
     let mut roots: u64 = 0;
+    let mut root_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut src_shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     src_shown.extend(in shown);
     push_path(inout l, inout src_shown, in source_dir.as_slice());
@@ -1106,6 +1204,7 @@ fn package(
         let mut nseg: u64 = 0;
         k = 0;
         let mut root = false;
+        let mut bad = false;
         for i in 0..rel.len() {
             if b(in rel, i) == 0 {
                 let seg_end = if wrapping_add(nseg, 1) == count {
@@ -1121,9 +1220,21 @@ fn package(
                     root = true;
                 } else {
                     if !is_module_segment(in seg) {
-                        // An invalid module name is a manifest error.
-                        l.failed = true;
-                        return 0;
+                        // An invalid module name is a manifest error of
+                        // its file, which is not loaded.
+                        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                        message.extend(in "module name '".as_bytes());
+                        message.extend(in seg);
+                        message.extend(in "' must be a lower-case identifier".as_bytes());
+                        let bad_shown = display(in file_shown.as_slice());
+                        file_error(
+                            inout l,
+                            in bad_shown.as_slice(),
+                            INVALID_PACKAGE,
+                            in message.as_slice()
+                        );
+                        bad = true;
+                        break;
                     }
                     let (ss, se) = keep(inout l, in seg);
                     l.segs.push(ss);
@@ -1133,7 +1244,16 @@ fn package(
                 k = wrapping_add(i, 1);
             }
         }
+        if bad {
+            l.segs.truncate(wrapping_mul(first_seg, RANGE));
+            continue;
+        }
         if root {
+            if roots != 0 {
+                root_names.extend(in ROOTS_JOIN.as_bytes());
+            }
+            let root_shown = display(in file_shown.as_slice());
+            root_names.extend(in root_shown.as_slice());
             roots = wrapping_add(roots, 1);
         }
         let path_seq = copy(in paths.as_slice(), ps, pe);
@@ -1142,13 +1262,13 @@ fn package(
             return 0;
         }
         // The loader expands a module's `include_str` calls as it reads it
-        // (`packages::expand_includes`); a call it rejects goes back to Rust,
-        // which reports it.
+        // (`packages::expand_includes`); a call it rejects ends the load
+        // with the module's path and the call's error.
         let text = match expand_includes(in dir, in read.as_slice(), l.windows) {
             IncludeText::NoIncludes => read,
             IncludeText::IncludesExpanded(t) => t,
-            IncludeText::IncludeRejected => {
-                l.failed = true;
+            IncludeText::IncludeRejected(why) => {
+                fail_at(inout l, in path_seq.as_slice(), in why.as_slice());
                 return 0;
             },
         };
@@ -1180,8 +1300,10 @@ fn package(
         l.mods.push(wrapping_sub(l.segs.len() / RANGE, first_seg));
     }
     if roots > 1 {
-        l.failed = true;
-        return 0;
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "a package has one root module, found ".as_bytes());
+        message.extend(in root_names.as_slice());
+        manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
     }
     let (ns, ne2) = keep(inout l, in name);
     // `[package] vsys`.
@@ -1201,14 +1323,18 @@ fn package(
             p
         };
         let ps = path.as_slice();
-        if !ends_with(in ps, in ".vsys".as_bytes()) || !plain_relative(in ps, l.windows) {
-            l.failed = true;
-            return 0;
+        if !ends_with(in ps, in ".vsys".as_bytes()) {
+            path_error(inout l, in shown, VSYS_FIELD, in written, NOT_VSYS);
+            continue;
+        }
+        if !plain_relative(in ps, l.windows) {
+            path_error(inout l, in shown, VSYS_FIELD, in written, NOT_RELATIVE);
+            continue;
         }
         let key = plain_key(in ps);
         if !first_seen(inout seen, in key.as_slice()) {
-            l.failed = true;
-            return 0;
+            path_error(inout l, in shown, VSYS_FIELD, in written, NAMED_TWICE);
+            continue;
         }
         let mut vshown: ChunkSeq[u8] = ChunkSeq::new[u8]();
         vshown.extend(in shown);
@@ -1240,8 +1366,8 @@ fn package(
                 l.vt.push(tte);
             }
             if l.vt.len() / VT == first_t {
-                l.failed = true;
-                return 0;
+                path_error(inout l, in shown, VSYS_FIELD, in written, NO_TARGET_FILE);
+                continue;
             }
             // The host's file, or else the first target's.
             let mut pick = first_t;
@@ -1266,8 +1392,8 @@ fn package(
         } else {
             let file = join(in dir, in ps, l.windows);
             if !is_file_path(in file.as_slice()) {
-                l.failed = true;
-                return 0;
+                path_error(inout l, in shown, VSYS_FIELD, in written, NO_FILE);
+                continue;
             }
             text = read_text(inout l, in file.as_slice());
             if l.failed {
@@ -1302,14 +1428,18 @@ fn package(
         let (os2, oe2) = rd_str(in ms, inout at);
         let path_seq = copy(in ms, os2, oe2);
         let path = path_seq.as_slice();
-        if !object_extension(in path) || !plain_relative(in path, l.windows) {
-            l.failed = true;
-            return 0;
+        if !object_extension(in path) {
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, NOT_OBJECT);
+            continue;
+        }
+        if !plain_relative(in path, l.windows) {
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, NOT_RELATIVE);
+            continue;
         }
         let key = plain_key(in path);
         if !first_seen(inout oseen, in key.as_slice()) {
-            l.failed = true;
-            return 0;
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, NAMED_TWICE);
+            continue;
         }
         let first_f = l.of.len() / OF;
         if is_per_target(in path) {
@@ -1333,8 +1463,13 @@ fn package(
             }
         }
         if l.of.len() / OF == first_f {
-            l.failed = true;
-            return 0;
+            let why = if is_per_target(in path) {
+                NO_TARGET_FILE
+            } else {
+                NO_FILE
+            };
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, why);
+            continue;
         }
         if statically == STATIC_UNKNOWN {
             statically = STATIC_NO;
@@ -1376,8 +1511,10 @@ fn package(
             }
         }
         if statically != STATIC_YES {
-            l.failed = true;
-            return 0;
+            // The files found stay out of the read's objects.
+            l.of.truncate(wrapping_mul(first_f, OF));
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, NO_STATIC_LIBRARY);
+            continue;
         }
         let mut oshown: ChunkSeq[u8] = ChunkSeq::new[u8]();
         oshown.extend(in shown);
@@ -1400,6 +1537,10 @@ fn package(
     let (vs0, ve0) = keep(inout l, in lp[lm.version_start..lm.version_end]);
     l.pkgs.push(vs0);
     l.pkgs.push(ve0);
+    let shown_text = display(in shown);
+    let (ss0, se0) = keep(inout l, in shown_text.as_slice());
+    l.pkgs.push(ss0);
+    l.pkgs.push(se0);
     l.stack.push(index);
     // The dependencies, in name order; optional ones are not loaded.
     let ndep = rd(in ms, inout at);
@@ -1948,6 +2089,16 @@ struct Sg {
     fits: bool,
 }
 
+// The root package, which `--include-tests` parses with its tests, and no
+// package (`u32::MAX`) for a load without them.
+const ROOT_PACKAGE: u64 = 0;
+const NO_TESTS_PACKAGE: u64 = 4294967295;
+
+// Whether module `m` parses with its test blocks.
+fn module_tests(in l: Ld, m: u64) -> bool {
+    l.tests && w(in l.mods.as_slice(), wrapping_mul(m, MODULE)) == ROOT_PACKAGE
+}
+
 fn file_of(in l: Ld, m: u64) -> u64 {
     w(in l.mods.as_slice(), wrapping_add(wrapping_mul(m, MODULE), MOD_FILE))
 }
@@ -2027,7 +2178,7 @@ fn discover_sugar(inout l: Ld, inout g: Sg, in failed: ChunkSeq[u32]) -> bool {
         let ts = file_field(in l, f, FILE_TEXT);
         let te = file_field(in l, f, FILE_TEXT_END);
         let source = tx(in l, ts, te);
-        let surface = match inspect_module_sugars(in source, false) {
+        let surface = match inspect_module_sugars(in source, module_tests(in l, m)) {
             Option::Some(v) => v,
             Option::None => return false,
         };
@@ -2496,7 +2647,12 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64) -> bool {
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let words = sugar_expand_scoped_words(in text.as_str(), 0, 0);
+    let tests = if module_tests(in l, sm_field(in g, r, 0)) {
+        1
+    } else {
+        0
+    };
+    let words = sugar_expand_scoped_words(in text.as_str(), tests, 0);
     let ws = words.as_slice();
     let mut at: u64 = 0;
     if next_word(in ws, inout at) != EXPANDED {
@@ -2799,6 +2955,9 @@ pub enum GraphRead {
     // The graph's manifest errors, which end the load: their count, their
     // `package_diagnostics_json` stream and their stderr lines.
     GraphManifestErrors(u64, ChunkSeq[u8], ChunkSeq[u8]),
+    // The loader's error that ended the load (`Err` of
+    // `packages::load_for_target`).
+    GraphLoadFailed(ChunkSeq[u8]),
     // The Rust loader reads the graph instead.
     GraphHandedBack,
 }
@@ -2810,7 +2969,8 @@ pub fn read_graph(
     in input: Slice[u8],
     has_target: bool,
     in target: Slice[u8],
-    windows: bool
+    windows: bool,
+    include_tests: bool
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let os_bytes = match source_os(has_target, in target) {
         Option::Some(v) => v,
@@ -2822,6 +2982,7 @@ pub fn read_graph(
     }
     let mut l = Ld {
         wasi: wasi,
+        tests: include_tests,
         host: host_vsys_target(),
         max_src: max_source_bytes(),
         os: os_bytes,
@@ -2843,7 +3004,8 @@ pub fn read_graph(
         manifest_errors: 0,
         manifest_json: ChunkSeq::new[u8](),
         manifest_text: ChunkSeq::new[u8](),
-        originals: ChunkSeq::new[u64]()
+        originals: ChunkSeq::new[u64](),
+        error: ChunkSeq::new[u8]()
     };
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_path(inout l, inout shown, in input);
@@ -2851,13 +3013,21 @@ pub fn read_graph(
         let _ = package(inout s, inout l, in input, in shown.as_slice());
     }
     if l.failed {
+        if l.error.len() != 0 {
+            return GraphRead::GraphLoadFailed(l.error);
+        }
         return GraphRead::GraphHandedBack;
     }
+    let tests_package = if l.tests {
+        ROOT_PACKAGE
+    } else {
+        NO_TESTS_PACKAGE
+    };
     let graph = assembly_input(in l);
     if l.manifest_errors != 0 {
         // The loader reports a graph's parse errors after its manifest
         // errors; such a graph goes back to it.
-        if graph_parse_errors(in graph.as_slice()) != 0 {
+        if graph_parse_errors(in graph.as_slice(), tests_package) != 0 {
             return GraphRead::GraphHandedBack;
         }
         let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2865,14 +3035,14 @@ pub fn read_graph(
         json.extend(in l.manifest_json.as_slice());
         return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
     }
-    let mut assembly = assembly_begin_bytes(in graph.as_slice());
+    let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
     let mut input = graph;
     let mut origins = no_sugar_origins();
     if assembly_parse_errors(in assembly) != 0 {
         let failed = assembly_failed_modules(in assembly);
         match expand_graph_sugar(inout l, in failed) {
             Option::Some((expanded, regions)) => {
-                assembly = assembly_begin_bytes(in expanded.as_slice());
+                assembly = assembly_begin_tests_bytes(in expanded.as_slice(), tests_package);
                 if assembly_parse_errors(in assembly) != 0 {
                     return GraphRead::GraphHandedBack;
                 }

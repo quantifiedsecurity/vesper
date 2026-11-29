@@ -302,10 +302,15 @@ static READ: AtomicU64 = AtomicU64::new(0);
 /// Rust loader (a manifest or I/O error, or a graph it does not cover).
 static READ_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the Vesper driver reads the package graph itself (the load swap
-/// is on, and not `VESPER_HYBRID_LOAD=0`), when it assembles it.
-pub(crate) fn driver_reads(include_tests: bool) -> bool {
-    driver_assembles(include_tests) && on("load") && !env_off("VESPER_HYBRID_LOAD")
+/// Whether the Vesper driver reads the package graph itself: the assemble
+/// and load swaps are on (and not `VESPER_HYBRID_ASSEMBLE=0` or
+/// `VESPER_HYBRID_LOAD=0`). Its read parses the root package with its test
+/// blocks for `--include-tests` itself.
+pub(crate) fn driver_reads() -> bool {
+    on("assemble")
+        && !env_off("VESPER_HYBRID_ASSEMBLE")
+        && on("load")
+        && !env_off("VESPER_HYBRID_LOAD")
 }
 
 /// The Vesper driver starts its read: with stats on, its Vesper time runs

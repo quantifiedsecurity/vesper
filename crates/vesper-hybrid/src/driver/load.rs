@@ -29,7 +29,7 @@ impl Session {
             Step::LoadBegin => {
                 self.graph = None;
                 self.reading = false;
-                if !crate::vesper_hybrid::driver_reads(self.o.include_tests) {
+                if !crate::vesper_hybrid::driver_reads() {
                     return Ok(0);
                 }
                 self.reading = true;
