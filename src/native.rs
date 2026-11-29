@@ -3011,6 +3011,18 @@ pub fn block_plan(targets: &[Vec<usize>]) -> BlockPlan {
         sealed,
     }
 }
+/// A receiver the body hook reads once at entry (`NativeCodegen::entry_views`):
+/// a slice or sequence parameter, or a sequence field of a struct parameter.
+struct EntryView {
+    /// The parameter's index.
+    param: usize,
+    /// The indexes of the reads that take the receiver, among the graph's
+    /// values.
+    reads: Vec<u64>,
+    /// The byte offset of each field on the way from the parameter to the
+    /// sequence field (none for the parameter itself).
+    offsets: Vec<u64>,
+}
 #[derive(Clone)]
 struct Handler {
     identity: String,
@@ -4298,8 +4310,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         // A struct or enum result written through the result pointer
         // (#2654): the caller passes storage that needs no zeroing on the
         // optimize path (`aggregates::plain_data`).
-        let sret_result = !fails
-            && self.abi.of(&key).result_words.is_none()
+        // A `fail_only` callee (#2873) takes the storage first and its
+        // failure record last.
+        let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
             && aggregates::plain_data(self.world, &result_type);
@@ -4348,8 +4361,14 @@ impl<M: Module> Codegen<'_, '_, M> {
         let id = u64::from(self.ids.get(&key)?.as_u32());
         Some(if words_result {
             id | crate::codegen_swap::body::WORDS_CALL
-        } else if sret_result {
+        } else if sret_result && !fails {
             id | crate::codegen_swap::body::SRET_CALL
+        } else if sret_result && abi.status {
+            id | crate::codegen_swap::body::SRET_CALL
+                | crate::codegen_swap::body::FAIL_CALL
+                | crate::codegen_swap::body::STATUS_CALL
+        } else if sret_result {
+            id | crate::codegen_swap::body::SRET_CALL | crate::codegen_swap::body::FAIL_CALL
         } else if !fails {
             id
         } else if abi.status {
@@ -4554,16 +4573,22 @@ impl<M: Module> Codegen<'_, '_, M> {
                 u64::from(a.as_u32())
             }));
         }
-        // The slice parameters read once at entry (#2653): each one's
-        // parameter index and the reads that take its receiver.
+        // The slice parameters read once at entry (#2653), and the sequence
+        // fields of struct parameters (#2873): each one's parameter index
+        // (with its field count above `VIEW_STEPS_SHIFT`), the reads that
+        // take its receiver and its fields' offsets.
         let views = self
             .entry_views(body)
             .ok_or("a header hoist the body hook refused")?;
         args.push(views.len() as u64);
-        for (param, reads) in views {
-            args.push(param as u64);
-            args.push(reads.len() as u64);
-            args.extend(reads);
+        for view in views {
+            args.push(
+                view.param as u64
+                    | (view.offsets.len() as u64) << crate::codegen_swap::body::VIEW_STEPS_SHIFT,
+            );
+            args.push(view.reads.len() as u64);
+            args.extend(view.reads);
+            args.extend(view.offsets);
         }
         // The sequence runtime's argument words (#2653): the first free of
         // a drop slot in an object defines the runtime there, as
@@ -4699,11 +4724,13 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
     /// The header hoists of graph `body` the body hook emits (#2653): on
     /// the optimize path, the slice and sequence parameters (#2750)
-    /// `ir_graph_at` reads once at entry (`seq_entry_view`), as (parameter
-    /// index, the indexes of the reads given that receiver among the
-    /// graph's values). `None` when a hoist is any other (a loop
-    /// preheader's, a field's).
-    fn entry_views(&self, body: &crate::ir::FunctionIr) -> Option<Vec<(usize, Vec<u64>)>> {
+    /// `ir_graph_at` reads once at entry (`seq_entry_view`), and the
+    /// sequence fields of struct parameters (#2873), as (parameter index,
+    /// the indexes of the reads given that receiver among the graph's
+    /// values, the byte offset of each field on the way to a field's
+    /// handle). `None` when a hoist is any other (a loop preheader's, a
+    /// slice field's).
+    fn entry_views(&self, body: &crate::ir::FunctionIr) -> Option<Vec<EntryView>> {
         if !self.operands_only {
             return Some(vec![]);
         }
@@ -4712,9 +4739,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
         let mut views = vec![];
         for hoist in crate::bounds_hoist::header_hoists(graph) {
+            let seq = crate::seq::is_seq_type(&hoist.ty);
             if !hoist.entry
-                || !hoist.place.path.is_empty()
-                || !(crate::seq::is_slice_type(&hoist.ty) || crate::seq::is_seq_type(&hoist.ty))
+                || !(crate::seq::is_slice_type(&hoist.ty) || seq)
+                || (!hoist.place.path.is_empty() && (!seq || !self.generic_vars.is_empty()))
             {
                 return None;
             }
@@ -4722,11 +4750,25 @@ impl<M: Module> Codegen<'_, '_, M> {
                 .params
                 .iter()
                 .position(|p| p.name == hoist.place.root)?;
+            // A field's handle is loaded from its offset in the struct the
+            // parameter points to (`Codegen::expr` of the field place).
+            let mut offsets = vec![];
+            let mut ty = crate::numeric::default_type(&graph.params[param].ty);
+            for field in &hoist.place.path {
+                let layout = Layout::of(self.world, &ty).ok()?;
+                let f = layout.field(field)?;
+                offsets.push(f.offset as i64 as u64);
+                ty = crate::numeric::default_type(&f.ty);
+            }
             let mut reads = vec![];
             for read in &hoist.reads {
                 reads.push(graph.values.keys().position(|v| v == read)? as u64);
             }
-            views.push((param, reads));
+            views.push(EntryView {
+                param,
+                reads,
+                offsets,
+            });
         }
         Some(views)
     }

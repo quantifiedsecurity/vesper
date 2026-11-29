@@ -215,6 +215,11 @@ const SEQ_AS_SLICE: u64 = 33;
 // coerces to, then for `set` the raise of `IndexOutOfBounds`.
 const SEQ_TRY_SET: u64 = 34;
 const SEQ_SET: u64 = 35;
+// A slice's `try_set` and checked `set` (#2829): as `SEQ_TRY_SET` and
+// `SEQ_SET`, through the view's handle, start and length
+// (`seq_view`).
+const SEQ_SLICE_TRY_SET: u64 = 58;
+const SEQ_SLICE_SET: u64 = 59;
 // A `ChunkSeq`'s `push` (`seq_reserve_then` with the grown handle
 // written back to the receiver's local): the element's stride and kind,
 // then the receiver's local.
@@ -266,6 +271,10 @@ const SEQ_WIDE: u64 = 46;
 // #2653): the form, whether the receiver is a `ChunkSeq`, whether
 // `find_either`, then the `Option` words of its index.
 const SEQ_FIND: u64 = 47;
+// `ChunkSeq::clear` of one-word elements (no drops): the length set to
+// 0 when it was not.
+const SEQ_CLEAR: u64 = 48;
+const CLEAR_LABEL: Str = "Clear";
 const FIND_BYTE_LABEL: Str = "FindByte";
 const FIND_EITHER_LABEL: Str = "FindEither";
 const FIND_BYTE_OPERANDS: u64 = 2;
@@ -323,6 +332,9 @@ const CK_SUB: u64 = 2;
 const CK_MUL: u64 = 3;
 const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
+// The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
+// range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
+const SHIFT_CHECKED: u64 = 1;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
@@ -522,6 +534,10 @@ const WBIN_UGE: u64 = 16;
 const WBIN_SHL: u64 = 17;
 const WBIN_USHR: u64 = 18;
 const WBIN_SSHR: u64 = 19;
+const WBIN_UDIV: u64 = 20;
+const WBIN_SDIV: u64 = 21;
+const WBIN_UREM: u64 = 22;
+const WBIN_SREM: u64 = 23;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
@@ -1644,6 +1660,22 @@ impl Gen {
                 WBIN_ISUB
             } else if op == ops_s.wrapping_mul || (op == ops_s.star && !overflow) {
                 WBIN_IMUL
+            } else if (op == ops_s.slash || op == ops_s.percent)
+                && !overflow
+                && !self.ctx.world.is_partial(i.s0, i.s1)
+                && self.wide_divisions == 0
+            {
+                // `Codegen::wide_divide`: a nonzero divisor and no
+                // `MIN / -1` to raise. The walk fuses a repeat of a
+                // division (`fuse_wide_divisions`), so a plan takes one.
+                self.wide_divisions = 1;
+                if op == ops_s.slash {
+                    if unsigned { WBIN_UDIV } else { WBIN_SDIV }
+                } else if unsigned {
+                    WBIN_UREM
+                } else {
+                    WBIN_SREM
+                }
             } else if op == ops_s.eq {
                 WBIN_EQ
             } else if op == ops_s.ne {
@@ -1814,7 +1846,7 @@ impl Gen {
         }
         if op == ops_s.shl || op == ops_s.shr {
             let ik = self.kind_of(d0);
-            if ik == 0 || kind_wide(ik) || self.ctx.world.may_overflow(i.s0, i.s1) {
+            if ik == 0 || kind_wide(ik) {
                 return false;
             }
             let sub_iex = if op == ops_s.shl {
@@ -1824,13 +1856,20 @@ impl Gen {
             } else {
                 IEX_SSHR
             };
+            // `Codegen::shift` raises `Fail[ArithOverflow]` for an amount
+            // the checker could not prove below the kind's width.
+            let checked = self.ctx.world.may_overflow(i.s0, i.s1);
             kind = INST_INT_EXTRA;
             extra.push(sub_iex);
-            extra.push(0);
-            extra.push(0);
+            extra.push(if checked { SHIFT_CHECKED } else { 0 });
+            extra.push(widen_u64(ik));
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
+            if checked {
+                let ops_s = self.ops;
+                return self.body_raise(in h, ops_s.arith_overflow, 0, inout extra);
+            }
             return true;
         }
         if op == ops_s.wrapping_add
@@ -3445,14 +3484,10 @@ impl Gen {
                         }
                         extra.push(read);
                     }
-                    if kind == INST_FAIL_CALL
-                        && !self.body_reraise(in h, in callee_fails, inout extra)
-                    {
-                        return false;
-                    }
-                    // A struct or enum result (#2654): its size, which the
-                    // caller's storage for it takes (0 for a scalar result).
-                    if kind == INST_CALL {
+                    // A struct or enum result (#2654, of a `fail_only`
+                    // callee too, #2873): its size, which the caller's
+                    // storage for it takes (0 for a scalar result).
+                    if kind == INST_CALL || kind == INST_FAIL_CALL {
                         extra.push(
                             if self.body_lane(i.ty) == LANE_PRODUCT {
                                 self.body_product_size(i.ty)
@@ -3460,6 +3495,11 @@ impl Gen {
                                 0
                             }
                         );
+                    }
+                    if kind == INST_FAIL_CALL
+                        && !self.body_reraise(in h, in callee_fails, inout extra)
+                    {
+                        return false;
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
@@ -3511,6 +3551,7 @@ impl Gen {
                 && kind != INST_READ_FIELD
                 && kind != INST_READ_FIELD_COPY
                 && kind != INST_CALL
+                && kind != INST_FAIL_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
@@ -3526,6 +3567,7 @@ impl Gen {
                 && kind != INST_BIND_FIELDS
                 && kind != INST_BIND_FUSED
                 && kind != INST_CALL
+                && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -3796,14 +3838,27 @@ impl Gen {
             extra.push(SEQ_AS_SLICE);
             return true;
         }
-        if chunk && n == 3 && (label == ops_s.seq_try_set || label == ops_s.seq_set) {
+        let slice_store = slice && (label == ops_s.seq_try_set || label == ops_s.seq_slice_set);
+        if n == 3
+            && (slice_store || (chunk && (label == ops_s.seq_try_set || label == ops_s.seq_set)))
+        {
             let (stride, lane) = self.body_elem(receiver);
             if stride == 0 || lane != LANE_I64 {
                 return false;
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let try_set = label == ops_s.seq_try_set;
-            extra.push(if try_set { SEQ_TRY_SET } else { SEQ_SET });
+            extra.push(
+                if slice && try_set {
+                    SEQ_SLICE_TRY_SET
+                } else if slice {
+                    SEQ_SLICE_SET
+                } else if try_set {
+                    SEQ_TRY_SET
+                } else {
+                    SEQ_SET
+                }
+            );
             extra.push(stride);
             extra.push(self.body_kind(elem));
             if try_set {
@@ -3833,6 +3888,14 @@ impl Gen {
             extra.push(l);
             extra.push(steps.len());
             extra.extend(in steps.as_slice());
+            return true;
+        }
+        if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
+            let (stride, _) = self.body_elem(receiver);
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_CLEAR);
             return true;
         }
         if chunk && n == 3 && label == ops_s.seq_resize {
@@ -4072,15 +4135,21 @@ impl Gen {
     }
 
     // Whether value `v` is the receiver a string operation borrows
-    // `inout` (`reserve`, #2653): the local's storage itself.
+    // `inout` (`reserve`, #2653) or a slice's element store borrows
+    // (`try_set`, `set`, #2829): the local's storage itself.
     fn body_seq_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Seq
-                    || self.program.pool_row(self.program.op(i.a)).label != self.ops.seq_str_reserve
+                if i.op != Op::Seq {
+                    continue;
+                }
+                let label = self.program.pool_row(self.program.op(i.a)).label;
+                if label != self.ops.seq_str_reserve
+                    && label != self.ops.seq_try_set
+                    && label != self.ops.seq_slice_set
                 {
                     continue;
                 }
@@ -4576,8 +4645,14 @@ impl Gen {
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
                 // An early `return` frees every slot first (`exit_to`'s
-                // `seq_drop_exit`, #2909).
-                if i.fallible != 0 || i.op == Op::Closure || i.op == Op::Handle {
+                // `seq_drop_exit`, #2909); one of a small enum's words
+                // stays with the walk, whose frees declare their
+                // signatures in another order.
+                if i.fallible != 0
+                    || i.op == Op::Closure
+                    || i.op == Op::Handle
+                    || (i.op == Op::Exit && self.enums.returns(self.fi) != 0)
+                {
                     return self.drop_refused(DROP_INST);
                 }
                 for k in 0..slots.len() {
@@ -5347,6 +5422,7 @@ impl Gen {
     ) -> bool {
         let fi = self.fi;
         self.body_fused_reads(in h, fi);
+        self.wide_divisions = 0;
         let l = layout(in self.program, f);
         let first = self.program.block(f.b0).i0;
         // The plan's record of each instruction, by its index in `f`.
