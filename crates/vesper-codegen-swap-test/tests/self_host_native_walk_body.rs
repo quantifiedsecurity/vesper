@@ -6841,6 +6841,105 @@ fn vesper_push_str_matches() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_PUSH_STR_EMITTED: u64 = 8;
 
+/// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
+/// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
+/// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
+/// parameter, its fit unused), a sub-slice source, and a `ChunkSeq`
+/// receiver.
+const COPY_FROM: &str = "
+fn p_copy(inout out: Slice[u32], in src: Slice[u32]) eff [Fail[RuntimeError]] {
+    out.copy_from(0, in src);
+}
+
+fn write_bstr(inout out: Slice[u8], at: u64, in data: Slice[u8]) -> u64 {
+    out.try_copy_from(at, in data);
+    wrapping_add(at, data.len())
+}
+
+fn sig(in pay: Slice[u8], inout out: Slice[u8]) -> u64 {
+    let context = \"Signature1\".as_bytes();
+    out.try_copy_from(2, in context);
+    let p = wrapping_add(2, context.len());
+    write_bstr(inout out, p, in pay)
+}
+
+fn fits(inout out: Slice[u8], in b: Slice[u8], off: u64, len: u64) -> bool {
+    out.try_copy_from(1, in b[off..wrapping_add(off, len)])
+}
+
+fn framed(in body: Slice[u8]) -> u64 eff [Fail[RuntimeError]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(wrapping_add(body.len(), 4), 0);
+    buf.copy_from(4, in body);
+    buf.len()
+}
+
+fn copies() -> u64 eff [Fail[RuntimeError]] {
+    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    out.resize(6, 1);
+    let mut src: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    src.push(5);
+    src.push(7);
+    p_copy(inout out.as_slice_mut(), in src.as_slice());
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(40, 0);
+    let n = sig(in \"payload\".as_bytes(), inout bytes.as_slice_mut());
+    let ok = fits(inout bytes.as_slice_mut(), in \"abcdef\".as_bytes(), 1, 3);
+    let no = fits(inout bytes.as_slice_mut(), in \"abcdef\".as_bytes(), 2, 60);
+    let f = framed(in \"xyz\".as_bytes());
+    let mut t: u64 = 0;
+    if ok {
+        t = wrapping_add(t, 1);
+    }
+    if no {
+        t = wrapping_add(t, 2);
+    }
+    wrapping_add(wrapping_add(n, f), wrapping_add(t, out.len()))
+}
+
+fn main() -> i64 {
+    let s = handle Fail[RuntimeError] in { copies() } with { return v => v, raise(e, k) => 4141, };
+    wrapping_i64(s)
+}
+";
+
+#[test]
+fn vesper_copy_from_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(COPY_FROM);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("copy_from", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "copy_from (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_COPY_FROM_EMITTED / 2
+            } else {
+                MIN_COPY_FROM_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} copy_from functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `COPY_FROM`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_COPY_FROM_EMITTED: u64 = 16;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows

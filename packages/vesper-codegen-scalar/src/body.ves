@@ -293,6 +293,13 @@ const POP_LABEL: Str = "Pop";
 // bytes appended, the string grown in place first when it must.
 const SEQ_STR_PUSH_STR: u64 = 53;
 const PUSH_STR_LABEL: Str = "Str(PushStr)";
+// `copy_from` and `try_copy_from` of a slice or sequence into a slice or
+// sequence (#2653, resonance's `p_copy`): the form, whether the receiver
+// and the source are `ChunkSeq`s, the element stride, whether total, then
+// a raise of `IndexOutOfBounds` when not total.
+const SEQ_COPY_FROM: u64 = 54;
+const COPY_FROM_LABEL: Str = "CopyFrom { total: false }";
+const TRY_COPY_FROM_LABEL: Str = "CopyFrom { total: true }";
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (`byte_scan_op`, #2653): the form, whether the receiver and the source
 // are `ChunkSeq`s, whether folding case, whether `cmp`.
@@ -4109,6 +4116,47 @@ impl Gen {
         if text && n == 2 && label == ops_s.seq_str_reserve {
             extra.push(SEQ_STR_RESERVE);
             return true;
+        }
+        let copy_total = self.ctx.names.spells(label, in TRY_COPY_FROM_LABEL.as_bytes());
+        if (slice || chunk)
+            && n == 3
+            && (copy_total || self.ctx.names.spells(label, in COPY_FROM_LABEL.as_bytes()))
+        {
+            let (word_stride, _) = self.body_elem(receiver);
+            let mut stride = word_stride;
+            if stride == 0 {
+                // A struct or enum element with nothing to drop, moved as
+                // bytes (`seq_move`).
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+            }
+            let source = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 2)))
+            );
+            let sn = self.ctx.types.node(source);
+            let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
+            let from_slice = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.slice;
+            if stride == 0 || !(from_seq || from_slice) {
+                return false;
+            }
+            extra.push(SEQ_COPY_FROM);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(if from_seq { 1 } else { 0 });
+            extra.push(stride);
+            extra.push(if copy_total { 1 } else { 0 });
+            if copy_total {
+                return true;
+            }
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra
+            );
         }
         if text && n == 2 && self.ctx.names.spells(label, in PUSH_STR_LABEL.as_bytes()) {
             extra.push(SEQ_STR_PUSH_STR);
