@@ -507,6 +507,54 @@ pub fn is_package(path: &Path) -> bool {
     path.is_dir() && path.join("Loom.toml").is_file()
 }
 
+/// The directory of a package's Stage 2 override modules
+/// (packages/vesper-stage2/src/loader.ves `OVERRIDE_DIR`).
+const STAGE2_OVERRIDE_DIR: &str = "stage2-override";
+
+/// Appends to `deps` the package directories `dir`'s Loom.toml depends on
+/// by path.
+fn manifest_deps(dir: &Path, deps: &mut Vec<PathBuf>) -> Result<(), String> {
+    let manifest = dir.join("Loom.toml");
+    let text =
+        std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let value: toml::Table =
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    if let Some(table) = value.get("dependencies").and_then(|d| d.as_table()) {
+        for spec in table.values() {
+            if let Some(path) = spec.get("path").and_then(|p| p.as_str()) {
+                let dep = dir.join(path);
+                if dep.join("Loom.toml").is_file() {
+                    deps.push(dep);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The directories under `root` (a package's override directory) that hold
+/// a Loom.toml, in path order.
+fn override_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        if dir.join("Loom.toml").is_file() {
+            out.push(dir.clone());
+        }
+        for entry in entries {
+            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                todo.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// The package at `dir` and its path-dependency closure, as canonical
 /// directories, root first. Dependencies without a `path` and path
 /// dependencies that do not exist (optional ones) are skipped; the compiler
@@ -520,21 +568,12 @@ pub fn package_closure(dir: &Path) -> Result<Vec<PathBuf>, String> {
         if out.contains(&canonical) {
             continue;
         }
-        let manifest = canonical.join("Loom.toml");
-        let text = std::fs::read_to_string(&manifest)
-            .map_err(|e| format!("{}: {e}", manifest.display()))?;
-        let value: toml::Table =
-            toml::from_str(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
         let mut deps = Vec::new();
-        if let Some(table) = value.get("dependencies").and_then(|d| d.as_table()) {
-            for spec in table.values() {
-                if let Some(path) = spec.get("path").and_then(|p| p.as_str()) {
-                    let dep = canonical.join(path);
-                    if dep.join("Loom.toml").is_file() {
-                        deps.push(dep);
-                    }
-                }
-            }
+        manifest_deps(&canonical, &mut deps)?;
+        // A Stage 2 override directory's manifest adds the packages its
+        // modules use (packages/vesper-stage2/src/loader.ves `override_deps`).
+        for dir in override_dirs(&canonical.join(STAGE2_OVERRIDE_DIR))? {
+            manifest_deps(&dir, &mut deps)?;
         }
         out.push(canonical);
         // Reverse, so dependencies are visited in manifest order.
