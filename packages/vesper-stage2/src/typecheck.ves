@@ -2069,7 +2069,22 @@ fn check_math_call(inout tc: Tc, in a: Ast, e: Ex, callee: Ex, expected: u32) ->
     ty
 }
 
-fn check_sugar_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
+fn provides_failure(in tc: Tc, row_id: u32, name: u32, error: u32) -> bool {
+    let row = tc.types.row(row_id);
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.name == name
+            && effect.n == 1
+            && (tc.types.kind(error) == TyKind::Infer
+                || u32_at(in tc.types.items, w(effect.a)) == error)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let result = tc.names.intern(in "Result".as_bytes());
     let target = if tc.types.kind(expected) == TyKind::Infer {
         tc.infer_ty
@@ -2083,15 +2098,37 @@ fn check_sugar_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let name = tc.types.name(operand);
     let argc = tc.types.arity(operand);
     if name == result && argc == 2 {
-        let err = tc.types.arg(operand, 1);
-        let actual = failure_row(inout tc.names, inout tc.types, err);
-        check_sugar_call_row(inout tc, e, actual);
+        let error = tc.types.arg(operand, 1);
         let ok = tc.types.arg(operand, 0);
-        if tc.types.kind(ok) == TyKind::Infer {
+        let output = if tc.types.kind(ok) == TyKind::Infer {
             tc.unit_ty
         } else {
             ok
+        };
+        let ret = tc.ret_ty;
+        let ret_error = if tc.types.name(ret) == result && tc.types.arity(ret) == 2 {
+            tc.types.arg(ret, 1)
+        } else {
+            NONE32
+        };
+        let fail = tc.names.intern(in "Fail".as_bytes());
+        let provides_fail = provides_failure(in tc, tc.sugar_handler_row, fail, error)
+            || provides_failure(in tc, tc.sugar_ambient_row, fail, error);
+        let early = !provides_fail
+            && ret_error != NONE32
+            && (error == ret_error || tc.types.kind(error) == TyKind::Infer);
+        if early || output != ok {
+            let mut args = ChunkSeq::new[u32]();
+            args.push(output);
+            args.push(if early { ret_error } else { error });
+            let concrete = tc.types.named(result, in args);
+            constrain_literals(inout tc, in a, e.a, concrete);
         }
+        if !early && sugar_applies(inout tc, e) {
+            let actual = failure_row(inout tc.names, inout tc.types, error);
+            check_sugar_call_row(inout tc, e, actual);
+        }
+        output
     } else if argc == 1
         && tc.names.spells(name, in "Option".as_bytes())
         && tc.names.spells(tc.types.name(tc.ret_ty), in "Option".as_bytes())
@@ -2100,7 +2137,9 @@ fn check_sugar_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         // Result propagation performs a Fail effect.
         tc.types.arg(operand, 0)
     } else {
-        note_sugar_violation(inout tc, POLICY_BAD_METADATA);
+        if sugar_applies(inout tc, e) {
+            note_sugar_violation(inout tc, POLICY_BAD_METADATA);
+        }
         expected
     }
 }
@@ -2592,8 +2631,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         };
         pop_scope(inout tc);
         tail_ty
-    } else if e.kind == X_TRY && sugar_applies(inout tc, e) {
-        check_sugar_try(inout tc, in a, e, expected)
+    } else if e.kind == X_TRY {
+        check_try(inout tc, in a, e, expected)
     } else if e.kind == X_IF {
         let _ct = check_owned_expr(inout tc, in a, e.a, tc.bool_ty);
         let tt = check_owned_expr(inout tc, in a, e.b, expected);

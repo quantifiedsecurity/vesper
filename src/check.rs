@@ -407,7 +407,7 @@ impl World {
         world.function_results.remove(&func_norm.name);
 
         let mut diagnostics;
-        let mut option_tries;
+        let mut early_tries;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -451,7 +451,7 @@ impl World {
                 control: vec![],
                 shadowed: vec![],
                 literals: Default::default(),
-                option_tries: BTreeSet::new(),
+                early_tries: BTreeMap::new(),
                 for_sequences: BTreeMap::new(),
                 loop_borrows: vec![],
                 view_sources: vec![],
@@ -466,12 +466,12 @@ impl World {
                 diagnostics: errors,
                 results,
                 handler_effects,
-                option_tries: tries,
+                early_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
                 ..
             } = c;
-            option_tries = tries;
+            early_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
             let changed =
@@ -509,7 +509,7 @@ impl World {
             }
             return diagnostics;
         }
-        if !option_tries.is_empty() {
+        if !early_tries.is_empty() {
             let after = func_norm
                 .span
                 .end
@@ -519,7 +519,7 @@ impl World {
                 items: vec![Item::Function(Box::new(func_norm.clone()))],
                 ..Module::default()
             };
-            let desugared = try_option::desugar(&single, &option_tries, after);
+            let desugared = try_option::desugar(&single, &early_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
                 return self.check_isolated_item(&desugared_fn);
             }
@@ -828,7 +828,7 @@ pub(crate) fn check_core(
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
-    let mut option_tries: BTreeSet<(usize, usize)>;
+    let mut early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
     let mut script_pipes;
     let mut os_view_args;
@@ -872,7 +872,7 @@ pub(crate) fn check_core(
             control: vec![],
             shadowed: vec![],
             literals: Default::default(),
-            option_tries: BTreeSet::new(),
+            early_tries: BTreeMap::new(),
             for_sequences: BTreeMap::new(),
             loop_borrows: vec![],
             view_sources: vec![],
@@ -899,7 +899,7 @@ pub(crate) fn check_core(
             lent_bodies,
             string_capacity,
             resolved: trait_calls,
-            option_tries: tries,
+            early_tries: tries,
             for_sequences: plans,
             script_pipes: pipes,
             os_view_args: borrowed,
@@ -907,7 +907,7 @@ pub(crate) fn check_core(
         } = c;
         script_pipes = pipes;
         os_view_args = borrowed;
-        option_tries = tries;
+        early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
         let changed = world.function_results != results || world.handler_effects != handler_effects;
@@ -970,8 +970,8 @@ pub(crate) fn check_core(
             return check_core(&module, traits);
         }
     }
-    if !option_tries.is_empty() {
-        // Check the early exits `?` on `Option` means instead (`try_option`).
+    if !early_tries.is_empty() {
+        // Recheck the early-return branches with the ordinary ownership rules.
         let after = world
             .functions
             .values()
@@ -980,7 +980,7 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&try_option::desugar(module, &option_tries, after), traits);
+        return check_core(&try_option::desugar(module, &early_tries, after), traits);
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1105,8 +1105,8 @@ struct Checker<'a> {
     shadowed: Vec<BTreeMap<String, Binding>>,
     /// Literal-initialized bindings typed from their uses.
     literals: literal_typing::LiteralTyping,
-    /// Spans of `?` on `Option` ([`try_option`]), rewritten after checking.
-    option_tries: BTreeSet<(usize, usize)>,
+    /// Typed early-return forms of postfix `?`, rewritten after checking.
+    early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>,
     /// `for` loops over arrays and sequences by the span of their iterable
     /// ([`for_sequences`]), rewritten to index loops after checking.
     for_sequences: BTreeMap<(usize, usize), for_sequences::Plan>,
@@ -2697,29 +2697,7 @@ impl Checker<'_> {
                 }
                 if let Type::Named(n, args) = t {
                     if n == "Result" && args.len() == 2 {
-                        self.require_effect(
-                            &Effect {
-                                label: None,
-                                name: "Fail".into(),
-                                args: vec![args[1].clone()],
-                            },
-                            env,
-                            e.span.clone(),
-                        );
-                        if args[0] == Type::Infer {
-                            // `Err(e)?` with nothing to infer its `Ok` type
-                            // from: the operand never succeeds, so its `Ok`
-                            // payload is `Unit` and every backend has a
-                            // layout for it (SH5 lane 6, #1329).
-                            let ok = Type::unit();
-                            self.constrain_literals(
-                                value,
-                                &Type::Named("Result".into(), vec![ok.clone(), args[1].clone()]),
-                            );
-                            ok
-                        } else {
-                            args[0].clone()
-                        }
+                        self.try_result(e, value, env, &args[0], &args[1])
                     } else {
                         self.error("E0200", TRY_OPERAND, e.span.clone());
                         Type::Infer

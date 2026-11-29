@@ -3671,10 +3671,8 @@ fn latent_label(inout ck: Ck, in origin: ChunkSeq[u8], effect: u32) -> u32 {
     inc32w(ck.ctx.names.intern(in text.as_slice()))
 }
 
-// `e?` (`ExprKind::Try`): on `Result[T, E]` it is `T` (it performs
-// `Fail[E]`, whose capability this checker does not resolve), `Unit` when
-// nothing gives `T`; on `Option[T]` it is `T` in a function returning
-// `Option` (`try_option`).
+// `e?` unwraps `Result[T, E]`, dispatching the error through a compatible
+// `Fail[E]` capability or an early return. `Option[T]` uses `try_option`.
 fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let result_sym = ck.ctx.names.intern(in RESULT_NAME.as_bytes());
@@ -3704,12 +3702,55 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
         return hole;
     }
-    if ck.frames.len() != 0 || handler_observing(in ck) {
-        let mut fail_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        fail_args.push(ck.ctx.types.arg(ty, 1));
-        require_named(inout ck, FAIL_NAME, in fail_args);
-    }
+    let error_ty = ck.ctx.types.arg(ty, 1);
     let ok = ck.ctx.types.arg(ty, 0);
+    let ret_ty = ck.fn_result;
+    let ret = ck.ctx.types.node(ret_ty);
+    let ret_err = if ret.kind == TyKind::Named && ret.name == result_sym && ret.n == 2 {
+        ck.ctx.types.arg(ret_ty, 1)
+    } else {
+        NONE32
+    };
+    let request_at = n32(ck.inst_args.len());
+    ck.inst_args.push(error_ty);
+    let fail = Inst {
+        name: ck.ctx.names.intern(in FAIL_NAME.as_bytes()),
+        label: 0,
+        arg_start: request_at,
+        arg_count: 1
+    };
+    let capability_index = active_cap(inout ck, fail);
+    let known = ck.ctx.world.k;
+    let provides_fail = if capability_index == NONE64 {
+        false
+    } else {
+        let cap = cap_at(in ck, capability_index);
+        cap.arg_count == 1
+            && compatible(
+                in ck.ctx.types,
+                known,
+                u32_at(in ck.inst_args, w(cap.arg_start)),
+                error_ty
+            )
+    };
+    let returns_error = !provides_fail
+        && ret_err != NONE32
+        && compatible(in ck.ctx.types, known, ret_err, error_ty);
+    if returns_error {
+        if ck.no_return != 0 {
+            ck.skip = true;
+            return hole;
+        }
+        if error_ty == hole && ret_err != hole {
+            let mut args = ChunkSeq::new[u32]();
+            args.push(if ok == hole { ck.ctx.types.unit } else { ok });
+            args.push(ret_err);
+            let resolved = ck.ctx.types.named(result_sym, in args);
+            constrain_literals(inout ck, ex.x, resolved);
+        }
+    } else if ck.frames.len() != 0 || handler_observing(in ck) {
+        require_effect(inout ck, fail);
+    }
     if ok != hole {
         return ok;
     }
@@ -3717,7 +3758,13 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let unit = ck.ctx.types.unit;
     let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     targs.push(unit);
-    targs.push(ck.ctx.types.arg(ty, 1));
+    targs.push(
+        if returns_error && error_ty == hole {
+            ret_err
+        } else {
+            error_ty
+        }
+    );
     let constrained = ck.ctx.types.named(result_sym, in targs);
     constrain_literals(inout ck, ex.x, constrained);
     unit

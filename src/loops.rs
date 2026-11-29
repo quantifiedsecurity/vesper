@@ -40,8 +40,7 @@ pub const BOX_REFUSAL: &str = "Box values in this function with loop, for, break
     are not reclaimed natively; move the loop into a function without boxes";
 
 /// The Wasm backend's typed refusal ([`crate::wasm_backend::Unsupported::Operation`]).
-pub const WASM_REFUSAL: &str = "loop, for, break and return are not lowered to Wasm yet; \
-    write the iteration as a tail-recursive function";
+pub const WASM_REFUSAL: &str = "Wasm lowering requires acyclic control flow and local returns";
 
 /// Whether a parsed module uses this feature's syntax (`loop`, `for`,
 /// `break`, `return`, or `let mut`). The self-hosted Stage 1 front end in

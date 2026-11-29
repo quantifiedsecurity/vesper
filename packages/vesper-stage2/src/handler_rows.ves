@@ -43,7 +43,7 @@ const MINUS: Str = "-";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 const RESULT: Str = "Result";
-const OPTION_ARITY_RESULT: u64 = 2;
+const RESULT_ARITY: u64 = 2;
 // Built-in capability effects constrain callees, not callers: they are
 // never observed (`capability_effects::is_capability_effect`).
 const CAPABILITY_EFFECTS: Str = " ConstTime Realtime DetFloat ConstDenorm Isa ";
@@ -79,6 +79,11 @@ copy struct HdRow {
     out_ty: u32,
 }
 
+copy struct EarlyTry {
+    expr: u64,
+    result: u32
+}
+
 struct Hw {
     names: Names,
     types: Types,
@@ -89,6 +94,8 @@ struct Hw {
     frames: ChunkSeq[Frame],
     depth: u64,
     rows: ChunkSeq[HdRow],
+    early_tries: ChunkSeq[EarlyTry],
+    enclosing_result: u32,
     fail: u32,
     runtime_error: u32,
     arith_overflow: u32,
@@ -408,9 +415,22 @@ fn walk(
         return;
     }
     if e.kind == X_CLOSURE {
+        let result_before = hw.enclosing_result;
+        let cap_base = hw.caps.len();
+        let closure_ty = hw.types.node(world.expr_type(e.s0, e.s1));
+        hw.enclosing_result = if closure_ty.kind == TyKind::Fn {
+            closure_ty.r
+        } else {
+            NONE32
+        };
+        if closure_ty.kind == TyKind::Fn {
+            push_closure_capabilities(inout hw, closure_ty.r2);
+        }
         hw.depth = wrapping_add(hw.depth, 1);
         walk(inout hw, in a, in world, in rows, in pairs, e.c);
         hw.depth = wrapping_sub(hw.depth, 1);
+        hw.caps.truncate(cap_base);
+        hw.enclosing_result = result_before;
         return;
     }
     let mut kids = ChunkSeq::new[u64]();
@@ -441,6 +461,9 @@ fn walk(
         }
         walk(inout hw, in a, in world, in rows, in pairs, k);
     }
+    if e.kind == X_TRY {
+        try_effect(inout hw, in a, in world, eid, e);
+    }
     if !observing(in hw) {
         return;
     }
@@ -452,22 +475,6 @@ fn walk(
             }
         } else {
             call_effects(inout hw, in a, in world, in rows, in pairs, e);
-        }
-    } else if e.kind == X_TRY {
-        match ex(in a, e.a) {
-            Option::Some(op) => {
-                let t = world.expr_type(op.s0, op.s1);
-                if t != NONE32
-                    && hw.types.kind(t) == TyKind::Named
-                    && hw.types.name(t) == hw.result
-                    && hw.types.arity(t) == OPTION_ARITY_RESULT
-                {
-                    let err = hw.types.arg(t, 1);
-                    let inst = fail_of(inout hw, err);
-                    require(inout hw, inst);
-                }
-            },
-            Option::None => {},
         }
     }
     if world.is_partial(e.s0, e.s1) {
@@ -892,25 +899,71 @@ fn sort_insts(inout hw: Hw, inout xs: ChunkSeq[Inst]) {
     }
 }
 
-fn has_handler(in a: Ast, eid: u64) -> bool {
+// Record the early-return cases before IR lowering. A matching capability
+// still receives the error even when the result also has the same error type.
+fn try_effect(inout hw: Hw, in a: Ast, in world: World, eid: u64, e: Ex) {
+    let op = match ex(in a, e.a) {
+        Option::Some(op) => op,
+        Option::None => return,
+    };
+    let operand = world.expr_type(op.s0, op.s1);
+    if operand == NONE32
+        || hw.types.name(operand) != hw.result
+        || hw.types.arity(operand) != RESULT_ARITY
+    {
+        return;
+    }
+    let error = hw.types.arg(operand, 1);
+    let request = fail_of(inout hw, error);
+    let cap = match hw.caps.try_get(active_cap(in hw, request)) {
+        Option::Some(cap) =>
+            cap.n == 1 && (hw.types.kind(error) == TyKind::Infer || arg_at(in hw, cap, 0) == error),
+        Option::None => false,
+    };
+    let result = hw.enclosing_result;
+    let matching_result = result != NONE32
+        && hw.types.name(result) == hw.result
+        && hw.types.arity(result) == RESULT_ARITY
+        && (hw.types.kind(error) == TyKind::Infer || hw.types.arg(result, 1) == error);
+    if !cap && matching_result {
+        hw.early_tries.push(EarlyTry { expr: eid, result: result });
+    } else {
+        require(inout hw, request);
+    }
+}
+
+fn push_closure_capabilities(inout hw: Hw, row_id: u32) {
+    let row = hw.types.row(row_id);
+    for i in 0..w(row.n) {
+        let effect = hw.types.effect_at(wrapping_add(w(row.a), i));
+        let mut args = ChunkSeq::new[u32]();
+        for j in 0..w(effect.n) {
+            args.push(u32_at(in hw.types.items, wrapping_add(w(effect.a), j)));
+        }
+        let cap = new_inst(inout hw, effect.label, effect.name, in args);
+        hw.caps.push(cap);
+    }
+}
+
+fn has_handler_or_try(in a: Ast, eid: u64) -> bool {
     let e = match ex(in a, eid) {
         Option::Some(e) => e,
         Option::None => return false,
     };
-    if e.kind == X_HANDLE {
+    if e.kind == X_HANDLE || e.kind == X_TRY {
         return true;
     }
     let mut kids = ChunkSeq::new[u64]();
     children(in a, e, inout kids);
     for i in 0..kids.len() {
-        if has_handler(in a, u64_at(in kids, i)) {
+        if has_handler_or_try(in a, u64_at(in kids, i)) {
             return true;
         }
     }
     false
 }
 
-// Writes `Hd.outgoing` for every handler of `a`.
+// Writes handler rows and marks the Result tries that return to their owner.
 pub fn infer_handler_rows(
     inout a: Ast,
     sink names: Names,
@@ -934,6 +987,8 @@ pub fn infer_handler_rows(
         frames: ChunkSeq::new[Frame](),
         depth: 0,
         rows: ChunkSeq::new[HdRow](),
+        early_tries: ChunkSeq::new[EarlyTry](),
+        enclosing_result: NONE32,
         fail: fail,
         runtime_error: runtime_error,
         arith_overflow: arith_overflow,
@@ -947,7 +1002,7 @@ pub fn infer_handler_rows(
             Option::Some(f) => f,
             Option::None => continue,
         };
-        if !f.has_body || f.body == NONE64 || !has_handler(in a, f.body) {
+        if !f.has_body || f.body == NONE64 || !has_handler_or_try(in a, f.body) {
             continue;
         }
         hw.caps.clear();
@@ -956,6 +1011,7 @@ pub fn infer_handler_rows(
         hw.frames.clear();
         hw.args.clear();
         hw.depth = 0;
+        hw.enclosing_result = f.result;
         // The function's own capabilities (`$fncap:<name>:<i>`).
         key.clear();
         hw.names.write(f.name, inout key);
@@ -992,6 +1048,20 @@ pub fn infer_handler_rows(
             Option::None => {},
         }
     }
+    for i in 0..hw.early_tries.len() {
+        match hw.early_tries.try_get(i) {
+            Option::Some(site) => match a.exs.try_get(site.expr) {
+                Option::Some(e) => {
+                    let mut annotated = e;
+                    // X_TRY.b is 0 for effect propagation or a result type + 1.
+                    annotated.b = wrapping_add(w(site.result), 1);
+                    let _ = a.exs.try_set(site.expr, annotated);
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
     let Hw {
         names: names_out,
         types: types_out,
@@ -1002,6 +1072,8 @@ pub fn infer_handler_rows(
         frames: _frames,
         depth: _depth,
         rows: _rows,
+        early_tries: _early_tries,
+        enclosing_result: _enclosing_result,
         fail: _fail,
         runtime_error: _runtime_error,
         arith_overflow: _arith_overflow,

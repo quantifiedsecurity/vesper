@@ -1043,6 +1043,9 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     }
     if kind == X_TRY {
         let value = expr(inout l, ex.a);
+        if ex.b != 0 {
+            return lower_result_return(inout l, ex, value);
+        }
         let ops_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
         return emit(inout l, Op::Try, ops_start, ex.s0, ex.s1);
@@ -1175,6 +1178,80 @@ fn lower_if(
     jump(inout l, l.cur_block, join, else_value);
     l.cur_block = join;
     output
+}
+
+// A match on an early-return Result has a single continuation, the Ok arm.
+fn lower_result_return(inout l: L, ex: Ex, value: u32) -> u32 {
+    let ok = intern(inout l.ctx, "Result::Ok");
+    let err = intern(inout l.ctx, "Result::Err");
+    let field = intern(inout l.ctx, "0");
+    let ok_block = new_block(inout l);
+    let err_block = new_block(inout l);
+    let ops_start = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    put(inout l, 2, Tag::Raw);
+    try_pattern(inout l, ex, ok, field, NONE32);
+    put(inout l, ok_block, Tag::Block);
+    try_pattern(inout l, ex, err, field, NONE32);
+    put(inout l, err_block, Tag::Block);
+    set_term(inout l, l.cur_block, Term::Match, ops_start);
+
+    l.cur_block = err_block;
+    let result = n32(wrapping_sub(ex.b, 1));
+    let err_ty = l.ctx.types.arg(result, 1);
+    let payload = bind_try_payload(inout l, ex, value, err, field, err_ty);
+    let data_at = l.operands.len();
+    put(inout l, w(err), Tag::Name);
+    put(inout l, 1, Tag::Raw);
+    put(inout l, w(field), Tag::Name);
+    put(inout l, w(payload), Tag::Value);
+    let wrapped = emit_at(inout l, Op::Data, data_at, ex.s0, ex.s1, result);
+    let exit_at = l.operands.len();
+    put(inout l, w(wrapped), Tag::Value);
+    put(inout l, w(l.owner), Tag::Name);
+    let never = l.ctx.types.named0(l.ctx.world.k.never);
+    let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, never);
+    set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
+
+    l.cur_block = ok_block;
+    let ok_ty = type_at(inout l, ex.s0, ex.s1);
+    bind_try_payload(inout l, ex, value, ok, field, ok_ty)
+}
+
+fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
+    put(inout l, widen_u64(Pat::Constructor), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    put(inout l, w(constructor), Tag::Name);
+    // Positional constructor with one payload.
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 1, Tag::Raw);
+    put(inout l, w(field), Tag::Name);
+    let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
+    put(inout l, widen_u64(kind), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    if bind != NONE32 {
+        put(inout l, w(bind), Tag::Name);
+    }
+}
+
+fn bind_try_payload(
+    inout l: L,
+    ex: Ex,
+    scrutinee: u32,
+    constructor: u32,
+    field: u32,
+    ty: u32
+) -> u32 {
+    let id = fresh(inout l);
+    let local = slot_name(inout l, "$slot", id, NONE32, "");
+    set_local(inout l, local, ty);
+    let bind_at = l.operands.len();
+    put(inout l, w(scrutinee), Tag::Value);
+    try_pattern(inout l, ex, constructor, field, local);
+    let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
+    read(inout l, local, 0, TyPass::Sink, 0, 0, ex.s0, ex.s1)
 }
 
 fn lower_match(inout l: L, ex: Ex) -> u32 {

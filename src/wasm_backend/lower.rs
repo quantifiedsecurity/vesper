@@ -2693,6 +2693,14 @@ impl<'l, 'a> Emit<'l, 'a> {
         Ok(copy)
     }
 
+    fn emit_return(&mut self, value: ValueId) -> Result<(), WasmError> {
+        let local = self.value(value)?;
+        self.rewind_before_return()?;
+        self.get(local);
+        self.push(I::Return);
+        Ok(())
+    }
+
     fn body(&mut self) -> Result<(), WasmError> {
         let f = self.f;
         if f.blocks.len() > MAX_BLOCKS {
@@ -2701,11 +2709,9 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.name
             )));
         }
-        if f.blocks
-            .iter()
-            .flat_map(|b| &b.instructions)
-            .any(|i| matches!(i.op, crate::ir::Op::Loop | crate::ir::Op::Exit { .. }))
-        {
+        if f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            matches!(&i.op, Op::Loop) || matches!(&i.op, Op::Exit { owner, .. } if owner != &f.name)
+        }) {
             return Err(self.err(Unsupported::Operation, crate::loops::WASM_REFUSAL));
         }
         let order = topological(f).ok_or_else(|| {
@@ -2770,12 +2776,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 Ok((p - pos - 1) as u32)
             };
             match &block.terminator {
-                Terminator::Return(v) => {
-                    let x = self.value(*v)?;
-                    self.rewind_before_return()?;
-                    self.get(x);
-                    self.push(I::Return);
-                }
+                Terminator::Return(v) => self.emit_return(*v)?,
                 Terminator::Jump { block: t, args } => {
                     for (a, p) in args.iter().zip(&f.blocks[*t].params) {
                         let x = self.value(*a)?;
@@ -3219,6 +3220,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let d = self.dest(inst.dest);
                 self.code.extend([I::I64Const(0), I::LocalSet(d)]);
             }
+            Op::Exit { value, .. } => self.emit_return(*value)?,
             Op::Unary(op, v) => {
                 let x = self.value(*v)?;
                 let s = self.scalar_of(&self.vty(*v))?;
