@@ -4,7 +4,9 @@
 
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
-use @vesper/preludes::{option_source, strings_source, telemetrable_source, trace_source};
+use @vesper/preludes::{
+    atomics_source, option_source, strings_source, telemetrable_source, trace_source
+};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_traits_wanted};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
@@ -2077,6 +2079,85 @@ fn append_string_prelude(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
     }
 }
 
+// The atomic prelude (@vesper/preludes `atomics_source`, the Rust
+// checker's src/atomics.rs `PRELUDE`, #2913): the `Atomic[T]` cell, its
+// orders and its operations, when a module names `Atomic` or
+// `MemoryOrder` and no module declares either (`needs_prelude`).
+fn append_atomics_prelude(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
+    let mut mentioned = false;
+    for mi in 0..mods.len() {
+        match mods.try_get(mi) {
+            Option::Some(m) => {
+                let (mentions, declares) = scan_atomic_names(in m.text.as_slice());
+                if declares {
+                    return;
+                }
+                mentioned = mentioned || mentions;
+            },
+            Option::None => {},
+        }
+    }
+    if mentioned {
+        out.extend(in atomics_source().as_bytes());
+    }
+}
+
+// Whether the code of `src` (not its comments or string literals) names
+// `Atomic` or `MemoryOrder`, and whether it declares one (`struct Atomic`,
+// `enum MemoryOrder`).
+fn scan_atomic_names(in src: Slice[u8]) -> (bool, bool) {
+    let n = src.len();
+    let mut pos: u64 = 0;
+    let mut mentions = false;
+    let mut after_decl = false;
+    loop {
+        if pos >= n {
+            break;
+        }
+        let (next_p, skipped) = next_code_byte(in src, pos);
+        if skipped != 0 {
+            // A comment is space; a string literal ends a declaration head.
+            if byte_at(in src, pos) == QUOTE_BYTE {
+                after_decl = false;
+            }
+            pos = next_p;
+            continue;
+        }
+        let b = byte_at(in src, pos);
+        if b == SLASH_BYTE
+            && wrapping_add(pos, 1) < n
+            && byte_at(in src, wrapping_add(pos, 1)) == STAR_BYTE
+        {
+            pos = block_comment_end(in src, pos);
+            continue;
+        }
+        if is_ident_byte(b) {
+            let start = pos;
+            loop {
+                if pos >= n || !is_ident_byte(byte_at(in src, pos)) {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            let tok = src[start..pos];
+            let atomic_name = eq_bytes(in tok, in "Atomic".as_bytes())
+                || eq_bytes(in tok, in "MemoryOrder".as_bytes());
+            if atomic_name && after_decl {
+                return (mentions, true);
+            }
+            mentions = mentions || atomic_name;
+            after_decl = eq_bytes(in tok, in "struct".as_bytes())
+                || eq_bytes(in tok, in "enum".as_bytes());
+            continue;
+        }
+        pos = wrapping_add(pos, 1);
+        if !is_space_byte(b) {
+            after_decl = false;
+        }
+    }
+    (mentions, false)
+}
+
 // The Beacon prelude names (src/trace_effects.rs `PRELUDE_NAMES`); the
 // last is `Telemetrable`, which also brings in its own prelude.
 const BEACON_NAME_COUNT: u64 = 5;
@@ -2088,6 +2169,9 @@ const TELEMETRABLE_SLOT: u64 = 4;
 const BEACON_NONE: u64 = 999;
 // The `"` that opens a string literal.
 const QUOTE_BYTE: u8 = 34;
+// The `/` and `*` that open a block comment.
+const SLASH_BYTE: u8 = 47;
+const STAR_BYTE: u8 = 42;
 
 fn beacon_slot(in tok: Slice[u8]) -> u64 {
     if eq_bytes(in tok, in "Trace".as_bytes()) {
@@ -2641,9 +2725,11 @@ pub fn load_package_graph_bytes_full(
     let mut sp_src = ChunkSeq::new[u8]();
     let with_builtins = traits && add_derived_conformances(inout files, inout mods, inout base_off);
     // The Rust checker's order (src/check.rs `World::collect`): the width
-    // intrinsics, the string prelude, then the option methods.
+    // intrinsics, the string prelude, the atomic prelude, then the option
+    // methods.
     append_extra_intrinsics(in mods, inout sp_src);
     append_string_prelude(in mods, inout sp_src);
+    append_atomics_prelude(in mods, inout sp_src);
     append_option_methods(in mods, inout sp_src);
     append_beacon_prelude(in mods, inout sp_src);
     if with_builtins {
