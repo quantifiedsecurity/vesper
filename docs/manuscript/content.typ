@@ -75,7 +75,7 @@ The overview introduces four design goals and maps them to the eight parts below
     [PL foundations, proposed LL(2) grammar, $lambda_(upright("Vesper"))$ 4-axis `ModeVec` lattice, `@0` ghost linearity, `in`/`inout`/`out`/`sink` field & slice projections, liquid refinements, one-shot lexical & pomonoid-graded effects, guarded clocks, quotients, *Pact* traits (`vesper-pact`), and *Forge* `sugar` enforestation and WASI macros (`vesper-forge`).],
     [*Part II: Compiler, Proofs & Governance*],
     [#link(<part-2>)[Chapters 8--12]],
-    [5-stage compiler & workspace (`vesper-syntax`, `vesper-hir`, `vesper-refine`, `vesper-mir-pcg`, `vesper-opt-egglog`, `vesper-codegen-clif`), *Lean 4 Proof Extractor* (`vesper-verify-lean`), *Verified Bootstrap & DDC* (`vesper-codegen-verified`), *Vesper Loom* (`vesper-loom-*`), and *SemVer Variance* (`vesper-semver`).],
+    [5-stage compiler & workspace (`vesper-syntax`, `vesper-hir`, `vesper-refine`, `vesper-mir-pcg`, `vesper-opt-egglog`, `vesper-codegen-clif`), *Lean 4 Proof Extractor* (`vesper-verify-lean`), *Verified Bootstrap & DDC* (`vesper-codegen-verified`), *Vesper Loom* packages & cross-platform `.ves` scripting (`vesper-loom-*`), and *SemVer Variance* (`vesper-semver`).],
     [*Part III: Core Runtime Substrates*],
     [#link(<part-3>)[Chapters 13--17]],
     [*Strata* regions, slabs & `tiled(N)` AoSoA (`vesper-alloc`), *Vector* portable & scalable SIMD (`vesper-simd`), *Pulse* fiber runtime & `SimPulse` (`vesper-pulse`), *Bridge* `wire struct`, `.vsys` & MPK FFI (`vesper-ffi`), and *Nexus* WasmFX & linear WIT plugins (`vesper-nexus`).],
@@ -550,6 +550,15 @@ With these rules every slot is chosen from at most two tokens after the head wor
 *Value enums.* `enum Name: T { A = e, B, C = e2, .. }`, where `T` is an integer type (or `bool`, or another scalar a constant may have), groups related constants under one name. Each member `Name::A` is the module constant of type `T` whose value is its initializer; a member without one is the previous member plus one, and the first is `0`. An initializer obeys the rules of constant initializers and may name the enum's earlier members (`All = Name::Read | Name::Write`); one built from integer literals and earlier members by negation and the binary operators `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<` and `>>` is computed by the parser into a literal, so every member written that way is free at run time and is a pattern. A value enum is not a type: `Name::A` has type `T`, so it combines with any `T` in arithmetic, bit operations and comparisons, and a `match` on a `T` scrutinee with member patterns is not exhaustive without `_`, because any `T` may arrive (from the wire, say). The enum's name is not bound as a type, so a signature spells `T` (`fn class(code: u8) -> u8`). An *untyped* value enum `enum Name: _ { .. }` writes `_` for `T`: every member must be computed to an integer literal, and each use `Name::A` is that literal, so it takes its type from where it is used, as a literal does (`Helper::Trace` is an `i32` argument in one module and a `u64` comparison in another); a member that is not a literal is rejected (`E1541`). A value enum takes no type parameters or mode. `pub enum` exports every member; `use self::insn::Class;` (or `use self::insn::Class as C;`) imports them as `Class::M` (`C::M`), `pub use` re-exports them, and a path `self::insn::Class::Alu` names one member without an import. Natively a member is the constant itself: the optimized native path folds the call of a literal constant into its literal (`ir_inline::fold_literal_constants`), so a value enum costs nothing over a literal. Payload-carrying enums are unchanged; a typed closed enum with a fixed representation (a distinct type with checked conversions from `T`) is future work.
 
 *Float kinds.* `f32` and `f64` are IEEE 754 binary32 and binary64 under the contract `vesper.float.ieee754/1`; there are no implicit conversions between them or with integers, and no fast-math rewriting. `+`, `-`, `*`, `/`, `sqrt` and `fma` are correctly rounded (round to nearest, ties to even), `%` is the truncated remainder of C `fmod` (exact), and every float operation is total: overflow, division by zero and invalid operations produce infinities and NaNs, never failures. A float literal is `f32` where its context expects `f32` and `f64` otherwise; an `f32` literal denotes the `f32` nearest to the literal's `f64` value. The generic intrinsics `sqrt`, `abs`, `floor`, `ceil`, `round` (ties away from zero), `trunc`, `min`, `max` (IEEE 754-2019 `minimum`/`maximum`: NaN propagates, `-0 < +0`) and `fma` take operands of one float kind. Conversions are explicit: `widen_f32`/`widen_f64` are accepted only when exact (`f32` to `f64`, integers of at most 16 bits to `f32`, at most 32 bits to `f64`); `nearest_f32`/`nearest_f64` round any integer or float to nearest, ties to even; `narrow_k(x)` of a float truncates toward zero and raises `Fail[ArithOverflow]` on a NaN or an out-of-range value; `saturating_k(x)` truncates, clamps to `k`'s range and maps NaN to zero; `to_bits_f32`/`to_bits_f64` and `from_bits_f32`/`from_bits_f64` reinterpret exactly. The bit pattern of a NaN result is unspecified, except in a program with an `eff [DetFloat]` function, where the result of every arithmetic operation, `sqrt`, `fma`, `min`, `max`, rounding and width conversion is the canonical quiet NaN (`0x7fc00000`, `0x7ff8000000000000`); negation, `abs`, `%` and bit reinterpretation preserve payloads. The transcendental functions `exp_f64`, `ln_f64`, `sin_f64`, `cos_f64` and their `f32` counterparts are ordinary Vesper source functions (ports of fdlibm, the `f32` versions evaluate in `f64` and round once) added to a module that uses them, so every backend computes the same bits on every target without calling libm. They are within 1 ulp of the exact result; `sin` and `cos` use a three-part Cody-Waite reduction that is accurate for `|x| < 2^20 * pi/2` and do not yet implement Payne-Hanek reduction for larger arguments. They carry `DetFloat` and `Realtime` implicitly so that such code may call them. Lean extraction models `f32` as `Float32` and `f64` as `Float` for the basic operations and comparisons, and refuses the intrinsics with a typed diagnostic.
+
+*Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
+
+```ebnf
+ScriptFile   ::= UTF8BOM? ShebangLine? InnerDocLine* UseDecl* Item* ;
+ShebangLine  ::= '#!' (![\r\n] ANY)* ('\r'? '\n' | EOF) ;
+```
+
+Stage 1 records the BOM and shebang as lossless `TokenKind::Bom` and `TokenKind::Shebang` trivia. Chroma classifies the shebang as `CommentTrivia`, and `vesper fmt` preserves the header bytes. The script loader reads the TOML fence before processing `use` declarations or items. It reports `E0115` for duplicate or malformed fences and misplaced inner doc comments. POSIX kernel launch requires `#!` at byte zero and an LF-terminated interpreter line. The Vesper reader also accepts a BOM and CRLF when invoked explicitly.
 
 === 2.3 Proposed Surface Revision
 <ch-2-surface-revision>
@@ -2389,7 +2398,7 @@ pub fn verify_sugar_pass_transparency(
 #chapter-deck[Compilation, Proof Extraction, Bootstrap, Package Policies, and Compatibility]
 
 #_part-summary("Part II Architectural Scope")[
-  Part II follows source code through compilation, verification, and distribution. #link(<ch-7>)[Chapter 8] presents the five-stage compiler architecture. #link(<ch-8>)[Chapter 9] explains extraction from `PlaceIr` to Lean 4 and the proof-admission checks. #link(<ch-9>)[Chapter 10] describes bootstrap, rewrite witnesses, and diverse double-compiling. #link(<ch-10>)[Chapter 11] covers *Vesper Loom* package policies and build confinement. #link(<ch-11>)[Chapter 12] distinguishes source-interface compatibility from binary compatibility. These mechanisms have separate trust boundaries; together they do not yet establish end-to-end compiler correctness.
+  Part II follows source code through compilation, verification, and distribution. #link(<ch-7>)[Chapter 8] presents the five-stage compiler architecture. #link(<ch-8>)[Chapter 9] explains extraction from `PlaceIr` to Lean 4 and the proof-admission checks. #link(<ch-9>)[Chapter 10] describes bootstrap, rewrite witnesses, and diverse double-compiling. #link(<ch-10>)[Chapter 11] covers *Vesper Loom* package policies, build confinement, and cross-platform single-file scripting. #link(<ch-11>)[Chapter 12] distinguishes source-interface compatibility from binary compatibility. These mechanisms have separate trust boundaries; together they do not yet establish end-to-end compiler correctness.
 ]
 
 #figure(
@@ -2400,7 +2409,7 @@ pub fn verify_sugar_pass_transparency(
     [#link(<ch-7>)[Chapter 8]], [Compiler Pipeline and Host Workspace], [`vesper-span`, `vesper-syntax`, `vesper-hir`, `vesper-refine`, `vesper-mir-pcg`, `vesper-opt-egglog`, `vesper-codegen-clif`],
     [#link(<ch-8>)[Chapter 9]], [Prophecy-Free Lean 4 Proof Extractor], [`PlaceIr` to `EffM` state lenses, `Types`/`Funs`/`Specs`/`Proofs.lean`, `.olean` zero-`sorryAx` gate (`vesper-verify-lean`)],
     [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`@vesper-lang/compiler`, `EgglogRewriteWitness`, `Stage 0`--`Stage 3` + CompCert DDC (`vesper-codegen-verified`)],
-    [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `capability_ceiling`, WASI `build.ves`, CDCL + Max-SMT, Lila quorum (`vesper-loom-*`)],
+    [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management and Scripting (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `//!` script headers, `capability_ceiling`, WASI `build.ves`, CDCL + Max-SMT (`vesper-loom-*`, `@vesper-std/{fs,env,process}`)],
     [#link(<ch-11>)[Chapter 12]], [Mathematical SemVer and Interface Subtyping], [`mif:blake3`, `[SV-Fn]`, `[SV-Refine-Pre/Post]`, `[SV-Grade]`, broken-caller witness synthesis (`vesper-semver`)],
   ),
   kind: table,
@@ -3141,7 +3150,7 @@ pub fn audit_ddc_bootstrap_quorum(
 
 == 11. Vesper Loom: Hermetic Package Governance and Supply-Chain Confinement
 <ch-10>
-#chapter-deck[Dependency Resolution, Capability Policies, Build Sandboxes, and Artifact Caches]
+#chapter-deck[Dependency Resolution, Capability Policies, Build Sandboxes, Artifact Caches, and Cross-Platform Scripting]
 
 *Vesper Loom* (`crates/vesper-loom-*`, exposed through the `vesper` CLI) brings dependency resolution, build execution, artifact distribution, and `.olean` proof caching into the compiler pipeline. Its proposed policies bound package capabilities, confine build scripts, and support reproducible artifacts. This chapter describes those policies and their enforcement boundaries; a package policy alone does not establish supply-chain security.
 
@@ -3249,6 +3258,8 @@ Every resolved node in `Loom.lock` records four cryptographic anchors: `source_b
 
 The current command list and flags are defined by `vesper --help` and the per-command help in `src/main.rs`. The CLI includes `forge`, `grammar`, `verify`, `fuzz`, `migrate`, `replay`, `ebpf`, `fmt`, `highlight`, `shot`, `lint`, `doc`, `test`, `bench`, `check`, `run`, `jit`, `build`, `emit`, `resolve`, `graph`, `sbom`, `audit`, `top`, `json`, `traceparent`, `simd`, `proof-audit`, `attest`, `cas`, `semver`, and `lsp`. Each command supports only the operations described by its own help. Registry publishing, package scaffolding, and the other lifecycle operations described elsewhere are proposals unless implemented; their appearance in an example does not make them available commands.
 
+*Direct script invocation.* `vesper SCRIPT.ves [ARGS...]` launches a script, as does an extensionless path with a shebang. Use `vesper run --aot SCRIPT.ves -- ARGS...` to select the native tier explicitly. The same entry accepts `--jit` and `--sandbox`. Arguments after `--` go to the script. Existing package invocations use `vesper run`, `vesper jit`, or `vesper build` with a `Loom.toml` directory.
+
 === 11.5 Confinement, WASI Sandbox, and `redb` Store (`crates/vesper-loom-*`)
 <ch-10-5>
 
@@ -3338,6 +3349,309 @@ pub fn run_hermetic_build_step(cfg: &HermeticBuildConfig<'_>) -> anyhow::Result<
     let (res,) = run_fn.call(&mut store, ())?;
     res.map_err(|msg| anyhow::anyhow!("hermetic build.ves failed: {msg}"))
 }
+```
+
+=== 11.6 Cross-Platform Script Entry, Host Launchers, and Embedded `loom` Headers
+<ch-10-6>
+
+Repository automation and operator tooling routinely fall back to `sh`, `bash`, PowerShell, Batch, or Python glue whose ambient authority, implicit word splitting, and platform-divergent quoting undermine the safety properties enforced inside compiled code (compare `.aspect/automation-policy.axl`, which restricts ad-hoc interpreter scripts inside this repository). Vesper's cross-platform scripting architecture turns single-file `.ves` programs into first-class Linux, macOS, and Windows automation artifacts governed by the same four-axis modal ownership (#link(<ch-3>)[Chapter 3]), lexical `capability_ceiling` lattices (#link(<ch-10-2>)[Section 11.2]), and content-addressed derivations (#link(<ch-10-5>)[Section 11.5]) as multi-module Loom packages—without shipping a dynamically typed interpreter or leaving build directories beside scripts.
+
+*Implementation status.* `src/script_commands.rs` launches single files through cached native AOT, in-process JIT, or the `vesper-script-sandbox` WASI host. `src/packages/script.rs` synthesizes an in-memory Loom root, resolves local dependencies, and derives typed argument parsing and command literals. Native scripts use the standard filesystem, environment, and process libraries, including the linear pipeline API.
+
+==== Host Entry Dispatch Across Linux, macOS, and Windows
+
+Operating systems differ in executable text launch, interpreter flags, console windows, and code signing. An LF-terminated `#!/usr/bin/env vesper` works with POSIX shebang launch. On Windows, pass the same `.ves` file to `vesper.exe`.
+
+#figure(
+  table(
+    columns: (17%, 27%, 28%, 28%),
+    align: (left, left, left, left),
+    table.header([*Mechanism*], [*Linux (ELF / POSIX)*], [*macOS (Darwin / Apple Silicon)*], [*Windows 10/11 (NT PE32+)*]),
+    [*Direct launch*],
+    [`chmod +x tool.ves` via kernel `fs/binfmt_script.c` (`BINPRM_BUF_SIZE = 256` bytes); optional `binfmt_misc` magic registration.],
+    [`chmod +x tool.ves` via XNU `imgact_shell` (512-byte `#!` buffer); `#!/usr/bin/env vesper` works without GNU `env -S`.],
+    [`vesper.exe tool.ves`. `register-vesper-scripts.ps1` adds the per-user `.ves` association.],
+    [*Shebang flags*],
+    [`#!/usr/bin/env -S vesper --sandbox` selects WASI where `env -S` is available. A `[script]` tier also works with the portable shebang.],
+    [`/usr/bin/env -S` supported on macOS 12+; `[script]` keys in `//!` remain preferred for strict POSIX portability.],
+    [`CreateProcessW` launches the interpreter executable. Vesper reads `[script]` defaults from the `//!` header.],
+    [*Subsystem & TTY*],
+    [Inherits parent `stdin`/`stdout`/`stderr` fds and controlling TTY; `SIGPIPE` reset to `SIG_DFL` on child spawn.],
+    [Same POSIX fd inheritance; cached `arm64` Mach-O binaries receive mandatory `-adhoc_codesign` (`LC_CODE_SIGNATURE`) before `execve`.],
+    [`vesper.exe` (`WINDOWS_CUI`) for console use. `vesperw.exe` (`WINDOWS_GUI`) starts an adjacent `vesper.exe` without a console window.],
+    [*`argv` & `env` ABI*],
+    [Raw byte vectors read from `__libc_stack_end` and `environ` (`packages/vesper-std/env`, `OS = 1`).],
+    [`_NSGetArgc`, `_NSGetArgv`, `_NSGetEnviron`, `_NSGetExecutablePath` via `libSystem` (`OS = 2`).],
+    [`GetCommandLineW`, `GetEnvironmentStringsW`, `GetModuleFileNameW` decoded to WTF-8 (`OS = 3`, `kernel32`).],
+    [*Signal / abort*],
+    [AOT and sandbox launch preserve the PID and controlling terminal. Checked pipelines forward `SIGINT` and `SIGTERM` to active stage groups.],
+    [Same `execve` and pipeline signal behavior.],
+    [`Ctrl+C` and `Ctrl+Break` terminate the launcher's private Job Object. Child processes join the job on creation.],
+  ),
+  kind: table,
+)
+
+Two platform hazards motivate explicit design invariants:
+
++ *Shebang single-argument splitting.* On Linux, `execve(2)` passes the text after the interpreter path as one argument. `#!/usr/bin/env vesper` lets the launcher receive the script path and the script's own arguments directly. Set `tier = "sandbox"` in the `[script]` table inside the `//!` header to select the sandbox from a portable shebang. With `env -S`, a single tier flag can precede the script path. The arguments following the path go to the script verbatim. In agent mode, a native override uses an explicit `run --aot` or `jit` command.
++ *Native launchers and Apple Silicon code signing.* `vesper.exe` launches the program without a `.cmd` trampoline. The native macOS ARM64 linker requests an ad hoc signature before the cache publishes the executable (#link(<ch-10-7>)[Section 11.7]).
+
+==== Embedded `loom` Frontmatter and Ephemeral Package Synthesis
+
+A standalone `.ves` script becomes a hermetic compilation unit by embedding a declarative `Loom.toml` subset inside a leading `//!` inner-doc fence:
+
+````vesper
+#!/usr/bin/env vesper
+//! Synchronizes generated wire schemas and verifies clean git state.
+//! ```loom
+//! edition = "2026"
+//! capability_ceiling = [
+//!     "Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdEnv]", "Ffi[StdProcess]",
+//! ]
+//! forbid_unsafe_ffi = false
+//!
+//! [dependencies."@vesper-std/env"]
+//! version = "^0.1.0"
+//! effects = ["Fail", "Alloc", "Ffi[StdEnv]"]
+//!
+//! [dependencies."@vesper-std/fs"]
+//! version = "^0.1.0"
+//! effects = ["Fail", "Alloc", "Ffi[StdFs]"]
+//!
+//! [dependencies."@vesper-std/process"]
+//! version = "^0.1.0"
+//! effects = ["Fail", "Alloc", "Ffi[StdProcess]"]
+//!
+//! [script]
+//! tier = "aot"          # "aot" | "jit" | "sandbox"
+//! lock = "inline"       # or companion "sync-schemas.ves.lock"
+//! ```
+````
+
+The frontmatter parser uses Loom's manifest types and validation to synthesize an in-memory `@script/root` package. The loader applies the following capability rules.
+
++ *Default standard packages.* Without a fence, `use` can import `@vesper-std/env`, `@vesper-std/fs`, or `@vesper-std/process`. The default native ceiling permits `Fail`, `Alloc`, and those three Bridge libraries. Sandbox mode excludes `StdProcess`. Other dependencies need an explicit declaration and a local `path`. Set `VESPER_STD_PATH` if the installation keeps the standard packages outside the compiler's source checkout or share directory.
++ *Lock pinning.* `vesper resolve --embed SCRIPT.ves` records the `source_blake3` and `interface_mif` digests for the resolved dependency variants in the inline `[lock]` table. The runner also reads an adjacent `.ves.lock`. `--locked` requires the entries to cover the complete resolved closure. Resolve for the target variant when dependency sources or interfaces differ by platform.
++ *Intersection with CLI Confinement Flags:* If an operator or agent invokes `vesper run --sandbox --capability-ceiling="Fail,Alloc,Ffi[StdFs]" untrusted.ves`, the effective ceiling is the lattice meet $cal(C)_"script" inter.sq cal(C)_"cli"$; any script header or dependency requesting authority outside $cal(C)_"cli"$ is rejected statically before codegen:
+
+#_infer(
+  "[Script-Ceiling]",
+  $upright("header")(S) = (cal(C)_S, overline(D_i)) quad cal(C)_S subset.eq.sq cal(C)_"cli" \ forall i, quad upright("verify_edge")(cal(C)_S, D_i) = upright("Ok") quad emptyset ; emptyset tack.r e_"main" : tau ! epsilon quad epsilon subset.eq.sq cal(C)_S$,
+  $cal(C)_"cli" tack.r S : upright("ConfinedScript")(tau, epsilon)$,
+)
+
+=== 11.7 Content-Addressed Script Caching and Execution Tiers
+<ch-10-7>
+
+Compiled systems languages historically struggle as scripting replacements because cold linking adds hundred-millisecond latency and leaves target directories scattered across operator trees, whereas pure interpreters sacrifice static verification and native SIMD/FFI throughput. Vesper resolves this tension by routing script execution through `crates/vesper-loom-cas` across three explicit execution tiers.
+
+==== Shebang-Agnostic `BLAKE3` Derivation Keys and Zero-Pollution Materialization
+
+When `vesper` launches a script in AOT or WASI mode, it computes a domain-separated `DerivationInputs` record (`vesper-loom-cas`, `Domain::Artifact`). Compiled artifacts live outside the source directory.
+
+$ k_"script" = upright("BLAKE3")_(upright("vesper.script.v1"))(upright("norm")(S) parallel upright("triple") parallel upright("compiler-id") parallel upright("tier") parallel cal(C)_"eff" parallel limits(parallel)_i upright("digest")(D_i)) $
+
+The cache normalizer strips the initial BOM and shebang and converts CRLF to LF in trivia. Literal bytes participate in the digest. Compilation uses the original source coordinates for diagnostics.
+
++ Moving a script or changing its interpreter path reuses the cached artifact when the resolved dependency inputs and execution tier match.
++ The executable cache keys the artifact on dependency implementation digests. AOT also caches the caller object separately for leaf packages with ordinary by-value Boolean or narrow integer parameters and scalar or unit results. The caller compiles against checked declarations and its cache key uses the separately compiled packages' `mif:blake3` fingerprints (#link(<ch-10-2>)[Section 11.2]). A body-only edit reuses the caller object and relinks the current dependency code. An interface change invalidates the caller object. Dependencies with other interfaces remain part of the caller's implementation inputs.
++ Cached executables live under OS-standard per-user cache roots (`$XDG_CACHE_HOME/vesper/scripts` on Linux, `~/Library/Caches/org.vesper-lang/scripts` on macOS, `%LOCALAPPDATA%\Vesper\Cache\scripts` on Windows), written to staging files, fsynced, ad-hoc signed on `aarch64-apple-darwin`, atomically renamed into place, and verified on read via `vesper-loom-cas`'s mandatory `BLAKE3` rehash-on-read gate (quarantining corrupted blobs automatically).
+
+==== Three Execution Tiers: Cached AOT, In-Process JIT, and WASI Sandbox
+
+#figure(
+  table(
+    columns: (18%, 22%, 28%, 32%),
+    align: (left, left, left, left),
+    table.header([*Execution Tier*], [*Backend & Dispatch*], [*Cold / Warm Profile*], [*Authority & Isolation Boundary*]),
+    [*Tier A: Cached AOT* (`--aot`, default)],
+    [`vesper-codegen-clif` -> native ELF / signed Mach-O / PE32+ in `vesper-loom-cas`.],
+    [Cold compile + link cached once; warm run dispatches straight from CAS (`< 5 ms` target).],
+    [Static `capability_ceiling` + `.vsys` symbol allowlist; Unix `execve(2)` replaces launcher process in place (preserving PID and signals).],
+    [*Tier B: Direct JIT* (`--jit`, implemented)],
+    [`cranelift-jit` in-process (`src/vsys_commands.rs`); binds `.vsys` via `dlsym` / `LoadLibraryW`.],
+    [Zero object-file emission or system linker invocation; ideal for rapid edit-run loops.],
+    [Static `capability_ceiling`. Shares the address space of the `vesper` process.],
+    [*Tier C: WASI Sandbox* (`--sandbox`)],
+    [`packages/vesper-wasm-backend` -> `wasm32-wasip2` inside Wasmtime (`vesper-loom-sandbox`).],
+    [Cached `.wasm` component in CAS; deterministic fuel metering (`--fuel`).],
+    [Wasmtime isolation with directory preopens and named environment variables. Process creation and sockets are unavailable.],
+  ),
+  kind: table,
+)
+
+Tier C launches the component with `vesper-script-sandbox` from `vesper-loom-sandbox`. The shipped compiler first tries the Rust WASI backend. If it reports an unsupported construct, the runner tries the linked Vesper WASI backend, which lowers `StdEnv` and `StdFs` to `wasi:cli/environment` and `wasi:filesystem/types`. A standalone build of the Rust compiler supports the subset that backend can lower. `VESPER_AGENT_MODE=1` selects `--sandbox` unless the operator explicitly selects `--aot` or `--jit`.
+
+=== 11.8 Portable OS Abstractions: Paths, Text Encoding, Filesystems, and Linear Processes
+<ch-10-8>
+
+Cross-platform scripts routinely fail in production on four OS seam lines: non-UTF-8 or unpaired-surrogate paths, `MAX_PATH` and file-sharing locks on Windows, non-atomic file updates across crashes, and leaked grandchild processes or pipe deadlocks. Vesper's standard scripting libraries (`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`) address each seam in pure Vesper over minimal platform `.vsys` declarations (`env-@OS@.vsys`, `fs-@OS@-@ARCH@.vsys`, `process-@OS@.vsys`).
+
+==== WTF-8 `OsStr` Representation and Extended-Length Path Normalization
+
+POSIX kernels treat filenames, `argv` elements, and environment variables as arbitrary non-NUL byte slices, whereas Windows NT represents them as 16-bit `wchar_t` slices that may contain unpaired UTF-16 surrogates (`0xD800`..`0xDFFF`). Forcing UTF-8 validation at startup breaks scripts running in directories with legacy locales or raw binary arguments, while UTF-16 everywhere penalizes Linux/macOS string processing.
+
+The Windows `arg_bytes` and `var_bytes` APIs in `@vesper-std/env` encode UTF-16 with WTF-8 to preserve unpaired surrogates. The `arg` and `var` text accessors validate UTF-8 before producing a `String`.
+
++ *OS string ownership and borrowing.* `@vesper-std/script` provides owned `OsStr` values from raw bytes or UTF-8 text. `OsStr::to_utf8` returns a validated `String` or `Utf8Error`. `OsStr::with_bytes` lends the original buffer to a callback. An `in OsStrView` parameter borrows a byte slice and implicitly accepts a `Str` or `String` argument. Native code uses the existing byte-slice view, which takes constant time and allocates no byte buffer. A view cannot be stored or returned.
++ *Extended-length Windows paths.* For long drive-absolute and UNC paths, `@vesper-std/fs` normalizes separators and `.` and `..` components within the drive or share root, then adds the extended-length `\\?\` or `\\?\UNC\` prefix. Explicit verbatim and device paths retain their spelling. Relative paths keep the native Windows resolution rules.
++ *Deterministic Directory Walks:* `fs::walk::walk` and `fs::walk::list_dir` (`packages/vesper-std/fs/src/walk.ves`) normalize relative entry paths to forward-slash `/` separators and sort entries lexicographically by raw byte order before yielding `Entries`, guaranteeing identical traversal order across Linux `ext4`/`XFS` (hash-indexed `getdents64`), macOS `APFS`, and Windows `NTFS`.
+
+==== Crash-Safe Atomic File Replacement and POSIX Delete Semantics on Windows
+
+`@vesper-std/fs` provides `replace` for string paths and `replace_path` for byte paths. Both report I/O errors through `Fail[IoError]`. The implementation writes a sibling staging file, flushes it, and replaces the destination. On Windows it uses `MoveFileExW`. Readers that open files with `FILE_SHARE_DELETE` can coexist with replacement.
+
+==== Linear Process Handles (`ProcChild`), Process Trees, and Non-Blocking Pipe Drain
+
+Both host implementations of `@vesper-std/process` declare `ProcCommand` and `ProcChild` as linear types. They provide `wait(inout child)` and consume the handle through `release(sink child)`.
+
++ *Process ownership.* The checker rejects dropping a linear `ProcChild`. Wait operations borrow the live handle and report an `IoError` through `Result`, so the caller retains the handle for cleanup. `release` consumes the handle and cleans up an unwaited child.
++ *Symmetric Process-Tree Confinement (`process_group` + `kill_tree`):* Killing only a direct child PID leaves grandchildren (such as compiler workers spawned by `make` or `cargo`) running as orphaned background daemons holding CI pipes open. `@vesper-std/process` unifies tree termination across kernels:
+
+#figure(
+  table(
+    columns: (21%, 26%, 26%, 27%),
+    align: (left, left, left, left),
+    table.header([*Process Aspect*], [*Linux (`process-linux.vsys`)*], [*macOS (`process-macos.vsys`)*], [*Windows (`process-windows.vsys`)*]),
+    [*Spawn syscall*],
+    [`posix_spawnp` + `pipe2(..., O_CLOEXEC)` (`POSIX_SPAWN_SETSIGDEF` + `SETSIGMASK`).],
+    [`posix_spawnp` + `pipe` + `fcntl(FD_CLOEXEC)` (`POSIX_SPAWN_SETSIGDEF` + `SETSIGMASK`).],
+    [`CreateProcessW` (`CREATE_UNICODE_ENVIRONMENT`) with non-inheritable parent pipe `HANDLE`s.],
+    [*Tree isolation*],
+    [`POSIX_SPAWN_SETPGROUP` (`pgid = 0`) places child at root of dedicated process group.],
+    [`POSIX_SPAWN_SETPGROUP` (`pgid = 0`) isolates child process group atomically at spawn.],
+    [`CREATE_SUSPENDED` -> `CreateJobObjectW` (`KILL_ON_JOB_CLOSE`) -> `AssignProcessToJobObject` -> `ResumeThread`.],
+    [*`kill_tree` & timeout*],
+    [`kill(-pid, SIGKILL)` + `waitpid(WNOHANG)` against `clock_gettime(CLOCK_MONOTONIC = 1)`.],
+    [`kill(-pid, SIGKILL)` + `waitpid(WNOHANG)` against `clock_gettime(CLOCK_MONOTONIC = 6)`.],
+    [`TerminateJobObject(job, 1)` + `WaitForSingleObject` against `GetTickCount64` (`u64` ms).],
+    [*Deadlock-free I/O*],
+    [Concurrent `O_NONBLOCK` / `poll(2)` drain of `stdout` and `stderr` pipes before final reap.],
+    [Same interleaved non-blocking drain across both capture pipes.],
+    [`PeekNamedPipe` + chunked `ReadFile` polling loop draining `stdout`/`stderr` concurrently.],
+  ),
+  kind: table,
+)
+
+Notice the `CREATE_SUSPENDED` sequence on Windows (`packages/vesper-std/process/src-windows/lib.ves`): assigning the child to a Job Object *before* `ResumeThread` closes the classic race window in which a fast child spawns a grandchild outside the job before the parent's `AssignProcessToJobObject` call executes.
+
+=== 11.9 Injection-Free Command Sugar, `@cli` Argument Typing, and Formal Safety
+<ch-10-9>
+
+Shell command injection (`CWE-78`) can arise when user or file inputs become part of a command string interpreted by a shell. Vesper scripts construct a `ProcCommand` with `cmd"..."` and `@vesper-std/script`. The command builder keeps the executable and arguments separate.
+
+==== Compile-Time Tokenized `cmd"..."` Literals, `BatBadBut` Defense, and Kernel Pipelines
+
+`cmd"..."` uses the `TaggedDelimExpr` slot (`TagIdent` adjacent to `"..."`, #link(<ch-2-2>)[Section 2.2]). The scripting frontend splits static words at unquoted ASCII whitespace. Single and double quotes group static text. `{{` and `}}` write literal braces. Each runtime interpolation stays in its argument slot.
+
++ *Atomic argument splicing.* In `cmd"git log -n {limit} --grep={query} -- *{paths}"`, `git`, `log`, and `-n` are fixed entries. `{limit}` becomes one argument. `--grep={query}` keeps the prefix and value in a single argument even if the value contains whitespace, quotes, or metacharacters. A standalone `*{paths}` adds an argument for each element of a slice. `IntoOsStr` converts strings, OS bytes, 64-bit integers, and booleans. Interpolations are evaluated in order before the frontend constructs the linear command.
++ *Typing and Ownership Rule (`[T-Cmd-NoSplit]`):* A `cmd"..."` literal constructs a `linear` `ProcCommand` directly without invoking a shell binary:
+
+#_infer(
+  "[T-Cmd-NoSplit]",
+  $Gamma = Gamma_0 convolve.o Gamma_1 convolve.o dots.c convolve.o Gamma_k quad Gamma_0 tack.r p_0 : upright("IntoOsStr") ! epsilon_0 \ forall j in 1..k, quad Gamma_j tack.r e_j : upright("CmdArg") ! epsilon_j$,
+  $Gamma tack.r upright("cmd\"")p_0 space dots.c space {e_j}upright("\"") :_((1, bold(m)_"lin")) upright("ProcCommand") ! (epsilon_0 union.sq limits(union.sq)_j epsilon_j union.sq {upright("Alloc")})$,
+)
+
++ *Windows argument encoding and batch execution.* Windows passes a UTF-16 command line to the launched process. `append_win_arg` quotes empty and whitespace-containing arguments, encodes $n$ backslashes as $2n+1$ before an embedded quote, and doubles trailing backslashes before the closing quote. `spawn` reports `unsafe_batch_target()` for `.bat` and `.cmd` application paths. The explicit `win_cmd_batch(command)` API accepts a drive-absolute batch path. It pins the interpreter to the system directory, disables AutoRun and delayed expansion, quotes each argument separately, and rejects percent signs, literal quotes, and controls other than tabs before launch.
++ *Streaming pipelines.* Joining two `ProcCommand` values with `|` consumes both and produces a linear `Pipeline`. A further `|` consumes that pipeline and appends the next command. This includes values created by command literals and values configured before composition. The pipeline connects each stage's standard output to the next stage's standard input through a kernel pipe. Windows passes an explicit list of inherited stream handles for each child. `run_checked(pipeline)` returns the final stage's status and its captured streams. `run_checked_timeout(pipeline, Option::Some(ms))` uses a shared deadline. Launch errors, nonzero exits, and timeouts terminate and reap the remaining children. Stage failures report a zero-based index in script order.
++ *Interrupting a checked pipeline.* On Linux and macOS the script thread defers `SIGINT` and `SIGTERM` while launching and waiting for the stages. It forwards the pending signal to active stage process groups, terminates and reaps the remaining children, and restores the inherited signal mask so the pending signal follows the caller's disposition. If the caller handles the signal and resumes, the checked pipeline returns `PipelineInterrupted(signal)`.
+
+==== Declarative `@cli` Argument Derivation and Cross-Platform Script Example
+
+In a single-file script, `@cli` on a non-generic configuration struct derives a zero-argument entry point. It parses the script's native `argv`, constructs the configuration, and calls the declared `main` with that value. The declared `main` takes one `in` or `sink` configuration parameter and returns an integer or `Unit`.
+
+Fields named in `snake_case` produce `--kebab-case` options. A field gets a short option from its first letter if no other field shares the initial and the letter is available. Value options accept `--long=value`, `--long value`, `-s=value`, and `-s value`. A `bool` field is a switch that defaults to `false`. Remaining value fields accept positional arguments in declaration order. The first `--` ends option parsing.
+
+`String` fields require valid UTF-8. `OsStr` fields preserve native argument bytes, including WTF-8 on Windows. Machine integers use decimal conversions with overflow checks. An integer field may add `is MIN..=MAX` for inclusive bounds checked before `main` runs. Value fields are required unless declared as `Option[T]`. Unknown options, repeated fields, and invalid or missing values produce a usage error on stderr and exit status 2. `-h` and `--help` print the configuration and field `///` documentation on stdout and exit without calling `main`. An explicit capability ceiling must grant `Fail`, `Alloc`, `Ffi[StdEnv]`, and `Ffi[StdFs]` to the generated argument parser.
+
+The following build-stamp script combines argument derivation, a structured command literal, and atomic file replacement.
+
+````vesper
+#!/usr/bin/env vesper
+//! Writes the current Git revision to a build-stamp file.
+//! ```loom
+//! edition = "2026"
+//! capability_ceiling = [
+//!     "Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdEnv]", "Ffi[StdProcess]",
+//! ]
+//! [dependencies."@vesper-std/fs"]
+//! version = "^0.1.0"
+//! effects = ["Fail", "Alloc", "Ffi[StdFs]"]
+//! [dependencies."@vesper-std/process"]
+//! version = "^0.1.0"
+//! effects = ["Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdProcess]"]
+//! ```
+
+use @vesper-std/fs::{IoError, replace_path};
+use @vesper-std/process::{output, success};
+use @vesper-std/script::OsStr;
+
+/// Write the current Git revision to a build-stamp file.
+@cli
+struct StampArgs {
+    /// Destination file to replace atomically.
+    out_path: OsStr,
+}
+
+fn main(sink args: StampArgs) -> i64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let StampArgs { out_path } = args;
+    let path = out_path.into_bytes();
+    handle Fail[IoError] in {
+        let revision = output(cmd"git rev-parse --verify HEAD");
+        if success(revision.status) {
+            replace_path(in path.as_slice(), in revision.stdout.as_slice());
+            0
+        } else {
+            1
+        }
+    } with {
+        return status => status,
+        raise(error, resume) => 1,
+    }
+}
+````
+
+==== Mechanized Safety Sketch: Windows Quoting Bijection and Child Conservation
+
+The Lean 4 model sketch below states the two core invariants separating Vesper's cross-platform process layer from string-interpolated shells: (1) `encodeWinArg` (`append_win_arg`) is a right-inverse of Win32 `parseCmdline` (`CommandLineToArgvW`) for every non-empty argument vector free of interior NUL code units, preventing argument splitting or flag injection across `CreateProcessW`; and (2) well-typed closed scripts conserve linear `ChildId` tokens, leaving zero unwaited child processes upon normal completion:
+
+```lean
+-- illustrative/ScriptSafety.lean
+namespace Vesper.ScriptSafety
+
+/-- Model of Win32 CommandLineToArgvW quoting (`append_win_arg` / `parse_cmdline`). -/
+def ValidWinArg (s : List Char) : Prop := '\x00' ∉ s
+
+axiom encodeWinCmdline : List (List Char) → List Char
+axiom parseWinCmdline  : List Char → List (List Char)
+
+/-- Illustrative round-trip invariant: every argument vector with non-empty `argv[0]`
+    and NUL-free elements decodes under `CommandLineToArgvW` to the exact input list,
+    regardless of embedded spaces, tabs, backslashes, or double quotes. -/
+theorem win_quote_parse_roundtrip
+    (prog : List Char) (args : List (List Char))
+    (h_prog : prog ≠ [] ∧ ValidWinArg prog)
+    (h_args : ∀ a ∈ args, ValidWinArg a) :
+    parseWinCmdline (encodeWinCmdline (prog :: args)) = prog :: args := by
+  sorry -- exposition sketch; mirrors unit properties in tests/std_process.rs
+
+/-- Linear process-table conservation: a closed script starting with an empty live
+    child set cannot complete while any spawned `ChildId` remains unwaited. -/
+inductive ProcStep : Finset Nat → Finset Nat → Prop
+  | spawn {live : Finset Nat} {pid : Nat} (h : pid ∉ live) :
+      ProcStep live (insert pid live)
+  | reap  {live : Finset Nat} {pid : Nat} (h : pid ∈ live) :
+      ProcStep live (live.erase pid)
+
+theorem linear_child_conservation
+    (live_final : Finset Nat)
+    (h_linear_discharge : live_final = ∅) :
+    ∀ pid, pid ∉ live_final := by
+  intro pid
+  simp [h_linear_discharge]
+
+end Vesper.ScriptSafety
 ```
 
 == 12. Mathematical SemVer Variance and Interface Subtyping

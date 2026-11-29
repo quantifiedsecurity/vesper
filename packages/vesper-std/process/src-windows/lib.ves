@@ -41,7 +41,26 @@ pub fn null() -> u32 {
     2
 }
 
-pub struct ProcCommand {
+pub fn unsafe_batch_target() -> u32 {
+    16
+}
+
+const BATCH_INTERPRETER: Str = "cmd.exe";
+const BATCH_ARGUMENTS: Str = " /d /s /v:off /c \"";
+const BATCH_COMMAND_LINE_LIMIT: u64 = 8191;
+const COMMAND_QUOTE: u8 = 34;
+const COMMAND_SPACE: u8 = 32;
+const COMMAND_TAB: u8 = 9;
+const COMMAND_PERCENT: u16 = 37;
+const WINDOWS_SYSTEM_DIRECTORY: u8 = 1;
+const DRIVE_SEPARATOR_OFFSET: u64 = 2;
+
+copy enum LaunchKind {
+    NativeProgram,
+    ExplicitBatch,
+}
+
+pub linear struct ProcCommand {
     program: ChunkSeq[u8],
     arg_bytes: ChunkSeq[u8],
     arg_ends: ChunkSeq[u64],
@@ -62,10 +81,9 @@ pub struct ProcCommand {
     limit: u64,
 }
 
-// A spawned child. `job` is its job object (0 without `process_group`, or
-// when Windows refused one); `cut` is set once a captured stream went past
-// `limit` bytes.
-pub struct ProcChild {
+// A spawned child. `job` is its job object (0 without `process_group`).
+// `cut` is set once a captured stream went past `limit` bytes.
+pub linear struct ProcChild {
     h_process: u64,
     stdout_h: u64,
     stderr_h: u64,
@@ -107,7 +125,20 @@ fn contains_byte(in s: Slice[u8], target: u8) -> bool {
     false
 }
 
+fn utf8_continuation(byte: u32) -> bool {
+    let continuation_mask: u32 = 0xc0;
+    let continuation_prefix: u32 = 0x80;
+    (byte & continuation_mask) == continuation_prefix
+}
+
+// Decode WTF-8 so unpaired surrogates round-trip. Reject malformed or
+// non-shortest spellings before they can change an application path.
 fn utf8_to_utf16(in bytes: Slice[u8], inout out: ChunkSeq[u16]) -> bool {
+    let first_two_byte_lead: u32 = 0xc2;
+    let first_three_byte_value: u32 = 0x800;
+    let first_four_byte_value: u32 = 0x10000;
+    let last_four_byte_lead: u32 = 0xf4;
+    let last_unicode_value: u32 = 0x10ffff;
     let n = bytes.len();
     let mut i: u64 = 0;
     loop {
@@ -121,24 +152,30 @@ fn utf8_to_utf16(in bytes: Slice[u8], inout out: ChunkSeq[u16]) -> bool {
         if b0 < 128 {
             out.push(wrapping_u16(widen_u64(b0)));
             i = wrapping_add(i, 1);
-        } else if b0 < 224 {
+        } else if b0 >= first_two_byte_lead && b0 < 224 {
             if wrapping_add(i, 1) >= n {
                 break false;
             }
             let b1 = widen_u32(byte(in bytes, wrapping_add(i, 1)));
+            if !utf8_continuation(b1) {
+                break false;
+            }
             let cp = ((b0 & 31) << 6) | (b1 & 63);
             out.push(wrapping_u16(widen_u64(cp)));
             i = wrapping_add(i, 2);
-        } else if b0 < 240 {
+        } else if b0 >= 224 && b0 < 240 {
             if wrapping_add(i, 2) >= n {
                 break false;
             }
             let b1 = widen_u32(byte(in bytes, wrapping_add(i, 1)));
             let b2 = widen_u32(byte(in bytes, wrapping_add(i, 2)));
             let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+            if cp < first_three_byte_value || !utf8_continuation(b1) || !utf8_continuation(b2) {
+                break false;
+            }
             out.push(wrapping_u16(widen_u64(cp)));
             i = wrapping_add(i, 3);
-        } else {
+        } else if b0 >= 240 && b0 <= last_four_byte_lead {
             if wrapping_add(i, 3) >= n {
                 break false;
             }
@@ -146,10 +183,20 @@ fn utf8_to_utf16(in bytes: Slice[u8], inout out: ChunkSeq[u16]) -> bool {
             let b2 = widen_u32(byte(in bytes, wrapping_add(i, 2)));
             let b3 = widen_u32(byte(in bytes, wrapping_add(i, 3)));
             let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
-            let adj = wrapping_sub(widen_u64(cp), 65536);
+            if cp < first_four_byte_value
+                || cp > last_unicode_value
+                || !utf8_continuation(b1)
+                || !utf8_continuation(b2)
+                || !utf8_continuation(b3)
+            {
+                break false;
+            }
+            let adj = wrapping_sub(widen_u64(cp), widen_u64(first_four_byte_value));
             out.push(wrapping_u16(wrapping_add(55296, wrapping_shr_u64(adj, 10))));
             out.push(wrapping_u16(wrapping_add(56320, adj & 1023)));
             i = wrapping_add(i, 4);
+        } else {
+            break false;
         }
     }
 }
@@ -189,7 +236,7 @@ fn needs_quotes(in s: Slice[u8]) -> bool {
     }
     for i in 0..s.len() {
         let b = byte(in s, i);
-        if b == 32 || b == 9 || b == 34 {
+        if b == COMMAND_SPACE || b == COMMAND_TAB || b == COMMAND_QUOTE {
             return true;
         }
     }
@@ -201,13 +248,13 @@ fn append_win_arg(inout out: ChunkSeq[u8], in a: Slice[u8]) {
         out.extend(in a);
         return;
     }
-    out.push(34);
+    out.push(COMMAND_QUOTE);
     let mut bs: u64 = 0;
     for i in 0..a.len() {
         let b = byte(in a, i);
         if b == 92 {
             bs = wrapping_add(bs, 1);
-        } else if b == 34 {
+        } else if b == COMMAND_QUOTE {
             for _ in 0..wrapping_add(wrapping_mul(bs, 2), 1) {
                 out.push(92);
             }
@@ -224,7 +271,7 @@ fn append_win_arg(inout out: ChunkSeq[u8], in a: Slice[u8]) {
     for _ in 0..wrapping_mul(bs, 2) {
         out.push(92);
     }
-    out.push(34);
+    out.push(COMMAND_QUOTE);
 }
 
 fn build_cmd_line(in c: ProcCommand, inout out: ChunkSeq[u16]) -> bool {
@@ -232,7 +279,7 @@ fn build_cmd_line(in c: ProcCommand, inout out: ChunkSeq[u16]) -> bool {
     append_win_arg(inout raw, in c.program.as_slice());
     let n = c.arg_ends.len();
     for i in 0..n {
-        raw.push(32);
+        raw.push(COMMAND_SPACE);
         let a = if i == 0 {
             0
         } else {
@@ -242,6 +289,61 @@ fn build_cmd_line(in c: ProcCommand, inout out: ChunkSeq[u16]) -> bool {
         append_win_arg(inout raw, in c.arg_bytes[a..b]);
     }
     utf8_to_utf16(in raw.as_slice(), inout out)
+}
+
+// `/s /c` removes the outer quotation pair. The inner pairs keep each
+// argument together. Percent expansion happens even inside the inner
+// pairs, so refuse it, literal quotes, and command-breaking controls.
+fn append_batch_atom(inout out: ChunkSeq[u16], in atom: Slice[u8]) -> bool {
+    let mut wide = ChunkSeq::new[u16]();
+    if !utf8_to_utf16(in atom, inout wide) {
+        return false;
+    }
+    let quotation = widen_u16(COMMAND_QUOTE);
+    for index in 0..wide.len() {
+        let unit = get16(in wide.as_slice(), index);
+        if (unit < widen_u16(COMMAND_SPACE) && unit != widen_u16(COMMAND_TAB))
+            || unit == quotation
+            || unit == COMMAND_PERCENT
+        {
+            return false;
+        }
+    }
+    out.push(quotation);
+    out.extend(in wide.as_slice());
+    out.push(quotation);
+    out.len() < BATCH_COMMAND_LINE_LIMIT
+}
+
+fn build_batch_line(in c: ProcCommand, inout out: ChunkSeq[u16]) -> bool {
+    let mut program = ChunkSeq::new[u16]();
+    if !utf8_to_utf16(in c.program.as_slice(), inout program) {
+        return false;
+    }
+    let path = program.as_slice();
+    if !starts_with_drive16(in path)
+        || !is_sep16(get16(in path, DRIVE_SEPARATOR_OFFSET))
+        || !unsafe_batch16(in path)
+    {
+        return false;
+    }
+    if !utf8_to_utf16(in BATCH_INTERPRETER.as_bytes(), inout out)
+        || !utf8_to_utf16(in BATCH_ARGUMENTS.as_bytes(), inout out)
+        || !append_batch_atom(inout out, in c.program.as_slice())
+    {
+        return false;
+    }
+    let mut start: u64 = 0;
+    for index in 0..c.arg_ends.len() {
+        let end = get64(in c.arg_ends.as_slice(), index);
+        out.push(widen_u16(COMMAND_SPACE));
+        if !append_batch_atom(inout out, in c.arg_bytes[start..end]) {
+            return false;
+        }
+        start = end;
+    }
+    out.push(widen_u16(COMMAND_QUOTE));
+    true
 }
 
 fn ascii_upper(b: u8) -> u8 {
@@ -490,29 +592,51 @@ pub fn capture_limit(inout c: ProcCommand, bytes: u64) {
     c.limit = bytes;
 }
 
-pub fn discard(sink c: ProcCommand) {}
+pub fn discard(sink c: ProcCommand) {
+    let ProcCommand {
+        program,
+        arg_bytes,
+        arg_ends,
+        env_ops,
+        env_keys,
+        env_key_ends,
+        env_vals,
+        env_val_ends,
+        env_cleared,
+        has_cwd,
+        cwd,
+        stdin_mode,
+        stdout_mode,
+        stderr_mode,
+        group,
+        limit,
+    } = c;
+}
 
 fn close_handle_if(h: u64) eff [Ffi[StdProcess]] {
-    if h != 0 && h != wrapping_sub(0, 1) {
+    if valid_handle(h) {
         let _ = StdProcess::CloseHandle(h);
     }
 }
 
-fn make_capture_pipe() -> Result[(u64, u64), IoError] eff [Ffi[StdProcess]] {
+fn valid_handle(h: u64) -> bool {
+    h != 0 && h != StdProcess::INVALID_HANDLE_VALUE
+}
+
+fn make_pipe() -> Result[(u64, u64), IoError] eff [Ffi[StdProcess]] {
     let mut r = HandleBox { h: 0 };
     let mut w = HandleBox { h: 0 };
     let sa = SecAttr {
-        length: 24,
+        length: StdProcess::SECURITY_ATTRIBUTES_BYTES,
         pad0: 0,
         sec_desc: 0,
-        inherit: 1,
+        inherit: 0,
         pad1: 0,
     };
     let (ok, err) = StdProcess::CreatePipe(inout r, inout w, in sa, 0);
     if ok == 0 {
         return Result::Err(error_of(widen_u64(err)));
     }
-    let _ = StdProcess::SetHandleInformation(r.h, StdProcess::HANDLE_FLAG_INHERIT, 0);
     Result::Ok((r.h, w.h))
 }
 
@@ -522,10 +646,10 @@ fn open_nul_handle(for_write: bool) -> u64 eff [Ffi[StdProcess]] {
     nul.push(85);
     nul.push(76);
     let sa = SecAttr {
-        length: 24,
+        length: StdProcess::SECURITY_ATTRIBUTES_BYTES,
         pad0: 0,
         sec_desc: 0,
-        inherit: 1,
+        inherit: 0,
         pad1: 0,
     };
     let access = if for_write {
@@ -543,7 +667,198 @@ fn open_nul_handle(for_write: bool) -> u64 eff [Ffi[StdProcess]] {
         0
     ) {
         Result::Ok((h, _)) => h,
-        Result::Err(_) => wrapping_sub(0, 1),
+        Result::Err(_) => StdProcess::INVALID_HANDLE_VALUE,
+    }
+}
+
+fn duplicate_stream(handle: u64) -> Result[u64, IoError] eff [Ffi[StdProcess]] {
+    if !valid_handle(handle) {
+        return Result::Ok(0);
+    }
+    let process = StdProcess::GetCurrentProcess();
+    let mut inherited = HandleBox { h: 0 };
+    let (ok, error) = StdProcess::DuplicateHandle(
+        process,
+        handle,
+        process,
+        inout inherited,
+        0,
+        1,
+        StdProcess::DUPLICATE_SAME_ACCESS
+    );
+    if ok == 0 {
+        return Result::Err(error_of(widen_u64(error)));
+    }
+    Result::Ok(inherited.h)
+}
+
+fn close_streams(in streams: Slice[u64]) eff [Ffi[StdProcess]] {
+    for index in 0..streams.len() {
+        close_handle_if(get64(in streams, index));
+    }
+}
+
+fn startup_attributes(in streams: Slice[u64]) -> Result[(u64, u64), IoError] eff [Ffi[StdProcess]] {
+    let handle_bytes: u64 = 8;
+    let bits_per_byte: u64 = 8;
+    let mut handles = ChunkSeq::new[u8]();
+    for index in 0..streams.len() {
+        let handle = get64(in streams, index);
+        if valid_handle(handle) {
+            for offset in 0..handle_bytes {
+                let shift = wrapping_mul(offset, bits_per_byte);
+                handles.push(wrapping_u8(wrapping_shr_u64(handle, wrapping_u32(shift))));
+            }
+        }
+    }
+    if handles.len() == 0 {
+        return Result::Ok((0, 0));
+    }
+    let heap = StdProcess::GetProcessHeap();
+    let mut size = HandleBox { h: 0 };
+    let (_, probe_error) = StdProcess::InitializeProcThreadAttributeList(
+        0,
+        StdProcess::HANDLE_LIST_ATTRIBUTES,
+        0,
+        inout size
+    );
+    if size.h == 0 {
+        return Result::Err(error_of(widen_u64(probe_error)));
+    }
+    let attributes = StdProcess::HeapAlloc(heap, 0, size.h);
+    let payload = StdProcess::HeapAlloc(heap, 0, handles.len());
+    if attributes == 0 || payload == 0 {
+        free_heap_ptr(attributes);
+        free_heap_ptr(payload);
+        return Result::Err(error_of(widen_u64(StdProcess::ERROR_NOT_ENOUGH_MEMORY)));
+    }
+    let (initialized, init_error) = StdProcess::InitializeProcThreadAttributeList(
+        attributes,
+        StdProcess::HANDLE_LIST_ATTRIBUTES,
+        0,
+        inout size
+    );
+    if initialized == 0 {
+        free_heap_ptr(attributes);
+        free_heap_ptr(payload);
+        return Result::Err(error_of(widen_u64(init_error)));
+    }
+    // The attribute references the handle array until the list is deleted.
+    StdProcess::RtlMoveMemory(payload, in handles.as_slice());
+    let (updated, update_error) = StdProcess::UpdateProcThreadAttribute(
+        attributes,
+        0,
+        StdProcess::PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        payload,
+        handles.len(),
+        0,
+        0
+    );
+    if updated == 0 {
+        StdProcess::DeleteProcThreadAttributeList(attributes);
+        free_heap_ptr(attributes);
+        free_heap_ptr(payload);
+        return Result::Err(error_of(widen_u64(update_error)));
+    }
+    Result::Ok((attributes, payload))
+}
+
+fn create_child(
+    app: u64,
+    in command_line: Slice[u16],
+    flags: u32,
+    env: u64,
+    cwd: u64,
+    input: u64,
+    output: u64,
+    errors: u64,
+    inout process: ProcessInfo
+) -> Result[(), IoError] eff [Ffi[StdProcess]] {
+    if app == 0 {
+        return Result::Err(error_of(widen_u64(StdProcess::ERROR_NOT_ENOUGH_MEMORY)));
+    }
+    let mut sources = ChunkSeq::new[u64]();
+    sources.push(input);
+    sources.push(output);
+    sources.push(errors);
+    let mut inherited = ChunkSeq::new[u64]();
+    for index in 0..sources.len() {
+        match duplicate_stream(get64(in sources.as_slice(), index)) {
+            Result::Ok(handle) => inherited.push(handle),
+            Result::Err(error) => {
+                close_streams(in inherited.as_slice());
+                return Result::Err(error);
+            },
+        }
+    }
+    let (attributes, handles) = match startup_attributes(in inherited.as_slice()) {
+        Result::Ok(pair) => pair,
+        Result::Err(error) => {
+            close_streams(in inherited.as_slice());
+            return Result::Err(error);
+        },
+    };
+    let extended = attributes != 0;
+    let si = StartupInfoExW {
+        cb: if extended {
+            StdProcess::STARTUP_INFO_EX_BYTES
+        } else {
+            StdProcess::STARTUP_INFO_BYTES
+        },
+        pad0: 0,
+        reserved: 0,
+        desktop: 0,
+        title: 0,
+        x: 0,
+        y: 0,
+        x_size: 0,
+        y_size: 0,
+        x_count_chars: 0,
+        y_count_chars: 0,
+        fill_attr: 0,
+        flags: StdProcess::STARTF_USESTDHANDLES,
+        show_window: 0,
+        cb_reserved2: 0,
+        pad1: 0,
+        reserved2: 0,
+        std_input: get64(in inherited.as_slice(), widen_u64(stdin_stream())),
+        std_output: get64(in inherited.as_slice(), widen_u64(stdout_stream())),
+        std_error: get64(in inherited.as_slice(), widen_u64(stderr_stream())),
+        attributes: attributes,
+    };
+    let creation_flags = if extended {
+        flags | StdProcess::EXTENDED_STARTUPINFO_PRESENT
+    } else {
+        flags
+    };
+    let inherit = if extended { 1 } else { 0 };
+    let created = StdProcess::CreateProcessW(
+        app,
+        in command_line,
+        0,
+        0,
+        inherit,
+        creation_flags,
+        env,
+        cwd,
+        in si,
+        inout process
+    );
+    if extended {
+        StdProcess::DeleteProcThreadAttributeList(attributes);
+        free_heap_ptr(attributes);
+        free_heap_ptr(handles);
+    }
+    close_streams(in inherited.as_slice());
+    match created {
+        Result::Ok((ok, error)) => {
+            if ok == 0 {
+                Result::Err(error_of(widen_u64(error)))
+            } else {
+                Result::Ok(())
+            }
+        },
+        Result::Err(_) => Result::Err(io_err(invalid_input())),
     }
 }
 
@@ -604,7 +919,7 @@ fn host_dir16(which: u8) -> ChunkSeq[u16] eff [Ffi[StdProcess]] {
     loop {
         let n = if which == 0 {
             StdProcess::GetModuleFileNameW(0, inout buf.as_slice_mut())
-        } else if which == 1 {
+        } else if which == WINDOWS_SYSTEM_DIRECTORY {
             StdProcess::GetSystemDirectoryW(inout buf.as_slice_mut())
         } else {
             StdProcess::GetWindowsDirectoryW(inout buf.as_slice_mut())
@@ -782,6 +1097,31 @@ fn ends_with_exe16(in p: Slice[u16]) -> bool {
         && lower16(get16(in p, wrapping_add(base, 3))) == 101
 }
 
+// Win32 trims trailing spaces and dots on ordinary paths. Reject the
+// normalized suffix before handing an application name to CreateProcessW.
+fn unsafe_batch16(in path: Slice[u16]) -> bool {
+    let dot: u16 = 46;
+    let space: u16 = 32;
+    let mut end = path.len();
+    loop {
+        if end == 0 {
+            break;
+        }
+        let last = get16(in path, wrapping_sub(end, 1));
+        if last != dot && last != space {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    if end < 4 || get16(in path, wrapping_sub(end, 4)) != dot {
+        return false;
+    }
+    let a = lower16(get16(in path, wrapping_sub(end, 3)));
+    let b = lower16(get16(in path, wrapping_sub(end, 2)));
+    let c = lower16(get16(in path, wrapping_sub(end, 1)));
+    (a == 98 && b == 97 && c == 116) || (a == 99 && b == 109 && c == 100)
+}
+
 fn io_err(kind: u32) -> IoError {
     IoError { kind: kind, os: 0 }
 }
@@ -795,6 +1135,9 @@ fn resolve_exe(in c: ProcCommand) -> Result[ChunkSeq[u16], IoError] eff [Ffi[Std
     let n = exe.len();
     if n == 0 {
         return Result::Err(io_err(invalid_input()));
+    }
+    if unsafe_batch16(in exe.as_slice()) {
+        return Result::Err(io_err(unsafe_batch_target()));
     }
     let last = get16(in exe.as_slice(), wrapping_sub(n, 1));
     let verbatim = n >= 4
@@ -867,33 +1210,137 @@ fn resolve_exe(in c: ProcCommand) -> Result[ChunkSeq[u16], IoError] eff [Ffi[Std
     Result::Err(io_err(program_not_found()))
 }
 
+fn resolve_batch_interpreter() -> Result[ChunkSeq[u16], IoError] eff [Ffi[StdProcess]] {
+    let directory = host_dir16(WINDOWS_SYSTEM_DIRECTORY);
+    if directory.len() == 0 {
+        return Result::Err(io_err(program_not_found()));
+    }
+    let mut name = ChunkSeq::new[u16]();
+    let _ = utf8_to_utf16(in BATCH_INTERPRETER.as_bytes(), inout name);
+    Result::Ok(candidate16(in directory.as_slice(), in name.as_slice(), true))
+}
+
+fn start_job(in pi: ProcessInfo) -> Result[u64, IoError] eff [Ffi[StdProcess]] {
+    let (job, create_error) = StdProcess::CreateJobObjectW(0, 0);
+    if job == 0 {
+        return Result::Err(error_of(widen_u64(create_error)));
+    }
+    let limits = JobLimits {
+        per_process_time: 0,
+        per_job_time: 0,
+        flags: StdProcess::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        padding0: 0,
+        minimum_working_set: 0,
+        maximum_working_set: 0,
+        process_limit: 0,
+        padding1: 0,
+        affinity: 0,
+        priority: 0,
+        scheduling: 0,
+        read_operations: 0,
+        write_operations: 0,
+        other_operations: 0,
+        read_bytes: 0,
+        write_bytes: 0,
+        other_bytes: 0,
+        process_memory: 0,
+        job_memory: 0,
+        peak_process_memory: 0,
+        peak_job_memory: 0,
+    };
+    let (configured, config_error) = StdProcess::SetInformationJobObject(
+        job,
+        StdProcess::JOB_EXTENDED_LIMIT_INFORMATION,
+        in limits,
+        StdProcess::JOB_EXTENDED_LIMIT_BYTES
+    );
+    if configured == 0 {
+        close_handle_if(job);
+        return Result::Err(error_of(widen_u64(config_error)));
+    }
+    let (joined, join_error) = StdProcess::AssignProcessToJobObject(job, pi.h_process);
+    if joined == 0 {
+        close_handle_if(job);
+        return Result::Err(error_of(widen_u64(join_error)));
+    }
+    if StdProcess::ResumeThread(pi.h_thread) == StdProcess::RESUME_THREAD_FAILED {
+        close_handle_if(job);
+        return Result::Err(io_err(invalid_input()));
+    }
+    Result::Ok(job)
+}
+
 pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
+    spawn_redirected(c, 0, 0)
+}
+
+// Launch a drive-absolute `.bat` or `.cmd` path with the system interpreter.
+pub fn win_cmd_batch(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
+    spawn_command(c, 0, 0, LaunchKind::ExplicitBatch)
+}
+
+// Redirect handles remain owned by the caller on every path. Only the
+// child's three standard streams can be inherited by CreateProcessW.
+fn spawn_redirected(
+    sink c: ProcCommand,
+    input: u64,
+    output: u64
+) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
+    spawn_command(c, input, output, LaunchKind::NativeProgram)
+}
+
+fn spawn_command(
+    sink c: ProcCommand,
+    input: u64,
+    output: u64,
+    kind: LaunchKind
+) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     if contains_byte(in c.program.as_slice(), 0) {
+        discard(c);
         return Result::Err(IoError { kind: invalid_input(), os: 0 });
     }
-    let app = match resolve_exe(in c) {
-        Result::Ok(a) => a,
-        Result::Err(e) => return Result::Err(e),
+    let resolved = match kind {
+        LaunchKind::NativeProgram => resolve_exe(in c),
+        LaunchKind::ExplicitBatch => resolve_batch_interpreter(),
     };
+    let app = match resolved {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            discard(c);
+            return Result::Err(e);
+        },
+    };
+    if unsafe_batch16(in app.as_slice()) {
+        discard(c);
+        return Result::Err(io_err(unsafe_batch_target()));
+    }
     let mut cmd_w: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    if !build_cmd_line(in c, inout cmd_w) {
+    let valid = match kind {
+        LaunchKind::NativeProgram => build_cmd_line(in c, inout cmd_w),
+        LaunchKind::ExplicitBatch => build_batch_line(in c, inout cmd_w),
+    };
+    if !valid {
+        discard(c);
         return Result::Err(IoError { kind: invalid_input(), os: 0 });
     }
     let mut out_r: u64 = 0;
     let mut out_w: u64 = 0;
-    if c.stdout_mode == capture() {
-        match make_capture_pipe() {
+    if output == 0 && c.stdout_mode == capture() {
+        match make_pipe() {
             Result::Ok((r, w)) => {
                 out_r = r;
                 out_w = w;
             },
-            Result::Err(e) => return Result::Err(e),
+            Result::Err(e) => {
+                discard(c);
+                return Result::Err(e);
+            },
         }
     }
     let mut err_r: u64 = 0;
     let mut err_w: u64 = 0;
     if c.stderr_mode == capture() {
-        match make_capture_pipe() {
+        match make_pipe() {
             Result::Ok((r, w)) => {
                 err_r = r;
                 err_w = w;
@@ -901,19 +1348,24 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
             Result::Err(e) => {
                 close_handle_if(out_r);
                 close_handle_if(out_w);
+                discard(c);
                 return Result::Err(e);
             },
         }
     }
     let mut nul_in: u64 = 0;
-    let h_in = if c.stdin_mode == null() {
+    let h_in = if input != 0 {
+        input
+    } else if c.stdin_mode == null() {
         nul_in = open_nul_handle(false);
         nul_in
     } else {
         StdProcess::GetStdHandle(StdProcess::STD_INPUT_HANDLE)
     };
     let mut nul_out: u64 = 0;
-    let h_out = if c.stdout_mode == capture() {
+    let h_out = if output != 0 {
+        output
+    } else if c.stdout_mode == capture() {
         out_w
     } else if c.stdout_mode == null() {
         nul_out = open_nul_handle(true);
@@ -943,32 +1395,11 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
             close_handle_if(nul_in);
             close_handle_if(nul_out);
             close_handle_if(nul_err);
+            discard(c);
             return Result::Err(IoError { kind: invalid_input(), os: 0 });
         }
         cwd_ptr = alloc_utf16_bytes(in cwd_w.as_slice(), false);
     }
-    let si = StartupInfoW {
-        cb: 104,
-        pad0: 0,
-        reserved: 0,
-        desktop: 0,
-        title: 0,
-        x: 0,
-        y: 0,
-        x_size: 0,
-        y_size: 0,
-        x_count_chars: 0,
-        y_count_chars: 0,
-        fill_attr: 0,
-        flags: StdProcess::STARTF_USESTDHANDLES,
-        show_window: 0,
-        cb_reserved2: 0,
-        pad1: 0,
-        reserved2: 0,
-        std_input: h_in,
-        std_output: h_out,
-        std_error: h_err,
-    };
     let mut pi = ProcessInfo {
         h_process: 0,
         h_thread: 0,
@@ -980,22 +1411,24 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     } else {
         0
     };
-    let flags = if c.group {
+    let group = c.group;
+    let limit = c.limit;
+    discard(c);
+    let flags = if group {
         flags | StdProcess::CREATE_SUSPENDED
     } else {
         flags
     };
     let app_ptr = alloc_utf16_bytes(in app.as_slice(), false);
-    let res = StdProcess::CreateProcessW(
+    let res = create_child(
         app_ptr,
         in cmd_w.as_slice(),
-        0,
-        0,
-        1,
         flags,
         env_ptr,
         cwd_ptr,
-        in si,
+        h_in,
+        h_out,
+        h_err,
         inout pi
     );
     free_heap_ptr(app_ptr);
@@ -1007,35 +1440,29 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     close_handle_if(nul_out);
     close_handle_if(nul_err);
     match res {
-        Result::Ok((ok, err)) => {
-            if ok == 0 {
-                close_handle_if(out_r);
-                close_handle_if(err_r);
-                return Result::Err(error_of(widen_u64(err)));
-            }
-        },
-        Result::Err(_) => {
+        Result::Ok(()) => {},
+        Result::Err(error) => {
             close_handle_if(out_r);
             close_handle_if(err_r);
-            return Result::Err(IoError { kind: invalid_input(), os: 0 });
+            return Result::Err(error);
         },
     }
-    // A suspended child joins its job before it can start anything; if
-    // Windows refuses the job, it runs without one (`kill_tree` then
-    // stops the child alone).
-    let mut job: u64 = 0;
-    if c.group {
-        let (j, _) = StdProcess::CreateJobObjectW(0, 0);
-        job = j;
-        if job != 0 {
-            let (joined, _) = StdProcess::AssignProcessToJobObject(job, pi.h_process);
-            if joined == 0 {
-                close_handle_if(job);
-                job = 0;
-            }
+    let job = if group {
+        match start_job(in pi) {
+            Result::Ok(job) => job,
+            Result::Err(error) => {
+                let _ = StdProcess::TerminateProcess(pi.h_process, 1);
+                let _ = StdProcess::WaitForSingleObject(pi.h_process, StdProcess::INFINITE);
+                close_handle_if(pi.h_thread);
+                close_handle_if(pi.h_process);
+                close_handle_if(out_r);
+                close_handle_if(err_r);
+                return Result::Err(error);
+            },
         }
-        let _ = StdProcess::ResumeThread(pi.h_thread);
-    }
+    } else {
+        0
+    };
     close_handle_if(pi.h_thread);
     Result::Ok(ProcChild {
         h_process: pi.h_process,
@@ -1045,7 +1472,7 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
         stderr_buf: ChunkSeq::new[u8](),
         waited: false,
         job: job,
-        limit: c.limit,
+        limit: limit,
         cut: false,
     })
 }
@@ -1123,14 +1550,9 @@ fn pump_pipe(
 
 // The exit status of an ended child; its handles (and job) are closed
 // and it counts as waited for.
-fn finish(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+fn read_exit_status(process: u64) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
     let mut code = DwordBox { v: 0 };
-    let (ok, err) = StdProcess::GetExitCodeProcess(ch.h_process, inout code);
-    close_handle_if(ch.h_process);
-    ch.h_process = 0;
-    close_handle_if(ch.job);
-    ch.job = 0;
-    ch.waited = true;
+    let (ok, err) = StdProcess::GetExitCodeProcess(process, inout code);
     if ok == 0 {
         return Result::Err(error_of(widen_u64(err)));
     }
@@ -1139,6 +1561,16 @@ fn finish(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProces
         signal: 0,
         exited: true,
     })
+}
+
+fn finish(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+    let status = read_exit_status(ch.h_process);
+    close_handle_if(ch.h_process);
+    ch.h_process = 0;
+    close_handle_if(ch.job);
+    ch.job = 0;
+    ch.waited = true;
+    status
 }
 
 pub fn wait(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
@@ -1242,17 +1674,266 @@ pub fn child_id(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
 }
 
 pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
-    close_handle_if(ch.stdout_h);
-    close_handle_if(ch.stderr_h);
-    if !ch.waited && ch.h_process != 0 {
-        if ch.job != 0 {
-            let _ = StdProcess::TerminateJobObject(ch.job, 1);
+    let ProcChild {
+        h_process,
+        stdout_h,
+        stderr_h,
+        stdout_buf,
+        stderr_buf,
+        waited,
+        job,
+        limit,
+        cut,
+    } = ch;
+    close_handle_if(stdout_h);
+    close_handle_if(stderr_h);
+    if !waited && h_process != 0 {
+        if job != 0 {
+            let _ = StdProcess::TerminateJobObject(job, 1);
         }
-        let _ = StdProcess::TerminateProcess(ch.h_process, 1);
-        let _ = StdProcess::WaitForSingleObject(ch.h_process, StdProcess::INFINITE);
-        close_handle_if(ch.h_process);
+        let _ = StdProcess::TerminateProcess(h_process, 1);
+        let _ = StdProcess::WaitForSingleObject(h_process, StdProcess::INFINITE);
+        close_handle_if(h_process);
     }
-    close_handle_if(ch.job);
+    close_handle_if(job);
+}
+
+const PIPELINE_POLL_INTERVAL_MS: u32 = 5;
+
+// Stages are stored in script order. Popping them starts downstream readers
+// first, so the launcher only needs to retain one unconnected pipe end.
+pub linear struct Pipeline {
+    stages: ChunkSeq[ProcCommand],
+}
+
+pub enum PipelineError {
+    PipelineSpawnFailed(u64, IoError),
+    PipelineWaitFailed(u64, IoError),
+    PipelineStageFailed(u64, ExitStatus),
+    PipelineTimedOut,
+    PipelineInterrupted(u32),
+}
+
+pub fn pipeline(sink first: ProcCommand) -> Pipeline {
+    let mut stages = ChunkSeq::new[ProcCommand]();
+    stages.push(first);
+    Pipeline { stages: stages }
+}
+
+pub fn pipe_append(inout pipeline: Pipeline, sink next: ProcCommand) {
+    pipeline.stages.push(next);
+}
+
+// The compiler resolves the pipe operator to these consuming builders.
+fn pipe_commands(sink first: ProcCommand, sink next: ProcCommand) -> Pipeline {
+    pipe_command(pipeline(first), next)
+}
+
+fn pipe_command(sink previous: Pipeline, sink next: ProcCommand) -> Pipeline {
+    let mut previous = previous;
+    pipe_append(inout previous, next);
+    previous
+}
+
+pub fn discard_pipeline(sink pipeline: Pipeline) eff [Ffi[StdProcess]] {
+    let Pipeline { stages } = pipeline;
+    discard_stages(stages);
+}
+
+fn discard_stages(sink stages: ChunkSeq[ProcCommand]) eff [Ffi[StdProcess]] {
+    let mut stages = stages;
+    loop {
+        match stages.pop() {
+            Option::Some(command) => discard(command),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(stages);
+    } with {
+        return unit => unit,
+        raise(error, resume) => (),
+    }
+}
+
+fn release_stages(sink children: ChunkSeq[ProcChild]) eff [Ffi[StdProcess]] {
+    let mut children = children;
+    loop {
+        match children.pop() {
+            Option::Some(child) => release(child),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(children);
+    } with {
+        return unit => unit,
+        raise(error, resume) => (),
+    }
+}
+
+fn start_pipeline(
+    inout stages: ChunkSeq[ProcCommand],
+    inout children: ChunkSeq[ProcChild]
+) -> Result[(), PipelineError] eff [Ffi[StdProcess]] {
+    let mut next_write = 0;
+    let result = loop {
+        let mut command = match stages.pop() {
+            Option::Some(command) => command,
+            Option::None => break Result::Ok(()),
+        };
+        let stage = stages.len();
+        let current_write = next_write;
+        next_write = 0;
+        let current_read = if stage == 0 {
+            0
+        } else {
+            match make_pipe() {
+                Result::Ok((rd, wr)) => {
+                    next_write = wr;
+                    rd
+                },
+                Result::Err(error) => {
+                    close_handle_if(current_write);
+                    discard(command);
+                    break Result::Err(PipelineError::PipelineSpawnFailed(stage, error));
+                },
+            }
+        };
+        process_group(inout command);
+        let spawned = spawn_redirected(command, current_read, current_write);
+        close_handle_if(current_read);
+        close_handle_if(current_write);
+        match spawned {
+            Result::Ok(child) => children.push(child),
+            Result::Err(error) =>
+                break Result::Err(PipelineError::PipelineSpawnFailed(stage, error)),
+        }
+    };
+    close_handle_if(next_write);
+    result
+}
+
+fn wait_pipeline(
+    inout children: ChunkSeq[ProcChild],
+    started: u64,
+    timeout: Option[u64]
+) -> Result[ExitStatus, PipelineError] eff [Ffi[StdProcess]] {
+    let count = children.len();
+    let mut remaining = count;
+    let mut final_status = ExitStatus { code: 0, signal: 0, exited: true };
+    loop {
+        for index in 0..count {
+            match children.try_get_mut(index) {
+                Option::Some(child) => {
+                    let stage = wrapping_sub(wrapping_sub(count, index), 1);
+                    if child_id(in child) != 0 {
+                        match wait_timeout(inout child, 0) {
+                            Result::Ok(Option::Some(status)) => {
+                                if !success(status) {
+                                    return Result::Err(PipelineError::PipelineStageFailed(
+                                        stage,
+                                        status
+                                    ));
+                                }
+                                if index == 0 {
+                                    final_status = status;
+                                }
+                                remaining = wrapping_sub(remaining, 1);
+                            },
+                            Result::Ok(Option::None) => {
+                                // A descendant can still hold a captured pipe
+                                // after this stage has already failed.
+                                if StdProcess::WaitForSingleObject(child.h_process, 0)
+                                    == StdProcess::WAIT_OBJECT_0
+                                {
+                                    match read_exit_status(child.h_process) {
+                                        Result::Ok(status) => {
+                                            if !success(status) {
+                                                return Result::Err(
+                                                    PipelineError::PipelineStageFailed(
+                                                        stage,
+                                                        status
+                                                    )
+                                                );
+                                            }
+                                        },
+                                        Result::Err(error) =>
+                                            return Result::Err(
+                                                PipelineError::PipelineWaitFailed(stage, error)
+                                            ),
+                                    }
+                                }
+                            },
+                            Result::Err(error) =>
+                                return Result::Err(PipelineError::PipelineWaitFailed(stage, error)),
+                        }
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if remaining == 0 {
+            return Result::Ok(final_status);
+        }
+        let sleep = match timeout {
+            Option::Some(deadline) => {
+                let elapsed = wrapping_sub(StdProcess::GetTickCount64(), started);
+                if elapsed >= deadline {
+                    return Result::Err(PipelineError::PipelineTimedOut);
+                }
+                let left = wrapping_sub(deadline, elapsed);
+                if left < widen_u64(PIPELINE_POLL_INTERVAL_MS) {
+                    wrapping_u32(left)
+                } else {
+                    PIPELINE_POLL_INTERVAL_MS
+                }
+            },
+            Option::None => PIPELINE_POLL_INTERVAL_MS,
+        };
+        StdProcess::Sleep(sleep);
+    }
+}
+
+// Run all stages with a shared timeout. Captured output in the result
+// belongs to the last stage. Errors carry a zero-based index in script order.
+pub fn run_checked_timeout(
+    sink pipeline: Pipeline,
+    timeout: Option[u64]
+) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    let started = StdProcess::GetTickCount64();
+    let Pipeline { stages } = pipeline;
+    let mut stages = stages;
+    let mut children = ChunkSeq::new[ProcChild]();
+    let launched = start_pipeline(inout stages, inout children);
+    discard_stages(stages);
+    let waited = match launched {
+        Result::Ok(()) => wait_pipeline(inout children, started, timeout),
+        Result::Err(error) => Result::Err(error),
+    };
+    let result = match waited {
+        Result::Ok(status) => match children.try_get(0) {
+            Option::Some(child) =>
+                Result::Ok(Output {
+                    status: status,
+                    stdout: stdout(in child),
+                    stderr: stderr(in child),
+                }),
+            Option::None =>
+                Result::Ok(Output {
+                    status: status,
+                    stdout: ChunkSeq::new[u8](),
+                    stderr: ChunkSeq::new[u8](),
+                }),
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    release_stages(children);
+    result
+}
+
+pub fn run_checked(sink pipeline: Pipeline) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
+    run_checked_timeout(pipeline, Option::None)
 }
 
 pub fn output(sink c: ProcCommand) -> Output eff [Ffi[StdProcess], Fail[IoError]] {

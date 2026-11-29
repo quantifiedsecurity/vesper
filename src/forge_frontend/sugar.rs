@@ -138,9 +138,15 @@ pub(super) fn macro_test_input(source: &str, include_tests: bool) -> std::borrow
             .filter_map(|child| child.into_token())
             .filter(|token| {
                 use crate::lexer::TokenKind as K;
-                ![K::Whitespace, K::Comment, K::BlockComment]
-                    .iter()
-                    .any(|kind| *kind as u16 == token.kind().0)
+                ![
+                    K::Whitespace,
+                    K::Comment,
+                    K::BlockComment,
+                    K::Bom,
+                    K::Shebang,
+                ]
+                .iter()
+                .any(|kind| *kind as u16 == token.kind().0)
             });
         let (Some(head), Some(open)) = (direct.next(), direct.next()) else {
             continue;

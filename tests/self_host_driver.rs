@@ -1005,6 +1005,7 @@ fn source_map_helpers_match_rust() {
             },
         ],
         qualified,
+        expansions: BTreeMap::new(),
     };
 
     let mut pairs: Vec<(&String, &String)> = map.qualified.iter().collect();
@@ -1082,6 +1083,7 @@ fn localize_diagnostic_matches_rust() {
             },
         ],
         qualified,
+        expansions: BTreeMap::new(),
     };
 
     let note_off = map.files[1].text.find("note").unwrap();

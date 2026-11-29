@@ -115,6 +115,8 @@ pub enum Unsupported {
     FirstClassContinuation,
     NonTailResumptiveHandler,
     ExternalFunction,
+    /// A Bridge library whose calls have no WASI lowering in this backend.
+    ForeignHostCapability,
     ExportType,
     /// An IR operation the backend does not know (including ones added after
     /// it, such as vector operations).
@@ -312,6 +314,23 @@ pub fn strip_component_names(bytes: &mut Vec<u8>) -> Result<(), WasmError> {
     }
     bytes.truncate(write);
     Ok(())
+}
+
+/// Compile a script to a portable WASI component. An installed scripting
+/// backend can cover constructs the primary backend cannot lower.
+pub fn compile_script(world: &World, entry: &str) -> Result<WasmArtifact, WasmError> {
+    let options = WasmOptions {
+        effects: EffectLowering::Portable,
+        ..Default::default()
+    };
+    let result = compile(world, entry, &options);
+    if matches!(&result, Err(WasmError::Unsupported { .. }))
+        && let Some(fallback) = crate::codegen_swap::installed().script_wasm_fallback
+        && let Some(result) = fallback(world, entry, &options)
+    {
+        return result;
+    }
+    result
 }
 
 /// Compile `entry` and everything it reaches to a component.

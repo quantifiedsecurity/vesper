@@ -327,6 +327,8 @@ pub struct CodegenHooks {
     pub interface_json: Option<InterfaceJsonHook>,
     pub freestanding: Option<FreestandingHook>,
     pub wasm: Option<WasmHook>,
+    /// Sandbox-only support for constructs the primary backend cannot lower.
+    pub script_wasm_fallback: Option<WasmHook>,
     pub component: Option<ComponentHook>,
     pub ebpf: Option<EbpfHook>,
     pub verifiers: Option<VerifierHook>,
@@ -360,6 +362,7 @@ impl CodegenHooks {
             || self.interface_json.is_some()
             || self.freestanding.is_some()
             || self.wasm.is_some()
+            || self.script_wasm_fallback.is_some()
             || self.component.is_some()
             || self.ebpf.is_some()
             || self.verifiers.is_some()

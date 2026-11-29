@@ -548,8 +548,38 @@ pub fn format_source(source: &str, limits: Limits) -> Result<FormatResult, Error
     if source.len() > limits.max_input_bytes {
         return Err(Error::InputLimit);
     }
+    let header_end = lexer::script_header_end(source);
+    if header_end != 0 {
+        let body = &source[header_end..];
+        if lexer::script_prefix(body) != (0, 0) {
+            return Err(Error::Syntax { offset: header_end });
+        }
+        let mut limit = limits;
+        limit.max_output_bytes = limit
+            .max_output_bytes
+            .checked_sub(header_end)
+            .ok_or(Error::OutputLimit)?;
+        let formatted = format_body(body, limit).map_err(|error| match error {
+            Error::Syntax { offset } => Error::Syntax {
+                offset: offset + header_end,
+            },
+            error => error,
+        })?;
+        let mut output = source[..header_end].to_owned();
+        output.push_str(&formatted.output);
+        return Ok(FormatResult {
+            output,
+            changed: formatted.changed,
+        });
+    }
+    format_body(source, limits)
+}
+
+fn format_body(source: &str, limits: Limits) -> Result<FormatResult, Error> {
     #[cfg(vesper_port)]
-    if let Some(result) = port::format_source(source, limits) {
+    if !source.contains(parser::SCRIPT_CLI_ANNOTATION)
+        && let Some(result) = port::format_source(source, limits)
+    {
         return result;
     }
     let mut work = Work::new(limits.max_work);

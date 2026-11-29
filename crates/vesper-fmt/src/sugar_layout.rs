@@ -164,7 +164,17 @@ pub(super) fn annotate<'src>(
         if start >= end {
             continue;
         }
-        if kind == parser::TAGGED_LITERAL.0 {
+        if kind == parser::SCRIPT_CLI_ATTRIBUTE.0 {
+            layout.join(start, Gap::Hard);
+            layout.join(start + 1, Gap::None);
+            layout.join(end, Gap::Hard);
+        } else if kind == parser::SCRIPT_CLI_RANGE.0 {
+            layout.join(start, Gap::Space);
+            layout.join(start + 1, Gap::Space);
+            for i in start + 2..end {
+                layout.join(i, Gap::None);
+            }
+        } else if kind == parser::TAGGED_LITERAL.0 {
             layout.join(start + 1, Gap::None);
             if let Some(open) = layout.atoms.get_mut(start + 1)
                 && open.kind == K::LBrace

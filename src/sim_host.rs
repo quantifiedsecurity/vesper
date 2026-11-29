@@ -55,10 +55,11 @@ struct Host {
 
 /// How long the host waits busy for the next request before it sleeps in
 /// the kernel (the session's `SPIN` in crates/vesper-sim-session).
+#[cfg(unix)]
 const SPIN: std::time::Duration = std::time::Duration::from_micros(200);
 
-/// Serve standard input. A session connects a socket there, which is read
-/// busy for up to [`SPIN`] between requests: every operation is one round
+/// Serve standard input. On Unix a session connects a socket there, which is read
+/// busy for a short interval between requests: every operation is one round
 /// trip, and a sleeping process wakes on another core with cold caches.
 pub fn serve_stdio() -> Result<(), String> {
     let output = std::io::BufWriter::new(std::io::stdout().lock());

@@ -200,6 +200,10 @@ pub(super) const SWAPS: &[Swap] = &[
 pub(super) fn register(r: &mut Registry) {
     if on("wasm") {
         r.codegen.wasm = Some(vesper_wasm);
+    } else if super::swaps::set() == super::swaps::Set::Gated {
+        // Keep the Rust backend first in the shipped compiler. A sandbox
+        // script can still use WASI constructs only the port supports.
+        r.codegen.script_wasm_fallback = Some(vesper_wasm);
     }
     if on("component") {
         r.codegen.component = Some(vesper_component);

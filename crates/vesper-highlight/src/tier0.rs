@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// Every lexer token kind, in discriminant order (the CST stores tokens as
 /// `SyntaxKind(TokenKind as u16)`).
-const TOKEN_KINDS: [K; 85] = [
+const TOKEN_KINDS: [K; 87] = [
     K::Whitespace,
     K::Comment,
     K::BlockComment,
@@ -103,6 +103,8 @@ const TOKEN_KINDS: [K; 85] = [
     K::CaretEq,
     K::ShlEq,
     K::ShrEq,
+    K::Bom,
+    K::Shebang,
 ];
 
 fn token_kind(raw: SyntaxKind) -> K {
@@ -418,8 +420,8 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
             t.kind
         };
         let class = match kind {
-            K::Whitespace => C::Whitespace,
-            K::Comment | K::BlockComment => C::CommentTrivia,
+            K::Whitespace | K::Bom => C::Whitespace,
+            K::Comment | K::BlockComment | K::Shebang => C::CommentTrivia,
             K::Struct
             | K::Enum
             | K::Effect

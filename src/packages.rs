@@ -30,6 +30,7 @@
 //! - Each file's spans are shifted by its offset in a virtual concatenation
 //!   of all sources ([`SourceMap`]), so span-keyed checker tables never
 //!   collide and diagnostics map back to the right file.
+pub mod script;
 mod sugar;
 
 use crate::ast::*;
@@ -75,8 +76,37 @@ pub struct SourceMap {
     pub files: Vec<SourceFile>,
     /// Qualified display name of each renamed item (`@demo/geometry::area`).
     pub qualified: BTreeMap<String, String>,
+    /// Optional projections from executable script text to the user's source.
+    pub expansions: BTreeMap<usize, SourceExpansion>,
 }
+
+#[derive(Debug, Clone)]
+pub struct SourceExpansion {
+    /// File index of the original script.
+    pub original: usize,
+    pub spans: Vec<vesper_syntax::sugar_expand::SugarSourceSpan>,
+}
+
 impl SourceMap {
+    /// Project a file-local diagnostic for display, leaving backend spans unchanged.
+    pub fn for_display(&self, input: &PackageDiagnostic) -> PackageDiagnostic {
+        let Some(expansion) = input.file.and_then(|file| self.expansions.get(&file)) else {
+            return input.clone();
+        };
+        let project = |span: &Span| {
+            vesper_syntax::sugar_expand::original_span(&expansion.spans, span.clone())
+        };
+        let mut diagnostic = input.diagnostic.clone();
+        diagnostic.span = project(&diagnostic.span);
+        for label in &mut diagnostic.related {
+            label.span = project(&label.span);
+        }
+        PackageDiagnostic {
+            file: Some(expansion.original),
+            diagnostic,
+        }
+    }
+
     /// Every source concatenated at its base offset (separated by `\n`).
     pub fn combined(&self) -> String {
         let mut out = String::new();
@@ -1046,7 +1076,7 @@ fn escape_component(s: &str, out: &mut String) {
 /// The internal name of `item` in module `path` of package `name`: escaped
 /// components joined by `__` (`@demo/geometry` `util` `abs` ->
 /// `demo__geometry__util__abs`). The encoding is injective.
-fn mangled(name: &str, path: &[String], item: &str) -> String {
+pub(crate) fn mangled(name: &str, path: &[String], item: &str) -> String {
     let mut out = String::new();
     let (scope, pkg) = name
         .trim_start_matches('@')
@@ -1275,12 +1305,26 @@ impl Loader<'_> {
         });
         self.by_path.insert(canonical.clone(), index);
         stack.push((canonical, name.as_str().to_owned()));
+        self.dependencies(index, &manifest, dir, &shown, &manifest_shown, stack)?;
+        stack.pop();
+        Ok(Some(index))
+    }
+
+    fn dependencies(
+        &mut self,
+        index: usize,
+        manifest: &Manifest,
+        dir: &Path,
+        shown: &Path,
+        manifest_shown: &str,
+        stack: &mut Vec<(PathBuf, String)>,
+    ) -> Result<(), String> {
         // Optional dependencies are enabled only through features, which
         // package checking does not select yet, so they are not loaded.
         for (dep_name, dep) in manifest.dependencies.iter().filter(|(_, d)| !d.optional) {
             let Some(path) = &dep.path else {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!(
@@ -1294,7 +1338,7 @@ impl Loader<'_> {
             let dep_dir = dir.join(path);
             if !dep_dir.join("Loom.toml").is_file() {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!("dependency {}: no Loom.toml in '{path}'", dep_name.as_str()),
@@ -1310,7 +1354,7 @@ impl Loader<'_> {
             let found = &self.packages[dep_index];
             if found.name != *dep_name {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!(
@@ -1324,7 +1368,7 @@ impl Loader<'_> {
             }
             if !dep.version.matches(&found.manifest.package.version) {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!(
@@ -1341,8 +1385,7 @@ impl Loader<'_> {
                 .deps
                 .insert(dep_name.as_str().to_owned(), dep_index);
         }
-        stack.pop();
-        Ok(Some(index))
+        Ok(())
     }
 
     /// Read the `.vsys` files `[package] vsys` names: relative paths inside

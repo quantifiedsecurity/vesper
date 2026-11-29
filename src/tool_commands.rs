@@ -47,6 +47,9 @@ pub const TEE_TOOL: &str = "tee";
 /// The tool binary `vesper verify --refute` runs (it links Crucible).
 pub const REFUTE_TOOL: &str = "refute";
 
+/// The Wasmtime host lives in Loom's sandbox crate.
+pub const SANDBOX_TOOL: &str = "script-sandbox";
+
 /// The file name of the executable for `tool` on this host.
 pub fn binary_name(tool: &str) -> String {
     format!("vesper-{tool}{}", env::consts::EXE_SUFFIX)
@@ -70,14 +73,16 @@ pub fn locate(tool: &str) -> Option<PathBuf> {
         {
             dirs.push(dir);
         }
+        let crate_dir = if tool == SANDBOX_TOOL {
+            "../crates/vesper-loom-sandbox/bin"
+        } else {
+            "../crates/vesper-tools/bin"
+        };
         for dir in dirs {
             // Cargo puts the tools beside `vesper`. Bazel builds them at
             // `<bin>/crates/vesper-tools/bin/`, next to `<bin>/bin/vesper`
             // (outputs and runfiles alike; `//:vesper_shipped` carries them).
-            for candidate in [
-                dir.join(&name),
-                dir.join("../crates/vesper-tools/bin").join(&name),
-            ] {
+            for candidate in [dir.join(&name), dir.join(crate_dir).join(&name)] {
                 if executable(&candidate) {
                     return Some(candidate);
                 }
@@ -109,6 +114,10 @@ fn executable(path: &Path) -> bool {
 
 /// The error for a known tool whose binary is missing.
 pub fn missing(tool: &str) -> String {
+    if tool == SANDBOX_TOOL {
+        return "script sandbox host `vesper-script-sandbox` is missing; build it with \
+            `cargo build -p vesper-loom-sandbox --bin vesper-script-sandbox` and install it beside vesper".into();
+    }
     format!(
         "`vesper {tool}` is provided by the `vesper-{tool}` tool, which was not found next to \
          the vesper executable or on PATH; build it with `cargo build -p vesper-tools` (or \
@@ -124,6 +133,13 @@ pub fn run(tool: &str, args: &[OsString]) -> Result<ExitStatus, String> {
     command.args(args);
     if let Ok(exe) = env::current_exe() {
         command.env(COMPILER_ENV, exe);
+    }
+    #[cfg(unix)]
+    if tool == SANDBOX_TOOL {
+        use std::os::unix::process::CommandExt;
+        // Like a cached native script, the sandbox should receive signals
+        // addressed to the launching PID.
+        return Err(format!("{}: {}", binary.display(), command.exec()));
     }
     command
         .status()
