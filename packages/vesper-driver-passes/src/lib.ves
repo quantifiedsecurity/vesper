@@ -87,17 +87,15 @@ fn step_ebpf_build() -> u32 {
     3
 }
 
+// 5 (`EmitCst`) and 6 (`ReportSyntax`) moved to the driver's own parse
+// (front.ves, #1893).
 fn step_parse() -> u32 {
     4
 }
 
-fn step_emit_cst() -> u32 {
-    5
-}
-
-fn step_report_syntax() -> u32 {
-    6
-}
+// The driver reports every syntax error itself (`parse_front`); a session
+// parse with any left is the driver's bug.
+const UNREPORTED_SYNTAX: Str = "driver: the session's parse has syntax errors the driver did not report";
 
 fn step_package_vsys() -> u32 {
     7
@@ -511,22 +509,23 @@ fn drive(
         return ebpf_build(inout s, in o);
     }
     let emit_cst_format = c == cmd_emit() && is(in o, slot_format(), in "cst");
-    // The driver's parse is the parse swap's: with that swap off
-    // (`VESPER_HYBRID_SWAPS`), the session parses.
-    let front = !package && dh_front_begin() == 1;
+    // The driver parses a standalone source in every swap set
+    // (`VESPER_HYBRID_SWAPS`); `dh_front_begin` starts its stats clock. A
+    // package's load parsed it, and `--emit cst` of a package is refused
+    // at the load.
+    let front = !package;
+    if front {
+        dh_front_begin();
+    }
     if emit_cst_format && front {
         let input = value(in o, slot_input());
-        match cst_text(in source.as_slice(), in input.as_slice(), o.json) {
-            Option::Some(cst) => {
-                emit_report(in cst.report.as_slice());
-                return write_output(inout s, in o, in cst.text.as_slice());
-            },
-            Option::None => (),
-        }
+        let cst = cst_text(in source.as_slice(), in input.as_slice(), o.json);
+        emit_report(in cst.report.as_slice());
+        return write_output(inout s, in o, in cst.text.as_slice());
     }
     let mut r = declined();
     let mut sugared = false;
-    if front && !emit_cst_format {
+    if front {
         let input = value(in o, slot_input());
         match parse_front(in source, in input.as_slice(), o.json, o.include_tests) {
             FrontParse::ParsedClean(words) => {
@@ -543,7 +542,7 @@ fn drive(
                 }
                 sugared = true;
             },
-            // `ReportSyntax`'s report, without the session's `Parse`.
+            // The syntax errors' report, without the session's `Parse`.
             FrontParse::SyntaxErrors(n, report) => {
                 emit_report(in report.as_slice());
                 return count_error(wrapping_i64(n), in "syntax error(s)");
@@ -562,7 +561,10 @@ fn drive(
     // declarations.
     let held = r != declined() && !sugared && !o.include_tests;
     if r == declined() {
-        // A package's load parsed it (the assembled module).
+        // A package's load parsed it (the assembled module); a standalone
+        // source the driver declines declares Forge `macro`s, which only
+        // the session's `Parse` expands (a checked program, or the
+        // expansion's error).
         r = if package {
             0
         } else {
@@ -572,16 +574,8 @@ fn drive(
     if is_failure(r) {
         return pass_failed(in s, r);
     }
-    if emit_cst_format {
-        return emit_text(inout s, in o, step_emit_cst(), in "".as_bytes());
-    }
     if r > 0 {
-        let q = step(inout s, step_report_syntax());
-        if is_failure(q) {
-            return pass_failed(in s, q);
-        }
-        emit_diagnostics(in s);
-        return count_error(r, in "syntax error(s)");
+        return error(in UNREPORTED_SYNTAX.as_bytes());
     }
     let lib = lib_mode(in o);
     let r = step(inout s, step_package_vsys());

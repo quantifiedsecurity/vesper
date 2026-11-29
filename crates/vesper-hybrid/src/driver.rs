@@ -340,12 +340,14 @@ enum Step {
     // to the world it holds (#2024), and 11 (`EmitInterface`, the package
     // name of an interface export) to the Vesper driver's manifest read
     // (#1893), and 15 (`VerifiedBuild`) into the Vesper driver's verified
-    // build (#1895); numbers are not reused.
+    // build (#1895), and 5 (`EmitCst`) and 6 (`ReportSyntax`) to the
+    // Vesper driver's own parse and syntax report (#1893); numbers are not
+    // reused.
     Load = 2,
     EbpfBuild = 3,
+    /// A standalone source the Vesper driver declines: one whose sugar
+    /// expansion declares Forge `macro`s.
     Parse = 4,
-    EmitCst = 5,
-    ReportSyntax = 6,
     PackageVsys = 7,
     VsysRun = 8,
     Check = 9,
@@ -384,12 +386,10 @@ enum Step {
     WorldBegin = 81,
 }
 
-const STEPS: [Step; 33] = [
+const STEPS: [Step; 31] = [
     Step::Load,
     Step::EbpfBuild,
     Step::Parse,
-    Step::EmitCst,
-    Step::ReportSyntax,
     Step::PackageVsys,
     Step::VsysRun,
     Step::Check,
@@ -524,8 +524,6 @@ impl Session {
                 Ok(0)
             }
             Step::Parse
-            | Step::EmitCst
-            | Step::ReportSyntax
             | Step::Check
             | Step::CheckUntyped
             | Step::CheckTensor
@@ -835,11 +833,12 @@ pub mod host {
         })
     }
 
-    /// 1 when the Vesper driver parses a standalone source itself (the
-    /// parse swap is installed), else 0.
+    /// The Vesper driver starts parsing a standalone source itself (in
+    /// every swap set); always 1.
     #[unsafe(no_mangle)]
     pub extern "C" fn hd_front_begin() -> u32 {
-        u32::from(crate::vesper_hybrid::driver_parse_begin())
+        crate::vesper_hybrid::driver_parse_begin();
+        1
     }
 
     /// `crate::write(None, ..)` of `cli()`: `text` to stdout, 0 or `FAIL`

@@ -6,14 +6,14 @@
 
 use super::*;
 
-/// Tag byte for `self.text` when `ReportSyntax` / `CheckReport` hands JSON
+/// Tag byte for `self.text` when `CheckReport` hands JSON
 /// diagnostics to `@vesper/driver::diagnostics_json` (single file).
 const DIAG_JSON_SINGLE: u8 = 0;
 /// Tag byte for `self.text` when `CheckReport` hands JSON diagnostics to
 /// `@vesper/driver::package_diagnostics_json` (package).
 const DIAG_JSON_PACKAGE: u8 = 1;
-/// Tag byte for `self.text` when `ReportSyntax` / `CheckReport` hands stderr
-/// diagnostic chunks to `packages/vesper-driver-passes/src/lib.ves` (`emit_diagnostics`).
+/// Tag byte for `self.text` when `CheckReport` hands stderr diagnostic
+/// chunks to `packages/vesper-driver-passes/src/lib.ves` (`emit_diagnostics`).
 const DIAG_TEXT_STREAM: u8 = 2;
 
 /// Chunk tags inside `DIAG_TEXT_STREAM`.
@@ -223,8 +223,6 @@ impl Session {
                 let parsed = match &self.loaded {
                     // A package's load parses it (`package_loaded`).
                     Some(_) => return Err("driver: a package is parsed by its load".into()),
-                    // `--emit cst` parses in its own pass.
-                    None if o.command == "emit" && o.format() == "cst" => return Ok(0),
                     None => {
                         let (source, parsed, map) = vesper::forge_frontend::parse_compiler_input(
                             &self.original,
@@ -247,32 +245,6 @@ impl Session {
                 let n = count(parsed.diagnostics.len());
                 self.parsed = Some(parsed);
                 Ok(n)
-            }
-            Step::EmitCst => {
-                let original = &self.original;
-                let core = parser::parse(original);
-                let syntax = if core.diagnostics.is_empty() {
-                    core.syntax()
-                } else if let Ok(surface) =
-                    parser::parse_surface_with_limits(original, Default::default())
-                    && surface.diagnostics.is_empty()
-                {
-                    surface.syntax()
-                } else {
-                    crate::diagnostics(o.input(), original, &core.diagnostics, o.json);
-                    core.syntax()
-                };
-                self.text = format!("{syntax:#?}\n").into_bytes();
-                Ok(0)
-            }
-            Step::ReportSyntax => {
-                let ds = &self.parsed()?.diagnostics;
-                self.text = if o.json {
-                    encode_diagnostics_json_stream(ds, &self.source_map)
-                } else {
-                    encode_diagnostics_text_stream(o.input(), &self.original, ds, &self.source_map)
-                };
-                Ok(0)
             }
             Step::Check => {
                 let checked = check::check(&self.parsed()?.module);
