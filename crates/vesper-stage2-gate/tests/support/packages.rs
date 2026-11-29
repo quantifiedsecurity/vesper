@@ -522,6 +522,10 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
+        "vesper-tour",
+        "the language tour's engine, built by stage A as a bare core module and run under Wasmtime with no imports (tests/tour.rs, #2978)",
+    ),
+    (
         "vesper-compiler",
         "Stage 1 front end, checked as one unit; bootstrap/stage1.lock under the seed C runner (tests/seed_runner.rs)",
     ),
