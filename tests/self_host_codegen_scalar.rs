@@ -231,6 +231,7 @@ fn unary(w: &World, f: &FunctionIr, op: &str, v: u32, span: &vesper::ast::Span) 
         return match conversion {
             Conversion::Widen => "convert widen".into(),
             Conversion::Wrapping => format!("convert wrapping {}", to.name()),
+            Conversion::Saturating => format!("convert saturating {} {}", from.name(), to.name()),
             Conversion::Narrow => {
                 let mut s = format!("convert narrow {} {}", from.name(), to.name());
                 if overflow {
@@ -527,6 +528,26 @@ fn count(dump: &str, seen: &mut std::collections::BTreeMap<String, usize>) {
 }
 
 #[test]
+fn saturating_cast_decisions_match_rust() {
+    let parsed = vesper::parser::parse(
+        "fn narrow(x: i64) -> u8 { x as| u8 } fn wide(x: u128) -> i8 { x as| i8 }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    let program = vesper::ffi_lowering::drops::lower_world(world);
+    let (input, _) = ir_words::program_input(world, &program).expect("encode casts");
+    let rust = decisions(world, &program);
+    let vesper = package()
+        .entry("codegen_scalar_decisions", false)
+        .text(&input);
+    assert!(rust.contains("convert saturating i64 u8"), "{rust}");
+    assert!(rust.contains("convert wide Saturating u128 i8"), "{rust}");
+    assert_eq!(first_difference(&rust, &vesper), None);
+}
+
+#[test]
 fn vesper_decisions_match_rust() {
     let entry = package().entry("codegen_scalar_decisions", true);
     let (mut bad, mut skipped, mut fns, mut lines) = (0, 0, 0, 0);
@@ -562,7 +583,7 @@ fn vesper_decisions_match_rust() {
 
 /// Operator names an operator mutant cycles through: every family of
 /// `expr_at`'s arms, with names that are none of them.
-const UNARY_NAMES: [&str; 18] = [
+const UNARY_NAMES: [&str; 19] = [
     "~",
     "!",
     "-",
@@ -579,6 +600,7 @@ const UNARY_NAMES: [&str; 18] = [
     "sqrt",
     "nearest_f32",
     "saturating_u8",
+    "saturating$u8",
     "to_bits_f64",
     "unknown_op",
 ];
