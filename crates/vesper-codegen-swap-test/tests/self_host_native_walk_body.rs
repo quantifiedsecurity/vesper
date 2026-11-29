@@ -6336,3 +6336,63 @@ fn vesper_failing_sret_calls_match() {
 /// `FAILING_SRET_CALLS`' functions emitted from Vesper, both settings,
 /// both comparisons of a JIT-running host.
 const MIN_FAILING_SRET_EMITTED: u64 = 8;
+
+/// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
+/// parameter, as forge's `delimiters` clears its stack, and of a local.
+const CLEAR_SEQS: &str = "
+fn reset(inout s: ChunkSeq[u64], x: u64) -> u64 {
+    s.push(x);
+    s.clear();
+    s.push(wrapping_add(x, 1));
+    s.len()
+}
+
+fn local_clear(n: u64) -> u64 {
+    let mut s: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..n {
+        s.push(7);
+    }
+    s.clear();
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(3);
+    wrapping_i64(reset(inout s, 4) ^ local_clear(5) ^ s.len())
+}
+";
+
+#[test]
+fn vesper_clear_seqs_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CLEAR_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("clear_seqs", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "clear_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CLEAR_SEQS_EMITTED / 2
+        } else {
+            MIN_CLEAR_SEQS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} clearing functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CLEAR_SEQS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host (7 locally,
+/// none before `SEQ_CLEAR`).
+const MIN_CLEAR_SEQS_EMITTED: u64 = 6;
