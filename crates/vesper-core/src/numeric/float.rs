@@ -64,7 +64,9 @@ use crate::ast::Type;
 /// above changes.
 pub const FLOAT_SEMANTICS: &str = "vesper.float.ieee754/1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FloatKind {
     F32,
     F64,

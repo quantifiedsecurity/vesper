@@ -336,6 +336,25 @@ fn scalar_literals_have_fixed_integer_types() {
 }
 
 #[test]
+fn numeric_suffixes_fix_width_and_round_once() {
+    agree(
+        "fn classify(x: f32) -> bool { match x { -1.5f32 => true, _ => false } }
+         fn main() -> (u8, i8, u64, i128, u128, u32, bool) {
+            (0xff_u8, -128i8, 18446744073709551615u64,
+             -170141183460469231731687303715884105728i128,
+             340282366920938463463374607431768211455u128,
+             to_bits_f32(1.0000000596046447753906250000000001f32), classify(-1.5f32))
+         }",
+        "(255, -128, 18446744073709551615, -170141183460469231731687303715884105728, 340282366920938463463374607431768211455, 1065353217, true)",
+    );
+    rejects("fn f() -> i64 { 1u8 }", "E0200");
+    rejects("fn f() -> u8 { 256u8 }", "E0200");
+    rejects("fn f() -> i8 { -129i8 }", "E0200");
+    rejects("fn f(x: u8) { match x { 256u8 => (), _ => () } }", "E0209");
+    rejects("fn f(x: f32) { match x { 0f64 => (), _ => () } }", "E0200");
+}
+
+#[test]
 fn conversions_agree_between_every_pair_of_kinds() {
     for from in INTEGER_KINDS {
         let values = boundaries(from);

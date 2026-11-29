@@ -717,6 +717,7 @@ impl Lower<'_> {
         let mut p = p.clone();
         // Lower a checked constant to the same IR comparison as a literal.
         p.integer_kind = None;
+        p.float_kind = None;
         match &mut p.kind {
             PatternKind::Bind(n) => {
                 let source = n.clone();

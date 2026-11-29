@@ -159,8 +159,8 @@ impl Dump {
             PatternKind::Bind(n) => self.line(d, &format!("P bind {}{s}", q(n))),
             PatternKind::Literal(l) => {
                 let ty = p
-                    .integer_kind
-                    .map(|k| format!(" type={}", q(k.name())))
+                    .literal_kind_name()
+                    .map(|k| format!(" type={}", q(k)))
                     .unwrap_or_default();
                 self.line(d, &format!("P lit {}{ty}{s}", lit(l)))
             }
@@ -998,6 +998,8 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
+        "fn f(x: u8) { match x { 0xff_u8 => -128i8, _ => 127i8, }; 7_f64; 1.0000000596046447753906250000000001f32; 340282366920938463463374607431768211455u128 }",
+        "fn f(x: f32) { match x { -1.5f32 => 1e99f32, 0f32 => 0f32, _ => 1f32 } }",
         r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
@@ -1568,6 +1570,7 @@ fn built_modules_cross_into_vesper_as_words() {
                     kind: PatternKind::Literal(Literal::Int(-7)),
                     span: span.clone(),
                     integer_kind: vesper::numeric::IntegerKind::from_name("i16"),
+                    float_kind: None,
                 },
                 ty: Type::IntLiteral(-(1i128 << 100)),
                 value: int(i128::MIN),

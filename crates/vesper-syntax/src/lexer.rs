@@ -209,6 +209,10 @@ pub enum TokenKind {
     Character,
     #[regex(r"b'([^\\'\r\n]|\\[^\r\n])*'")]
     Byte,
+    #[regex(r"(0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*)([iu](8|16|32|64|128|size))")]
+    SuffixedInt,
+    #[regex(r"[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?f(32|64)")]
+    SuffixedFloat,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
@@ -273,6 +277,21 @@ impl TokenKind {
             Self::Whitespace | Self::Comment | Self::BlockComment | Self::Bom | Self::Shebang
         )
     }
+}
+
+/// The digits and explicit kind of a suffixed integer token.
+pub(crate) fn integer_suffix(text: &str) -> Option<(&str, vesper_core::numeric::IntegerKind)> {
+    vesper_core::numeric::INTEGER_KINDS
+        .into_iter()
+        .chain(vesper_core::numeric::WIDE_INTEGER_KINDS)
+        .find_map(|kind| Some((text.strip_suffix(kind.name())?, kind)))
+}
+
+pub(crate) fn float_suffix(text: &str) -> Option<(&str, vesper_core::numeric::FloatKind)> {
+    use vesper_core::numeric::FloatKind;
+    [FloatKind::F32, FloatKind::F64]
+        .into_iter()
+        .find_map(|kind| Some((text.strip_suffix(kind.name())?, kind)))
 }
 
 /// Decode an integer token with its radix prefix and separators.

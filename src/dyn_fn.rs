@@ -690,6 +690,7 @@ impl Lowering<'_> {
                 hoisted.push(Statement::Let {
                     pat: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(name),
                         span: pat_span,
                     },
@@ -713,6 +714,7 @@ impl Lowering<'_> {
                 hoisted.push(Statement::Let {
                     pat: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(name),
                         span: pat_span,
                     },
@@ -1001,6 +1003,7 @@ impl Lowering<'_> {
                         field(n),
                         Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             kind: PatternKind::Bind(renamed.get(n).cloned().unwrap_or(n.clone())),
                             span,
                         },
@@ -1015,6 +1018,7 @@ impl Lowering<'_> {
                     statements: vec![Statement::Let {
                         pat: Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             kind: PatternKind::Constructor {
                                 name: struct_name.clone(),
                                 fields,

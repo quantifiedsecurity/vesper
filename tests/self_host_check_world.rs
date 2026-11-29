@@ -139,6 +139,7 @@ fn small_sources_match_rust() {
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
         "fn f(x: i64) -> u16 { x as% u8 :> u16 +% 3 as? u16 as| u16 }",
+        "fn f(x: u8) { match x { 255u8 => (), _ => () } } fn g(x: f32) { match x { -1.5f32 => (), _ => () } } fn h(in x: String) { match x { \"word\" => (), _ => () } }",
         "struct P { x: i64, y: i64 } fn g(p: P) -> i64 { p.x * p.y }",
         "enum E { A, B(u8) } fn h(e: E) -> u8 { match e { E::A => 0, E::B(v) => v } }",
         "effect Log { fn log(x: u64) -> u64; } fn k() -> u64 eff [Log] { Log::log(1) + 2 }",

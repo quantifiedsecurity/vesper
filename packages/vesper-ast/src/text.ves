@@ -284,24 +284,45 @@ fn copy_of(in a: ChunkSeq[u64]) -> ChunkSeq[u64] {
 
 // ---------------------------------------------------------------- floats
 
-fn inf_bits() -> u64 {
-    9218868437227405312
+fn inf_bits(binary32: bool) -> u64 {
+    let f32_infinity: u64 = 0x7f800000;
+    let f64_infinity: u64 = 0x7ff0000000000000;
+    if binary32 { f32_infinity } else { f64_infinity }
 }
 
-// The f64 nearest `m * 2^x` (ties to even), `sticky` meaning the true value
-// is slightly above `m * 2^x` (below the next integer multiple).
-fn round_bits(in m: ChunkSeq[u64], x: i64, sticky: bool) -> u64 {
+// Round m * 2^x to the requested IEEE width. A sticky bit marks a
+// nonzero tail below the next multiple of 2^x.
+fn round_bits(in m: ChunkSeq[u64], x: i64, sticky: bool, binary32: bool) -> u64 {
+    let f32_fraction_bits: i64 = 23;
+    let f64_fraction_bits: i64 = 52;
+    let f32_exponent_bias: i64 = 127;
+    let f64_exponent_bias: i64 = 1023;
+    let fraction = if binary32 {
+        f32_fraction_bits
+    } else {
+        f64_fraction_bits
+    };
+    let bias = if binary32 {
+        f32_exponent_bias
+    } else {
+        f64_exponent_bias
+    };
+    let fraction_shift = wrapping_u32(wrapping_u64(fraction));
+    let implicit_bit = wrapping_shl_u64(1, fraction_shift);
+    let carry_bit = wrapping_shl_u64(implicit_bit, 1);
+    let guard_mask = wrapping_sub(wrapping_shl_u64(carry_bit, 1), 1);
     let len = bitlen(in m);
     if len == 0 {
         return 0;
     }
     let lead = wrapping_add(wrapping_sub(wrapping_i64(len), 1), x);
-    if lead > 1023 {
-        return inf_bits();
+    if lead > bias {
+        return inf_bits(binary32);
     }
-    let mut low = wrapping_sub(lead, 52);
-    if low < -1074 {
-        low = -1074;
+    let mut low = wrapping_sub(lead, fraction);
+    let subnormal_lsb = wrapping_sub(1, wrapping_add(bias, fraction));
+    if low < subnormal_lsb {
+        low = subnormal_lsb;
     }
     let shift = wrapping_sub(low, x);
     let mut kept: u64 = 0;
@@ -312,25 +333,26 @@ fn round_bits(in m: ChunkSeq[u64], x: i64, sticky: bool) -> u64 {
         );
     } else {
         let sh = wrapping_u64(shift);
-        kept = bits_at(in m, sh) & 18014398509481983;
+        kept = bits_at(in m, sh) & guard_mask;
         let half = bit(in m, wrapping_sub(sh, 1));
         let rest = sticky || any_below(in m, wrapping_sub(sh, 1));
         if half && (rest || kept & 1 == 1) {
             kept = wrapping_add(kept, 1);
         }
-        if kept == 9007199254740992 {
-            kept = 4503599627370496;
+        if kept == carry_bit {
+            kept = implicit_bit;
             low = wrapping_add(low, 1);
         }
     }
-    if wrapping_add(low, 52) > 1023 {
-        return inf_bits();
+    let exponent = wrapping_add(low, fraction);
+    if exponent > bias {
+        return inf_bits(binary32);
     }
-    if kept < 4503599627370496 {
+    if kept < implicit_bit {
         return kept;
     }
-    let biased = wrapping_u64(wrapping_add(low, 1075));
-    wrapping_shl_u64(biased, 52) | (kept & 4503599627370495)
+    let biased = wrapping_u64(wrapping_add(exponent, bias));
+    wrapping_shl_u64(biased, fraction_shift) | (kept & wrapping_sub(implicit_bit, 1))
 }
 
 const DIGIT_SEPARATOR: u8 = 95;
@@ -360,8 +382,18 @@ fn discard_digit(sticky: bool, exponent: i64, digit: u64, fractional: bool) -> (
     (sticky || digit != 0, scale)
 }
 
-// The f64 bit pattern of Float token `start..end` of `src`.
+// The f64 bit pattern of a decimal source float.
 pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+    parse_float_bits(in src, start, end, false)
+}
+
+// Store the exact binary32 result in the AST's binary64 literal lane.
+pub fn parse_f32(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+    let bits = wrapping_u32(parse_float_bits(in src, start, end, true));
+    to_bits_f64(widen_f64(from_bits_f32(bits)))
+}
+
+fn parse_float_bits(in src: ChunkSeq[u8], start: u64, end: u64, binary32: bool) -> u64 {
     let mut d = ChunkSeq::new[u64]();
     let mut nd: i64 = 0;
     let mut exp: i64 = 0;
@@ -451,7 +483,7 @@ pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     }
     let top = wrapping_add(nd, exp);
     if top > 310 {
-        return inf_bits();
+        return inf_bits(binary32);
     }
     if top < -326 {
         return 0;
@@ -460,7 +492,7 @@ pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
         for k in 0..wrapping_u64(exp) {
             mul_add_small(inout d, 10, 0);
         }
-        return round_bits(in d, 0, false);
+        return round_bits(in d, 0, false, binary32);
     }
     let mut q = ChunkSeq::new[u64]();
     q.push(1);
@@ -493,7 +525,7 @@ pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     m.push(quotient & 4294967295);
     m.push(quotient >> 32);
     trim(inout m);
-    round_bits(in m, wrapping_neg_i64(k), d.len() != 0)
+    round_bits(in m, wrapping_neg_i64(k), d.len() != 0, binary32)
 }
 
 test {

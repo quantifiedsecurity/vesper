@@ -694,6 +694,15 @@ pub struct Pattern {
     /// Declared integer kind of a constant lowered to a literal pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_kind: Option<crate::numeric::IntegerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_kind: Option<crate::numeric::FloatKind>,
+}
+impl Pattern {
+    pub fn literal_kind_name(&self) -> Option<&'static str> {
+        self.integer_kind
+            .map(crate::numeric::IntegerKind::name)
+            .or_else(|| self.float_kind.map(crate::numeric::FloatKind::name))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PatternKind {

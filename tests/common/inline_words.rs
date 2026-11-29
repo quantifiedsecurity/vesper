@@ -1091,6 +1091,7 @@ impl Reader<'_> {
         let end = self.next() as usize;
         Pattern {
             integer_kind: None,
+            float_kind: None,
             kind,
             span: start..end,
         }

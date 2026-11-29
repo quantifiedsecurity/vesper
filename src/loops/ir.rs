@@ -114,6 +114,7 @@ impl Lower<'_> {
                         Op::Bind {
                             pattern: Pattern {
                                 integer_kind: None,
+                                float_kind: None,
                                 kind: PatternKind::Bind(slot.clone()),
                                 span: at.clone(),
                             },

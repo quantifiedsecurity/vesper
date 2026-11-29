@@ -257,8 +257,8 @@ impl<'m> Writer<'m> {
             PatternKind::Bind(n) => (2, self.name(n), 0, 0),
             PatternKind::Literal(l) => {
                 let l = self.lit(l);
-                let k = match p.integer_kind {
-                    Some(k) => self.name(k.name()),
+                let k = match p.literal_kind_name() {
+                    Some(k) => self.name(k),
                     None => NONE,
                 };
                 (3, l, k, 0)

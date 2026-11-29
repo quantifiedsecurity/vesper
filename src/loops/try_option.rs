@@ -191,6 +191,7 @@ fn rewrite_expr(
                         statements: vec![Statement::Let {
                             pat: Pattern {
                                 integer_kind: None,
+                                float_kind: None,
                                 kind: PatternKind::Bind(scrutinee.clone()),
                                 span: fresh(next),
                             },
@@ -230,6 +231,7 @@ fn rewrite_expr(
     };
     let constructor = |constructor: &str, binder: Option<String>, span: Span| Pattern {
         integer_kind: None,
+        float_kind: None,
         kind: PatternKind::Constructor {
             name: constructor.into(),
             fields: binder
@@ -239,6 +241,7 @@ fn rewrite_expr(
                         "0".into(),
                         Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             kind: PatternKind::Bind(name),
                             span: question.clone(),
                         },
