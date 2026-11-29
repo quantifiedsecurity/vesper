@@ -6396,3 +6396,127 @@ fn vesper_clear_seqs_match() {
 /// both settings, both comparisons of a JIT-running host (7 locally,
 /// none before `SEQ_CLEAR`).
 const MIN_CLEAR_SEQS_EMITTED: u64 = 6;
+
+/// Product locals, narrow field reads and bound continuations in a
+/// handler's graphs (#2829): a struct local lent `inout` in the handled
+/// body (`bumped`), a struct error whose narrow field the `raise` clause
+/// reads (`kind_of`), narrow field reads of a parameter and a local
+/// (`kinded`, `local_kind`), and a `raise(error, resume)` clause taken at
+/// two raises (`resumed`). `probe` reads a narrow field of a call's
+/// struct result, which the plan leaves to the walk
+/// (`body_opaque_products`).
+const HANDLED_PRODUCTS: &str = "
+copy struct Status {
+    code: i32,
+    ok: bool
+}
+struct Out {
+    status: Status,
+    n: u64
+}
+copy struct Err {
+    kind: u8,
+    at: u64
+}
+struct Pair {
+    a: u64,
+    b: u64
+}
+fn run(x: u64) -> Out eff [Fail[ArithOverflow]] {
+    let y = x * 4611686018427387904;
+    Out { status: Status { code: -3, ok: x > 1 }, n: y }
+}
+fn probe(x: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        let out = run(x);
+        let c = out.status.code;
+        let k = if c == -3 { 5 } else { 6 };
+        if out.status.ok { wrapping_add(out.n, k) } else { k }
+    } with {
+        return v => v,
+        raise(_, _) => 9,
+    }
+}
+fn bump(inout p: Pair, by: u64) {
+    p.a = wrapping_add(p.a, by);
+    p.b = wrapping_add(p.b, 1);
+}
+fn grow(x: u64) -> u64 eff [Fail[ArithOverflow]] {
+    x * 4611686018427387904
+}
+fn bumped(x: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        let mut p = Pair { a: x, b: 0 };
+        bump(inout p, grow(x));
+        bump(inout p, 2);
+        wrapping_add(p.a, p.b)
+    } with {
+        return v => v,
+        raise(_, _) => 11,
+    }
+}
+fn resumed(x: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        wrapping_add(grow(x), grow(wrapping_add(x, 1)))
+    } with {
+        return v => v,
+        raise(error, resume) => 13,
+    }
+}
+fn check(x: u64) -> u64 eff [Fail[Err]] {
+    if x > 3 {
+        Fail::raise(Err { kind: 4, at: x });
+    }
+    wrapping_add(x, 1)
+}
+fn kind_of(x: u64) -> u64 {
+    handle Fail[Err] in {
+        check(x)
+    } with {
+        return v => v,
+        raise(e, _) => wrapping_add(1000, widen_u64(e.kind)),
+    }
+}
+struct Tag {
+    t: u8,
+    n: u64
+}
+fn local_kind(x: u8) -> u64 {
+    let g = Tag { t: x, n: 1 };
+    wrapping_add(g.n, widen_u64(g.t))
+}
+fn kinded(in e: Err) -> u64 {
+    wrapping_add(1000, widen_u64(e.kind))
+}
+fn main() -> u64 {
+    let e = Err { kind: 2, at: 3 };
+    kinded(in e) ^ local_kind(200) ^ resumed(0) ^ resumed(3) ^ probe(0) ^ probe(1) ^ probe(2) ^ bumped(0) ^ bumped(5) ^ kind_of(2) ^ kind_of(9)
+}
+";
+
+#[test]
+fn vesper_handled_products_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_PRODUCTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("handled_products", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "handled_products: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // bumped, kind_of, kinded, local_kind and resumed, at least once
+        // in each build.
+        let min_emitted = if cross() { 5 } else { 10 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} handled-product functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

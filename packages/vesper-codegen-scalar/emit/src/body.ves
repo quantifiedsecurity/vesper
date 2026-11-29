@@ -1154,12 +1154,17 @@ pub struct Body {
     snames: ChunkSeq[u64],
     sslots: ChunkSeq[u64],
     // The handlers in scope, outermost first: exit, dispatch and selector,
-    // the result's kind, the `raise` clause's error name and plan (a word
-    // position), and its captures (names and slots from `hcap_a`).
+    // the result's kind, the `raise` clause's error and continuation names
+    // and plan (a word position), and its captures (names and slots from
+    // `hcap_a`).
     hexit: ChunkSeq[u32],
     hdispatch: ChunkSeq[u32],
     hkind: ChunkSeq[u64],
     herr: ChunkSeq[u64],
+    hcont: ChunkSeq[u64],
+    // The continuations bound so far (`Codegen::closures`' length): each
+    // bound one's control tag is the count after it (#2829).
+    continuations: u64,
     hclause: ChunkSeq[u64],
     hcap_a: ChunkSeq[u64],
     hcap_n: ChunkSeq[u64],
@@ -4502,11 +4507,15 @@ impl Body {
                     let off = w.next();
                     ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(off));
                 }
-                // A struct field lent `in` is its address.
+                // A struct field lent `in` is its address. A scalar field
+                // is `Codegen::expr` of the field, which coerces the load
+                // to the field's type (a narrow one, #2829) before the
+                // instruction's own coercion.
                 if flane == LANE_PRODUCT {
                     ptr
                 } else {
-                    ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+                    let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
+                    body_coerce(inout b, loaded, post, self.optimize)
                 }
             }
         } else if kind == INST_SPLIT_WORD {
@@ -5046,6 +5055,7 @@ impl Body {
         let ret_name = w.next();
         // The `raise` clause, emitted at each raise of the body.
         let err_name = w.next();
+        let cont_name = w.next();
         let clause = w.at;
         let clause_len = w.next();
         w.at = wrapping_add(w.at, clause_len);
@@ -5053,6 +5063,7 @@ impl Body {
         self.hdispatch.push(dispatch.id);
         self.hkind.push(kind);
         self.herr.push(err_name);
+        self.hcont.push(cont_name);
         self.hclause.push(clause);
         self.hcap_a.push(self.hcap_names.len());
         self.hcap_n.push(captured_names.len());
@@ -5063,6 +5074,7 @@ impl Body {
         let hd = self.hdispatch.pop();
         let hk = self.hkind.pop();
         let he = self.herr.pop();
+        let hn_cont = self.hcont.pop();
         let hc = self.hclause.pop();
         let ha = self.hcap_a.pop();
         let hn = self.hcap_n.pop();
@@ -5109,7 +5121,7 @@ impl Body {
     // `perform_values` of a raise of `error` that the handler at `depth`
     // takes (#2657): the handler's captures copied (the clause's whole
     // scope) and the error bound to the clause's name; the continuation's
-    // entry block; the clause, its result coerced to the handler's and
+    // entry block, and a bound continuation's control tag; the clause, its result coerced to the handler's and
     // jumped to its dispatch; then emission goes on in the entry.
     fn perform(
         inout self,
@@ -5135,6 +5147,13 @@ impl Body {
         self.bind_name(inout b, at64(in self.herr, depth), error);
         let entry = create_block(inout b);
         let resumed = append_block_param(inout b, entry, ty_i64());
+        // A bound continuation is the next closure's control tag.
+        let cont_name = at64(in self.hcont, depth);
+        if cont_name != NO_LOCAL {
+            self.continuations = wrapping_add(self.continuations, 1);
+            let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(self.continuations));
+            self.bind_name(inout b, cont_name, tag);
+        }
         let back = w.at;
         w.at = at64(in self.hclause, depth);
         let out = self.nested(inout b, inout m, inout w);
@@ -5647,6 +5666,8 @@ pub fn emit_body_words(
         hdispatch: ChunkSeq::new[u32](),
         hkind: ChunkSeq::new[u64](),
         herr: ChunkSeq::new[u64](),
+        hcont: ChunkSeq::new[u64](),
+        continuations: 0,
         hclause: ChunkSeq::new[u64](),
         hcap_a: ChunkSeq::new[u64](),
         hcap_n: ChunkSeq::new[u64](),
