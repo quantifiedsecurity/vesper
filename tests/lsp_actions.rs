@@ -414,6 +414,40 @@ fn direct_policy_provenance_is_bounded_before_lint_preparation() {
 }
 
 #[test]
+fn field_shorthand_quick_fix_respects_selection() {
+    let source = "copy struct Pair { a: u64, b: u64 }
+fn build(a: u64, b: u64) -> Pair { Pair { a: a, b: b } }";
+    let idx = index(source);
+    let document = ActionDocument::new(URI, 10, source, &idx).unwrap();
+    let actions = code_actions(
+        &document,
+        document.stamp(),
+        selection(&idx, "b: b"),
+        ActionRequest::QuickFix,
+        &Policy::default(),
+        ConfigProvenance::Default,
+    )
+    .unwrap();
+    assert_eq!(actions.len(), 1);
+    let wire = actions[0].to_json();
+    let after = apply_json(source, 10, &wire["edit"]);
+    assert_eq!(after, source.replace("b: b", "b"));
+    compatible(source, &after);
+    assert!(
+        code_actions(
+            &document,
+            document.stamp(),
+            range(&idx, 0, source.len()),
+            ActionRequest::FixAllUnusedEffects,
+            &Policy::default(),
+            ConfigProvenance::Default,
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
 fn utf16_caret_selects_the_finding_with_an_exclusive_end() {
     let idx = index(TWO);
     let doc = ActionDocument::new(URI, 4, TWO, &idx).unwrap();

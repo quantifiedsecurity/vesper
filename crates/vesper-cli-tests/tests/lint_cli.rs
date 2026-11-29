@@ -72,6 +72,47 @@ fn check(path: &Path) {
     );
 }
 #[test]
+fn field_shorthand_fixes_local_names_and_preserves_comments() {
+    let source = "copy struct Pair { a: u64, b: u64 }
+fn main() -> u64 {
+    let a: u64 = 40;
+    let b: u64 = 2;
+    let p = Pair { a: a, b: /* keep */ b };
+    wrapping_add(p.a, p.b)
+}";
+    let f = Fixture::new(source);
+    let found = findings(&f.json(&["--json"]), "L0104");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["fixable"], true);
+    let report = f.json(&["--fix", "--semver-safe", "--json"]);
+    assert_eq!(report["applied_edits"], 1);
+    assert_eq!(f.text(), source.replace("a: a,", "a,"));
+    assert!(findings(&f.json(&["--json"]), "L0104").is_empty());
+    check(&f.path);
+}
+
+#[test]
+fn field_shorthand_fix_keeps_an_unmapped_effect_row() {
+    let source = "effect A { fn a(); }
+effect B { fn b(); }
+effect alias PairEffects = [A, B];
+copy struct Pair { a: u64 }
+fn main() -> u64 eff [PairEffects] {
+    let a: u64 = 42;
+    Pair { a: a }.a
+}";
+    let f = Fixture::new(source);
+    let before = f.json(&["--json"]);
+    assert_eq!(findings(&before, "L0104").len(), 1);
+    let unused = findings(&before, "L0102");
+    assert_eq!(unused.len(), 2);
+    assert!(unused.iter().all(|finding| finding["fixable"] == false));
+    let after = f.json(&["--fix", "--json"]);
+    assert_eq!(after["applied_edits"], 1);
+    assert_eq!(f.text(), source.replace("Pair { a: a }", "Pair { a }"));
+}
+
+#[test]
 fn unused_effects_fix_rechecks_disappears_and_is_semver_compatible() {
     let source = "effect Audit { fn event(); }\nfn identity(x: u64) -> u64 eff [/* keep */ Audit] { x }\nfn main() -> u64 eff [Audit] { identity(42) }\n";
     let f = Fixture::new(source);

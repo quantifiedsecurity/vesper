@@ -15,7 +15,10 @@ fn defaults_and_actual_documented_toml_rules() {
         p.severity(LintName::UnusedEffectCapability),
         Some(Severity::Warn)
     );
-    assert_eq!(p.rules().len(), 2);
+    assert_eq!(p.rules().len(), 3);
+    assert_eq!(p.severity(LintName::FieldShorthand), Some(Severity::Warn));
+    let p = parse("lints.vesper.field_shorthand = 'deny'").unwrap();
+    assert_eq!(p.severity(LintName::FieldShorthand), Some(Severity::Deny));
     let p = parse(include_str!("../examples/Loom.lint.toml")).unwrap();
     assert_eq!(
         p.severity(LintName::UnusedEffectCapability),

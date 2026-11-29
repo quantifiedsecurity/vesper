@@ -3,6 +3,8 @@ use crate::FindingKind;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+const LINT_COUNT: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -33,6 +35,7 @@ pub enum LintName {
     MissedFipOpportunity,
     EarlyCancelCheckpoint,
     UnredactedPiiBoundary,
+    FieldShorthand,
 }
 impl LintName {
     pub fn as_str(self) -> &'static str {
@@ -44,12 +47,13 @@ impl LintName {
             Self::MissedFipOpportunity => "missed_fip_opportunity",
             Self::EarlyCancelCheckpoint => "early_cancel_checkpoint",
             Self::UnredactedPiiBoundary => "unredacted_pii_boundary",
+            Self::FieldShorthand => "field_shorthand",
         }
     }
     pub fn available(self) -> bool {
         matches!(
             self,
-            Self::OverbroadInoutProjection | Self::UnusedEffectCapability
+            Self::OverbroadInoutProjection | Self::UnusedEffectCapability | Self::FieldShorthand
         )
     }
     fn parse(name: &str) -> Result<Self, PolicyError> {
@@ -61,6 +65,7 @@ impl LintName {
             "missed_fip_opportunity" => Self::MissedFipOpportunity,
             "early_cancel_checkpoint" => Self::EarlyCancelCheckpoint,
             "unredacted_pii_boundary" => Self::UnredactedPiiBoundary,
+            "field_shorthand" => Self::FieldShorthand,
             _ => return Err(error(ErrorKind::UnknownRule, "unknown Vesper lint name")),
         })
     }
@@ -163,6 +168,7 @@ impl Default for Policy {
             levels: BTreeMap::from([
                 (LintName::OverbroadInoutProjection, Severity::Warn),
                 (LintName::UnusedEffectCapability, Severity::Warn),
+                (LintName::FieldShorthand, Severity::Warn),
             ]),
             configured: BTreeSet::new(),
             usage: PolicyUsage::default(),
@@ -214,7 +220,7 @@ impl Policy {
     /// Direct typed entry point with duplicate/name/unavailable-deny checks.
     pub fn from_rules(rules: &[Rule], limits: PolicyLimits) -> Result<Self, PolicyError> {
         limits.validate()?;
-        if rules.len() > 7 || rules.len() + 1 > limits.nodes {
+        if rules.len() > LINT_COUNT || rules.len() + 1 > limits.nodes {
             return Err(error(ErrorKind::Limit, "policy rule count limit"));
         }
         let mut policy = Self::default();
@@ -256,6 +262,7 @@ impl Policy {
             FindingKind::UnusedEffectCapability { .. } => LintName::UnusedEffectCapability,
             FindingKind::OverbroadInoutProjection { .. } => LintName::OverbroadInoutProjection,
             FindingKind::OverlyRestrictiveMode { .. } => LintName::OverlyRestrictiveMode,
+            FindingKind::FieldShorthand { .. } => LintName::FieldShorthand,
         };
         self.levels.get(&lint).copied().unwrap_or(Severity::Warn)
     }
@@ -317,7 +324,7 @@ impl Policy {
                     let rules = value
                         .as_table()
                         .ok_or(error(ErrorKind::Shape, "lints.vesper must be a table"))?;
-                    if rules.len() > 7 {
+                    if rules.len() > LINT_COUNT {
                         return Err(error(ErrorKind::Limit, "policy rule count limit"));
                     }
                     for (name, value) in rules {

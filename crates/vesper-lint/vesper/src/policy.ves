@@ -1937,6 +1937,11 @@ fn validate_tree(in t: Toml, inout b: Budget) eff [Fail[LintFail]] {
 }
 
 // The policy's lints, in `LintName` order; 7 for an unknown name.
+const LINT_FIELD_SHORTHAND: u64 = 7;
+const LINT_COUNT: u64 = 8;
+const LINT_POLICY_WORDS: u64 = 13;
+const FIRST_UNAVAILABLE_LINT: u64 = 2;
+
 fn lint_name(in t: Toml, e: TEnt) -> u64 {
     let s = widen_u64(e.kstart);
     let l = widen_u64(e.klen);
@@ -1954,8 +1959,10 @@ fn lint_name(in t: Toml, e: TEnt) -> u64 {
         5
     } else if text_is(in t, s, l, in "unredacted_pii_boundary") {
         6
+    } else if text_is(in t, s, l, in "field_shorthand") {
+        LINT_FIELD_SHORTHAND
     } else {
-        7
+        LINT_COUNT
     }
 }
 
@@ -2013,7 +2020,7 @@ fn extract(in t: Toml, inout b: Budget, inout levels: ChunkSeq[u64]) eff [Fail[L
             if !is_table(value.kind) {
                 fail(P_VESPER_SHAPE);
             }
-            if widen_u64(value.count) > 7 {
+            if widen_u64(value.count) > LINT_COUNT {
                 fail(P_RULE_COUNT);
             }
             let mut rules = ChunkSeq::new[u32]();
@@ -2043,15 +2050,19 @@ fn extract(in t: Toml, inout b: Budget, inout levels: ChunkSeq[u64]) eff [Fail[L
                     fail(P_POLICY_KEY);
                 }
                 let lint = lint_name(in t, re);
-                if lint == 7 {
+                if lint == LINT_COUNT {
                     fail(P_UNKNOWN_RULE);
                 }
-                if lint >= 2 && sev == SEV_DENY {
+                if lint >= FIRST_UNAVAILABLE_LINT
+                    && lint != LINT_FIELD_SHORTHAND
+                    && sev == SEV_DENY
+                {
                     fail(P_UNAVAILABLE_DENY);
                 }
                 levels.try_set(lint, sev);
-                let mask = word(in levels.as_slice(), 7) | wrapping_shl_u64(1, wrapping_u32(lint));
-                levels.try_set(7, mask);
+                let mask = word(in levels.as_slice(), LINT_COUNT)
+                    | wrapping_shl_u64(1, wrapping_u32(lint));
+                levels.try_set(LINT_COUNT, mask);
             }
         } else if text_is(in t, widen_u64(se.kstart), widen_u64(se.klen), in "plugins") {
             if !is_table(value.kind) {
@@ -2066,7 +2077,7 @@ fn extract(in t: Toml, inout b: Budget, inout levels: ChunkSeq[u64]) eff [Fail[L
     }
 }
 
-// `Policy::parse`. The result: the severities of the seven lints in
+// `Policy::parse`. The result: the severities of the lints in
 // `LintName` order (0 none, 1 allow, 2 warn, 3 deny), the configured mask,
 // then the usage: decoded bytes, tokens, nodes and work.
 pub fn parse_policy(
@@ -2095,10 +2106,11 @@ pub fn parse_policy(
         fail(P_UNSUPPORTED);
     }
     validate_tree(in t, inout b);
-    let mut levels = ChunkSeq::with_capacity[u64](13);
-    levels.resize(8, 0);
+    let mut levels = ChunkSeq::with_capacity[u64](LINT_POLICY_WORDS);
+    levels.resize(wrapping_add(LINT_COUNT, 1), 0);
     levels.try_set(0, SEV_WARN);
     levels.try_set(1, SEV_WARN);
+    levels.try_set(LINT_FIELD_SHORTHAND, SEV_WARN);
     extract(in t, inout b, inout levels);
     levels.push(b.value_bytes);
     levels.push(ntokens);
