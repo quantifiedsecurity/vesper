@@ -5173,6 +5173,109 @@ fn vesper_hoisted_reads_match() {
 /// readers.
 const MIN_HOISTED_READS_EMITTED: u64 = 12;
 
+/// Fixed-width reads of byte slices and sequences (`SeqOp::Wide`, #2653):
+/// a total little-endian word read matched at once, as check-data's
+/// `Reader::word` reads, a total big-endian half read, a total read of a
+/// `ChunkSeq`, and a checked read; a loop guard over the slice's length
+/// proves one in bounds (`Hoisted(Wide(..))`) on the optimize path.
+const WIDE_READS: &str = "
+struct Reader {
+    pos: u64,
+}
+
+fn word(inout r: Reader, in bytes: Slice[u8]) -> u64 {
+    let value = match bytes.try_read_u64_le(r.pos) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    r.pos = wrapping_add(r.pos, 8);
+    value
+}
+
+fn half(in bytes: Slice[u8], at: u64) -> u64 {
+    match bytes.try_read_u16_be(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 7,
+    }
+}
+
+fn quarter(in s: ChunkSeq[u8], at: u64) -> u64 {
+    match s.try_read_u32_le(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 9,
+    }
+}
+
+fn checked(in bytes: Slice[u8], at: u64) -> u64 eff [Fail[RuntimeError]] {
+    widen_u64(bytes.read_u32_be(at))
+}
+
+fn checked_or(in bytes: Slice[u8], at: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        checked(in bytes, at)
+    } with {
+        return value => value,
+        raise(error, resume) => 77,
+    }
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    s.push(1);
+    s.push(2);
+    s.push(3);
+    s.push(250);
+    s.push(5);
+    s.push(6);
+    s.push(7);
+    s.push(8);
+    s.push(9);
+    s.push(10);
+    s.push(11);
+    s.push(200);
+    let mut r = Reader { pos: 0 };
+    let a = word(inout r, in s.as_slice());
+    let b = word(inout r, in s.as_slice());
+    let c = half(in s.as_slice(), 3) ^ half(in s.as_slice(), 11);
+    let d = quarter(in s, 2) ^ quarter(in s, 10);
+    let e = checked_or(in s.as_slice(), 1) ^ checked_or(in s.as_slice(), 10);
+    wrapping_i64(a ^ b ^ c ^ d ^ e)
+}
+";
+
+#[test]
+fn vesper_wide_reads_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WIDE_READS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("wide_reads", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "wide_reads: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_WIDE_READS_EMITTED / 2
+        } else {
+            MIN_WIDE_READS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} wide-read functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `WIDE_READS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_WIDE_READS_EMITTED: u64 = 16;
+
 /// `inout` struct and slice places lent on to a direct call (#2829): a
 /// struct parameter (`bump_twice`), a struct field of one (`outer_bump`),
 /// a struct local (`local_bump`) and a slice parameter (`fill_on`,
