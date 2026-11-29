@@ -207,37 +207,7 @@ pub fn map_checked_corpus<T: Send>(
         }
         Some(f(module, &checked.expression_types))
     };
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    let mut out: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let (programs, one) = (&programs, &one);
-        let handles: Vec<_> = (0..workers)
-            .map(|w| {
-                std::thread::Builder::new()
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, move || {
-                        (w..programs.len())
-                            .step_by(workers)
-                            .filter_map(|i| {
-                                let (p, package) = &programs[i];
-                                quietly(|| {
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        one(p, *package)
-                                    }))
-                                })
-                                .ok()
-                                .flatten()
-                                .map(|t| (i, t))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap()
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+    let mut out = in_parallel(&programs, |(p, package)| one(p, *package));
     out.sort_by_key(|(i, _)| *i);
     out.into_iter().map(|(_, t)| t).collect()
 }
@@ -281,39 +251,133 @@ pub fn corpus() -> &'static [Case] {
         };
         // Parse and check on a few worker threads (most of a corpus test's
         // fixed cost; #1519), keeping corpus order.
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-        let mut out: Vec<(usize, Case)> = std::thread::scope(|scope| {
-            let (programs, one) = (&programs, &one);
-            let handles: Vec<_> = (0..workers)
-                .map(|w| {
-                    std::thread::Builder::new()
-                        .stack_size(256 << 20)
-                        .spawn_scoped(scope, move || {
-                            (w..programs.len())
-                                .step_by(workers)
-                                .filter_map(|i| {
-                                    let (p, package) = &programs[i];
-                                    quietly(|| {
-                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                            || one(p, *package),
-                                        ))
-                                    })
-                                    .ok()
-                                    .flatten()
-                                    .map(|c| (i, c))
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap()
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap())
-                .collect()
-        });
+        let mut out = in_parallel(&programs, |(p, package)| one(p, *package));
         out.sort_by_key(|(i, _)| *i);
         out.into_iter().map(|(_, c)| c).collect()
+    })
+}
+
+/// Most corpus loader threads: the parse and check of a corpus program is
+/// most of a corpus test's fixed cost (#1519).
+const MAX_LOAD_WORKERS: usize = 8;
+
+/// Stack of a corpus loader thread: the deepest packages recurse far in
+/// the checker.
+const LOAD_STACK_BYTES: usize = 256 << 20;
+
+/// Free memory a loader thread waits for before it starts another
+/// program while another is loading. Large packages take 1-3 GiB each
+/// while they check: before [`RUST_CHECKER_REJECTS`], four loaders at
+/// once peaked at 13 GiB and a Claude cloud session (4 CPUs, 15.7 GiB)
+/// killed `self_host_native_walk_body` during the load; this gate alone
+/// brought that test to 8.0 GiB there (9.7 GiB at 8 GiB of headroom).
+/// It keeps the next large package from doing the same (#3046). On a
+/// machine with 10 GiB to spare it never waits.
+const LOAD_HEADROOM_BYTES: u64 = 10 << 30;
+
+/// How often a waiting loader thread looks at free memory again.
+const LOAD_RECHECK: Duration = Duration::from_millis(100);
+
+/// Bytes of a `/proc/meminfo` "kB" figure.
+const KIB: u64 = 1024;
+
+/// Memory this process can still take: `MemAvailable`, or less when a
+/// cgroup v2 limit is lower. `None` where neither can be read (not
+/// Linux), which leaves the gate open.
+pub fn available_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    let host = meminfo.as_deref().and_then(|m| {
+        m.lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|kb| kb * KIB)
+    });
+    let read = |f: &str| {
+        std::fs::read_to_string(Path::new("/sys/fs/cgroup").join(f))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let cgroup = read("memory.max")
+        .zip(read("memory.current"))
+        .map(|(max, used)| max.saturating_sub(used));
+    match (host, cgroup) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (h, c) => h.or(c),
+    }
+}
+
+/// Hands memory the allocator freed back to the system, so that
+/// [`available_memory`] sees it once a large program's check is done
+/// (glibc keeps freed pages in its per-thread arenas otherwise).
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: malloc_trim only returns free heap pages to the kernel.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+/// `one` of every item of `items` that gives `Some`, on a few worker
+/// threads, tagged with its index. A panic in `one` skips the item. A
+/// worker starts an item only while [`LOAD_HEADROOM_BYTES`] are free or
+/// no other item is loading, so a small machine loads the large packages
+/// one at a time instead of running out of memory.
+fn in_parallel<I: Sync, T: Send>(
+    items: &[I],
+    one: impl Fn(&I) -> Option<T> + Sync,
+) -> Vec<(usize, T)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_LOAD_WORKERS));
+    let next = AtomicUsize::new(0);
+    let loading = Mutex::new(0usize);
+    let done = Condvar::new();
+    let admit = || {
+        let mut active = loading.lock().unwrap();
+        while *active > 0 && available_memory().is_some_and(|m| m < LOAD_HEADROOM_BYTES) {
+            active = done.wait_timeout(active, LOAD_RECHECK).unwrap().0;
+        }
+        *active += 1;
+    };
+    let leave = || {
+        release_free_memory();
+        *loading.lock().unwrap() -= 1;
+        done.notify_all();
+    };
+    std::thread::scope(|scope| {
+        let (items, one, next, admit, leave) = (items, &one, &next, &admit, &leave);
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(LOAD_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        let mut out = vec![];
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(i) else { break };
+                            admit();
+                            let got = quietly(|| {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(item)))
+                            });
+                            leave();
+                            if let Ok(Some(t)) = got {
+                                out.push((i, t));
+                            }
+                        }
+                        out
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
     })
 }
 
