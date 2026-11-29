@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 114;
+const MIN_SAME_FUNCTIONS: usize = 116;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -106,7 +106,7 @@ const MIN_SAME_FUNCTIONS: usize = 114;
 /// string constants read as text, literals typed by their context, and
 /// element writes typed as Rust types them, push_char and wide reads, and
 /// loops typed by their break values).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21965;
+const MIN_SAME_PORT_FUNCTIONS: usize = 21966;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -611,6 +611,18 @@ pub fn any_low(m: u64) -> bool eff [Isa[Baseline128]] {
 }
 pub fn wide() -> bool { Isa::supported[Avx2]() }",
         &["lanes", "picks", "shifts", "any_low", "wide"],
+    ),
+    // `a.set(i, v)` on an array is the element write `a[i] = v`.
+    (
+        "array_set",
+        "struct Report { words: [u64; 4] }
+pub fn put(inout r: Report, at: u64, v: u64) eff [Fail[RuntimeError]] { r.words.set(at, v); }
+pub fn first(v: u8) -> u8 {
+    let mut a: [u8; 2] = [0, 0];
+    a.set(0, v);
+    a[0]
+}",
+        &["put", "first"],
     ),
 ];
 
