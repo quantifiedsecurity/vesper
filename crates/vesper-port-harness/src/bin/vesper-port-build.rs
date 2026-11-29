@@ -151,7 +151,8 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
                 .split_once('\t')
                 .ok_or("invalid Stage 2 source entry")?;
             let relative = Path::new(relative);
-            if !relative.starts_with("packages")
+            // Some Loom dependencies, such as the formatter, live under crates/.
+            if !(relative.starts_with("packages") || relative.starts_with("crates"))
                 || relative
                     .components()
                     .any(|part| !matches!(part, Component::Normal(_)))
