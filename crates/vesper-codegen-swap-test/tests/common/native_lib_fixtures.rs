@@ -282,4 +282,15 @@ pub fn word(in s: Slice[u64], i: u64) -> u64 {
     }
 }",
     ),
+    // A `Box` world (#2909): a field type that mentions `Box` loads the
+    // prelude, and drop elaboration keys each `Return` block's entry with
+    // no drop listed, which leaves the graph plain.
+    (
+        "box_world",
+        "struct Holder { b: Box[u64] }
+pub fn scaled(a: u64, b: u64) -> u64 { wrapping_mul(a, b) }
+pub fn pick(c: bool, a: u64, b: u64) -> u64 {
+    if c { a } else { b }
+}",
+    ),
 ];
