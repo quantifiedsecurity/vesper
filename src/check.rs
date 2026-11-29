@@ -4567,7 +4567,7 @@ impl Checker<'_> {
             );
         }
         for a in args {
-            if a.pass != Pass::In || a.explicit {
+            if a.pass != Pass::In {
                 self.error(
                     "E0308",
                     format!("'{name}' takes its operands by value"),

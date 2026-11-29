@@ -169,6 +169,25 @@ fn wrapping_infix_is_total_and_uses_arithmetic_precedence() {
 }
 
 #[test]
+fn scalar_intrinsics_accept_explicit_shared_arguments() {
+    agree(
+        "fn main() -> (u64, u64, u64, u64) {
+             let x: u8 = 20;
+             let sum = wrapping_add(in x, in 1);
+             let bits = rotate_left(in sum, in 1);
+             (widen_u64(in bits), widen_u64(in x), to_bits_f64(in sqrt(in 4.0)),
+                 f64::from_bits(in 4611686018427387904).to_bits())
+         }",
+        "(42, 20, 4611686018427387904, 4611686018427387904)",
+    );
+    rejects("fn f(x: u64) -> u64 { wrapping_add(sink x, 1) }", "E0308");
+    rejects(
+        "fn f(inout x: u64) -> u64 { rotate_left(inout x, 1) }",
+        "E0308",
+    );
+}
+
+#[test]
 fn saturating_operators_keep_integer_bounds() {
     agree(
         "fn main() -> (u128, u128, i128, i128, u8) {
