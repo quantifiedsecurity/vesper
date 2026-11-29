@@ -32,6 +32,13 @@ const WORD_BYTES: u64 = 8;
 // (@vesper/codegen-calls data.ves `WORLD_ELEMENT_VIEWS`): Rust's
 // `World::element_views` is not empty.
 const WORLD_ELEMENT_VIEWS: u64 = 4;
+// With `WORLD_ELEMENT_VIEWS`, the views' spans follow the flags word
+// (@vesper/codegen-calls data.ves `WORLD_VIEW_SPANS`).
+const WORLD_VIEW_SPANS: u64 = 8;
+// One element view span record (@vesper/codegen-calls `VIEW_SPAN_WORDS`):
+// its start, then its end at `VIEW_SPAN_END`.
+const VIEW_SPAN_WORDS: u64 = 2;
+const VIEW_SPAN_END: u64 = 1;
 
 // The IR AST's expression kinds (@vesper/place-ir-lower ast.ves `X_*`).
 const X_FOREIGN: u8 = 0;
@@ -375,7 +382,7 @@ fn calls_input_of(
             foreign: false
         };
     }
-    let views = has_element_views(inout lw);
+    let views = element_view_spans(inout lw);
     let det_float = names_effect(in lw, in DET_FLOAT);
     let verified = det_float
         || names_effect(in lw, in CONST_TIME)
@@ -387,7 +394,7 @@ fn calls_input_of(
     put_types(inout o, in lw.low.ctx.types);
     put_world(in lw.low.ctx.world, inout o);
     put_program_section(in lw.low.program, inout o);
-    if !put_section(in lw, in effect_types, in root_syms, optimize, views, library, inout o) {
+    if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout o) {
         return CallsInput {
             declined: CALLS_FEATURES,
             err: err,
@@ -430,13 +437,19 @@ fn put_section(
     in effect_types: ChunkSeq[u32],
     in roots: ChunkSeq[u32],
     optimize: bool,
-    views: bool,
+    in views: ChunkSeq[u64],
     library: bool,
     inout o: ChunkSeq[u64]
 ) -> bool {
     // world flags: no trace effects or denormal constants; element views
-    // as `has_element_views` finds them
-    o.push(if views { WORLD_ELEMENT_VIEWS } else { 0 });
+    // as `element_view_spans` finds them, then their spans
+    if views.len() == 0 {
+        o.push(0);
+    } else {
+        o.push(WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS);
+        o.push(views.len() / VIEW_SPAN_WORDS);
+        o.extend(in views.as_slice());
+    }
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     o.push(lw.low.ast.fns.len());
     for fi in 0..lw.low.ast.fns.len() {
@@ -627,14 +640,15 @@ const PARAM_TYPE_SPAN: u64 = 3;
 // (`world.types` holds value expressions), and @vesper/codegen-calls
 // reads a typed callee as a function value: the spans of direct callee
 // names are dropped from the expression types.
-// Whether the package has an element-view match, so that Rust's
-// `World::element_views` would not be empty (src/seq/check.rs
-// `element_view_scrutinee`): a `match` on `s.try_get_mut(i)`, or on
-// `s.try_get(i)` whose element type is not copy, where `s` is a sequence
-// (the call lowered to a `TryGet` sequence operation at the scrutinee's
-// span). An element type whose mode is unknown here counts as a view, so
-// native-lib refuses rather than builds without one.
-fn has_element_views(inout lw: Lowered) -> bool {
+// The package's element-view matches, as Rust's `World::element_views`
+// holds them (src/seq/check.rs `element_view_scrutinee`): a `match` on
+// `s.try_get_mut(i)`, or on `s.try_get(i)` whose element type is not
+// copy, where `s` is a sequence (the call lowered to a `TryGet` sequence
+// operation at the scrutinee's span). Their (start, end) spans, sorted
+// and each once; none when there are none. An element type whose mode is
+// unknown here counts as a view.
+fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // the scrutinee spans, and whether each is `try_get_mut`
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -661,7 +675,7 @@ fn has_element_views(inout lw: Lowered) -> bool {
         }
     }
     if starts.len() == 0 {
-        return false;
+        return out;
     }
     let bounds = Bounds { keys: ChunkSeq::new[u32](), modes: ChunkSeq::new[u8]() };
     for ii in 0..lw.low.program.insts.len() {
@@ -682,28 +696,57 @@ fn has_element_views(inout lw: Lowered) -> bool {
             if u64_at(in starts, vi) != inst.s0 || u64_at(in ends, vi) != inst.s1 {
                 continue;
             }
-            if muts.try_get(vi).unwrap_or(true) {
-                return true;
+            let mut view = muts.try_get(vi).unwrap_or(true);
+            if !view {
+                let result = lw.low.ctx.types.node(inst.ty);
+                let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
+                if !option || lw.low.ctx.types.arity(inst.ty) != 1 {
+                    view = true;
+                } else {
+                    let elem = lw.low.ctx.types.arg(inst.ty, 0);
+                    let mode = mode_of(
+                        inout lw.low.ctx.types,
+                        in lw.low.ctx.names,
+                        in lw.low.ctx.world,
+                        elem,
+                        in bounds
+                    );
+                    view = mode != TyMode::Copy;
+                }
             }
-            let result = lw.low.ctx.types.node(inst.ty);
-            let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
-            if !option || lw.low.ctx.types.arity(inst.ty) != 1 {
-                return true;
-            }
-            let elem = lw.low.ctx.types.arg(inst.ty, 0);
-            let mode = mode_of(
-                inout lw.low.ctx.types,
-                in lw.low.ctx.names,
-                in lw.low.ctx.world,
-                elem,
-                in bounds
-            );
-            if mode != TyMode::Copy {
-                return true;
+            if view {
+                insert_span(inout out, inst.s0, inst.s1);
             }
         }
     }
-    false
+    out
+}
+
+// Inserts span (`start`, `end`) into the sorted pairs `spans` unless it is
+// there.
+fn insert_span(inout spans: ChunkSeq[u64], start: u64, end: u64) {
+    let n = spans.len() / VIEW_SPAN_WORDS;
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let s = u64_at(in spans, wrapping_mul(at, VIEW_SPAN_WORDS));
+        let e = u64_at(in spans, wrapping_add(wrapping_mul(at, VIEW_SPAN_WORDS), VIEW_SPAN_END));
+        if s == start && e == end {
+            return;
+        }
+        if s > start || (s == start && e > end) {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    out.extend(in spans[0..wrapping_mul(at, VIEW_SPAN_WORDS)]);
+    out.push(start);
+    out.push(end);
+    out.extend(in spans[wrapping_mul(at, VIEW_SPAN_WORDS)..spans.len()]);
+    spans = out;
 }
 
 fn drop_callee_types(inout lw: Lowered) {

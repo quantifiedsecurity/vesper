@@ -148,6 +148,8 @@ fn calls_encodable(w: &World, wide: bool) -> bool {
 const WORLD_TRACE_ACTIVE: u64 = 1;
 const WORLD_CONST_DENORM: u64 = 2;
 const WORLD_ELEMENT_VIEWS: u64 = 4;
+/// With [`WORLD_ELEMENT_VIEWS`], the views' spans follow the flags word.
+const WORLD_VIEW_SPANS: u64 = 8;
 
 /// The calls section (packages/vesper-codegen-calls/src/data.ves).
 fn calls_section(e: &mut Enc, w: &World, tasks: &[(String, u64)]) -> Vec<u64> {
@@ -159,9 +161,15 @@ fn calls_section(e: &mut Enc, w: &World, tasks: &[(String, u64)]) -> Vec<u64> {
         flags |= WORLD_CONST_DENORM;
     }
     if !w.element_views.is_empty() {
-        flags |= WORLD_ELEMENT_VIEWS;
+        flags |= WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS;
     }
     let mut out = vec![flags];
+    if !w.element_views.is_empty() {
+        out.push(w.element_views.len() as u64);
+        for (start, end) in w.element_views.keys() {
+            out.extend([*start as u64, *end as u64]);
+        }
+    }
     let mut exprs = vec![];
     out.push(w.functions.len() as u64);
     for f in w.functions.values() {
