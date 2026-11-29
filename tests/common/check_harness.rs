@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 #[path = "flip_gate.rs"]
@@ -212,46 +212,60 @@ pub fn map_checked_corpus<T: Send>(
     out.into_iter().map(|(_, t)| t).collect()
 }
 
+/// The corpus programs in corpus order: the files, then the package
+/// directories (`true`).
+fn corpus_programs() -> Vec<(PathBuf, bool)> {
+    let (files, pkgs) = corpus_paths();
+    files
+        .into_iter()
+        .map(|p| (p, false))
+        .chain(pkgs.into_iter().map(|p| (p, true)))
+        .collect()
+}
+
+/// The program at `path` parsed and checked, or `None` when it does not
+/// load, parse or check with no diagnostics.
+fn check_case(path: &Path, package: bool) -> Option<Case> {
+    let (module, name) = if package {
+        let a = packages::load(path).ok()?;
+        if !a.ok() {
+            return None;
+        }
+        (a.module, relative(path) + "/")
+    } else {
+        let src = std::fs::read_to_string(path).ok()?;
+        if src.len() > 1 << 20 {
+            return None;
+        }
+        let parsed = vesper::parser::parse(&src);
+        if !parsed.diagnostics.is_empty() {
+            return None;
+        }
+        (parsed.module, relative(path))
+    };
+    let checked = check::check(&module);
+    checked.diagnostics.is_empty().then_some(Case {
+        name,
+        module,
+        world: checked.world,
+    })
+}
+
 /// Every corpus program that parses and checks with no diagnostics, loaded
 /// once per test binary. Under Bazel the corpus is what the test's data
 /// declares (the root package's files), so its size differs from Cargo's.
+///
+/// It keeps every world for the life of the process. A test that uses
+/// each world once or keeps a sample should stream them with
+/// [`for_each_corpus_case`] or [`corpus_cases_where`] instead, so it fits a
+/// Claude cloud session (#3050).
+#[allow(dead_code)]
 pub fn corpus() -> &'static [Case] {
     static CORPUS: OnceLock<Vec<Case>> = OnceLock::new();
     CORPUS.get_or_init(|| {
-        let (files, pkgs) = corpus_paths();
-        let programs: Vec<(PathBuf, bool)> = files
-            .into_iter()
-            .map(|p| (p, false))
-            .chain(pkgs.into_iter().map(|p| (p, true)))
-            .collect();
-        let one = |path: &Path, package: bool| -> Option<Case> {
-            let (module, name) = if package {
-                let a = packages::load(path).ok()?;
-                if !a.ok() {
-                    return None;
-                }
-                (a.module, relative(path) + "/")
-            } else {
-                let src = std::fs::read_to_string(path).ok()?;
-                if src.len() > 1 << 20 {
-                    return None;
-                }
-                let parsed = vesper::parser::parse(&src);
-                if !parsed.diagnostics.is_empty() {
-                    return None;
-                }
-                (parsed.module, relative(path))
-            };
-            let checked = check::check(&module);
-            checked.diagnostics.is_empty().then_some(Case {
-                name,
-                module,
-                world: checked.world,
-            })
-        };
         // Parse and check on a few worker threads (most of a corpus test's
         // fixed cost; #1519), keeping corpus order.
-        let mut out = in_parallel(&programs, |(p, package)| one(p, *package));
+        let mut out = in_parallel(&corpus_programs(), |(p, package)| check_case(p, *package));
         out.sort_by_key(|(i, _)| *i);
         out.into_iter().map(|(_, c)| c).collect()
     })
@@ -379,6 +393,120 @@ fn in_parallel<I: Sync, T: Send>(
             .flat_map(|h| h.join().unwrap())
             .collect()
     })
+}
+
+/// Programs [`for_each_corpus_case`] checks ahead of the one its caller is
+/// on, per worker thread. The package worlds are large: the whole corpus
+/// held at once took over 13 GiB in self_host_run (#3050).
+const CORPUS_AHEAD_PER_WORKER: usize = 2;
+
+/// The program position of each [`corpus`] case, by case index, once a
+/// stream has checked the whole corpus: later streams check only the
+/// cases they keep.
+static CORPUS_POSITIONS: OnceLock<Vec<usize>> = OnceLock::new();
+
+/// `f(index, case)` of every [`corpus`] case in corpus order, `index`
+/// being the case's index in [`corpus`].
+#[allow(dead_code)]
+pub fn for_each_corpus_case(f: impl FnMut(usize, Case)) {
+    for_each_corpus_case_where(|_| true, f);
+}
+
+/// `f(index, case)` of the [`corpus`] cases whose index `keep` accepts, in
+/// corpus order. Programs are checked at most a few ahead of `f`, which
+/// owns each case, so only those worlds are alive at once rather than the
+/// whole corpus. The first stream in a process checks every program, to
+/// learn the indices; later ones check only the programs `keep` accepts.
+///
+/// Each program is checked on a thread of its own, which exits after it:
+/// long-lived worker threads grew to over 12 GiB on a stream that holds a
+/// few worlds at a time. A program starts under [`in_parallel`]'s memory
+/// gate. One stream runs at a time in the process (libtest
+/// runs a binary's tests on threads of one process), so two tests
+/// streaming at once do not double the peak.
+#[allow(dead_code)]
+pub fn for_each_corpus_case_where(keep: impl Fn(usize) -> bool, mut f: impl FnMut(usize, Case)) {
+    static ONE_STREAM: Mutex<()> = Mutex::new(());
+    let _one = ONE_STREAM.lock().unwrap_or_else(PoisonError::into_inner);
+    let programs = corpus_programs();
+    let known = CORPUS_POSITIONS.get();
+    // (case index if known, program position) of each program to check.
+    let jobs: Vec<(Option<usize>, usize)> = match known {
+        Some(positions) => positions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(*i))
+            .map(|(i, &p)| (Some(i), p))
+            .collect(),
+        None => (0..programs.len()).map(|p| (None, p)).collect(),
+    };
+    let mut positions = vec![];
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_LOAD_WORKERS));
+    let ahead = workers * CORPUS_AHEAD_PER_WORKER;
+    std::thread::scope(|scope| {
+        let (done, results) = std::sync::mpsc::channel();
+        let mut checked: BTreeMap<usize, Option<Case>> = BTreeMap::new();
+        let (mut next, mut running) = (0, 0);
+        for (job, &(index, position)) in jobs.iter().enumerate() {
+            let case = loop {
+                // As [`in_parallel`]: another program starts only while
+                // [`LOAD_HEADROOM_BYTES`] are free or none is loading.
+                while running < workers
+                    && next < jobs.len()
+                    && next < job + ahead
+                    && (running == 0 || available_memory().is_none_or(|m| m >= LOAD_HEADROOM_BYTES))
+                {
+                    let (j, done) = (next, done.clone());
+                    let (p, package) = &programs[jobs[j].1];
+                    std::thread::Builder::new()
+                        .stack_size(LOAD_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let case = quietly(|| {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    check_case(p, *package)
+                                }))
+                            })
+                            .ok()
+                            .flatten();
+                            release_free_memory();
+                            // The receiver is gone only if `f` panicked.
+                            let _ = done.send((j, case));
+                        })
+                        .unwrap();
+                    next += 1;
+                    running += 1;
+                }
+                if let Some(case) = checked.remove(&job) {
+                    break case;
+                }
+                let (j, case) = results.recv().expect("a corpus check thread ended");
+                running -= 1;
+                checked.insert(j, case);
+            };
+            let Some(case) = case else {
+                continue;
+            };
+            let index = index.unwrap_or(positions.len());
+            if known.is_none() {
+                positions.push(position);
+            }
+            if keep(index) {
+                f(index, case);
+            }
+        }
+    });
+    if known.is_none() {
+        let _ = CORPUS_POSITIONS.set(positions);
+    }
+}
+
+/// The [`corpus`] cases whose index `keep` accepts, in corpus order,
+/// owned: a sample of the corpus without the rest of its worlds.
+#[allow(dead_code)]
+pub fn corpus_cases_where(keep: impl Fn(usize) -> bool) -> Vec<Case> {
+    let mut out = vec![];
+    for_each_corpus_case_where(keep, |_, c| out.push(c));
+    out
 }
 
 /// Every type a world mentions, each once (by `Debug` text), in a fixed
@@ -874,14 +1002,20 @@ pub fn ir_cases(mutants: usize) -> Vec<IrCase<'static>> {
 /// The whole corpus's programs and mutants take over 14 GiB (#1913), so a
 /// test that samples worlds lowers only those.
 pub fn ir_cases_where(mutants: usize, keep: impl Fn(usize) -> bool) -> Vec<IrCase<'static>> {
-    let mutants = env_usize("CHECK_HARNESS_MUTANTS", mutants).min(IR_MUTANTS);
-    // Lower on a few worker threads (#1519), keeping corpus order.
     let all = corpus();
     let cases: Vec<&'static Case> = (0..all.len())
         .filter(|&i| keep(i))
         .map(|i| &all[i])
         .collect();
-    let cases = &cases;
+    ir_cases_of(&cases, mutants)
+}
+
+/// [`ir_cases`] of `cases`, which need not be [`corpus`]'s: a test that
+/// streams the corpus ([`corpus_cases_where`]) lowers the worlds it keeps.
+#[allow(dead_code)]
+pub fn ir_cases_of<'a>(cases: &[&'a Case], mutants: usize) -> Vec<IrCase<'a>> {
+    let mutants = env_usize("CHECK_HARNESS_MUTANTS", mutants).min(IR_MUTANTS);
+    // Lower on a few worker threads (#1519), keeping corpus order.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let mut lowered: Vec<(usize, vesper::ir::Program)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)

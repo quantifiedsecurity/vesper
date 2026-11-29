@@ -63,10 +63,10 @@ fn step() -> usize {
         .unwrap_or(24)
 }
 
-/// The checked worlds in `IR_OPT_CHUNKS` groups (default 1), lowered one
-/// group at a time: the flip gate runs every world (`IR_OPT_STEP=1`), and
-/// the whole corpus with its mutants lowered at once does not fit a 16 GB
-/// host.
+/// `policy_matches_rust`'s sample in `IR_OPT_CHUNKS` groups (default 1),
+/// lowered one group at a time: the flip gate runs every world
+/// (`IR_OPT_STEP=1`), and the whole corpus with its mutants lowered at once
+/// does not fit a 16 GB host.
 fn chunks() -> usize {
     std::env::var("IR_OPT_CHUNKS")
         .ok()
@@ -75,28 +75,26 @@ fn chunks() -> usize {
         .unwrap_or(1)
 }
 
-struct Input {
+struct Input<'a> {
     name: String,
-    world: &'static World,
+    world: &'a World,
     program: Program,
 }
 
-/// The native input of every corpus world `keep` accepts, then their
-/// mutants. Lowering the whole corpus and its mutants took over 13 GiB, and
-/// the kernel killed a Bazel shard that held it all, so each test lowers only
-/// the worlds it checks (as `ir_cases_where`, #1913).
-fn inputs_where(keep: &dyn Fn(usize) -> bool) -> Vec<Input> {
+/// The native input of each of `cases`, then their mutants. Lowering the
+/// whole corpus and its mutants took over 13 GiB, and the kernel killed a
+/// Bazel shard that held it all, so each test lowers only the worlds it
+/// checks (as `ir_cases_where`, #1913), and holds only those worlds (#3050).
+fn inputs_of<'a>(cases: &[&'a Case]) -> Vec<Input<'a>> {
     let mut out = vec![];
-    for (i, c) in corpus().iter().enumerate() {
-        if keep(i) {
-            out.push(Input {
-                name: c.name.clone(),
-                world: &c.world,
-                program: vesper::ir_opt_policy::native_input(&c.world),
-            });
-        }
+    for c in cases {
+        out.push(Input {
+            name: c.name.clone(),
+            world: &c.world,
+            program: vesper::ir_opt_policy::native_input(&c.world),
+        });
     }
-    for c in ir_cases_where(1, keep) {
+    for c in ir_cases_of(cases, 1) {
         if c.name.contains("#m") {
             out.push(Input {
                 name: c.name,
@@ -108,11 +106,18 @@ fn inputs_where(keep: &dyn Fn(usize) -> bool) -> Vec<Input> {
     out
 }
 
-/// The inputs of every `step()`-th world, for the passes that run egglog.
-fn inputs() -> Vec<Input> {
+/// Every `step()`-th corpus world, for the passes that run egglog: the
+/// sample alone, without the rest of the corpus's worlds.
+fn sample() -> Vec<Case> {
     let step = step();
-    inputs_where(&|i| i % step == 0)
+    corpus_cases_where(|i| i % step == 0)
 }
+
+/// Corpus worlds `screen_matches_rust` lowers and checks at a time. The
+/// corpus streams through the test, so one group's worlds, programs and
+/// mutants are all it holds: a shard's whole quarter of the corpus took
+/// about 8 GiB, too much for a Claude cloud session (#3050).
+const SCREEN_GROUP_WORLDS: usize = 4;
 
 #[test]
 fn screen_matches_rust() {
@@ -120,9 +125,9 @@ fn screen_matches_rust() {
     let (mut done, mut bad, mut blocks, mut kept) = (0, 0, 0, 0);
     // Bazel shards the corpus worlds (BUILD.bazel `test_shards`).
     let shard = corpus_shard::Shard::from_environment();
-    let chunks = chunks();
-    for chunk in 0..chunks {
-        for c in &inputs_where(&|i| shard.contains(i) && i % chunks == chunk) {
+    let mut check = |group: &mut Vec<Case>| {
+        let cases: Vec<&Case> = group.iter().collect();
+        for c in &inputs_of(&cases) {
             let Some(prep) = prepare(c.world, &c.program, MODE_OPTIMIZE) else {
                 continue;
             };
@@ -155,7 +160,19 @@ fn screen_matches_rust() {
                 }
             }
         }
-    }
+        group.clear();
+    };
+    let mut group = vec![];
+    for_each_corpus_case_where(
+        |i| shard.contains(i),
+        |_, c| {
+            group.push(c);
+            if group.len() == SCREEN_GROUP_WORLDS {
+                check(&mut group);
+            }
+        },
+    );
+    check(&mut group);
     eprintln!("screen: {bad} of {done} inputs differ; {kept} of {blocks} blocks kept");
     let least = corpus_shard::Shard::from_environment().share(50);
     assert!(done > least, "only {done} inputs");
@@ -179,9 +196,16 @@ fn policy_matches_rust() {
     policy();
     let quiet = quiet_panics();
     let (mut done, mut bad, mut skipped) = (0, 0, 0);
-    let (step, chunks) = (step(), chunks());
+    let (sample, chunks) = (sample(), chunks());
     for chunk in 0..chunks {
-        let all = inputs_where(&|i| i % step == 0 && (i / step) % chunks == chunk);
+        // The sample's `j`-th world is the corpus's `j * step()`-th.
+        let cases: Vec<&Case> = sample
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| j % chunks == chunk)
+            .map(|(_, c)| c)
+            .collect();
+        let all = inputs_of(&cases);
         for c in corpus_shard::Shard::from_environment().keep(&all) {
             let rust = std::panic::catch_unwind(|| {
                 let mut p = c.program.clone();
@@ -266,7 +290,9 @@ fn policy_cost() {
     if !speed() {
         return;
     }
-    let all = inputs();
+    let sample = sample();
+    let cases: Vec<&Case> = sample.iter().collect();
+    let all = inputs_of(&cases);
     // The hybrid swap's path over every corpus input, as
     // crates/vesper-hybrid/src/swap/ir_opt.rs runs it: `optimize_with` on
     // the package, and Rust's policy where the package refuses or the input
