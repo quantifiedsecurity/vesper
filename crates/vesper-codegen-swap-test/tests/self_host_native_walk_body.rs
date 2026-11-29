@@ -6472,3 +6472,72 @@ fn vesper_struct_try_gets_match() {
 /// both settings, both comparisons of a JIT-running host (6 locally, none
 /// before struct elements fused).
 const MIN_STRUCT_TRY_GETS_EMITTED: u64 = 6;
+
+/// Byte comparisons (`SeqOp::BytesEq`, `SeqOp::EqIgnoreAsciiCase`,
+/// `SeqOp::BytesCmp`, #2653): prism response's `eq_fold` folding case
+/// against a literal's bytes, `eq` of a `ChunkSeq` and a slice, and the
+/// three-way `cmp`; the optimize path compares 16 bytes at a time.
+const COMPARE_BYTES: &str = "
+fn eq_fold(in s: Slice[u8], in lit: Str) -> bool {
+    if s.len() == lit.len() {
+        return s.eq_ignore_ascii_case(in lit.as_bytes());
+    }
+    false
+}
+
+fn same(in a: ChunkSeq[u8], in b: Slice[u8]) -> bool {
+    a.eq(in b)
+}
+
+fn order(in a: Slice[u8], in b: Slice[u8]) -> i32 {
+    a.cmp(in b)
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..20 {
+        s.push(72);
+    }
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..20 {
+        t.push(104);
+    }
+    let a = if eq_fold(in s.as_slice(), \"hhhhhhhhhhhhhhhhhhhh\") { 1 } else { 0 };
+    let b = if same(in s, in t.as_slice()) { 2 } else { 0 };
+    let c = if order(in s.as_slice(), in t.as_slice()) < 0 { 4 } else { 0 };
+    wrapping_add(wrapping_add(a, b), c)
+}
+";
+
+#[test]
+fn vesper_compare_bytes_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(COMPARE_BYTES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("compare_bytes", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "compare_bytes: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_COMPARE_BYTES_EMITTED / 2
+        } else {
+            MIN_COMPARE_BYTES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} byte-compare functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `COMPARE_BYTES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_COMPARE_BYTES_EMITTED: u64 = 12;
