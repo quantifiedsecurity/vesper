@@ -458,6 +458,7 @@ ClosureExpr    ::= ( '||' | '|' ClosureParams '|' ) ( '@' ModeSpec )?
                    ( '->' Type )? EffClause? Expr ;
 ClosureParams  ::= ( 'cap' LowerIdent | Param ) ( ',' ClosureParams )? ;
 GhostExpr      ::= 'ghost' PrimaryExpr ;
+RegionExpr     ::= 'region' LowerIdent ( '(' ( 'cap' '=' )? IntLit ')' )? Block ;
 
 AssignExpr     ::= PipeExpr ( AssignOp Expr )? ;
 AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' | '<<=' | '>>=' ;
@@ -481,7 +482,7 @@ ArgList        ::= Arg ( ',' Arg )* ','? ;
 Arg            ::= GhostMod? PassMode? Expr ;
 
 PrimaryExpr    ::= Literal | TaggedDelimExpr | LowerIdent | '(' ExprList? ')'
-                 | ArrayExpr | Block | IfExpr | MatchExpr
+                 | ArrayExpr | Block | IfExpr | MatchExpr | RegionExpr
                  | Path ( '{' FieldInitList? '}' )? ;
 ArrayExpr      ::= '[' ( ExprList | Expr ';' IntLit )? ']' ;   (* [a, b, c] or [x; N] *)
 TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;
@@ -521,6 +522,11 @@ Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, 
 `+%`, `-%` and `*%` compute addition, subtraction and multiplication modulo $2^w$ for integers of one kind with width $w$. A signed result interprets those bits as two’s complement. These operations are total and share the corresponding checked operator’s precedence and left associativity. The operands evaluate left to right. For example, `250 +% 3 *% 4 -% 1` gives `5` when the result is `u8`. The named wrapping intrinsics continue to use the same arithmetic.
 
 `<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
+
+`region r(cap = 256_000_000) { ... }` sets the lexical region's capacity in bytes.
+The capacity is an integer literal between one byte and one GiB inclusive.
+The positional spelling `region r(256_000_000) { ... }` uses the same capacity.
+Omit parentheses to use the default capacity.
 
 An omitted handler `return` clause forwards the body's normal result. With explicit handler state, the implicit pattern matches the result and discards the final state, subject to the ordinary discardability rules. A handler with linear state therefore needs an explicit clause that accounts for that state.
 
@@ -588,7 +594,7 @@ Give `<<%` and `>>%` the precedence of checked shifts and the semantics of their
 
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters, including intrinsics. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. An `in` parameter expecting `Slice[T]` or `Str` may borrow a `ChunkSeq[T]` or `String` directly. The inserted view lives for the call and obeys the same overlap and escape rules as an explicit view.
 
-Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. A named `region r(cap = 256_000_000)` argument makes the byte capacity explicit. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
+Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
 
 `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
