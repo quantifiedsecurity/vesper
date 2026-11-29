@@ -1280,8 +1280,9 @@ pub fn object(
         })
         .map(|(bytes, _)| bytes);
     }
-    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
+    let mut builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
+    builder.per_function_section(true);
     let mut m = ObjectModule::new(builder);
     compile_exports(&mut m, world, interface, &exports, optimize)?;
     m.finish().emit().map_err(|e| e.to_string())
@@ -1377,7 +1378,10 @@ fn compile_exports<M: Module>(
         &program,
         None,
         None,
-        CodegenOptions::default(),
+        CodegenOptions {
+            emit_clif_text: false,
+            ..CodegenOptions::default()
+        },
         DefinitionLinkage::Object,
         false,
         None,
@@ -1653,8 +1657,7 @@ pub fn compile_package_module(
     if !checked.diagnostics.is_empty() {
         return Err(diagnostics(path, &checked.diagnostics, "semantic"));
     }
-    if options.optimize {
-        crate::optimize::optimize(&mut module, &checked.expression_types);
+    if options.optimize && crate::optimize::optimize(&mut module, &checked.expression_types) {
         checked = crate::check::check(&module);
         if !checked.diagnostics.is_empty() {
             return Err(diagnostics(

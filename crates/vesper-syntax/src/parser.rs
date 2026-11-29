@@ -475,8 +475,8 @@ fn parse_module_profile(
     while !p.at(K::Eof) {
         if include_tests && p.at_test_block() {
             p.builder.start_node(ITEM);
-            p.bump();
-            p.bump();
+            p.bump_token();
+            p.bump_token();
             while !p.at(K::RBrace) && !p.at(K::Eof) {
                 if p.at_test_block() {
                     p.error("test blocks must be at module scope");
@@ -550,7 +550,7 @@ struct Parser<'a> {
     depth: usize,
     halted: bool,
     halt_kind: Option<lexer::LexLimitKind>,
-    expr_heights: std::collections::BTreeMap<(usize, usize), usize>,
+    expr_heights: std::collections::HashMap<(usize, usize), usize>,
     /// Token weight of the or-pattern bodies copied so far (see
     /// [`OR_PATTERN_EXPANSION`]).
     expansion: usize,
@@ -560,7 +560,7 @@ struct Parser<'a> {
     sites: Vec<TraceSite>,
     headers: Vec<HeaderNote>,
 }
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn index(&self, n: usize) -> usize {
         self.tokens
             .iter()
@@ -610,18 +610,21 @@ impl Parser<'_> {
         }
     }
     fn bump(&mut self) -> String {
+        self.bump_token().to_owned()
+    }
+    fn bump_token(&mut self) -> &'a str {
         self.trivia();
         let t = &self.tokens[self.pos];
-        let s = self.source[t.span.clone()].to_owned();
+        let text = &self.source[t.span.clone()];
         if t.kind != K::Eof {
-            self.builder.token(SyntaxKind(t.kind as u16), &s);
+            self.builder.token(SyntaxKind(t.kind as u16), text);
             self.pos += 1;
         }
-        s
+        text
     }
     fn eat(&mut self, k: K) -> bool {
         if self.at(k) {
-            self.bump();
+            self.bump_token();
             true
         } else {
             false
@@ -956,7 +959,7 @@ impl Parser<'_> {
         while self.at(K::ColonColon)
             && (matches!(self.nth(1), K::Lower | K::Upper) || contextual_kind(self.nth(1)))
         {
-            self.bump();
+            self.bump_token();
             path.push_str("::");
             path.push_str(&self.bump());
         }
@@ -971,15 +974,15 @@ impl Parser<'_> {
     fn mode(&mut self) -> Option<Mode> {
         match self.kind() {
             K::Copy => {
-                self.bump();
+                self.bump_token();
                 Some(Mode::Copy)
             }
             K::Affine => {
-                self.bump();
+                self.bump_token();
                 Some(Mode::Affine)
             }
             K::Linear => {
-                self.bump();
+                self.bump_token();
                 Some(Mode::Linear)
             }
             _ => None,
@@ -1003,7 +1006,7 @@ impl Parser<'_> {
         if pass != Pass::In && list.is_some_and(|params| !self.pass_word_is_mode(params)) {
             return (Pass::In, false);
         }
-        self.bump();
+        self.bump_token();
         (pass, true)
     }
     fn generics(&mut self) -> Vec<Generic> {
@@ -1022,7 +1025,7 @@ impl Parser<'_> {
                 } else if self.at_word(0, "dim") {
                     // `N: dim` (§28.2): a tensor dimension parameter. Its kind
                     // is recovered from use by `vesper::tensor_types`.
-                    self.bump();
+                    self.bump_token();
                 } else {
                     // `T: Ord`, `T: mod copy`, or several joined by `+`
                     // (`T: mod copy + Ord + Hash`).
@@ -1070,13 +1073,13 @@ impl Parser<'_> {
                         && self.nth(2) == K::Lower
                         && self.nth(3) == K::Colon))
             {
-                self.bump();
+                self.bump_token();
             }
             let temperature = if self.at_word(0, "hot") && self.nth(1) == K::Lower {
-                self.bump();
+                self.bump_token();
                 Some(FieldTemperature::Hot)
             } else if self.at_word(0, "cold") && self.nth(1) == K::Lower {
-                self.bump();
+                self.bump_token();
                 Some(FieldTemperature::Cold)
             } else {
                 None
@@ -1107,8 +1110,8 @@ impl Parser<'_> {
     }
     fn fip_attr(&mut self) -> bool {
         if self.at(K::At) && self.at_word(1, "fip") {
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             true
         } else {
             false
@@ -1122,14 +1125,14 @@ impl Parser<'_> {
             match self.kind() {
                 K::LParen => {
                     depth += 1;
-                    self.bump();
+                    self.bump_token();
                 }
                 K::RParen => {
                     depth -= 1;
-                    self.bump();
+                    self.bump_token();
                 }
                 _ => {
-                    self.bump();
+                    self.bump_token();
                 }
             }
         }
@@ -1139,15 +1142,15 @@ impl Parser<'_> {
     }
     fn test_attr(&mut self) -> bool {
         if self.at(K::At) && self.at_word(1, "test") {
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             if self.at(K::LParen) {
                 self.attr_paren_args();
             }
             true
         } else if self.at(K::At) && self.at_word(1, "test_case") {
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             if self.at(K::LParen) {
                 self.attr_paren_args();
             } else {
@@ -1163,8 +1166,8 @@ impl Parser<'_> {
     }
 
     fn skip_test_block(&mut self) {
-        self.bump();
-        self.bump();
+        self.bump_token();
+        self.bump_token();
         let mut depth = 1;
         while depth != 0 && !self.at(K::Eof) {
             match self.kind() {
@@ -1172,7 +1175,7 @@ impl Parser<'_> {
                 K::RBrace => depth -= 1,
                 _ => {}
             }
-            self.bump();
+            self.bump_token();
         }
         if depth != 0 {
             self.expect(K::RBrace);
@@ -1189,7 +1192,7 @@ impl Parser<'_> {
         self.builder.finish_node();
         if self.pos == before {
             self.error("expected a declaration");
-            self.bump();
+            self.bump_token();
         }
     }
 
@@ -1249,14 +1252,14 @@ impl Parser<'_> {
             && self.at_word(1, "use")
             && (matches!(self.nth(2), K::At | K::SelfKw) || self.at_word(2, "super"))
         {
-            self.bump();
+            self.bump_token();
             self.use_item(true);
             return None;
         }
         if self.at_word(0, "use") && self.nth(1) == K::Lower && self.nth(2) == K::ColonColon {
             self.error("an import path starts with `@scope/package`, `self` or `super`");
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             while self.eat(K::ColonColon) {
                 if !self.eat(K::Lower) && !self.eat(K::Upper) {
                     break;
@@ -1290,7 +1293,7 @@ impl Parser<'_> {
                             || self.at_word(2, "test")
                             || self.at_word(2, "test_case"))))
             {
-                self.bump();
+                self.bump_token();
                 public = true;
                 continue;
             }
@@ -1312,7 +1315,7 @@ impl Parser<'_> {
             return Some((Item::Conformance(self.model_decl(start, public)), public));
         }
         let tile_width = if self.at_word(0, "tiled") && self.nth(1) == K::LParen {
-            self.bump();
+            self.bump_token();
             self.expect(K::LParen);
             let width = if self.at(K::Int) {
                 let digits = self.bump();
@@ -1332,7 +1335,7 @@ impl Parser<'_> {
         // `wire struct` (§13.2, §28.2): a padding-free byte layout. It is a
         // copy struct in the AST; `vesper::tensor_types` checks its layout.
         let mode = if self.at_word(0, "wire") && self.nth(1) == K::Struct {
-            self.bump();
+            self.bump_token();
             Mode::Copy
         } else {
             self.mode().unwrap_or_default()
@@ -1342,7 +1345,7 @@ impl Parser<'_> {
         }
         match self.kind() {
             K::Struct => {
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let generics = self.generics();
                 self.own_type_bounds(&name);
@@ -1362,7 +1365,7 @@ impl Parser<'_> {
                 }))
             }
             K::Enum => {
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let bracket = self.at(K::LBracket);
                 let generics = self.generics();
@@ -1425,7 +1428,7 @@ impl Parser<'_> {
                 }))
             }
             K::Effect => {
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let generics = self.generics();
                 self.expect(K::LBrace);
@@ -1452,7 +1455,7 @@ impl Parser<'_> {
                 Some(Item::Function(Box::new(function)))
             }
             K::Impl => {
-                self.bump();
+                self.bump_token();
                 let generics = self.generics();
                 let bounds = std::mem::take(&mut self.pending_bounds);
                 let old_rows = self.row_names.clone();
@@ -1461,7 +1464,7 @@ impl Parser<'_> {
                 if self.at(K::At) {
                     let trait_ref = self.trait_ref();
                     if self.at_word(0, "for") {
-                        self.bump();
+                        self.bump_token();
                     } else {
                         self.error("expected 'for' after the impl's trait");
                     }
@@ -1478,7 +1481,7 @@ impl Parser<'_> {
                 let trait_start = self.start();
                 let ty = self.ty();
                 if self.at_word(0, "for") {
-                    self.bump();
+                    self.bump_token();
                     let trait_ref = match ty {
                         Type::Named(name, args) => TraitRef {
                             package: None,
@@ -1594,7 +1597,7 @@ impl Parser<'_> {
         let public = self.at_word(0, "pub")
             && (self.nth(1) == K::Fn || (!fip && self.nth(1) == K::At && self.at_word(2, "fip")));
         if public {
-            self.bump();
+            self.bump_token();
         }
         if !fip {
             fip = self.fip_attr();
@@ -1661,7 +1664,7 @@ impl Parser<'_> {
         // `enum Name: _ { .. }`: untyped members, integer literals that
         // take their type from each use.
         let repr = if self.at_word(0, "_") {
-            self.bump();
+            self.bump_token();
             Type::Infer
         } else {
             self.ty()
@@ -1740,7 +1743,7 @@ impl Parser<'_> {
     /// function [`CONST_PREFIX`]`NAME`, whose every use the checker reads
     /// as a call (`vesper::arrays`).
     fn const_item(&mut self, start: usize) -> Function {
-        self.bump();
+        self.bump_token();
         let name = self.upper();
         self.expect(K::Colon);
         let result = self.ty();
@@ -1932,7 +1935,7 @@ impl Parser<'_> {
             Type::Tuple(args)
         } else if self.at(K::LBracket) && self.array_type_ahead() {
             // A fixed-size array `[T; N]` (§5): the homogeneous `N`-tuple.
-            self.bump();
+            self.bump_token();
             let element = self.ty();
             self.expect(K::Semi);
             let mut n = self.array_length();
@@ -1961,7 +1964,7 @@ impl Parser<'_> {
             // `<T as Trait[args]>::Assoc`
             let self_ty = self.ty();
             if self.at_word(0, "as") {
-                self.bump();
+                self.bump_token();
             } else {
                 self.error("expected 'as' in a qualified projection");
             }
@@ -1973,7 +1976,7 @@ impl Parser<'_> {
             projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
-            self.bump();
+            self.bump_token();
             let name = self.upper();
             if matches!(name.as_str(), "Fn" | "FnMut" | "FnOnce") && self.at(K::LParen) {
                 // A function object `dyn FnMut(A) -> R eff [E]` (§7.3).
@@ -1992,7 +1995,7 @@ impl Parser<'_> {
             let name = self.ident();
             if self.at(K::ColonColon) && self.nth(1) == K::Upper {
                 // Shorthand projection `T::Assoc` (trait inferred).
-                self.bump();
+                self.bump_token();
                 let assoc = self.upper();
                 projection_type(Type::Named(name, vec![]), None, assoc)
             } else {
@@ -2038,21 +2041,21 @@ impl Parser<'_> {
     /// `UseDecl`); a `pub` before it has been consumed.
     fn use_item(&mut self, public: bool) {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let mut supers = 0;
         let package = if self.at(K::At) {
             Some(self.package_name())
         } else if self.at_word(0, "super") {
-            self.bump();
+            self.bump_token();
             supers = 1;
             while self.at(K::ColonColon) && self.at_word(1, "super") {
-                self.bump();
-                self.bump();
+                self.bump_token();
+                self.bump_token();
                 supers += 1;
             }
             None
         } else {
-            self.bump();
+            self.bump_token();
             None
         };
         let mut path = vec![];
@@ -2063,7 +2066,7 @@ impl Parser<'_> {
                 break;
             }
             if self.at(K::LBrace) {
-                self.bump();
+                self.bump_token();
                 while !self.at(K::RBrace) && !self.at(K::Eof) {
                     let before = self.pos;
                     names.push(self.use_name());
@@ -2103,7 +2106,7 @@ impl Parser<'_> {
             "<error>".into()
         };
         let alias = if self.at_word(0, "as") {
-            self.bump();
+            self.bump_token();
             if matches!(self.kind(), K::Lower | K::Upper) || self.at_contextual_name() {
                 Some(self.bump())
             } else {
@@ -2141,7 +2144,7 @@ impl Parser<'_> {
     /// `where T: Trait[args], U: Other` (the leading `where` is current).
     fn where_clauses(&mut self) -> Vec<WhereClause> {
         let mut out = vec![];
-        self.bump();
+        self.bump_token();
         loop {
             let start = self.start();
             let ty = self.ty();
@@ -2161,8 +2164,8 @@ impl Parser<'_> {
     /// `use model Name;` with the given scope.
     fn use_model(&mut self, scope: Span) {
         let start = self.start();
-        self.bump();
-        self.bump();
+        self.bump_token();
+        self.bump_token();
         let model = self.upper();
         self.expect(K::Semi);
         self.model_uses.push(ModelUse {
@@ -2173,7 +2176,7 @@ impl Parser<'_> {
     }
     /// `trait Name[params] { type A: mod m; fn sig; }` (at `trait`).
     fn trait_decl(&mut self, start: usize, public: bool) -> TraitDecl {
-        self.bump();
+        self.bump_token();
         let name = self.upper();
         let generics = self.generics();
         for b in std::mem::take(&mut self.pending_bounds) {
@@ -2193,7 +2196,7 @@ impl Parser<'_> {
             let before = self.pos;
             if self.at_word(0, "type") {
                 let start = self.start();
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let bound = if self.eat(K::Colon) {
                     self.expect(K::Mod);
@@ -2218,7 +2221,7 @@ impl Parser<'_> {
                 self.error("expected 'type' or 'fn' in a trait");
             }
             if self.pos == before {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(K::RBrace);
@@ -2234,7 +2237,7 @@ impl Parser<'_> {
     }
     /// `model Name[params]: Trait[args] for Type where ... { ... }` (at `model`).
     fn model_decl(&mut self, start: usize, public: bool) -> Conformance {
-        self.bump();
+        self.bump_token();
         let name = self.upper();
         let generics = self.generics();
         let bounds = std::mem::take(&mut self.pending_bounds);
@@ -2244,7 +2247,7 @@ impl Parser<'_> {
         self.expect(K::Colon);
         let trait_ref = self.trait_ref();
         if self.at_word(0, "for") {
-            self.bump();
+            self.bump_token();
         } else {
             self.error("expected 'for' after the model's trait");
         }
@@ -2301,7 +2304,7 @@ impl Parser<'_> {
             let before = self.pos;
             if self.at_word(0, "type") {
                 let start = self.start();
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 self.expect(K::Eq);
                 let ty = self.ty();
@@ -2319,7 +2322,7 @@ impl Parser<'_> {
                 self.error("expected 'type' or 'fn' in an impl or model");
             }
             if self.pos == before {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(K::RBrace);
@@ -2458,7 +2461,7 @@ impl Parser<'_> {
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
-            self.bump();
+            self.bump_token();
             return;
         }
         if self.statement_anchor() || matches!(self.kind(), K::RBrace | K::Eof) {
@@ -2494,7 +2497,7 @@ impl Parser<'_> {
                     break;
                 }
             }
-            self.bump();
+            self.bump_token();
         }
         let end = self.end();
         self.builder.finish_node();
@@ -2502,7 +2505,7 @@ impl Parser<'_> {
             self.site(start..end, crate::recovery::SiteKind::Unexpected, None);
         }
         if self.at(K::Semi) {
-            self.bump();
+            self.bump_token();
         }
     }
     fn block(&mut self) -> Expr {
@@ -2542,7 +2545,7 @@ impl Parser<'_> {
                 // `let mut` (manuscript `LetStmt`); `mut` is a contextual word.
                 let mutable = self.at_word(0, "mut") && self.nth(1) != K::Colon;
                 if mutable {
-                    self.bump();
+                    self.bump_token();
                 }
                 let pat = self.pattern();
                 let ty = if self.eat(K::Colon) {
@@ -2597,7 +2600,7 @@ impl Parser<'_> {
                 }
             }
             if before == self.pos {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(K::RBrace);
@@ -2655,7 +2658,7 @@ impl Parser<'_> {
     /// `loop { body }` (manuscript `LoopExpr`).
     fn loop_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let body = Box::new(self.block());
         Expr {
             kind: ExprKind::Loop(body),
@@ -2674,7 +2677,7 @@ impl Parser<'_> {
     /// is any restricted expression; `a..b` and `a..=b` build a range.
     fn for_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let pat = self.pattern();
         self.expect(K::In);
         let old = self.no_struct;
@@ -2682,7 +2685,7 @@ impl Parser<'_> {
         let first = self.binary(3);
         let iter = if matches!(self.kind(), K::DotDot | K::DotDotEq) {
             let inclusive = self.at(K::DotDotEq);
-            self.bump();
+            self.bump_token();
             let end = self.binary(3);
             let span = first.span.start..end.span.end;
             self.record_expr(Expr {
@@ -2713,7 +2716,7 @@ impl Parser<'_> {
     /// `return value?` or `break value?` (manuscript `ReturnExpr`, `BreakExpr`).
     fn jump_expr(&mut self, ret: bool) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let value = if matches!(
             self.kind(),
             K::Semi | K::RBrace | K::RParen | K::RBracket | K::Comma | K::Eof
@@ -2745,7 +2748,7 @@ impl Parser<'_> {
     /// `continue` (manuscript `ContinueExpr`).
     fn continue_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         Expr {
             kind: ExprKind::Continue,
             span: start..self.end(),
@@ -2953,7 +2956,7 @@ impl Parser<'_> {
     /// [`REGION_EFFECT`] with a reserved return binder and no clauses.
     fn region(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let label = self.lower();
         let mut marker = REGION_MARKER.to_owned();
         if self.eat(K::LParen) {
@@ -3112,7 +3115,7 @@ impl Parser<'_> {
             let start = e.span.start;
             let kind = match self.kind() {
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let args = self.args(pipeline_rhs);
                     self.expect(K::RParen);
                     ExprKind::Call {
@@ -3172,7 +3175,7 @@ impl Parser<'_> {
                             args,
                         }
                     } else {
-                        self.bump();
+                        self.bump_token();
                         let index = if self.at(K::DotDot) {
                             // `p[..]` and `p[..b]`: open slice intervals.
                             self.open_interval(&e, None)
@@ -3201,7 +3204,7 @@ impl Parser<'_> {
                     }
                 }
                 K::Dot => {
-                    self.bump();
+                    self.bump_token();
                     if self.editor
                         && !matches!(self.kind(), K::Lower | K::SelfKw)
                         && !self.at_contextual_name()
@@ -3218,7 +3221,7 @@ impl Parser<'_> {
                     }
                 }
                 K::Question => {
-                    self.bump();
+                    self.bump_token();
                     ExprKind::Try(Box::new(e))
                 }
                 _ => break,
@@ -3276,11 +3279,11 @@ impl Parser<'_> {
                 Some(Literal::Float(s.parse().unwrap_or(0.0)))
             }
             K::True => {
-                self.bump();
+                self.bump_token();
                 Some(Literal::Bool(true))
             }
             K::False => {
-                self.bump();
+                self.bump_token();
                 Some(Literal::Bool(false))
             }
             K::String => {
@@ -3352,7 +3355,7 @@ impl Parser<'_> {
                     }
                 }
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let mut values = vec![];
                     let mut comma = false;
                     while !self.at(K::RParen) && !self.at(K::Eof) {
@@ -3399,7 +3402,7 @@ impl Parser<'_> {
                         if self.editor {
                             self.builder.start_node(ERROR_NODE);
                         }
-                        self.bump();
+                        self.bump_token();
                         if self.editor {
                             self.builder.finish_node();
                         }
@@ -3503,7 +3506,7 @@ impl Parser<'_> {
     }
     /// `Name { field: value, field }` at `{`.
     fn struct_literal(&mut self, name: String) -> ExprKind {
-        self.bump();
+        self.bump_token();
         let mut fields = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let start = self.start();
@@ -3594,7 +3597,7 @@ impl Parser<'_> {
                     self.constructor_pattern(name)
                 }
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let p = self.pattern_list(K::RParen);
                     self.expect(K::RParen);
                     PatternKind::Tuple(p)
@@ -3606,13 +3609,13 @@ impl Parser<'_> {
                     self.error(format!(
                         "expected pattern, found the keyword `{word}`, which cannot be a name"
                     ));
-                    self.bump();
+                    self.bump_token();
                     PatternKind::Wild
                 }
                 _ => {
                     self.error("expected pattern");
                     if !self.at(K::Eof) {
-                        self.bump();
+                        self.bump_token();
                     }
                     PatternKind::Wild
                 }

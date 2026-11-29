@@ -1,7 +1,10 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 #[path = "vector/check.rs"]
 mod vector_check;
 
@@ -90,14 +93,17 @@ impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
         let mut w = Self::default();
         let mut errors = vec![];
-        let mut builtins = crate::parser::parse(&format!("copy enum Option[T] {{ None, Some(T) }} copy enum Result[T, E] {{ Ok(T), Err(E) }} copy enum RuntimeError {{ DivisionByZero, IndexOutOfBounds }} {} effect Fail[E] {{ fn raise(sink error: E) -> Never; }}", crate::numeric::OVERFLOW_DECLARATION)).module;
-        if crate::regions::needs_prelude(module) {
-            builtins.items.extend(crate::regions::prelude());
-        }
-        if crate::fip::needs_prelude(module) {
-            builtins.items.extend(crate::fip::prelude());
-        }
-        let builtin_count = builtins.items.len();
+        static BUILTINS: LazyLock<Vec<Item>> = LazyLock::new(|| {
+            crate::parser::parse(&format!("copy enum Option[T] {{ None, Some(T) }} copy enum Result[T, E] {{ Ok(T), Err(E) }} copy enum RuntimeError {{ DivisionByZero, IndexOutOfBounds }} {} effect Fail[E] {{ fn raise(sink error: E) -> Never; }}", crate::numeric::OVERFLOW_DECLARATION)).module.items
+        });
+        let regions = crate::regions::needs_prelude(module).then(crate::regions::prelude);
+        let fip = crate::fip::needs_prelude(module).then(crate::fip::prelude);
+        let builtins = BUILTINS
+            .iter()
+            .chain(regions.iter().flat_map(|items| items.iter()))
+            .chain(fip.iter().flat_map(|items| items.iter()));
+        let builtin_count =
+            BUILTINS.len() + regions.map_or(0, <[Item]>::len) + fip.as_ref().map_or(0, Vec::len);
         // Built-in secret operations used by the module (§23.2).
         let secret_prelude = crate::capability_effects::secret_prelude(module);
         // Byte-order intrinsics used by the module (`vesper.arith.checked/1`).
@@ -153,8 +159,6 @@ impl World {
             })
             .collect();
         for (index, item) in builtins
-            .items
-            .iter()
             .chain(module.items.iter())
             .chain(secret_prelude.items.iter())
             .chain(width_prelude.items.iter())
@@ -673,7 +677,7 @@ struct MoveCause {
 struct IntRange {
     lo: i128,
     hi: i128,
-    at: Arc<()>,
+    at: u64,
     /// The range of a `for` loop index (#1091), whose arithmetic may use
     /// its bounds to rule out overflow.
     looped: bool,
@@ -692,7 +696,7 @@ struct Binding {
     /// while `mutation` is the identity they were taken under.
     range: Option<IntRange>,
     // Identity changes on actual writes/invalidation, never on branch refinement.
-    mutation: Arc<()>,
+    mutation: u64,
     /// Bound by `let` without `mut`: assignment and `inout` borrows are
     /// rejected (E0313).
     frozen: bool,
@@ -728,10 +732,15 @@ struct HandlerFrame {
 struct Env {
     bindings: BTreeMap<String, Binding>,
 }
+// Forked environments share stamps until their bindings are reassigned.
+fn mutation_stamp() -> u64 {
+    static NEXT_STAMP: AtomicU64 = AtomicU64::new(0);
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+}
 impl Env {
     fn invalidate_borrowed_facts(&mut self) {
         for binding in self.bindings.values_mut().filter(|b| b.pass != Pass::Sink) {
-            binding.mutation = Arc::new(());
+            binding.mutation = mutation_stamp();
             binding.integer = None;
             binding.nonzero = false;
         }
@@ -976,30 +985,32 @@ pub(crate) fn check_core(
     {
         return check_core(&rewritten, traits);
     }
-    if diagnostics.is_empty() && traits.is_none() {
-        diagnostics.extend(crate::capability_effects::check_world(&world));
-        diagnostics.extend(crate::vector::check_world(&world));
-        diagnostics.extend(crate::tiled::check_world_adts(&world));
-    }
     if traits.is_none() {
-        // Slice placement is independent of every other judgment.
-        diagnostics.extend(crate::seq::check_world(&world));
-        diagnostics.extend(crate::strings::check_world(&world));
-        diagnostics.extend(crate::atomics::check_world(&world));
-    }
-    if diagnostics.is_empty() && traits.is_none() {
-        diagnostics.extend(crate::regions::check_world(&world));
-        diagnostics.extend(crate::fip::check_world(&world));
-    }
-    if traits.is_none() {
-        diagnostics.extend(crate::arrays::check_world(&world));
+        {
+            let _inputs = crate::swap_input::open(&world);
+            if diagnostics.is_empty() {
+                diagnostics.extend(crate::capability_effects::check_world(&world));
+                diagnostics.extend(crate::vector::check_world(&world));
+                diagnostics.extend(crate::tiled::check_world_adts(&world));
+            }
+            // Slice placement is independent of every other judgment.
+            diagnostics.extend(crate::seq::check_world(&world));
+            diagnostics.extend(crate::strings::check_world(&world));
+            diagnostics.extend(crate::atomics::check_world(&world));
+            if diagnostics.is_empty() {
+                diagnostics.extend(crate::regions::check_world(&world));
+                diagnostics.extend(crate::fip::check_world(&world));
+            }
+            diagnostics.extend(crate::arrays::check_world(&world));
+        }
         // Array writes and `len` in the forms Place IR carries (§5).
         crate::arrays::lower_world(&mut world);
-    }
-    if diagnostics.is_empty() && traits.is_none() {
-        let program = crate::ir::lower_world(&world);
-        diagnostics.extend(crate::ir_check::validate(&world, &program));
-        diagnostics.extend(crate::atomics::check_program(&world, &program));
+        if diagnostics.is_empty() {
+            let _inputs = crate::swap_input::open(&world);
+            let program = crate::ir::lower_world(&world);
+            diagnostics.extend(crate::ir_check::validate(&world, &program));
+            diagnostics.extend(crate::atomics::check_program(&world, &program));
+        }
     }
     (finish_check(world, diagnostics), resolved)
 }
@@ -1537,7 +1548,7 @@ impl Checker<'_> {
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
-                        mutation: Arc::new(()),
+                        mutation: mutation_stamp(),
                         frozen: false,
                         integer: None,
                         nonzero: false,
@@ -2139,7 +2150,7 @@ impl Checker<'_> {
                                 binding.range = bounds.map(|(lo, hi)| IntRange {
                                     lo,
                                     hi,
-                                    at: Arc::clone(&binding.mutation),
+                                    at: binding.mutation,
                                     looped: false,
                                 });
                                 if bound_view {
@@ -2396,7 +2407,7 @@ impl Checker<'_> {
                     env.bindings
                         .get(&p.root)
                         .filter(|_| p.path.is_empty())
-                        .map(|b| Arc::clone(&b.mutation))
+                        .map(|b| b.mutation)
                 };
                 let state_before = target_state(env);
                 let bounds_before = state_before
@@ -2435,9 +2446,9 @@ impl Checker<'_> {
                 let old = target_fact(env).filter(|_| target_fact(env) == before);
                 let value = self.integer_fact(r, env);
                 let value_bounds = self.integer_bounds(r, env);
-                let old_bounds = bounds_before.filter(|_| {
-                    matches!((&state_before, target_state(env)), (Some(a), Some(b)) if Arc::ptr_eq(a, &b))
-                });
+                let old_bounds = bounds_before.filter(
+                    |_| matches!((&state_before, target_state(env)), (Some(a), Some(b)) if *a == b),
+                );
                 let kind = crate::numeric::IntegerKind::from_type(&expected);
                 if let Some(kind) = kind
                     && op != "="
@@ -2458,13 +2469,13 @@ impl Checker<'_> {
                 // A write to a field never establishes a fact about its root.
                 let range = value_bounds.filter(|_| op == "=" && p.path.is_empty());
                 if let Some(binding) = env.bindings.get_mut(&p.root) {
-                    binding.mutation = Arc::new(());
+                    binding.mutation = mutation_stamp();
                     binding.integer = fact.filter(|_| p.path.is_empty());
                     binding.nonzero = nonzero && p.path.is_empty();
                     binding.range = range.map(|(lo, hi)| IntRange {
                         lo,
                         hi,
-                        at: Arc::clone(&binding.mutation),
+                        at: binding.mutation,
                         looped: false,
                     });
                 }
@@ -2510,8 +2521,8 @@ impl Checker<'_> {
                             && binding.span == before.span
                             && a.span == before.span
                             && b.span == before.span
-                            && Arc::ptr_eq(&before.mutation, &a.mutation)
-                            && Arc::ptr_eq(&before.mutation, &b.mutation)
+                            && before.mutation == a.mutation
+                            && before.mutation == b.mutation
                         {
                             binding.integer = before.integer;
                         }
@@ -3839,7 +3850,7 @@ impl Checker<'_> {
                 if let Some(place) = &place
                     && let Some(binding) = env.bindings.get_mut(&place.root)
                 {
-                    binding.mutation = Arc::new(());
+                    binding.mutation = mutation_stamp();
                     binding.integer = None;
                     binding.nonzero = false;
                 }
@@ -4333,10 +4344,10 @@ impl Checker<'_> {
                         }
                     }
                 }
-                binding.mutation = if x.span == y.span && Arc::ptr_eq(&x.mutation, &y.mutation) {
-                    Arc::clone(&x.mutation)
+                binding.mutation = if x.span == y.span && x.mutation == y.mutation {
+                    x.mutation
                 } else {
-                    Arc::new(())
+                    mutation_stamp()
                 };
                 // Each branch's bounds hold where it ends, so their hull
                 // holds after the join, under the joined identity.
@@ -4347,14 +4358,14 @@ impl Checker<'_> {
                     .map(|((a, b), (c, d))| IntRange {
                         lo: a.min(c),
                         hi: b.max(d),
-                        at: Arc::clone(&binding.mutation),
+                        at: binding.mutation,
                         looped,
                     });
                 binding.integer = x.integer.filter(|n| Some(*n) == y.integer);
                 binding.nonzero = x.nonzero && y.nonzero;
             } else {
                 // A missing branch binding cannot certify an unchanged value.
-                binding.mutation = Arc::new(());
+                binding.mutation = mutation_stamp();
             }
         }
     }
@@ -4696,7 +4707,7 @@ impl Checker<'_> {
                 binding.range = Some(IntRange {
                     lo,
                     hi,
-                    at: Arc::clone(&binding.mutation),
+                    at: binding.mutation,
                     looped,
                 });
             }
@@ -4708,7 +4719,7 @@ impl Checker<'_> {
     fn loop_range(b: &Binding) -> bool {
         b.range
             .as_ref()
-            .is_some_and(|r| r.looped && Arc::ptr_eq(&r.at, &b.mutation))
+            .is_some_and(|r| r.looped && r.at == b.mutation)
     }
     /// Whether `e` names a `for` loop index in its range.
     fn loop_index(e: &Expr, env: &Env) -> bool {
@@ -4727,7 +4738,7 @@ impl Checker<'_> {
                 (k.min(), k.max())
             }
         };
-        if let Some(r) = b.range.as_ref().filter(|r| Arc::ptr_eq(&r.at, &b.mutation)) {
+        if let Some(r) = b.range.as_ref().filter(|r| r.at == b.mutation) {
             lo = lo.max(r.lo);
             hi = hi.min(r.hi);
         }
@@ -4831,7 +4842,7 @@ impl Checker<'_> {
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
-                        mutation: Arc::new(()),
+                        mutation: mutation_stamp(),
                         frozen: false,
                         integer: None,
                         nonzero: false,
@@ -5046,7 +5057,7 @@ impl Checker<'_> {
                     moved: vec![],
                     move_causes: vec![],
                     span: p.span.clone(),
-                    mutation: Arc::new(()),
+                    mutation: mutation_stamp(),
                     frozen: false,
                     integer: None,
                     nonzero: false,
@@ -5244,7 +5255,7 @@ impl Checker<'_> {
                 if outer
                     .bindings
                     .get(n)
-                    .is_some_and(|o| !Arc::ptr_eq(&o.mutation, &b.mutation))
+                    .is_some_and(|o| o.mutation != b.mutation)
                 {
                     b.integer = None;
                     b.nonzero = false;

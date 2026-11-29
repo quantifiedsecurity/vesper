@@ -1788,6 +1788,9 @@ fn define_instances_observed_with_trace<M: Module>(
     let try_machine =
         matches!(linkage, DefinitionLinkage::Object) && observer.is_none() && instrument.is_none();
     let mut deferred_defs = Vec::new();
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut strings = std::collections::HashMap::new();
+    let mut tables = std::collections::HashMap::new();
     for (key, (name, generic_vars)) in instances {
         let f = concrete(world, name, generic_vars)?;
         let entry_name = trace_entry.map(|(e, _)| e).unwrap_or("");
@@ -1820,7 +1823,6 @@ fn define_instances_observed_with_trace<M: Module>(
                 trace_host,
             )?,
         };
-        let mut fbctx = FunctionBuilderContext::new();
         let (wide_divisions, body_gate) = {
             let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
             let entry = b.create_block();
@@ -1880,6 +1882,8 @@ fn define_instances_observed_with_trace<M: Module>(
                 world,
                 ids,
                 program,
+                strings: &mut strings,
+                tables: &mut tables,
                 invariant_headers: BTreeSet::new(),
                 capabilities: BTreeMap::new(),
                 next_capability: 0,
@@ -2012,7 +2016,7 @@ fn define_instances_observed_with_trace<M: Module>(
         };
         // No JIT caller reads the CLIF text, and printing it costs as much
         // as half of Cranelift's own work on a large function (#1151).
-        if matches!(linkage, DefinitionLinkage::Object) {
+        if options.emit_clif_text && matches!(linkage, DefinitionLinkage::Object) {
             clif.push_str(&format!("; {key}\n{}\n", ctx.func.display()));
         }
         if let Some(observe) = observer.as_mut() {
@@ -2067,7 +2071,7 @@ fn define_instances_observed_with_trace<M: Module>(
                 })
                 .collect()
         };
-        if matches!(linkage, DefinitionLinkage::Object) {
+        if options.emit_clif_text && matches!(linkage, DefinitionLinkage::Object) {
             clif.push_str(&format!("; {key}\n{}\n", ctx.func.display()));
             for (_, cold_key, cold_func) in &cold_helpers {
                 clif.push_str(&format!("; {cold_key}\n{}\n", cold_func.display()));
@@ -2704,9 +2708,34 @@ pub fn object_for_isa(
     optimize: bool,
     observer: Option<&mut dyn FnMut(EmittedFunction)>,
 ) -> Result<(Vec<u8>, String), String> {
-    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    let mut m = ObjectModule::new(builder);
+    object_for_isa_inner(world, entry, isa, optimize, observer, false)
+        .map(|(object, clif, _)| (object, clif))
+}
+
+type ObjectWithMachineCode = (Vec<u8>, String, elf::MachineCode);
+
+pub(crate) fn object_for_isa_with_machine_code(
+    world: &World,
+    entry: &str,
+    isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
+    optimize: bool,
+    observer: &mut dyn FnMut(EmittedFunction),
+) -> Result<ObjectWithMachineCode, String> {
+    object_for_isa_inner(world, entry, isa, optimize, Some(observer), true)
+}
+
+fn object_for_isa_inner(
+    world: &World,
+    entry: &str,
+    isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
+    optimize: bool,
+    observer: Option<&mut dyn FnMut(EmittedFunction)>,
+    capture_machine_code: bool,
+) -> Result<ObjectWithMachineCode, String> {
+    let mut m = elf::ObjectModule::new(isa, false, false)?;
+    if capture_machine_code {
+        m.capture_machine_code();
+    }
     let (_, clif) = compile_entry(
         &mut m,
         world,
@@ -2718,8 +2747,9 @@ pub fn object_for_isa(
         EntryEffects::FailOnly,
         DefinitionLinkage::Object,
     )?;
-    let bytes = m.finish().emit().map_err(|e| e.to_string())?;
-    Ok((bytes, clif))
+    let machine_code = m.take_machine_code();
+    let bytes = m.emit().map_err(|e| e.to_string())?;
+    Ok((bytes, clif, machine_code))
 }
 /// [`object_with_options`] for an entry carrying `eff [Trace]` lowered to
 /// `vesper_trace_*` runtime imports.
@@ -2812,7 +2842,7 @@ pub fn object_with_codegen_options(
         return windows::object(world, entry, isa, optimize, observer, instrument, options);
     }
     let capture_elf = observer.is_none() && instrument.is_none() && elf::enabled(isa.triple());
-    let mut m = elf::ObjectModule::new(isa, capture_elf)?;
+    let mut m = elf::ObjectModule::new(isa, capture_elf, options.function_sections)?;
     let (_, clif) = compile(
         &mut m, world, entry, optimize, observer, instrument, options,
     )?;
@@ -3154,6 +3184,8 @@ struct Codegen<'a, 'b, M: Module> {
     world: &'b World,
     ids: &'b BTreeMap<String, FuncId>,
     program: &'b crate::ir::Program,
+    strings: &'b mut std::collections::HashMap<Box<[u8]>, cranelift_module::DataId>,
+    tables: &'b mut std::collections::HashMap<String, (cranelift_module::DataId, u32)>,
     /// View and handle pointers of borrowed parameters whose header words
     /// are invariant for the whole call ([`crate::bounds_hoist::stable_views`]).
     invariant_headers: BTreeSet<ir::Value>,
@@ -3331,11 +3363,17 @@ pub struct CodegenOptions {
     /// as `@xxxx` and in [`EmittedFunction::function`]; object bytes do not
     /// change, because no debug information is emitted.
     pub source_locations: bool,
+    /// Collect the textual CLIF alongside the object.
+    pub emit_clif_text: bool,
+    /// Give each native function its own section when the object writer supports it.
+    pub function_sections: bool,
 }
 impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             source_locations: true,
+            emit_clif_text: true,
+            function_sections: false,
         }
     }
 }

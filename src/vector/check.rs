@@ -318,7 +318,7 @@ impl Checker<'_> {
                 let t = self.place(&p, env, Usage::Borrow(Pass::Inout), s.expr.span.clone());
                 self.types.insert(key, t.clone());
                 if let Some(b) = env.bindings.get_mut(&p.root) {
-                    b.mutation = std::sync::Arc::new(());
+                    b.mutation = super::mutation_stamp();
                     b.integer = None;
                 }
                 t

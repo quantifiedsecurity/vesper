@@ -44,12 +44,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// One step of [`run`]: its name and the function that does it.
 pub type Step = (&'static str, fn(&mut ir::Function));
 
+const MERGE_BLOCKS: &str = "merge_blocks";
+const FOLD_CONSTANT_BRANCHES: &str = "fold_constant_branches";
+const REMOVE_UNREACHABLE: &str = "remove_unreachable";
+
 /// Every step of [`run`], in order. Each keeps the function valid CLIF on
 /// its own, so the Vesper port (#2362) is compared one step at a time:
 /// a step's input is a captured [`run`] input after the steps before it.
 pub const STEPS: &[Step] = &[
-    ("remove_unreachable", remove_unreachable),
-    ("merge_blocks", merge_blocks),
+    (REMOVE_UNREACHABLE, remove_unreachable),
+    (MERGE_BLOCKS, merge_blocks),
     ("remove_constant_params", remove_constant_params),
     ("float_constants", float_constants),
     ("vector_registers", crate::native::vector_registers),
@@ -64,25 +68,25 @@ pub const STEPS: &[Step] = &[
     ("sink_compares", sink_compares),
     ("thread_branches", thread_branches),
     ("thread_decided_branches", thread_decided_branches),
-    ("merge_blocks", merge_blocks),
-    ("fold_constant_branches", fold_constant_branches),
-    ("remove_unreachable", remove_unreachable),
-    ("merge_blocks", merge_blocks),
-    ("fold_constant_branches", fold_constant_branches),
-    ("remove_unreachable", remove_unreachable),
-    ("merge_blocks", merge_blocks),
-    ("fold_constant_branches", fold_constant_branches),
-    ("remove_unreachable", remove_unreachable),
+    (MERGE_BLOCKS, merge_blocks),
+    (FOLD_CONSTANT_BRANCHES, fold_constant_branches),
+    (REMOVE_UNREACHABLE, remove_unreachable),
+    (MERGE_BLOCKS, merge_blocks),
+    (FOLD_CONSTANT_BRANCHES, fold_constant_branches),
+    (REMOVE_UNREACHABLE, remove_unreachable),
+    (MERGE_BLOCKS, merge_blocks),
+    (FOLD_CONSTANT_BRANCHES, fold_constant_branches),
+    (REMOVE_UNREACHABLE, remove_unreachable),
     (
         "eliminate_guarded_loop_add_overflows",
         eliminate_guarded_loop_add_overflows,
     ),
-    ("merge_blocks", merge_blocks),
-    ("fold_constant_branches", fold_constant_branches),
-    ("remove_unreachable", remove_unreachable),
-    ("merge_blocks", merge_blocks),
-    ("fold_constant_branches", fold_constant_branches),
-    ("remove_unreachable", remove_unreachable),
+    (MERGE_BLOCKS, merge_blocks),
+    (FOLD_CONSTANT_BRANCHES, fold_constant_branches),
+    (REMOVE_UNREACHABLE, remove_unreachable),
+    (MERGE_BLOCKS, merge_blocks),
+    (FOLD_CONSTANT_BRANCHES, fold_constant_branches),
+    (REMOVE_UNREACHABLE, remove_unreachable),
     ("remove_dead", remove_dead),
     ("hoist_loop_invariants", hoist_loop_invariants),
     ("share_invariant_loads", share_invariant_loads),
@@ -97,8 +101,8 @@ pub const STEPS: &[Step] = &[
         "fold_trivial_arith_and_bool_extends",
         fold_trivial_arith_and_bool_extends,
     ),
-    ("fold_constant_branches", fold_constant_branches),
-    ("merge_blocks", merge_blocks),
+    (FOLD_CONSTANT_BRANCHES, fold_constant_branches),
+    (MERGE_BLOCKS, merge_blocks),
     ("canonicalize_imm_ops", canonicalize_imm_ops),
     ("fold_load_store_offsets", fold_load_store_offsets),
     ("cse_dom_pure", cse_dom_pure),
@@ -122,8 +126,36 @@ pub fn run(func: &mut ir::Function) {
             c.push(func.clone());
         }
     });
-    for (_, step) in STEPS {
-        step(func);
+    let mut steps = STEPS;
+    while let [(_, step), rest @ ..] = steps {
+        if let Some(after_cleanup) = after_cfg_cleanup(steps) {
+            // Run all three steps. An unchanged round is a fixed point
+            // until a different pass runs.
+            let changed = merge_blocks_changed(func)
+                | fold_constant_branches_changed(func)
+                | remove_unreachable_changed(func);
+            steps = after_cleanup;
+            if !changed {
+                while let Some(after_cleanup) = after_cfg_cleanup(steps) {
+                    steps = after_cleanup;
+                }
+            }
+        } else {
+            step(func);
+            steps = rest;
+        }
+    }
+}
+
+fn after_cfg_cleanup(steps: &[Step]) -> Option<&[Step]> {
+    match steps {
+        [
+            (MERGE_BLOCKS, _),
+            (FOLD_CONSTANT_BRANCHES, _),
+            (REMOVE_UNREACHABLE, _),
+            rest @ ..,
+        ] => Some(rest),
+        _ => None,
     }
 }
 
@@ -162,6 +194,11 @@ pub fn shrink_unused_slots(func: &mut ir::Function) {
 }
 
 fn remove_unreachable(func: &mut ir::Function) {
+    remove_unreachable_changed(func);
+}
+
+fn remove_unreachable_changed(func: &mut ir::Function) -> bool {
+    let mut changed = false;
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     let blocks: Vec<Block> = func.layout.blocks().collect();
@@ -173,7 +210,9 @@ fn remove_unreachable(func: &mut ir::Function) {
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(block);
+        changed = true;
     }
+    changed
 }
 
 /// Block parameters that receive one value on every edge (or themselves,
@@ -613,6 +652,11 @@ fn split_one_join_slot(func: &mut ir::Function, split_merged: &mut HashSet<Stack
 
 /// A block reached only by a `jump` from one other block joins that block.
 pub fn merge_blocks(func: &mut ir::Function) {
+    merge_blocks_changed(func);
+}
+
+fn merge_blocks_changed(func: &mut ir::Function) -> bool {
+    let mut changed = false;
     let mut preds: HashMap<Block, usize> = HashMap::new();
     for (_, inst) in insts(func) {
         let dests = func.dfg.insts[inst]
@@ -654,8 +698,10 @@ pub fn merge_blocks(func: &mut ir::Function) {
                 func.layout.append_inst(inst, a);
             }
             func.layout.remove_block(b);
+            changed = true;
         }
     }
+    changed
 }
 
 /// Blocks with the same instructions on the same inputs, ending in the same
@@ -1840,6 +1886,11 @@ pub fn share_invariant_loads(func: &mut ir::Function) {
 /// that only a cold branch sets, so it is 0 on every other path) becomes a
 /// `jump`: Cranelift 0.125 lowers it as a compare of a materialized zero.
 pub fn fold_constant_branches(func: &mut ir::Function) {
+    fold_constant_branches_changed(func);
+}
+
+fn fold_constant_branches_changed(func: &mut ir::Function) -> bool {
+    let mut changed = false;
     for (_, inst) in insts(func) {
         let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[inst] else {
             continue;
@@ -1852,7 +1903,9 @@ pub fn fold_constant_branches(func: &mut ir::Function) {
         let target = call.block(pool);
         let args: Vec<BlockArg> = call.args(pool).collect();
         func.dfg.replace(inst).jump(target, &args);
+        changed = true;
     }
+    changed
 }
 
 /// Move a slot's initial stores of constants out of the entry block into

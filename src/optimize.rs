@@ -42,30 +42,33 @@ fn total(var: &str) -> impl Fn(&mut Graph, Id, &Subst) -> bool + use<> {
     }
 }
 fn rules() -> Vec<Rewrite<Math, ()>> {
-    vec![
-        // Checked identities: the result equals an operand that is still
-        // evaluated, and the identity element can never overflow.
-        rewrite!("add-zero";"(+ ?x 0)"=>"?x"),
-        rewrite!("zero-add";"(+ 0 ?x)"=>"?x"),
-        rewrite!("sub-zero";"(- ?x 0)"=>"?x"),
-        rewrite!("mul-one";"(* ?x 1)"=>"?x"),
-        rewrite!("one-mul";"(* 1 ?x)"=>"?x"),
-        // Annihilation and cancellation drop a subterm: only total ones.
-        rewrite!("mul-zero";"(* ?x 0)"=>"0" if total("?x")),
-        rewrite!("zero-mul";"(* 0 ?x)"=>"0" if total("?x")),
-        rewrite!("self-sub";"(- ?x ?x)"=>"0" if total("?x")),
-        // Wrapping-only identities (arithmetic modulo 2^bits).
-        rewrite!("wadd-zero";"(wrapping_add ?x 0)"=>"?x"),
-        rewrite!("wsub-zero";"(wrapping_sub ?x 0)"=>"?x"),
-        rewrite!("wmul-one";"(wrapping_mul ?x 1)"=>"?x"),
-        rewrite!("wadd-comm";"(wrapping_add ?x ?y)"=>"(wrapping_add ?y ?x)"),
-        rewrite!("wmul-comm";"(wrapping_mul ?x ?y)"=>"(wrapping_mul ?y ?x)"),
-        rewrite!("wadd-assoc";"(wrapping_add (wrapping_add ?x ?y) ?z)"=>"(wrapping_add ?x (wrapping_add ?y ?z))"),
-        rewrite!("wmul-assoc";"(wrapping_mul (wrapping_mul ?x ?y) ?z)"=>"(wrapping_mul ?x (wrapping_mul ?y ?z))"),
-        rewrite!("wadd-cancel";"(wrapping_sub (wrapping_add ?x ?y) ?y)"=>"?x" if total("?y")),
-        rewrite!("wmul-zero";"(wrapping_mul ?x 0)"=>"0" if total("?x")),
-        rewrite!("wself-sub";"(wrapping_sub ?x ?x)"=>"0" if total("?x")),
-    ]
+    static RULES: std::sync::LazyLock<Vec<Rewrite<Math, ()>>> = std::sync::LazyLock::new(|| {
+        vec![
+            // Checked identities: the result equals an operand that is still
+            // evaluated, and the identity element can never overflow.
+            rewrite!("add-zero";"(+ ?x 0)"=>"?x"),
+            rewrite!("zero-add";"(+ 0 ?x)"=>"?x"),
+            rewrite!("sub-zero";"(- ?x 0)"=>"?x"),
+            rewrite!("mul-one";"(* ?x 1)"=>"?x"),
+            rewrite!("one-mul";"(* 1 ?x)"=>"?x"),
+            // Annihilation and cancellation drop a subterm: only total ones.
+            rewrite!("mul-zero";"(* ?x 0)"=>"0" if total("?x")),
+            rewrite!("zero-mul";"(* 0 ?x)"=>"0" if total("?x")),
+            rewrite!("self-sub";"(- ?x ?x)"=>"0" if total("?x")),
+            // Wrapping-only identities (arithmetic modulo 2^bits).
+            rewrite!("wadd-zero";"(wrapping_add ?x 0)"=>"?x"),
+            rewrite!("wsub-zero";"(wrapping_sub ?x 0)"=>"?x"),
+            rewrite!("wmul-one";"(wrapping_mul ?x 1)"=>"?x"),
+            rewrite!("wadd-comm";"(wrapping_add ?x ?y)"=>"(wrapping_add ?y ?x)"),
+            rewrite!("wmul-comm";"(wrapping_mul ?x ?y)"=>"(wrapping_mul ?y ?x)"),
+            rewrite!("wadd-assoc";"(wrapping_add (wrapping_add ?x ?y) ?z)"=>"(wrapping_add ?x (wrapping_add ?y ?z))"),
+            rewrite!("wmul-assoc";"(wrapping_mul (wrapping_mul ?x ?y) ?z)"=>"(wrapping_mul ?x (wrapping_mul ?y ?z))"),
+            rewrite!("wadd-cancel";"(wrapping_sub (wrapping_add ?x ?y) ?y)"=>"?x" if total("?y")),
+            rewrite!("wmul-zero";"(wrapping_mul ?x 0)"=>"0" if total("?x")),
+            rewrite!("wself-sub";"(wrapping_sub ?x ?x)"=>"0" if total("?x")),
+        ]
+    });
+    RULES.clone()
 }
 /// This module as a function table: the swap-in point for the hybrid Stage 2
 /// build (`crates/vesper-hybrid`, self-hosting SH3 lane 10, #1249), which
@@ -173,24 +176,27 @@ fn install_proposal(
     Ok(())
 }
 
-pub fn optimize(module: &mut Module, types: &TypeMap) {
+/// Returns whether a rewrite or an inferred let annotation changed the module.
+pub fn optimize(module: &mut Module, types: &TypeMap) -> bool {
+    let mut changed = false;
     for item in &mut module.items {
         match item {
             Item::Function(f) => {
                 if let Some(e) = &mut f.body {
-                    visit(e, types);
+                    visit(e, types, &mut changed);
                 }
             }
             Item::Impl { methods, .. } => {
                 for f in methods {
                     if let Some(e) = &mut f.body {
-                        visit(e, types);
+                        visit(e, types, &mut changed);
                     }
                 }
             }
             _ => {}
         }
     }
+    changed
 }
 /// An installed producer's step at `e`: true when `e` is done (installed,
 /// unchanged or refused), false at a barrier.
@@ -199,6 +205,7 @@ fn installed_step(
     types: &TypeMap,
     table: &OptimizeTable,
     propose: ProposeFn,
+    changed: &mut bool,
 ) -> bool {
     match propose(e, types, WitnessLimits::default()) {
         Ok(Proposal::Candidate(p)) => {
@@ -209,6 +216,7 @@ fn installed_step(
                 mut spent,
             } = *p;
             if (table.verify)(e, &candidate, types, &certificate, limits, &mut spent).is_ok() {
+                *changed |= *e != candidate;
                 *e = candidate;
             }
             true
@@ -218,39 +226,40 @@ fn installed_step(
     }
 }
 
-fn visit(e: &mut Expr, types: &TypeMap) {
+fn visit(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
     // Admit maximal islands before child edits so type/callee origins still
     // refer to the checked source. Refusal never retries an admitted island's
     // children; only a true unsupported barrier permits ordinary traversal.
     if let Some(table) = OPTIMIZE.get()
         && let Some(propose) = table.propose
     {
-        if installed_step(e, types, table, propose) {
+        if installed_step(e, types, table, propose, changed) {
             return;
         }
     } else {
         match certificate::propose_rewrite(e, types, WitnessLimits::default()) {
             Ok(RewriteOutcome::Candidate(proposal)) => {
-                let _ = install_proposal(e, types, proposal);
+                let differs = *e != proposal.candidate;
+                *changed |= install_proposal(e, types, proposal).is_ok() && differs;
                 return;
             }
             Ok(RewriteOutcome::Unchanged) | Err(_) => return,
             Ok(RewriteOutcome::Barrier) => {}
         }
     }
-    visit_children(e, types);
+    visit_children(e, types, changed);
 }
 
-fn visit_children(e: &mut Expr, types: &TypeMap) {
+fn visit_children(e: &mut Expr, types: &TypeMap, changed: &mut bool) {
     match &mut e.kind {
         ExprKind::Tuple(es) => {
             for e in es {
-                visit(e, types)
+                visit(e, types, changed)
             }
         }
         ExprKind::Struct { fields, .. } => {
             for (_, e) in fields {
-                visit(e, types)
+                visit(e, types, changed)
             }
         }
         ExprKind::Block { statements, tail } => {
@@ -260,46 +269,50 @@ fn visit_children(e: &mut Expr, types: &TypeMap) {
                         if *ty == Type::Infer
                             && let Some(t) = types.get(&(value.span.start, value.span.end))
                         {
-                            *ty = crate::numeric::default_type(t);
+                            let inferred = crate::numeric::default_type(t);
+                            *changed |= *ty != inferred;
+                            *ty = inferred;
                         }
-                        visit(value, types)
+                        visit(value, types, changed)
                     }
-                    Statement::Expr(e) => visit(e, types),
+                    Statement::Expr(e) => visit(e, types, changed),
                 }
             }
             if let Some(e) = tail {
-                visit(e, types)
+                visit(e, types, changed)
             }
         }
         ExprKind::Call { callee, args, .. } => {
-            visit(callee, types);
+            visit(callee, types, changed);
             for a in args {
-                visit(&mut a.expr, types)
+                visit(&mut a.expr, types, changed)
             }
         }
-        ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Unary(_, e) => visit(e, types),
+        ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Unary(_, e) => {
+            visit(e, types, changed)
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Assign(_, a, b) => {
-            visit(a, types);
-            visit(b, types)
+            visit(a, types, changed);
+            visit(b, types, changed)
         }
         ExprKind::If {
             condition,
             then,
             otherwise,
         } => {
-            visit(condition, types);
-            visit(then, types);
+            visit(condition, types, changed);
+            visit(then, types, changed);
             if let Some(e) = otherwise {
-                visit(e, types)
+                visit(e, types, changed)
             }
         }
         ExprKind::Match { value, arms } => {
-            visit(value, types);
+            visit(value, types, changed);
             for (_, e) in arms {
-                visit(e, types)
+                visit(e, types, changed)
             }
         }
-        ExprKind::Closure { body, .. } => visit(body, types),
+        ExprKind::Closure { body, .. } => visit(body, types, changed),
         ExprKind::Handle {
             state,
             body,
@@ -308,12 +321,12 @@ fn visit_children(e: &mut Expr, types: &TypeMap) {
             ..
         } => {
             if let Some((_, e)) = state {
-                visit(e, types)
+                visit(e, types, changed)
             }
-            visit(body, types);
-            visit(&mut ret.body, types);
+            visit(body, types, changed);
+            visit(&mut ret.body, types, changed);
             for c in ops {
-                visit(&mut c.body, types)
+                visit(&mut c.body, types, changed)
             }
         }
         k @ (ExprKind::Loop(_)
@@ -323,7 +336,7 @@ fn visit_children(e: &mut Expr, types: &TypeMap) {
         | ExprKind::Continue
         | ExprKind::Return(_)) => {
             for c in k.control_children_mut().into_iter().flatten() {
-                visit(c, types)
+                visit(c, types, changed)
             }
         }
         _ => {}

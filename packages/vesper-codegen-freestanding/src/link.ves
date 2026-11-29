@@ -4,9 +4,10 @@
 //
 // Objects are parsed in place in the request (obj.ves); the pieces' bytes
 // are copied into one buffer so relocations can patch them. Symbol names
-// are copied into one name pool. The tables are small (one entry per
-// function and data object of an image), so lookups are linear scans.
+// are copied into one name pool. Global lookup indexes the name hash and
+// compares bytes within each collision chain.
 
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use self::codes::{Absent, Out, Page, RelType, RvOpcode};
 use self::util::{
     Span, add, sub, max64, align_up, bytes_eq, fnv, text_eq, push64, put_str, push_hex, push_dec,
@@ -91,7 +92,7 @@ pub copy struct Piece {
 // A symbol of the output (`LinkedSymbol`); its name is `names[name_at..]`.
 pub copy struct Linked {
     obj_index: u64,
-    hash: u64,
+    next_global: u64,
     name_at: u64,
     name_len: u64,
     address: u64,
@@ -118,8 +119,7 @@ pub struct Linker {
     piece_data: ChunkSeq[u8],
     names: ChunkSeq[u8],
     linked: ChunkSeq[Linked],
-    // Global symbols: rows of `linked`.
-    globals: ChunkSeq[u64],
+    global_heads: FlatTable[u64, u64],
     defined_values: ChunkSeq[u64],
     out_ranges: ChunkSeq[u64],
     entry: u64,
@@ -178,7 +178,7 @@ fn linked_at(in linked: ChunkSeq[Linked], i: u64) -> Linked {
         Option::None =>
             Linked {
                 obj_index: 0,
-                hash: 0,
+                next_global: Absent::Row,
                 name_at: 0,
                 name_len: 0,
                 address: 0,
@@ -199,7 +199,7 @@ pub fn linker_new(opts: LinkOptions) -> Linker {
         piece_data: ChunkSeq::new[u8](),
         names: ChunkSeq::new[u8](),
         linked: ChunkSeq::new[Linked](),
-        globals: ChunkSeq::new[u64](),
+        global_heads: flat_table_new[u64, u64](),
         defined_values: ChunkSeq::new[u64](),
         out_ranges: ChunkSeq::new[u64](),
         entry: 0,
@@ -429,12 +429,14 @@ impl Linker {
                 }
                 let name_at = self.names.len();
                 self.names.extend(in name);
+                let mut next_global = Absent::Row;
                 if global {
-                    self.globals.push(self.linked.len());
+                    next_global = self.global_heads.get(hash).unwrap_or(Absent::Row);
+                    let _ = self.global_heads.insert(hash, self.linked.len());
                 }
                 self.linked.push(Linked {
                     obj_index: obj_index,
-                    hash: hash,
+                    next_global: next_global,
                     name_at: name_at,
                     name_len: symbol.name_len,
                     address: address,
@@ -494,15 +496,18 @@ impl Linker {
     }
 
     fn global_hashed(in self, in name: Slice[u8], hash: u64) -> u64 {
-        for i in 0..self.globals.len() {
-            let row = w_at(in self.globals, i);
+        let mut row = self.global_heads.get(hash).unwrap_or(Absent::Row);
+        loop {
+            if row == Absent::Row {
+                break;
+            }
             let linked_sym = linked_at(in self.linked, row);
-            if linked_sym.hash == hash
-                && linked_sym.name_len == name.len()
+            if linked_sym.name_len == name.len()
                 && bytes_eq(in self.names.as_slice(), linked_sym.name_at, in name, 0, name.len())
             {
                 return row;
             }
+            row = linked_sym.next_global;
         }
         Absent::Row
     }
@@ -720,7 +725,7 @@ impl Linker {
             });
             self.linked.push(Linked {
                 obj_index: LINKER_OBJECT,
-                hash: 0,
+                next_global: Absent::Row,
                 name_at: at,
                 name_len: name_bytes.len(),
                 address: value,

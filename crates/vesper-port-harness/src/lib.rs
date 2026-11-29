@@ -29,7 +29,7 @@
 //!    With [`stage2::BUILDER_ENV`] set, the Stage 2 port builder runs
 //!    first, and the compiler only builds the ports it declines.
 //! 3. Otherwise the in-tree compiler, built by a nested
-//!    `cargo build -p vesper --bin vesper` into
+//!    `cargo build -p vesper --bin vesper --profile port-compiler` into
 //!    `<target dir>/vesper-port-compiler`, so a plain
 //!    `cargo test -p <crate>` works with nothing installed.
 //!
@@ -783,20 +783,29 @@ pub fn compiler() -> Result<PathBuf, String> {
         None => root.join("target"),
     }
     .join("vesper-port-compiler");
-    // Rebuild (a no-op when fresh) whenever the compiler's sources change.
-    for input in ["src", "crates", "Cargo.toml", "Cargo.lock"] {
+    // Rebuild when the host tool or its local dependency closure changes.
+    for input in [
+        "src",
+        "Cargo.lock",
+        "packages/vesper-preludes/preludes",
+        "lean/RewriteWitness.lean",
+        "lean/StylusAndLintSafety.lean",
+        "tools/proof-audit/Audit.lean",
+    ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
+    watch_compiler_dependencies(&root)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     // An explicit host triple: the compiler runs here, whatever target the
     // outer build (or CARGO_BUILD_TARGET) selects, and its path is then
-    // always `<target dir>/<host>/debug`.
+    // always `<target dir>/<host>/<profile>`.
+    const PROFILE: &str = "port-compiler";
     let host = env("HOST")?;
     let mut command = Command::new(&cargo);
     command
         .current_dir(&root)
         .args(["build", "--locked", "-p", "vesper", "--bin", "vesper"])
-        .args(["--target", &host])
+        .args(["--profile", PROFILE, "--target", &host])
         .arg("--target-dir")
         .arg(&target_dir)
         .env(IN_COMPILER_BUILD_ENV, "1")
@@ -811,7 +820,76 @@ pub fn compiler() -> Result<PathBuf, String> {
     }
     run(&mut command, Path::new(&cargo))?;
     let exe = format!("vesper{}", std::env::consts::EXE_SUFFIX);
-    Ok(target_dir.join(host).join("debug").join(exe))
+    Ok(target_dir.join(host).join(PROFILE).join(exe))
+}
+
+/// Cargo resolves registry dependencies from the lockfile. Watch the local
+/// packages reached by normal or build dependencies, including target-specific
+/// and inherited workspace dependencies. Dev dependencies do not build the
+/// host compiler.
+fn watch_compiler_dependencies(root: &Path) -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    fn read_manifest(path: &Path) -> Result<toml::Table, String> {
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let manifest = root.join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let workspace = read_manifest(&manifest)?;
+    let inherited = workspace
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"));
+    let mut paths = vec![root.clone()];
+    let mut seen = BTreeSet::new();
+    while let Some(dir) = paths.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let member = if dir == root {
+            &workspace
+        } else {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            &read_manifest(&dir.join("Cargo.toml"))?
+        };
+        let targets = member.get("target").and_then(toml::Value::as_table);
+        let tables = std::iter::once(member).chain(
+            targets
+                .into_iter()
+                .flat_map(|t| t.values().filter_map(toml::Value::as_table)),
+        );
+        for table in tables {
+            for key in ["dependencies", "build-dependencies"] {
+                let Some(deps) = table.get(key).and_then(toml::Value::as_table) else {
+                    continue;
+                };
+                for (name, spec) in deps {
+                    let (spec, base) =
+                        if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                            (inherited.and_then(|d| d.get(name)), &root)
+                        } else {
+                            (Some(spec), &dir)
+                        };
+                    if let Some(path) = spec
+                        .and_then(|d| d.get("path"))
+                        .and_then(toml::Value::as_str)
+                    {
+                        let path = base.join(path);
+                        paths.push(
+                            path.canonicalize()
+                                .map_err(|e| format!("{}: {e}", path.display()))?,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run(command: &mut Command, program: &Path) -> Result<(), String> {

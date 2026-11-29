@@ -52,7 +52,7 @@ impl Session {
                 }
                 .map_err(|e| e.to_string())?;
                 let path = o.output().unwrap_or_else(|| PathBuf::from("a.wasm"));
-                vesper::atomic_file::atomic_write(&path, &artifact.component)?;
+                artifact.write_component(&path, o.optimize)?;
                 println!(
                     "built {} ({} component)",
                     path.display(),
