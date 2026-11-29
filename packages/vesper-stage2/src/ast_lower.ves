@@ -6,9 +6,9 @@ use @vesper/ast::{
     StmtNode, list_at, list_len, none as ast_none, LIT_BYTE_STRING
 };
 use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
-use @vesper/check-data::types::{EffNode, Types, Vars, substitute, vars_new};
+use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, u32_at, w};
-use @vesper/check-data::world::{Generic, World, set_by_symbol};
+use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, constructor, set_by_symbol};
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
@@ -21,10 +21,15 @@ use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
 use self::traits::{MonoPlan, Rename, TraitInfo, find_rename, inst_vars, thunk_at};
+use self::typecheck::{split_last_colon};
 
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
 const PATTERN_FIELD_WORDS: u64 = 2;
+const COPY_FIELD_FLOOR: u8 = 1;
+const CONSTRUCTOR_VARIANT_MASK: u64 = 4294967295;
+const REST_FIELD_WORK_LIMIT: u64 = 1048576;
+const REST_TYPE_DEPTH_LIMIT: u64 = 128;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -45,17 +50,184 @@ pub fn contains_byte_strings(in ast: IrAst) -> bool {
     }
     false
 }
+fn rest_field(in ast: IrAst, p: Pt, in names: Names) -> u64 {
+    if p.kind == Pat::Constructor && p.n != 0 {
+        let field = wrapping_add(p.b, wrapping_mul(wrapping_sub(p.n, 1), PATTERN_FIELD_WORDS));
+        if names.spells(n32(ast.px(field)), in PATTERN_REST.as_bytes()) {
+            return field;
+        }
+    }
+    NONE64
+}
+
 pub fn contains_pattern_rests(in ast: IrAst, in names: Names) -> bool {
     for i in 0..ast.pts.len() {
-        let p = ast.pt(i);
-        if p.kind == Pat::Constructor && p.n != 0 {
-            let field = wrapping_add(p.b, wrapping_mul(wrapping_sub(p.n, 1), PATTERN_FIELD_WORDS));
-            if names.spells(n32(ast.px(field)), in PATTERN_REST.as_bytes()) {
-                return true;
-            }
+        if rest_field(in ast, ast.pt(i), in names) != NONE64 {
+            return true;
         }
     }
     false
+}
+
+// An explicit Copy floor cannot make an intrinsically owned component
+// disposable. Check the fields against their actual type arguments.
+fn rest_type_copy(
+    in types: Types,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds,
+    depth: u64,
+    inout remaining: u64
+) -> bool {
+    if remaining == 0 || depth == REST_TYPE_DEPTH_LIMIT {
+        return false;
+    }
+    remaining = wrapping_sub(remaining, 1);
+    let node = types.node(ty);
+    let next = wrapping_add(depth, 1);
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if !rest_type_copy(
+                in types,
+                in world,
+                types.arg(ty, i),
+                in bounds,
+                next,
+                inout remaining
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    if node.n == 0 && (world.k.is_scalar(node.name) || bounds.get(node.name) == TyMode::Copy) {
+        return true;
+    }
+    let index = world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    if adt.mode != TyMode::Copy || adt.gn != node.n {
+        return false;
+    }
+    let mut component = bounds_new();
+    for i in 0..w(adt.gn) {
+        if !rest_type_copy(in types, in world, types.arg(ty, i), in bounds, next, inout remaining) {
+            return false;
+        }
+        let param = world.generic(wrapping_add(w(adt.ga), i));
+        component.set(param.name, TyMode::Copy);
+    }
+    for i in 0..w(adt.vn) {
+        let variant = world.variant(wrapping_add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = world.field(wrapping_add(w(variant.fa), j));
+            if field.modality > COPY_FIELD_FLOOR
+                || !rest_type_copy(
+                    in types,
+                    in world,
+                    field.ty,
+                    in component,
+                    next,
+                    inout remaining
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The existing wildcard lowering can discard a field known to be Copy
+// without a drop or a partial move. Leave any other rest for the guard in
+// lib.ves, which precedes code generation.
+fn expand_copy_pattern_rests(inout lc: LowerCtx, in world: World) {
+    let mut remaining = REST_FIELD_WORK_LIMIT;
+    for i in 0..lc.ir.pts.len() {
+        let mut p = lc.ir.pt(i);
+        let rest = rest_field(in lc.ir, p, in lc.names);
+        if rest == NONE64 || p.c == 0 {
+            continue;
+        }
+        let (qualifier, name) = split_last_colon(inout lc.names, n32(p.a));
+        let ctor = constructor(in world, qualifier, name);
+        if ctor == NONE64 {
+            continue;
+        }
+        let variant = world.variant(ctor & CONSTRUCTOR_VARIANT_MASK);
+        let fields = w(variant.fc);
+        let cost = match checked_mul_u64(fields, p.n) {
+            Option::Some(cost) => cost,
+            Option::None => continue,
+        };
+        if !variant.named || cost > remaining {
+            continue;
+        }
+        remaining = wrapping_sub(remaining, cost);
+        let mut present = ChunkSeq::new[u8]();
+        present.resize(fields, 0);
+        let mut valid = true;
+        for j in 0..wrapping_sub(p.n, 1) {
+            let at = wrapping_add(p.b, wrapping_mul(j, PATTERN_FIELD_WORDS));
+            let field = world.find_field(variant, n32(lc.ir.px(at)));
+            if field == NONE32 {
+                valid = false;
+                break;
+            }
+            let offset = wrapping_sub(w(field), w(variant.fa));
+            if present.try_get(offset).unwrap_or(1) != 0 {
+                valid = false;
+                break;
+            }
+            present.try_set(offset, 1);
+        }
+        if !valid {
+            continue;
+        }
+        let bounds = bounds_new();
+        for j in 0..fields {
+            if present.try_get(j).unwrap_or(1) == 0 {
+                let field = world.field(wrapping_add(w(variant.fa), j));
+                if field.modality > COPY_FIELD_FLOOR
+                    || !rest_type_copy(
+                        in lc.types,
+                        in world,
+                        field.ty,
+                        in bounds,
+                        0,
+                        inout remaining
+                    )
+                {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let first = lc.ir.pxs.len();
+        let wildcard = lc.ir.px(wrapping_add(rest, 1));
+        for at in p.b..rest {
+            let value = lc.ir.px(at);
+            lc.ir.pxs.push(value);
+        }
+        for j in 0..fields {
+            if present.try_get(j).unwrap_or(1) == 0 {
+                let field = world.field(wrapping_add(w(variant.fa), j));
+                lc.ir.pxs.push(w(field.name));
+                lc.ir.pxs.push(wildcard);
+            }
+        }
+        p.b = first;
+        p.n = fields;
+        lc.ir.pts.try_set(i, p);
+    }
 }
 
 const X_STRUCT: u8 = 4;
@@ -1595,5 +1767,6 @@ pub fn build_ir_ast_traits(
             }
         }
     }
+    expand_copy_pattern_rests(inout lc, in prog_world);
     (lc.ir, lc.names, lc.types, prog_world, prog_tr)
 }
