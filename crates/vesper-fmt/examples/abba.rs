@@ -11,6 +11,12 @@
 //! crates/vesper-ebpf/vesper/src/verifier.ves) and `corpus` (format every
 //! repository `.ves` file the port formats, which is all of them since the
 //! macro profile moved to the port). Run from the repository root.
+//!
+//! `proof` emits the Lean proof module (`FormatVerification::emit_lean`)
+//! of every `corpus` source both builds emit one for. The formatting is
+//! done once outside the timed loop, so it times the Lean syntax builder and
+//! printer: the seed over the frozen lean-syntax seed, the port crate over
+//! the lean-syntax port.
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 
@@ -61,7 +67,67 @@ fn digest(output: &str) -> u64 {
     output.len() as u64 ^ output.bytes().map(u64::from).sum::<u64>()
 }
 
+/// The `proof` workload: each build's verified formats of the corpus.
+fn proof(arm: &str) -> Box<dyn FnMut() -> u64> {
+    let corpus = workload("corpus");
+    let rust: Vec<_> = corpus
+        .iter()
+        .filter_map(|s| {
+            fmt_seed::format_for_verification(
+                s,
+                fmt_seed::Limits::default(),
+                fmt_seed::ProofLimits::default(),
+            )
+            .ok()
+        })
+        .filter(|v| v.emit_lean(fmt_seed::ProofLimits::default()).is_ok())
+        .collect();
+    let port: Vec<_> = corpus
+        .iter()
+        .filter_map(|s| {
+            vesper_fmt::format_for_verification(
+                s,
+                vesper_fmt::Limits::default(),
+                vesper_fmt::ProofLimits::default(),
+            )
+            .ok()
+        })
+        .filter(|v| v.emit_lean(vesper_fmt::ProofLimits::default()).is_ok())
+        .collect();
+    assert_eq!(
+        rust.len(),
+        port.len(),
+        "proof: the builds emit for different sources"
+    );
+    match arm {
+        "rust" => Box::new(move || {
+            rust.iter()
+                .map(
+                    |v| match black_box(v).emit_lean(fmt_seed::ProofLimits::default()) {
+                        Ok(lean) => digest(&lean),
+                        Err(_) => 1,
+                    },
+                )
+                .fold(0, u64::wrapping_add)
+        }),
+        "vesper" => Box::new(move || {
+            port.iter()
+                .map(
+                    |v| match black_box(v).emit_lean(vesper_fmt::ProofLimits::default()) {
+                        Ok(lean) => digest(&lean),
+                        Err(_) => 1,
+                    },
+                )
+                .fold(0, u64::wrapping_add)
+        }),
+        _ => panic!("unknown arm {arm}"),
+    }
+}
+
 fn run(name: &str, arm: &str) -> Box<dyn FnMut() -> u64> {
+    if name == "proof" {
+        return proof(arm);
+    }
     let input = workload(name);
     match arm {
         "rust" => Box::new(move || {

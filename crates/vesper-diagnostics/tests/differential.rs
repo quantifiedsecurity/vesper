@@ -7,7 +7,6 @@
 use diagnostics_seed as seed;
 use std::sync::Arc;
 use vesper_core::ast::Diagnostic;
-use vesper_span::LineIndex;
 
 thread_local! {
     /// Terminal reports both builds rendered, and their total bytes.
@@ -185,8 +184,20 @@ fn limits(rng: &mut Rng) -> seed::Limits {
 }
 
 fn port_limits(l: seed::Limits) -> vesper_diagnostics::Limits {
+    let s = l.span;
     vesper_diagnostics::Limits {
-        span: l.span,
+        span: vesper_span::Limits {
+            max_source_bytes: s.max_source_bytes,
+            max_lines: s.max_lines,
+            max_metadata_bytes: s.max_metadata_bytes,
+            max_work: s.max_work,
+            max_edits: s.max_edits,
+            max_output_bytes: s.max_output_bytes,
+            max_diagnostics: s.max_diagnostics,
+            max_labels: s.max_labels,
+            max_fixes: s.max_fixes,
+            max_text_bytes: s.max_text_bytes,
+        },
         max_name_bytes: l.max_name_bytes,
     }
 }
@@ -204,11 +215,16 @@ fn compare(
     limits: seed::Limits,
     names: &[&str],
 ) -> bool {
-    let Ok(index) = LineIndex::new(Arc::from(source), vesper_span::Limits::default()) else {
+    // Each build indexes the source with its own span crate: the seed links
+    // the frozen span seed, this package the span port.
+    let Ok(rust_index) = span_seed::LineIndex::new(Arc::from(source), span_seed::Limits::default())
+    else {
         return false;
     };
-    let rust = seed::prepare(&index, data, limits);
-    let port = vesper_diagnostics::prepare(&index, data, port_limits(limits));
+    let port_index = vesper_span::LineIndex::new(Arc::from(source), vesper_span::Limits::default())
+        .expect("the span port indexes what the seed indexes");
+    let rust = seed::prepare(&rust_index, data, limits);
+    let port = vesper_diagnostics::prepare(&port_index, data, port_limits(limits));
     let (rust, port) = match (rust, port) {
         (Ok(r), Ok(p)) => (r, p),
         (r, p) => {
@@ -220,7 +236,11 @@ fn compare(
             return false;
         }
     };
-    assert_eq!(rust.data(), port.data(), "{case}: data");
+    assert_eq!(
+        format!("{:?}", rust.data()),
+        format!("{:?}", port.data()),
+        "{case}: data"
+    );
     for name in names {
         let r = rust.terminal(name);
         let p = port.terminal(name);
