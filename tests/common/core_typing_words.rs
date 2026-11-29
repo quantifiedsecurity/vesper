@@ -51,11 +51,18 @@ pub const LIT_WIDE_INT: u64 = 3;
 pub const LIT_TYPED_INT: u64 = 4;
 pub const LIT_STRING: u64 = 5;
 
+const U_CONVERT: u64 = 4;
+
 fn unary_code(op: &str) -> u64 {
     match op {
         "!" => 1,
         "-" => 2,
         "~" => 3,
+        _ if vesper::numeric::conversion(op).is_some()
+            || vesper::numeric::float::float_conversion(op).is_some() =>
+        {
+            U_CONVERT
+        }
         _ => 0,
     }
 }
@@ -361,7 +368,11 @@ fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
             encode_expr(w, e, base, out);
         }
         ExprKind::Unary(op, v) if unary_code(op) != 0 => {
-            out.extend([E_UNARY, s, t, unary_code(op)]);
+            let code = unary_code(op);
+            out.extend([E_UNARY, s, t, code]);
+            if code == U_CONVERT {
+                out.push(e.name(op));
+            }
             encode_expr(w, e, v, out);
         }
         ExprKind::Binary(op, l, r) if binary_code(op) != 0 => {

@@ -2221,6 +2221,14 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
+                self.conversion_expr(op, conversion, v, env, e.span.clone())
+            }
+            ExprKind::Unary(op, v)
+                if let Some(conversion) = crate::numeric::float::float_conversion(op) =>
+            {
+                self.float_conversion_expr(op, conversion, v, env)
+            }
             ExprKind::Unary(op, v) => {
                 let t = self.expr_expected(v, env, Usage::Own, expected);
                 let t = crate::numeric::default_type(&t);

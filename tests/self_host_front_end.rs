@@ -271,6 +271,10 @@ fn edge_cases_and_typed_errors() {
                 "fn f(a: u8, n: i64) -> u8 { a <<% n +% 1 >>% 9 }",
                 Expect::Seed,
             ),
+            (
+                "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 }",
+                Expect::Seed,
+            ),
             // Longest-match numbers: floats, exponents, radices and separators.
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),

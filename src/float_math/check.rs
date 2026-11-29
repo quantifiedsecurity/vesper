@@ -87,12 +87,12 @@ impl Checker<'_> {
     /// literal takes `literal_kind`.
     fn conversion_operand(
         &mut self,
-        a: &Arg,
+        operand: &Expr,
         env: &mut Env,
         goal: &Type,
         literal_kind: IntegerKind,
     ) -> Type {
-        let t = self.expr_expected(&a.expr, env, Usage::Own, goal);
+        let t = self.expr_expected(operand, env, Usage::Own, goal);
         if let Type::IntLiteral(n) = t {
             let k = if literal_kind.fits(n) {
                 literal_kind
@@ -100,7 +100,7 @@ impl Checker<'_> {
                 IntegerKind::default_for(n)
             };
             self.types
-                .insert((a.expr.span.start, a.expr.span.end), k.ty());
+                .insert((operand.span.start, operand.span.end), k.ty());
             return k.ty();
         }
         t
@@ -120,6 +120,16 @@ impl Checker<'_> {
         let Some(a) = args.first() else {
             return to.ty();
         };
+        self.float_conversion_expr(name, (conversion, to), &a.expr, env)
+    }
+
+    pub(super) fn float_conversion_expr(
+        &mut self,
+        name: &str,
+        (conversion, to): (FloatConversion, FloatKind),
+        operand: &Expr,
+        env: &mut Env,
+    ) -> Type {
         let literal = match to {
             FloatKind::F32 => IntegerKind::I16,
             FloatKind::F64 => IntegerKind::I32,
@@ -129,12 +139,12 @@ impl Checker<'_> {
         } else {
             IntegerKind::I64
         };
-        let t = self.conversion_operand(a, env, &Type::Infer, literal);
+        let t = self.conversion_operand(operand, env, &Type::Infer, literal);
         let exact = if let Some(from) = FloatKind::from_type(&t) {
             crate::numeric::float::float_widens_to(from, to)
         } else if let Some(k) = IntegerKind::from_type(&t) {
             if k.wide() {
-                self.wide_float_refusal(name, a.expr.span.clone());
+                self.wide_float_refusal(name, operand.span.clone());
                 return to.ty();
             }
             to.holds(k)
@@ -143,7 +153,7 @@ impl Checker<'_> {
                 self.error(
                     "E0200",
                     format!("'{name}' requires an integer or float operand, found {t}"),
-                    a.expr.span.clone(),
+                    operand.span.clone(),
                 );
             }
             return to.ty();
@@ -155,7 +165,7 @@ impl Checker<'_> {
                     "'{name}' cannot represent every {t} value exactly; use nearest_{} (rounds to nearest, ties to even)",
                     to.name()
                 ),
-                a.expr.span.clone(),
+                operand.span.clone(),
             );
         }
         to.ty()
@@ -212,7 +222,7 @@ impl Checker<'_> {
             (kind.bits_kind().ty(), kind.ty())
         };
         if let Some(a) = args.first() {
-            let t = self.conversion_operand(a, env, &operand, kind.bits_kind());
+            let t = self.conversion_operand(&a.expr, env, &operand, kind.bits_kind());
             let t = self.retype_float_literal(&a.expr, env, &t, &operand);
             self.expect_type(&operand, &t, a.expr.span.clone());
         }
@@ -226,7 +236,7 @@ impl Checker<'_> {
         name: &str,
         conversion: crate::numeric::Conversion,
         from: FloatKind,
-        a: &Arg,
+        operand: &Expr,
         env: &mut Env,
         span: Span,
     ) {
@@ -242,7 +252,7 @@ impl Checker<'_> {
                     "'{name}' does not convert {}; use narrow_{to} (checked) or saturating_{to} (clamping)",
                     from.name()
                 ),
-                a.expr.span.clone(),
+                operand.span.clone(),
             );
         }
     }

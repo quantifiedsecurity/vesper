@@ -238,6 +238,38 @@ fn wrapping_shifts_use_the_left_width_with_wide_amounts() {
 }
 
 #[test]
+fn cast_operators_preserve_modes_and_precedence() {
+    agree(
+        "fn checked(x: i64) -> u8 eff [Fail[ArithOverflow]] { x as? u8 }
+         fn main() -> (u64, u8, u8, u8) {
+             let wrapping_u8: u8 = 42;
+             let n = -1 as% u8 :> u64;
+             let ok = 16 as? u8 +% 1;
+             let bad = handle Fail[ArithOverflow] in { checked(300) }
+                 with { raise(e, resume) => 7, };
+             (n, ok, bad, wrapping_u8)
+         }",
+        "(255, 17, 7, 42)",
+    );
+    agree(
+        "fn narrow(x: f64) -> u8 eff [Fail[ArithOverflow]] { x as? u8 }
+         fn main() -> (u8, u8) {
+             let integer: i16 = 17;
+             let value = integer :> f32 :> f64;
+             let ok = handle Fail[ArithOverflow] in { narrow(value + 0.9) }
+                 with { raise(e, resume) => 0, };
+             let bad = handle Fail[ArithOverflow] in { narrow(300.0) }
+                 with { raise(e, resume) => 7, };
+             (ok, bad)
+         }",
+        "(17, 7)",
+    );
+    rejects("fn f(x: u64) -> u8 { x :> u8 }", "E0200");
+    rejects("fn f(x: f64) -> u8 { x as% u8 }", "E0200");
+    rejects("fn f(x: u64) -> u8 { x as? u8 }", "E0401");
+}
+
+#[test]
 fn conversions_agree_between_every_pair_of_kinds() {
     for from in INTEGER_KINDS {
         let values = boundaries(from);

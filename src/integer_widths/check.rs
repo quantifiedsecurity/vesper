@@ -185,25 +185,36 @@ impl Checker<'_> {
         let Some(a) = args.first() else {
             return to.ty();
         };
-        let t = self.expr_expected(&a.expr, env, Usage::Own, &Type::Infer);
-        let fact = self.integer_bounds(&a.expr, env);
+        self.conversion_expr(name, (conversion, to), &a.expr, env, span)
+    }
+
+    pub(super) fn conversion_expr(
+        &mut self,
+        name: &str,
+        (conversion, to): (Conversion, IntegerKind),
+        operand: &Expr,
+        env: &mut Env,
+        span: Span,
+    ) -> Type {
+        let t = self.expr_expected(operand, env, Usage::Own, &Type::Infer);
+        let fact = self.integer_bounds(operand, env);
         let t = match t {
             // An unsuffixed literal keeps its default kind, except that a
             // widening takes it at the target kind when it fits.
             Type::IntLiteral(n) if conversion == Conversion::Widen && to.fits(n) => {
-                self.settle_literal(&a.expr, &Type::IntLiteral(n), &to.ty())
+                self.settle_literal(operand, &Type::IntLiteral(n), &to.ty())
             }
             Type::IntLiteral(n) => {
                 let d = IntegerKind::default_for(n).ty();
-                self.settle_literal(&a.expr, &Type::IntLiteral(n), &d)
+                self.settle_literal(operand, &Type::IntLiteral(n), &d)
             }
             t => t,
         };
         // A conversion accepts any kind: it does not type an open literal
         // binding (`literal_typing`).
-        self.literal_unconstrained(&a.expr);
+        self.literal_unconstrained(operand);
         if let Some(from) = crate::numeric::FloatKind::from_type(&t) {
-            self.float_to_integer(name, conversion, from, a, env, span);
+            self.float_to_integer(name, conversion, from, operand, env, span);
             return to.ty();
         }
         let Some(from) = IntegerKind::from_type(&t) else {
@@ -211,7 +222,7 @@ impl Checker<'_> {
                 self.error(
                     "E0200",
                     format!("'{name}' requires an integer operand, found {t}"),
-                    a.expr.span.clone(),
+                    operand.span.clone(),
                 );
             }
             return to.ty();
@@ -225,7 +236,7 @@ impl Checker<'_> {
                     to.name(),
                     to.name()
                 ),
-                a.expr.span.clone(),
+                operand.span.clone(),
             ),
             Conversion::Narrow
                 if !from.widens_to(to) && !fact.is_some_and(|(lo, hi)| to.fits(lo) && to.fits(hi)) =>

@@ -191,6 +191,12 @@ pub enum TokenKind {
     WrapShl,
     #[token(">>%")]
     WrapShr,
+    #[token(":>")]
+    CastWiden,
+    #[token("as%")]
+    CastWrap,
+    #[token("as?")]
+    CastCheck,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

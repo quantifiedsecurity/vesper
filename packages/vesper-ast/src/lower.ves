@@ -50,7 +50,7 @@ use @vesper/front::kinds::{
     k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge,
     k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp, k_caret, k_shl,
     k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
-    k_wrap_shl, k_wrap_shr
+    k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
@@ -3215,6 +3215,8 @@ fn precedence_bits(k: u8) -> (u8, bool) {
 
 // `Parser::binary` at Rust's levels (twice `precedence`'s, which leaves
 // the odd level 3 for the surface pipeline).
+const CAST_PRECEDENCE: u8 = 23;
+
 fn binary(inout l: L, min: u8) -> u32 {
     let k = kind(in l);
     let mut lhs = if k == k_minus() || k == k_bang() || k == k_tilde() {
@@ -3239,14 +3241,36 @@ fn binary(inout l: L, min: u8) -> u32 {
         } else {
             (0, 0)
         };
-        let (core, right) = precedence(kind(in l));
+        let k = kind(in l);
+        let cast = k == k_cast_widen() || k == k_cast_wrap() || k == k_cast_check();
+        let (core, right) = precedence(k);
         let prec: u8 = if custom != 0 {
             wrapping_u8(custom)
+        } else if cast {
+            CAST_PRECEDENCE
         } else {
             wrapping_u8(wrapping_mul(widen_u64(core), 2))
         };
         if prec == 0 || prec < min {
             break;
+        }
+        if cast {
+            bump(inout l);
+            let target_token = bump(inout l);
+            let target = tok_name(inout l, target_token);
+            l.buf.clear();
+            if k == k_cast_widen() {
+                l.buf.push_str(in "widen_");
+            } else if k == k_cast_wrap() {
+                l.buf.push_str(in "wrapping_");
+            } else {
+                l.buf.push_str(in "narrow_");
+            }
+            push_name(inout l, target);
+            let op = intern_buf(inout l);
+            let start = espan_start(in l, lhs);
+            lhs = mk(inout l, 10, start, l.last, op, lhs, none());
+            continue;
         }
         let op = if custom != 0 {
             // `consume_sugar_operator`: the operator's text.
