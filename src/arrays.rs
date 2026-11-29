@@ -385,6 +385,7 @@ fn lower_expr(e: &mut Expr, types: &mut TypeMap) {
 /// and names that collide with another item.
 pub fn check_world(world: &World) -> Vec<Diagnostic> {
     let mut out = vec![];
+    let mut graph = BTreeMap::new();
     for (name, f) in &world.functions {
         if !is_const_function(name) {
             continue;
@@ -416,9 +417,11 @@ pub fn check_world(world: &World) -> Vec<Diagnostic> {
                 ));
             }
         }
-        if let Some(body) = &f.body
-            && let Some(at) = non_constant(world, body, &mut BTreeSet::new())
-        {
+        let Some(body) = &f.body else {
+            continue;
+        };
+        let mut dependencies = Vec::new();
+        if let Some(at) = non_constant(world, body, &mut BTreeSet::new(), &mut dependencies) {
             out.push(
                 Diagnostic::new(
                     NOT_CONSTANT,
@@ -430,33 +433,84 @@ pub fn check_world(world: &World) -> Vec<Diagnostic> {
                      literals, and other constants",
                 ),
             );
+        } else {
+            graph.insert(name.as_str(), dependencies);
         }
+    }
+    if let Some(diagnostic) = constant_cycle(world, &graph) {
+        out.push(diagnostic);
     }
     out
 }
 
+fn constant_cycle(world: &World, graph: &BTreeMap<&str, Vec<(&str, Span)>>) -> Option<Diagnostic> {
+    let mut visited = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    for (&root, dependencies) in graph {
+        if !visited.insert(root) {
+            continue;
+        }
+        active.insert(root);
+        let mut path = vec![(root, dependencies.iter())];
+        while let Some((name, dependencies)) = path.last_mut() {
+            let name = *name;
+            let Some(&(dependency, ref span)) = dependencies.next() else {
+                active.remove(name);
+                path.pop();
+                continue;
+            };
+            if active.contains(dependency) {
+                return Some(
+                    Diagnostic::new(
+                        NOT_CONSTANT,
+                        format!("constant `{}` has a cyclic initializer", const_name(name)),
+                        span.clone(),
+                    )
+                    .with_related(
+                        world.functions[dependency].span.clone(),
+                        format!("this reference leads back to `{}`", const_name(dependency)),
+                    ),
+                );
+            }
+            if let Some(dependencies) = graph.get(dependency)
+                && visited.insert(dependency)
+            {
+                active.insert(dependency);
+                path.push((dependency, dependencies.iter()));
+            }
+        }
+    }
+    None
+}
+
 /// The span of the first part of `e` that is not constant, if any.
-fn non_constant(world: &World, e: &Expr, bound: &mut BTreeSet<String>) -> Option<Span> {
+fn non_constant<'a>(
+    world: &World,
+    e: &'a Expr,
+    bound: &mut BTreeSet<String>,
+    dependencies: &mut Vec<(&'a str, Span)>,
+) -> Option<Span> {
     match &e.kind {
         ExprKind::Literal(_) => None,
         ExprKind::Name(n) if bound.contains(n) || world.constructor(n).is_some() => None,
-        ExprKind::Tuple(es) => es.iter().find_map(|e| non_constant(world, e, bound)),
+        ExprKind::Tuple(es) => es
+            .iter()
+            .find_map(|e| non_constant(world, e, bound, dependencies)),
         ExprKind::Struct { fields, .. } => fields
             .iter()
-            .find_map(|(_, e)| non_constant(world, e, bound)),
-        ExprKind::Unary(_, v) => non_constant(world, v, bound),
-        ExprKind::Binary(_, a, b) => {
-            non_constant(world, a, bound).or_else(|| non_constant(world, b, bound))
+            .find_map(|(_, e)| non_constant(world, e, bound, dependencies)),
+        ExprKind::Unary(_, v) | ExprKind::Field(v, _) => {
+            non_constant(world, v, bound, dependencies)
         }
-        ExprKind::Index(a, i) => {
-            non_constant(world, a, bound).or_else(|| non_constant(world, i, bound))
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            non_constant(world, a, bound, dependencies)
+                .or_else(|| non_constant(world, b, bound, dependencies))
         }
-        ExprKind::Field(b, _) => non_constant(world, b, bound),
         ExprKind::Block { statements, tail } => {
             for s in statements {
                 match s {
                     Statement::Let { pat, value, .. } => {
-                        if let Some(at) = non_constant(world, value, bound) {
+                        if let Some(at) = non_constant(world, value, bound, dependencies) {
                             return Some(at);
                         }
                         match &pat.kind {
@@ -469,14 +523,18 @@ fn non_constant(world: &World, e: &Expr, bound: &mut BTreeSet<String>) -> Option
                     Statement::Expr(e) => return Some(e.span.clone()),
                 }
             }
-            tail.as_ref().and_then(|t| non_constant(world, t, bound))
+            tail.as_ref()
+                .and_then(|t| non_constant(world, t, bound, dependencies))
         }
         ExprKind::Call { callee, args, .. } => match &callee.kind {
             // Another constant, or a constructor applied to constants.
-            ExprKind::Name(n) if is_const_function(n) && args.is_empty() => None,
+            ExprKind::Name(n) if is_const_function(n) && args.is_empty() => {
+                dependencies.push((n, e.span.clone()));
+                None
+            }
             ExprKind::Name(n) if world.constructor(n).is_some() => args
                 .iter()
-                .find_map(|a| non_constant(world, &a.expr, bound)),
+                .find_map(|a| non_constant(world, &a.expr, bound, dependencies)),
             _ => Some(e.span.clone()),
         },
         _ => Some(e.span.clone()),

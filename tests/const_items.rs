@@ -232,6 +232,39 @@ fn initializers_must_be_constant_and_names_unique() {
 }
 
 #[test]
+fn constant_initializer_cycles_are_rejected() {
+    rejects(
+        "const A: u64 = A; fn main() -> u64 { 0 }",
+        vesper::arrays::NOT_CONSTANT,
+    );
+    rejects(
+        "const A: u64 = B; const B: u64 = A; fn main() -> u64 { A }",
+        vesper::arrays::NOT_CONSTANT,
+    );
+
+    let temp = Temp::new();
+    let dir = &temp.0;
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Loom.toml"),
+        "[package]\nname = \"@demo/consts\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.ves"),
+        "use self::tables::{B};\npub const A: u64 = B;\nfn main() -> u64 { 0 }\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/tables.ves"), "pub const B: u64 = super::A;\n").unwrap();
+    let assembled = vesper::packages::load(dir).unwrap();
+    assert!(assembled.ok(), "{:?}", assembled.diagnostics);
+    let checked = check::check(&assembled.module);
+    assert!(checked.diagnostics.iter().any(|d| {
+        d.code == vesper::arrays::NOT_CONSTANT && d.message.contains("cyclic initializer")
+    }));
+}
+
+#[test]
 fn constants_of_a_non_root_package_module_are_read_in_place() {
     let temp = Temp::new();
     let dir = &temp.0;
