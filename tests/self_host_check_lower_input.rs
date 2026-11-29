@@ -38,7 +38,7 @@ use std::sync::OnceLock;
 const PRODUCED: u64 = 1;
 
 /// The decline reasons of lib.ves, by code.
-const REASONS: [&str; 11] = [
+const REASONS: [&str; 12] = [
     "check-world declines",
     "",
     "built-in Region (normalized signatures)",
@@ -50,6 +50,7 @@ const REASONS: [&str; 11] = [
     "an integer literal type past 64 bits",
     "the Vesper lowering skipped a function",
     "a call of an open effect row (call-site substitution)",
+    "an element view match",
 ];
 
 fn input_package() -> &'static Package {
@@ -266,6 +267,9 @@ const DECLINED_COLLECT: u64 = 7;
 /// The decline code of a context holding an integer literal type past 64
 /// bits (lib.ves `DECLINED_WIDE_LITERAL`).
 const DECLINED_WIDE_LITERAL: u64 = 8;
+/// The IR check's decline code of an element view `match` (lib.ves
+/// `DECLINED_ELEMENT_VIEW`).
+const DECLINED_ELEMENT_VIEW: u64 = 11;
 
 #[test]
 fn rejected_and_wide_literal_sources_are_declined() {
@@ -291,4 +295,41 @@ fn ir_check_from_source_of_a_clean_source() {
     let source = "struct P { x: i64, y: i64 }\nfn sum(p: P) -> i64 { p.x + p.y }\n\
                   fn main() -> i64 { let p = P { x: 1, y: 2 }; sum(p) }\n";
     assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
+}
+
+/// Element view matches (`world.element_views`, #1173) are not in
+/// `@vesper/ir-check` yet, and Rust's census encoder refuses them too
+/// (`program_encodable`): `ir_check_from_source` declines any program with
+/// one, over linear and over copy elements alike.
+#[test]
+fn element_view_programs_are_declined() {
+    let check = input_package().entry("ir_check_from_source", true);
+    let linear = "linear struct Ticket { id: u64 }
+fn id(in t: Ticket) -> u64 { t.id }
+fn main() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[Ticket]();
+    s.push(Ticket { id: 1 });
+    let seen = match s.try_get(0) { Some(t) => id(in t), None => 0 };
+    let back = match s.pop() { Some(Ticket { id }) => id, None => 0 };
+    ChunkSeq::finish(sink s);
+    wrapping_add(seen, back)
+}
+";
+    let mutable = "fn bump(inout x: u64) { x = wrapping_add(x, 1); }
+fn main() -> u64 {
+    let mut s = ChunkSeq::new[u64]();
+    s.push(1);
+    match s.try_get_mut(0) { Some(x) => bump(inout x), None => {} }
+    match s.pop() { Some(x) => x, None => 0 }
+}
+";
+    for source in [linear, mutable] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        assert!(!checked.world.element_views.is_empty(), "{source}");
+        let answer = check.words(source.as_bytes());
+        assert_eq!(answer.first(), Some(&DECLINED_ELEMENT_VIEW), "{source}");
+    }
 }

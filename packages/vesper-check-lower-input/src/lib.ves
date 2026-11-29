@@ -70,6 +70,10 @@ const DECLINED_LOWERING: u64 = 9;
 // The IR check only: a call of a function whose effect row is open, which
 // hangs on the call site's row substitution (`world.calls`).
 const DECLINED_OPEN_ROW_CALL: u64 = 10;
+// The IR check only: an element view `match` (`world.element_views`, #1173),
+// which @vesper/ir-check does not check yet (Rust's census encoder refuses
+// it too: `program_encodable` of tests/common/check_words.rs).
+const DECLINED_ELEMENT_VIEW: u64 = 11;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -116,18 +120,32 @@ fn has_wide_literal(in types: Types) -> bool {
 
 // The lowering input of `source` after `PRODUCED`, or a decline code.
 pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
+    lower_input(in source).words
+}
+
+// `lower_input_words`' answer, and whether the section met an element view.
+struct LowerInput {
+    words: ChunkSeq[u64],
+    element_views: bool
+}
+
+fn declined(code: u64) -> LowerInput {
+    LowerInput { words: status(code), element_views: false }
+}
+
+fn lower_input(in source: Str) -> LowerInput {
     let typing = typing_input_words(in source);
     if word_at(in typing, 0) != PRODUCED {
-        return status(DECLINED_WORLD);
+        return declined(DECLINED_WORLD);
     }
     // The world `check::check` collects, as check-world's typing input
     // does: with the Beacon prelude when the module names `Trace`.
     let w = checked_collected(in source);
     if w.c.diags.len() != 0 {
-        return status(DECLINED_COLLECT);
+        return declined(DECLINED_COLLECT);
     }
     if region_active(in w.c, in w.s) {
-        return status(DECLINED_REGION);
+        return declined(DECLINED_REGION);
     }
     let buf = le_bytes(in typing, 1);
     let bytes = buf.as_slice();
@@ -138,28 +156,28 @@ pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
     let text = copy_seq(in ck.out);
     let rows = read_rows(in ck.ctx, in text);
     if rows.skipped != 0 || rows.diagnostics != 0 {
-        return status(DECLINED_TYPING);
+        return declined(DECLINED_TYPING);
     }
     if rows.unknown != 0 || rows.wide != 0 {
-        return status(DECLINED_ROWS);
+        return declined(DECLINED_ROWS);
     }
     set_world_rows(inout ck.ctx, in rows);
     let section = lowering_section(inout ck.ctx, in w);
     if section.foreign {
-        return status(DECLINED_FOREIGN);
+        return declined(DECLINED_FOREIGN);
     }
     if section.bodies != rows.checked {
-        return status(DECLINED_UNCHECKED);
+        return declined(DECLINED_UNCHECKED);
     }
     if has_wide_literal(in ck.ctx.types) {
-        return status(DECLINED_WIDE_LITERAL);
+        return declined(DECLINED_WIDE_LITERAL);
     }
     let mut out = status(PRODUCED);
     put_names(inout out, in ck.ctx.names);
     put_types(inout out, in ck.ctx.types);
     put_world(in ck.ctx.world, inout out);
     out.extend(in section.words.as_slice());
-    out
+    LowerInput { words: out, element_views: section.element_views }
 }
 
 // `0..n` as a map of input indices onto themselves.
@@ -178,12 +196,12 @@ fn identity(n: u64) -> ChunkSeq[u32] {
 // after `PRODUCED` its diagnostics (`ir_check_words`' format). Without
 // `with_program` a decline of the IR check is the answer's first word.
 fn lower_and_check(in source: Str, with_program: bool) -> ChunkSeq[u64] {
-    let input = lower_input_words(in source);
-    let first = word_at(in input, 0);
+    let lowering = lower_input(in source);
+    let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
         return status(first);
     }
-    let buf = le_bytes(in input, 1);
+    let buf = le_bytes(in lowering.words, 1);
     let bytes = buf.as_slice();
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
@@ -203,6 +221,8 @@ fn lower_and_check(in source: Str, with_program: bool) -> ChunkSeq[u64] {
     let mut check_status = PRODUCED;
     if l.skipped != 0 {
         check_status = DECLINED_LOWERING;
+    } else if lowering.element_views {
+        check_status = DECLINED_ELEMENT_VIEW;
     }
     let body = ir_body(inout l, world_fns);
     if check_status == PRODUCED && body.open_calls != 0 {
@@ -232,8 +252,8 @@ fn lower_and_check(in source: Str, with_program: bool) -> ChunkSeq[u64] {
 
 // The IR check of `source`'s program from the source alone: `PRODUCED`
 // then the diagnostics as `ir_check_words` writes them, or a decline code
-// (`lower_input_words`' codes, `DECLINED_LOWERING` or
-// `DECLINED_OPEN_ROW_CALL`).
+// (`lower_input_words`' codes, `DECLINED_LOWERING`,
+// `DECLINED_OPEN_ROW_CALL` or `DECLINED_ELEMENT_VIEW`).
 pub fn ir_check_from_source(in source: Str) -> ChunkSeq[u64] {
     lower_and_check(in source, false)
 }
