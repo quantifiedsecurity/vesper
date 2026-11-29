@@ -2,11 +2,13 @@
 //! wave P1 lane 15, #912). Ignored by default; run it in release mode:
 //!
 //! ```text
-//! cargo test --release -p vesper-semver --test port_bench -- --ignored --nocapture
+//! cargo test --release -p vesper-semver --features vesper-port --test port_bench -- --ignored --nocapture
 //! ```
 //!
 //! Each round times the port (A) and the seed (B) in the order A B B A on
 //! the same inputs and reports the median ratio over the rounds.
+// It times the port, so it builds only with the `vesper-port` feature.
+#![cfg(feature = "vesper-port")]
 use std::hint::black_box;
 use std::time::Instant;
 use vesper_semver::*;
