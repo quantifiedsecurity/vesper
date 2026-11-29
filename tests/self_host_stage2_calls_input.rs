@@ -95,15 +95,16 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 98;
+const MIN_SAME_FUNCTIONS: usize = 102;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option and Beacon preludes parsed from their files as Rust parses them,
 /// handler literal joins, `let` pattern spans compared within the body,
-/// ebpf once or-pattern arms kept their callees, tuple arm joins, and hex SWAR masks).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21928;
+/// ebpf once or-pattern arms kept their callees, tuple arm joins, hex SWAR masks,
+/// and string constants read as text).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21929;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -131,12 +132,22 @@ fn functions(dump: &str) -> std::collections::BTreeMap<String, Vec<String>> {
             current = Some(name.to_string());
             out.insert(name.to_string(), vec![]);
         } else if let Some(name) = &current {
+            // A word inside a string constant (`": arg #0 must .."`) is
+            // text, not a path or pool id.
+            let mut quoted = false;
             let words: Vec<String> = line
                 .split_whitespace()
-                .map(|w| match (paths.get(w), pool.get(w)) {
-                    (Some(p), _) if w.starts_with('p') => format!("[{p}]"),
-                    (_, Some(e)) if w.starts_with('#') => format!("{{{e}}}"),
-                    _ => w.to_string(),
+                .map(|w| {
+                    let word = match (paths.get(w), pool.get(w)) {
+                        _ if quoted => w.to_string(),
+                        (Some(p), _) if w.starts_with('p') => format!("[{p}]"),
+                        (_, Some(e)) if w.starts_with('#') => format!("{{{e}}}"),
+                        _ => w.to_string(),
+                    };
+                    if unescaped_quotes(w) % 2 == 1 {
+                        quoted = !quoted;
+                    }
+                    word
                 })
                 .collect();
             if let Some(body) = out.get_mut(name) {
@@ -145,6 +156,20 @@ fn functions(dump: &str) -> std::collections::BTreeMap<String, Vec<String>> {
         }
     }
     out
+}
+
+/// The `"` of `word` that open or close a quoted string (not `\"`).
+fn unescaped_quotes(word: &str) -> usize {
+    let mut count = 0;
+    let mut escaped = false;
+    for c in word.chars() {
+        match c {
+            '\\' if !escaped => escaped = true,
+            '"' if !escaped => count += 1,
+            _ => escaped = false,
+        }
+    }
+    count
 }
 
 /// How far a `bind` line's pattern span sits after its `bind` word
@@ -499,6 +524,17 @@ pub fn num_less(x: u64, y: u64) -> bool { less(x, y) }
 pub fn pair_less(x: u64, y: u64) -> bool { less((x, y), (y, x)) }
 pub fn same_edge(x: u32) -> bool { Eq::eq(Edge { a: x, b: 0 }, Edge { a: x, b: 1 }) }",
         &["edge_less", "num_less", "pair_less", "same_edge"],
+    ),
+    // Enum variants named like the builtin traits: Rust appends the trait
+    // prelude after its shared-namespace check, so they do not clash.
+    (
+        "variant_names",
+        "copy struct Edge { a: u32 }
+impl Eq for Edge {}
+enum Cmp { Eq, Ne, Hash }
+pub fn same(x: u32) -> bool { Eq::eq(Edge { a: x }, Edge { a: x }) }
+pub fn cmp_code(c: Cmp) -> u64 { match c { Cmp::Eq => 1, Cmp::Ne => 2, Cmp::Hash => 3 } }",
+        &["same", "cmp_code"],
     ),
 ];
 
