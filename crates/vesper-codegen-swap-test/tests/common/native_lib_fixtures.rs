@@ -187,6 +187,26 @@ pub fn pair(x: u64, n: u64) -> Pair { pair_of(x, n) }
 pub fn pick(x: u64, c: bool) -> Pair { if c { pair_of(x, 2) } else { Pair { a: 0, b: x } } }
 pub fn one(x: u32) -> One { one_of(x) }",
     ),
+    // Small enum results returned as words whose early return builds the
+    // value in the result home (#2893), as alloc's `mul_bytes` and
+    // beacon's `hex8` do.
+    (
+        "enum_returns",
+        "fn bytes(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    if b > 1000 { Option::None } else { Option::Some(wrapping_mul(a, b)) }
+}
+fn lanes(x: u64) -> Option[u64] {
+    if x & 128 != 0 {
+        return Option::None;
+    }
+    Option::Some(x ^ 48)
+}
+pub fn total(a: u64, b: u64) -> u64 { bytes(a, b).unwrap_or(7) }
+pub fn lane(x: u64) -> u64 { lanes(x).unwrap_or(1) }",
+    ),
     // v2 libraries: the runtime entry points next to the functions, and
     // the drop glue of a handle type.
     (
