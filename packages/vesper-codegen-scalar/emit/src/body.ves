@@ -56,7 +56,7 @@ use @vesper/cranelift::{
     module_get_data, call_conv_default, declare_function, ext_none, ext_sext, ext_uext,
     linkage_import, linkage_local, module_freestanding, sig_new, sig_param, sig_return,
     sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect, SigRef,
-    FuncRef, ins_jump0, ins_trapz, ins_isub
+    FuncRef, ins_jump0, ins_trapz, ins_isub, ins_bswap
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::bytes::{seq_fill_elems};
@@ -214,6 +214,13 @@ const SEQ_TRY_GET_WORDS: u64 = 44;
 const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
 // Added to a get or `try_get` form whose read is hoisted in bounds.
 const SEQ_HOISTED: u64 = 100;
+// A fixed-width integer read of a byte sequence (`SeqOp::Wide`,
+// `read_u64_le` and kin): its receiver kind, width and byte order, then
+// its `Option` (a total read) or its raise (a checked one).
+const SEQ_WIDE: u64 = 46;
+// `seq::Wide::int_type`'s widths in bytes below a word.
+const WIDE_HALF: u64 = 2;
+const WIDE_QUARTER: u64 = 4;
 const SEQ_MAKE: Str = "vesper_seq_make";
 // The length a request past the address space saturates to.
 const SATURATED_LEN: i64 = -1;
@@ -2698,6 +2705,9 @@ impl Body {
             let at = ins_iadd(inout b, data, y);
             return ins_uload8(inout b, ty_i64(), PLAIN, at, 0);
         }
+        if form == SEQ_WIDE {
+            return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
+        }
         if form == SEQ_LAST || form == SEQ_TRY_GET_WORDS || form == SEQ_CHUNK_TRY_GET_WORDS {
             return self.seq_last(inout b, inout w, x, y, form, hoisted);
         }
@@ -2808,6 +2818,61 @@ impl Body {
             return self.option_close(inout b, inout w, in o, value);
         }
         Value { id: invalid() }
+    }
+
+    // `byte_seq_op`'s fixed-width read (#2653): the view, `seq_fits` of
+    // its width (none when hoisted), the byte address, then the load
+    // through `seq_option` (a total read) or after `seq_guard`.
+    fn seq_wide(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        dest: u64,
+        hoisted: bool
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let bytes = w.next();
+        let big = w.next() != 0;
+        let total = w.next() != 0;
+        let (handle, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let mut valid = Value { id: invalid() };
+        if !hoisted {
+            let width = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
+            let below = ins_icmp(inout b, cc_ule(), y, len);
+            let room = ins_isub(inout b, len, y);
+            let fits = ins_icmp(inout b, cc_ule(), width, room);
+            valid = ins_band(inout b, below, fits);
+        }
+        let addr = self.seq_elem_addr(inout b, handle, start, y, STRIDE_BYTE);
+        if !total {
+            if !hoisted {
+                let index = w.next();
+                let size = w.next();
+                let tag = w.next();
+                if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            return wide_load(inout b, addr, bytes, big);
+        }
+        let present = if hoisted {
+            ins_iconst(inout b, ty_i8(), 1)
+        } else {
+            valid
+        };
+        let o = self.option_open(inout b, in m, inout w, dest, present);
+        if is_invalid(o.out) {
+            return o.out;
+        }
+        let value = wide_load(inout b, addr, bytes, big);
+        self.option_close(inout b, inout w, in o, value)
     }
 
     // `seq_option` up to the `Some` edge's load (#2654): kept as words,
@@ -5488,4 +5553,24 @@ fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cran
         ins_store(inout b, PLAIN, word, to, wrapping_i32(at));
         at = wrapping_add(at, widen_u64(WORD_BYTES));
     }
+}
+
+// A fixed-width read's load: `bytes` bytes at `addr`, byte-swapped when
+// big-endian, then zero-extended to a word.
+fn wide_load(inout b: Builder, addr: Value, bytes: u64, big: bool) -> Value eff [Ffi[Cranelift]] {
+    let ty = if bytes == WIDE_HALF {
+        ty_i16()
+    } else if bytes == WIDE_QUARTER {
+        ty_i32()
+    } else {
+        ty_i64()
+    };
+    let mut v = ins_load(inout b, ty, PLAIN, addr, 0);
+    if big {
+        v = ins_bswap(inout b, v);
+    }
+    if bytes == WIDE_HALF || bytes == WIDE_QUARTER {
+        v = ins_uextend(inout b, ty_i64(), v);
+    }
+    v
 }

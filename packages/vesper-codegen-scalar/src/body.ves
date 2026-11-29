@@ -251,6 +251,27 @@ const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
 // Added to a get or `try_get` form whose read `bounds_hoist` proved in
 // bounds (`Hoisted(..)`): the same access with no bounds check.
 const SEQ_HOISTED: u64 = 100;
+// A fixed-width integer read of a byte sequence (`SeqOp::Wide`,
+// `read_u64_le` and kin, #2653): the form, whether the receiver is a
+// `ChunkSeq`, the width in bytes, whether big-endian and whether total,
+// then the `Option` words (`body_option`) or the raise of a checked read.
+const SEQ_WIDE: u64 = 46;
+// The label @vesper/place-ir-lower gives a `SeqOp::Wide`
+// (`Wide(Wide { bytes: B, big: G, write: W, total: T })`), and a
+// hoisted one's prefix.
+const WIDE_PREFIX: Str = "Wide(Wide { bytes: ";
+const HOISTED_PREFIX: Str = "Hoisted(";
+const HOISTED_WIDE_PREFIX: Str = "Hoisted(Wide(";
+// `seq::Wide`'s widths in bytes.
+const WIDE_HALF: u64 = 2;
+const WIDE_QUARTER: u64 = 4;
+const WIDE_WORD: u64 = 8;
+// A read's flag bits, and the reads `body_seq` matches: each width with
+// each flag combination.
+const WIDE_BIG: u64 = 1;
+const WIDE_TOTAL: u64 = 2;
+const WIDE_FLAGS: u64 = 4;
+const WIDE_FORMS: u64 = 12;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -3488,6 +3509,38 @@ impl Gen {
         let slice = node.kind == TyKind::Named && node.n == 1 && node.name == k.slice;
         let chunk = node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq;
         let ops_s = self.ops;
+        let wide = self.ctx.names.has_prefix(label, in WIDE_PREFIX.as_bytes())
+            || self.ctx.names.has_prefix(label, in HOISTED_WIDE_PREFIX.as_bytes());
+        if wide && n == 2 && (slice || chunk) {
+            for bits in 0..WIDE_FORMS {
+                let width = if bits < WIDE_FLAGS {
+                    WIDE_HALF
+                } else if bits < wrapping_mul(WIDE_FLAGS, 2) {
+                    WIDE_QUARTER
+                } else {
+                    WIDE_WORD
+                };
+                let flags = bits % WIDE_FLAGS;
+                let big = (flags & WIDE_BIG) != 0;
+                let total = (flags & WIDE_TOTAL) != 0;
+                for hoisted_read in 0..2 {
+                    let hoisted = hoisted_read == 1;
+                    if self.body_wide_label(label, width, big, total, hoisted) {
+                        return self.body_seq_wide(
+                            in h,
+                            i,
+                            kept,
+                            chunk,
+                            width,
+                            big,
+                            total,
+                            hoisted,
+                            inout extra
+                        );
+                    }
+                }
+            }
+        }
         // A read `bounds_hoist` proved in bounds (`Hoisted(TryGet)`,
         // `Hoisted(Get)`): its access's form plus `SEQ_HOISTED`, with no
         // bounds check (#2653).
@@ -3698,6 +3751,86 @@ impl Gen {
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
         false
+    }
+
+    // Whether `label` spells the read `Wide(Wide { bytes: width, big,
+    // write: false, total })`, inside `Hoisted(..)` when `hoisted`.
+    fn body_wide_label(
+        in self,
+        label: u32,
+        width: u64,
+        big: bool,
+        total: bool,
+        hoisted: bool
+    ) -> bool {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if hoisted {
+            text.extend(in HOISTED_PREFIX.as_bytes());
+        }
+        text.extend(in WIDE_PREFIX.as_bytes());
+        if width == WIDE_HALF {
+            text.extend(in "2".as_bytes());
+        } else if width == WIDE_QUARTER {
+            text.extend(in "4".as_bytes());
+        } else {
+            text.extend(in "8".as_bytes());
+        }
+        if big {
+            text.extend(in ", big: true".as_bytes());
+        } else {
+            text.extend(in ", big: false".as_bytes());
+        }
+        if total {
+            text.extend(in ", write: false, total: true })".as_bytes());
+        } else {
+            text.extend(in ", write: false, total: false })".as_bytes());
+        }
+        if hoisted {
+            text.extend(in ")".as_bytes());
+        }
+        self.ctx.names.spells(label, in text.as_slice())
+    }
+
+    // `byte_seq_op`'s fixed-width read (#2653): `SEQ_WIDE` (plus
+    // `SEQ_HOISTED` when its bounds are proved), its receiver kind, width,
+    // byte order and totality, then a total read's `Option` words or a
+    // checked read's raise.
+    fn body_seq_wide(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        kept: u64,
+        chunk: bool,
+        width: u64,
+        big: bool,
+        total: bool,
+        hoisted: bool,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        if !total && kept != 0 {
+            return false;
+        }
+        extra.push(add(if hoisted { SEQ_HOISTED } else { 0 }, SEQ_WIDE));
+        extra.push(if chunk { 1 } else { 0 });
+        extra.push(width);
+        extra.push(if big { 1 } else { 0 });
+        extra.push(if total { 1 } else { 0 });
+        let k = self.ctx.world.k;
+        if total {
+            let int = if width == WIDE_HALF {
+                k.u16_
+            } else if width == WIDE_QUARTER {
+                k.u32_
+            } else {
+                k.u64_
+            };
+            return self.body_option(in h, i, int, inout extra);
+        }
+        if hoisted {
+            return true;
+        }
+        let ops_s = self.ops;
+        self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
     }
 
     // An `Op::Seq` refusal's detail (refusals.ves `SEQ_WHY_*`): its
