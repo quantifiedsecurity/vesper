@@ -102,8 +102,8 @@ const MIN_SAME_FUNCTIONS: usize = 98;
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option and Beacon preludes parsed from their files as Rust parses them,
 /// handler literal joins, `let` pattern spans compared within the body,
-/// ebpf once or-pattern arms kept their callees, and tuple arm joins).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21899;
+/// ebpf once or-pattern arms kept their callees, tuple arm joins, and hex SWAR masks).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21928;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
