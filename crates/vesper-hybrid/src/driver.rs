@@ -571,7 +571,7 @@ pub mod host {
     std::thread_local! {
         /// The session between `hd_session` and `hd_free`. The Vesper
         /// driver (@vesper/driver-passes) holds no session: its
-        /// `DriverHost` handler in modules/driver reaches this one (#2919).
+        /// host functions (src/host.ves there) reach this one (#2919).
         /// Every call runs on the CLI thread.
         static SESSION: RefCell<Option<Box<Session>>> = const { RefCell::new(None) };
     }
