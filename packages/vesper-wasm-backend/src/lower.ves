@@ -2,25 +2,26 @@
 // instruction: every function body here emits what the Rust `Emit` emits,
 // allocating its locals in the same order, so the modules are byte-equal.
 //
-// Not ported yet (part 2 of #1289): lexical handlers (their dispatch,
-// return, abort, resume and WasmFX functions), the WASI host frames and
-// the evidence a callable binds at a call site; a program that needs one
-// raises `K_NOT_PORTED`. Their absence also means the evidence key set is
-// empty, so every operation finds no frame and traps, as in Rust.
+// Aborting and tail-resumptive handlers use the same lowering in both
+// effect modes. Non-tail handlers in StackSwitching mode use WasmFX.
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, ValTy, code_new, function_bytes, vt};
+use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
+use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
 use self::ir::{FnInfo, pattern_end};
 use self::module::{Builder, builder_new};
 use self::atomics::{atomic_op};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
-use self::host::{Host, host_new, host_fn, op_index, returns_handle, takes_handle, takes_meta};
+use self::host::{
+    Host, declare_effects, host_new, host_fn, op_index, returns_handle, takes_handle, takes_meta
+};
 use self::plan::{
-    Cx, HClause, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
+    Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
     contains32, instance_key, instance_name, prefixed_key, tvars_new
 };
 use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
@@ -28,8 +29,6 @@ use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
-const VT_REF_NULL: u8 = 99;
-const VT_REF: u8 = 100;
 const OP_UNREACHABLE: u8 = 0;
 const OP_NOP: u8 = 1;
 const OP_BLOCK: u8 = 2;
@@ -115,10 +114,6 @@ const OP_I64_EXTEND_I32_U: u8 = 173;
 const OP_I64_REINTERPRET_F64: u8 = 189;
 const OP_F32_REINTERPRET_I32: u8 = 190;
 const OP_F64_REINTERPRET_I64: u8 = 191;
-const OP_REF_FUNC: u8 = 210;
-const OP_CONT_NEW: u8 = 224;
-const OP_SUSPEND: u8 = 226;
-const OP_RESUME: u8 = 227;
 const OP_PREFIX_FC: u8 = 252;
 const FC_MEMORY_COPY: u64 = 10;
 const BT_EMPTY: u8 = 64;
@@ -165,8 +160,10 @@ const R_HANDLER_BODY: u8 = 1;
 const R_RETURN_CLAUSE: u8 = 2;
 const R_OP_CLAUSE: u8 = 3;
 // clause modes (plan.ves)
-const M_ABORT: u8 = 0;
 const M_TAIL: u8 = 1;
+const M_STACK_SWITCHING: u8 = 2;
+const M_CPS: u8 = 3;
+const CPS_HIDDEN_PARAMS: u64 = 3;
 // `Op::Seq` operations `seq_code` knows (#1506): the index of the
 // operation's `Debug` text in `L::seq_code`, from 1; Wide variants from
 // SQ_WIDE (see `wide_bytes`).
@@ -226,7 +223,6 @@ const IK_NONE: u8 = 0;
 // snapshot, the captures and the body's cells.
 const F_DISPATCH: u64 = 0;
 const F_STATE: u64 = 8;
-const F_ABORT_OP: u64 = 16;
 const F_ARGS: u64 = 24;
 
 // Callable block slots.
@@ -272,14 +268,20 @@ pub struct Em {
     resume_reads: ChunkSeq[u64],
     clause_handler: u64,
     frame: u32,
+    continuation: u32,
+    cps: CpsEmit,
 }
 
 // The functions and frame layout of one handler (`HandlerFns`).
-copy struct HFns {
+pub copy struct HFns {
     dispatch_slot: u32,
     dispatch: u32,
     ret: u32,
     abort: u32,
+    body_entry: u32,
+    run: u32,
+    fx_op: u32,
+    cps_resume: u32,
     frame_size: u64,
     pending_offset: u64,
     env_offset: u64,
@@ -317,6 +319,8 @@ fn em_new(inst: Inst, info: FnInfo) -> Em {
         resume: NONE32,
         resume_reads: ChunkSeq::new[u64](),
         clause_handler: NONE64,
+        continuation: NONE32,
+        cps: cps_emit_new(),
         frame: NONE32,
     }
 }
@@ -356,6 +360,8 @@ pub struct L {
     env_globals: ChunkSeq[u32],
     alloc: u32,
     dispatch_ty: u32,
+    fx: FxTypes,
+    cps_points: ChunkSeq[CpsPoint],
     // type display -> `$eq` function + 1
     eq: ChunkSeq[u32],
     eq_pending: ChunkSeq[Pending],
@@ -490,6 +496,8 @@ fn lo_mask(n: u64) -> u64 {
 }
 
 pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L eff [Fail[WErr]] {
+    let mut ctx = ctx;
+    let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
     // Imports precede every declared function.
     let host = host_new(inout builder, in plan.host);
@@ -507,9 +515,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let alloc = builder.declare(in i64s(1), in i64s(1));
     let arity = plan.max_arity;
     let dispatch_ty = builder.func_type(in i64s(add(2, arity)), in i64s(1));
-    if ctx.facts.stack_switching && plan.keys.len() != 0 {
-        Fail::raise(werr(K_NOT_PORTED, 0, 100));
-    }
+    let fx = fx_types(inout builder, in plan, arity, dispatch_ty);
     // Sequences in use: Rust's IR names them `Seq`, Stage 2's lowering
     // `MakeSeq` (#2912). Without them, strings keep the pre-#1506 layout.
     let mut seqs = false;
@@ -532,6 +538,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         env_globals: env_globals,
         alloc: alloc,
         dispatch_ty: dispatch_ty,
+        fx: fx,
+        cps_points: cps_points,
         eq: ChunkSeq::new[u32](),
         eq_pending: ChunkSeq::new[Pending](),
         trampolines: ChunkSeq::new[u32](),
@@ -825,7 +833,7 @@ fn successor(in lowerer: L, fn_index: u64, block_index: u64, i: u64) -> u64 {
 impl L {
     // ----- small helpers ---------------------------------------------------
 
-    fn ir_info(in self, key: u32) -> FnInfo {
+    pub fn ir_info(in self, key: u32) -> FnInfo {
         let found = self.plan.find(key);
         if found != 0 {
             return self.ctx.ir.info(self.plan.inst(wrapping_sub(found, 1)).fn_index);
@@ -834,7 +842,7 @@ impl L {
         self.ctx.ir.info(wrapping_sub(fn_ref, 1))
     }
 
-    fn inst_of(in self, key: u32) -> Inst {
+    pub fn inst_of(in self, key: u32) -> Inst {
         let found = self.plan.find(key);
         self.plan.inst(wrapping_sub(found, 1))
     }
@@ -887,10 +895,17 @@ impl L {
     // ----- declarations ----------------------------------------------------
 
     pub fn declare_all(inout self) {
+        declare_effects(inout self.host, inout self.builder, self.arity, self.alloc);
         for i in 0..self.plan.insts.len() {
             let inst = self.plan.inst(i);
-            let n_params = self.signature(inst);
-            let func = self.builder.declare(in i64s(n_params), in i64s(1));
+            let mut params = i64s(self.signature(inst));
+            if inst.role == R_OP_CLAUSE
+                && self.plan.clause_of(inst.handler, inst.op).mode == M_STACK_SWITCHING
+            {
+                let at = wrapping_sub(params.len(), 1);
+                let ok = params.try_set(at, self.fx.continuation());
+            }
+            let func = self.builder.declare(in params, in i64s(1));
             set32(inout self.funcs, inst.key, inc32(func));
         }
         for i in 0..self.plan.handlers.len() {
@@ -899,6 +914,12 @@ impl L {
             let dispatch_slot = self.builder.table_slot(dispatch);
             let ret = self.builder.declare(in i64s(2), in i64s(1));
             let abort = self.builder.declare(in i64s(1), in i64s(1));
+            let (body_entry, run, fx_op) = self.declare_fx(handler_row.stack_switching);
+            let cps_resume = if handler_row.cps {
+                self.builder.declare(in i64s(CPS_HIDDEN_PARAMS), in i64s(1))
+            } else {
+                NONE32
+            };
             let pending_offset = add(F_ARGS, wrapping_mul(8, self.arity));
             let env_offset = add(pending_offset, 8);
             let mut offset = add(env_offset, wrapping_mul(8, self.env_globals.len()));
@@ -962,6 +983,10 @@ impl L {
                 dispatch: dispatch,
                 ret: ret,
                 abort: abort,
+                body_entry: body_entry,
+                run: run,
+                fx_op: fx_op,
+                cps_resume: cps_resume,
                 frame_size: offset,
                 pending_offset: pending_offset,
                 env_offset: env_offset,
@@ -982,6 +1007,12 @@ impl L {
             self.define_dispatch(i);
             self.define_ret(i);
             self.define_abort(i);
+            if self.plan.handler(i).stack_switching {
+                self.define_fx(i);
+            }
+            if self.plan.handler(i).cps {
+                self.define_cps_resume(i);
+            }
         }
         self.flush_helpers();
     }
@@ -997,10 +1028,9 @@ impl L {
         self.define_finish();
     }
 
-    // `signature`: the Wasm parameter count of an instance under its role
-    // (an operation clause drops its continuation and, resuming in tail
-    // position, takes its handler's frame).
-    fn signature(in self, inst: Inst) -> u64 {
+    // The Wasm parameter count for this instance's role. Clauses replace
+    // the source continuation with hidden arguments for their lowering.
+    pub fn signature(in self, inst: Inst) -> u64 {
         let info = self.ctx.ir.info(inst.fn_index);
         if inst.role != R_OP_CLAUSE {
             return info.pn;
@@ -1012,13 +1042,19 @@ impl L {
                 n = inc(n);
             }
         }
+        if clause.mode == M_STACK_SWITCHING {
+            return add(n, 2);
+        }
+        if clause.mode == M_CPS {
+            return add(n, CPS_HIDDEN_PARAMS);
+        }
         if clause.mode == M_TAIL {
             n = inc(n);
         }
         n
     }
 
-    fn hfn(in self, i: u64) -> HFns {
+    pub fn hfn(in self, i: u64) -> HFns {
         match self.hfns.try_get(i) {
             Option::Some(row) => row,
             Option::None => HFns {
@@ -1026,6 +1062,10 @@ impl L {
                 dispatch: 0,
                 ret: 0,
                 abort: 0,
+                body_entry: 0,
+                run: 0,
+                fx_op: 0,
+                cps_resume: NONE32,
                 frame_size: 0,
                 pending_offset: 0,
                 env_offset: 0,
@@ -1037,7 +1077,7 @@ impl L {
     }
 
     // The frame offset of handler `i`'s capture `name`.
-    fn capture_offset(in self, i: u64, name: u32) -> u64 eff [Fail[WErr]] {
+    pub fn capture_offset(in self, i: u64, name: u32) -> u64 eff [Fail[WErr]] {
         let hfns = self.hfn(i);
         for k in 0..hfns.cn {
             if u32_at(in self.hcap_name, add(hfns.c0, k)) == name {
@@ -1049,7 +1089,7 @@ impl L {
     }
 
     // The evidence global of key `key`, or NONE32.
-    fn env_global(in self, key: u32) -> u32 {
+    pub fn env_global(in self, key: u32) -> u32 {
         if key == NONE32 {
             return NONE32;
         }
@@ -1603,9 +1643,20 @@ impl L {
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell: cell });
             index = wrapping_add(index, 1);
         }
-        if mode == M_TAIL {
+        if mode == M_TAIL || mode == M_STACK_SWITCHING || mode == M_CPS {
             self.cur_fn.frame = index;
             index = wrapping_add(index, 1);
+        }
+        if mode == M_STACK_SWITCHING {
+            self.cur_fn.continuation = index;
+            index = wrapping_add(index, 1);
+        }
+        if mode == M_CPS {
+            self.cur_fn.cps.active = true;
+            self.cur_fn.cps.op = inst.op;
+            self.cur_fn.cps.record = index;
+            self.cur_fn.cps.value = wrapping_add(index, 1);
+            index = wrapping_add(index, 2);
         }
         self.cur_fn.param_count = index;
         if self.reclaiming(inst.key) {
@@ -1621,6 +1672,9 @@ impl L {
             self.cur_fn.code.global_set(self.tail_mark);
             self.cur_fn.heap_mark = mark;
         }
+        if mode == M_CPS {
+            self.cur_fn.cps.once = self.local();
+        }
         for i in 0..info.local_count {
             let name = self.ctx.ir.local(add(info.local_start, i)).name;
             if self.slot_index(name) == NONE64 && name != self.cur_fn.resume {
@@ -1629,6 +1683,16 @@ impl L {
             }
         }
         self.body();
+        if mode == M_CPS {
+            self.cur_fn.cps.finish(
+                inout self.cur_fn.code,
+                self.cur_fn.frame,
+                self.cur_fn.param_count,
+                self.cur_fn.locals.len(),
+                self.alloc,
+                self.cps
+            );
+        }
         self.instructions = add(self.instructions, self.cur_fn.code.len());
         if self.instructions > self.max_instructions {
             Fail::raise(werr(K_LIMIT, 0, 140));
@@ -1876,6 +1940,9 @@ impl L {
         self.scan_heap_moves(fn_index);
         let (order, acyclic) = topological(in self, fn_index);
         if loops || !acyclic {
+            if self.cur_fn.cps.active {
+                Fail::raise(werr(K_NOT_PORTED, 0, 54));
+            }
             for block_index in 0..row.bc {
                 let (param_at, param_count) = self.ctx.ir.block_params(fn_index, block_index);
                 for k in 0..param_count {
@@ -1905,6 +1972,12 @@ impl L {
         }
         for k in 1..order.len() {
             self.cur_fn.code.open(OP_BLOCK);
+        }
+        if self.cur_fn.cps.active {
+            self.cur_fn.cps.prologue_at = self.cur_fn.code.bytes.len();
+            for block_index in 0..position.len() {
+                self.cur_fn.cps.position.push(u64_at(in position, block_index));
+            }
         }
         for pos in 0..order.len() {
             if pos > 0 {
@@ -3971,324 +4044,6 @@ impl L {
 
     // ----- handlers ----------------------------------------------------------
 
-    fn hop(in self, i: u64) -> u64 {
-        u64_at(in self.ctx.facts.hops, i)
-    }
-
-    // `expect_params`: `pushed` values for `key`'s parameters.
-    fn expect_params(in self, key: u32, pushed: u64) eff [Fail[WErr]] {
-        let i = self.plan.find(key);
-        if i == 0 {
-            Fail::raise(werr(K_INVALID, 0, 251));
-        }
-        if self.signature(self.plan.inst(wrapping_sub(i, 1))) != pushed {
-            Fail::raise(werr(K_INVALID, 0, 252));
-        }
-    }
-
-    // `flatten`: push the flattened parameters pattern `hops[at]` binds in
-    // `value` (a local of type `ty`), allocating temporaries.
-    fn flatten(
-        inout self,
-        inout code: Code,
-        inout locals: ChunkSeq[ValTy],
-        nparams: u32,
-        at: u64,
-        value: u32,
-        ty: u32,
-        inout count: u64
-    ) eff [Fail[WErr]] {
-        let kind = self.hop(at);
-        if kind == Pat::Bind {
-            code.get(value);
-            count = inc(count);
-        } else if kind == Pat::Tuple {
-            let tuple_ty = self.ctx.default_ty(ty);
-            if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
-                return;
-            }
-            let n = self.hop(add(at, 3));
-            let n_elems = self.ctx.arity(tuple_ty);
-            let mut pat_at = add(at, 4);
-            for i in 0..n {
-                if i >= n_elems {
-                    break;
-                }
-                let member = wrapping_add(nparams, wrapping_u32(locals.len()));
-                locals.push(vt(VT_I64));
-                code.get(value);
-                code.op(OP_I32_WRAP_I64);
-                code.load(wrapping_mul(8, i));
-                code.set(member);
-                let elem_ty = self.ctx.tuple_elem(tuple_ty, i);
-                self.flatten(
-                    inout code,
-                    inout locals,
-                    nparams,
-                    pat_at,
-                    member,
-                    elem_ty,
-                    inout count
-                );
-                pat_at = pattern_end(in self.ctx.facts.hops, pat_at, 0);
-            }
-        } else if kind == Pat::Constructor {
-            let name = n32(self.hop(add(at, 3)));
-            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
-            let n = self.hop(add(at, 5));
-            let mut pat_at = add(at, 6);
-            for k in 0..n {
-                let fname = n32(self.hop(pat_at));
-                let field_idx = self.ctx.field_index(shape, index, fname);
-                if field_idx != NONE64 {
-                    let member = wrapping_add(nparams, wrapping_u32(locals.len()));
-                    locals.push(vt(VT_I64));
-                    code.get(value);
-                    code.op(OP_I32_WRAP_I64);
-                    let slot = if is_enum { inc(field_idx) } else { field_idx };
-                    code.load(wrapping_mul(8, slot));
-                    code.set(member);
-                    let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
-                    self.flatten(
-                        inout code,
-                        inout locals,
-                        nparams,
-                        inc(pat_at),
-                        member,
-                        elem_ty,
-                        inout count
-                    );
-                }
-                pat_at = pattern_end(in self.ctx.facts.hops, inc(pat_at), 0);
-            }
-        }
-    }
-
-    // `capture_values`: push handler `i`'s captures `handler_words[k0..k0+kn]` from
-    // its frame.
-    fn capture_values(in self, inout code: Code, i: u64, k0: u64, kn: u64, frame: u32) eff [
-        Fail[WErr]
-    ] {
-        for k in 0..kn {
-            let off = self.capture_offset(i, self.plan.word(add(k0, k)));
-            code.get(frame);
-            code.op(OP_I32_WRAP_I64);
-            code.load(off);
-        }
-    }
-
-    fn save_env(in self, inout code: Code, first: u32) {
-        for n in 0..self.env_globals.len() {
-            code.global_get(u32_at(in self.env_globals, n));
-            code.set(wrapping_add(first, wrapping_u32(n)));
-        }
-    }
-
-    fn restore_env_locals(in self, inout code: Code, first: u32) {
-        for n in 0..self.env_globals.len() {
-            code.get(wrapping_add(first, wrapping_u32(n)));
-            code.global_set(u32_at(in self.env_globals, n));
-        }
-    }
-
-    // `restore_env_frame`: env := handler `i`'s frame snapshot.
-    fn restore_env_frame(in self, inout code: Code, frame: u32, i: u64) {
-        let base = self.hfn(i).env_offset;
-        for n in 0..self.env_globals.len() {
-            code.get(frame);
-            code.op(OP_I32_WRAP_I64);
-            code.load(add(base, wrapping_mul(8, n)));
-            code.global_set(u32_at(in self.env_globals, n));
-        }
-    }
-
-    // `call_clause`: push clause `clause`'s captures, flattened arguments
-    // (locals args0..) and state, then `hidden`, and call it.
-    fn call_clause(
-        inout self,
-        inout code: Code,
-        inout locals: ChunkSeq[ValTy],
-        nparams: u32,
-        i: u64,
-        clause: HClause,
-        frame: u32,
-        args0: u32,
-        in hidden: ChunkSeq[u32]
-    ) eff [Fail[WErr]] {
-        let handler_row = self.plan.handler(i);
-        self.capture_values(inout code, i, clause.cap_start, clause.cap_count, frame);
-        let mut count = clause.cap_count;
-        let n = self.ctx.facts.sig(clause.sig).pn;
-        let mut pat_at = clause.pat_start;
-        for j in 0..clause.pat_count {
-            if j >= n {
-                break;
-            }
-            let arg_ty = self.plan.word(add(clause.param_ty_start, j));
-            self.flatten(
-                inout code,
-                inout locals,
-                nparams,
-                pat_at,
-                wrapping_add(args0, wrapping_u32(j)),
-                arg_ty,
-                inout count
-            );
-            pat_at = pattern_end(in self.ctx.facts.hops, pat_at, 0);
-        }
-        if handler_row.state != NONE32 && n < clause.pat_count {
-            let state_tmp = wrapping_add(nparams, wrapping_u32(locals.len()));
-            locals.push(vt(VT_I64));
-            code.get(frame);
-            code.op(OP_I32_WRAP_I64);
-            code.load(F_STATE);
-            code.set(state_tmp);
-            self.flatten(
-                inout code,
-                inout locals,
-                nparams,
-                pat_at,
-                state_tmp,
-                handler_row.state,
-                inout count
-            );
-        }
-        for k in 0..hidden.len() {
-            code.get(u32_at(in hidden, k));
-            count = inc(count);
-        }
-        self.expect_params(clause.function, count);
-        code.call(self.func_of(clause.function));
-    }
-
-    // `$ret_i(frame, r)`: the return clause.
-    fn define_ret(inout self, i: u64) eff [Fail[WErr]] {
-        let handler_row = self.plan.handler(i);
-        let frame: u32 = 0;
-        let result_param: u32 = 1;
-        let mut code = code_new();
-        let mut locals = ChunkSeq::new[ValTy]();
-        self.capture_values(
-            inout code,
-            i,
-            handler_row.ret_cap_start,
-            handler_row.ret_cap_count,
-            frame
-        );
-        let mut count = handler_row.ret_cap_count;
-        let mut value = result_param;
-        let mut ty = handler_row.body_type;
-        if handler_row.state != NONE32 {
-            let pair = wrapping_add(2, wrapping_u32(locals.len()));
-            locals.push(vt(VT_I64));
-            code.i64_const(16);
-            code.call(self.alloc);
-            code.tee(pair);
-            code.op(OP_I32_WRAP_I64);
-            code.get(result_param);
-            code.store(0);
-            code.get(pair);
-            code.op(OP_I32_WRAP_I64);
-            code.get(frame);
-            code.op(OP_I32_WRAP_I64);
-            code.load(F_STATE);
-            code.store(8);
-            let mut parts = ChunkSeq::new[u32]();
-            parts.push(handler_row.body_type);
-            parts.push(handler_row.state);
-            value = pair;
-            ty = self.ctx.types.tuple(in parts);
-        }
-        self.flatten(inout code, inout locals, 2, handler_row.ret_pat, value, ty, inout count);
-        self.expect_params(handler_row.ret, count);
-        code.call(self.func_of(handler_row.ret));
-        code.op(OP_END);
-        let func = self.hfn(i).ret;
-        self.builder.define(func, in body_each(in locals, in code));
-    }
-
-    // `$dispatch_i(frame, op, a0..)`: perform an operation on this handler.
-    fn define_dispatch(inout self, i: u64) eff [Fail[WErr]] {
-        let handler_row = self.plan.handler(i);
-        let frame: u32 = 0;
-        let op: u32 = 1;
-        let nparams = wrapping_u32(add(2, self.arity));
-        let mut locals = i64s(self.env_globals.len());
-        let env_save = nparams;
-        let mut code = code_new();
-        for k in 0..handler_row.clause_count {
-            let clause = self.plan.clause(add(handler_row.clause_start, k));
-            code.get(op);
-            code.u64_const(clause.op);
-            code.op(OP_I64_EQ);
-            code.open(OP_IF);
-            if clause.mode == M_ABORT {
-                code.get(frame);
-                code.op(OP_I32_WRAP_I64);
-                code.get(op);
-                code.store(F_ABORT_OP);
-                for j in 0..self.arity {
-                    code.get(frame);
-                    code.op(OP_I32_WRAP_I64);
-                    code.get(wrapping_add(2, wrapping_u32(j)));
-                    code.store(add(F_ARGS, wrapping_mul(8, j)));
-                }
-                code.get(frame);
-                code.global_set(self.abort);
-                code.i64_const(0);
-                code.op(OP_RETURN);
-            } else {
-                self.save_env(inout code, env_save);
-                self.restore_env_frame(inout code, frame, i);
-                let mut hidden = ChunkSeq::new[u32]();
-                hidden.push(frame);
-                self.call_clause(inout code, inout locals, nparams, i, clause, frame, 2, in hidden);
-                self.restore_env_locals(inout code, env_save);
-                code.op(OP_RETURN);
-            }
-            code.op(OP_END);
-        }
-        code.op(OP_UNREACHABLE);
-        code.op(OP_END);
-        let func = self.hfn(i).dispatch;
-        self.builder.define(func, in body_each(in locals, in code));
-    }
-
-    // `$abort_i(frame)`: run the aborting clause recorded in the frame.
-    fn define_abort(inout self, i: u64) eff [Fail[WErr]] {
-        let handler_row = self.plan.handler(i);
-        let frame: u32 = 0;
-        let nparams: u32 = 1;
-        let mut locals = i64s(self.arity);
-        let mut code = code_new();
-        for j in 0..self.arity {
-            code.get(frame);
-            code.op(OP_I32_WRAP_I64);
-            code.load(add(F_ARGS, wrapping_mul(8, j)));
-            code.set(wrapping_add(1, wrapping_u32(j)));
-        }
-        for k in 0..handler_row.clause_count {
-            let clause = self.plan.clause(add(handler_row.clause_start, k));
-            if clause.mode != M_ABORT {
-                continue;
-            }
-            code.get(frame);
-            code.op(OP_I32_WRAP_I64);
-            code.load(F_ABORT_OP);
-            code.u64_const(clause.op);
-            code.op(OP_I64_EQ);
-            code.open(OP_IF);
-            let hidden = ChunkSeq::new[u32]();
-            self.call_clause(inout code, inout locals, nparams, i, clause, frame, 1, in hidden);
-            code.op(OP_RETURN);
-            code.op(OP_END);
-        }
-        code.op(OP_UNREACHABLE);
-        code.op(OP_END);
-        let func = self.hfn(i).abort;
-        self.builder.define(func, in body_each(in locals, in code));
-    }
-
     // `handle`: install handler `id` around its body (state value `state_val`,
     // NONE64: none) and return the handler's output.
     fn handle(inout self, id: u64, state_val: u64) -> u32 eff [Fail[WErr]] {
@@ -4350,6 +4105,24 @@ impl L {
             cell_slots.push(slot);
         }
         let out = self.local();
+        if handler_row.stack_switching {
+            for k in 0..body_args.len() {
+                self.store(
+                    frame,
+                    add(hfns.body_offset, wrapping_mul(8, k)),
+                    u32_at(in body_args, k)
+                );
+            }
+            self.cur_fn.code.get(frame);
+            self.cur_fn.code.ref_func(hfns.body_entry);
+            self.cur_fn.code.cont_new(self.fx.ct);
+            self.cur_fn.code.get(frame);
+            self.cur_fn.code.call(hfns.run);
+            self.cur_fn.code.set(out);
+            self.writeback_handler_cells(in cells, in cell_slots);
+            self.abort_check();
+            return out;
+        }
         for k in 0..handler_row.en {
             let env_g = self.env_global(self.plan.word(add(handler_row.e0, k)));
             self.cur_fn.code.get(frame);
@@ -4368,12 +4141,7 @@ impl L {
             self.cur_fn.code.load(add(base, wrapping_mul(8, n)));
             self.cur_fn.code.global_set(u32_at(in self.env_globals, n));
         }
-        for k in 0..cells.len() {
-            let val = self.local();
-            self.load(u32_at(in cells, k), 0);
-            self.cur_fn.code.set(val);
-            self.write_name(u32_at(in cell_slots, k), val);
-        }
+        self.writeback_handler_cells(in cells, in cell_slots);
         self.cur_fn.code.global_get(self.abort);
         self.cur_fn.code.get(frame);
         self.cur_fn.code.op(OP_I64_EQ);
@@ -4395,12 +4163,29 @@ impl L {
         self.cur_fn.code.call(hfns.ret);
         self.cur_fn.code.op(OP_END);
         self.cur_fn.code.set(out);
+        if handler_row.cps {
+            let record = self.local();
+            emit_pending_resumes(inout self.cur_fn.code, self.abort, frame, out, record, hfns);
+        }
         self.abort_check();
         out
     }
 
-    // `resume_call` of a tail-resumptive clause: the resumed value is the
-    // clause's result (a stateful handler also takes the new state).
+    fn writeback_handler_cells(
+        inout self,
+        in cells: ChunkSeq[u32],
+        in cell_slots: ChunkSeq[u32]
+    ) eff [Fail[WErr]] {
+        for k in 0..cells.len() {
+            let val = self.local();
+            self.load(u32_at(in cells, k), 0);
+            self.cur_fn.code.set(val);
+            self.write_name(u32_at(in cell_slots, k), val);
+        }
+    }
+
+    // A tail resumption returns the supplied value. WasmFX resumes the
+    // suspended handler body and uses its result.
     fn resume_call(inout self, dest_val: u64, args_at: u64) eff [Fail[WErr]] {
         let handler_id = self.cur_fn.clause_handler;
         if handler_id == NONE64 {
@@ -4423,7 +4208,25 @@ impl L {
             let state = self.value(self.ctx.ir.word(add(args_at, 6)));
             self.store(frame, F_STATE, state);
         }
-        self.set_value(dest_val, resumed);
+        if self.cur_fn.cps.active {
+            let dest = self.dest(dest_val);
+            let record = self.local();
+            let suffix = self.cps_suffix(self.cur_fn.inst.fn_index, dest_val);
+            self.cur_fn.cps.emit_suspend(inout self.cur_fn.code, resumed, record, dest, suffix);
+            return;
+        }
+        let continuation = self.cur_fn.continuation;
+        if continuation == NONE32 {
+            self.set_value(dest_val, resumed);
+        } else {
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.get(frame);
+            self.cur_fn.code.get(continuation);
+            self.cur_fn.code.get(resumed);
+            self.cur_fn.code.call(self.hfn(handler_id).run);
+            self.cur_fn.code.set(dest);
+            self.abort_check();
+        }
     }
 
     // ----- operations ------------------------------------------------------

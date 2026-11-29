@@ -554,10 +554,8 @@ fn wasm_module_runs_from_vesper() {
     );
 }
 
-/// A program with a host import, which the Vesper wasm backend leaves to
-/// Rust's: the hybrid's `component` hook still wraps it with
-/// `@vesper/wit-component` (#1334), and the component is the default
-/// compiler's byte for byte.
+/// Clock and Stdout compile and wrap from Vesper through both the driver
+/// and the hybrid's backend and component hooks.
 #[test]
 fn host_import_component_wraps_from_vesper() {
     let root = repository();
@@ -570,11 +568,12 @@ fn host_import_component_wraps_from_vesper() {
          fn main() -> u64 eff [Stdout, Clock] { Stdout::write(\"hello\\n\"); Clock::now_ns() }\n",
     )
     .unwrap();
-    let build = |compiler: &Path, out: &Path, stats: bool| {
+    let build = |compiler: &Path, out: &Path, driver: Option<bool>| {
         let mut c = Command::new(compiler);
         c.current_dir(&root);
-        if stats {
+        if let Some(driver) = driver {
             c.env("VESPER_HYBRID_STATS", "1");
+            c.env("VESPER_HYBRID_DRIVER_WASM", if driver { "1" } else { "0" });
         }
         let output = c
             .args(["build", "--target", "wasm32-wasip2", "-o"])
@@ -586,23 +585,31 @@ fn host_import_component_wraps_from_vesper() {
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
     let (ours, theirs) = (dir.join("hybrid.wasm"), dir.join("default.wasm"));
-    let stderr = build(&hybrid(), &ours, true);
-    build(&default_compiler(), &theirs, false);
-    let (a, b) = (
-        std::fs::read(&ours).unwrap(),
-        std::fs::read(&theirs).unwrap(),
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let line = stderr
-        .lines()
-        .find(|l| l.starts_with("vesper-hybrid: wit-component wrapped "))
-        .unwrap_or_default();
-    assert_eq!(
-        line, "vesper-hybrid: wit-component wrapped 1 components from Vesper (0 declined)",
+    build(&default_compiler(), &theirs, None);
+    let reference = std::fs::read(&theirs).unwrap();
+
+    let stderr = build(&hybrid(), &ours, Some(true));
+    assert!(
+        stderr.contains("driver built 1 wasm components in Vesper (0 fell back to Rust)"),
         "{stderr}"
     );
     assert!(
-        a == b,
-        "the hybrid's component differs from the default compiler's"
+        std::fs::read(&ours).unwrap() == reference,
+        "the Vesper driver's hosted component differs from Rust's"
     );
+
+    let stderr = build(&hybrid(), &ours, Some(false));
+    assert!(
+        stderr.contains("wasm backend compiled 1 programs from Vesper (0 declined)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("wit-component wrapped 1 components from Vesper (0 declined)"),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::read(&ours).unwrap() == reference,
+        "the hybrid hooks' hosted component differs from Rust's"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

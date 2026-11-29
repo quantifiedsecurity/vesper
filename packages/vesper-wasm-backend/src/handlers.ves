@@ -1,0 +1,711 @@
+// Shared handler functions (src/wasm_backend/lower.rs).
+
+use @vesper/place-ir::codes::{Pat};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
+use @vesper/check-data::types::{TyKind};
+use self::enc::{Code, ValTy, code_new, vt, vt_ref};
+use self::err::{WErr, werr};
+use self::ir::{pattern_end};
+use self::lower::{HFns, L, body_each, i64s};
+use self::module::{Builder};
+use self::plan::{HClause, Plan};
+
+// Encoding and frame layout constants from lower.ves.
+const VT_I64: u8 = 126;
+const OP_UNREACHABLE: u8 = 0;
+const OP_IF: u8 = 4;
+const OP_END: u8 = 11;
+const OP_RETURN: u8 = 15;
+const OP_I64_EQ: u8 = 81;
+const OP_I32_WRAP_I64: u8 = 167;
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const K_INVALID: u8 = 3;
+const M_ABORT: u8 = 0;
+const M_STACK_SWITCHING: u8 = 2;
+const M_CPS: u8 = 3;
+const OP_I32_EQZ: u8 = 69;
+const OP_I64_EQZ: u8 = 80;
+const CPS_HIDDEN_PARAMS: u64 = 3;
+const CPS_ABORT_RESULT: i64 = -1;
+const RECORD_NEXT: u64 = 0;
+const RECORD_OP: u64 = 16;
+const OP_BLOCK: u8 = 2;
+const OP_LOOP: u8 = 3;
+const OP_I64_NE: u8 = 82;
+const DISPATCH_HEAD: u64 = 2;
+const F_STATE: u64 = 8;
+const F_ABORT_OP: u64 = 16;
+const F_ARGS: u64 = 24;
+
+pub copy struct FxTypes {
+    ct: u32,
+    tag: u32,
+    on_block: u32,
+}
+
+impl FxTypes {
+    pub fn continuation(in self) -> ValTy {
+        vt_ref(true, self.ct)
+    }
+}
+
+pub fn fx_types(inout builder: Builder, in plan: Plan, arity: u64, dispatch_ty: u32) -> FxTypes {
+    for i in 0..plan.handlers.len() {
+        if plan.handler(i).stack_switching {
+            let signature = builder.func_type(in i64s(1), in i64s(1));
+            let ct = builder.cont_type(signature);
+            let tag = builder.tag(dispatch_ty);
+            let mut results = i64s(add(DISPATCH_HEAD, arity));
+            results.push(vt_ref(false, ct));
+            let on_block = builder.func_type(in i64s(0), in results);
+            return FxTypes { ct: ct, tag: tag, on_block: on_block };
+        }
+    }
+    FxTypes { ct: 0, tag: 0, on_block: 0 }
+}
+
+impl L {
+    fn hop(in self, i: u64) -> u64 {
+        u64_at(in self.ctx.facts.hops, i)
+    }
+
+    // `expect_params`: `pushed` values for `key`'s parameters.
+    fn expect_params(in self, key: u32, pushed: u64) eff [Fail[WErr]] {
+        let i = self.plan.find(key);
+        if i == 0 {
+            Fail::raise(werr(K_INVALID, 0, 251));
+        }
+        if self.signature(self.plan.inst(wrapping_sub(i, 1))) != pushed {
+            Fail::raise(werr(K_INVALID, 0, 252));
+        }
+    }
+
+    // `flatten`: push the flattened parameters pattern `hops[at]` binds in
+    // `value` (a local of type `ty`), allocating temporaries.
+    fn flatten(
+        inout self,
+        inout code: Code,
+        inout locals: ChunkSeq[ValTy],
+        nparams: u32,
+        at: u64,
+        value: u32,
+        ty: u32,
+        inout count: u64
+    ) eff [Fail[WErr]] {
+        let kind = self.hop(at);
+        if kind == Pat::Bind {
+            code.get(value);
+            count = inc(count);
+        } else if kind == Pat::Tuple {
+            let tuple_ty = self.ctx.default_ty(ty);
+            if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
+                return;
+            }
+            let n = self.hop(add(at, 3));
+            let n_elems = self.ctx.arity(tuple_ty);
+            let mut pat_at = add(at, 4);
+            for i in 0..n {
+                if i >= n_elems {
+                    break;
+                }
+                let member = wrapping_add(nparams, wrapping_u32(locals.len()));
+                locals.push(vt(VT_I64));
+                code.get(value);
+                code.op(OP_I32_WRAP_I64);
+                code.load(wrapping_mul(8, i));
+                code.set(member);
+                let elem_ty = self.ctx.tuple_elem(tuple_ty, i);
+                self.flatten(
+                    inout code,
+                    inout locals,
+                    nparams,
+                    pat_at,
+                    member,
+                    elem_ty,
+                    inout count
+                );
+                pat_at = pattern_end(in self.ctx.facts.hops, pat_at, 0);
+            }
+        } else if kind == Pat::Constructor {
+            let name = n32(self.hop(add(at, 3)));
+            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
+            let n = self.hop(add(at, 5));
+            let mut pat_at = add(at, 6);
+            for k in 0..n {
+                let fname = n32(self.hop(pat_at));
+                let field_idx = self.ctx.field_index(shape, index, fname);
+                if field_idx != NONE64 {
+                    let member = wrapping_add(nparams, wrapping_u32(locals.len()));
+                    locals.push(vt(VT_I64));
+                    code.get(value);
+                    code.op(OP_I32_WRAP_I64);
+                    let slot = if is_enum { inc(field_idx) } else { field_idx };
+                    code.load(wrapping_mul(8, slot));
+                    code.set(member);
+                    let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
+                    self.flatten(
+                        inout code,
+                        inout locals,
+                        nparams,
+                        inc(pat_at),
+                        member,
+                        elem_ty,
+                        inout count
+                    );
+                }
+                pat_at = pattern_end(in self.ctx.facts.hops, inc(pat_at), 0);
+            }
+        }
+    }
+
+    // `capture_values`: push handler `i`'s captures `handler_words[k0..k0+kn]` from
+    // its frame.
+    fn capture_values(in self, inout code: Code, i: u64, k0: u64, kn: u64, frame: u32) eff [
+        Fail[WErr]
+    ] {
+        for k in 0..kn {
+            let off = self.capture_offset(i, self.plan.word(add(k0, k)));
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(off);
+        }
+    }
+
+    fn save_env(in self, inout code: Code, first: u32) {
+        for n in 0..self.env_globals.len() {
+            code.global_get(u32_at(in self.env_globals, n));
+            code.set(wrapping_add(first, wrapping_u32(n)));
+        }
+    }
+
+    fn restore_env_locals(in self, inout code: Code, first: u32) {
+        for n in 0..self.env_globals.len() {
+            code.get(wrapping_add(first, wrapping_u32(n)));
+            code.global_set(u32_at(in self.env_globals, n));
+        }
+    }
+
+    // `restore_env_frame`: env := handler `i`'s frame snapshot.
+    fn restore_env_frame(in self, inout code: Code, frame: u32, i: u64) {
+        let base = self.hfn(i).env_offset;
+        for n in 0..self.env_globals.len() {
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(add(base, wrapping_mul(8, n)));
+            code.global_set(u32_at(in self.env_globals, n));
+        }
+    }
+
+    // `call_clause`: push clause `clause`'s captures, flattened arguments
+    // (locals args0..) and state, then `hidden`, and call it.
+    fn call_clause(
+        inout self,
+        inout code: Code,
+        inout locals: ChunkSeq[ValTy],
+        nparams: u32,
+        i: u64,
+        clause: HClause,
+        frame: u32,
+        args0: u32,
+        in hidden: ChunkSeq[u32]
+    ) eff [Fail[WErr]] {
+        let handler_row = self.plan.handler(i);
+        self.capture_values(inout code, i, clause.cap_start, clause.cap_count, frame);
+        let mut count = clause.cap_count;
+        let n = self.ctx.facts.sig(clause.sig).pn;
+        let mut pat_at = clause.pat_start;
+        for j in 0..clause.pat_count {
+            if j >= n {
+                break;
+            }
+            let arg_ty = self.plan.word(add(clause.param_ty_start, j));
+            self.flatten(
+                inout code,
+                inout locals,
+                nparams,
+                pat_at,
+                wrapping_add(args0, wrapping_u32(j)),
+                arg_ty,
+                inout count
+            );
+            pat_at = pattern_end(in self.ctx.facts.hops, pat_at, 0);
+        }
+        if handler_row.state != NONE32 && n < clause.pat_count {
+            let state_tmp = wrapping_add(nparams, wrapping_u32(locals.len()));
+            locals.push(vt(VT_I64));
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_STATE);
+            code.set(state_tmp);
+            self.flatten(
+                inout code,
+                inout locals,
+                nparams,
+                pat_at,
+                state_tmp,
+                handler_row.state,
+                inout count
+            );
+        }
+        for k in 0..hidden.len() {
+            code.get(u32_at(in hidden, k));
+            count = inc(count);
+        }
+        self.expect_params(clause.function, count);
+        code.call(self.func_of(clause.function));
+    }
+
+    // `$ret_i(frame, r)`: the return clause.
+    pub fn define_ret(inout self, i: u64) eff [Fail[WErr]] {
+        let handler_row = self.plan.handler(i);
+        let frame: u32 = 0;
+        let result_param: u32 = 1;
+        let mut code = code_new();
+        let mut locals = ChunkSeq::new[ValTy]();
+        self.capture_values(
+            inout code,
+            i,
+            handler_row.ret_cap_start,
+            handler_row.ret_cap_count,
+            frame
+        );
+        let mut count = handler_row.ret_cap_count;
+        let mut value = result_param;
+        let mut ty = handler_row.body_type;
+        if handler_row.state != NONE32 {
+            let pair = wrapping_add(2, wrapping_u32(locals.len()));
+            locals.push(vt(VT_I64));
+            code.i64_const(16);
+            code.call(self.alloc);
+            code.tee(pair);
+            code.op(OP_I32_WRAP_I64);
+            code.get(result_param);
+            code.store(0);
+            code.get(pair);
+            code.op(OP_I32_WRAP_I64);
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_STATE);
+            code.store(8);
+            let mut parts = ChunkSeq::new[u32]();
+            parts.push(handler_row.body_type);
+            parts.push(handler_row.state);
+            value = pair;
+            ty = self.ctx.types.tuple(in parts);
+        }
+        self.flatten(inout code, inout locals, 2, handler_row.ret_pat, value, ty, inout count);
+        self.expect_params(handler_row.ret, count);
+        code.call(self.func_of(handler_row.ret));
+        code.op(OP_END);
+        let func = self.hfn(i).ret;
+        self.builder.define(func, in body_each(in locals, in code));
+    }
+
+    // `$dispatch_i(frame, op, a0..)`: perform an operation on this handler.
+    pub fn define_dispatch(inout self, i: u64) eff [Fail[WErr]] {
+        let handler_row = self.plan.handler(i);
+        let frame: u32 = 0;
+        let op: u32 = 1;
+        let nparams = wrapping_u32(add(2, self.arity));
+        let mut locals = i64s(self.env_globals.len());
+        let env_save = nparams;
+        let mut code = code_new();
+        for k in 0..handler_row.clause_count {
+            let clause = self.plan.clause(add(handler_row.clause_start, k));
+            code.get(op);
+            code.u64_const(clause.op);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            if clause.mode == M_ABORT {
+                code.get(frame);
+                code.op(OP_I32_WRAP_I64);
+                code.get(op);
+                code.store(F_ABORT_OP);
+                for j in 0..self.arity {
+                    code.get(frame);
+                    code.op(OP_I32_WRAP_I64);
+                    code.get(wrapping_add(2, wrapping_u32(j)));
+                    code.store(add(F_ARGS, wrapping_mul(8, j)));
+                }
+                code.get(frame);
+                code.global_set(self.abort);
+                code.i64_const(0);
+                code.op(OP_RETURN);
+            } else if clause.mode == M_CPS {
+                self.dispatch_cps(inout code, inout locals, nparams, i, clause);
+            } else if clause.mode == M_STACK_SWITCHING {
+                self.save_env(inout code, env_save);
+                code.get(frame);
+                code.get(op);
+                for j in 0..self.arity {
+                    code.get(wrapping_add(2, wrapping_u32(j)));
+                }
+                code.suspend(self.fx.tag);
+                self.restore_env_locals(inout code, env_save);
+                code.op(OP_RETURN);
+            } else {
+                self.save_env(inout code, env_save);
+                self.restore_env_frame(inout code, frame, i);
+                let mut hidden = ChunkSeq::new[u32]();
+                hidden.push(frame);
+                self.call_clause(inout code, inout locals, nparams, i, clause, frame, 2, in hidden);
+                self.restore_env_locals(inout code, env_save);
+                code.op(OP_RETURN);
+            }
+            code.op(OP_END);
+        }
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        let func = self.hfn(i).dispatch;
+        self.builder.define(func, in body_each(in locals, in code));
+    }
+
+    // `$abort_i(frame)`: run the aborting clause recorded in the frame.
+    pub fn define_abort(inout self, i: u64) eff [Fail[WErr]] {
+        let handler_row = self.plan.handler(i);
+        let frame: u32 = 0;
+        let nparams: u32 = 1;
+        let mut locals = i64s(self.arity);
+        let mut code = code_new();
+        if handler_row.cps {
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_ABORT_OP);
+            code.i64_const(CPS_ABORT_RESULT);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_ARGS);
+            code.op(OP_RETURN);
+            code.op(OP_END);
+        }
+        for j in 0..self.arity {
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(add(F_ARGS, wrapping_mul(8, j)));
+            code.set(wrapping_add(1, wrapping_u32(j)));
+        }
+        for k in 0..handler_row.clause_count {
+            let clause = self.plan.clause(add(handler_row.clause_start, k));
+            if clause.mode != M_ABORT {
+                continue;
+            }
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_ABORT_OP);
+            code.u64_const(clause.op);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            let hidden = ChunkSeq::new[u32]();
+            self.call_clause(inout code, inout locals, nparams, i, clause, frame, 1, in hidden);
+            code.op(OP_RETURN);
+            code.op(OP_END);
+        }
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        let func = self.hfn(i).abort;
+        self.builder.define(func, in body_each(in locals, in code));
+    }
+    pub fn declare_fx(inout self, stack_switching: bool) -> (u32, u32, u32) {
+        if !stack_switching {
+            return (0, 0, 0);
+        }
+        let entry = self.builder.declare(in i64s(1), in i64s(1));
+        self.builder.declare_ref(entry);
+        let k = self.fx.continuation();
+        let mut params = i64s(1);
+        params.push(k);
+        params.push(vt(VT_I64));
+        let run = self.builder.declare(in params, in i64s(1));
+        let mut op_params = i64s(add(DISPATCH_HEAD, self.arity));
+        op_params.push(k);
+        let fx_op = self.builder.declare(in op_params, in i64s(1));
+        (entry, run, fx_op)
+    }
+
+    pub fn define_fx(inout self, id: u64) eff [Fail[WErr]] {
+        self.define_body_entry(id);
+        self.define_run(id);
+        self.define_fx_op(id);
+    }
+
+    fn define_body_entry(inout self, id: u64) {
+        let handler = self.plan.handler(id);
+        let fns = self.hfn(id);
+        let frame: u32 = 0;
+        let mut code = code_new();
+        for j in 0..handler.en {
+            let key = self.plan.word(add(handler.e0, j));
+            code.get(frame);
+            code.global_set(self.env_global(key));
+        }
+        for j in 0..self.ir_info(handler.body).pn {
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(add(fns.body_offset, wrapping_mul(8, j)));
+        }
+        code.call(self.func_of(handler.body));
+        code.op(OP_END);
+        self.builder.define(fns.body_entry, in body_each(in i64s(0), in code));
+    }
+
+    // Run the continuation until it returns, aborts, or suspends on an operation.
+    fn define_run(inout self, id: u64) {
+        let fns = self.hfn(id);
+        let frame: u32 = 0;
+        let continuation: u32 = 1;
+        let resume_value: u32 = 2;
+        let nparams: u32 = 3;
+        let suspended_frame = nparams;
+        let op = wrapping_add(nparams, 1);
+        let args = wrapping_add(nparams, wrapping_u32(DISPATCH_HEAD));
+        let mut locals = i64s(add(DISPATCH_HEAD, self.arity));
+        let result = wrapping_add(nparams, wrapping_u32(locals.len()));
+        locals.push(vt(VT_I64));
+        let suspended_continuation = wrapping_add(nparams, wrapping_u32(locals.len()));
+        locals.push(self.fx.continuation());
+        let mut code = code_new();
+        code.open(OP_LOOP);
+        code.open_type(OP_BLOCK, self.fx.on_block);
+        code.get(resume_value);
+        code.get(continuation);
+        code.resume_on_label(self.fx.ct, self.fx.tag, 0);
+        code.set(result);
+        self.restore_env_frame(inout code, frame, id);
+        code.global_get(self.abort);
+        code.get(frame);
+        code.op(OP_I64_EQ);
+        code.open(OP_IF);
+        code.i64_const(0);
+        code.global_set(self.abort);
+        code.get(frame);
+        code.return_call(fns.abort);
+        code.op(OP_END);
+        code.global_get(self.abort);
+        code.i64_const(0);
+        code.op(OP_I64_NE);
+        code.open(OP_IF);
+        code.i64_const(0);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+        code.get(frame);
+        code.get(result);
+        code.return_call(fns.ret);
+        code.op(OP_END);
+        code.set(suspended_continuation);
+        for j in 0..self.arity {
+            let reverse = wrapping_sub(wrapping_sub(self.arity, 1), j);
+            code.set(wrapping_add(args, wrapping_u32(reverse)));
+        }
+        code.set(op);
+        code.set(suspended_frame);
+        code.get(suspended_frame);
+        code.get(frame);
+        code.op(OP_I64_EQ);
+        code.open(OP_IF);
+        self.restore_env_frame(inout code, frame, id);
+        code.get(frame);
+        code.get(op);
+        for j in 0..self.arity {
+            code.get(wrapping_add(args, wrapping_u32(j)));
+        }
+        code.get(suspended_continuation);
+        code.return_call(fns.fx_op);
+        code.op(OP_END);
+        // Pass an operation handled by an outer frame to that frame.
+        code.get(suspended_frame);
+        code.get(op);
+        for j in 0..self.arity {
+            code.get(wrapping_add(args, wrapping_u32(j)));
+        }
+        code.suspend(self.fx.tag);
+        code.set(resume_value);
+        code.get(suspended_continuation);
+        code.set(continuation);
+        code.br(0);
+        code.op(OP_END);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        self.builder.define(fns.run, in body_each(in locals, in code));
+    }
+
+    fn define_fx_op(inout self, id: u64) eff [Fail[WErr]] {
+        let handler = self.plan.handler(id);
+        let frame: u32 = 0;
+        let op: u32 = 1;
+        let args = wrapping_u32(DISPATCH_HEAD);
+        let continuation = wrapping_u32(add(DISPATCH_HEAD, self.arity));
+        let nparams = wrapping_add(continuation, 1);
+        let mut locals = ChunkSeq::new[ValTy]();
+        let mut hidden = ChunkSeq::new[u32]();
+        hidden.push(frame);
+        hidden.push(continuation);
+        let mut code = code_new();
+        for j in 0..handler.clause_count {
+            let clause = self.plan.clause(add(handler.clause_start, j));
+            if clause.mode != M_STACK_SWITCHING {
+                continue;
+            }
+            code.get(op);
+            code.u64_const(clause.op);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            self.call_clause(inout code, inout locals, nparams, id, clause, frame, args, in hidden);
+            code.op(OP_RETURN);
+            code.op(OP_END);
+        }
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        self.builder.define(self.hfn(id).fx_op, in body_each(in locals, in code));
+    }
+    fn dispatch_cps(
+        inout self,
+        inout code: Code,
+        inout locals: ChunkSeq[ValTy],
+        nparams: u32,
+        id: u64,
+        clause: HClause
+    ) eff [Fail[WErr]] {
+        let frame: u32 = 0;
+        let result = wrapping_add(nparams, wrapping_u32(locals.len()));
+        let record = wrapping_add(result, 1);
+        let zero = wrapping_add(record, 1);
+        for _ in 0..CPS_HIDDEN_PARAMS {
+            locals.push(vt(VT_I64));
+        }
+        self.save_env(inout code, nparams);
+        self.restore_env_frame(inout code, frame, id);
+        let mut hidden = ChunkSeq::new[u32]();
+        hidden.push(frame);
+        hidden.push(zero);
+        hidden.push(zero);
+        self.call_clause(
+            inout code,
+            inout locals,
+            nparams,
+            id,
+            clause,
+            frame,
+            wrapping_u32(DISPATCH_HEAD),
+            in hidden
+        );
+        code.set(result);
+        self.restore_env_locals(inout code, nparams);
+
+        let pending = self.hfn(id).pending_offset;
+        code.global_get(self.cps);
+        code.op(OP_I64_EQZ);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
+        code.global_get(self.cps);
+        code.set(record);
+        code.i64_const(0);
+        code.global_set(self.cps);
+        code.get(record);
+        code.op(OP_I32_WRAP_I64);
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.load(pending);
+        code.store(RECORD_NEXT);
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.get(record);
+        code.store(pending);
+        code.get(result);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+
+        code.global_get(self.abort);
+        code.op(OP_I64_EQZ);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
+        code.i64_const(0);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.i64_const(CPS_ABORT_RESULT);
+        code.store(F_ABORT_OP);
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.get(result);
+        code.store(F_ARGS);
+        code.get(frame);
+        code.global_set(self.abort);
+        code.i64_const(0);
+        code.op(OP_RETURN);
+    }
+
+    pub fn define_cps_resume(inout self, id: u64) {
+        let handler = self.plan.handler(id);
+        let frame: u32 = 0;
+        let record: u32 = 1;
+        let result: u32 = 2;
+        let mut code = code_new();
+        for j in 0..handler.clause_count {
+            let clause = self.plan.clause(add(handler.clause_start, j));
+            if clause.mode != M_CPS {
+                continue;
+            }
+            code.get(record);
+            code.op(OP_I32_WRAP_I64);
+            code.load(RECORD_OP);
+            code.u64_const(clause.op);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            let params = self.signature(self.inst_of(clause.function));
+            for _ in CPS_HIDDEN_PARAMS..params {
+                code.i64_const(0);
+            }
+            code.get(frame);
+            code.get(record);
+            code.get(result);
+            code.call(self.func_of(clause.function));
+            code.op(OP_RETURN);
+            code.op(OP_END);
+        }
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        self.builder.define(self.hfn(id).cps_resume, in body_each(in i64s(0), in code));
+    }
+}
+
+// Run the pending suffixes from the innermost suspension outward.
+pub fn emit_pending_resumes(
+    inout code: Code,
+    abort: u32,
+    frame: u32,
+    result: u32,
+    record: u32,
+    fns: HFns
+) {
+    code.open(OP_BLOCK);
+    code.open(OP_LOOP);
+    code.global_get(abort);
+    code.op(OP_I64_EQZ);
+    code.op(OP_I32_EQZ);
+    code.br_if(1);
+    code.get(frame);
+    code.op(OP_I32_WRAP_I64);
+    code.load(fns.pending_offset);
+    code.tee(record);
+    code.op(OP_I64_EQZ);
+    code.br_if(1);
+    code.get(frame);
+    code.op(OP_I32_WRAP_I64);
+    code.get(record);
+    code.op(OP_I32_WRAP_I64);
+    code.load(RECORD_NEXT);
+    code.store(fns.pending_offset);
+    code.get(frame);
+    code.get(record);
+    code.get(result);
+    code.call(fns.cps_resume);
+    code.set(result);
+    code.br(0);
+    code.op(OP_END);
+    code.op(OP_END);
+}

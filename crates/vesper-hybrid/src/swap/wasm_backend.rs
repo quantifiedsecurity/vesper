@@ -32,9 +32,8 @@ pub(crate) static DRIVER_WASM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// The `wasm` hook of `vesper::codegen_swap` from `modules/wasm_backend`:
 /// `@vesper/wasm-backend` writes the core module and the WIT, and
 /// `@vesper/wit-component` wraps them into the component (#1334), with
-/// Rust's wit-component where it declines (host imports). Errors (so the
-/// messages stay Rust's) and constructs not ported yet (host capabilities,
-/// CPS clauses, stack switching) decline to the Rust backend.
+/// Rust's wit-component where it declines. Errors (so the messages stay
+/// Rust's) and non-tail resumption decline to the Rust backend.
 fn vesper_wasm(
     world: &vesper::check::World,
     entry: &str,
@@ -89,8 +88,7 @@ fn compile_wasm(
     }
 }
 
-/// `wasm_words::artifact` with the component given: the artifact of a
-/// module without host capabilities.
+/// `wasm_words::artifact` with the component given.
 #[allow(clippy::too_many_arguments)]
 fn artifact(
     w: &vesper::check::World,
@@ -104,6 +102,7 @@ fn artifact(
 ) -> vesper::wasm_backend::WasmArtifact {
     use vesper::wasm_backend::{ENTRY_INTERFACE, WasmWorld};
     let f = &w.functions[entry];
+    let imports = wasm_words::port_host_imports(w, entry, &wit);
     vesper::wasm_backend::WasmArtifact {
         core,
         component,
@@ -115,8 +114,8 @@ fn artifact(
         },
         params: f.params.iter().map(|p| p.ty.clone()).collect(),
         result: vesper::numeric::default_type(&f.result),
-        stack_switching: false,
-        imports: vec![],
+        stack_switching: wasm_words::uses_stack_switching(handlers),
+        imports,
         handlers: wasm_words::handler_lowerings(w, handlers),
         functions,
     }

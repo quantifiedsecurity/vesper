@@ -276,7 +276,13 @@ pub fn run_main(component: &[u8], stack_switching: bool) -> String {
         Ok(c) => c,
         Err(e) => return format!("load: {e}"),
     };
-    let linker = Linker::<()>::new(&engine);
+    let mut linker = Linker::<()>::new(&engine);
+    const TEST_CLOCK_TIME: u64 = 31;
+    linker
+        .instance(wasm_backend::WASI_MONOTONIC_CLOCK)
+        .unwrap()
+        .func_wrap("now", |_, (): ()| Ok((TEST_CLOCK_TIME,)))
+        .unwrap();
     let mut store = wasmtime::Store::new(&engine, ());
     store.set_fuel(100_000_000).unwrap();
     let instance = match linker.instantiate(&mut store, &component) {
@@ -318,6 +324,10 @@ pub struct Tally {
 /// Every case under every configuration: Rust `compile` against the port.
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
+    check_handlers(&f);
+    check_clock(&f);
+    check_stdout(&f);
+    check_trace(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
         for (k, o) in configs().iter().enumerate() {
@@ -446,6 +456,125 @@ fn port_matches_rust() {
         eprintln!("DIFF {d}");
     }
     assert!(t.diffs.is_empty(), "{} differences", t.diffs.len());
+}
+
+fn check_handlers(port: &Entry) {
+    const ABORT: &str = "
+        effect Stop { fn stop() -> Never; }
+        fn main() -> i64 {
+            handle Stop in { Stop::stop(); 99 }
+            with { return value => value, stop(resume) => 7, }
+        }
+    ";
+    const RESUMPTIONS: &str = include_str!("../examples/resumptions.ves");
+    for (src, effects, stack_switching) in [
+        (ABORT, EffectLowering::StackSwitching, false),
+        (
+            include_str!("../examples/counter.ves"),
+            EffectLowering::StackSwitching,
+            false,
+        ),
+        (RESUMPTIONS, EffectLowering::StackSwitching, true),
+        (RESUMPTIONS, EffectLowering::Portable, false),
+    ] {
+        let options = WasmOptions {
+            effects,
+            ..WasmOptions::default()
+        };
+        let parsed = vesper::parser::parse(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let world = &checked.world;
+        let rust =
+            wasm_backend::compile(world, "main", &options).expect("Rust compiles the handler");
+        assert_eq!(rust.stack_switching, stack_switching);
+        let ours = compile_with(world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles the handler");
+        assert_eq!(ours.stack_switching, stack_switching);
+        assert_eq!(ours.handlers, rust.handlers);
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
+}
+
+fn check_clock(port: &Entry) {
+    let source = "
+        linear effect Clock { fn now_ns() -> u64; }
+        fn sample() -> u64 eff [Clock] { Clock::now_ns() }
+        fn main() -> u64 eff [Clock] { sample() }
+    ";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let options = WasmOptions::default();
+    let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+    let ours = compile_with(&checked.world, "main", &options, |input| port.words(input))
+        .expect("Vesper compiles the Clock capability");
+    assert_eq!(ours.imports, rust.imports);
+    assert_eq!(ours.core, rust.core);
+    assert_eq!(ours.wit, rust.wit);
+    assert_eq!(ours.component, rust.component);
+    assert_eq!(run_main(&ours.component, false), "[U64(31)]");
+}
+
+fn check_stdout(port: &Entry) {
+    let source = r#"
+        linear effect Stdout { fn write(s: String); }
+        linear effect Clock { fn now_ns() -> u64; }
+        fn main() -> u64 eff [Clock, Stdout] {
+            Stdout::write("hello");
+            Clock::now_ns()
+        }
+    "#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let options = WasmOptions::default();
+    let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+    let ours = compile_with(&checked.world, "main", &options, |input| port.words(input))
+        .expect("Vesper compiles the Stdout and Clock capabilities");
+    assert_eq!(ours.imports, rust.imports);
+    assert_eq!(ours.core, rust.core);
+    assert_eq!(ours.wit, rust.wit);
+    assert_eq!(ours.component, rust.component);
+}
+
+fn check_trace(port: &Entry) {
+    let mixed = r#"
+        linear effect Clock { fn now_ns() -> u64; }
+        linear effect Stdout { fn write(s: String); }
+        fn main() -> u64 eff [Trace, Clock, Stdout] {
+            let span = Trace::start_span(0, "mixed");
+            Stdout::write("hello");
+            let now = Clock::now_ns();
+            Trace::emit_ok(span, now);
+            now
+        }
+    "#;
+    let fixtures = [
+        mixed,
+        include_str!("fixtures/trace_effects/accept/nested_calls.ves"),
+        include_str!("fixtures/trace_effects/accept/telemetry.ves"),
+        include_str!("fixtures/trace_effects/accept/with_parent.ves"),
+    ];
+    for source in fixtures {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let options = WasmOptions::default();
+        let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+        let ours = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles the Beacon Trace capability");
+        assert_eq!(ours.imports, rust.imports);
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
 }
 
 /// ABBA timing over the cases the port compiles to a module, under the

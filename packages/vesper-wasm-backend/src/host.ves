@@ -39,6 +39,7 @@ use self::enc::{Code, ValTy, code_new, function_bytes, vt};
 use self::err::{WErr, werr};
 use self::module::{Builder};
 use self::vcl_host::{vcl_imports};
+use self::trace_host::{TraceImports, no_trace, trace_dispatch, trace_imports};
 
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
@@ -84,6 +85,19 @@ const MASK32: u64 = 4294967295;
 // `Plan.host` codes of the libraries. StdProcess (5), Blake3 (7) and
 // HybridCommands (8, @vesper/driver-engines) have no functions on WASI and
 // import nothing.
+pub const HOST_STDOUT: u8 = 0;
+pub const HOST_CLOCK: u8 = 1;
+pub const HOST_TRACE: u8 = 2;
+pub const STDOUT_INTERFACE: Str = "wasi:cli/stdout@0.2.0";
+pub const CLOCK_INTERFACE: Str = "wasi:clocks/monotonic-clock@0.2.0";
+const DISPATCH_HEAD: u64 = 2;
+const DISPATCH_LOCALS: u32 = 5;
+const STDOUT_CHUNK_BYTES: i64 = 4096;
+const STREAM_RESULT_BYTES: i64 = 16;
+const STR_HEADER_BYTES: i64 = 8;
+const OP_I32_LOAD8_U: u8 = 45;
+const OP_UNREACHABLE: u8 = 0;
+const ALIGN_I64: u64 = 3;
 pub const HOST_ENV: u8 = 3;
 pub const HOST_FS: u8 = 4;
 pub const HOST_PROC: u8 = 5;
@@ -328,6 +342,11 @@ pub fn op_index(in name: Slice[u8], lib: u8, in passes: ChunkSeq[u8]) -> u64 eff
 // The WASI functions the shims call, as import indices (NONE32 when the
 // library that needs them is absent), and the static areas.
 pub struct Host {
+    i_clock: u32,
+    clock_slot: u32,
+    trace_slot: u32,
+    trace: TraceImports,
+    stdout_slot: u32,
     env: bool,
     fs: bool,
     // `Ffi[Cranelift]`, and the index of the first of its imports (the
@@ -403,6 +422,11 @@ const NAMES: u64 = 1024;
 
 pub fn host_none() -> Host {
     Host {
+        i_clock: NONE32,
+        clock_slot: NONE32,
+        trace_slot: NONE32,
+        trace: no_trace(),
+        stdout_slot: NONE32,
         env: false,
         fs: false,
         vcl: false,
@@ -592,10 +616,19 @@ fn zeros(n: u64) -> ChunkSeq[u8] {
 // function is declared, and reserve their static memory.
 pub fn host_new(inout builder: Builder, in codes: ChunkSeq[u8]) -> Host eff [Fail[WErr]] {
     let mut host = host_none();
+    let mut clock = false;
+    let mut stdout = false;
+    let mut trace = false;
     for i in 0..codes.len() {
         match codes.try_get(i) {
             Option::Some(code) => {
-                if code == HOST_ENV {
+                if code == HOST_CLOCK {
+                    clock = true;
+                } else if code == HOST_TRACE {
+                    trace = true;
+                } else if code == HOST_STDOUT {
+                    stdout = true;
+                } else if code == HOST_ENV {
                     host.env = true;
                 }
                 if code == HOST_FS {
@@ -607,6 +640,22 @@ pub fn host_new(inout builder: Builder, in codes: ChunkSeq[u8]) -> Host eff [Fai
             },
             Option::None => {},
         }
+    }
+    if stdout {
+        host.i_stdout = imp_i32(inout builder, 3, "get-stdout");
+        import_stdout_stream(inout host, inout builder);
+        // The dispatch function is declared after all imports and the
+        // allocator. Until then this field records the planned frame.
+        host.stdout_slot = 0;
+    }
+    if clock {
+        let mut results = ChunkSeq::new[ValTy]();
+        results.push(vt(VT_I64));
+        host.i_clock = builder
+            .import(in CLOCK_INTERFACE.as_bytes(), in "now".as_bytes(), in no_vals(), in results);
+    }
+    if trace {
+        host.trace = trace_imports(inout builder);
     }
     if !host.env && !host.fs && !host.vcl {
         return host;
@@ -645,15 +694,13 @@ pub fn host_new(inout builder: Builder, in codes: ChunkSeq[u8]) -> Host eff [Fai
             "[resource-drop]directory-entry-stream",
             in i32s(1)
         );
-        host.i_stdout = imp_i32(inout builder, 3, "get-stdout");
+        if !stdout {
+            host.i_stdout = imp_i32(inout builder, 3, "get-stdout");
+        }
         host.i_stderr = imp_i32(inout builder, 4, "get-stderr");
-        host.i_write_stream = imp(
-            inout builder,
-            5,
-            "[method]output-stream.blocking-write-and-flush",
-            in i32s(4)
-        );
-        host.i_drop_out_stream = imp(inout builder, 5, "[resource-drop]output-stream", in i32s(1));
+        if !stdout {
+            import_stdout_stream(inout host, inout builder);
+        }
     }
     host.ret_area = builder.data(in zeros(112));
     if host.fs {
@@ -669,6 +716,120 @@ pub fn host_new(inout builder: Builder, in codes: ChunkSeq[u8]) -> Host eff [Fai
         host.fns.push(0);
     }
     host
+}
+
+fn import_stdout_stream(inout host: Host, inout builder: Builder) eff [Fail[WErr]] {
+    host.i_write_stream = imp(
+        inout builder,
+        5,
+        "[method]output-stream.blocking-write-and-flush",
+        in i32s(4)
+    );
+    host.i_drop_out_stream = imp(inout builder, 5, "[resource-drop]output-stream", in i32s(1));
+}
+
+// Rust's dispatch signature takes a frame, an operation and its arguments.
+pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, alloc: u32) {
+    if host.stdout_slot == NONE32 && host.i_clock == NONE32 && host.trace.current_ctx == NONE32 {
+        return;
+    }
+    let mut params = ChunkSeq::new[ValTy]();
+    let mut results = ChunkSeq::new[ValTy]();
+    let mut counts = ChunkSeq::new[u32]();
+    let first = add(DISPATCH_HEAD, arity);
+    for _ in 0..first {
+        params.push(vt(VT_I64));
+    }
+    results.push(vt(VT_I64));
+    counts.push(DISPATCH_LOCALS);
+    if host.stdout_slot != NONE32 {
+        let function = builder.declare(in params, in results);
+        host.stdout_slot = builder.table_slot(function);
+        let code = stdout_dispatch(in host, first, alloc);
+        builder.define(function, in function_bytes(in counts, in results, in code));
+    }
+    if host.i_clock != NONE32 {
+        let function = builder.declare(in params, in results);
+        host.clock_slot = builder.table_slot(function);
+        let mut code = code_new();
+        code.call(host.i_clock);
+        code.op(OP_END);
+        builder.define(function, in function_bytes(in counts, in results, in code));
+    }
+    if host.trace.current_ctx != NONE32 {
+        let function = builder.declare(in params, in results);
+        host.trace_slot = builder.table_slot(function);
+        let code = trace_dispatch(host.trace, first, alloc);
+        builder.define(function, in function_bytes(in counts, in results, in code));
+    }
+}
+
+fn stdout_dispatch(in host: Host, first: u64, alloc: u32) -> Code {
+    let mut a = asm(first);
+    let handle_id = a.loc();
+    let address = a.loc();
+    let remaining = a.loc();
+    let count = a.loc();
+    let result = a.loc();
+    let argument = wrapping_u32(DISPATCH_HEAD);
+    a.call(host.i_stdout);
+    a.op(OP_I64_EXTEND_I32_U);
+    a.set(handle_id);
+    a.get(argument);
+    a.k(STR_HEADER_BYTES);
+    a.op(OP_I64_ADD);
+    a.set(address);
+    a.get(argument);
+    a.op(OP_I32_WRAP_I64);
+    a.code.mem(OP_I64_LOAD, ALIGN_I64, 0);
+    a.set(remaining);
+    a.k(STREAM_RESULT_BYTES);
+    a.call(alloc);
+    a.set(result);
+    a.open(OP_BLOCK);
+    a.open(OP_LOOP);
+    a.get(remaining);
+    a.op(OP_I64_EQZ);
+    a.br_if(1);
+    a.get(remaining);
+    a.k(STDOUT_CHUNK_BYTES);
+    a.get(remaining);
+    a.k(STDOUT_CHUNK_BYTES);
+    a.op(OP_I64_LT_U);
+    a.op(OP_SELECT);
+    a.set(count);
+    a.get(handle_id);
+    a.op(OP_I32_WRAP_I64);
+    a.get(address);
+    a.op(OP_I32_WRAP_I64);
+    a.get(count);
+    a.op(OP_I32_WRAP_I64);
+    a.get(result);
+    a.op(OP_I32_WRAP_I64);
+    a.call(host.i_write_stream);
+    a.get(result);
+    a.op(OP_I32_WRAP_I64);
+    a.code.mem(OP_I32_LOAD8_U, 0, 0);
+    a.open(OP_IF);
+    a.op(OP_UNREACHABLE);
+    a.end();
+    a.get(address);
+    a.get(count);
+    a.op(OP_I64_ADD);
+    a.set(address);
+    a.get(remaining);
+    a.get(count);
+    a.op(OP_I64_SUB);
+    a.set(remaining);
+    a.br(0);
+    a.end();
+    a.end();
+    a.get(handle_id);
+    a.op(OP_I32_WRAP_I64);
+    a.call(host.i_drop_out_stream);
+    a.k(0);
+    a.end();
+    a.code
 }
 
 // The WIT world lines for the imported interfaces.

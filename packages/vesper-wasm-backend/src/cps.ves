@@ -1,0 +1,302 @@
+// Portable resumption lowering (src/wasm_backend/{analysis,lower}.rs).
+//
+// Split a clause after each direct call of its continuation. The suffix
+// retains the original terminator and receives its inputs from the saved
+// Wasm locals, so its block parameters are empty.
+
+use @vesper/place-ir::{BlockRow, Op, Tag, Term};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
+use self::ir::{Ir};
+use self::enc::{Code, code_new};
+use self::plan::{Plan, contains64};
+use self::lower::{L};
+use self::err::{WErr, werr};
+
+const EMPTY_BLOCK_HEADER_WORDS: u64 = 4;
+const JUMP_OPERAND_WORDS: u64 = 2;
+
+pub copy struct CpsPoint {
+    function: u64,
+    value: u64,
+    suffix: u64,
+}
+
+const M_CPS: u8 = 3;
+const K_INVALID: u8 = 3;
+const CPS_SUFFIX_MISSING: u64 = 260;
+
+pub fn prepare_cps(inout ir: Ir, in plan: Plan) -> ChunkSeq[CpsPoint] {
+    let mut points = ChunkSeq::new[CpsPoint]();
+    let mut split = ChunkSeq::new[u64]();
+    for i in 0..plan.handlers.len() {
+        let handler = plan.handler(i);
+        if !handler.cps {
+            continue;
+        }
+        for j in 0..handler.clause_count {
+            let clause = plan.clause(add(handler.clause_start, j));
+            if clause.mode != M_CPS {
+                continue;
+            }
+            let function = wrapping_sub(ir.find(clause.base), 1);
+            if !contains64(in split, function) {
+                split_clause(inout ir, function, clause.resume, inout points);
+                split.push(function);
+            }
+        }
+    }
+    points
+}
+
+impl L {
+    pub fn cps_suffix(in self, function: u64, value: u64) -> u64 eff [Fail[WErr]] {
+        for i in 0..self.cps_points.len() {
+            match self.cps_points.try_get(i) {
+                Option::Some(point) => {
+                    if point.function == function && point.value == value {
+                        return point.suffix;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        Fail::raise(werr(K_INVALID, 0, CPS_SUFFIX_MISSING));
+        0
+    }
+}
+
+fn split_clause(inout ir: Ir, function: u64, continuation: u32, inout points: ChunkSeq[CpsPoint]) {
+    let mut f = ir.program.function(function);
+    let mut reads = ChunkSeq::new[u64]();
+    let mut blocks = ChunkSeq::new[BlockRow]();
+    for bi in 0..f.bc {
+        let block = ir.program.block(add(f.b0, bi));
+        blocks.push(block);
+        for ii in 0..block.ic {
+            let instr = ir.program.inst(add(block.i0, ii));
+            if instr.op == Op::Read && n32(ir.word(instr.a)) == continuation {
+                reads.push(w(instr.dest));
+            }
+        }
+    }
+    let empty_header = ir.program.ops.len();
+    for _ in 0..EMPTY_BLOCK_HEADER_WORDS {
+        ir.program.ops.push(0);
+        ir.program.tags.push(Tag::Raw);
+    }
+    let mut bi: u64 = 0;
+    loop {
+        let block = match blocks.try_get(bi) {
+            Option::Some(row) => row,
+            Option::None => {
+                break;
+            },
+        };
+        for ii in 0..block.ic {
+            let instr = ir.program.inst(add(block.i0, ii));
+            if instr.op != Op::Indirect || !contains64(in reads, ir.word(instr.a)) {
+                continue;
+            }
+            let suffix = blocks.len();
+            let first_count = inc(ii);
+            let jump = ir.program.ops.len();
+            ir.program.ops.push(suffix);
+            ir.program.tags.push(Tag::Block);
+            ir.program.ops.push(0);
+            ir.program.tags.push(Tag::Raw);
+            let mut first = block;
+            first.ic = first_count;
+            first.term = Term::Jump;
+            first.ta = jump;
+            first.tn = JUMP_OPERAND_WORDS;
+            let mut rest = block;
+            rest.ha = empty_header;
+            rest.hn = EMPTY_BLOCK_HEADER_WORDS;
+            rest.i0 = add(block.i0, first_count);
+            rest.ic = wrapping_sub(block.ic, first_count);
+            let replaced = blocks.try_set(bi, first);
+            blocks.push(rest);
+            points.push(CpsPoint { function: function, value: w(instr.dest), suffix: suffix });
+            break;
+        }
+        bi = inc(bi);
+    }
+    f.b0 = ir.program.blocks.len();
+    f.bc = blocks.len();
+    for bi in 0..blocks.len() {
+        match blocks.try_get(bi) {
+            Option::Some(block) => ir.program.blocks.push(block),
+            Option::None => {},
+        }
+    }
+    let replaced = ir.program.fns.try_set(function, f);
+}
+
+const SLOT_BYTES: u64 = 8;
+const S_POINT: u64 = 8;
+const S_OP: u64 = 16;
+const S_LOCALS: u64 = 24;
+const OP_UNREACHABLE: u8 = 0;
+const OP_IF: u8 = 4;
+const OP_END: u8 = 11;
+const OP_RETURN: u8 = 15;
+const OP_I32_EQZ: u8 = 69;
+const OP_I64_EQZ: u8 = 80;
+const OP_I64_EQ: u8 = 81;
+const OP_I32_WRAP_I64: u8 = 167;
+
+copy struct CpsSave {
+    at: u64,
+    record: u32,
+    dest: u32,
+    position: u64,
+}
+
+pub struct CpsEmit {
+    record: u32,
+    value: u32,
+    once: u32,
+    active: bool,
+    op: u64,
+    prologue_at: u64,
+    position: ChunkSeq[u64],
+    saves: ChunkSeq[CpsSave],
+}
+
+pub fn cps_emit_new() -> CpsEmit {
+    CpsEmit {
+        record: 0,
+        value: 0,
+        once: 0,
+        active: false,
+        op: 0,
+        prologue_at: 0,
+        position: ChunkSeq::new[u64](),
+        saves: ChunkSeq::new[CpsSave]()
+    }
+}
+
+impl CpsEmit {
+    pub fn emit_suspend(
+        inout self,
+        inout code: Code,
+        resume_value: u32,
+        record: u32,
+        dest: u32,
+        suffix: u64
+    ) {
+        code.get(self.once);
+        code.op(OP_I32_WRAP_I64);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        self.saves.push(CpsSave {
+            at: code.bytes.len(),
+            record: record,
+            dest: dest,
+            position: u64_at(in self.position, suffix)
+        });
+        code.get(resume_value);
+        code.op(OP_RETURN);
+    }
+
+    pub fn finish(
+        in self,
+        inout code: Code,
+        first_hidden: u32,
+        nparams: u32,
+        local_count: u64,
+        alloc: u32,
+        cps_global: u32
+    ) {
+        let param_count = w(first_hidden);
+        let saved_count = add(param_count, local_count);
+        let mut out = code_new();
+        copy_bytes(inout out, in code, 0, self.prologue_at);
+        out.get(self.record);
+        out.op(OP_I64_EQZ);
+        out.op(OP_I32_EQZ);
+        out.open(OP_IF);
+        for i in 0..saved_count {
+            out.get(self.record);
+            out.op(OP_I32_WRAP_I64);
+            out.load(saved_offset(i));
+            out.set(saved_local(i, param_count, nparams));
+        }
+        out.i64_const(1);
+        out.set(self.once);
+        for i in 0..self.saves.len() {
+            match self.saves.try_get(i) {
+                Option::Some(save) => {
+                    out.get(self.record);
+                    out.op(OP_I32_WRAP_I64);
+                    out.load(S_POINT);
+                    out.u64_const(i);
+                    out.op(OP_I64_EQ);
+                    out.open(OP_IF);
+                    out.get(self.value);
+                    out.set(save.dest);
+                    out.br(wrapping_u32(inc(save.position)));
+                    out.op(OP_END);
+                },
+                Option::None => {},
+            }
+        }
+        out.op(OP_UNREACHABLE);
+        out.op(OP_END);
+
+        let mut next = self.prologue_at;
+        for i in 0..self.saves.len() {
+            match self.saves.try_get(i) {
+                Option::Some(save) => {
+                    copy_bytes(inout out, in code, next, save.at);
+                    next = save.at;
+                    out.u64_const(saved_offset(saved_count));
+                    out.call(alloc);
+                    out.set(save.record);
+                    out.get(save.record);
+                    out.op(OP_I32_WRAP_I64);
+                    out.u64_const(i);
+                    out.store(S_POINT);
+                    out.get(save.record);
+                    out.op(OP_I32_WRAP_I64);
+                    out.u64_const(self.op);
+                    out.store(S_OP);
+                    for j in 0..saved_count {
+                        out.get(save.record);
+                        out.op(OP_I32_WRAP_I64);
+                        out.get(saved_local(j, param_count, nparams));
+                        out.store(saved_offset(j));
+                    }
+                    out.get(save.record);
+                    out.global_set(cps_global);
+                },
+                Option::None => {},
+            }
+        }
+        copy_bytes(inout out, in code, next, code.bytes.len());
+        out.count = add(out.count, code.count);
+        code = out;
+    }
+}
+
+fn saved_local(i: u64, param_count: u64, nparams: u32) -> u32 {
+    if i < param_count {
+        wrapping_u32(i)
+    } else {
+        wrapping_add(nparams, wrapping_u32(wrapping_sub(i, param_count)))
+    }
+}
+
+fn saved_offset(i: u64) -> u64 {
+    add(S_LOCALS, wrapping_mul(SLOT_BYTES, i))
+}
+
+fn copy_bytes(inout dst: Code, in src: Code, from: u64, to: u64) {
+    for i in from..to {
+        match src.bytes.try_get(i) {
+            Option::Some(byte_val) => dst.bytes.push(byte_val),
+            Option::None => {},
+        }
+    }
+}

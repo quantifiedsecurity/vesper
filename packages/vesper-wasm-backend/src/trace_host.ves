@@ -1,0 +1,314 @@
+// The Beacon host's canonical ABI and dispatcher (src/wasm_backend/lower.rs).
+use @vesper/check-data::util::{add};
+use self::enc::{
+    Code, ValTy, OP_IF, OP_ELSE, OP_END, OP_I32_OR, OP_I32_WRAP_I64, OP_I64_ADD, OP_I64_EQ,
+    OP_I64_EQZ, OP_I64_LOAD8_U, OP_I64_LOAD32_U, OP_UNREACHABLE, code_new, vt
+};
+use self::err::{WErr};
+use self::module::{Builder};
+
+pub const TRACE_INTERFACE: Str = "vesper:beacon/trace@0.1.0";
+const VT_I32: u8 = 127;
+const VT_I64: u8 = 126;
+const NONE32: u32 = 4294967295;
+
+// SpanContext stores three u64s followed by flags (u8 in the canonical
+// ABI, a word in Vesper). ActiveSpan stores a pointer to that record in
+// Vesper and embeds it inline in the canonical ABI.
+const SPAN_BYTES: i64 = 32;
+const CABI_ACTIVE_BYTES: i64 = 56;
+const TRACE_ID_LO: u64 = 8;
+const SPAN_ID: u64 = 16;
+const FLAGS: u64 = 24;
+const PARENT_SPAN: u64 = 8;
+const START_TIME: u64 = 16;
+const SCHEMA: u64 = 24;
+const CABI_PARENT_SPAN: u64 = 32;
+const CABI_START_TIME: u64 = 40;
+const CABI_SCHEMA: u64 = 48;
+const STR_HEADER_BYTES: i64 = 8;
+const ENUM_PAYLOAD: u64 = 8;
+const ALIGN_U32: u64 = 2;
+const OP_INDEX: u32 = 1;
+const ARG0: u32 = 2;
+const ARG1: u32 = 3;
+const ARG2: u32 = 4;
+const START_SPAN: i64 = 1;
+const START_CHILD: i64 = 2;
+const EMIT_OK: i64 = 3;
+const EMIT_ERR: i64 = 4;
+const EMIT_ATTR: i64 = 5;
+const ATTR_COUNT: i64 = 1;
+const ATTR_BYTES: i64 = 2;
+const OP_COUNT: u64 = 6;
+
+pub copy struct TraceImports {
+    current_ctx: u32,
+    start_span: u32,
+    start_child: u32,
+    emit_ok: u32,
+    emit_err: u32,
+    emit_attr: u32
+}
+
+pub fn no_trace() -> TraceImports {
+    TraceImports {
+        current_ctx: NONE32,
+        start_span: NONE32,
+        start_child: NONE32,
+        emit_ok: NONE32,
+        emit_err: NONE32,
+        emit_attr: NONE32
+    }
+}
+
+fn import_func(
+    inout builder: Builder,
+    in name: Str,
+    in params: ChunkSeq[ValTy]
+) -> u32 eff [Fail[WErr]] {
+    let results = ChunkSeq::new[ValTy]();
+    builder.import(in TRACE_INTERFACE.as_bytes(), in name.as_bytes(), in params, in results)
+}
+
+fn context_types() -> ChunkSeq[ValTy] {
+    let mut params = ChunkSeq::new[ValTy]();
+    params.push(vt(VT_I64));
+    // trace-id-hi
+    params.push(vt(VT_I64));
+    // trace-id-lo
+    params.push(vt(VT_I64));
+    // span-id
+    params.push(vt(VT_I32));
+    // flags
+    params
+}
+
+fn active_span_types() -> ChunkSeq[ValTy] {
+    let mut params = context_types();
+    params.push(vt(VT_I64));
+    // parent-span-id
+    params.push(vt(VT_I64));
+    // start-mono-ns
+    params.push(vt(VT_I32));
+    // schema-id
+    params
+}
+
+pub fn trace_imports(inout builder: Builder) -> TraceImports eff [Fail[WErr]] {
+    let mut current = ChunkSeq::new[ValTy]();
+    current.push(vt(VT_I32));
+    // result pointer
+    let current_ctx = import_func(inout builder, in "current-ctx", in current);
+    let mut start = ChunkSeq::new[ValTy]();
+    start.push(vt(VT_I32));
+    // schema-id
+    start.push(vt(VT_I32));
+    // name pointer
+    start.push(vt(VT_I32));
+    // name length
+    start.push(vt(VT_I32));
+    // result pointer
+    let start_span = import_func(inout builder, in "start-span", in start);
+    let mut child = context_types();
+    child.extend(in start.as_slice());
+    let start_child = import_func(inout builder, in "start-child", in child);
+
+    let mut ok = active_span_types();
+    ok.push(vt(VT_I64));
+    // attr-u64
+    let emit_ok = import_func(inout builder, in "emit-ok", in ok);
+    let mut err = active_span_types();
+    err.push(vt(VT_I32));
+    // error code
+    err.push(vt(VT_I32));
+    // message pointer
+    err.push(vt(VT_I32));
+    // message length
+    let emit_err = import_func(inout builder, in "emit-err", in err);
+    let mut attr = active_span_types();
+    attr.push(vt(VT_I32));
+    // attribute tag
+    attr.push(vt(VT_I64));
+    // attribute payload
+    let emit_attr = import_func(inout builder, in "emit-attr", in attr);
+    TraceImports { current_ctx, start_span, start_child, emit_ok, emit_err, emit_attr }
+}
+
+fn addr(inout code: Code, local: u32) {
+    code.get(local);
+    code.op(OP_I32_WRAP_I64);
+}
+
+fn word(inout code: Code, local: u32, offset: u64) {
+    addr(inout code, local);
+    code.load(offset);
+}
+
+fn str_params(inout code: Code, local: u32) {
+    code.get(local);
+    code.i64_const(STR_HEADER_BYTES);
+    code.op(OP_I64_ADD);
+    code.op(OP_I32_WRAP_I64);
+    word(inout code, local, 0);
+    code.op(OP_I32_WRAP_I64);
+}
+
+fn ctx_params(inout code: Code, local: u32) {
+    word(inout code, local, 0);
+    word(inout code, local, TRACE_ID_LO);
+    word(inout code, local, SPAN_ID);
+    word(inout code, local, FLAGS);
+    code.op(OP_I32_WRAP_I64);
+}
+
+fn span_params(inout code: Code, span: u32, context: u32) {
+    word(inout code, span, 0);
+    code.set(context);
+    ctx_params(inout code, context);
+    word(inout code, span, PARENT_SPAN);
+    word(inout code, span, START_TIME);
+    word(inout code, span, SCHEMA);
+    code.op(OP_I32_WRAP_I64);
+}
+
+fn alloc_record(inout code: Code, alloc: u32, size: i64) {
+    code.i64_const(size);
+    code.call(alloc);
+}
+
+fn read_context(inout code: Code, alloc: u32, src: u32, dest: u32) {
+    alloc_record(inout code, alloc, SPAN_BYTES);
+    code.tee(dest);
+    code.op(OP_I32_WRAP_I64);
+    word(inout code, src, 0);
+    code.store(0);
+    addr(inout code, dest);
+    word(inout code, src, TRACE_ID_LO);
+    code.store(TRACE_ID_LO);
+    addr(inout code, dest);
+    word(inout code, src, SPAN_ID);
+    code.store(SPAN_ID);
+    addr(inout code, dest);
+    addr(inout code, src);
+    code.mem(OP_I64_LOAD8_U, 0, FLAGS);
+    code.store(FLAGS);
+}
+
+fn read_span(inout code: Code, alloc: u32, src: u32, context: u32, dest: u32) {
+    read_context(inout code, alloc, src, context);
+    alloc_record(inout code, alloc, SPAN_BYTES);
+    code.tee(dest);
+    code.op(OP_I32_WRAP_I64);
+    code.get(context);
+    code.store(0);
+    addr(inout code, dest);
+    word(inout code, src, CABI_PARENT_SPAN);
+    code.store(PARENT_SPAN);
+    addr(inout code, dest);
+    word(inout code, src, CABI_START_TIME);
+    code.store(START_TIME);
+    addr(inout code, dest);
+    addr(inout code, src);
+    code.mem(OP_I64_LOAD32_U, ALIGN_U32, CABI_SCHEMA);
+    code.store(SCHEMA);
+}
+
+fn next_op(inout code: Code, index: i64) {
+    code.op(OP_ELSE);
+    code.get(OP_INDEX);
+    code.i64_const(index);
+    code.op(OP_I64_EQ);
+    code.open(OP_IF);
+}
+
+fn unit_result(inout code: Code, result: u32) {
+    code.i64_const(0);
+    code.set(result);
+}
+
+pub fn trace_dispatch(imports: TraceImports, first: u64, alloc: u32) -> Code {
+    let result = wrapping_u32(add(first, 1));
+    let context = wrapping_u32(add(first, 2));
+    let tag = wrapping_u32(add(first, 3));
+    let payload = wrapping_u32(add(first, 4));
+    let ret = payload;
+
+    let mut code = code_new();
+    // current_ctx
+    code.get(OP_INDEX);
+    code.op(OP_I64_EQZ);
+    code.open(OP_IF);
+    alloc_record(inout code, alloc, SPAN_BYTES);
+    code.tee(ret);
+    code.op(OP_I32_WRAP_I64);
+    code.call(imports.current_ctx);
+    read_context(inout code, alloc, ret, result);
+
+    // start_span
+    next_op(inout code, START_SPAN);
+    alloc_record(inout code, alloc, CABI_ACTIVE_BYTES);
+    code.set(ret);
+    addr(inout code, ARG0);
+    str_params(inout code, ARG1);
+    addr(inout code, ret);
+    code.call(imports.start_span);
+    read_span(inout code, alloc, ret, context, result);
+
+    // start_child
+    next_op(inout code, START_CHILD);
+    alloc_record(inout code, alloc, CABI_ACTIVE_BYTES);
+    code.set(ret);
+    ctx_params(inout code, ARG0);
+    addr(inout code, ARG1);
+    str_params(inout code, ARG2);
+    addr(inout code, ret);
+    code.call(imports.start_child);
+    read_span(inout code, alloc, ret, context, result);
+
+    // emit_ok
+    next_op(inout code, EMIT_OK);
+    span_params(inout code, ARG0, context);
+    code.get(ARG1);
+    code.call(imports.emit_ok);
+    unit_result(inout code, result);
+
+    // emit_err
+    next_op(inout code, EMIT_ERR);
+    span_params(inout code, ARG0, context);
+    addr(inout code, ARG1);
+    str_params(inout code, ARG2);
+    code.call(imports.emit_err);
+    unit_result(inout code, result);
+
+    // emit_attr. Count and Bytes have a u64 payload.
+    next_op(inout code, EMIT_ATTR);
+    word(inout code, ARG1, 0);
+    code.tee(tag);
+    code.i64_const(ATTR_COUNT);
+    code.op(OP_I64_EQ);
+    code.get(tag);
+    code.i64_const(ATTR_BYTES);
+    code.op(OP_I64_EQ);
+    code.op(OP_I32_OR);
+    code.open(OP_IF);
+    word(inout code, ARG1, ENUM_PAYLOAD);
+    code.set(payload);
+    code.op(OP_ELSE);
+    unit_result(inout code, payload);
+    code.op(OP_END);
+    span_params(inout code, ARG0, context);
+    addr(inout code, tag);
+    code.get(payload);
+    code.call(imports.emit_attr);
+    unit_result(inout code, result);
+
+    code.op(OP_ELSE);
+    code.op(OP_UNREACHABLE);
+    for _ in 0..OP_COUNT {
+        code.op(OP_END);
+    }
+    code.get(result);
+    code.op(OP_END);
+    code
+}
