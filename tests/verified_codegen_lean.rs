@@ -259,7 +259,18 @@ fn encoding_models_reserve_exactly_the_rust_abort_labels() {
 #[test]
 fn rust_x64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::x64_encoding_listing();
-    assert_eq!(listing.lines().count(), 69);
+    assert_eq!(listing.lines().count(), 74);
+    // Zero and the last signed-byte frame word use disp8. The next word
+    // needs disp32 because the byte 0x80 would sign-extend to a negative offset.
+    for encoded in [
+        "ld r0 s0: 48 8b 44 24 00\n",
+        "st o15 r1: 48 89 4c 24 78\n",
+        "ld r2 s16: 48 8b 94 24 80 00 00 00\n",
+        "ld r2 i13: 48 8b 55 78\n",
+        "st i14 r0: 48 89 85 80 00 00 00\n",
+    ] {
+        assert!(listing.contains(encoded), "missing {encoded}");
+    }
     // add rax, rcx; jb ovf (the abort exits sit at offset 0)
     assert!(listing.contains("addchk u: 48 01 c8 0f 82 f7 ff ff ff\n"));
     // The first function label is not an abort exit.

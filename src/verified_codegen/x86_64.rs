@@ -58,10 +58,13 @@ const INT3: u8 = 0xcc;
 
 /// The ModRM `reg` field's position.
 const MODRM_REG_SHIFT: u8 = 3;
-/// ModRM `mod = 10, rm = 100`: `[SIB + disp32]`.
-const MODRM_SIB_DISP32: u8 = 0x84;
-/// ModRM `mod = 10, rm = 101`: `[rbp + disp32]`.
-const MODRM_RBP_DISP32: u8 = 0x85;
+/// `mod = 01` and `mod = 10` select signed byte and 32-bit displacements.
+const MODRM_DISP8: u8 = 0x40;
+const MODRM_DISP32: u8 = 0x80;
+/// `r/m = 100` selects a SIB byte. `r/m = 101` selects `rbp` with a displacement.
+const MODRM_SIB: u8 = 4;
+const MODRM_RBP: u8 = 5;
+const MODRM_SIB_DISP32: u8 = MODRM_DISP32 | MODRM_SIB;
 /// ModRM `mod = 11, reg = 000, rm = 000`: `al`/`rax` direct.
 const MODRM_DIRECT_RAX: u8 = 0xc0;
 /// SIB: base `rsp`, no index.
@@ -173,16 +176,25 @@ const SYS_EXIT: u8 = 60;
 const STDOUT: u8 = 1;
 
 fn mem(a: &mut Asm, opcode: u8, r: Reg, loc: Loc) {
-    let r = reg(r) << MODRM_REG_SHIFT;
-    match loc {
-        Loc::Slot(n) | Loc::Out(n) => {
-            a.bytes(&[REX_W, opcode, MODRM_SIB_DISP32 | r, SIB_RSP]);
-            a.bytes(&(n * WORD_BYTES).to_le_bytes());
-        }
-        Loc::In(n) => {
-            a.bytes(&[REX_W, opcode, MODRM_RBP_DISP32 | r]);
-            a.bytes(&(INCOMING_OFFSET + n * WORD_BYTES).to_le_bytes());
-        }
+    let (base, offset) = match loc {
+        Loc::Slot(n) | Loc::Out(n) => (MODRM_SIB, n * WORD_BYTES),
+        Loc::In(n) => (MODRM_RBP, INCOMING_OFFSET + n * WORD_BYTES),
+    };
+    let disp8 = i8::try_from(offset).ok();
+    let mode = if disp8.is_some() {
+        MODRM_DISP8
+    } else {
+        MODRM_DISP32
+    };
+    let modrm = mode | (reg(r) << MODRM_REG_SHIFT) | base;
+    a.bytes(&[REX_W, opcode, modrm]);
+    if base == MODRM_SIB {
+        a.bytes(&[SIB_RSP]);
+    }
+    if let Some(disp) = disp8 {
+        a.bytes(&[disp as u8]);
+    } else {
+        a.bytes(&offset.to_le_bytes());
     }
 }
 
@@ -422,6 +434,15 @@ pub fn encoding_listing() -> String {
     }
     let mut out = String::new();
     for m in super::asm::encoding_samples() {
+        line(&mut out, &m, false, 0, "");
+    }
+    for m in [
+        M::Ld(Reg::R0, Loc::Slot(0)),
+        M::St(Loc::Out(15), Reg::R1),
+        M::Ld(Reg::R2, Loc::Slot(16)),
+        M::Ld(Reg::R2, Loc::In(13)),
+        M::St(Loc::In(14), Reg::R0),
+    ] {
         line(&mut out, &m, false, 0, "");
     }
     for words in [4, 1000, 2048] {
