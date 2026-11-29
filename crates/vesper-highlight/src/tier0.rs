@@ -562,13 +562,21 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
     spans
 }
 
-/// `loop`, `for`, `break`, `continue` and `let mut` are contextual words (they stay valid
+/// `loop`, `while`, `for`, `break`, `continue` and `let mut` are contextual words (they stay valid
 /// names elsewhere), classified as keywords where the parser reads them so.
 fn is_loop_keyword(word: &str, before: Option<K>, after: Option<K>) -> bool {
     let statement_start =
         before.is_none_or(|b| matches!(b, K::LBrace | K::RBrace | K::Semi | K::FatArrow | K::Eq));
     match word {
         "loop" => after == Some(K::LBrace),
+        "while" => {
+            (statement_start
+                || matches!(before, Some(K::LParen | K::LBracket | K::Comma | K::Return)))
+                && !matches!(
+                    after,
+                    None | Some(K::Eq | K::Colon | K::Comma | K::Semi | K::RBrace)
+                )
+        }
         "for" => statement_start && matches!(after, Some(K::Lower | K::LParen)),
         "break" => {
             statement_start

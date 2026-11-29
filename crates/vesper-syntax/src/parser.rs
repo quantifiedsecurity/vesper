@@ -2455,6 +2455,7 @@ impl<'a> Parser<'a> {
     fn statement_anchor(&self) -> bool {
         matches!(self.kind(), K::Let | K::Match | K::Return | K::If)
             || (self.at(K::Handle) && self.handle_starts())
+            || self.at_word(0, "while")
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
@@ -2639,6 +2640,7 @@ impl<'a> Parser<'a> {
             K::Match => self.match_expr(),
             K::If => self.if_expr(),
             K::Lower if self.at_word(0, "loop") && self.nth(1) == K::LBrace => self.loop_expr(),
+            K::Lower if self.at_word(0, "while") => self.while_expr(),
             K::Lower if self.at_word(0, "for") && self.for_header() => self.for_expr(),
             K::Lower if self.at_word(0, "break") && !self.bound_values.contains("break") => {
                 self.jump_expr(false)
@@ -2660,6 +2662,31 @@ impl<'a> Parser<'a> {
         Expr {
             kind: ExprKind::Loop(body),
             span: start..self.end(),
+        }
+    }
+
+    fn while_expr(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        let keyword = start..self.end();
+        let condition = Box::new(self.restricted());
+        let then = Box::new(self.block());
+        let end = self.end();
+        let span = condition.span.start..end;
+        let guard = Expr {
+            kind: ExprKind::If {
+                condition,
+                then,
+                otherwise: Some(Box::new(Expr {
+                    kind: ExprKind::Break(None),
+                    span: keyword,
+                })),
+            },
+            span,
+        };
+        Expr {
+            kind: ExprKind::Loop(Box::new(guard)),
+            span: start..end,
         }
     }
     /// Whether `for` starts a `ForExpr` (`for Pat in`), not a value named `for`.
