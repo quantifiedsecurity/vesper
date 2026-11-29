@@ -8,6 +8,7 @@ use crate::{
     ir::{self, Op, Terminator, ValueId},
 };
 use egglog::Read;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 const RULES: &str = r#"(sort V)
@@ -58,6 +59,7 @@ pub fn optimize(world: &World, program: &mut ir::Program) -> Result<usize, Strin
 /// after applying these replacements when it saturates synthetic fragments.
 pub(crate) fn saturate(program: &mut ir::Program) -> Result<usize, String> {
     let mut eliminated = 0;
+    let template = OnceCell::new();
     for f in program.functions.values_mut() {
         let mut aliases = BTreeMap::new();
         for block in &mut f.blocks {
@@ -89,7 +91,7 @@ pub(crate) fn saturate(program: &mut ir::Program) -> Result<usize, String> {
                     places.entry(p).or_insert(next);
                 }
             }
-            let mut code = RULES.to_owned();
+            let mut code = String::new();
             let mut graph = ir::PlaceGraph::default();
             for p in places.keys() {
                 graph.insert(p);
@@ -179,7 +181,19 @@ pub(crate) fn saturate(program: &mut ir::Program) -> Result<usize, String> {
             // These rules only reduce read/write depth; bounded rounds also
             // cap compile work for very large source blocks.
             code.push_str("(run 12)\n");
-            let mut egraph = egglog::EGraph::default();
+            // Each block starts with the same declarations and rules. Clone
+            // the initialized graph so its facts never escape the block.
+            let mut egraph = template
+                .get_or_init(|| {
+                    let mut graph = egglog::EGraph::default();
+                    graph
+                        .parse_and_run_program(None, RULES)
+                        .map(|_| graph)
+                        .map_err(|e| format!("effect equality saturation: {e}"))
+                })
+                .as_ref()
+                .map_err(Clone::clone)?
+                .clone();
             egraph
                 .parse_and_run_program(None, &code)
                 .map_err(|e| format!("effect equality saturation: {e}"))?;
