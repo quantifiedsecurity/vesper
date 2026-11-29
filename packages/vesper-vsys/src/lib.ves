@@ -2,7 +2,8 @@
 // (`crates/vesper-ffi/src/sys`).
 use self::lexer::{
     Lexed, Tok, VsysError, err_duplicate, err_limit, err_syntax, err_type, err_unsupported,
-    fail_vsys, lex, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text, tok_word
+    fail_vsys, is_c_identifier, lex, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text,
+    tok_word
 };
 use self::wire::{
     WireField, WireStructDef, compile_all, endian_be, endian_le, endian_native, wt_bytes, wt_int,
@@ -496,18 +497,24 @@ fn parse_wire_field_type(
     let is_byte_array = eq_bytes(in parser.arena[type_start..type_end], in "ByteArray".as_bytes());
     let is_zero_pad = eq_bytes(in parser.arena[type_start..type_end], in "ZeroPad".as_bytes());
     if is_byte_array || is_zero_pad {
-        let is_pad = is_zero_pad;
         expect_punct(inout parser, 91);
-        let count = take_num(inout parser);
+        let (count, length_name_start, length_name_end) = if cur(in parser).kind == tok_word() {
+            let (start, end) = take_word(inout parser);
+            (0, start, end)
+        } else {
+            (take_num(inout parser), 0, 0)
+        };
         expect_punct(inout parser, 93);
         return WireField {
             name_start: name_start,
             name_end: name_end,
-            kind: if is_pad { wt_pad() } else { wt_bytes() },
+            kind: if is_zero_pad { wt_pad() } else { wt_bytes() },
             signed: false,
             bits: 0,
             endian: 0,
             count: count,
+            length_name_start: length_name_start,
+            length_name_end: length_name_end,
             struct_name_start: 0,
             struct_name_end: 0,
             span_start: span_start,
@@ -543,6 +550,8 @@ fn parse_wire_field_type(
             bits: bits,
             endian: endian,
             count: 0,
+            length_name_start: 0,
+            length_name_end: 0,
             struct_name_start: 0,
             struct_name_end: 0,
             span_start: span_start,
@@ -557,6 +566,8 @@ fn parse_wire_field_type(
         bits: 0,
         endian: 0,
         count: 0,
+        length_name_start: 0,
+        length_name_end: 0,
         struct_name_start: type_start,
         struct_name_end: type_end,
         span_start: span_start,
@@ -700,7 +711,7 @@ fn sort_vars(inout vars: ChunkSeq[EnumVar], start: u64, n: u64, in arena: Slice[
     }
 }
 
-fn sort_consts(inout consts: ChunkSeq[ConstDef], in arena: Slice[u8]) {
+fn sort_consts(inout consts: ChunkSeq[ConstDef], in arena: Slice[u8]) eff [Fail[VsysError]] {
     let n = consts.len();
     for i in 1..n {
         let mut j = i;
@@ -716,16 +727,83 @@ fn sort_consts(inout consts: ChunkSeq[ConstDef], in arena: Slice[u8]) {
                 Option::Some(v) => v,
                 Option::None => break,
             };
-            if !lt_bytes(
-                in arena[right.name_start..right.name_end],
-                in arena[left.name_start..left.name_end]
-            ) {
+            let left_name = arena[left.name_start..left.name_end];
+            let right_name = arena[right.name_start..right.name_end];
+            if eq_bytes(in left_name, in right_name) {
+                return fail_vsys(err_duplicate(), 0, 0, CODE_DUPLICATE_CONST);
+            }
+            if !lt_bytes(in right_name, in left_name) {
                 break;
             }
             consts.try_set(wrapping_sub(j, 1), right);
             consts.try_set(j, left);
             j = wrapping_sub(j, 1);
         }
+    }
+}
+
+fn find_const(
+    in consts: Slice[ConstDef],
+    in arena: Slice[u8],
+    in name: Slice[u8]
+) -> Option[ConstDef] {
+    let mut low: u64 = 0;
+    let mut high = consts.len();
+    loop {
+        if low >= high {
+            break;
+        }
+        let mid = wrapping_add(low, wrapping_sub(high, low) / 2);
+        let constant = match consts.try_get(mid) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let constant_name = arena[constant.name_start..constant.name_end];
+        if lt_bytes(in constant_name, in name) {
+            low = wrapping_add(mid, 1);
+        } else if lt_bytes(in name, in constant_name) {
+            high = mid;
+        } else {
+            return Option::Some(constant);
+        }
+    }
+    Option::None
+}
+
+fn resolve_wire_lengths(
+    inout fields: ChunkSeq[WireField],
+    in consts: Slice[ConstDef],
+    in arena: Slice[u8]
+) eff [Fail[VsysError]] {
+    for i in 0..fields.len() {
+        let mut field = match fields.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        if field.length_name_start == field.length_name_end {
+            continue;
+        }
+        let name = arena[field.length_name_start..field.length_name_end];
+        let constant = match find_const(in consts, in arena, in name) {
+            Option::Some(value) => value,
+            Option::None =>
+                return fail_vsys(
+                    err_type(),
+                    field.span_start,
+                    field.span_end,
+                    CODE_UNKNOWN_WIRE_LENGTH
+                ),
+        };
+        if constant.negative {
+            return fail_vsys(
+                err_limit(),
+                field.span_start,
+                field.span_end,
+                CODE_NEGATIVE_WIRE_LENGTH
+            );
+        }
+        field.count = constant.magnitude;
+        fields.try_set(i, field);
     }
 }
 
@@ -1099,6 +1177,9 @@ const CODE_EMPTY_WIRE: u32 = 613;
 const CODE_NO_DECLARATIONS: u32 = 614;
 const CODE_CAPTURING_POINTER: u32 = 615;
 const CODE_UNKNOWN_HANDLE: u32 = 616;
+const CODE_UNKNOWN_WIRE_LENGTH: u32 = 617;
+const CODE_NEGATIVE_WIRE_LENGTH: u32 = 618;
+const CODE_DUPLICATE_CONST: u32 = 619;
 const ACCESS_OUT: u8 = 3;
 const COMMA: u8 = 44;
 const RPAREN: u8 = 41;
@@ -1611,17 +1692,23 @@ pub fn parse_library(
         } else if is_word(in parser, in "fn")
             || is_word(in parser, in "callback")
             || peek_is_punct(in parser, 0, 35)
+            || peek_is_punct(in parser, 0, 64)
         {
-            let mut has_link_attr = false;
+            let modern_link_attr = eat_punct(inout parser, 64);
+            let has_link_attr = modern_link_attr || eat_punct(inout parser, 35);
             let mut link_name_start: u64 = 0;
             let mut link_name_end: u64 = 0;
-            if eat_punct(inout parser, 35) {
-                expect_punct(inout parser, 91);
+            if has_link_attr {
+                if !modern_link_attr {
+                    expect_punct(inout parser, 91);
+                }
                 expect_word(inout parser, in "link_name");
-                expect_punct(inout parser, 61);
+                expect_punct(inout parser, if modern_link_attr { 40 } else { 61 });
                 let (text_start, text_end) = take_text(inout parser);
-                expect_punct(inout parser, 93);
-                has_link_attr = true;
+                expect_punct(inout parser, if modern_link_attr { 41 } else { 93 });
+                if !is_c_identifier(in parser.arena[text_start..text_end]) {
+                    return err_at(in parser, err_syntax(), 559);
+                }
                 link_name_start = text_start;
                 link_name_end = text_end;
             }
@@ -1851,12 +1938,6 @@ pub fn parse_library(
                     break;
                 }
             }
-            if cur(in parser).kind != tok_arrow() {
-                return err_at(in parser, err_syntax(), 560);
-            }
-            let _ = bump(inout parser);
-            expect_word(inout parser, in "ForeignVal");
-            expect_punct(inout parser, 91);
             let mut has_len = false;
             let mut len_name_start: u64 = 0;
             let mut len_name_end: u64 = 0;
@@ -1866,52 +1947,61 @@ pub fn parse_library(
                 name_start: 0,
                 name_end: 0,
             };
-            if is_word(in parser, in "Option") && peek_is_punct(in parser, 1, 91) {
-                let _ = bump(inout parser);
-                expect_punct(inout parser, 91);
-                let (result_start, result_end) = take_word(inout parser);
-                if eat_punct(inout parser, 91) {
-                    let (word_start, word_end) = take_word(inout parser);
-                    has_len = true;
-                    len_name_start = word_start;
-                    len_name_end = word_end;
-                    expect_punct(inout parser, 93);
+            let mut errno = false;
+            if is_callback || !peek_is_punct(in parser, 0, 59) {
+                if cur(in parser).kind != tok_arrow() {
+                    return err_at(in parser, err_syntax(), 560);
                 }
-                expect_punct(inout parser, 93);
-                if !has_len
-                    && eq_str(in parser.arena.as_slice(), result_start, result_end, in "CStr")
-                {
-                    if is_callback {
-                        return err_at(in parser, err_unsupported(), 561);
+                let _ = bump(inout parser);
+                expect_word(inout parser, in "ForeignVal");
+                expect_punct(inout parser, 91);
+                if is_word(in parser, in "Option") && peek_is_punct(in parser, 1, 91) {
+                    let _ = bump(inout parser);
+                    expect_punct(inout parser, 91);
+                    let (result_start, result_end) = take_word(inout parser);
+                    if eat_punct(inout parser, 91) {
+                        let (word_start, word_end) = take_word(inout parser);
+                        has_len = true;
+                        len_name_start = word_start;
+                        len_name_end = word_end;
+                        expect_punct(inout parser, 93);
                     }
-                    result.tag = 11;
-                } else if !has_len
-                    && eq_str(in parser.arena.as_slice(), result_start, result_end, in "CWStr")
-                {
-                    if is_callback {
-                        return err_at(in parser, err_unsupported(), 562);
+                    expect_punct(inout parser, 93);
+                    if !has_len
+                        && eq_str(in parser.arena.as_slice(), result_start, result_end, in "CStr")
+                    {
+                        if is_callback {
+                            return err_at(in parser, err_unsupported(), 561);
+                        }
+                        result.tag = 11;
+                    } else if !has_len
+                        && eq_str(in parser.arena.as_slice(), result_start, result_end, in "CWStr")
+                    {
+                        if is_callback {
+                            return err_at(in parser, err_unsupported(), 562);
+                        }
+                        result.tag = 12;
+                    } else {
+                        result.tag = 9;
+                        result.name_start = result_start;
+                        result.name_end = result_end;
                     }
-                    result.tag = 12;
-                } else {
-                    result.tag = 9;
+                } else if is_word(in parser, in "NonNull") && peek_is_punct(in parser, 1, 91) {
+                    let _ = bump(inout parser);
+                    expect_punct(inout parser, 91);
+                    let (result_start, result_end) = take_word(inout parser);
+                    expect_punct(inout parser, 93);
+                    result.tag = 10;
                     result.name_start = result_start;
                     result.name_end = result_end;
+                } else {
+                    result = parse_raw_val_type(inout parser);
                 }
-            } else if is_word(in parser, in "NonNull") && peek_is_punct(in parser, 1, 91) {
-                let _ = bump(inout parser);
-                expect_punct(inout parser, 91);
-                let (result_start, result_end) = take_word(inout parser);
                 expect_punct(inout parser, 93);
-                result.tag = 10;
-                result.name_start = result_start;
-                result.name_end = result_end;
-            } else {
-                result = parse_raw_val_type(inout parser);
-            }
-            expect_punct(inout parser, 93);
-            let errno = is_word(in parser, in "errno");
-            if errno {
-                let _ = bump(inout parser);
+                errno = is_word(in parser, in "errno");
+                if errno {
+                    let _ = bump(inout parser);
+                }
             }
             expect_punct(inout parser, 59);
             if is_callback {
@@ -1955,9 +2045,10 @@ pub fn parse_library(
         return err_at(in parser, err_type(), CODE_NO_DECLARATIONS);
     }
 
-    // Compile wire structs & sort declarations.
-    compile_all(inout wires, in wire_fields.as_slice(), in parser.arena.as_slice());
+    // Resolve byte counts before laying out wire structs.
     sort_consts(inout consts, in parser.arena.as_slice());
+    resolve_wire_lengths(inout wire_fields, in consts.as_slice(), in parser.arena.as_slice());
+    compile_all(inout wires, in wire_fields.as_slice(), in parser.arena.as_slice());
     sort_enums(inout enums, in parser.arena.as_slice());
     sort_externs(inout externs, in parser.arena.as_slice());
     sort_wires(inout wires, in parser.arena.as_slice());
