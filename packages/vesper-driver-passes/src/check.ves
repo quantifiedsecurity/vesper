@@ -1,0 +1,261 @@
+// The semantic check of the compile commands, sequenced in Vesper, and the
+// diagnostics it prints; split out of lib.ves so each file stays inside the
+// self-host checker corpus's token limit (#2919).
+use self::host::{HostSession, dh_step};
+use @vesper/driver::{
+    diagnostics_json, format_manifest_error, format_raw_diagnostics, format_unlocated_error,
+    localize_diagnostics_stream, package_diagnostics_json, remap_diagnostics_stream
+};
+use super::{print, stderr_stream, stdout_stream, text};
+
+// ---- The semantic check ----
+//
+// `check::check` of src/check.rs, sequenced in Vesper (front-end wiring
+// slice 2, #1900): the driver's semantic check runs here instead of one
+// Rust `Check` pass. Each part is still the Rust checker's own code, one
+// `hd_step` over the session (the `Check*` steps of
+// crates/vesper-hybrid/src/driver.rs), so the hybrid prints what the
+// default compiler prints; later slices swap each part for its Vesper
+// port (#1179 core typing, #1180 effects, #1185 pact). The checked world
+// stays in the session, where the passes after the check read it.
+
+// The parts (`Step::Check*` in crates/vesper-hybrid/src/driver.rs).
+fn part_untyped() -> u32 {
+    28
+}
+
+fn part_tensor() -> u32 {
+    29
+}
+
+fn part_frontend() -> u32 {
+    30
+}
+
+fn part_uses() -> u32 {
+    31
+}
+
+fn part_finish() -> u32 {
+    32
+}
+
+fn part_report() -> u32 {
+    33
+}
+
+fn failed(r: i64) -> bool {
+    r < 0
+}
+
+fn part(inout s: HostSession, which: u32) -> i64 eff [Ffi[HybridDriver]] {
+    dh_step(inout s, which, in "".as_bytes())
+}
+
+// The semantic check of the session's parse: the number of diagnostics it
+// printed (0 when it printed none), or a pass failure (`hd_step`'s
+// negative codes). The steps of `check::check`:
+// 1. Untyped value-enum members are literals at every use (§2.2): while a
+//    rewrite applies, the rewritten module is checked instead and the
+//    rewrite's diagnostics follow the check's.
+// 2. A module with source tensor types (§28.2) is checked and elaborated
+//    by `tensor_types`, which runs the core checker itself.
+// 3. Otherwise the Beacon prelude is added when the module uses it, Pact
+//    elaborates traits and models and the core checker runs, then the
+//    Beacon rules (§22) and the `use`-outside-a-package diagnostics.
+// 4. The diagnostics are printed unless the library export path reports
+//    them.
+const DIAG_JSON_PACKAGE: u8 = 1;
+const DIAG_TEXT_STREAM: u8 = 2;
+const DIAG_CHUNK_LITERAL: u8 = 0;
+const DIAG_CHUNK_RAW: u8 = 1;
+const DIAG_CHUNK_MANIFEST: u8 = 2;
+const DIAG_CHUNK_UNLOCATED: u8 = 3;
+const DIAG_WORD_BYTES: u64 = 8;
+const DIAG_BYTE_BITS: u64 = 8;
+const DIAG_BYTE_MASK: u64 = 255;
+const DIAG_MAP_SEG_WORDS: u64 = 5;
+pub const CH_LF: u8 = 10;
+
+fn diag_byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn diag_read_u64(in s: Slice[u8], inout at: u64) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..DIAG_WORD_BYTES {
+        let b = widen_u64(diag_byte(in s, wrapping_add(at, i)));
+        v = v | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(i, DIAG_BYTE_BITS)));
+    }
+    at = wrapping_add(at, DIAG_WORD_BYTES);
+    v
+}
+
+// Emit diagnostics encoded in `s`'s text buffer by `ReportSyntax` or
+// `CheckReport` (tag 0 = single-file JSON, tag 1 = package JSON,
+// tag 2 = stderr text chunks).
+pub fn emit_diagnostics(in s: HostSession) eff [Ffi[HybridDriver]] {
+    let raw = text(in s);
+    emit_report(in raw.as_slice());
+}
+
+// Emit a report in the layout of `emit_diagnostics`.
+pub fn emit_report(in slice: Slice[u8]) eff [Ffi[HybridDriver]] {
+    if slice.len() == 0 {
+        return ();
+    }
+    let tag = diag_byte(in slice, 0);
+    if tag == DIAG_TEXT_STREAM {
+        let mut at: u64 = 1;
+        let count = diag_read_u64(in slice, inout at);
+        for _i in 0..count {
+            let kind = diag_byte(in slice, at);
+            at = wrapping_add(at, 1);
+            if kind == DIAG_CHUNK_LITERAL {
+                let n = diag_read_u64(in slice, inout at);
+                let end = wrapping_add(at, n);
+                print(stderr_stream(), in slice[at..end]);
+                at = end;
+            } else if kind == DIAG_CHUNK_RAW {
+                let rn = diag_read_u64(in slice, inout at);
+                let r_end = wrapping_add(at, rn);
+                let r_start = at;
+                at = r_end;
+                let sn = diag_read_u64(in slice, inout at);
+                let s_end = wrapping_add(at, sn);
+                let formatted = format_raw_diagnostics(
+                    in slice[r_start..r_end],
+                    in slice[at..s_end]
+                );
+                print(stderr_stream(), in formatted.as_slice());
+                at = s_end;
+            } else if kind == DIAG_CHUNK_MANIFEST {
+                let fn_len = diag_read_u64(in slice, inout at);
+                let f_start = at;
+                let f_end = wrapping_add(at, fn_len);
+                at = f_end;
+                let cn = diag_read_u64(in slice, inout at);
+                let c_start = at;
+                let c_end = wrapping_add(at, cn);
+                at = c_end;
+                let mn = diag_read_u64(in slice, inout at);
+                let m_start = at;
+                let m_end = wrapping_add(at, mn);
+                at = m_end;
+                let formatted = format_manifest_error(
+                    in slice[f_start..f_end],
+                    in slice[c_start..c_end],
+                    in slice[m_start..m_end]
+                );
+                print(stderr_stream(), in formatted.as_slice());
+            } else if kind == DIAG_CHUNK_UNLOCATED {
+                let cn = diag_read_u64(in slice, inout at);
+                let c_start = at;
+                let c_end = wrapping_add(at, cn);
+                at = c_end;
+                let mn = diag_read_u64(in slice, inout at);
+                let m_start = at;
+                let m_end = wrapping_add(at, mn);
+                at = m_end;
+                let formatted = format_unlocated_error(
+                    in slice[c_start..c_end],
+                    in slice[m_start..m_end]
+                );
+                print(stderr_stream(), in formatted.as_slice());
+            }
+        }
+        return ();
+    }
+    let mut json = if tag == DIAG_JSON_PACKAGE {
+        let mut at: u64 = 1;
+        let m_len = diag_read_u64(in slice, inout at);
+        let m_start = at;
+        let m_end = wrapping_add(at, m_len);
+        at = m_end;
+        let f_len = diag_read_u64(in slice, inout at);
+        let f_start = at;
+        let f_end = wrapping_add(at, f_len);
+        at = f_end;
+        let p_len = diag_read_u64(in slice, inout at);
+        let p_start = at;
+        let p_end = wrapping_add(at, p_len);
+        at = p_end;
+
+        let localized = localize_diagnostics_stream(
+            in slice[f_start..f_end],
+            in slice[p_start..p_end],
+            in slice[at..slice.len()]
+        );
+        let mut m_at: u64 = m_start;
+        let m_count = diag_read_u64(in slice, inout m_at);
+        if m_count == 0 {
+            package_diagnostics_json(in localized.as_slice())
+        } else {
+            let loc_slice = localized.as_slice();
+            let mut l_at: u64 = 0;
+            let l_count = diag_read_u64(in loc_slice, inout l_at);
+            let total = wrapping_add(m_count, l_count);
+            let mut combined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for i in 0..DIAG_WORD_BYTES {
+                let shift = wrapping_u32(wrapping_mul(i, DIAG_BYTE_BITS));
+                combined.push(wrapping_u8(wrapping_shr_u64(total, shift) & DIAG_BYTE_MASK));
+            }
+            combined.extend(in slice[m_at..m_end]);
+            combined.extend(in loc_slice[l_at..loc_slice.len()]);
+            package_diagnostics_json(in combined.as_slice())
+        }
+    } else {
+        let mut at: u64 = 1;
+        let segs = diag_read_u64(in slice, inout at);
+        if segs == 0 {
+            diagnostics_json(in slice[at..slice.len()])
+        } else {
+            let mut map_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let total_words = wrapping_mul(segs, DIAG_MAP_SEG_WORDS);
+            for _i in 0..total_words {
+                map_words.push(diag_read_u64(in slice, inout at));
+            }
+            let remapped = remap_diagnostics_stream(
+                in map_words.as_slice(),
+                in slice[at..slice.len()]
+            );
+            diagnostics_json(in remapped.as_slice())
+        }
+    };
+    json.push(CH_LF);
+    print(stdout_stream(), in json.as_slice());
+}
+
+pub fn check(inout s: HostSession) -> i64 eff [Ffi[HybridDriver]] {
+    loop {
+        let r = part(inout s, part_untyped());
+        if failed(r) {
+            return r;
+        }
+        if r == 0 {
+            break;
+        }
+    }
+    let tensor = part(inout s, part_tensor());
+    if failed(tensor) {
+        return tensor;
+    }
+    if tensor == 0 {
+        let r = part(inout s, part_frontend());
+        if failed(r) {
+            return r;
+        }
+        let r = part(inout s, part_uses());
+        if failed(r) {
+            return r;
+        }
+    }
+    let r = part(inout s, part_finish());
+    if failed(r) {
+        return r;
+    }
+    part(inout s, part_report())
+}

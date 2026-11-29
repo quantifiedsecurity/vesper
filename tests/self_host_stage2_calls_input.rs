@@ -95,15 +95,18 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 98;
+const MIN_SAME_FUNCTIONS: usize = 116;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option and Beacon preludes parsed from their files as Rust parses them,
 /// handler literal joins, `let` pattern spans compared within the body,
-/// ebpf once or-pattern arms kept their callees, tuple arm joins, and hex SWAR masks).
-const MIN_SAME_PORT_FUNCTIONS: usize = 21928;
+/// ebpf once or-pattern arms kept their callees, tuple arm joins, hex SWAR masks,
+/// string constants read as text, literals typed by their context, and
+/// element writes typed as Rust types them, push_char and wide reads, and
+/// loops typed by their break values).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21966;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -131,12 +134,22 @@ fn functions(dump: &str) -> std::collections::BTreeMap<String, Vec<String>> {
             current = Some(name.to_string());
             out.insert(name.to_string(), vec![]);
         } else if let Some(name) = &current {
+            // A word inside a string constant (`": arg #0 must .."`) is
+            // text, not a path or pool id.
+            let mut quoted = false;
             let words: Vec<String> = line
                 .split_whitespace()
-                .map(|w| match (paths.get(w), pool.get(w)) {
-                    (Some(p), _) if w.starts_with('p') => format!("[{p}]"),
-                    (_, Some(e)) if w.starts_with('#') => format!("{{{e}}}"),
-                    _ => w.to_string(),
+                .map(|w| {
+                    let word = match (paths.get(w), pool.get(w)) {
+                        _ if quoted => w.to_string(),
+                        (Some(p), _) if w.starts_with('p') => format!("[{p}]"),
+                        (_, Some(e)) if w.starts_with('#') => format!("{{{e}}}"),
+                        _ => w.to_string(),
+                    };
+                    if unescaped_quotes(w) % 2 == 1 {
+                        quoted = !quoted;
+                    }
+                    word
                 })
                 .collect();
             if let Some(body) = out.get_mut(name) {
@@ -145,6 +158,20 @@ fn functions(dump: &str) -> std::collections::BTreeMap<String, Vec<String>> {
         }
     }
     out
+}
+
+/// The `"` of `word` that open or close a quoted string (not `\"`).
+fn unescaped_quotes(word: &str) -> usize {
+    let mut count = 0;
+    let mut escaped = false;
+    for c in word.chars() {
+        match c {
+            '\\' if !escaped => escaped = true,
+            '"' if !escaped => count += 1,
+            _ => escaped = false,
+        }
+    }
+    count
 }
 
 /// How far a `bind` line's pattern span sits after its `bind` word
@@ -499,6 +526,103 @@ pub fn num_less(x: u64, y: u64) -> bool { less(x, y) }
 pub fn pair_less(x: u64, y: u64) -> bool { less((x, y), (y, x)) }
 pub fn same_edge(x: u32) -> bool { Eq::eq(Edge { a: x, b: 0 }, Edge { a: x, b: 1 }) }",
         &["edge_less", "num_less", "pair_less", "same_edge"],
+    ),
+    // Enum variants named like the builtin traits: Rust appends the trait
+    // prelude after its shared-namespace check, so they do not clash.
+    (
+        "variant_names",
+        "copy struct Edge { a: u32 }
+impl Eq for Edge {}
+enum Cmp { Eq, Ne, Hash }
+pub fn same(x: u32) -> bool { Eq::eq(Edge { a: x }, Edge { a: x }) }
+pub fn cmp_code(c: Cmp) -> u64 { match c { Cmp::Eq => 1, Cmp::Ne => 2, Cmp::Hash => 3 } }",
+        &["same", "cmp_code"],
+    ),
+    // Literals typed by their context: a widening's target, a tuple branch
+    // beside a typed one, and a written tuple type past a diverging arm.
+    (
+        "literal_contexts",
+        "copy struct Span { start: u32, h: u32 }
+enum Mark: _ { Missing = 255 }
+const KIND: u64 = 3;
+fn tag() -> u8 { 7 }
+pub fn top(v: u128) -> bool { v <= widen_u128(1) << 127 }
+pub fn bounds(has: bool, s: Span, dots: u64) -> u64 {
+    let (lo, h) = if has {
+        (widen_u64(s.start), s.h)
+    } else {
+        (dots, 1)
+    };
+    wrapping_add(lo, widen_u64(h))
+}
+pub fn kinds(x: u64) -> u64 {
+    let (k, m): (u64, u8) = if x == 0 {
+        (KIND, tag())
+    } else if x == 1 {
+        (KIND, Mark::Missing)
+    } else {
+        return 0;
+    };
+    wrapping_add(k, widen_u64(m))
+}
+pub fn ends(at_end: bool, named: bool, s: Span, dots: u64) -> u64 {
+    let (end, h) = if at_end {
+        if named { (dots, 1) } else { (wrapping_add(dots, 2), 1) }
+    } else {
+        (widen_u64(s.start), s.h)
+    };
+    wrapping_add(end, widen_u64(h))
+}
+pub fn first(c: bool, byte: u8) -> u8 {
+    let v = loop {
+        if c {
+            break 0;
+        }
+        break byte;
+    };
+    v
+}",
+        &["top", "bounds", "kinds", "ends", "first"],
+    ),
+    // The vector intrinsics: shapes from `[T, N]`, from the first operand
+    // and from conversions, and the slice loads and stores, which may fail.
+    (
+        "vectors",
+        "pub fn lanes(x: u32) -> u64 eff [Isa[Baseline128]] {
+    let v = Vec::splat[u32, 4](x);
+    let w = Vec::add(v, Vec::splat[u32, 4](1));
+    let m = Vec::lt(v, w);
+    let bits = Vec::to_bits(Vec::from_bits(w));
+    let s = Vec::select(Mask::not(m), v, bits);
+    wrapping_add(Mask::count(m), widen_u64(Vec::reduce_add(s)))
+}
+pub fn picks(x: f32) -> f32 eff [Isa[Baseline128]] {
+    let v = Vec::from[f32, 4](x, 1.0, 2.0, 3.0);
+    let r = Vec::replace(v, 1, 0.5);
+    let s = Vec::shuffle(r, 3, 2, 1, 0);
+    Vec::extract(s, 0)
+}
+pub fn shifts(inout s: Slice[u64], at: u64) eff [Isa[Baseline128], Fail[RuntimeError]] {
+    let v = Vec::load[u64, 2](in s, at);
+    Vec::store(inout s, at, Vec::shl(v, 1));
+}
+pub fn any_low(m: u64) -> bool eff [Isa[Baseline128]] {
+    Mask::any(Mask::active[u64, 2](0, m))
+}
+pub fn wide() -> bool { Isa::supported[Avx2]() }",
+        &["lanes", "picks", "shifts", "any_low", "wide"],
+    ),
+    // `a.set(i, v)` on an array is the element write `a[i] = v`.
+    (
+        "array_set",
+        "struct Report { words: [u64; 4] }
+pub fn put(inout r: Report, at: u64, v: u64) eff [Fail[RuntimeError]] { r.words.set(at, v); }
+pub fn first(v: u8) -> u8 {
+    let mut a: [u8; 2] = [0, 0];
+    a.set(0, v);
+    a[0]
+}",
+        &["put", "first"],
     ),
 ];
 

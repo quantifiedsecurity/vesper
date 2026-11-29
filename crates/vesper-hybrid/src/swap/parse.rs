@@ -58,7 +58,7 @@ pub(crate) fn driver_parse_begin() -> bool {
     on
 }
 
-/// A parse the Vesper driver ran (`modules/driver/src/front.ves`), read
+/// A parse the Vesper driver ran (`packages/vesper-driver-passes/src/front.ves`), read
 /// back from its `parse_words` stream like the parse swap's; its Vesper
 /// time runs from `driver_parse_begin`.
 pub(crate) fn driver_parse(source: &str, words: &[u64]) -> vesper_syntax::parser::Parse {
