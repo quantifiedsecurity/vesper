@@ -2,13 +2,13 @@
 
 use @vesper/cranelift::{
     FuncId, SigId, Value, append_block_param, append_block_params_for_function_params, block_param,
-    builder_new, call_arg, call_conv_default, call_result_value, call_result_var, cc_eq, cc_ne,
-    cc_ult, create_block, declare_function, declare_var, def_var, define_function, import_function,
-    import_signature, ins_brif0, ins_call, ins_call_indirect, ins_iadd, ins_iadd_imm, ins_icmp,
-    ins_icmp_imm, ins_iconst, ins_imul_imm, ins_jump, ins_jump0, ins_load, ins_return, ins_store,
-    linkage_local, linkage_preemptible, mem_readonly, mem_trusted, module_get_function, module_jit,
-    module_kind, seal_all_blocks, seal_block, sig_new, sig_param, switch_to_block, ty_i64, ty_i8,
-    ty_of_word, use_var, vals1, vals2, value_of_word, var_of_word
+    builder_new, call_arg, call_args, call_conv_default, call_result_value, call_result_var, cc_eq,
+    cc_ne, cc_ult, create_block, declare_function, declare_var, def_var, define_function,
+    import_function, import_signature, ins_brif0, ins_call, ins_call_indirect, ins_iadd,
+    ins_iadd_imm, ins_icmp, ins_icmp_imm, ins_iconst, ins_imul_imm, ins_jump, ins_jump0, ins_load,
+    ins_return, ins_store, linkage_local, linkage_preemptible, mem_readonly, mem_trusted,
+    module_get_function, module_jit, module_kind, seal_all_blocks, seal_block, sig_new, sig_param,
+    switch_to_block, ty_i64, ty_i8, ty_of_word, use_var, vals1, vals2, value_of_word, var_of_word
 };
 use self::common::{
     DATA, LEN, PLAIN, alloc, copy_bytes, runtime_call, seq_elem_addr, seq_set_word, seq_view_cached,
@@ -154,38 +154,38 @@ fn glue_runtime_call(
     let _ = runtime_call(inout b, inout m, in name, in args);
 }
 
-fn skip_drop_tree(call: u64, inout pos: u64) eff [Ffi[Cranelift]] {
-    let tag = call_arg(call, pos);
+fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) eff [Ffi[Cranelift]] {
+    let tag = word_at(in words, pos);
     pos = wrapping_add(pos, 1);
     if tag == NODE_SEQ {
-        let needs = call_arg(call, pos) != 0;
+        let needs = word_at(in words, pos) != 0;
         pos = wrapping_add(pos, 5);
         if needs {
-            skip_drop_tree(call, inout pos);
+            skip_drop_tree_words(in words, inout pos);
         }
     } else if tag == NODE_PRODUCT {
-        let count = call_arg(call, pos);
+        let count = word_at(in words, pos);
         pos = wrapping_add(pos, 1);
         for _ in 0..count {
             pos = wrapping_add(pos, 3);
-            skip_drop_tree(call, inout pos);
+            skip_drop_tree_words(in words, inout pos);
         }
     } else if tag == NODE_ENUM {
-        let vcount = call_arg(call, pos);
+        let vcount = word_at(in words, pos);
         pos = wrapping_add(pos, 1);
         for _ in 0..vcount {
-            let fcount = call_arg(call, wrapping_add(pos, 1));
+            let fcount = word_at(in words, wrapping_add(pos, 1));
             pos = wrapping_add(pos, 2);
             for _ in 0..fcount {
                 pos = wrapping_add(pos, 3);
-                skip_drop_tree(call, inout pos);
+                skip_drop_tree_words(in words, inout pos);
             }
         }
     }
 }
 
-pub fn emit_drop_elements_tree(
-    call: u64,
+pub fn emit_drop_elements_tree_words(
+    in words: Slice[u64],
     inout pos: u64,
     inout b: Builder,
     inout m: Module,
@@ -200,7 +200,7 @@ pub fn emit_drop_elements_tree(
     let existing = module_get_function(inout m, in sym.as_bytes());
     let id = match existing {
         Some(fid) => {
-            skip_drop_tree(call, inout pos);
+            skip_drop_tree_words(in words, inout pos);
             fid
         },
         None => {
@@ -217,7 +217,7 @@ pub fn emit_drop_elements_tree(
             let mut h = match builder_new(in m, sig) {
                 Some(h) => h,
                 None => {
-                    skip_drop_tree(call, inout pos);
+                    skip_drop_tree_words(in words, inout pos);
                     return;
                 },
             };
@@ -242,7 +242,7 @@ pub fn emit_drop_elements_tree(
             let offset = ins_imul_imm(inout h, i, stride);
             let ptr = ins_iadd(inout h, p_data, offset);
             let elem_val = helper_load(inout h, ptr, is_agg, scalar_ty);
-            emit_drop_tree(call, inout pos, inout h, inout m, elem_val);
+            emit_drop_tree_words(in words, inout pos, inout h, inout m, elem_val);
             let next = ins_iadd_imm(inout h, i, 1);
             let nargs = vals1(next);
             ins_jump(inout h, head, in nargs.as_slice());
@@ -259,21 +259,21 @@ pub fn emit_drop_elements_tree(
     ins_call(inout b, fref, in cargs.as_slice());
 }
 
-pub fn emit_drop_tree(
-    call: u64,
+pub fn emit_drop_tree_words(
+    in words: Slice[u64],
     inout pos: u64,
     inout b: Builder,
     inout m: Module,
     value: Value
 ) eff [Ffi[Cranelift]] {
-    let tag = call_arg(call, pos);
+    let tag = word_at(in words, pos);
     pos = wrapping_add(pos, 1);
     if tag == NODE_SEQ {
-        let elem_needs = call_arg(call, pos) != 0;
-        let stride = wrapping_i64(call_arg(call, wrapping_add(pos, 1)));
-        let hash = call_arg(call, wrapping_add(pos, 2));
-        let is_agg = call_arg(call, wrapping_add(pos, 3)) != 0;
-        let scalar_ty = call_arg(call, wrapping_add(pos, 4));
+        let elem_needs = word_at(in words, pos) != 0;
+        let stride = wrapping_i64(word_at(in words, wrapping_add(pos, 1)));
+        let hash = word_at(in words, wrapping_add(pos, 2));
+        let is_agg = word_at(in words, wrapping_add(pos, 3)) != 0;
+        let scalar_ty = word_at(in words, wrapping_add(pos, 4));
         pos = wrapping_add(pos, 5);
         let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
         let drop_blk = create_block(inout b);
@@ -283,8 +283,8 @@ pub fn emit_drop_tree(
         if elem_needs {
             let len = ins_load(inout b, ty_i64(), PLAIN, value, LEN);
             let data = ins_load(inout b, ty_i64(), PLAIN, value, DATA);
-            emit_drop_elements_tree(
-                call,
+            emit_drop_elements_tree_words(
+                in words,
                 inout pos,
                 inout b,
                 inout m,
@@ -306,25 +306,25 @@ pub fn emit_drop_tree(
     } else if tag == NODE_DYN {
         emit_drop_object(inout b, inout m, value);
     } else if tag == NODE_PRODUCT {
-        let count = call_arg(call, pos);
+        let count = word_at(in words, pos);
         pos = wrapping_add(pos, 1);
         for _ in 0..count {
-            let offset = wrapping_i64(call_arg(call, pos));
-            let is_agg = call_arg(call, wrapping_add(pos, 1)) != 0;
-            let scalar_ty = call_arg(call, wrapping_add(pos, 2));
+            let offset = wrapping_i64(word_at(in words, pos));
+            let is_agg = word_at(in words, wrapping_add(pos, 1)) != 0;
+            let scalar_ty = word_at(in words, wrapping_add(pos, 2));
             pos = wrapping_add(pos, 3);
             let ptr = ins_iadd_imm(inout b, value, offset);
             let v = helper_load(inout b, ptr, is_agg, scalar_ty);
-            emit_drop_tree(call, inout pos, inout b, inout m, v);
+            emit_drop_tree_words(in words, inout pos, inout b, inout m, v);
         }
     } else if tag == NODE_ENUM {
-        let vcount = call_arg(call, pos);
+        let vcount = word_at(in words, pos);
         pos = wrapping_add(pos, 1);
         let tag_val = ins_load(inout b, ty_i64(), PLAIN, value, 0);
         let done = create_block(inout b);
         for _ in 0..vcount {
-            let tag_index = wrapping_i64(call_arg(call, pos));
-            let fcount = call_arg(call, wrapping_add(pos, 1));
+            let tag_index = wrapping_i64(word_at(in words, pos));
+            let fcount = word_at(in words, wrapping_add(pos, 1));
             pos = wrapping_add(pos, 2);
             let this_blk = create_block(inout b);
             let next_blk = create_block(inout b);
@@ -332,13 +332,13 @@ pub fn emit_drop_tree(
             ins_brif0(inout b, is_v, this_blk, next_blk);
             switch_to_block(inout b, this_blk);
             for _ in 0..fcount {
-                let offset = wrapping_i64(call_arg(call, pos));
-                let is_agg = call_arg(call, wrapping_add(pos, 1)) != 0;
-                let scalar_ty = call_arg(call, wrapping_add(pos, 2));
+                let offset = wrapping_i64(word_at(in words, pos));
+                let is_agg = word_at(in words, wrapping_add(pos, 1)) != 0;
+                let scalar_ty = word_at(in words, wrapping_add(pos, 2));
                 pos = wrapping_add(pos, 3);
                 let ptr = ins_iadd_imm(inout b, value, offset);
                 let v = helper_load(inout b, ptr, is_agg, scalar_ty);
-                emit_drop_tree(call, inout pos, inout b, inout m, v);
+                emit_drop_tree_words(in words, inout pos, inout b, inout m, v);
             }
             ins_jump0(inout b, done);
             switch_to_block(inout b, next_blk);
@@ -346,6 +346,55 @@ pub fn emit_drop_tree(
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
     }
+}
+
+// The word at `i` of a drop tree's words, or 0 past their end (as
+// `call_arg` reads a lent call's).
+fn word_at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// `emit_drop_elements_tree_words` of a lent call's arguments.
+pub fn emit_drop_elements_tree(
+    call: u64,
+    inout pos: u64,
+    inout b: Builder,
+    inout m: Module,
+    data: Value,
+    count: Value,
+    stride: i64,
+    hash: u64,
+    is_agg: bool,
+    scalar_ty: u64,
+) eff [Ffi[Cranelift]] {
+    let words = call_args(call);
+    emit_drop_elements_tree_words(
+        in words.as_slice(),
+        inout pos,
+        inout b,
+        inout m,
+        data,
+        count,
+        stride,
+        hash,
+        is_agg,
+        scalar_ty
+    );
+}
+
+// `emit_drop_tree_words` of a lent call's arguments.
+pub fn emit_drop_tree(
+    call: u64,
+    inout pos: u64,
+    inout b: Builder,
+    inout m: Module,
+    value: Value
+) eff [Ffi[Cranelift]] {
+    let words = call_args(call);
+    emit_drop_tree_words(in words.as_slice(), inout pos, inout b, inout m, value);
 }
 
 pub fn emit_drop_op(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {

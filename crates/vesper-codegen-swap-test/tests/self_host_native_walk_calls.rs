@@ -51,7 +51,8 @@ const MORE_ROOTS_TASK: u64 = 8;
 const CALL_FLAGS: u64 = codegen_swap::body::FAIL_CALL
     | codegen_swap::body::STATUS_CALL
     | codegen_swap::body::WORDS_CALL
-    | codegen_swap::body::SRET_CALL;
+    | codegen_swap::body::SRET_CALL
+    | codegen_swap::body::ZEROED_CALL;
 /// The target the library objects are built for.
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 /// Every n-th corpus world by default.
