@@ -7,8 +7,9 @@
 //! evaluator's, recorded at the move.
 mod support;
 
-use support::programs::{answer, build, manifest};
-use support::{Ctx, with_large_stack};
+use support::packages::write_probe;
+use support::programs::{answer, build, build_dir, manifest};
+use support::{Ctx, fresh, with_large_stack};
 
 /// Builds each program with stage A and checks `main`'s answer, except
 /// for the known Stage 2 gaps `(program, issue)`, which must still answer
@@ -553,5 +554,66 @@ fn fip_and_ir_check_packages_build_and_run() {
              }\n",
             "1",
         );
+    });
+}
+
+/// The dependency the override test builds against: `host::value` answers
+/// [`DEP_ANSWER`] from the package's own source.
+const OVERRIDE_DEP: &str = "@vesper-test/override-dep";
+/// What the dependency's own `host` module answers.
+const DEP_ANSWER: u64 = 1;
+/// What the root package's replacement `host` module answers.
+const OVERRIDE_ANSWER: u64 = 42;
+
+/// A root package's `stage2-override/<package>/<module>.ves` replaces that
+/// dependency's top-level module in a Stage 2 build, and the package's
+/// other modules still load from its own sources (the Rust-free vesper
+/// swaps the hybrid driver's host module this way, #2922).
+#[test]
+fn root_package_overrides_a_dependency_module() {
+    with_large_stack(|| {
+        let dir = fresh("override");
+        let dep = dir.join("dep");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(
+            dep.join("Loom.toml"),
+            format!(
+                "[package]\nname = \"{OVERRIDE_DEP}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("src/lib.ves"),
+            "pub mod host;\npub mod sibling;\nuse self::host::value;\nuse self::sibling::zero;\npub fn answer() -> u64 { wrapping_add(value(), zero()) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("src/host.ves"),
+            format!("pub fn value() -> u64 {{ {DEP_ANSWER} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dep.join("src/sibling.ves"), "pub fn zero() -> u64 { 0 }\n").unwrap();
+        let mut root = manifest("override-root", &[], &[]);
+        root.push_str(&format!(
+            "\n[dependencies]\n\"{OVERRIDE_DEP}\" = {{ version = \"^0.1\", path = \"../dep\" }}\n"
+        ));
+        let wrap = dir.join("wrap");
+        write_probe(
+            &wrap,
+            &root,
+            &format!("use {OVERRIDE_DEP}::answer;\npub fn main() -> u64 {{ answer() }}\n"),
+        );
+        let built = build_dir(&dir).unwrap_or_else(|e| panic!("stage A without override: {e}"));
+        assert_eq!(answer(&built, &Ctx::default()), DEP_ANSWER.to_string());
+        let over = wrap.join("stage2-override").join(OVERRIDE_DEP);
+        std::fs::create_dir_all(&over).unwrap();
+        std::fs::write(
+            over.join("host.ves"),
+            format!("pub fn value() -> u64 {{ {OVERRIDE_ANSWER} }}\n"),
+        )
+        .unwrap();
+        let built = build_dir(&dir).unwrap_or_else(|e| panic!("stage A with override: {e}"));
+        assert_eq!(answer(&built, &Ctx::default()), OVERRIDE_ANSWER.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

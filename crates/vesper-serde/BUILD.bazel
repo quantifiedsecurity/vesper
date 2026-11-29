@@ -1,11 +1,16 @@
+load("@rules_rs//rs/private:all_crate_deps.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@vesper_cargo//:packages.bzl", "PACKAGES")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_package", "vesper_port_object")
 
 # The port-backed package (seed-copy rule, docs/maintenance/porting-a-crate.md;
-# port wave P1 lane 19, #916): build.rs links the object built here from the
-# Loom package in vesper/ and checks port/binding.rs against the generated
-# binding. The compiler and every other dependent link the Rust seed copy,
-# //crates/vesper-serde/seed, instead.
+# port wave P1 lane 19, #916). The port is above the 1.5x flip bar, so the
+# default build (:vesper-serde, which vesper-tools links) is the Rust code,
+# and the Vesper build is the `vesper-port` feature: :port below, with the
+# crate's tests run against it. Under Cargo that feature's build.rs links the
+# port and checks port/binding.rs against the generated binding. The compiler
+# links the Rust seed copy, //crates/vesper-serde/seed.
 vesper_package(
     name = "port_package",
     srcs = glob(["vesper/src/**/*.ves"]),
@@ -125,17 +130,57 @@ vesper_port_object(
     target = VESPER_TARGET,
 )
 
-vesper_crate(
-    build_script_data = [
-        ":serde_vesper",
-        ":serde_vesper_binding",
-    ],
-    build_script_env = {
-        # rules_rust already makes these execpaths absolute.
-        "VESPER_PORT_OBJECT": "$(execpath :serde_vesper)",
-        "VESPER_PORT_GENERATED_BINDING": "$(execpath :serde_vesper_binding)",
-    },
+vesper_crate()
+
+_CRATE_DATA = PACKAGES["crates/vesper-serde"].crate_data()
+
+# The Vesper build: the same sources with cfg(vesper_port), forwarding to the
+# port through the committed binding. The object is linked into each test.
+rust_library(
+    name = "port",
+    srcs = glob(["src/**/*.rs"]) + ["port/binding.rs"],
+    compile_data = ["README.md"],
+    crate_features = ["vesper-port"],
+    crate_name = "vesper_serde",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["--cfg=vesper_port"],
+    deps = ["//crates/vesper-port-abi"] + all_crate_deps(_CRATE_DATA, normal = True, platforms = _CRATE_DATA["platforms"]),
 )
+
+# The crate's tests against the port. The three that read files at run time
+# (json_test_suite, lean_escape, lean_models) run against it under Cargo,
+# `aspect crate serde check`.
+[
+    rust_test(
+        name = "port_test_" + t,
+        srcs = ["tests/%s.rs" % t] + glob(["tests/common/*.rs"]),
+        compile_data = [":serde_vesper"] + glob(["src/**/*.rs"]),
+        crate_features = ["vesper-port"],
+        crate_root = "tests/%s.rs" % t,
+        edition = "2024",
+        rustc_flags = ["-Clink-arg=$(location :serde_vesper)"],
+        deps = [":port"] + all_crate_deps(_CRATE_DATA, normal_dev = True, platforms = _CRATE_DATA["platforms"]),
+    )
+    for t in [
+        "binary",
+        "event_columns",
+        "float_decode",
+        "float_encode",
+        "float_lemire",
+        "float_roundtrip",
+        "json",
+        "limits_differential",
+        "ndjson",
+        "ndjson_engines",
+        "ndjson_roundtrip",
+        "simd_scalable",
+        "simd_stage1",
+        "simd_stage2",
+        "tiles",
+        "tiles_alloc",
+    ]
+]
 
 # The seed package (seed/) builds these same Rust sources without the port.
 exports_files(glob([

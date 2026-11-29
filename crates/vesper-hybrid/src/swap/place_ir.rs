@@ -47,7 +47,7 @@ pub(super) fn round_trip_after_pass(
 }
 
 /// The lowering input of the Vesper driver's `vesper emit --format ir`
-/// (`emit_ir_json` in modules/driver/src/ir.ves, #1894): check-data's
+/// (`emit_ir_json` in packages/vesper-driver-passes/src/ir.ves, #1894): check-data's
 /// names, types and world, the lowering section of `ir_lower_words`, then
 /// `read_json_extras`' table of the JSON Rust's `serde_json` writes for
 /// each closure and handler expression (by payload index) and for each
