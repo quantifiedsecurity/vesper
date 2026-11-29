@@ -55,9 +55,10 @@ const A64_NAMESPACE: &str = "Vesper.VerifiedCodegen.A64";
 const A64_KEY_THEOREMS: [&str; 4] = ["decode_encode", "emit_ok", "emit_decodes", "bytes_encode"];
 
 const X64_NAMESPACE: &str = "Vesper.VerifiedCodegen.X64";
-const X64_KEY_THEOREMS: [&str; 4] = [
+const X64_KEY_THEOREMS: [&str; 5] = [
     "decode_encode",
     "decodeAll_encodeAll",
+    "compactImm_value",
     "emit_ok",
     "emit_decodes",
 ];
@@ -259,7 +260,7 @@ fn encoding_models_reserve_exactly_the_rust_abort_labels() {
 #[test]
 fn rust_x64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::x64_encoding_listing();
-    assert_eq!(listing.lines().count(), 74);
+    assert_eq!(listing.lines().count(), 79);
     // Zero and the last signed-byte frame word use disp8. The next word
     // needs disp32 because the byte 0x80 would sign-extend to a negative offset.
     for encoded in [
@@ -268,6 +269,16 @@ fn rust_x64_listing_covers_every_instruction_kind() {
         "ld r2 s16: 48 8b 94 24 80 00 00 00\n",
         "ld r2 i13: 48 8b 55 78\n",
         "st i14 r0: 48 89 85 80 00 00 00\n",
+    ] {
+        assert!(listing.contains(encoded), "missing {encoded}");
+    }
+    for encoded in [
+        "li r0 0: b8 00 00 00 00\n",
+        "li r1 4294967295: b9 ff ff ff ff\n",
+        "li r2 4294967296: 48 ba 00 00 00 00 01 00 00 00\n",
+        "li r0 18446744071562067967: 48 b8 ff ff ff 7f ff ff ff ff\n",
+        "li r1 18446744071562067968: 48 c7 c1 00 00 00 80\n",
+        "li r2 18446744073709551615: 48 c7 c2 ff ff ff ff\n",
     ] {
         assert!(listing.contains(encoded), "missing {encoded}");
     }

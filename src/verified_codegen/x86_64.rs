@@ -45,6 +45,10 @@ const OPCODE_MOV_LOAD: u8 = 0x8b;
 const OPCODE_MOV_STORE: u8 = 0x89;
 /// `mov r32, imm32` (`mov r64, imm64` under `REX.W`), plus the register.
 const OPCODE_MOV_IMM: u8 = 0xb8;
+/// `mov r/m64, imm32` under REX.W, sign-extending the immediate.
+const OPCODE_MOV_SIGN_EXT_IMM: u8 = 0xc7;
+/// The first 64-bit bit pattern obtainable by sign-extending a negative i32.
+const SIGN_EXT_IMM_MIN: u64 = i32::MIN as i64 as u64;
 /// `jmp rel32`.
 const OPCODE_JMP_REL32: u8 = 0xe9;
 /// `call rel32`.
@@ -235,8 +239,17 @@ pub fn emit(a: &mut Asm, m: &M) -> Result<(), VerifiedError> {
         M::Ld(r, l) => mem(a, OPCODE_MOV_LOAD, r, l),
         M::St(l, r) => mem(a, OPCODE_MOV_STORE, r, l),
         M::Imm(r, w) => {
-            a.bytes(&[REX_W, OPCODE_MOV_IMM + reg(r)]);
-            a.bytes(&w.to_le_bytes());
+            if let Ok(low) = u32::try_from(w) {
+                // A write to a 32-bit register clears its upper 32 bits.
+                a.bytes(&[OPCODE_MOV_IMM + reg(r)]);
+                a.bytes(&low.to_le_bytes());
+            } else if w >= SIGN_EXT_IMM_MIN {
+                a.bytes(&[REX_W, OPCODE_MOV_SIGN_EXT_IMM, MODRM_DIRECT_RAX | reg(r)]);
+                a.bytes(&(w as u32).to_le_bytes());
+            } else {
+                a.bytes(&[REX_W, OPCODE_MOV_IMM + reg(r)]);
+                a.bytes(&w.to_le_bytes());
+            }
         }
         // add rax, rcx; jo/jb
         M::AddChk(s) => {
@@ -442,6 +455,11 @@ pub fn encoding_listing() -> String {
         M::Ld(Reg::R2, Loc::Slot(16)),
         M::Ld(Reg::R2, Loc::In(13)),
         M::St(Loc::In(14), Reg::R0),
+        M::Imm(Reg::R0, 0),
+        M::Imm(Reg::R1, u64::from(u32::MAX)),
+        M::Imm(Reg::R2, u64::from(u32::MAX) + 1),
+        M::Imm(Reg::R0, SIGN_EXT_IMM_MIN - 1),
+        M::Imm(Reg::R1, SIGN_EXT_IMM_MIN),
     ] {
         line(&mut out, &m, false, 0, "");
     }

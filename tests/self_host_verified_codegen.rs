@@ -446,6 +446,33 @@ fn x86_64_linux_executables_match_rust() {
 }
 
 #[test]
+fn x86_64_immediate_boundaries_match_rust() {
+    let parsed = vesper::parser::parse(
+        "fn main() -> (u64, u64, u64, u64, u64, u64) {
+            (0, 4294967295, 4294967296, 18446744071562067967,
+                18446744071562067968, 18446744073709551615)
+        }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let build = entry("build_words");
+    for target in [
+        verified::Target::X86_64_LINUX,
+        verified::Target::X86_64_WINDOWS,
+    ] {
+        let options = verified::Options {
+            protocol: verified::ResultProtocol::Words,
+            ..verified::Options::new(target)
+        };
+        let artifact = verified::compile(&checked.world, "main", &options).unwrap();
+        let (status, bytes) = vesper_build(&build, &build_input(&options, &artifact));
+        assert_eq!(status, 0, "{target:?}");
+        assert_eq!(bytes, artifact.bytes, "{target:?}");
+    }
+}
+
+#[test]
 fn aarch64_linux_executables_match_rust() {
     assert_eq!(
         executables_match_rust("aarch64-unknown-linux-gnu", "AArch64 Linux"),

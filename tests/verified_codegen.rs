@@ -666,6 +666,16 @@ fn containers_are_well_formed() {
     assert!(x86.machine_instructions > 50);
 }
 
+#[test]
+fn immediate_boundaries_preserve_all_64_bits() {
+    differential(
+        "fn main() -> (u64, u64, u64, u64, u64, u64) {
+            (0, 4294967295, 4294967296, 18446744071562067967,
+                18446744071562067968, 18446744073709551615)
+        }",
+    );
+}
+
 /// The x86-64 encodings disassemble, when GNU objdump is available.
 #[test]
 fn x86_64_code_disassembles() {
