@@ -88,6 +88,9 @@ const PINNED_ADDRESS: Str = "Pinned::address";
 const MUL_WIDE: Str = "mul_wide";
 const PARALLEL_FOR: Str = "parallel_for";
 const TABLE_PREFIX: Str = "$table$";
+// The atomic prelude's methods (`atomics::OPS`): `Atomic::<op>`.
+const ATOMIC_PREFIX: Str = "Atomic::";
+const ATOMIC_OPS: u64 = 9;
 const SLICE_TYPE: Str = "Slice";
 const STRING_TYPE: Str = "String";
 const STR_TYPE: Str = "Str";
@@ -161,16 +164,57 @@ fn bit_builtin(in names: Names, k: Syms, sym: u32) -> bool {
 }
 
 // The callee names whose calls other lowerings intercept: the pinned
-// address, `mul_wide`, `parallel_for`, the bit builtins and the constant
-// tables (`arrays::table_function`). `atomics::intercepted` names
-// `Atomic::<op>` methods of the atomic prelude, which are generic, so the
-// generics check refuses them.
+// address, `mul_wide`, `parallel_for`, the bit builtins, the constant
+// tables (`arrays::table_function`) and the `Atomic::<op>` methods of the
+// atomic prelude (`atomics::intercepted`). The call words have no
+// prelude flag, so an `Atomic::<op>` of any world is refused, which leaves
+// it to the walk.
 fn intercepted(in names: Names, k: Syms, b: Builtins, sym: u32) -> bool {
     sym == b.pinned_address
         || sym == b.mul_wide
         || sym == b.parallel_for
         || bit_builtin(in names, k, sym)
         || names.has_prefix(sym, in TABLE_PREFIX.as_bytes())
+        || atomic_method(in names, sym)
+}
+
+// Whether `sym` is `Atomic::<op>` for an operation of `atomics::OPS`.
+fn atomic_method(in names: Names, sym: u32) -> bool {
+    if !names.has_prefix(sym, in ATOMIC_PREFIX.as_bytes()) {
+        return false;
+    }
+    for op in 0..ATOMIC_OPS {
+        let mut spelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        spelled.extend(in ATOMIC_PREFIX.as_bytes());
+        spelled.extend(in atomic_op_name(op).as_bytes());
+        if names.spells(sym, in spelled.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `atomics::OPS`' method names, by index.
+fn atomic_op_name(op: u64) -> Str {
+    if op == 0 {
+        "load"
+    } else if op == 1 {
+        "store"
+    } else if op == 2 {
+        "swap"
+    } else if op == 3 {
+        "compare_exchange"
+    } else if op == 4 {
+        "fetch_add"
+    } else if op == 5 {
+        "fetch_sub"
+    } else if op == 6 {
+        "fetch_and"
+    } else if op == 7 {
+        "fetch_or"
+    } else {
+        "fetch_xor"
+    }
 }
 
 // The state of one task: its instances, their conventions and ids.
@@ -463,7 +507,14 @@ fn plain_call(
             && is_local(in locals, p.op(add(at, ARG_ROOT)))
             && (whole_path || !slice_type(in t, b, param_ty))
             && lent_type(inout ls, inout t, inout names, in wd, k, b, param_ty);
-        if !whole_local && !lent_place {
+        // A `ChunkSeq` field of a local (#3104) is lent the address of its
+        // handle word, as a struct field is.
+        let lent_seq_field = pass == PASS_INOUT
+            && param == PASS_INOUT
+            && !whole_path
+            && is_local(in locals, p.op(add(at, ARG_ROOT)))
+            && handle_type(inout t, k, param_ty);
+        if !whole_local && !lent_place && !lent_seq_field {
             return NO_CALLEE;
         }
     }
@@ -579,10 +630,13 @@ fn in_aggregate(
             && (node.name == k.chunk_seq || node.name == b.slice))
         || node.kind == TyKind::Fn
         || contains_function(inout t, in wd, param.ty)
+        || view_type(in t, b, param.ty)
     {
         return false;
     }
-    plain_aggregate(inout ls, inout t, inout names, in wd, param.ty)
+    // Plain data or not (#3104): the call lends the value's address, so a
+    // value holding a sequence, string or box is lent as a plain one is.
+    aggregate_type(inout ls, inout t, inout names, in wd, param.ty)
 }
 
 // Whether `ty`'s layout is an aggregate whose every word is plain data

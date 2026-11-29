@@ -4364,6 +4364,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 (Pass::Sink, Pass::Sink) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
+                // A `ChunkSeq` field of a local (#3104) is lent the
+                // address of its handle word (`Codegen::address`), as a
+                // struct field is.
+                (Pass::Inout, Pass::Inout)
+                    if lent_place
+                        && a.place.as_ref().is_some_and(|place| !place.path.is_empty())
+                        && crate::seq::is_seq_type(&p.ty) => {}
                 _ => return None,
             }
         }
@@ -4434,14 +4441,15 @@ impl<M: Module> Codegen<'_, '_, M> {
         // A struct or enum passed `in` by value (#2841, such as the
         // `Option[T]` that `Option::unwrap_or` hands on to the free
         // `unwrap_or` when the inliner keeps the call): the call passes the
-        // address of the argument's value (`call_function_into`).
+        // address of the argument's value (`call_function_into`), plain
+        // data or not (#3104).
         let in_aggregate = |p: &Param| {
             p.pass == Pass::In
                 && !crate::seq::is_seq_type(&p.ty)
                 && !crate::seq::is_slice_type(&p.ty)
                 && !contains_function(self.world, &p.ty)
+                && !crate::strings::is_text(&p.ty)
                 && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
-                && aggregates::plain_data(self.world, &p.ty)
         };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails

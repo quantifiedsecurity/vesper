@@ -8078,3 +8078,58 @@ fn vesper_lent_in_loops_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Calls with sequence-holding arguments (#3104): `count` lends a struct
+/// that holds a `ChunkSeq` `in` (by its address, as a plain struct is), and
+/// `fill` lends a `ChunkSeq` field of its `inout` struct to `grow` (the
+/// address of the field's handle word, as `Codegen::address` gives it).
+/// The port builder declined such calls (hybrid `codegen_export`
+/// `interface_file`, alloc `book_alloc_elems`, hybrid `ir_check`
+/// `ir_input_validate`).
+const SEQUENCE_ARGUMENTS: &str = "
+struct Bag { n: u64, items: ChunkSeq[u64] }
+fn total(in b: Bag) -> u64 {
+    wrapping_mul(b.n, 3)
+}
+fn count(in b: Bag) -> u64 {
+    wrapping_add(total(in b), 1)
+}
+fn grow(inout s: ChunkSeq[u64], x: u64) {
+    s.push(x);
+}
+fn fill(inout b: Bag, x: u64) {
+    grow(inout b.items, x);
+}
+fn main() -> u64 {
+    let mut b = Bag { n: 2, items: ChunkSeq::new[u64]() };
+    fill(inout b, 4);
+    fill(inout b, 9);
+    count(in b)
+}
+";
+
+/// The `SEQUENCE_ARGUMENTS` callers that must come from Vesper.
+const SEQUENCE_ARGUMENT_CALLERS: [&str; 2] = ["count", "fill"];
+
+#[test]
+fn vesper_sequence_arguments_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQUENCE_ARGUMENTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("sequence_arguments", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("sequence_arguments: {}; emitted {names:?}", total.summary());
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        for caller in SEQUENCE_ARGUMENT_CALLERS {
+            assert!(
+                names.iter().any(|f| f == caller),
+                "`{caller}` was not emitted from Vesper: {names:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
