@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 116;
+const MIN_SAME_FUNCTIONS: usize = 117;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -621,8 +621,14 @@ pub fn first(v: u8) -> u8 {
     let mut a: [u8; 2] = [0, 0];
     a.set(0, v);
     a[0]
+}
+pub fn wide(v: u128) -> u128 {
+    let mut a: [(u128, u128); 2] = [(v, v), (v, v)];
+    a.set(0, (1, 2));
+    let (x, _) = a[0];
+    x
 }",
-        &["put", "first"],
+        &["put", "first", "wide"],
     ),
 ];
 
