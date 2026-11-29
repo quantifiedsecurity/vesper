@@ -748,6 +748,31 @@ pub struct Plan {
     handler_words: ChunkSeq[u32],
 }
 
+fn abort_calls_are_planned(in ir: Ir, instance: Inst) -> bool {
+    let row = ir.program.function(instance.fn_index);
+    let mut calls: u64 = 0;
+    for block_index in 0..row.bc {
+        let block = ir.program.block(add(row.b0, block_index));
+        for instruction_index in 0..block.ic {
+            let op = ir.program.inst(add(block.i0, instruction_index)).op;
+            if op == Op::Call {
+                calls = inc(calls);
+            } else if op != Op::Const
+                && op != Op::Unit
+                && op != Op::Read
+                && op != Op::Bind
+                && op != Op::Tuple
+                && op != Op::Data
+                && op != Op::Project
+                && op != Op::Loop
+            {
+                return false;
+            }
+        }
+    }
+    calls == instance.cn
+}
+
 // A queued instance (BFS of `analysis::plan`).
 copy struct Queued {
     key: u32,
@@ -762,6 +787,64 @@ copy struct Queued {
 }
 
 impl Plan {
+    // Mark unproven instances and propagate to their callers. All instance
+    // and reverse edge indices are one-based, with zero for a missing entry.
+    pub fn non_aborting(in self, in ir: Ir) -> ChunkSeq[u8] {
+        let mut proven = ChunkSeq::new[u8]();
+        proven.push(0);
+        let mut heads = ChunkSeq::new[u64]();
+        heads.resize(inc(self.insts.len()), 0);
+        let mut callers = ChunkSeq::new[u64]();
+        let mut next = ChunkSeq::new[u64]();
+        let mut pending = ChunkSeq::new[u64]();
+        for i in 0..self.insts.len() {
+            let instance = self.inst(i);
+            let caller = inc(i);
+            let mut safe = instance.role == R_ORDINARY && abort_calls_are_planned(in ir, instance);
+            if safe {
+                for j in 0..instance.cn {
+                    let call = self.calls.try_get(add(instance.c0, j));
+                    let callee = match call {
+                        Option::Some(target) => self.find(target.callee),
+                        Option::None => 0,
+                    };
+                    if callee == 0 {
+                        safe = false;
+                    } else {
+                        callers.push(caller);
+                        next.push(u64_at(in heads, callee));
+                        let linked = heads.try_set(callee, callers.len());
+                    }
+                }
+            }
+            if !safe {
+                pending.push(caller);
+            }
+            proven.push(if safe { 1 } else { 0 });
+        }
+        let mut at: u64 = 0;
+        loop {
+            if at >= pending.len() {
+                break;
+            }
+            let mut edge = u64_at(in heads, u64_at(in pending, at));
+            at = inc(at);
+            loop {
+                if edge == 0 {
+                    break;
+                }
+                let index = wrapping_sub(edge, 1);
+                let caller = u64_at(in callers, index);
+                edge = u64_at(in next, index);
+                if proven.try_get(caller).unwrap_or(0) != 0 {
+                    let marked = proven.try_set(caller, 0);
+                    pending.push(caller);
+                }
+            }
+        }
+        proven
+    }
+
     pub fn inst(in self, i: u64) -> Inst {
         match self.insts.try_get(i) {
             Option::Some(x) => x,

@@ -10,7 +10,7 @@
 //!   precedes its target. Loops are recursion; a direct call in tail position
 //!   is a `return_call`.
 //! * Aborts (`Fail`, clauses that drop their continuation) set the `abort`
-//!   global to the target handler frame and return; every call site checks it.
+//!   global to the target handler frame and return; calls that could set it check it.
 //! * Handlers are frames in linear memory. Each dynamic evidence key
 //!   (`$effect:E`, `$effect:E[args]`, `$label:l`) is a global holding the
 //!   innermost frame; installing a handler saves all of them in its frame.
@@ -33,6 +33,73 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasm_encoder::{
     BlockType, Function, Handle, HeapType, Instruction as I, MemArg, RefType, ValType,
 };
+
+/// Mark unproven bodies, then propagate through reverse direct calls.
+fn non_aborting_instances<'a>(program: &Program, plan: &'a Plan) -> BTreeSet<&'a str> {
+    let mut callers: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut planned_calls = BTreeMap::new();
+    for ((caller, _), callee) in &plan.calls {
+        if plan.instances.contains_key(callee) {
+            callers
+                .entry(callee.as_str())
+                .or_default()
+                .push(caller.as_str());
+            *planned_calls.entry(caller.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut unproven = BTreeSet::new();
+    let mut pending = Vec::new();
+    for (key, instance) in &plan.instances {
+        let mut calls = 0;
+        let safe = plan
+            .roles
+            .get(key)
+            .is_none_or(|role| *role == Role::Ordinary)
+            && program
+                .functions
+                .get(&instance.base)
+                .is_some_and(|function| {
+                    function
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.instructions)
+                        .all(|instruction| {
+                            match instruction.op {
+                                Op::Call { .. } => {
+                                    calls += 1;
+                                    true
+                                }
+                                Op::Constant(_)
+                                | Op::Unit
+                                | Op::Read { .. }
+                                | Op::Bind { .. }
+                                | Op::Tuple(_)
+                                | Op::Data(..)
+                                | Op::Project(..)
+                                | Op::Loop => true,
+                                // Arithmetic, for example, can lower to a Fail dispatch.
+                                _ => false,
+                            }
+                        })
+                });
+        if !safe || calls != planned_calls.get(key.as_str()).copied().unwrap_or(0) {
+            unproven.insert(key.as_str());
+            pending.push(key.as_str());
+        }
+    }
+    while let Some(callee) = pending.pop() {
+        for &caller in callers.get(callee).into_iter().flatten() {
+            if unproven.insert(caller) {
+                pending.push(caller);
+            }
+        }
+    }
+    plan.instances
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !unproven.contains(key))
+        .collect()
+}
 
 /// Temporary `inout` cells and the places they are copied back to.
 type Writebacks = Vec<(u32, crate::check::Place)>;
@@ -149,6 +216,7 @@ pub(crate) struct Lowerer<'a> {
     pub heap: u32,
     pub abort: u32,
     may_abort: bool,
+    non_aborting: BTreeSet<&'a str>,
     /// The suspension record a [`HandlerMode::Cps`] clause prefix leaves
     /// when it resumes (0 otherwise).
     pub cps: u32,
@@ -378,6 +446,11 @@ impl<'a> Lowerer<'a> {
             .iter()
             .flat_map(|h| &h.ops)
             .any(|clause| matches!(clause.mode, HandlerMode::Abort | HandlerMode::Cps));
+        let non_aborting = if may_abort {
+            non_aborting_instances(program, plan)
+        } else {
+            BTreeSet::new()
+        };
         Ok(Self {
             world,
             program,
@@ -387,6 +460,7 @@ impl<'a> Lowerer<'a> {
             heap,
             abort,
             may_abort,
+            non_aborting,
             cps,
             tail_mark,
             env,
@@ -3745,7 +3819,9 @@ impl<'l, 'a> Emit<'l, 'a> {
             self.code.extend([I::LocalGet(x), I::GlobalSet(g)]);
         }
         self.writeback(cells)?;
-        self.abort_check();
+        if self.l.may_abort && !self.l.non_aborting.contains(callee) {
+            self.abort_check();
+        }
         Ok(())
     }
 
