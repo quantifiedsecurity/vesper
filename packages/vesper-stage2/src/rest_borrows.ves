@@ -1,0 +1,142 @@
+// Identify match patterns whose scrutinee is a place rooted at a borrowed
+// parameter. Bindings introduced by statements and patterns shadow parameters.
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{n32};
+use @vesper/place-ir::codes::{Pat};
+use @vesper/place-ir-lower::ast::{Ast, Ex};
+use self::facts::{children};
+
+const NONE64: u64 = 18446744073709551615;
+const X_NAME: u8 = 2;
+const X_FIELD: u8 = 5;
+const X_BLOCK: u8 = 10;
+const X_MATCH: u8 = 14;
+const X_FOR: u8 = 16;
+const X_CLOSURE: u8 = 21;
+const X_HANDLE: u8 = 22;
+const BLOCK_WORDS: u64 = 3;
+const PATTERN_PAIR: u64 = 2;
+const EXPR_DEPTH_LIMIT: u64 = 256;
+
+copy struct Binding {
+    name: u32,
+    borrowed: bool,
+}
+
+struct MatchScopes {
+    bindings: ChunkSeq[Binding],
+    borrowed: ChunkSeq[bool],
+}
+
+fn borrowed_place(in a: Ast, in scopes: MatchScopes, id: u64) -> bool {
+    let mut place = a.ex(id);
+    while place.kind == X_FIELD {
+        place = a.ex(place.a);
+    }
+    if place.kind != X_NAME {
+        return false;
+    }
+    let name = n32(place.a);
+    let mut i = scopes.bindings.len();
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        match scopes.bindings.try_get(i) {
+            Option::Some(binding) => {
+                if binding.name == name {
+                    return binding.borrowed;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+fn pattern(in a: Ast, inout scopes: MatchScopes, id: u64, borrowed: bool) {
+    if id == NONE64 {
+        return;
+    }
+    let p = a.pt(id);
+    if p.kind == Pat::Bind {
+        scopes.bindings.push(Binding { name: n32(p.a), borrowed: false });
+    } else if p.kind == Pat::Tuple || p.kind == Pat::Constructor {
+        if borrowed && p.kind == Pat::Constructor {
+            scopes.borrowed.try_set(id, true);
+        }
+        for i in 0..p.n {
+            let at = if p.kind == Pat::Tuple {
+                wrapping_add(p.b, i)
+            } else {
+                wrapping_add(p.b, wrapping_add(wrapping_mul(i, PATTERN_PAIR), 1))
+            };
+            pattern(in a, inout scopes, a.px(at), false);
+        }
+    }
+}
+
+fn expression(in a: Ast, inout scopes: MatchScopes, id: u64, depth: u64) {
+    if id == NONE64 || depth == EXPR_DEPTH_LIMIT {
+        return;
+    }
+    let e = a.ex(id);
+    let next = wrapping_add(depth, 1);
+    if e.kind == X_BLOCK {
+        let mark = scopes.bindings.len();
+        for i in 0..e.n {
+            let at = wrapping_add(e.a, wrapping_mul(i, BLOCK_WORDS));
+            expression(in a, inout scopes, a.x(wrapping_add(at, PATTERN_PAIR)), next);
+            if a.x(at) != 0 {
+                pattern(in a, inout scopes, a.x(wrapping_add(at, 1)), false);
+            }
+        }
+        expression(in a, inout scopes, e.b, next);
+        scopes.bindings.truncate(mark);
+    } else if e.kind == X_MATCH {
+        expression(in a, inout scopes, e.a, next);
+        let borrowed = borrowed_place(in a, in scopes, e.a);
+        let mark = scopes.bindings.len();
+        for i in 0..e.n {
+            let at = wrapping_add(e.b, wrapping_mul(i, PATTERN_PAIR));
+            pattern(in a, inout scopes, a.x(at), borrowed);
+            expression(in a, inout scopes, a.x(wrapping_add(at, 1)), next);
+            scopes.bindings.truncate(mark);
+        }
+    } else if e.kind == X_FOR {
+        expression(in a, inout scopes, e.b, next);
+        let mark = scopes.bindings.len();
+        pattern(in a, inout scopes, e.a, false);
+        expression(in a, inout scopes, e.c, next);
+        scopes.bindings.truncate(mark);
+    } else if e.kind != X_CLOSURE && e.kind != X_HANDLE {
+        // Captures and handler clause parameters have their own ownership
+        // rules. A match there needs separate borrow evidence.
+        let mut nested = ChunkSeq::new[u64]();
+        children(in a, e, inout nested);
+        for i in 0..nested.len() {
+            expression(in a, inout scopes, nested.try_get(i).unwrap_or(NONE64), next);
+        }
+    }
+}
+
+pub fn borrowed_patterns(in a: Ast) -> ChunkSeq[bool] {
+    let mut scopes = MatchScopes {
+        bindings: ChunkSeq::new[Binding](),
+        borrowed: ChunkSeq::new[bool](),
+    };
+    scopes.borrowed.resize(a.pts.len(), false);
+    for i in 0..a.fns.len() {
+        let f = a.function(i);
+        if f.has_body {
+            for j in 0..f.param_count {
+                let p = a.param(wrapping_add(f.param_start, j));
+                scopes.bindings.push(Binding {
+                    name: p.name,
+                    borrowed: p.pass == TyPass::In || p.pass == TyPass::Inout
+                });
+            }
+            expression(in a, inout scopes, f.body, 0);
+            scopes.bindings.clear();
+        }
+    }
+    scopes.borrowed
+}

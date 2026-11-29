@@ -109,7 +109,7 @@ fn eligible(src: &str) -> bool {
 }
 
 #[test]
-fn named_pattern_rests_discard_only_known_copy_fields() {
+fn stage2_checks_named_pattern_rests() {
     with_large_stack(|| {
         let dir = fresh("named-pattern-rests");
         let compiler = stage_a(&dir);
@@ -126,6 +126,27 @@ pub fn main() -> u64 {
             42
         );
 
+        let borrowed_fields = r#"
+linear struct Ticket { id: u64 }
+linear struct Packet { header: u64, ticket: Ticket }
+fn peek(in packet: Packet) -> u64 {
+    match packet { Packet { header, .. } => header }
+}
+fn finish(sink packet: Packet) -> u64 {
+    let Packet { header, ticket } = packet;
+    let Ticket { id } = ticket;
+    header +% id
+}
+fn main() -> u64 {
+    let packet = Packet { header: 20, ticket: Ticket { id: 2 } };
+    peek(in packet) +% finish(sink packet)
+}"#;
+        let component = build(&compiler, &dir, "borrowed-linear-rest", borrowed_fields).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
         for (label, source) in [
             (
                 "linear-field",
@@ -134,6 +155,22 @@ pub fn main() -> u64 {
                      let Pair { answer, .. } = Pair { answer: 42, token: 0 };
                      answer
                  }",
+            ),
+            (
+                "shadowed-borrow",
+                r#"linear struct Ticket { id: u64 }
+                   linear struct Packet { header: u64, ticket: Ticket }
+                   fn peek(in packet: Packet) -> u64 {
+                       let packet = Packet { header: 42, ticket: Ticket { id: 0 } };
+                       match packet { Packet { header, .. } => header }
+                   }
+                   fn main() -> u64 {
+                       let packet = Packet { header: 20, ticket: Ticket { id: 1 } };
+                       let answer = peek(in packet);
+                       let Packet { header: _, ticket } = packet;
+                       let Ticket { id: _ } = ticket;
+                       answer
+                   }"#,
             ),
             (
                 "unknown-field",

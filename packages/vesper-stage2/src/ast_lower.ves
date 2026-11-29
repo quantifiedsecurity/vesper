@@ -8,7 +8,9 @@ use @vesper/ast::{
 use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, u32_at, w};
-use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, constructor, set_by_symbol};
+use @vesper/check-data::world::{
+    Bounds, Generic, Variant, World, bounds_new, constructor, set_by_symbol
+};
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
@@ -22,6 +24,7 @@ use self::collect::{
 use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
+use self::rest_borrows::{borrowed_patterns};
 use self::traits::{
     MonoPlan, ProjectionSite, Rename, TraitInfo, find_rename, inst_at, inst_vars,
     normalize_associated, projection_owner, thunk_at
@@ -149,10 +152,13 @@ fn rest_type_copy(
     true
 }
 
-// The existing wildcard lowering can discard a field known to be Copy
-// without a drop or a partial move. Leave any other rest for the guard in
-// lib.ves, which precedes code generation.
-fn expand_copy_pattern_rests(inout lc: LowerCtx, in world: World) {
+// The wildcard lowering can discard Copy fields. A borrowed match can
+// leave other omitted fields untouched if it only reads Copy fields.
+fn expand_pattern_rests(inout lc: LowerCtx, in world: World) {
+    if !contains_pattern_rests(in lc.ir, in lc.names) {
+        return;
+    }
+    let borrowed = borrowed_patterns(in lc.ir);
     let mut remaining = REST_FIELD_WORK_LIMIT;
     for i in 0..lc.ir.pts.len() {
         let mut p = lc.ir.pt(i);
@@ -215,6 +221,20 @@ fn expand_copy_pattern_rests(inout lc: LowerCtx, in world: World) {
             }
         }
         if !valid {
+            if borrowed.try_get(i).unwrap_or(false)
+                && copy_pattern_reads(
+                    in lc,
+                    in world,
+                    variant,
+                    p.b,
+                    rest,
+                    in bounds,
+                    inout remaining
+                )
+            {
+                p.n = wrapping_sub(p.n, 1);
+                lc.ir.pts.try_set(i, p);
+            }
             continue;
         }
         let first = lc.ir.pxs.len();
@@ -234,6 +254,32 @@ fn expand_copy_pattern_rests(inout lc: LowerCtx, in world: World) {
         p.n = fields;
         lc.ir.pts.try_set(i, p);
     }
+}
+
+fn copy_pattern_reads(
+    in lc: LowerCtx,
+    in world: World,
+    variant: Variant,
+    first: u64,
+    rest: u64,
+    in bounds: Bounds,
+    inout remaining: u64
+) -> bool {
+    let mut index = first;
+    while index < rest {
+        let child = lc.ir.pt(lc.ir.px(wrapping_add(index, 1)));
+        if child.kind != Pat::Wild {
+            let field_index = world.find_field(variant, n32(lc.ir.px(index)));
+            let field = world.field(w(field_index));
+            if field.modality > COPY_FIELD_FLOOR
+                || !rest_type_copy(in lc.types, in world, field.ty, in bounds, 0, inout remaining)
+            {
+                return false;
+            }
+        }
+        index = wrapping_add(index, PATTERN_FIELD_WORDS);
+    }
+    true
 }
 
 const X_STRUCT: u8 = 4;
@@ -1818,6 +1864,6 @@ pub fn build_ir_ast_traits(
             }
         }
     }
-    expand_copy_pattern_rests(inout lc, in prog_world);
+    expand_pattern_rests(inout lc, in prog_world);
     (lc.ir, lc.names, lc.types, prog_world, lc.traits, lc.alias_error)
 }
