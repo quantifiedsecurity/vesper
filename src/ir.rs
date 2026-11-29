@@ -135,6 +135,26 @@ pub enum Terminator {
     },
     Unreachable,
 }
+
+impl Terminator {
+    /// Visit control-flow edges in emission order, including repeated targets.
+    pub(crate) fn for_each_target(&self, mut visit: impl FnMut(usize)) {
+        match self {
+            Self::Jump { block, .. } => visit(*block),
+            Self::Branch { yes, no, .. } => {
+                visit(*yes);
+                visit(*no);
+            }
+            Self::Match { arms, .. } => {
+                for (_, target) in arms {
+                    visit(*target);
+                }
+            }
+            Self::Return(_) | Self::Unreachable => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Block {
     pub entry_token: u32,
@@ -372,15 +392,9 @@ pub fn thread_tokens(program: &mut Program) {
         }
         let mut edges = vec![];
         for (id, b) in f.blocks.iter().enumerate() {
-            let targets = match &b.terminator {
-                Terminator::Jump { block, .. } => vec![*block],
-                Terminator::Branch { yes, no, .. } => vec![*yes, *no],
-                Terminator::Match { arms, .. } => arms.iter().map(|(_, b)| *b).collect(),
-                _ => vec![],
-            };
-            for target in targets {
+            b.terminator.for_each_target(|target| {
                 edges.push((target, id, b.outgoing_token));
-            }
+            });
         }
         for (target, source, token) in edges {
             f.blocks[target].incoming_tokens.push((source, token));

@@ -266,7 +266,8 @@ pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
     let mut errors = vec![];
     for f in program.functions.values() {
         let mut definitions = BTreeSet::new();
-        let mut incoming = vec![vec![]; f.blocks.len()];
+        let mut matched = vec![Some(0); f.blocks.len()];
+        let mut outgoing = Vec::with_capacity(f.blocks.len());
         for b in &f.blocks {
             if !definitions.insert(b.entry_token) {
                 errors.push(Diagnostic::new(
@@ -323,15 +324,13 @@ pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
                     0..0,
                 ));
             }
-            let targets = match &b.terminator {
-                Terminator::Jump { block, .. } => vec![*block],
-                Terminator::Branch { yes, no, .. } => vec![*yes, *no],
-                Terminator::Match { arms, .. } => arms.iter().map(|(_, b)| *b).collect(),
-                _ => vec![],
-            };
-            for target in targets {
-                if let Some(edges) = incoming.get_mut(target) {
-                    edges.push((source, current));
+            outgoing.push(current);
+            b.terminator.for_each_target(|target| {
+                if let Some(next) = matched.get_mut(target) {
+                    *next = next.and_then(|index| {
+                        (f.blocks[target].incoming_tokens.get(index) == Some(&(source, current)))
+                            .then_some(index + 1)
+                    });
                 } else {
                     errors.push(Diagnostic::new(
                         "E0411",
@@ -339,13 +338,43 @@ pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
                         0..0,
                     ));
                 }
-            }
+            });
         }
-        for (id, b) in f.blocks.iter().enumerate() {
-            let mut actual = b.incoming_tokens.clone();
-            actual.sort();
-            incoming[id].sort();
-            if actual != incoming[id] {
+        if matched
+            .iter()
+            .zip(&f.blocks)
+            .any(|(&next, block)| next != Some(block.incoming_tokens.len()))
+        {
+            check_unordered_phis(f, &matched, &outgoing, &mut errors);
+        }
+    }
+    errors
+}
+
+/// Token threading emits predecessors in traversal order, which can be
+/// checked directly. Other producers may reorder edges but must preserve
+/// the multiset, including multiple edges from the same source.
+fn check_unordered_phis(
+    f: &ir::FunctionIr,
+    matched: &[Option<usize>],
+    outgoing: &[u32],
+    errors: &mut Vec<Diagnostic>,
+) {
+    let needs_comparison = |id: usize| matched[id] != Some(f.blocks[id].incoming_tokens.len());
+    let mut expected = vec![vec![]; f.blocks.len()];
+    for (source, (block, &token)) in f.blocks.iter().zip(outgoing).enumerate() {
+        block.terminator.for_each_target(|target| {
+            if target < f.blocks.len() && needs_comparison(target) {
+                expected[target].push((source, token));
+            }
+        });
+    }
+    for (id, block) in f.blocks.iter().enumerate() {
+        if needs_comparison(id) {
+            let mut actual = block.incoming_tokens.clone();
+            actual.sort_unstable();
+            expected[id].sort_unstable();
+            if actual != expected[id] {
                 errors.push(Diagnostic::new(
                     "E0411",
                     "state-token phi does not match predecessor evidence",
@@ -354,8 +383,8 @@ pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
             }
         }
     }
-    errors
 }
+
 struct Flow<'a> {
     world: &'a World,
     bounds: &'a BTreeMap<String, Mode>,
