@@ -11,7 +11,8 @@
 //
 //   world flags: 1 trace_active | 2 a ConstDenorm span
 //     (`capability_effects::const_denorm_spans` is not empty) | 4 element
-//     views (`World::element_views` is not empty)
+//     views (`World::element_views` is not empty) | 8 the views' spans
+//     follow: n, n x (start, end), sorted
 //   nf, nf x (name, fip, span start, end, ng, ng generic names,
 //             np, np x (name, pass, type), result type, effects (a Row
 //             type), body root expression + 1 or 0)
@@ -37,6 +38,9 @@ const NONE32: u32 = 4294967295;
 const WORLD_TRACE_ACTIVE: u64 = 1;
 const WORLD_CONST_DENORM: u64 = 2;
 const WORLD_ELEMENT_VIEWS: u64 = 4;
+const WORLD_VIEW_SPANS: u64 = 8;
+// Words in one element view span record: its start, then its end.
+pub const VIEW_SPAN_WORDS: u64 = 2;
 // A task's flags word (`Task`).
 const TASK_OPTIMIZE: u64 = 1;
 const TASK_TRACE_HOST: u64 = 2;
@@ -127,6 +131,10 @@ pub struct Calls {
     const_denorm: bool,
     // The world has element views (`World::element_views` is not empty).
     element_views: bool,
+    // Whether the input names the views' spans (`view_spans`): then
+    // `World::element_views`' keys, as sorted (start, end) pairs.
+    view_spans_known: bool,
+    view_spans: ChunkSeq[u64],
     fns: ChunkSeq[FnInfo],
     generics: ChunkSeq[u32],
     params: ChunkSeq[ParamInfo],
@@ -328,6 +336,8 @@ pub fn read_calls(inout reader: Reader, in bytes: Slice[u8], in ctx: Ctx) -> Cal
         trace_active: false,
         const_denorm: false,
         element_views: false,
+        view_spans_known: false,
+        view_spans: ChunkSeq::new[u64](),
         fns: ChunkSeq::new[FnInfo](),
         generics: ChunkSeq::new[u32](),
         params: ChunkSeq::new[ParamInfo](),
@@ -348,6 +358,14 @@ pub fn read_calls(inout reader: Reader, in bytes: Slice[u8], in ctx: Ctx) -> Cal
     calls.trace_active = world_flags & WORLD_TRACE_ACTIVE != 0;
     calls.const_denorm = world_flags & WORLD_CONST_DENORM != 0;
     calls.element_views = world_flags & WORLD_ELEMENT_VIEWS != 0;
+    if world_flags & WORLD_VIEW_SPANS != 0 {
+        calls.view_spans_known = true;
+        let n = reader.word(in bytes);
+        for _ in 0..n {
+            calls.view_spans.push(reader.word(in bytes));
+            calls.view_spans.push(reader.word(in bytes));
+        }
+    }
     let fn_count = reader.word(in bytes);
     for i in 0..fn_count {
         let name = sym(in ctx, reader.word(in bytes));
@@ -535,7 +553,14 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
     if calls.element_views {
         world_flags = world_flags | WORLD_ELEMENT_VIEWS;
     }
+    if calls.view_spans_known {
+        world_flags = world_flags | WORLD_VIEW_SPANS;
+    }
     o.push(world_flags);
+    if calls.view_spans_known {
+        o.push(calls.view_spans.len() / VIEW_SPAN_WORDS);
+        o.extend(in calls.view_spans.as_slice());
+    }
     o.push(calls.fns.len());
     for i in 0..calls.fns.len() {
         let f = match calls.fns.try_get(i) {

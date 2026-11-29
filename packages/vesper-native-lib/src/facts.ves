@@ -4,7 +4,7 @@
 // @vesper/codegen-aggregates' `read_env`, made from the walk's calls input:
 //
 //     functions: n, n x (name text, quiet, fip)   every world function
-//     element views: 0                           see `plannable`
+//     element views: n, n x (span start, end)    from the calls input
 //     per program function: 0 free names         see `plannable`
 //     per program function: n closures, each (lent 0, 0 names)
 //     per program function: ret, n calls, n x words
@@ -14,9 +14,10 @@
 // the callee's instance returns the words of the call's result shape
 // (true for a specialized callee, false for a vtable stub).
 //
-// The facts carry no closure body names and no element views, so a graph
-// with a closure, or with a sequence operation in a world that has element
-// views, has no body plan (`plannable`). A handler's facts come from Stage
+// The facts carry no closure body names, so a graph with a closure has no
+// body plan (`plannable`). The element views' spans come from the calls
+// input (`Calls::view_spans`); an input without them leaves a graph with a
+// sequence operation in a world that has element views without a plan. A handler's facts come from Stage
 // 2's calls input instead (`POOL_HANDLER_FACTS` after the foreign-call
 // facts, #2831).
 
@@ -26,12 +27,13 @@ use @vesper/check-data::types::{TyKind, Types, Vars, default_type, substitute, s
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-layout::{Layouts};
 use @vesper/place-ir::{Op, Program};
-use @vesper/codegen-calls::data::{Calls};
+use @vesper/codegen-calls::data::{Calls, VIEW_SPAN_WORDS};
 use @vesper/codegen-calls::instances::{
     Found, IVars, Syms, concrete, instance_key, ivars_new, is_root, specialized
 };
 use @vesper/codegen-calls::abi::{Errs, default_abi, internal};
 use @vesper/codegen-aggregates::{enum_shape_words};
+use @vesper/codegen-scalar::body::{fused_try_gets};
 
 // The bytes of a facts word, and the pad of a text to whole words.
 const WORD_BYTES: u64 = 8;
@@ -98,10 +100,14 @@ pub fn instance_abis(
     out
 }
 
-// Whether graph `fi` can be planned from these facts: no closure, and no
-// sequence operation when the world has element views.
-pub fn plannable(in calls: Calls, in p: Program, fi: u64) -> bool {
+// Whether graph `fi` can be planned from these facts: no closure, and,
+// when the world has element views, no sequence operation unless the
+// input names the views' spans. With element views, a graph with a fused
+// `try_get` stays with the walk (`body_hook_plain`'s
+// `seq_native::fused_reads` check), so it has no plan either.
+pub fn plannable(inout names: Names, in calls: Calls, in p: Program, fi: u64) -> bool {
     let f = p.function(fi);
+    let mut seq = false;
     for bi in f.b0..add(f.b0, f.bc) {
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
@@ -109,12 +115,19 @@ pub fn plannable(in calls: Calls, in p: Program, fi: u64) -> bool {
             if op == Op::Closure {
                 return false;
             }
-            if op == Op::Seq && calls.element_views {
-                return false;
+            if op == Op::Seq {
+                seq = true;
             }
         }
     }
-    true
+    if !calls.element_views || !seq {
+        return true;
+    }
+    if !calls.view_spans_known {
+        return false;
+    }
+    let fused = fused_try_gets(inout names, in p, fi);
+    fused.len() == 0
 }
 
 fn put_text(inout o: ChunkSeq[u64], in names: Names, sym: u32) {
@@ -236,8 +249,10 @@ pub fn put_facts(
         o.push(if row.n == 0 && row.tail == 0 { 1 } else { 0 });
         o.push(if info.fip { 1 } else { 0 });
     }
-    // No element views (`plannable` refuses where they would matter).
-    o.push(0);
+    // The element views' spans (none unless the calls input names them;
+    // `plannable` refuses where they would matter).
+    o.push(calls.view_spans.len() / VIEW_SPAN_WORDS);
+    o.extend(in calls.view_spans.as_slice());
     for _ in 0..rows.len() {
         o.push(0);
     }

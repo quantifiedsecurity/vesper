@@ -30,6 +30,27 @@ pub fn or_zero(x: u64, some: bool) -> u64 {
 }",
     ),
     (
+        // A world with element views (`World::element_views`, from the
+        // generic `bump` that nothing instantiates). Their spans reach the
+        // small-enum facts, so the sequence functions and the optimized
+        // `Option` code beside them still build. `len_plus` also hoists the
+        // header of a whole `ChunkSeq` parameter.
+        "views",
+        "fn bump[T](inout s: ChunkSeq[T], i: u64) -> bool {
+    match s.try_get_mut(i) {
+        Option::Some(x) => true,
+        Option::None => false,
+    }
+}
+pub fn len_plus(in s: ChunkSeq[u64], d: u64) -> u64 {
+    wrapping_add(s.len(), d)
+}
+pub fn some_len(in s: ChunkSeq[u64], some: bool) -> u64 {
+    let o: Option[u64] = if some { Option::Some(s.len()) } else { Option::None };
+    o.unwrap_or(0)
+}",
+    ),
+    (
         "ord",
         "copy struct Key { a: u64, b: u64 }
 impl Ord for Key {}
