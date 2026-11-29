@@ -162,6 +162,11 @@ pub fn convert(conversion: Conversion, to: IntegerKind, from: Exact) -> Result<u
     match conversion {
         Conversion::Wrapping => Ok(from.wrap(to)),
         _ if from.fits(to) => Ok(from.wrap(to)),
+        Conversion::Saturating => Ok(if from.negative {
+            Exact::from_i128(to.min()).wrap(to)
+        } else {
+            to.max_u128()
+        }),
         _ => Err(ArithFailure::Overflow),
     }
 }

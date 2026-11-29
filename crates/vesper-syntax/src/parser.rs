@@ -3194,6 +3194,7 @@ impl<'a> Parser<'a> {
                 K::CastWiden => Some(vesper_core::numeric::Conversion::Widen),
                 K::CastWrap => Some(vesper_core::numeric::Conversion::Wrapping),
                 K::CastCheck => Some(vesper_core::numeric::Conversion::Narrow),
+                K::CastSaturating => Some(vesper_core::numeric::Conversion::Saturating),
                 _ => None,
             };
             let custom = self.surface_operator();

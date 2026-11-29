@@ -295,6 +295,31 @@ fn cast_operators_preserve_modes_and_precedence() {
 }
 
 #[test]
+fn saturating_casts_clamp_and_handle_floats() {
+    agree(
+        "fn neg(x: i128) -> u128 { x as| u128 }
+         fn to_signed(x: u128) -> i128 { x as| i128 }
+         fn to_small(x: i128) -> i8 { x as| i8 }
+         fn to_byte(x: i64) -> u8 { x as| u8 }
+         fn main() -> (u128, i128, i8, i8, u8, u8) {
+             (neg(-5), to_signed(340282366920938463463374607431768211455),
+              to_small(-129), to_small(99), to_byte(-1), to_byte(300))
+         }",
+        "(0, 170141183460469231731687303715884105727, -128, 99, 0, 255)",
+    );
+    agree(
+        "fn narrow(x: f64) -> u8 { x as| u8 }
+         fn signed(x: f32) -> i16 { x as| i16 }
+         fn main() -> (u8, u8, u8, u8, i16, i16) {
+             (narrow(12.9), narrow(1.0 / 0.0), narrow(-1.0 / 0.0),
+              narrow(0.0 / 0.0), signed(-10.9), signed(-32769.0))
+         }",
+        "(12, 255, 0, 0, -10, -32768)",
+    );
+    rejects("fn f(x: f64) -> u128 { x as| u128 }", "E0200");
+}
+
+#[test]
 fn conversions_agree_between_every_pair_of_kinds() {
     for from in INTEGER_KINDS {
         let values = boundaries(from);

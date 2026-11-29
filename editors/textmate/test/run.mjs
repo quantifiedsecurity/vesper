@@ -173,9 +173,9 @@ for (const escape of ["\\x41", "\\u{41}", "\\0"]) {
 }
 assert(probeScopes[literalProbe.indexOf("\\q")].includes("invalid.illegal.escape.vesper"));
 assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("invalid.illegal.escape.vesper"));
-const castProbe = "value as% u8 :> u64 as? u32";
+const castProbe = "value as% u8 :> u64 as? u32 as| u16";
 const castScopes = scopes(castProbe);
-for (const operator of ["as%", ":>", "as?"]) {
+for (const operator of ["as%", ":>", "as?", "as|"]) {
   const start = castProbe.indexOf(operator);
   assert(castScopes.slice(start, start + operator.length)
     .every((stack) => stack.includes("keyword.operator.cast.vesper")), operator);

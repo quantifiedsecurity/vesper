@@ -9089,10 +9089,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         let (conversion, to) =
             crate::numeric::conversion(name).ok_or("unknown native conversion")?;
         let from = from.ok_or("native conversion of a non-integer value")?;
-        if from.wide() || to.wide() {
-            return self.wide_convert(conversion, from, to, v, span);
-        }
         match conversion {
+            Conversion::Saturating => Ok(self.saturating_convert(from, to, v)),
+            _ if from.wide() || to.wide() => self.wide_convert(conversion, from, to, v, span),
             Conversion::Widen => Ok(v),
             Conversion::Wrapping => Ok(self.coerce(v, Some(&to.ty()))),
             Conversion::Narrow => {

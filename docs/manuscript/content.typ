@@ -465,7 +465,7 @@ AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' |
 PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= CastExpr ( ( BinOp | DottedBinOp ) CastExpr )* ;
 CastExpr       ::= UnaryExpr ( ':>' ( IntKind | FloatKind )
-                             | ( 'as%' | 'as?' ) IntKind )* ;
+                             | ( 'as%' | 'as?' | 'as|' ) IntKind )* ;
 IntKind        ::= 'u8' | 'u16' | 'u32' | 'u64' | 'u128' | 'usize'
                  | 'i8' | 'i16' | 'i32' | 'i64' | 'i128' | 'isize' ;
 FloatKind      ::= 'f32' | 'f64' ;
@@ -530,7 +530,7 @@ Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, 
 
 `<<%` and `>>%` shift by the amount modulo the left operand's bit width. The amount may be of any integer kind. A signed negative amount is reduced to its nonnegative residue. An unsuffixed literal amount has type `u32`. The left operand supplies the result type. Right shifts fill with the sign bit for signed values and with zero for unsigned values. Wrapping shifts are total and have the same precedence as checked shifts.
 
-`e :> T` widens losslessly. For a typed operand, every value of the source type must be representable in the target type. `e as% T` converts an integer modulo two raised to the target bit width and interprets signed results in two's complement. `e as? T` converts to an integer target and raises `Fail[ArithOverflow]` on an out-of-range value. A floating source is truncated toward zero and raises the same failure on NaN or an out-of-range result. The checker omits the failure effect when it proves the conversion fits. Casts associate left to right, after prefix operators and before binary arithmetic. They use the same rules as the corresponding named conversion intrinsics.
+`e :> T` widens losslessly. For a typed operand, every value of the source type must be representable in the target type. `e as% T` converts an integer modulo two raised to the target bit width and interprets signed results in two's complement. `e as? T` converts to an integer target and raises `Fail[ArithOverflow]` on an out-of-range value. A floating source is truncated toward zero and raises the same failure on NaN or an out-of-range result. The checker omits the failure effect when it proves the conversion fits. `e as| T` clamps the integer or floating result to the target bounds. It truncates floating values toward zero and maps NaN to zero. Casts associate left to right, after prefix operators and before binary arithmetic. They use the same rules as the corresponding named conversion intrinsics.
 
 `<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
 
@@ -599,7 +599,7 @@ Byte literals use `\xNN` to insert the byte itself. Unicode escapes are for text
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 
-`as|` clamps to the target bounds and maps floating NaN to zero. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
+Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
 
 ==== Parameter modes, projections and effects
 

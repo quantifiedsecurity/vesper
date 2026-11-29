@@ -33,8 +33,8 @@ use self::arith::{
     B_ADD, B_AND, B_BAND, B_BOR, B_BSHL, B_BSHR, B_BXOR, B_DIV, B_EQ, B_GE, B_GT, B_LAND, B_LE,
     B_LOR, B_LT, B_MUL, B_NE, B_OR, B_REM, B_ROTL, B_ROTR, B_SHL, B_SHR, B_SUB, B_WADD, B_WMUL,
     B_WSUB, B_WSHL, B_WSHR, B_XOR, B_SAT_ADD, B_SAT_SUB, B_SAT_MUL, F_OK, F_OVERFLOW, K_I16, K_I32,
-    K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, bit, bitwise, checked, exact, fits, is_signed, not,
-    rotate, saturating, shift, wrap, wrapping
+    K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, bit, bitwise, checked, exact, fits, is_signed, min_of,
+    max_of, not, rotate, saturating, shift, wrap, wrapping
 };
 
 const NONE32: u32 = 4294967295;
@@ -73,6 +73,8 @@ const CONV_STRIDE: u64 = 16;
 const C_WIDEN: u64 = 0;
 const C_NARROW: u64 = 1;
 const C_WRAPPING: u64 = 2;
+const C_SATURATING: u64 = 3;
+const SATURATING_CAST_PREFIX: Str = "saturating$";
 // A float intrinsic is U_FLOAT + operation * 2 + float kind.
 const U_FLOAT: u64 = 128;
 const FC_WIDEN: u64 = 0;
@@ -1838,6 +1840,9 @@ fn unary_code(in machine: M, sym: u32) -> u64 {
     } else if has_prefix(in machine, sym, "wrapping_") {
         family = C_WRAPPING;
         kind_at = add(text_start, 9);
+    } else if has_prefix(in machine, sym, SATURATING_CAST_PREFIX) {
+        family = C_SATURATING;
+        kind_at = add(text_start, SATURATING_CAST_PREFIX.len());
     }
     if family == NONE64 {
         return 0;
@@ -3288,8 +3293,12 @@ fn float_unary(inout machine: M, code: u64, value: Val) -> Val {
 
 // `unary` (without 128-bit integers).
 fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
-    if code == U_NOT && value.tag == T_BOOL {
-        return bool_val(value.payload == 0);
+    if code == U_NOT {
+        if value.tag == T_BOOL {
+            return bool_val(value.payload == 0);
+        }
+        fail(inout machine, "invalid unary operands");
+        return undef();
     }
     if code >= U_FLOAT {
         return float_unary(inout machine, code, value);
@@ -3308,6 +3317,37 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
     if code >= U_CONV {
         let family = wrapping_sub(code, U_CONV) / CONV_STRIDE;
         let target_kind = wrapping_u8(wrapping_sub(code, U_CONV) % CONV_STRIDE);
+        if family == C_SATURATING {
+            let n = if is_float(value) {
+                let f = if value.tag == T_F32 {
+                    widen_f64(f32_of(value))
+                } else {
+                    f64_of(value)
+                };
+                if is_signed(target_kind) {
+                    widen_i128(saturating_i64(f))
+                } else {
+                    widen_i128(saturating_u64(f))
+                }
+            } else if value.tag <= K_I32 {
+                exact(value.tag, value.payload)
+            } else {
+                fail(inout machine, "invalid conversion operand");
+                return undef();
+            };
+            let low = min_of(target_kind);
+            let high = max_of(target_kind);
+            return int_val(
+                target_kind,
+                if n < low {
+                    low
+                } else if n > high {
+                    high
+                } else {
+                    n
+                }
+            );
+        }
         if value.tag > K_I32 {
             fail(inout machine, "invalid conversion operand");
             return undef();
@@ -3327,7 +3367,7 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
         return undef();
     }
     let exact_value = exact(value.tag, value.payload);
-    if code == U_NOT || code == U_INV {
+    if code == U_INV {
         return int_val(value.tag, not(value.tag, exact_value));
     }
     let negated = wrapping_sub(0, exact_value);

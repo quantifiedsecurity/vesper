@@ -463,7 +463,7 @@ pub fn ik_mask(scalar: u8) -> u64 {
     }
 }
 
-fn ik_min(scalar: u8) -> i64 {
+pub fn ik_min(scalar: u8) -> i64 {
     if scalar == SC_I8 {
         -128
     } else if scalar == SC_I16 {
@@ -475,7 +475,7 @@ fn ik_min(scalar: u8) -> i64 {
     }
 }
 
-fn ik_max(scalar: u8) -> i64 {
+pub fn ik_max(scalar: u8) -> i64 {
     if scalar == SC_I8 {
         127
     } else if scalar == SC_I16 {
@@ -2780,14 +2780,6 @@ impl L {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_I64_EQZ);
                 self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
-            } else if self.is_op(op_sym, "!") && is_int(scalar) {
-                self.cur_fn.code.get(operand);
-                if ik_unsigned(scalar) {
-                    self.cur_fn.code.u64_const(ik_mask(scalar));
-                } else {
-                    self.cur_fn.code.i64_const(-1);
-                }
-                self.cur_fn.code.op(OP_I64_XOR);
             } else if self.is_op(op_sym, "-") && scalar == SC_F64 {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
@@ -2816,6 +2808,17 @@ impl L {
             } else if self.float_unary(op_sym, operand, scalar, ty) {
                 // a float conversion or bit reinterpretation: the value on
                 // the stack.
+            } else if self.has_prefix(op_sym, "saturating$") {
+                let to = self.scalar_of(ty);
+                let (word, from) = if scalar == SC_F32 || scalar == SC_F64 {
+                    let word = self.local();
+                    self.float_trunc_sat(operand, scalar, ik_signed(to));
+                    self.cur_fn.code.set(word);
+                    (word, if ik_signed(to) { SC_I64 } else { SC_U64 })
+                } else {
+                    (operand, scalar)
+                };
+                self.clamp_integer_word(word, from, to);
             } else if self.conversion(op_sym, operand, scalar, ty) {
                 // `widen_k`, `narrow_k` or `wrapping_k`: the value on the
                 // stack.
@@ -3043,6 +3046,40 @@ impl L {
             self.set_value(dest_val, block);
         } else {
             Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 200));
+        }
+    }
+
+    // Push a clamped word. The signed lower comparison and the upper
+    // comparison both use the original value in its source representation.
+    fn clamp_integer_word(inout self, word: u32, from: u8, to: u8) {
+        self.cur_fn.code.get(word);
+        if ik_signed(from) && (ik_unsigned(to) || ik_bits(from) > ik_bits(to)) {
+            let min = if ik_signed(to) { ik_min(to) } else { 0 };
+            self.cur_fn.code.i64_const(min);
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.i64_const(min);
+            self.cur_fn.code.op(OP_I64_GE_S);
+            self.cur_fn.code.op(OP_SELECT);
+        }
+        if ik_bits(from) > ik_bits(to)
+            || (ik_bits(from) == ik_bits(to) && ik_unsigned(from) && ik_signed(to))
+        {
+            let max = if ik_signed(to) {
+                wrapping_u64(ik_max(to))
+            } else {
+                ik_mask(to)
+            };
+            self.cur_fn.code.u64_const(max);
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.u64_const(max);
+            self.cur_fn.code.op(
+                if ik_signed(from) {
+                    OP_I64_LE_S
+                } else {
+                    OP_I64_LE_U
+                }
+            );
+            self.cur_fn.code.op(OP_SELECT);
         }
     }
 

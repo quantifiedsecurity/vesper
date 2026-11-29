@@ -727,6 +727,47 @@ const LOOP_PROGRAMS: &[&str] = &[
 ];
 
 #[test]
+fn saturating_casts_run_like_the_evaluator() {
+    let port = package().entry("wasm_backend_compile", false);
+    let sources = [
+        "fn cast(x: i64) -> u8 { x as| u8 }
+         fn main() -> i64 { if cast(-1) == 0 && cast(300) == 255 { 1 } else { 0 } }",
+        "fn cast(x: f64) -> i64 { x as| i64 }
+         fn main() -> i64 { cast(0.0 / 0.0) }",
+        "fn cast(x: f32) -> i16 { x as| i16 }
+         fn main() -> i64 { if cast(-32769.0) == -32768 { 1 } else { 0 } }",
+        "fn lo(x: i128) -> u128 { x as| u128 }
+         fn hi(x: u128) -> i128 { x as| i128 }
+         fn small(x: i128) -> i8 { x as| i8 }
+         fn main() -> i64 {
+             if lo(-1) == 0 && hi(340282366920938463463374607431768211455) == 170141183460469231731687303715884105727
+                 && small(-129) == -128 && small(128) == 127 { 1 } else { 0 }
+         }",
+    ];
+    for source in sources {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let expected = evaluate(&checked.world);
+        for options in configs() {
+            let program = backend_program(&checked.world, &options).expect("program");
+            let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+            let (core, wit) = match outcome(&port.words(&input)) {
+                Outcome::Module { core, wit, .. } => (core, wit),
+                result => panic!("port refused {source}: {result:?}"),
+            };
+            let component = wrap(core, &wit, options.world);
+            let got = run_main(&component, false);
+            assert!(
+                same_run(&got, &expected),
+                "wasm {got} vs evaluator {expected}\n{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn loops_run_like_the_evaluator() {
     let f = package().entry("wasm_backend_compile", true);
     let mut ran = 0;

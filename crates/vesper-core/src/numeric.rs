@@ -482,8 +482,7 @@ impl IntegerKind {
         to.min() <= self.min() && self.max_u128() <= to.max_u128()
     }
 }
-/// The three explicit integer conversion families (`widen_<k>`, `narrow_<k>`
-/// and `wrapping_<k>` for every integer kind `k`).
+/// Explicit integer conversions, including the clamping cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Conversion {
     /// `widen_<k>(x)`: lossless; the checker rejects a source kind whose
@@ -495,6 +494,8 @@ pub enum Conversion {
     /// `wrapping_<k>(x)`: total; the value modulo `2^bits(k)`, read in `k`'s
     /// two's complement.
     Wrapping,
+    /// `x as| k`: total, clamping to `k`'s bounds.
+    Saturating,
 }
 impl Conversion {
     pub fn prefix(self) -> &'static str {
@@ -502,6 +503,7 @@ impl Conversion {
             Self::Widen => "widen_",
             Self::Narrow => "narrow_",
             Self::Wrapping => "wrapping_",
+            Self::Saturating => "saturating$",
         }
     }
     /// The intrinsic name converting to `to`.
@@ -512,6 +514,7 @@ impl Conversion {
     pub fn apply(self, to: IntegerKind, n: i128) -> Result<i128, ArithFailure> {
         match self {
             Self::Wrapping => Ok(to.wrap(n)),
+            Self::Saturating => Ok(n.clamp(to.min(), to.max())),
             _ if to.fits(n) => Ok(n),
             _ => Err(ArithFailure::Overflow),
         }
@@ -519,12 +522,17 @@ impl Conversion {
 }
 /// The conversion intrinsic spelled `name`, with its target kind.
 pub fn conversion(name: &str) -> Option<(Conversion, IntegerKind)> {
-    [Conversion::Widen, Conversion::Narrow, Conversion::Wrapping]
-        .into_iter()
-        .find_map(|c| {
-            let kind = IntegerKind::from_name(name.strip_prefix(c.prefix())?)?;
-            Some((c, kind))
-        })
+    [
+        Conversion::Widen,
+        Conversion::Narrow,
+        Conversion::Wrapping,
+        Conversion::Saturating,
+    ]
+    .into_iter()
+    .find_map(|c| {
+        let kind = IntegerKind::from_name(name.strip_prefix(c.prefix())?)?;
+        Some((c, kind))
+    })
 }
 /// The total rotation intrinsics; `true` rotates left.
 pub const ROTATE_INTRINSICS: [(&str, bool); 2] = [("rotate_left", true), ("rotate_right", false)];

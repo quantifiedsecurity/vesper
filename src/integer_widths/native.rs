@@ -789,6 +789,43 @@ impl<M: Module> Codegen<'_, '_, M> {
         };
         Some(self.b.ins().iconcat(lo, hi))
     }
+    pub(super) fn saturating_convert(
+        &mut self,
+        from: IntegerKind,
+        to: IntegerKind,
+        value: ir::Value,
+    ) -> ir::Value {
+        let wide = if from.wide() {
+            value
+        } else if from.signed() {
+            self.b.ins().sextend(types::I128, value)
+        } else {
+            self.b.ins().uextend(types::I128, value)
+        };
+        let mut result = wide;
+        if to.min() > from.min() {
+            let limit = self.wide_const(to.min());
+            let below = self.b.ins().icmp(IntCC::SignedLessThan, wide, limit);
+            result = self.select_integer(below, limit, result);
+        }
+        if to.max_u128() < from.max_u128() {
+            let limit = self.wide_const(to.max_u128() as i128);
+            let compare = if from.signed() {
+                IntCC::SignedGreaterThan
+            } else {
+                IntCC::UnsignedGreaterThan
+            };
+            let above = self.b.ins().icmp(compare, wide, limit);
+            result = self.select_integer(above, limit, result);
+        }
+        if to.wide() {
+            result
+        } else {
+            let low = self.b.ins().ireduce(types::I64, result);
+            self.coerce(low, Some(&to.ty()))
+        }
+    }
+
     /// `widen_k`, `narrow_k` and `wrapping_k` where `from` or `to` is a
     /// 128-bit kind. A one-word lane is canonical (narrow unsigned kinds
     /// zero-extended, narrow signed kinds sign-extended), so its exact value

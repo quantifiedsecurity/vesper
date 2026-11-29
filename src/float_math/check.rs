@@ -244,7 +244,7 @@ impl Checker<'_> {
             self.wide_float_refusal(name, span);
         } else if conversion == crate::numeric::Conversion::Narrow {
             self.overflow_failure(env, span);
-        } else {
+        } else if conversion != crate::numeric::Conversion::Saturating {
             let to = &name[conversion.prefix().len()..];
             self.error(
                 "E0200",

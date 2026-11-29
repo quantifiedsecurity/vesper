@@ -164,11 +164,17 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
             }));
         }
-        if let Some((crate::numeric::Conversion::Narrow, to)) = crate::numeric::conversion(name)
+        if let Some((conversion, to)) = crate::numeric::conversion(name)
+            && matches!(
+                conversion,
+                crate::numeric::Conversion::Narrow | crate::numeric::Conversion::Saturating
+            )
             && let Some(kind) = FloatKind::from_type(from)
         {
             let v = self.flush(flush, v);
-            if self.world.overflow_ops.contains(&(span.start, span.end)) {
+            if conversion == crate::numeric::Conversion::Narrow
+                && self.world.overflow_ops.contains(&(span.start, span.end))
+            {
                 let ty = float_type(kind);
                 let (lo, hi) = truncation_bounds(to);
                 let words = [float_word(kind), lo.to_bits(), hi.to_bits(), word(v)];

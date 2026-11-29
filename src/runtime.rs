@@ -3284,14 +3284,21 @@ fn float_unary(op: &str, v: &Value) -> Option<Result<Value, Fault>> {
                 .ok_or_else(|| Fault::from("invalid from_bits operand"))
         });
     }
-    if let Some((crate::numeric::Conversion::Narrow, k)) = crate::numeric::conversion(op)
+    if let Some((conversion, kind)) = crate::numeric::conversion(op)
         && let Some(f) = float_of(v)
     {
-        return Some(
-            float_to_integer_checked(k, f)
-                .map(|n| integer_value(k, n))
-                .map_err(arith_fault),
-        );
+        return match conversion {
+            crate::numeric::Conversion::Narrow => Some(
+                float_to_integer_checked(kind, f)
+                    .map(|n| integer_value(kind, n))
+                    .map_err(arith_fault),
+            ),
+            crate::numeric::Conversion::Saturating => Some(Ok(integer_value(
+                kind,
+                float_to_integer_saturating(kind, f),
+            ))),
+            _ => None,
+        };
     }
     None
 }
@@ -3299,13 +3306,6 @@ fn unary(op: &str, v: Value) -> Result<Value, Fault> {
     if let Some(result) = float_unary(op, &v) {
         return result;
     }
-    // Prefix `!` on an integer is its complement (the checker rewrites it
-    // to `~`; a world evaluated unchecked may still spell it `!`).
-    let op = if op == "!" && !matches!(v, Value::Bool(_)) {
-        "~"
-    } else {
-        op
-    };
     Ok(match (op, v) {
         ("-", Value::Float(n)) => Value::Float(-n),
         ("-", Value::Float32(n)) => Value::Float32(-n),
