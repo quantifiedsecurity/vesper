@@ -4135,6 +4135,21 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.code
                     .extend([I::LocalGet(x), I::LocalGet(y), ins, I::End]);
             }
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" if kind == IntegerKind::U32 => {
+                let ins = match op {
+                    "wrapping_add" => I::I32Add,
+                    "wrapping_sub" => I::I32Sub,
+                    _ => I::I32Mul,
+                };
+                self.code.extend([
+                    I::LocalGet(x),
+                    I::I32WrapI64,
+                    I::LocalGet(y),
+                    I::I32WrapI64,
+                    ins,
+                    I::I64ExtendI32U,
+                ]);
+            }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                 let ins = match op {
                     "wrapping_add" => I::I64Add,

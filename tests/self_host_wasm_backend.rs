@@ -776,6 +776,25 @@ fn saturating_casts_run_like_the_evaluator() {
 }
 
 #[test]
+fn wrapping_word_arithmetic_runs_like_the_evaluator() {
+    port_runs_like_evaluator(&[
+        "fn add(x: u32, y: u32) -> u32 { wrapping_add(x, y) }
+         fn sub(x: u32, y: u32) -> u32 { wrapping_sub(x, y) }
+         fn mul(x: u32, y: u32) -> u32 { wrapping_mul(x, y) }
+         fn main() -> bool {
+             add(4294967295, 2) == 1 && sub(0, 1) == 4294967295 && mul(65536, 65537) == 65536
+         }",
+        "fn add(x: i32, y: i32) -> i32 { wrapping_add(x, y) }
+         fn sub(x: i32, y: i32) -> i32 { wrapping_sub(x, y) }
+         fn mul(x: i32, y: i32) -> i32 { wrapping_mul(x, y) }
+         fn main() -> bool {
+             add(2147483647, 1) == -2147483648 && sub(-2147483648, 1) == 2147483647
+                 && mul(1073741824, 2) == -2147483648
+         }",
+    ]);
+}
+
+#[test]
 fn byte_strings_run_like_the_evaluator() {
     port_runs_like_evaluator(&[r#"
         fn len(in bytes: Slice[u8]) -> u64 { bytes.len() }
