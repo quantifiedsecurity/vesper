@@ -52,13 +52,6 @@ fn step() -> usize {
         })
 }
 
-/// One program native code is emitted from.
-pub struct Stage {
-    pub name: String,
-    pub world: &'static World,
-    pub program: Program,
-}
-
 /// `w` lowered as the native backend lowers it: optimize on (lowering,
 /// `ir_opt`, inliner, drop elaboration, bounds hoisting) and off
 /// (`fip_reuse_pass`, drop elaboration).
@@ -80,29 +73,28 @@ fn native_programs(w: &World) -> Vec<(&'static str, Program)> {
     v
 }
 
-/// Every corpus world's native-path program, optimized and not. A pass
-/// that refuses a program drops that stage.
-pub fn stages() -> &'static [Stage] {
-    static S: OnceLock<Vec<Stage>> = OnceLock::new();
-    S.get_or_init(|| {
-        let mut out = vec![];
-        let quiet = quiet_panics();
-        for c in corpus().iter().step_by(step()) {
-            let w = &c.world;
-            let r = std::panic::catch_unwind(|| native_programs(w));
-            if let Ok(v) = r {
-                for (stage, program) in v {
-                    out.push(Stage {
-                        name: format!("{}@{stage}", c.name),
-                        world: w,
-                        program,
-                    });
-                }
+/// `f(name, world, program)` of every `step()`-th corpus world's
+/// native-path programs, optimized and not, in order; the number of
+/// programs. A pass that refuses a program drops that stage. The corpus
+/// streams through ([`for_each_corpus_case_where`]), so only one world's
+/// programs are alive at once: holding every world and both programs of
+/// each ran a 15.7 GiB cloud session out of memory.
+fn for_each_stage(mut f: impl FnMut(&str, &World, &Program)) -> usize {
+    let step = step();
+    let mut n = 0;
+    for_each_corpus_case_where(
+        |i| i % step == 0,
+        |_, c| {
+            let quiet = quiet_panics();
+            let r = std::panic::catch_unwind(|| native_programs(&c.world));
+            drop(quiet);
+            for (stage, program) in r.unwrap_or_default() {
+                n += 1;
+                f(&format!("{}@{stage}", c.name), &c.world, &program);
             }
-        }
-        drop(quiet);
-        out
-    })
+        },
+    );
+    n
 }
 
 /// The package's input: @vesper/place-ir's, then one `fip` flag per
@@ -177,13 +169,13 @@ fn decisions_match_rust() {
     let entry = package().entry("codegen_seq_decisions", true);
     let (mut bad, mut skipped, mut lines, mut drops, mut seqs) = (0, 0, 0, 0, 0);
     let (mut rust_time, mut vesper_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
-    for s in stages() {
-        let Some(bytes) = input(s.world, &s.program) else {
+    let programs = for_each_stage(|name, world, program| {
+        let Some(bytes) = input(world, program) else {
             skipped += 1;
-            continue;
+            return;
         };
         let mut r = String::new();
-        rust_time += time(|| r = rust_decisions(s.world, &s.program));
+        rust_time += time(|| r = rust_decisions(world, program));
         let mut v = String::new();
         vesper_time += time(|| v = entry.text(&bytes));
         lines += r.lines().count();
@@ -192,17 +184,16 @@ fn decisions_match_rust() {
         if let Some(d) = first_difference(&r, &v) {
             bad += 1;
             if bad <= 5 {
-                eprintln!("decisions: {} differs at {d}", s.name);
+                eprintln!("decisions: {name} differs at {d}");
             }
         }
-    }
+    });
     eprintln!(
-        "decisions: {bad} of {} programs differ, {skipped} not encodable; {lines} lines \
+        "decisions: {bad} of {programs} programs differ, {skipped} not encodable; {lines} lines \
          ({drops} planned drops, {seqs} sequence ops); Rust {rust_time:?}, Vesper {vesper_time:?} \
-         (decode included)",
-        stages().len()
+         (decode included)"
     );
-    assert!(stages().len() > 40, "only {} programs", stages().len());
+    assert!(programs > 40, "only {programs} programs");
     assert!(drops > 0 && seqs > 0);
     assert_eq!(bad, 0);
 }
