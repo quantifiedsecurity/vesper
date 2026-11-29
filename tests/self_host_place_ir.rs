@@ -35,56 +35,132 @@ fn step() -> usize {
 }
 
 /// One program at one pass boundary.
-pub struct Stage {
+pub struct Stage<'w> {
     pub name: String,
-    pub world: &'static World,
+    pub world: &'w World,
     pub program: Program,
 }
 
-/// Every corpus world's program after each native-path pass: lowering
-/// (with the FFI drops), then with optimize on `ir_opt`, the inliner, drop
-/// elaboration and bounds hoisting; with optimize off `fip_reuse_pass` and
-/// drop elaboration. A pass that refuses a program ends its stages.
-pub fn stages() -> &'static [Stage] {
-    static S: OnceLock<Vec<Stage>> = OnceLock::new();
-    S.get_or_init(|| {
-        let mut out = vec![];
-        let quiet = quiet_panics();
-        for c in corpus().iter().step_by(step()) {
-            let w = &c.world;
-            let r = std::panic::catch_unwind(|| {
-                let mut v = vec![];
-                let lowered = vesper::ffi_lowering::drops::lower_world(w);
-                v.push(("lower", lowered.clone()));
-                let mut p = lowered.clone();
-                if vesper::ir_opt::optimize(w, &mut p).is_ok() {
-                    v.push(("opt", p.clone()));
-                    vesper::ir_inline::inline(w, &mut p, &vesper::ir_inline::Budget::default());
-                    v.push(("inline", p.clone()));
-                    vesper::fip::elaborate_non_fip_drops(w, &mut p);
-                    v.push(("drops", p.clone()));
-                    vesper::bounds_hoist::run(&mut p);
-                    v.push(("hoist", p));
-                }
-                let mut q = lowered;
-                if vesper::ir_opt::fip_reuse_pass(w, &mut q).is_ok() {
-                    vesper::fip::elaborate_non_fip_drops(w, &mut q);
-                    v.push(("drops-unopt", q));
-                }
-                v
-            });
-            if let Ok(v) = r {
-                for (stage, program) in v {
-                    out.push(Stage {
-                        name: format!("{}@{stage}", c.name),
-                        world: w,
-                        program,
-                    });
-                }
-            }
+/// `c`'s program after each native-path pass: lowering (with the FFI
+/// drops), then with optimize on `ir_opt`, the inliner, drop elaboration
+/// and bounds hoisting; with optimize off `fip_reuse_pass` and drop
+/// elaboration. A pass that refuses a program ends its stages.
+fn stages_of(c: &Case) -> Vec<Stage<'_>> {
+    let w = &c.world;
+    let quiet = quiet_panics();
+    let r = std::panic::catch_unwind(|| {
+        let mut v = vec![];
+        let lowered = vesper::ffi_lowering::drops::lower_world(w);
+        v.push(("lower", lowered.clone()));
+        let mut p = lowered.clone();
+        if vesper::ir_opt::optimize(w, &mut p).is_ok() {
+            v.push(("opt", p.clone()));
+            vesper::ir_inline::inline(w, &mut p, &vesper::ir_inline::Budget::default());
+            v.push(("inline", p.clone()));
+            vesper::fip::elaborate_non_fip_drops(w, &mut p);
+            v.push(("drops", p.clone()));
+            vesper::bounds_hoist::run(&mut p);
+            v.push(("hoist", p));
         }
-        drop(quiet);
-        out
+        let mut q = lowered;
+        if vesper::ir_opt::fip_reuse_pass(w, &mut q).is_ok() {
+            vesper::fip::elaborate_non_fip_drops(w, &mut q);
+            v.push(("drops-unopt", q));
+        }
+        v
+    });
+    drop(quiet);
+    r.unwrap_or_default()
+        .into_iter()
+        .map(|(stage, program)| Stage {
+            name: format!("{}@{stage}", c.name),
+            world: w,
+            program,
+        })
+        .collect()
+}
+
+/// One corpus test's counts over the stages.
+#[derive(Default)]
+struct Tally {
+    /// Stages whose output differs from Rust's.
+    bad: usize,
+    /// Stages the encoder cannot express.
+    skipped: usize,
+    /// Words, lines or bytes compared.
+    amount: usize,
+    /// The first differences, as `<stage> differs at <where>`.
+    differences: Vec<String>,
+}
+
+/// Differences a test prints before it fails.
+const SHOWN_DIFFERENCES: usize = 5;
+
+impl Tally {
+    fn differs(&mut self, stage: &Stage, at: String) {
+        self.bad += 1;
+        if self.differences.len() < SHOWN_DIFFERENCES {
+            self.differences
+                .push(format!("{} differs at {at}", stage.name));
+        }
+    }
+
+    fn report(&self, test: &str) {
+        for d in &self.differences {
+            eprintln!("{test}: {d}");
+        }
+    }
+}
+
+/// Every `HARNESS_STEP`-th stage goes through the pass harness.
+const HARNESS_STEP: usize = 16;
+
+/// The `ir_opt` changes the pass harness must catch before it stops trying.
+const HARNESS_CATCHES: usize = 3;
+
+/// What the corpus tests found, from one pass over the stages.
+#[derive(Default)]
+struct Sweep {
+    stages: usize,
+    rust_round_trip: Tally,
+    dump: Tally,
+    writer: Tally,
+    json: Tally,
+    /// Identity-pass disagreements of the pass harness.
+    harness: Tally,
+    /// Lowered programs on which `ir_opt` against the identity differs.
+    caught: usize,
+}
+
+/// Every corpus test's results, from one pass over the stages of every
+/// `step()`-th corpus world. The corpus streams through
+/// ([`for_each_corpus_case_where`]) and each stage is compared by every
+/// test before the next is built, so only one world's stages are alive at
+/// once: holding every world and all six stages of each ran a 15.7 GiB
+/// cloud session out of memory. One pass keeps the passes' cost to once
+/// per world, as when the tests shared the stages.
+fn sweep() -> &'static Sweep {
+    static S: OnceLock<Sweep> = OnceLock::new();
+    S.get_or_init(|| {
+        let dump = package().entry("place_ir_dump", true);
+        let write = package().entry("place_ir_words", true);
+        let json = package().entry("place_ir_json", true);
+        let mut r = Sweep::default();
+        let step = step();
+        for_each_corpus_case_where(
+            |i| i % step == 0,
+            |_, c| {
+                for s in stages_of(&c) {
+                    rust_round_trip(&s, &mut r.rust_round_trip);
+                    vesper_dump(&dump, &s, &mut r.dump);
+                    vesper_writer(&write, &s, &mut r.writer);
+                    vesper_json(&json, &s, &mut r.json);
+                    pass_harness(&write, &s, r.stages, &mut r.harness, &mut r.caught);
+                    r.stages += 1;
+                }
+            },
+        );
+        r
     })
 }
 
@@ -92,78 +168,73 @@ fn debug(p: &Program) -> String {
     format!("{p:#?}")
 }
 
+fn rust_round_trip(s: &Stage, t: &mut Tally) {
+    let Some((w, pool)) = ir_words::program_words(&s.program) else {
+        t.skipped += 1;
+        return;
+    };
+    t.amount += w.len();
+    let back = ir_words::decode_program(&w, &pool);
+    if let Some(d) = first_difference(&debug(&s.program), &debug(&back)) {
+        t.differs(s, d);
+    }
+}
+
 #[test]
 fn rust_round_trip_is_debug_equal() {
-    let (mut bad, mut skipped, mut words) = (0, 0, 0usize);
-    for s in stages() {
-        let Some((w, pool)) = ir_words::program_words(&s.program) else {
-            skipped += 1;
-            continue;
-        };
-        words += w.len();
-        let back = ir_words::decode_program(&w, &pool);
-        if let Some(d) = first_difference(&debug(&s.program), &debug(&back)) {
-            bad += 1;
-            if bad <= 5 {
-                eprintln!("rust round trip: {} differs at {d}", s.name);
-            }
-        }
-    }
+    let (r, stages) = (&sweep().rust_round_trip, sweep().stages);
+    r.report("rust round trip");
     eprintln!(
-        "rust round trip: {bad} of {} stages differ, {skipped} not encodable, {words} words",
-        stages().len()
+        "rust round trip: {} of {stages} stages differ, {} not encodable, {} words",
+        r.bad, r.skipped, r.amount
     );
-    assert!(stages().len() > 50, "only {} stages", stages().len());
-    assert_eq!(bad, 0);
+    assert!(stages > 50, "only {stages} stages");
+    assert_eq!(r.bad, 0);
+}
+
+fn vesper_dump(dump: &Entry, s: &Stage, t: &mut Tally) {
+    let Some((input, _)) = ir_words::program_input(s.world, &s.program) else {
+        t.skipped += 1;
+        return;
+    };
+    let r = ir_words::dump(&s.program);
+    t.amount += r.lines().count();
+    if let Some(d) = first_difference(&r, &dump.text(&input)) {
+        t.differs(s, d);
+    }
 }
 
 #[test]
 fn vesper_dump_matches_rust() {
-    let dump = package().entry("place_ir_dump", true);
-    let (mut bad, mut skipped, mut lines) = (0, 0, 0);
-    for s in stages() {
-        let Some((input, _)) = ir_words::program_input(s.world, &s.program) else {
-            skipped += 1;
-            continue;
-        };
-        let r = ir_words::dump(&s.program);
-        lines += r.lines().count();
-        if let Some(d) = first_difference(&r, &dump.text(&input)) {
-            bad += 1;
-            if bad <= 5 {
-                eprintln!("dump: {} differs at {d}", s.name);
-            }
-        }
-    }
+    let (r, stages) = (&sweep().dump, sweep().stages);
+    r.report("dump");
     eprintln!(
-        "dump: {bad} of {} stages differ, {skipped} not encodable, {lines} lines",
-        stages().len()
+        "dump: {} of {stages} stages differ, {} not encodable, {} lines",
+        r.bad, r.skipped, r.amount
     );
-    assert_eq!(bad, 0);
+    assert_eq!(r.bad, 0);
+}
+
+fn vesper_writer(write: &Entry, s: &Stage, t: &mut Tally) {
+    let Some((input, pool)) = ir_words::program_input(s.world, &s.program) else {
+        t.skipped += 1;
+        return;
+    };
+    let back = ir_words::decode_program(&write.words(&input), &pool);
+    if let Some(d) = first_difference(&debug(&s.program), &debug(&back)) {
+        t.differs(s, d);
+    }
 }
 
 #[test]
 fn vesper_writer_round_trip_is_debug_equal() {
-    let write = package().entry("place_ir_words", true);
-    let (mut bad, mut skipped) = (0, 0);
-    for s in stages() {
-        let Some((input, pool)) = ir_words::program_input(s.world, &s.program) else {
-            skipped += 1;
-            continue;
-        };
-        let back = ir_words::decode_program(&write.words(&input), &pool);
-        if let Some(d) = first_difference(&debug(&s.program), &debug(&back)) {
-            bad += 1;
-            if bad <= 5 {
-                eprintln!("writer: {} differs at {d}", s.name);
-            }
-        }
-    }
+    let (r, stages) = (&sweep().writer, sweep().stages);
+    r.report("writer");
     eprintln!(
-        "writer: {bad} of {} stages differ, {skipped} not encodable",
-        stages().len()
+        "writer: {} of {stages} stages differ, {} not encodable",
+        r.bad, r.skipped
     );
-    assert_eq!(bad, 0);
+    assert_eq!(r.bad, 0);
 }
 
 /// ir_words::program_json_input with serde_json as the serializer (the
@@ -176,30 +247,27 @@ fn json_input(program: &Program) -> Option<Vec<u8>> {
     )
 }
 
+fn vesper_json(json: &Entry, s: &Stage, t: &mut Tally) {
+    let Some(input) = json_input(&s.program) else {
+        t.skipped += 1;
+        return;
+    };
+    let expected = serde_json::to_string_pretty(&s.program).expect("serialize Place IR");
+    t.amount += expected.len();
+    if let Some(d) = first_difference(&expected, &json.text(&input)) {
+        t.differs(s, d);
+    }
+}
+
 #[test]
 fn vesper_json_matches_rust() {
-    let json = package().entry("place_ir_json", true);
-    let (mut bad, mut skipped, mut bytes) = (0, 0, 0usize);
-    for s in stages() {
-        let Some(input) = json_input(&s.program) else {
-            skipped += 1;
-            continue;
-        };
-        let expected = serde_json::to_string_pretty(&s.program).expect("serialize Place IR");
-        bytes += expected.len();
-        let actual = json.text(&input);
-        if let Some(d) = first_difference(&expected, &actual) {
-            bad += 1;
-            if bad <= 5 {
-                eprintln!("json: {} differs at {d}", s.name);
-            }
-        }
-    }
+    let (r, stages) = (&sweep().json, sweep().stages);
+    r.report("json");
     eprintln!(
-        "json: {bad} of {} stages differ, {skipped} not encodable, {bytes} bytes",
-        stages().len()
+        "json: {} of {stages} stages differ, {} not encodable, {} bytes",
+        r.bad, r.skipped, r.amount
     );
-    assert_eq!(bad, 0);
+    assert_eq!(r.bad, 0);
 }
 
 #[test]
@@ -615,10 +683,14 @@ fn place_ir_cost() {
         return;
     }
     let write = package().entry("place_ir_words", true);
-    let lowered: Vec<&Stage> = stages()
+    let step = step();
+    let cases = corpus_cases_where(|i| i % step == 0);
+    let owned: Vec<Stage> = cases
         .iter()
+        .flat_map(stages_of)
         .filter(|s| s.name.ends_with("@lower"))
         .collect();
+    let lowered: Vec<&Stage> = owned.iter().collect();
     let inputs: Vec<(Vec<u8>, ir_words::Pool)> = lowered
         .iter()
         .filter_map(|s| ir_words::program_input(s.world, &s.program))
@@ -751,35 +823,22 @@ fn place_ir_measured_decode(outputs: &[Vec<u64>], inputs: &[(Vec<u8>, ir_words::
     }
 }
 
-/// The pass harness with the identity pass on both sides agrees at every
-/// boundary, and catches a real difference: `ir_opt` on the Rust side
-/// against the Vesper identity must differ on some world.
-/// Every `HARNESS_STEP`-th stage goes through the pass harness.
-const HARNESS_STEP: usize = 16;
-
-#[test]
-fn pass_harness_agrees_on_identity_and_catches_a_pass() {
-    let write = package().entry("place_ir_words", true);
-    let (mut bad, mut caught, mut skipped) = (0, 0, 0);
-    // The IR check runs twice per case and takes seconds on the larger
-    // programs in a debug build, so every sixteenth stage (the other
-    // tests already cover every stage; this one checks the harness).
-    for s in stages().iter().step_by(HARNESS_STEP) {
+/// The pass harness on stage number `position`: the identity pass on both
+/// sides must agree at every `HARNESS_STEP`-th stage, and `ir_opt` on the
+/// Rust side against the Vesper identity must differ on some lowered
+/// program (tried until it has changed [`HARNESS_CATCHES`] of them). The
+/// IR check runs twice per case and takes seconds on the larger programs
+/// in a debug build, so every sixteenth stage (the other tests already
+/// cover every stage; this one checks the harness).
+fn pass_harness(write: &Entry, s: &Stage, position: usize, t: &mut Tally, caught: &mut usize) {
+    if position % HARNESS_STEP == 0 {
         let same = ir_words::compare_pass(s.world, &s.program, |_| {}, |i| write.words(i));
-        skipped += same.skipped as usize;
+        t.skipped += same.skipped as usize;
         if !same.agrees() {
-            bad += 1;
-            if bad <= 5 {
-                eprintln!("pass harness: {} identity differs: {same:?}", s.name);
-            }
+            t.differs(s, format!("the identity: {same:?}"));
         }
     }
-    // `ir_opt` against the identity, on lowered programs until it has
-    // changed three of them.
-    for s in stages().iter().filter(|s| s.name.ends_with("@lower")) {
-        if caught == 3 {
-            break;
-        }
+    if *caught < HARNESS_CATCHES && s.name.ends_with("@lower") {
         let opt = ir_words::compare_pass(
             s.world,
             &s.program,
@@ -788,12 +847,24 @@ fn pass_harness_agrees_on_identity_and_catches_a_pass() {
             },
             |i| write.words(i),
         );
-        caught += (!opt.agrees()) as usize;
+        *caught += (!opt.agrees()) as usize;
     }
+}
+
+#[test]
+fn pass_harness_agrees_on_identity_and_catches_a_pass() {
+    let r = sweep();
+    r.harness.report("pass harness");
     eprintln!(
-        "pass harness: {bad} of {} identity cases differ, {skipped} skipped; ir_opt vs identity differs on {caught} worlds",
-        stages().len().div_ceil(HARNESS_STEP)
+        "pass harness: {} of {} identity cases differ, {} skipped; ir_opt vs identity differs on {} worlds",
+        r.harness.bad,
+        r.stages.div_ceil(HARNESS_STEP),
+        r.harness.skipped,
+        r.caught
     );
-    assert_eq!(bad, 0);
-    assert!(caught > 0, "the harness never saw ir_opt change a program");
+    assert_eq!(r.harness.bad, 0);
+    assert!(
+        r.caught > 0,
+        "the harness never saw ir_opt change a program"
+    );
 }
