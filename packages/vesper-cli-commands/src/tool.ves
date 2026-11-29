@@ -1,0 +1,393 @@
+// The hand-off to `vesper-<tool>` programs (src/tool_commands.rs, #2906):
+// which commands the compiler runs itself, the known tools, finding a
+// tool's executable beside `vesper` or on PATH, running it with the
+// standard streams, and `vesper build --tee`'s `vesper-tee measure`. The
+// hybrid's driver (@vesper/driver-commands) and the Rust-free `vesper`
+// (@vesper/cli) both run it.
+use @vesper/driver::{Args, args_count, eq};
+use @vesper-std/env::{var_bytes, current_exe_bytes, os, os_windows};
+use @vesper-std/process::{
+    command_path, arg_bytes as proc_arg, env_bytes as proc_env, spawn, wait, release
+};
+use @vesper-std/fs::{IoError, is_executable_path, canonicalize_path, not_found};
+use super::{
+    Ascii, PrintFailed, arg, ascii_letter, byte_at, fail, io_error_text, join, parent, print_panic,
+    push_decimal, same, span_at
+};
+
+// A child killed by a signal exits with SIGNAL_EXIT_BASE plus the signal.
+const SIGNAL_EXIT_BASE: i64 = 128;
+// `tool_commands::COMPILER_ENV`: names this executable to every tool it runs,
+// so a tool that asks the compiler (`vesper tool-facts`, #2670) asks this one.
+const COMPILER_ENV: Str = "VESPER_COMPILER";
+
+// `COMPILER_COMMANDS` of src/main.rs: the commands the compiler binary runs
+// itself (the compile commands never reach `run`).
+pub fn compiler_command(in command: Slice[u8]) -> bool {
+    eq(in command, in "build")
+        || eq(in command, in "check")
+        || eq(in command, in "doc")
+        || eq(in command, in "ebpf")
+        || eq(in command, in "emit")
+        || eq(in command, in "fmt")
+        || eq(in command, in "forge")
+        || eq(in command, in "graph")
+        || eq(in command, in "jit")
+        || eq(in command, in "lint")
+        || eq(in command, in "lsp")
+        || eq(in command, in "proof-audit")
+        || eq(in command, in "run")
+        || eq(in command, in "sim-host")
+        || eq(in command, in "test")
+        || eq(in command, in "tool-facts")
+        || eq(in command, in "verify")
+}
+
+// `tool_commands::TOOLS`: subcommands served by `vesper-<name>` binaries.
+pub fn tool(in command: Slice[u8]) -> bool {
+    eq(in command, in "attest")
+        || eq(in command, in "audit")
+        || eq(in command, in "bench")
+        || eq(in command, in "cas")
+        || eq(in command, in "fuzz")
+        || eq(in command, in "grammar")
+        || eq(in command, in "highlight")
+        || eq(in command, in "json")
+        || eq(in command, in "migrate")
+        || eq(in command, in "publish")
+        || eq(in command, in "replay")
+        || eq(in command, in "resolve")
+        || eq(in command, in "sbom")
+        || eq(in command, in "semver")
+        || eq(in command, in "shot")
+        || eq(in command, in "simd")
+        || eq(in command, in "top")
+        || eq(in command, in "traceparent")
+}
+
+// A name an external `vesper-<name>` may have: nonempty ASCII letters,
+// digits, `-` and `_`.
+pub fn tool_name(in name: Slice[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    for i in 0..name.len() {
+        let byte = byte_at(in name, i);
+        let allowed = (byte >= Ascii::Digit0 && byte <= Ascii::Digit9)
+            || ascii_letter(byte)
+            || byte == Ascii::Dash
+            || byte == Ascii::Underscore;
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+// `unknown command '<command>'; see --help` (the end of `cli()`).
+pub fn unknown_command(in command: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "unknown command '".as_bytes());
+    message.extend(in command);
+    message.extend(in "'; see --help".as_bytes());
+    fail(in message.as_slice())
+}
+
+// `binary_name`: `vesper-<tool>` plus the host's executable suffix.
+fn binary_name(in subcommand: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in "vesper-".as_bytes());
+    name.extend(in subcommand);
+    if os() == os_windows() {
+        name.extend(in ".exe".as_bytes());
+    }
+    name
+}
+
+// `is_executable`: a regular file (following links), with an execute bit
+// on Unix.
+fn executable(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    is_executable_path(in path)
+}
+
+// The directory of `env::current_exe()` (`canonical`: of its canonical
+// path), and whether there is none.
+fn exe_parent_dir(canonical: bool, inout none: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
+    let exe = handle Fail[IoError] in {
+        let exe_path = current_exe_bytes();
+        if canonical {
+            Option::Some(canonicalize_path(in exe_path.as_slice()))
+        } else {
+            Option::Some(exe_path)
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    match exe {
+        Option::Some(exe_path) => parent(in exe_path.as_slice(), windows, inout none),
+        Option::None => {
+            none = true;
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+// The candidates in one directory beside the executable: Cargo puts the
+// tools beside `vesper`, Bazel at `<bin>/crates/vesper-tools/bin/`.
+fn in_exe_dir(
+    in dir: Slice[u8],
+    in name: Slice[u8],
+    windows: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let direct = join(in dir, in name, windows);
+    if executable(in direct.as_slice()) {
+        return direct;
+    }
+    let tools = join(in dir, in "../crates/vesper-tools/bin".as_bytes(), windows);
+    let bazel = join(in tools.as_slice(), in name, windows);
+    if executable(in bazel.as_slice()) {
+        return bazel;
+    }
+    ChunkSeq::new[u8]()
+}
+
+// `env::split_paths` of one entry boundary: Unix splits on `:`; Windows
+// on `;` outside double quotes, and drops the quotes.
+fn path_entries(in path: Slice[u8], windows: bool) -> ChunkSeq[u64] {
+    // Each entry as (start, end) into `path`; quotes are stripped later.
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut start: u64 = 0;
+    let mut quoted = false;
+    for i in 0..path.len() {
+        let byte = byte_at(in path, i);
+        if windows && byte == Ascii::DoubleQuote {
+            quoted = !quoted;
+        } else if (!windows && byte == Ascii::Colon)
+            || (windows && !quoted && byte == Ascii::Semicolon)
+        {
+            spans.push(start);
+            spans.push(i);
+            start = wrapping_add(i, 1);
+        }
+    }
+    spans.push(start);
+    spans.push(path.len());
+    spans
+}
+
+// `locate`: the tool's executable, or empty when there is none.
+pub fn locate(in subcommand: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
+    let name = binary_name(in subcommand);
+    let mut no_exe = false;
+    let exe_dir = exe_parent_dir(false, inout no_exe);
+    if !no_exe {
+        let found = in_exe_dir(in exe_dir.as_slice(), in name.as_slice(), windows);
+        if found.len() != 0 {
+            return found;
+        }
+        // A symlinked `vesper` (an install prefix, a Bazel runfiles tree)
+        // also finds tools beside its target.
+        let mut no_canonical = false;
+        let canonical = exe_parent_dir(true, inout no_canonical);
+        if !no_canonical && !same(in canonical.as_slice(), in exe_dir.as_slice()) {
+            let found = in_exe_dir(in canonical.as_slice(), in name.as_slice(), windows);
+            if found.len() != 0 {
+                return found;
+            }
+        }
+    }
+    let path = match var_bytes(in "PATH") {
+        Option::Some(path_value) => path_value,
+        Option::None => return ChunkSeq::new[u8](),
+    };
+    let spans = path_entries(in path.as_slice(), windows);
+    let count = spans.len() / 2;
+    for k in 0..count {
+        let span_start = span_at(in spans.as_slice(), wrapping_mul(k, 2));
+        let span_end = span_at(in spans.as_slice(), wrapping_add(wrapping_mul(k, 2), 1));
+        let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in span_start..span_end {
+            let byte = byte_at(in path.as_slice(), i);
+            if !(windows && byte == Ascii::DoubleQuote) {
+                dir.push(byte);
+            }
+        }
+        let candidate = join(in dir.as_slice(), in name.as_slice(), windows);
+        if executable(in candidate.as_slice()) {
+            return candidate;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+pub fn has_arg(in args: Args, in needle: Str) -> bool {
+    let n = args_count(in args);
+    for i in 1..n {
+        let arg_buf = arg(in args, i);
+        if eq(in arg_buf.as_slice(), in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+// `missing`: a known tool whose binary is not there.
+pub fn missing(in subcommand: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "`vesper ".as_bytes());
+    message.extend(in subcommand);
+    message.extend(in "` is provided by the `vesper-".as_bytes());
+    message.extend(in subcommand);
+    message.extend(
+        in "` tool, which was not found next to the vesper executable or on PATH; build it with `cargo build -p vesper-tools` (or `bazel build //crates/vesper-tools:all`) and install it beside vesper"
+            .as_bytes()
+    );
+    fail(in message.as_slice())
+}
+
+// `run` and `exit_code`: the tool with the arguments after the command,
+// inheriting the standard streams; its exit code, 128 plus the signal that
+// killed it, or 1.
+pub fn run_tool(
+    in binary: Slice[u8],
+    in args: Args
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
+    let mut command = command_path(in binary);
+    let n = args_count(in args);
+    for i in 1..n {
+        let arg_buf = arg(in args, i);
+        proc_arg(inout command, in arg_buf.as_slice());
+    }
+    // As `tool_commands::run` does: a tool whose compiler is not beside it
+    // (Bazel's `shipped/vesper`) still finds this one.
+    let exe = handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    match exe {
+        Option::Some(path) => proc_env(inout command, in COMPILER_ENV, in path.as_slice()),
+        Option::None => {},
+    }
+    let mut child = match spawn(command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return spawn_failed(in binary, e),
+    };
+    let waited = wait(inout child);
+    release(child);
+    match waited {
+        Result::Ok(status) => {
+            if status.exited {
+                status.code
+            } else if status.signal != 0 {
+                wrapping_add(SIGNAL_EXIT_BASE, widen_i64(status.signal))
+            } else {
+                1
+            }
+        },
+        Result::Err(e) => spawn_failed(in binary, e),
+    }
+}
+
+// `measure_tee` of src/main.rs for `vesper build --tee` (hd_step group 1,
+// #1896): `vesper-tee measure <path>` with the CLI's standard streams; 0,
+// or 1 once its error is printed.
+pub fn measure_tee(in path: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    handle Fail[PrintFailed] in {
+        tee_measure(in path)
+    } with {
+        return v => v,
+        raise(failure, _) => print_panic(failure),
+    }
+}
+
+fn tee_measure(
+    in path: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
+    let binary = locate(in "tee".as_bytes());
+    if binary.len() == 0 {
+        return missing(in "tee".as_bytes());
+    }
+    let mut command = command_path(in binary.as_slice());
+    proc_arg(inout command, in "measure".as_bytes());
+    proc_arg(inout command, in path);
+    let mut child = match spawn(command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return spawn_failed(in binary.as_slice(), e),
+    };
+    let waited = wait(inout child);
+    release(child);
+    let code = match waited {
+        Result::Ok(status) => {
+            if status.exited {
+                status.code
+            } else if status.signal != 0 {
+                wrapping_add(SIGNAL_EXIT_BASE, widen_i64(status.signal))
+            } else {
+                1
+            }
+        },
+        Result::Err(e) => return spawn_failed(in binary.as_slice(), e),
+    };
+    if code == 0 {
+        return 0;
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "vesper-tee could not measure ".as_bytes());
+    message.extend(in path);
+    message.extend(in " (exit ".as_bytes());
+    if code < 0 {
+        message.push(Ascii::Dash);
+        push_decimal(inout message, wrapping_sub(0, wrapping_u64(code)));
+    } else {
+        push_decimal(inout message, wrapping_u64(code));
+    }
+    message.push(Ascii::RightParen);
+    fail(in message.as_slice())
+}
+
+// `{binary}: {e}`.
+pub fn spawn_failed(in binary: Slice[u8], e: IoError) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in binary);
+    message.extend(in ": ".as_bytes());
+    if e.kind == not_found() && e.os == 0 {
+        message.extend(in "program not found".as_bytes());
+    } else {
+        let word = widen_u64(e.kind) | (widen_u64(e.os) << 32);
+        let detail = io_error_text(word);
+        message.extend(in detail.as_slice());
+    }
+    fail(in message.as_slice())
+}
+
+// `tool_commands::dispatch` for a command that is not the compiler's
+// (`args` holds the command, then its arguments): a known tool runs, or
+// says it is missing; another name runs a `vesper-<name>` found beside
+// `vesper` or on PATH, or is an unknown command.
+pub fn run_tool_command(
+    in args: Args
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
+    let command = arg(in args, 0);
+    let command_name = command.as_slice();
+    if !tool(in command_name) {
+        // Unknown commands keep the compiler's error unless a tool exists.
+        if !tool_name(in command_name) {
+            return unknown_command(in command_name);
+        }
+        let found = locate(in command_name);
+        if found.len() == 0 {
+            return unknown_command(in command_name);
+        }
+        return run_tool(in found.as_slice(), in args);
+    }
+    let found = locate(in command_name);
+    if found.len() == 0 {
+        return missing(in command_name);
+    }
+    run_tool(in found.as_slice(), in args)
+}

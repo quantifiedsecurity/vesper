@@ -11,20 +11,22 @@
 // is not here yet and exits with 1, except `build` of a package's native
 // executable (build.ves, #2918) and `check` and `emit` through the compile
 // commands' front (front.ves, #2922), which answers what its Vesper host
-// runs and says the rest is not here yet. `fmt`, `graph` and `ebpf check`
-// (without `--load`) run in Vesper end to end through @vesper/cli-commands,
-// as the hybrid's driver runs them (#2906); `run`, `emit ir`, the verified
-// build and the `lsp` loop join as they leave the Rust engines.
+// runs and says the rest is not here yet. `fmt`, `graph`, `ebpf check`
+// (without `--load`) and the hand-off to `vesper-<tool>` programs run in
+// Vesper end to end through @vesper/cli-commands, as the hybrid's driver
+// runs them (#2906); `run`, `emit ir`, the verified build and the `lsp`
+// loop join as they leave the Rust engines.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper-std/env::{arg_bytes, arg_count, os_name};
 use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
 use self::build::run_build;
 use self::front::front_command;
-use @vesper/cli-commands::{PrintFailed, delegate, print_panic};
+use @vesper/cli-commands::{Ascii, PrintFailed, byte_at, delegate, print_panic};
 use @vesper/cli-commands::ebpf::{run_ebpf};
 use @vesper/cli-commands::fmt::{run_fmt};
 use @vesper/cli-commands::graph::{run_graph};
+use @vesper/cli-commands::tool::{compiler_command, run_tool_command, unknown_command};
 use @vesper/cli-engine-commands::doc::{run_doc};
 use @vesper/cli-engine-commands::forge::{run_forge};
 use @vesper/cli-engine-commands::lint::{run_lint};
@@ -138,6 +140,26 @@ fn shared_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[
     wrapping_u64(code)
 }
 
+// The exit status of a command that is not the compiler's: an option is an
+// unknown command, and anything else runs its `vesper-<tool>` (or is
+// unknown), as the hybrid's driver does (`tool_commands::dispatch`).
+fn tool_command(
+    in name: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let args = command_args();
+    let code = handle Fail[PrintFailed] in {
+        if name.len() != 0 && byte_at(in name, 0) == Ascii::Dash {
+            unknown_command(in name)
+        } else {
+            run_tool_command(in args)
+        }
+    } with {
+        return v => v,
+        raise(failure, _) => print_panic(failure),
+    };
+    wrapping_u64(code)
+}
+
 fn route()
     -> u64 eff [
         Ffi[StdFs],
@@ -179,6 +201,9 @@ fn route()
     }
     if eq(in name, in FMT) || eq(in name, in GRAPH) || eq(in name, in EBPF) {
         return shared_command(in name);
+    }
+    if !compiler_command(in name) {
+        return tool_command(in name);
     }
     not_yet(in name)
 }
