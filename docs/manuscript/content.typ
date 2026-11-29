@@ -617,7 +617,7 @@ With these rules every slot is chosen from at most two tokens after the head wor
 
 *Associated type projections.* `[T as Trait[U]]::Assoc` selects the associated type named by that trait and its arguments for `T`. The current frontend also accepts the legacy `<T as Trait[U]>::Assoc` spelling. The bracketed form can appear within another type, as in `[[T as Trait[U]]::Assoc; 4]`.
 
-Standalone Stage 2 resolves projections in function types and local annotations for concrete conformances of traits without type arguments. A model selected in the surrounding scope supplies the binding when it applies.
+Standalone Stage 2 resolves projections in function types and local annotations for concrete conformances of traits without type arguments. A model method resolves `Self::Assoc` through its own conformance. Elsewhere, a model selected in the surrounding scope supplies the binding when it applies.
 
 *Model selection scopes.* `with model ByX { ... }` selects `ByX` while type-checking its body. The expression has the body's result and effects, and subsequent statements use the surrounding model selection. A nested selection takes precedence within its body. Standalone Stage 2 applies this selection to static trait calls before emitting Wasm.
 

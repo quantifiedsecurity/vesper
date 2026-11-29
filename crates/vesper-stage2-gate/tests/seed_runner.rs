@@ -196,8 +196,14 @@ fn stage2_wasm_uses_the_projected_integer_width() {
         let source = r#"
 copy struct Point { n: u8 }
 trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
-impl Score for Point { type Out = u8; fn score(in self) -> u8 { self.n } }
-model Wide: Score for Point { type Out = u64; fn score(in self) -> u64 { self.n :> u64 } }
+impl Score for Point { type Out = u8; fn score(in self) -> Self::Out { self.n } }
+model Wide: Score for Point {
+    type Out = u64;
+    fn score(in self) -> [Self as Score]::Out {
+        let value: Self::Out = 255 +% 3;
+        value
+    }
+}
 fn answer() -> [Point as Score]::Out { 255 +% 3 }
 fn main() -> u64 {
     let narrow: Point::Out = answer();
@@ -205,7 +211,9 @@ fn main() -> u64 {
         let v: [Point as Score]::Out = 255 +% 3;
         v
     };
-    if wide == 258 { (narrow :> u64) +% 40u64 } else { wide }
+    let point = Point { n: 42 };
+    let method = with model Wide { point.score() };
+    if wide == 258 && method == 258 && narrow == 2 { point.score() :> u64 } else { method }
 }"#;
         let component = build(&compiler, &dir, "associated-type-width", source).unwrap();
         assert_eq!(
