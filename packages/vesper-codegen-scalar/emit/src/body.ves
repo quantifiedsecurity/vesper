@@ -61,6 +61,7 @@ use @vesper/cranelift::{
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
+use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::bytes::{compare_bytes, find_bytes, seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
@@ -214,6 +215,10 @@ const SEQ_EMPTY: Str = "vesper_seq_empty";
 // A `ChunkSeq`'s `resize` and `extend` (#2750).
 const SEQ_RESIZE: u64 = 38;
 const SEQ_EXTEND: u64 = 39;
+// `SeqOp::BoundsGuard` (#2653), and where its form's terms start among
+// its operands (after `lo`, `hi` and the sequence).
+const SEQ_BOUNDS_GUARD: u64 = 51;
+const GUARD_TERMS_AT: u64 = 3;
 // What `seq_reserve_then` stores once the room is there (`Tail::form`).
 const TAIL_PUSH: u64 = 0;
 const TAIL_RESIZE: u64 = 1;
@@ -2662,6 +2667,7 @@ impl Body {
         inout b: Builder,
         inout m: Module,
         inout w: Words,
+        in ops: ChunkSeq[u64],
         x: Value,
         y: Value,
         z: Value,
@@ -2709,6 +2715,30 @@ impl Body {
         if form == SEQ_STR_RESERVE {
             self.ensure_runtime(inout b, inout m);
             return str_reserve(inout b, inout m, x, y);
+        }
+        if hoisted
+            && (form == SEQ_SET
+                || form == SEQ_SLICE_SET
+                || form == SEQ_TRY_SET
+                || form == SEQ_SLICE_TRY_SET)
+        {
+            // A store `bounds_hoist` proved in bounds (`hoisted_seq_op`'s
+            // `Set` and `TrySet`): the element stored with no check.
+            let stride = w.next();
+            let kind = w.next();
+            let (handle, start, _) = if form == SEQ_SLICE_SET || form == SEQ_SLICE_TRY_SET {
+                self.seq_view(inout b, x)
+            } else {
+                self.chunk_view(inout b, x)
+            };
+            let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
+            self.store_elem(inout b, addr, z, stride, kind);
+            let stored = if form == SEQ_SET || form == SEQ_SLICE_SET {
+                0
+            } else {
+                1
+            };
+            return ins_iconst(inout b, ty_i64(), stored);
         }
         if form == SEQ_TRY_SET || form == SEQ_SLICE_TRY_SET {
             let slice = form == SEQ_SLICE_TRY_SET;
@@ -2790,6 +2820,9 @@ impl Body {
             let some = ins_icmp_imm(inout b, cc_ne(), len, 0);
             seq_set_len_if(inout b, x, some, zero);
             return zero;
+        }
+        if form == SEQ_BOUNDS_GUARD {
+            return self.seq_bounds_guard(inout b, inout w, in ops, x, y, z);
         }
         if form == SEQ_SUB_SLICE {
             let chunk = w.next() != 0;
@@ -3265,6 +3298,84 @@ impl Body {
         };
         self.reserve_then(inout b, inout m, x, next, local, in steps, t);
         ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `SeqOp::BoundsGuard` (`hoisted_seq_op`): the guarded sequence's
+    // view (`seq_cached_view`), then `bounds_guard` over `lo` (`x`) and
+    // `hi` (`y`) with the form's terms from the operands after the
+    // sequence (`z`).
+    fn seq_bounds_guard(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        in ops: ChunkSeq[u64],
+        x: Value,
+        y: Value,
+        z: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let inclusive = w.next() != 0;
+        let negated = w.next() != 0;
+        let np = w.next();
+        let nm = w.next();
+        let scaled = w.next() != 0;
+        let nop = w.next();
+        let nom = w.next();
+        let width = w.next();
+        let has_ok = w.next() != 0;
+        let mut at = GUARD_TERMS_AT;
+        let mut plus: ChunkSeq[Value] = ChunkSeq::new[Value]();
+        for _ in 0..np {
+            plus.push(self.value(at64(in ops, at)));
+            at = wrapping_add(at, 1);
+        }
+        let mut minus: ChunkSeq[Value] = ChunkSeq::new[Value]();
+        for _ in 0..nm {
+            minus.push(self.value(at64(in ops, at)));
+            at = wrapping_add(at, 1);
+        }
+        let mut scale = x;
+        let mut outer_plus: ChunkSeq[Value] = ChunkSeq::new[Value]();
+        let mut outer_minus: ChunkSeq[Value] = ChunkSeq::new[Value]();
+        if scaled {
+            scale = self.value(at64(in ops, at));
+            at = wrapping_add(at, 1);
+            for _ in 0..nop {
+                outer_plus.push(self.value(at64(in ops, at)));
+                at = wrapping_add(at, 1);
+            }
+            for _ in 0..nom {
+                outer_minus.push(self.value(at64(in ops, at)));
+                at = wrapping_add(at, 1);
+            }
+        }
+        let ok = if has_ok {
+            self.value(at64(in ops, at))
+        } else {
+            x
+        };
+        let (_, _, len) = if chunk {
+            self.chunk_view(inout b, z)
+        } else {
+            self.seq_view(inout b, z)
+        };
+        bounds_guard(
+            inout b,
+            inclusive,
+            negated,
+            has_ok,
+            x,
+            y,
+            ok,
+            len,
+            in plus.as_slice(),
+            in minus.as_slice(),
+            scaled,
+            scale,
+            in outer_plus.as_slice(),
+            in outer_minus.as_slice(),
+            width
+        )
     }
 
     // `resize` (the walk's hosted path): a shorter length stored at once,
@@ -4791,7 +4902,7 @@ impl Body {
             self.copy_words(inout b, from, to, size);
             to
         } else if kind == INST_SEQ {
-            let v = self.seq(inout b, inout m, inout w, x, y, z, dest);
+            let v = self.seq(inout b, inout m, inout w, in ops, x, y, z, dest);
             if is_invalid(v) {
                 return false;
             }

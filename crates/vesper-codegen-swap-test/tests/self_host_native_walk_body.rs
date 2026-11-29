@@ -6330,6 +6330,104 @@ fn vesper_field_extend_matches() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FIELD_EXTEND_EMITTED: u64 = 6;
 
+/// Counted loops `bounds_hoist` guards (#2653): a bound that is not the
+/// sequence's own length gets a `BoundsGuard` before the loop and
+/// unchecked `Hoisted(Get)`, `Hoisted(Set)` and `Hoisted(TrySet)`
+/// accesses in its fast copy, as resonance's `p_accumulate` and tensor's
+/// `s_add_assign` do; over a slice lent `inout`, and over a `ChunkSeq`
+/// read at an offset (a guard with a `plus` term).
+const GUARDED_LOOPS: &str = "
+fn acc_min(inout out: Slice[u32], in x: Slice[u32]) eff [Fail[RuntimeError]] {
+    let mut n = out.len();
+    if x.len() < n {
+        n = x.len();
+    }
+    for k in 0..n {
+        let v = wrapping_add(out[k], x[k]);
+        out.set(k, v);
+    }
+}
+
+fn mark(inout out: Slice[u32], n: u64) -> u64 {
+    let mut stored: u64 = 0;
+    for k in 0..n {
+        if out.try_set(k, 9) {
+            stored = wrapping_add(stored, 1);
+        }
+    }
+    stored
+}
+
+fn sum_next(in s: ChunkSeq[u64], n: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut acc: u64 = 0;
+    for k in 0..n {
+        acc = wrapping_add(acc, s[wrapping_add(k, 1)]);
+    }
+    acc
+}
+
+fn run(inout a: ChunkSeq[u32], in c: ChunkSeq[u32], in w: ChunkSeq[u64]) -> u64 eff [Fail[RuntimeError]] {
+    acc_min(inout a[0..a.len()], in c.as_slice());
+    let marked = mark(inout a[0..a.len()], 50);
+    wrapping_add(marked, wrapping_add(sum_next(in w, 30), sum_next(in w, 2)))
+}
+
+fn main() -> i64 {
+    let mut a: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut c: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..40 {
+        a.push(wrapping_u32(i));
+        c.push(wrapping_u32(wrapping_mul(i, 3)));
+        w.push(wrapping_mul(i, 7));
+    }
+    let r = handle Fail[RuntimeError] in {
+        run(inout a, in c, in w)
+    } with {
+        return value => value,
+        raise(error, resume) => 5,
+    };
+    wrapping_i64(widen_u64(a.try_get(3).unwrap_or(0)) ^ r)
+}
+";
+
+#[test]
+fn vesper_guarded_loops_match() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(GUARDED_LOOPS);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("guarded_loops", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "guarded_loops (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_GUARDED_LOOPS_EMITTED / 2
+            } else {
+                MIN_GUARDED_LOOPS_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} guarded-loop functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `GUARDED_LOOPS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_GUARDED_LOOPS_EMITTED: u64 = 14;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
