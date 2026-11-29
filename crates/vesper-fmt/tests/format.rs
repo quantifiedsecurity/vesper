@@ -65,7 +65,7 @@ fn use_groups_stay_on_one_line_when_they_fit() {
             ["k_upper_case_kind"; 5].join(",")
         )),
         format!(
-            "use self::kinds::{{\n{},\n    // last\n    k_upper_case_kind\n}};\n",
+            "use self::kinds::{{\n{}, // last\n    k_upper_case_kind\n}};\n",
             ["    k_upper_case_kind"; 5].join(",\n")
         )
     );
@@ -458,9 +458,59 @@ fn generics_and_effect_rows_break_inside_their_brackets() {
 fn comments_inside_broken_lists_are_conserved() {
     let output = verify("fn main() -> i64 { call(alpha, // first\n beta /* second */, gamma) }");
     assert!(
-        output.contains("alpha,\n        // first\n        beta /* second */"),
+        output.contains("alpha, // first\n        beta /* second */"),
         "{output}"
     );
+}
+
+#[test]
+fn keeps_line_comments_with_the_statement_or_field_they_follow() {
+    assert_eq!(
+        verify(
+            "fn f(){let x=1;// inline\r\n// standalone\r\ng(x);}\ncopy struct Row{x:i64,// field\ny:i64}"
+        ),
+        "fn f() {\n    let x = 1; // inline\r\n    // standalone\r\n    g(x);\n}\ncopy struct Row {\n    x: i64, // field\n    y: i64\n}\n"
+    );
+}
+
+#[test]
+fn singleton_tuples_keep_their_comma_and_fit_inline() {
+    assert_eq!(
+        verify("fn f(in value: ((i64,i64),))->((i64,i64),){let (pair,)=value;(pair,)}"),
+        "fn f(in value: ((i64, i64),)) -> ((i64, i64),) {\n    let (pair,) = value;\n    (pair,)\n}\n"
+    );
+}
+
+#[test]
+fn scalar_tables_pack_into_rows_and_keep_their_trailing_comma() {
+    let values = (100000..100024)
+        .map(|n| (-n).to_string())
+        .collect::<Vec<_>>();
+    let output = verify(&format!(
+        "const TABLE: [i64; 24] = [{},];",
+        values.join(",")
+    ));
+    assert!(output.contains("-100000, -100001, -100002"), "{output}");
+    assert!(output.ends_with("-100023,\n];\n"), "{output}");
+    assert!(output.lines().all(|line| line.len() <= 100), "{output}");
+}
+
+#[test]
+fn item_attributes_and_function_types_have_distinct_spacing() {
+    assert_eq!(
+        verify("@test(case=1) fn f() -> fn @copy (i64) -> i64 {|x|x}"),
+        "@test(case = 1)\nfn f() -> fn @copy(i64) -> i64 {\n    |x| x\n}\n"
+    );
+}
+
+#[test]
+fn generic_calls_and_sink_arguments_break_inside_the_argument() {
+    let output = verify(concat!(
+        "fn f(){fold[u64](items,|a,b|{let next=a+b; next});",
+        "finish(sink Row{first:very_long_first_field_value,second:very_long_second_field_value,third:very_long_third_field_value});}"
+    ));
+    assert!(output.contains("fold[u64](items, |a, b| {\n"), "{output}");
+    assert!(output.contains("finish(sink Row {\n"), "{output}");
 }
 
 #[test]
@@ -787,11 +837,10 @@ fn long_signatures_break_their_parameters_like_rustfmt() {
 }
 
 #[test]
-fn wrapped_tuple_return_type_nests_under_the_return_arrow() {
-    let output = verify("fn f() -> (u64,) { (1,) }");
-    assert!(
-        output.contains("    -> (\n        u64,\n    ) {"),
-        "{output}"
+fn singleton_tuple_return_type_stays_with_the_return_arrow() {
+    assert_eq!(
+        verify("fn f() -> (u64,) { (1,) }"),
+        "fn f() -> (u64,) {\n    (1,)\n}\n"
     );
 }
 
@@ -906,6 +955,33 @@ fn short_if_else_expressions_stay_on_one_line_like_rustfmt() {
 "
     );
 }
+#[test]
+fn match_patterns_pack_at_the_arm_indent_and_long_bodies_can_wrap() {
+    let out = verify(concat!(
+        "fn classify(in value:Kind)->i64{match value{",
+        "Kind::FirstChoiceHere|Kind::SecondChoiceHere|Kind::ThirdChoiceHere|",
+        "Kind::FourthChoiceHere|Kind::FifthChoiceHere=>1,",
+        "Kind::HighlySpecificFallbackChoiceThatCannotBeShortened=>compute_fallback_value_for_this_case(value),",
+        "_=>0}}"
+    ));
+    assert!(
+        out.contains("Kind::FirstChoiceHere | Kind::SecondChoiceHere"),
+        "{out}"
+    );
+    assert!(out.contains("\n        | Kind::"), "{out}");
+    assert!(
+        out.contains("=>\n            compute_fallback_value_for_this_case(value)"),
+        "{out}"
+    );
+    assert!(out.lines().all(|line| line.len() <= 100), "{out}");
+
+    let commented = verify("fn f(x:Kind)->i64{match x{Kind::A // same arm\n|Kind::B=>1,_=>0}}");
+    assert!(
+        commented.contains("\n        | Kind::B => 1,"),
+        "{commented}"
+    );
+}
+
 #[test]
 fn long_bitwise_or_chains_break_before_each_pipe_like_rustfmt() {
     // A `|` chain too long for its line breaks before each `|`.
