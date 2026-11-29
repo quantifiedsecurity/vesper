@@ -9,7 +9,9 @@
 // arguments and `--help` print the help, and `--version` the banner, byte
 // for byte as `vesper` does (@vesper/driver::cli). Every command says it
 // is not here yet and exits with 1, except `build` of a package's native
-// executable (build.ves, #2918). The commands whose engines are already
+// executable (build.ves, #2918) and `check` and `emit` through the compile
+// commands' front (front.ves, #2922), which answers what its Vesper host
+// runs and says the rest is not here yet. The commands whose engines are already
 // Vesper join as Stage 2 builds them natively: `fmt` (@vesper/fmt, waiting
 // on sequence and string bodies in the native walk), then `run`, `emit ir`,
 // `ebpf check`, the verified build and the `lsp` loop.
@@ -18,6 +20,12 @@ use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper-std/env::{arg_bytes, arg_count, os_name};
 use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
 use self::build::run_build;
+use self::front::front_command;
+use @vesper/cli-commands::{PrintFailed, print_panic};
+use @vesper/cli-engine-commands::doc::{run_doc};
+use @vesper/cli-engine-commands::forge::{run_forge};
+use @vesper/cli-engine-commands::lint::{run_lint};
+use @vesper/cli-engine-commands::test::{run_test};
 
 // Exit statuses: Rust's for a failed command, and for a panicking `main`
 // (a failed print, as `print!` panics).
@@ -30,6 +38,17 @@ const ARG_COMMAND: u64 = 1;
 const NOT_YET: Str = ": not yet in the Rust-free vesper (#2831)\n";
 const ERROR_PREFIX: Str = "vesper: ";
 const BUILD: Str = "build";
+// The compile commands the front answers (front.ves, #2922).
+const CHECK: Str = "check";
+const EMIT: Str = "emit";
+// The commands whose option parsing is Vesper but whose engines are still
+// the Rust compiler's (@vesper/cli-engine-commands, #2921): their `--help`
+// and usage errors answer as `vesper` does, and the engine says it is not
+// here yet (@vesper/cli's @vesper/driver-engines override).
+const DOC: Str = "doc";
+const FORGE: Str = "forge";
+const LINT: Str = "lint";
+const TEST: Str = "test";
 
 fn arg(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     match arg_bytes(i) {
@@ -58,7 +77,47 @@ fn command_args() -> Args eff [Ffi[StdEnv]] {
     args
 }
 
-fn route() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
+// The engine command `name` (`DOC`, `FORGE`, `LINT` or `TEST`) over the
+// command's arguments `args`.
+fn run_engine(
+    in name: Slice[u8],
+    in args: Args
+) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail[PrintFailed]] {
+    if eq(in name, in DOC) {
+        return run_doc(in args);
+    }
+    if eq(in name, in FORGE) {
+        return run_forge(in args);
+    }
+    if eq(in name, in LINT) {
+        return run_lint(in args);
+    }
+    run_test(in args)
+}
+
+// The exit status of the engine command `name`: a failed print panics as
+// Rust's `print!` does (@vesper/cli-commands::print_panic).
+fn engine_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands]] {
+    let args = command_args();
+    let code = handle Fail[PrintFailed] in {
+        run_engine(in name, in args)
+    } with {
+        return v => v,
+        raise(failure, _) => print_panic(failure),
+    };
+    wrapping_u64(code)
+}
+
+fn route()
+    -> u64 eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[Cranelift],
+        Ffi[HybridDriver],
+        Ffi[HybridCommands],
+        Fail[IoError]
+    ] {
     if arg_count() <= ARG_COMMAND {
         write_stdout(in cli_help().as_bytes());
         return EXIT_OK;
@@ -78,10 +137,28 @@ fn route() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift],
         let args = command_args();
         return run_build(in args);
     }
+    if eq(in name, in CHECK) || eq(in name, in EMIT) {
+        return front_command();
+    }
+    if eq(in name, in DOC)
+        || eq(in name, in FORGE)
+        || eq(in name, in LINT)
+        || eq(in name, in TEST)
+    {
+        return engine_command(in name);
+    }
     not_yet(in name)
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift]] {
+pub fn main()
+    -> u64 eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[Cranelift],
+        Ffi[HybridDriver],
+        Ffi[HybridCommands]
+    ] {
     handle Fail[IoError] in {
         route()
     } with {

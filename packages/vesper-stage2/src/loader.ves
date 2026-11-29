@@ -583,6 +583,64 @@ fn find_pkg_by_dir(in pkgs: ChunkSeq[PkgNode], in dir: Slice[u8]) -> Option[u64]
     Option::None
 }
 
+// `deps` with each path resolved against the directory `base` of the
+// manifest that names it.
+fn resolved_deps(in base: Slice[u8], in deps: ChunkSeq[DepSpec]) -> ChunkSeq[DepSpec] {
+    let mut out = ChunkSeq::new[DepSpec]();
+    for i in 0..deps.len() {
+        match deps.try_get(i) {
+            Option::Some(d) => {
+                let mut name = ChunkSeq::new[u8]();
+                name.extend(in d.name.as_slice());
+                let path = normalize_dir(in base, in d.path.as_slice());
+                out.push(sink DepSpec { name: name, path: path });
+            },
+            Option::None => {},
+        }
+    }
+    out
+}
+
+// Appends to `deps` the dependencies a root package's override directory
+// for package `name` adds (`stage2-override/<name>/Loom.toml`, read only by
+// Stage 2): the packages its override modules use.
+fn override_deps(
+    in pkgs: ChunkSeq[PkgNode],
+    in name: Slice[u8],
+    inout deps: ChunkSeq[DepSpec]
+) eff [Ffi[StdFs]] {
+    let root = match pkgs.try_get(0) {
+        Option::Some(p) => {
+            let mut d = ChunkSeq::new[u8]();
+            d.extend(in p.dir.as_slice());
+            d
+        },
+        Option::None => return,
+    };
+    let base = join_path(in root.as_slice(), in OVERRIDE_DIR.as_bytes());
+    let dir = join_path(in base.as_slice(), in name);
+    let mpath = join_path(in dir.as_slice(), in "Loom.toml".as_bytes());
+    match try_read_file(in mpath.as_slice()) {
+        Option::Some(text) => {
+            let m = parse_manifest(in text.as_slice());
+            let extra = resolved_deps(in dir.as_slice(), in m.deps);
+            for i in 0..extra.len() {
+                match extra.try_get(i) {
+                    Option::Some(d) => {
+                        let mut n = ChunkSeq::new[u8]();
+                        n.extend(in d.name.as_slice());
+                        let mut q = ChunkSeq::new[u8]();
+                        q.extend(in d.path.as_slice());
+                        deps.push(sink DepSpec { name: n, path: q });
+                    },
+                    Option::None => {},
+                }
+            }
+        },
+        Option::None => {},
+    }
+}
+
 fn load_pkg_graph(
     in root_dir: Slice[u8],
     inout pkgs: ChunkSeq[PkgNode]
@@ -633,13 +691,16 @@ fn load_pkg_graph(
     });
     let mut dep_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut dep_indices = ChunkSeq::new[u64]();
-    let order = dependency_order(in manifest.deps);
+    let mut deps = resolved_deps(in dir_copy.as_slice(), in manifest.deps);
+    if idx != 0 {
+        override_deps(in pkgs, in name_copy.as_slice(), inout deps);
+    }
+    let order = dependency_order(in deps);
     for k in 0..order.len() {
         let i = order.try_get(k).unwrap_or(0);
-        match manifest.deps.try_get(i) {
+        match deps.try_get(i) {
             Option::Some(d) => {
-                let ddir = normalize_dir(in dir_copy.as_slice(), in d.path.as_slice());
-                match load_pkg_graph(in ddir.as_slice(), inout pkgs) {
+                match load_pkg_graph(in d.path.as_slice(), inout pkgs) {
                     Option::Some(di) => {
                         let mut dn = ChunkSeq::new[u8]();
                         dn.extend(in d.name.as_slice());
@@ -2639,8 +2700,9 @@ pub fn load_package_graph_bytes_with(
 
 // The directory of the root package whose files replace dependency modules
 // in a Stage 2 build: `<root>/stage2-override/<package name>/<module>.ves`
-// stands in for that package's top-level `<module>.ves`. The Rust loader
-// never reads it, so a binary Stage 2 builds (the Rust-free vesper) can
+// stands in for that package's top-level `<module>.ves`, and a
+// `Loom.toml` there adds the `[dependencies]` those modules use (its
+// paths relative to that directory). The Rust loader never reads it, so a binary Stage 2 builds (the Rust-free vesper) can
 // swap a module a hybrid build answers through foreign calls.
 const OVERRIDE_DIR: Str = "stage2-override";
 

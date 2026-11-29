@@ -313,11 +313,6 @@ impl World {
     pub fn mode_reference(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
         world_mode::reference(self, ty, bounds)
     }
-    /// Forgets the memoized modes. Call it after changing `adts` of a world
-    /// that has answered a `mode` query.
-    pub fn clear_mode_cache(&self) {
-        self.mode_cache.clear();
-    }
     /// How many ADT expansions the mode memo holds.
     #[doc(hidden)]
     pub fn mode_cache_len(&self) -> usize {
@@ -546,17 +541,6 @@ impl World {
         diagnostics
             .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
         diagnostics
-    }
-
-    /// Convenience wrapper around [`Self::check_isolated_item`] returning `Ok(())`
-    /// when `func` produces zero diagnostics, or `Err(diagnostics)` otherwise.
-    pub fn check_isolated_module_fn(&self, func: &Function) -> Result<(), Vec<Diagnostic>> {
-        let diagnostics = self.check_isolated_item(func);
-        if diagnostics.is_empty() {
-            Ok(())
-        } else {
-            Err(diagnostics)
-        }
     }
 }
 
@@ -6447,11 +6431,11 @@ fn ok_tx() -> i64 {
             "expected E0301 with related span, got: {e0301_diags:?}"
         );
         assert!(
-            world.check_isolated_module_fn(&ok_fn).is_ok(),
+            world.check_isolated_item(&ok_fn).is_empty(),
             "expected ok_tx to pass isolated check"
         );
         assert!(
-            world.check_isolated_module_fn(&leak_fn).is_err(),
+            !world.check_isolated_item(&leak_fn).is_empty(),
             "expected leak_tx to fail isolated check"
         );
         // Parent world must remain unmodified.

@@ -143,33 +143,6 @@ impl FunctionGraph {
         }
         Some(hasher.finalize().to_hex().to_string())
     }
-
-    /// Returns all functions (including `@test` functions) that transitively
-    /// call `target`, for reverse call-graph mutation slicing.
-    pub fn reverse_callers(&self, target: &str) -> BTreeSet<String> {
-        let mut result = BTreeSet::new();
-        let mut queue = VecDeque::new();
-
-        if let Some(direct) = self.callers.get(target) {
-            for caller in direct {
-                if result.insert(caller.clone()) {
-                    queue.push_back(caller.clone());
-                }
-            }
-        }
-
-        while let Some(current) = queue.pop_front() {
-            if let Some(parents) = self.callers.get(&current) {
-                for parent in parents {
-                    if result.insert(parent.clone()) {
-                        queue.push_back(parent.clone());
-                    }
-                }
-            }
-        }
-
-        result
-    }
 }
 
 /// Computes the canonical, span-insensitive BLAKE3 hex digest of a single
@@ -991,7 +964,7 @@ fn unrelated() -> i64 { 99 }
     }
 
     #[test]
-    fn reverse_callers_slices_transitively_and_handles_cycles() {
+    fn transitive_hashing_terminates_on_mutual_recursion() {
         let src = r#"
 fn target(in x: i64) -> i64 { x }
 fn helper(in x: i64) -> i64 { target(x) }
@@ -1002,14 +975,6 @@ fn ping(in n: i64) -> i64 { if n == 0 { target(0) } else { pong(n - 1) } }
 fn pong(in n: i64) -> i64 { if n == 0 { 0 } else { ping(n - 1) } }
 "#;
         let graph = FunctionGraph::from_module(&parse_module(src));
-        let callers = graph.reverse_callers("target");
-        let expected: BTreeSet<String> = ["helper", "test_a", "test_b", "ping", "pong"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(callers, expected);
-        assert!(!callers.contains("test_unrelated"));
-
         // Mutual recursion terminates cleanly for transitive hashing.
         assert!(graph.transitive_fn_blake3("ping").is_some());
         assert!(graph.transitive_fn_blake3("pong").is_some());

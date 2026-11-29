@@ -1,5 +1,5 @@
 //! The front-end passes the Vesper driver runs itself (hd_step group 2,
-//! #1893, packages/vesper-driver-passes/src/front.ves): `--emit cst`, the parse the Rust
+//! #1893, packages/vesper-driver-front/src/front.ves): `--emit cst`, the parse the Rust
 //! session's later passes read and the report of its syntax errors, for a
 //! standalone source. The hybrid and the default compiler run
 //! `emit --emit cst` (to stdout and to a file) and `check` over every

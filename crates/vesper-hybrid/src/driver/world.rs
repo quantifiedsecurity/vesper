@@ -1,6 +1,6 @@
 //! The checked world the Vesper driver holds (#2024): the session hands
 //! over the world's declarations once (`WorldDecls`), and the driver's
-//! checks and exports read them in Vesper (packages/vesper-driver-passes/src/world.ves).
+//! checks and exports read them in Vesper (packages/vesper-driver-front/src/world.ves).
 //!
 //! The declarations cross as a byte stream until the checker builds the
 //! world in Vesper itself (#2024 slice 3).

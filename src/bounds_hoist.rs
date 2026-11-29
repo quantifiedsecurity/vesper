@@ -240,9 +240,9 @@ enum IndexKey {
     Const(i128),
 }
 
-/// Drops the bounds check of each element access that a checked access
-/// (`s[i]`, `s.set(i, v)`) of the same sequence dominates, at the same index
-/// or, for constant indices, at a larger or equal one; returns how many.
+/// The element accesses whose bounds check a checked access (`s[i]`,
+/// `s.set(i, v)`) of the same sequence dominates, at the same index or, for
+/// constant indices, at a larger or equal one: (block, instruction) each.
 ///
 /// The checked access returned, so its index was below the length then;
 /// the sequence must be a place that nothing in the function can resize,
@@ -250,14 +250,6 @@ enum IndexKey {
 /// changed since. An index that is the same IR value is the same number: a
 /// value's definition dominates every use, so no new definition runs
 /// between the dominating access and this one.
-pub fn drop_dominated_checks(f: &mut FunctionIr) -> usize {
-    let dropped = dominated_checks(f);
-    make_unchecked(f, &dropped);
-    dropped.len()
-}
-
-/// The accesses [`drop_dominated_checks`] makes unchecked: (block,
-/// instruction) each.
 fn dominated_checks(f: &FunctionIr) -> Vec<(usize, usize)> {
     let preds = reached_preds(f);
     let idom = idoms(f, &preds);

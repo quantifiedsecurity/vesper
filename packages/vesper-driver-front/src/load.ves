@@ -25,16 +25,20 @@
 // Paths follow `std::path` on the host: `display` is the loader's
 // `display(&normalize(..))` (components joined by `/`, the root directory
 // one of them), and the raw paths (`dir.join(..)`) are `PathBuf::push`'s
-// (driver-commands' `join`).
+// (cli-commands' `join`).
 
 use @vesper-std/fs::{
     IoError, read_path, canonicalize_path, metadata_path, is_dir_path, is_file_path, kind_dir,
     kind_file, kind_symlink, arch, arch_x86_64, arch_aarch64
 };
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
-use @vesper/front::lex::{max_source_bytes};
+use @vesper/front::lex::{
+    lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
+};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{k_lower};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_start, entry_end, entry_kind, list_dir_path};
-use @vesper/driver-commands::{join};
+use @vesper/cli-commands::{join};
 use @vesper/driver::triple::{driver_target_os, is_wasi_target, vsys_target_abi};
 use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
@@ -1855,8 +1859,8 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
 // spans in the joined sources. Anything else goes back to the Rust
 // loader: a module with parse diagnostics and no sugar, a surface the
 // sugar parser refuses, an expansion that reports a diagnostic or expands
-// nothing, an expansion with a `macro` (Forge parses those), a length the
-// expander's input cannot hold.
+// nothing, an expansion with a `macro` in a module with imports (Forge
+// parses those), a length the expander's input cannot hold.
 
 // A row of `Sg.sm`, one per module with sugar, in module order.
 const SM: u64 = 14;
@@ -1925,7 +1929,8 @@ const DIGIT_BITS: u64 = 7;
 const DIGIT_MASK: u64 = 127;
 const MAX_NUMBER: u64 = 268435455;
 const EXPANDER_HEADER_NUMBERS: u64 = 6;
-// The word that makes the Rust loader take an expanded module (Forge).
+// The word that makes the Rust loader take an expanded module that has
+// imports (Forge).
 const MACRO: Str = "macro";
 const LF: u8 = 10;
 
@@ -2425,10 +2430,38 @@ fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]
     (o, decls)
 }
 
-// Whether text `[s, e)` of the arena contains `part`.
-fn text_contains(in l: Ld, s: u64, e: u64, in part: Slice[u8]) -> bool {
+// Whether text `[s, e)` of the arena has a `macro` word token (the lexer
+// check of `mask_macro_imports`); a text the lexer rejects counts as one.
+fn text_has_macro(in l: Ld, s: u64, e: u64) -> bool {
     let t = l.t.as_slice();
-    contains(in t[s..e], in part)
+    has_macro(in t[s..e])
+}
+
+fn has_macro(in text: Slice[u8]) -> bool {
+    let mut diags = diags_new();
+    let tokens = lex_sugar_with_limits(
+        in text,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected {
+        return true;
+    }
+    for i in 0..tokens.kind.len() {
+        if tokens.kind.try_get(i) != Option::Some(k_lower()) {
+            continue;
+        }
+        let ts = match tokens.start.try_get(i) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => return true,
+        };
+        if eq(in text[ts..token_end(in tokens, i)], in MACRO.as_bytes()) {
+            return true;
+        }
+    }
+    false
 }
 
 // A text of `expand_words` at word `at` (its length, then a byte a word),
@@ -2470,7 +2503,8 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64) -> bool {
         return false;
     }
     let (es, ee) = keep_words_text(inout l, in ws, inout at);
-    if wrapping_sub(ee, es) > l.max_src || text_contains(in l, es, ee, in MACRO.as_bytes()) {
+    let imports = sm_field(in g, r, SM_IMPORTS) != sm_field(in g, r, SM_IMPORTS_END);
+    if wrapping_sub(ee, es) > l.max_src || (imports && text_has_macro(in l, es, ee)) {
         return false;
     }
     let (ps, pe) = keep_words_text(inout l, in ws, inout at);

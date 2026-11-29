@@ -53,17 +53,23 @@ pub fn facts(world: &World, program: &Program, target: &str) -> Vec<u8> {
             Some((c, symbol, words))
         })
         .collect();
-    // A symbol two operations import with different forms (or one the
-    // walk calls another way) is declared with another signature first,
-    // which the walk calls through its address: those calls stay on the
-    // walk.
+    // A symbol two operations import with different C signatures (or one
+    // the walk calls another way) is declared with another signature
+    // first, which the walk calls through its address: those calls stay
+    // on the walk. Two forms with one signature (`dlsym` of a `u64` and of
+    // an `Option` of a callback, #2909) are both direct calls.
     let rows: Vec<_> = rows
         .iter()
         .filter(|(_, symbol, words)| {
             matches!(
                 words.first(),
                 Some(&plan_probe::BODY_CALL_DIRECT | &plan_probe::BODY_CALL_INDIRECT)
-            ) && rows.iter().all(|(_, s, w)| s != symbol || w == words)
+            ) && rows.iter().all(|(_, s, w)| {
+                s != symbol
+                    || w == words
+                    || plan_probe::body_signature(w)
+                        .is_some_and(|k| Some(k) == plan_probe::body_signature(words))
+            })
         })
         .collect();
     let mut out = vec![];

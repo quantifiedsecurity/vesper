@@ -1989,12 +1989,13 @@ pub mod plan_probe {
     ///
     /// A plain call has the `direct` handler, no mapping and no variadic
     /// tail on an Apple target (elsewhere variadic words pass like fixed
-    /// ones), a direct one no `@vesper-std/cpu` code or runtime-shared
-    /// symbol (an indirect one's first parameter is the pointer's handle),
+    /// ones), a direct one no `@vesper-std/cpu` code, and a runtime-shared
+    /// symbol only with the runtime's word signature (an indirect one's first parameter is the pointer's handle),
     /// its parameters are scalars, `bool`s, handles, slices, C strings
     /// (a call taking one is refused, `Err`, when a string holds a NUL
     /// byte) or pointers to structs already in their C layout
-    /// (`identical_struct`, lent in place) and its result is `Unit`, a scalar or a nullable handle (an
+    /// (`identical_struct`, lent in place) or to scalars (lent
+    /// through a word of scratch, [`BODY_PARAM_SCALAR_POINTER`]) and its result is `Unit`, a scalar or a nullable handle (an
     /// `Option` of its struct). Its words are the parameter count, then two
     /// words per parameter, its form ([`BODY_PARAM_SCALAR`],
     /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`],
@@ -2048,6 +2049,12 @@ pub mod plan_probe {
                 } if crate::native::ffi::identical_struct(w.layout(), little) => {
                     words.extend([BODY_PARAM_POINTER, w.layout().size() as u64])
                 }
+                // A scalar lent through a word of scratch (#2909).
+                ParameterType::Pointer {
+                    pointee: sys::Pointee::Scalar(s),
+                    nullable: false,
+                    ..
+                } => words.extend([BODY_PARAM_SCALAR_POINTER, scalar(*s)]),
                 _ => return Some((symbol, vec![BODY_CALL_OTHER])),
             }
         }
@@ -2078,9 +2085,79 @@ pub mod plan_probe {
             && !(apple && function.variadic_from().is_some())
             && function.mapping_length().is_none()
             && (function.is_indirect()
-                || crate::native::ffi::runtime_import(&symbol).is_none()
+                || runtime_words(&symbol, &words)
                     && cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
         Some((symbol, if plain { words } else { vec![BODY_CALL_OTHER] }))
+    }
+    /// Whether a direct call of `symbol` with `words` may be planned: a
+    /// symbol the runtime does not import, or one whose C signature is
+    /// the runtime's word signature (`runtime_import`, #2909), which the
+    /// walk calls directly whichever declares it first.
+    fn runtime_words(symbol: &str, words: &[u64]) -> bool {
+        let Some((params, result)) = crate::native::ffi::runtime_import(symbol) else {
+            return true;
+        };
+        let mut expected = vec![SIGNATURE_WORD; params];
+        expected.push(SIGNATURE_RESULT);
+        if result {
+            expected.push(SIGNATURE_WORD);
+        }
+        body_signature(words).is_some_and(|k| k == expected)
+    }
+    /// [`body_signature`]'s mark between the parameters' carriers and the
+    /// result's.
+    pub const SIGNATURE_RESULT: u64 = u64::MAX;
+    /// A 64-bit word's carrier, and a `u8`'s (a `bool`'s).
+    const SIGNATURE_WORD: u64 = 64;
+    const SIGNATURE_BOOL: u64 = 8;
+    /// A scalar word's bits (`bits | signed << 8`).
+    const SCALAR_BITS: u64 = 0xff;
+    /// The C signature of a direct call's [`body_call`] words, as the
+    /// carriers it declares its symbol with (@vesper/ffi-lowering
+    /// `body_signature`, #2909): each parameter's, then
+    /// [`SIGNATURE_RESULT`] and the result's. A 64-bit scalar, a handle,
+    /// a C string and a pointer are all one 64-bit word (every native
+    /// target has 64-bit pointers), a slice is two and a `bool` is a
+    /// `u8`; a narrower scalar keeps its signedness, which picks its
+    /// extension. `None` for words that are no direct call's.
+    pub fn body_signature(words: &[u64]) -> Option<Vec<u64>> {
+        let carrier = |w: u64| {
+            if w & SCALAR_BITS == SIGNATURE_WORD {
+                SIGNATURE_WORD
+            } else {
+                w
+            }
+        };
+        let (&call, rest) = words.split_first()?;
+        if call != BODY_CALL_DIRECT {
+            return None;
+        }
+        let (&n, mut rest) = rest.split_first()?;
+        let mut key = vec![];
+        for _ in 0..n {
+            let [form, word, tail @ ..] = rest else {
+                return None;
+            };
+            rest = tail;
+            match *form {
+                BODY_PARAM_SCALAR => key.push(carrier(*word)),
+                BODY_PARAM_BOOL => key.push(SIGNATURE_BOOL),
+                BODY_PARAM_SLICE => key.extend([SIGNATURE_WORD, SIGNATURE_WORD]),
+                BODY_PARAM_HANDLE
+                | BODY_PARAM_CSTR
+                | BODY_PARAM_POINTER
+                | BODY_PARAM_SCALAR_POINTER => key.push(SIGNATURE_WORD),
+                _ => return None,
+            }
+        }
+        key.push(SIGNATURE_RESULT);
+        match rest {
+            [BODY_RESULT_UNIT, ..] => {}
+            [BODY_RESULT_SCALAR, word, ..] => key.push(carrier(*word)),
+            [BODY_RESULT_OPTION_HANDLE, ..] => key.push(SIGNATURE_WORD),
+            _ => return None,
+        }
+        Some(key)
     }
     /// [`body_call`]'s forms.
     pub const BODY_CALL_OTHER: u64 = 0;
@@ -2092,6 +2169,9 @@ pub mod plan_probe {
     pub const BODY_PARAM_SLICE: u64 = 3;
     pub const BODY_PARAM_CSTR: u64 = 4;
     pub const BODY_PARAM_POINTER: u64 = 5;
+    /// A scalar lent through a pointer (`foreign_pointee`): a word of
+    /// scratch holding the place's value, copied back after the call.
+    pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

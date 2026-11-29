@@ -555,7 +555,11 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli-commands",
-        "the commands that run in Vesper end to end (`vesper fmt`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
+        "the commands that run in Vesper end to end (`vesper fmt`, `vesper graph` and `vesper proof-audit`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
+    ),
+    (
+        "vesper-cli-engine-commands",
+        "the commands whose option parsing is Vesper but whose engines are still Rust's (`vesper lint`, `forge`, `doc`, `test`, #2921), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and inside the Rust-free `vesper` (vesper-cli) over its @vesper/driver-engines override",
     ),
     (
         "vesper-driver-engines",
@@ -570,8 +574,12 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --lib`'s interface and binding from Stage 2's front end (#2270) as a native executable beside the Rust CLI (tests/self_host_codegen_export.rs); Stage 2 builds it inside @vesper/port-builder (//:vesper-port-builder.wasm, #2666)",
     ),
     (
+        "vesper-driver-front",
+        "the front of the compile commands' pass sequence over its host seam (src/host.ves, #2922): @vesper/driver-passes builds on it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it inside @vesper/cli once the cli replaces the host module (stage2-override)",
+    ),
+    (
         "vesper-driver-passes",
-        "the compile commands' pass sequence over its host seam (src/host.ves, #2919): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
+        "the compile commands' backends after @vesper/driver-front's host seam (#2919, #2922): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
     ),
     (
         "vesper-cli",

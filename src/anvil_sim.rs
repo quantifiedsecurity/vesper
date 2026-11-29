@@ -4,8 +4,7 @@
 
 use crate::{
     ast::{Pass, Type},
-    check::{self, World},
-    parser,
+    check::World,
     runtime::{Runtime, Value},
 };
 use std::{
@@ -336,7 +335,7 @@ pub fn run_property_test(
 // SimPulse + DPOR Fault-Profile Simulation
 // ---------------------------------------------------------------------------
 
-/// Fault injection profiles supported by [`run_simpulse_test`].
+/// Fault injection profiles supported by [`run_simpulse_test_on_world`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultProfile {
     None,
@@ -533,61 +532,6 @@ fn build_sim_args(
         args.push(val);
     }
     args
-}
-
-/// Run deterministic `SimPulse` + DPOR scenarios across `schedules` seeds with
-/// the requested `fault_profile` (`None`, `TornWalSector`, `NetPartition`, or
-/// `ClockSkew`), reporting any failing seed and schedule trace.
-pub fn run_simpulse_test(
-    source: &str,
-    fn_name: &str,
-    schedules: usize,
-    fault_profile: &str,
-    seed: u64,
-) -> SimOutcome {
-    let profile = match FaultProfile::parse(fault_profile) {
-        Ok(p) => p,
-        Err(msg) => {
-            return SimOutcome {
-                passed: false,
-                schedules_run: 0,
-                fault_profile: fault_profile.to_string(),
-                failing_seed: Some(seed),
-                trace: Vec::new(),
-                failure_message: Some(msg),
-                dpor_executions: 0,
-                dpor_sleep_blocked: 0,
-            };
-        }
-    };
-
-    let parsed = parser::parse(source);
-    if let Some(d) = parsed.diagnostics.first() {
-        return SimOutcome {
-            passed: false,
-            schedules_run: 0,
-            fault_profile: profile.as_str().to_string(),
-            failing_seed: Some(seed),
-            trace: Vec::new(),
-            failure_message: Some(format!("parse error {}: {}", d.code, d.message)),
-            dpor_executions: 0,
-            dpor_sleep_blocked: 0,
-        };
-    }
-    let checked = check::check(&parsed.module);
-    if let Some(d) = checked.diagnostics.first() {
-        return SimOutcome {
-            passed: false,
-            schedules_run: 0,
-            fault_profile: profile.as_str().to_string(),
-            failing_seed: Some(seed),
-            trace: Vec::new(),
-            failure_message: Some(format!("check error {}: {}", d.code, d.message)),
-            dpor_executions: 0,
-            dpor_sleep_blocked: 0,
-        };
-    }
-    run_simpulse_test_on_world(&checked.world, fn_name, schedules, fault_profile, seed)
 }
 
 /// Run a deterministic `SimPulse` + DPOR schedule suite directly against an already-checked `World`.
@@ -840,6 +784,7 @@ pub fn write_vchrono_capsule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{check, parser};
     use vesper_chrono::{BundleLimits, ReplaySession};
 
     fn check_world(src: &str) -> World {
@@ -908,7 +853,8 @@ fn sim_ok(injected: bool) -> bool {
     injected || !injected
 }
 "#;
-        let ok = run_simpulse_test(passing_src, "sim_ok", 4, "TornWalSector", 42);
+        let ok =
+            run_simpulse_test_on_world(&check_world(passing_src), "sim_ok", 4, "TornWalSector", 42);
         assert!(
             ok.passed,
             "unexpected sim failure: {:?}",
@@ -922,12 +868,19 @@ fn sim_breaks_on_fault(injected: bool) -> bool {
     !injected
 }
 "#;
-        let bad = run_simpulse_test(failing_src, "sim_breaks_on_fault", 4, "NetPartition", 99);
+        let bad = run_simpulse_test_on_world(
+            &check_world(failing_src),
+            "sim_breaks_on_fault",
+            4,
+            "NetPartition",
+            99,
+        );
         assert!(!bad.passed);
         assert_eq!(bad.failing_seed, Some(99));
         assert!(!bad.trace.is_empty());
 
-        let unknown = run_simpulse_test(passing_src, "sim_ok", 1, "BogusProfile", 1);
+        let unknown =
+            run_simpulse_test_on_world(&check_world(passing_src), "sim_ok", 1, "BogusProfile", 1);
         assert!(!unknown.passed);
         assert!(
             unknown
