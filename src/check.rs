@@ -410,6 +410,7 @@ impl World {
         let mut early_tries;
         let mut types;
         let mut for_plans;
+        let mut view_args;
         let mut iteration = 0usize;
         loop {
             iteration += 1;
@@ -459,7 +460,7 @@ impl World {
                 total_operands: 0,
                 script_pipes: None,
                 os_view_params: None,
-                os_view_args: BTreeSet::new(),
+                view_args: BTreeMap::new(),
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -469,11 +470,13 @@ impl World {
                 early_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
+                view_args: borrowed,
                 ..
             } = c;
             early_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
+            view_args = borrowed;
             let changed =
                 world.function_results != results || world.handler_effects != handler_effects;
             world.function_results = results;
@@ -529,6 +532,18 @@ impl World {
             .end
             .max(types.keys().map(|k| k.1).max().unwrap_or(0))
             + 1;
+        if !view_args.is_empty() {
+            let single = Module {
+                items: vec![Item::Function(Box::new(func_norm.clone()))],
+                ..Module::default()
+            };
+            if let Some(Item::Function(rewritten)) =
+                script_ops::lower_view_args(&single, &view_args, after)
+                    .and_then(|m| m.items.into_iter().next())
+            {
+                return self.check_isolated_item(&rewritten);
+            }
+        }
         if let Some(rewritten) =
             crate::seq::element_paths::desugar_function(&func_norm, &world, &types, after)
         {
@@ -831,7 +846,7 @@ pub(crate) fn check_core(
     let mut early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
     let mut script_pipes;
-    let mut os_view_args;
+    let mut view_args;
     loop {
         iteration += 1;
         let mut c = Checker {
@@ -880,7 +895,7 @@ pub(crate) fn check_core(
             total_operands: 0,
             script_pipes: Some(BTreeMap::new()),
             os_view_params: views.as_ref().map(|(_, sites)| sites),
-            os_view_args: BTreeSet::new(),
+            view_args: BTreeMap::new(),
         };
         c.declarations();
         for f in world.functions.values() {
@@ -902,11 +917,11 @@ pub(crate) fn check_core(
             early_tries: tries,
             for_sequences: plans,
             script_pipes: pipes,
-            os_view_args: borrowed,
+            view_args: borrowed,
             ..
         } = c;
         script_pipes = pipes;
-        os_view_args = borrowed;
+        view_args = borrowed;
         early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
@@ -957,7 +972,7 @@ pub(crate) fn check_core(
     {
         return check_core(&module, traits);
     }
-    if !os_view_args.is_empty() {
+    if !view_args.is_empty() {
         let after = world
             .functions
             .values()
@@ -966,7 +981,7 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        if let Some(module) = script_ops::lower_view_args(module, &os_view_args, after) {
+        if let Some(module) = script_ops::lower_view_args(module, &view_args, after) {
             return check_core(&module, traits);
         }
     }
@@ -1098,7 +1113,7 @@ struct Checker<'a> {
     resolved: BTreeMap<(usize, usize), String>,
     script_pipes: Option<BTreeMap<(usize, usize), String>>,
     os_view_params: Option<&'a BTreeSet<(usize, usize)>>,
-    os_view_args: BTreeSet<(usize, usize)>,
+    view_args: script_ops::ViewSites,
     /// Loop, function and handler boundaries for `break`/`return`.
     control: Vec<loop_rules::ControlFrame>,
     /// Bindings each enclosing block has shadowed, innermost last.
@@ -1665,7 +1680,7 @@ impl Checker<'_> {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
         };
-        if b.frozen && b.pass != Pass::In && matches!(usage, Usage::Borrow(Pass::Inout)) {
+        if b.frozen && matches!(usage, Usage::Borrow(Pass::Inout)) {
             self.error(
                 "E0313",
                 format!(
@@ -2785,7 +2800,18 @@ impl Checker<'_> {
                 ops,
             } => self.handle(effect, state, body, ret, ops, env, e.span.clone(), expected),
         };
-        let ty = instantiate_latent_effects(&ty, expected);
+        let ty = if matches!(usage, Usage::Borrow(Pass::In))
+            && crate::seq::is_slice_type(expected)
+            && crate::seq::is_seq_type(&ty)
+            && Place::from_expr(e).is_some()
+            && let Some(element) = crate::seq::elem(&ty)
+        {
+            self.view_args
+                .insert((e.span.start, e.span.end), script_ops::BorrowedView::Slice);
+            crate::seq::slice_of(element.clone())
+        } else {
+            instantiate_latent_effects(&ty, expected)
+        };
         if *expected != Type::Infer {
             self.expect_type(expected, &ty, e.span.clone());
             // A literal in an aggregate takes its 128-bit field's kind, whose
@@ -3935,7 +3961,10 @@ impl Checker<'_> {
                 actual = target.clone();
             }
             if os_view && crate::strings::is_text(&actual) {
-                self.os_view_args.insert((expr.span.start, expr.span.end));
+                self.view_args.insert(
+                    (expr.span.start, expr.span.end),
+                    script_ops::BorrowedView::Bytes,
+                );
                 actual = target.clone();
             }
             infer(&param.ty, &actual, &f.generics, vars);

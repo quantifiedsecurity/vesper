@@ -1,4 +1,4 @@
-//! Lower typed process pipelines and borrowed OS-string parameters.
+//! Lower typed process pipelines and implicit borrowed views.
 use super::World;
 use crate::ast::{Arg, Expr, ExprKind, Function, Item, Module, OS_STR_VIEW_TYPE, Pass, Type};
 use crate::packages::script::PROCESS_PACKAGE;
@@ -113,18 +113,30 @@ pub(super) fn prepare_views(module: &Module) -> Option<(Module, Sites)> {
     Some((module, sites))
 }
 
-pub(super) fn lower_view_args(module: &Module, sites: &Sites, mut next: usize) -> Option<Module> {
+#[derive(Clone, Copy)]
+pub(super) enum BorrowedView {
+    Bytes,
+    Slice,
+}
+
+pub(super) type ViewSites = BTreeMap<(usize, usize), BorrowedView>;
+
+pub(super) fn lower_view_args(
+    module: &Module,
+    sites: &ViewSites,
+    mut next: usize,
+) -> Option<Module> {
     if sites.is_empty() {
         return None;
     }
     let mut module = module.clone();
     let mut changed = false;
     visit(&mut module, &mut |expr| {
-        if !sites.contains(&(expr.span.start, expr.span.end)) {
+        let Some(view) = sites.get(&(expr.span.start, expr.span.end)) else {
             return;
-        }
+        };
         // Keep the source operand's span, including any FFI call already
-        // associated with it. Only the generated as_bytes gets a new span.
+        // associated with it. Only the generated view gets a new span.
         let receiver = Expr {
             kind: std::mem::replace(&mut expr.kind, ExprKind::Tuple(vec![])),
             span: expr.span.clone(),
@@ -135,7 +147,11 @@ pub(super) fn lower_view_args(module: &Module, sites: &Sites, mut next: usize) -
             callee: Box::new(Expr {
                 kind: ExprKind::Field(
                     Box::new(receiver),
-                    crate::strings::StrOp::AsBytes.name().into(),
+                    match view {
+                        BorrowedView::Bytes => crate::strings::StrOp::AsBytes.name(),
+                        BorrowedView::Slice => "as_slice",
+                    }
+                    .into(),
                 ),
                 span: expr.span.start..expr.span.start,
             }),

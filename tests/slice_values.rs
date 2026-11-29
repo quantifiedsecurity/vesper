@@ -143,6 +143,45 @@ fn wsum(in b: Slice[u64]) -> u64 {
 ";
 
 #[test]
+fn shared_calls_borrow_whole_sequences() {
+    let source = "
+fn length[T: copy](in xs: Slice[T]) -> u64 { xs.len() }
+fn first(in xs: Slice[u8]) -> u8 { xs[?0] ?? 0u8 }
+fn main() -> u64 {
+    let mut source = ChunkSeq::new[u8]();
+    source.push(9);
+    let length0 = length(source);
+    source.push(3);
+    let mut destination = ChunkSeq::new[u8]();
+    destination.extend(in source);
+    let head = first(destination);
+    length0 +% length(in source) +% (head :> u64)
+}";
+    assert_eq!(differential("implicit_views", source), 12);
+}
+
+#[test]
+fn implicit_views_are_shared_for_the_call() {
+    refused(
+        "fn f(in v: Slice[u8], inout s: ChunkSeq[u8]) {}
+         fn g(inout s: ChunkSeq[u8]) { f(s, inout s); }",
+        "E0301",
+        "overlap",
+    );
+    refused(
+        "fn f(inout v: Slice[u8]) {}
+         fn g(inout s: ChunkSeq[u8]) { f(inout s); }",
+        "E0403",
+        "preserve",
+    );
+    refused(
+        "fn g(inout s: ChunkSeq[u8]) { s.extend(s); }",
+        "E0301",
+        "sequence it writes",
+    );
+}
+
+#[test]
 fn views_bind_to_places_that_may_change() {
     let source = format!(
         "{SUM}struct L {{ words: ChunkSeq[u64], text: String, n: u64 }}

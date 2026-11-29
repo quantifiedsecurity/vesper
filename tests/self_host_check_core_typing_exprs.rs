@@ -166,6 +166,26 @@ fn checked_index_types_match_rust() {
 }
 
 #[test]
+fn implicit_sequence_views_type_check() {
+    let source = "fn length[T: copy](in x: Slice[T]) -> u64 { x.len() }
+                  fn read(in source: ChunkSeq[u8]) -> u64 { length(source) }
+                  fn append(in source: ChunkSeq[u8], inout dest: ChunkSeq[u8]) {
+                      dest.extend(source);
+                  }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&checked.world, &module));
+    let (_, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (3, 0), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("D ")), "{text}");
+}
+
+#[test]
 fn expression_types_match_rust() {
     let f = package().entry("core_typing_exprs", true);
     let (mut total, mut skipped, mut rows) = (0, 0, 0);
