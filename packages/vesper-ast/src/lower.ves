@@ -53,7 +53,7 @@ use @vesper/front::kinds::{
     k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
     k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap,
     k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float,
-    k_byte_string
+    k_byte_string, k_coalesce, k_require_some
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
@@ -3399,6 +3399,7 @@ fn precedence_bits(k: u8) -> (u8, bool) {
 // `Parser::binary` at Rust's levels (twice `precedence`'s, which leaves
 // the odd level 3 for the surface pipeline).
 const CAST_PRECEDENCE: u8 = 23;
+const OPTION_PRECEDENCE: u8 = 3;
 
 fn binary(inout l: L, min: u8) -> u32 {
     let k = kind(in l);
@@ -3437,6 +3438,7 @@ fn binary(inout l: L, min: u8) -> u32 {
             (0, 0)
         };
         let k = kind(in l);
+        let option_operator = k == k_coalesce() || k == k_require_some();
         let cast = k == k_cast_widen()
             || k == k_cast_wrap()
             || k == k_cast_check()
@@ -3446,6 +3448,8 @@ fn binary(inout l: L, min: u8) -> u32 {
             wrapping_u8(custom)
         } else if cast {
             CAST_PRECEDENCE
+        } else if option_operator {
+            OPTION_PRECEDENCE
         } else {
             wrapping_u8(wrapping_mul(widen_u64(core), 2))
         };
@@ -3472,6 +3476,8 @@ fn binary(inout l: L, min: u8) -> u32 {
             lhs = mk(inout l, 10, start, l.last, op, lhs, none());
             continue;
         }
+        let operator_start = cur_start(in l);
+        let operator_end = tend(in l, idx(in l, 0));
         let op = if custom != 0 {
             // `consume_sugar_operator`: the operator's text.
             let a = cur_start(in l);
@@ -3489,14 +3495,81 @@ fn binary(inout l: L, min: u8) -> u32 {
         };
         let rhs = if right && custom == 0 {
             expr(inout l)
+        } else if option_operator {
+            binary(inout l, prec)
         } else {
             binary(inout l, wrapping_add(prec, 1))
         };
         let s = espan_start(in l, lhs);
         let e = espan_end(in l, rhs);
-        lhs = mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs);
+        lhs = if option_operator {
+            option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
+        } else {
+            mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs)
+        };
     }
     lhs
+}
+
+// The arms of an Option fallback. For `!?`, ordinary Result propagation
+// consumes the result of the match.
+fn option_fallback(
+    inout l: L,
+    value: u32,
+    fallback: u32,
+    op_start: u64,
+    op_end: u64,
+    require: bool
+) -> u32 {
+    l.buf.clear();
+    l.buf.push_str(in "$option");
+    push_decimal(inout l.buf, op_start);
+    let binder_name = intern_buf(inout l);
+    let bind = mkp(inout l, 2, op_start, op_start, binder_name, none(), none());
+    let some_name = l.ast.names.intern(in "Option::Some").id();
+    let none_name = l.ast.names.intern(in "Option::None").id();
+    let field = l.ast.names.intern(in "0").id();
+    let fields_mark = mark(in l);
+    push(inout l, field);
+    push(inout l, bind);
+    let fields = list_from(inout l, fields_mark);
+    let some = mkp(inout l, 5, op_start, op_start, some_name, fields, 0);
+    let absent = mkp(inout l, 5, op_start, op_start, none_name, 0, 0);
+    let start = espan_start(in l, value);
+    let end = espan_end(in l, fallback);
+    let payload = mk(inout l, 2, op_start, op_start, binder_name, none(), none());
+    let yes = if require {
+        result_arm(inout l, "Result::Ok", payload, op_start, op_end, op_end)
+    } else {
+        payload
+    };
+    let no = if require {
+        result_arm(inout l, "Result::Err", fallback, op_start, op_start, end)
+    } else {
+        fallback
+    };
+    let arms_mark = mark(in l);
+    push(inout l, some);
+    push(inout l, yes);
+    push(inout l, absent);
+    push(inout l, no);
+    let arms = list_from(inout l, arms_mark);
+    let selected = mk(inout l, 14, start, if require { op_end } else { end }, value, arms, none());
+    if require {
+        mk(inout l, 9, start, end, selected, none(), none())
+    } else {
+        selected
+    }
+}
+
+fn result_arm(inout l: L, in constructor: Str, value: u32, at: u64, start: u64, end: u64) -> u32 {
+    let name = l.ast.names.intern(in constructor).id();
+    let callee = mk(inout l, 2, at, at, name, none(), none());
+    let arg = l.ast.args.alloc(ArgNode { pass: 0, explicit: false, expr: value }).raw();
+    let m = mark(in l);
+    push(inout l, arg);
+    let args = list_from(inout l, m);
+    mk(inout l, 6, start, end, callee, 0, args)
 }
 
 fn postfix(inout l: L) -> u32 {

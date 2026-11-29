@@ -21,6 +21,7 @@ pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
         | K::CaretEq
         | K::ShlEq
         | K::ShrEq => 2,
+        K::Coalesce | K::RequireSome => 3,
         K::Or => 4,
         K::And => 6,
         K::EqEq | K::Ne => 8,

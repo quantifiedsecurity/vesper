@@ -195,6 +195,13 @@ assert(byteStringScopes[0].includes("string.quoted.double.byte.vesper"));
 assert(byteStringScopes[byteStringProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
 assert(byteStringScopes[byteStringProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
 assert(byteStringScopes[byteStringProbe.indexOf("λ")].includes("invalid.illegal.character.vesper"));
+const optionProbe = "value ?? fallback !? error";
+const optionScopes = scopes(optionProbe);
+for (const op of ["??", "!?"]) {
+  const start = optionProbe.indexOf(op);
+  assert(optionScopes.slice(start, start + op.length)
+    .every((stack) => stack.includes("keyword.operator.question.vesper")), op);
+}
 const castProbe = "value as% u8 :> u64 as? u32 as| u16";
 const castScopes = scopes(castProbe);
 for (const operator of ["as%", ":>", "as?", "as|"]) {

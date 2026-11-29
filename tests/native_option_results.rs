@@ -23,6 +23,38 @@ fn clif_function<'a>(clif: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
+fn option_fallbacks_are_lazy_and_propagate_errors() {
+    let world = check_world(
+        "fn preferred(x: Option[u64], y: Option[u64], inout calls: u64) -> u64 {
+             x ?? y ?? { calls = calls +% 1; 5u64 }
+         }
+         fn require(x: Option[u64], inout calls: u64) -> Result[u64, u8] {
+             let value = x !? { calls = calls +% 1; 4u8 };
+             Result::Ok(value)
+         }
+         fn main() -> (u64, u64, u64, u8, u64) {
+             let mut calls = 0u64;
+             let a = preferred(Option::Some(7), Option::None, inout calls);
+             let b = preferred(Option::None, Option::None, inout calls);
+             let c = match require(Option::Some(6), inout calls) {
+                 Result::Ok(v) => v, Result::Err(_) => 0u64,
+             };
+             let d = match require(Option::None, inout calls) {
+                 Result::Ok(_) => 0u8, Result::Err(e) => e,
+             };
+             (a, b, c, d, calls)
+         }",
+    );
+    let expected = "(7, 5, 6, 4, 2)";
+    let value = runtime::Runtime::new(&world).run("main", vec![]).unwrap();
+    assert_eq!(value.to_string(), expected);
+    for optimize in [true, false] {
+        let value = native::jit_with_options(&world, "main", optimize).unwrap();
+        assert_eq!(value.to_string(), expected);
+    }
+}
+
+#[test]
 fn small_option_and_result_calls_return_in_registers_without_stack_slots() {
     let source = "copy enum BigErr { Small(u64), Pair(u64, u64) }
 

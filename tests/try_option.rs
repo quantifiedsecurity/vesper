@@ -233,6 +233,28 @@ fn result_try_prefers_a_compatible_fail_capability() {
 }
 
 #[test]
+fn require_some_prefers_a_lexical_failure_handler() {
+    differential(
+        "option-required-failure",
+        "fn inner() -> Result[bool, u64] {
+             handle Fail[u64] in {
+                 let x: Option[u64] = Option::None;
+                 let y = x !? 42u64;
+                 let success: Result[bool, u64] = Result::Ok(y == 42);
+                 success
+             } with {
+                 raise(e, k) => {
+                     let recovered: Result[bool, u64] = Result::Ok(e == 42);
+                     recovered
+                 },
+             }
+         }
+         fn main() -> u64 { match inner() { Result::Ok(true) => 42, _ => 0 } }",
+        42,
+    );
+}
+
+#[test]
 fn result_try_can_infer_a_constructor_payload_in_a_closure() {
     differential(
         "result-closure",

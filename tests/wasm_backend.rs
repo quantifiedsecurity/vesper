@@ -377,6 +377,18 @@ fn result_try_returns_from_a_pure_function() {
 }
 
 #[test]
+fn option_fallbacks_are_lazy_in_wasm() {
+    differential(
+        "fn required(x: Option[u64]) -> Result[u64, u64] { Result::Ok(x !? 25) }
+         fn main() -> u64 {
+             let ok = match required(Option::Some(17)) { Result::Ok(v) => v, _ => 0 };
+             let err = match required(Option::None) { Result::Err(e) => e, _ => 0 };
+             wrapping_add(ok, Option::None ?? err)
+         }",
+    );
+}
+
+#[test]
 fn let_else_returns_when_the_pattern_does_not_match() {
     differential(
         "fn get(x: Option[u64]) -> u64 {
