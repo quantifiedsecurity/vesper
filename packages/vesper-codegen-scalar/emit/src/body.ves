@@ -180,6 +180,17 @@ const INST_EXIT_SRET: u64 = 124;
 const INST_EXIT_WORDS: u64 = 125;
 // `codegen_scalar::body::INST_EXIT_MEMORY` (#2893).
 const INST_EXIT_MEMORY: u64 = 126;
+// `==` or `!=` of two structs or enums kept in memory (#3033): whether it
+// is `!=`, the operands' size, then the type's shape (`SHAPE_*`, the
+// planner's `body_equal_shape`).
+const INST_AGG_EQ: u64 = 127;
+const EQ_NEGATED: u64 = 1;
+const SHAPE_WORD: u64 = 0;
+const SHAPE_WIDE: u64 = 1;
+const SHAPE_F32: u64 = 2;
+const SHAPE_F64: u64 = 3;
+const SHAPE_PRODUCT: u64 = 4;
+const SHAPE_ENUM: u64 = 5;
 // An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
 // a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
 const AW_STORE: u64 = 0;
@@ -4739,6 +4750,28 @@ impl Body {
                 let c1 = coerce(inout b, raw, res_kind, self.optimize);
                 coerce(inout b, c1, res_kind, self.optimize)
             }
+        } else if kind == INST_AGG_EQ {
+            // `ExprKind::Binary` of an aggregate: each operand's `expr`
+            // copies it (`alloc_uninit` on the optimize path), then
+            // `emit_equal`, negated for `!=`, as a word.
+            let negated = w.next() == EQ_NEGATED;
+            let size = w.next();
+            let lv = temp(inout b, x);
+            let rv = temp(inout b, y);
+            let lhs_from = use_var(inout b, lv);
+            let lhs = self.storage(inout b, in m, size);
+            copy_words(inout b, lhs_from, lhs, size);
+            let rhs_from = use_var(inout b, rv);
+            let rhs = self.storage(inout b, in m, size);
+            copy_words(inout b, rhs_from, rhs, size);
+            let shape = w.next();
+            let eq = emit_equal(inout b, inout w, shape, lhs, rhs);
+            let flag = if negated {
+                ins_icmp_imm(inout b, cc_eq(), eq, 0)
+            } else {
+                eq
+            };
+            ins_uextend(inout b, ty_i64(), flag)
         } else if kind == INST_FLOAT_BINARY {
             let fb = w.next();
             let raw = emit_float_binary(inout b, fb, x, y);
@@ -6750,6 +6783,104 @@ fn wide_load(inout b: Builder, addr: Value, bytes: u64, big: bool) -> Value eff 
         v = ins_uextend(inout b, ty_i64(), v);
     }
     v
+}
+
+// `emit_equal_inline` of `a` and `bv` by shape `shape` (#3033): a
+// scalar's `icmp` (`fcmp` for a float); a product's fields
+// (`emit_equal_fields`); an enum's tags compared, then the fields of the
+// variant both hold, each variant tested in turn.
+fn emit_equal(
+    inout b: Builder,
+    inout w: Words,
+    shape: u64,
+    a: Value,
+    bv: Value
+) -> Value eff [Ffi[Cranelift]] {
+    if shape == SHAPE_PRODUCT {
+        let n = w.next();
+        return emit_equal_fields(inout b, inout w, n, a, bv);
+    }
+    if shape == SHAPE_ENUM {
+        let nv = w.next();
+        if nv == 0 {
+            return ins_iconst(inout b, ty_i8(), 0);
+        }
+        let at = ins_load(inout b, ty_i64(), PLAIN, a, 0);
+        let bt = ins_load(inout b, ty_i64(), PLAIN, bv, 0);
+        let tags_eq = ins_icmp(inout b, cc_eq(), at, bt);
+        let done = create_block(inout b);
+        let joined = append_block_param(inout b, done, ty_i8());
+        let mismatch = create_block(inout b);
+        let mut check = create_block(inout b);
+        ins_brif0(inout b, tags_eq, check, mismatch);
+        switch_to_block(inout b, mismatch);
+        let zero = ins_iconst(inout b, ty_i8(), 0);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(zero.id);
+        ins_jump(inout b, done, in args.as_slice());
+        for k in 0..nv {
+            switch_to_block(inout b, check);
+            let is_var = ins_icmp_imm(inout b, cc_eq(), at, wrapping_i64(k));
+            let this_var = create_block(inout b);
+            let next = if wrapping_add(k, 1) < nv {
+                create_block(inout b)
+            } else {
+                mismatch
+            };
+            ins_brif0(inout b, is_var, this_var, next);
+            switch_to_block(inout b, this_var);
+            let nf = w.next();
+            let eq = emit_equal_fields(inout b, inout w, nf, a, bv);
+            args.clear();
+            args.push(eq.id);
+            ins_jump(inout b, done, in args.as_slice());
+            check = next;
+        }
+        switch_to_block(inout b, done);
+        return joined;
+    }
+    if shape == SHAPE_F32 || shape == SHAPE_F64 {
+        ins_fcmp(inout b, FloatCc::Eq, a, bv)
+    } else {
+        ins_icmp(inout b, cc_eq(), a, bv)
+    }
+}
+
+// `emit_equal_fields` of `n` fields of `a` and `bv`: each field's address,
+// its value loaded (`helper_load`; an aggregate field is its address) and
+// compared, and the results and-ed.
+fn emit_equal_fields(
+    inout b: Builder,
+    inout w: Words,
+    n: u64,
+    a: Value,
+    bv: Value
+) -> Value eff [Ffi[Cranelift]] {
+    let mut result = ins_iconst(inout b, ty_i8(), 1);
+    for _ in 0..n {
+        let offset = wrapping_i64(w.next());
+        let shape = w.next();
+        let ap = ins_iadd_imm(inout b, a, offset);
+        let bp = ins_iadd_imm(inout b, bv, offset);
+        let (x, y) = if shape == SHAPE_PRODUCT || shape == SHAPE_ENUM {
+            (ap, bp)
+        } else {
+            let ty = if shape == SHAPE_WIDE {
+                ty_i128()
+            } else if shape == SHAPE_F32 {
+                ty_f32()
+            } else if shape == SHAPE_F64 {
+                ty_f64()
+            } else {
+                ty_i64()
+            };
+            let x = ins_load(inout b, ty, PLAIN, ap, 0);
+            (x, ins_load(inout b, ty, PLAIN, bp, 0))
+        };
+        let eq = emit_equal(inout b, inout w, shape, x, y);
+        result = ins_band(inout b, result, eq);
+    }
+    result
 }
 
 // A header word a preheader read (#3132), as `header_words` keeps it.
