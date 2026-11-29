@@ -25,7 +25,9 @@
 // the program as `put_program` words (names, types, program section),
 // which tests/common/ir_words.rs `decode_program` reads back.
 
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u64_at};
+use @vesper/check-data::util::{
+    stage2_heap_limit, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u64_at
+};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/place-ir::{
     Program, put_names, put_program, put_program_section, put_types, read_program
@@ -467,24 +469,35 @@ const READ_SLACK_SHARE: u64 = 4;
 const RESERVE_SLACK_SHARE: u64 = 2;
 // Less room than this past the reserve stops compacting.
 const MIN_APPLY_STEP_BYTES: u64 = 67108864;
+// The most the heap grows between compactions, so a 64-bit heap (#3008)
+// compacts as often as a 4 GiB one rather than when its memory is full,
+// which a host with less RAM than the memory's maximum would not reach.
+const MAX_APPLY_STEP_BYTES: u64 = 2147483648;
 
 // The heap mark at which `library_inline_apply` compacts: what is left of
-// the memory past `reserve` (0, no limit, when that is under a step).
+// the memory past `reserve`, at most `MAX_APPLY_STEP_BYTES` past the mark
+// now (0, no limit, when that is under a step).
 fn apply_limit(base: u64, reserve: u64) -> u64 {
     if base == NO_HEAP_MARK {
         return 0;
     }
     let now = stage2_heap_mark();
-    let left = if now < STAGE2_MEMORY_BYTES {
-        wrapping_sub(STAGE2_MEMORY_BYTES, now)
+    let memory = stage2_memory_bytes();
+    let left = if now < memory {
+        wrapping_sub(memory, now)
     } else {
         0
     };
     if left < wrapping_add(reserve, MIN_APPLY_STEP_BYTES) {
         return 0;
     }
-    let limit = wrapping_add(now, wrapping_sub(left, reserve));
-    limit
+    let room = wrapping_sub(left, reserve);
+    let step = if room < MAX_APPLY_STEP_BYTES {
+        room
+    } else {
+        MAX_APPLY_STEP_BYTES
+    };
+    wrapping_add(now, step)
 }
 
 // `library_inline_apply`'s state, compacted: encoded as a calls input at
@@ -671,8 +684,9 @@ fn budget_mark(hole_end: u64) -> u64 {
         return 0;
     }
     let now = stage2_heap_mark();
-    let left = if now < STAGE2_MEMORY_BYTES {
-        wrapping_sub(STAGE2_MEMORY_BYTES, now)
+    let memory = stage2_memory_bytes();
+    let left = if now < memory {
+        wrapping_sub(memory, now)
     } else {
         0
     };
@@ -685,8 +699,19 @@ fn budget_mark(hole_end: u64) -> u64 {
     wrapping_add(now, budget)
 }
 
-// Stage 2's memory: a wasm32 memory's 4 GiB.
+// Stage 2's memory where its heap limit is unknown: a wasm32 memory's
+// 4 GiB.
 const STAGE2_MEMORY_BYTES: u64 = 4294967296;
+
+// The bytes Stage 2's heap may grow to: its memory's maximum, which a
+// 64-bit heap (`VESPER_STAGE2_HEAP_PAGES`, #3008) takes past 4 GiB.
+fn stage2_memory_bytes() -> u64 {
+    let limit = stage2_heap_limit();
+    if limit == 0 {
+        return STAGE2_MEMORY_BYTES;
+    }
+    limit
+}
 // `budget_mark`'s share of the memory left.
 const BUDGET_SHARE_OF_LEFT: u64 = 3;
 
