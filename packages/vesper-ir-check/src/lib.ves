@@ -33,6 +33,10 @@ const NONE32: u32 = 4294967295;
 const NO_ADT: u32 = 4294967295;
 // A `Flow::modes` entry not yet asked (modes are 0 to 2).
 const MODE_UNKNOWN: u8 = 255;
+const TERM_RETURN: u8 = 0;
+const TERM_JUMP: u8 = 1;
+const TERM_BRANCH: u8 = 2;
+const TERM_MATCH: u8 = 3;
 
 // Input name index -> symbol (`sym` of check-data's input.ves).
 fn sym(in name_map: ChunkSeq[u32], index: u64) -> u32 {
@@ -687,12 +691,12 @@ pub fn read_program(
 fn targets(in program: Program, block: Blk, inout out: ChunkSeq[u32]) {
     out.clear();
     let term_start = w(block.term_start);
-    if block.term == 1 {
+    if block.term == TERM_JUMP {
         out.push(n32(program.op(term_start)));
-    } else if block.term == 2 {
+    } else if block.term == TERM_BRANCH {
         out.push(n32(program.op(term_start)));
         out.push(n32(program.op(inc(term_start))));
-    } else if block.term == 3 {
+    } else if block.term == TERM_MATCH {
         let n = program.op(term_start);
         for i in 0..n {
             out.push(n32(program.op(add(inc(term_start), i))));
@@ -2972,53 +2976,21 @@ impl Flow {
         for i in 0..w(func.capture_count) {
             self.external.push(n32(program.op(add(w(func.capture_start), i))));
         }
-        // `reservable`: values some call-like operation takes as inout.
+        // Collect the values whose uses determine how they are borrowed.
         self.reservable.clear();
-        for bi in 0..w(func.block_count) {
-            let block = program.block(add(w(func.block_start), bi));
-            for ii in 0..w(block.inst_count) {
-                let inst = program.inst(add(w(block.inst_start), ii));
-                let args_start = if inst.op == OP_SEQ || inst.op == OP_CALL {
-                    w(inst.operand_start)
-                } else if inst.op == OP_INDIRECT {
-                    inc(w(inst.operand_start))
-                } else {
-                    18446744073709551615
-                };
-                if args_start != 18446744073709551615 {
-                    let n = program.op(args_start);
-                    for j in 0..n {
-                        if wrapping_u8(program.op(add(args_start, inc(wrapping_mul(j, 2)))))
-                            == TyPass::Inout
-                        {
-                            let added = set_insert(
-                                inout self.reservable,
-                                n32(program.op(add(args_start, add(2, wrapping_mul(j, 2)))))
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // `scrutinees`: the values a `match` terminator inspects. A by-value
-        // read of a borrowed slot's non-copy place that only a `match`
-        // inspects is a borrow (§4.3).
         self.scrutinees.clear();
+        self.views_in.clear();
+        self.views_inout.clear();
+        self.callees.clear();
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
-            if block.term == 3 {
+            if block.term == TERM_MATCH {
                 let n = program.op(w(block.term_start));
                 let added = set_insert(
                     inout self.scrutinees,
                     n32(program.op(add(inc(w(block.term_start)), n)))
                 );
             }
-        }
-        // `views_in` and `views_inout`: the element view `try_get` values.
-        self.views_in.clear();
-        self.views_inout.clear();
-        for bi in 0..w(func.block_count) {
-            let block = program.block(add(w(func.block_start), bi));
             for ii in 0..w(block.inst_count) {
                 let inst = program.inst(add(w(block.inst_start), ii));
                 if inst.op == OP_SEQ && (inst.flags & F_VIEW_IN) != 0 {
@@ -3026,26 +2998,37 @@ impl Flow {
                 } else if inst.op == OP_SEQ && (inst.flags & F_VIEW_INOUT) != 0 {
                     let added = set_insert(inout self.views_inout, inst.dest);
                 }
-            }
-        }
-        // `callees`: the function values `func` calls. Calling a borrowed slot
-        // of a function type that is not `copy` (a lent function
-        // parameter, §4.2) reads it.
-        self.callees.clear();
-        for bi in 0..w(func.block_count) {
-            let block = program.block(add(w(func.block_start), bi));
-            for ii in 0..w(block.inst_count) {
-                let inst = program.inst(add(w(block.inst_start), ii));
-                if inst.op == OP_INDIRECT {
-                    let added = set_insert(
-                        inout self.callees,
-                        n32(program.op(w(inst.operand_start)))
-                    );
+                let operand_start = w(inst.operand_start);
+                let args_start = if inst.op == OP_INDIRECT {
+                    let added = set_insert(inout self.callees, n32(program.op(operand_start)));
+                    inc(operand_start)
+                } else if inst.op == OP_SEQ || inst.op == OP_CALL {
+                    operand_start
+                } else {
+                    continue;
+                };
+                let n = program.op(args_start);
+                for j in 0..n {
+                    if wrapping_u8(program.op(add(args_start, inc(wrapping_mul(j, 2)))))
+                        == TyPass::Inout
+                    {
+                        let added = set_insert(
+                            inout self.reservable,
+                            n32(program.op(add(args_start, add(2, wrapping_mul(j, 2)))))
+                        );
+                    }
                 }
             }
         }
         self.origins_build(in names, in program, func);
-        pool.reset(w(func.block_count));
+        let entry = program.block(w(func.block_start));
+        let terminal_entry = func.block_count == 1
+            && entry.term != TERM_JUMP
+            && entry.term != TERM_BRANCH
+            && entry.term != TERM_MATCH;
+        if !terminal_entry {
+            pool.reset(w(func.block_count));
+        }
         state.clear();
         for i in 0..w(func.param_count) {
             let param_row = match program.params.try_get(add(w(func.param_start), i)) {
@@ -3059,7 +3042,9 @@ impl Flow {
                 pass: param_row.pass
             });
         }
-        pool.store(0, in state);
+        if !terminal_entry {
+            pool.store(0, in state);
+        }
         let mut queue: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut queued: ChunkSeq[u8] = ChunkSeq::new[u8]();
         queued.resize(w(func.block_count), 0);
@@ -3086,7 +3071,9 @@ impl Flow {
                 self.error(0, 0);
                 break;
             }
-            pool.load(w(block_id), inout state);
+            if !terminal_entry {
+                pool.load(w(block_id), inout state);
+            }
             self.clear_consumes();
             let block = program.block(add(w(func.block_start), w(block_id)));
             let mut diverges = false;
@@ -3106,7 +3093,7 @@ impl Flow {
                 continue;
             }
             let term_start = w(block.term_start);
-            if block.term == 0 {
+            if block.term == TERM_RETURN {
                 self.consume(
                     inout state,
                     inout types,
@@ -3123,7 +3110,7 @@ impl Flow {
                 let target = u32_at(in successors, e);
                 let target_block = program.block(add(w(func.block_start), w(target)));
                 edge.copy_from(in state);
-                if block.term == 1 {
+                if block.term == TERM_JUMP {
                     let arg_count = program.op(inc(term_start));
                     for j in 0..arg_count {
                         if j >= w(target_block.param_count) {
