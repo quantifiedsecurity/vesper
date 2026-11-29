@@ -459,6 +459,7 @@ fn lit_wide(inout l: L, kind: u8, neg: bool, bits: u64, hi: u64) -> u32 {
 
 // The high word of 2^127, the magnitude of `i128::MIN`.
 const HI_I128_MIN: u64 = 9223372036854775808;
+const MAX_U64: u64 = 18446744073709551615;
 
 // Whether `-` of literal `v` folds to a literal: any Int but `i128::MIN`,
 // and the WideInt 2^127 (which becomes `i128::MIN`).
@@ -1632,7 +1633,7 @@ fn const_item(inout l: L, start: u64) -> u32 {
     push_name(inout l, name);
     let fname = intern_buf(inout l);
     l.consts.push(name);
-    let cl = const_lit(inout l, value);
+    let cl = const_pattern_lit(inout l, value, result);
     l.const_lits.push(cl);
     l.const_untyped.push(0);
     let vs = espan_start(in l, value);
@@ -1707,22 +1708,101 @@ fn const_lit(inout l: L, value: u32) -> u32 {
     none()
 }
 
-// `fold_member`: the value of a member initializer built from non-negative
-// literals, earlier non-negative members (`names`/`negs`/`bits`, latest
-// last) and `ops` (`+ - * / % & | ^ << >>`, in that order), as (folds,
-// value), when every step stays within u64.
+copy struct IntegerFoldBounds {
+    maximum: u64,
+    width: u64
+}
+
+fn const_pattern_lit(inout l: L, value: u32, ty: u32) -> u32 {
+    let literal = const_lit(inout l, value);
+    if literal != none() {
+        return literal;
+    }
+    let name = type_name(in l.ast, ty);
+    if name == none() {
+        return none();
+    }
+    l.buf.clear();
+    push_name(inout l, name);
+    let (width, unsigned): (u64, bool) = {
+        let text = l.buf.as_str();
+        if text == "u8" {
+            (8, true)
+        } else if text == "i8" {
+            (8, false)
+        } else if text == "u16" {
+            (16, true)
+        } else if text == "i16" {
+            (16, false)
+        } else if text == "u32" {
+            (32, true)
+        } else if text == "i32" {
+            (32, false)
+        } else if text == "u64" || text == "usize" {
+            (64, true)
+        } else if text == "i64" || text == "isize" {
+            (64, false)
+        } else {
+            return none();
+        }
+    };
+    let value_bits = if unsigned {
+        width
+    } else {
+        wrapping_sub(width, 1)
+    };
+    let bounds = IntegerFoldBounds {
+        maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, value_bits))),
+        width: width
+    };
+    let ops = fold_operators(inout l);
+    let (ok, n) = fold_member(
+        in l,
+        value,
+        in ops,
+        in ChunkSeq::new[u32](),
+        in ChunkSeq::new[u8](),
+        in ChunkSeq::new[u64](),
+        bounds
+    );
+    if ok {
+        lit(inout l, 1, false, n)
+    } else {
+        none()
+    }
+}
+
+fn fold_operators(inout l: L) -> ChunkSeq[u32] {
+    let mut ops = ChunkSeq::new[u32]();
+    ops.push(l.ast.names.intern(in "+").id());
+    ops.push(l.ast.names.intern(in "-").id());
+    ops.push(l.ast.names.intern(in "*").id());
+    ops.push(l.ast.names.intern(in "/").id());
+    ops.push(l.ast.names.intern(in "%").id());
+    ops.push(l.ast.names.intern(in "&").id());
+    ops.push(l.ast.names.intern(in "|").id());
+    ops.push(l.ast.names.intern(in "^").id());
+    ops.push(l.ast.names.intern(in "<<").id());
+    ops.push(l.ast.names.intern(in ">>").id());
+    ops
+}
+
+// `fold_nonnegative_integer`: non-negative literals, earlier members
+// (`names`/`negs`/`bits`, latest last) and `ops` (`+ - * / % & | ^ << >>`).
+// A result is usable only if every step fits the given bound and width.
 fn fold_member(
     in l: L,
     e: u32,
     in ops: ChunkSeq[u32],
     in names: ChunkSeq[u32],
     in negs: ChunkSeq[u8],
-    in bits: ChunkSeq[u64]
+    in bits: ChunkSeq[u64],
+    bounds: IntegerFoldBounds
 ) -> (bool, u64) {
     let x = ex(in l, e);
     if x.kind == 1 {
         let v = lit_at(in l.ast, x.a);
-        return (v.kind == 1 && !v.neg && v.hi == 0, v.bits);
+        return (v.kind == 1 && !v.neg && v.hi == 0 && v.bits <= bounds.maximum, v.bits);
     }
     if x.kind == 2 {
         let mut i = names.len();
@@ -1736,18 +1816,18 @@ fn fold_member(
                     Option::Some(v) => v,
                     Option::None => 0,
                 };
-                return (u8_at(in negs, i) == 0, v);
+                return (u8_at(in negs, i) == 0 && v <= bounds.maximum, v);
             }
         }
     }
     if x.kind == 5 && x.a == 0 && x.b != none() {
-        return fold_member(in l, x.b, in ops, in names, in negs, in bits);
+        return fold_member(in l, x.b, in ops, in names, in negs, in bits, bounds);
     }
     if x.kind != 11 {
         return (false, 0);
     }
-    let (oka, a) = fold_member(in l, x.b, in ops, in names, in negs, in bits);
-    let (okb, b) = fold_member(in l, x.c, in ops, in names, in negs, in bits);
+    let (oka, a) = fold_member(in l, x.b, in ops, in names, in negs, in bits, bounds);
+    let (okb, b) = fold_member(in l, x.c, in ops, in names, in negs, in bits, bounds);
     if !oka || !okb {
         return (false, 0);
     }
@@ -1775,9 +1855,10 @@ fn fold_member(
     } else if op == 7 {
         Some(a ^ b)
     } else if op == 8 {
-        if b < 64 {
-            let shifted = a << b;
-            if shifted >> b == a {
+        if b < 64 && b < bounds.width {
+            let amount = wrapping_u32(b);
+            let shifted = wrapping_shl_u64(a, amount);
+            if wrapping_shr_u64(shifted, amount) == a {
                 Some(shifted)
             } else {
                 None
@@ -1786,12 +1867,16 @@ fn fold_member(
             None
         }
     } else if op == 9 {
-        if b < 64 { Some(a >> b) } else { None }
+        if b < 64 && b < bounds.width {
+            Some(wrapping_shr_u64(a, wrapping_u32(b)))
+        } else {
+            None
+        }
     } else {
         None
     };
     match r {
-        Some(v) => (true, v),
+        Some(v) => (v <= bounds.maximum, v),
         None => (false, 0)
     }
 }
@@ -1809,17 +1894,8 @@ fn value_enum(inout l: L, name: u32) -> u32 {
         ty(inout l)
     };
     expect(inout l, k_l_brace());
-    let mut ops = ChunkSeq::new[u32]();
-    ops.push(l.ast.names.intern(in "+").id());
-    ops.push(l.ast.names.intern(in "-").id());
-    ops.push(l.ast.names.intern(in "*").id());
-    ops.push(l.ast.names.intern(in "/").id());
-    ops.push(l.ast.names.intern(in "%").id());
-    ops.push(l.ast.names.intern(in "&").id());
-    ops.push(l.ast.names.intern(in "|").id());
-    ops.push(l.ast.names.intern(in "^").id());
-    ops.push(l.ast.names.intern(in "<<").id());
-    ops.push(l.ast.names.intern(in ">>").id());
+    let ops = fold_operators(inout l);
+    let bounds = IntegerFoldBounds { maximum: MAX_U64, width: 64 };
     let mut names = ChunkSeq::new[u32]();
     let mut negs = ChunkSeq::new[u8]();
     let mut bits = ChunkSeq::new[u64]();
@@ -1866,7 +1942,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                 mk(inout l, 11, start, end, plus, pn, on)
             }
         };
-        let (folds, v) = fold_member(in l, raw, in ops, in names, in negs, in bits);
+        let (folds, v) = fold_member(in l, raw, in ops, in names, in negs, in bits, bounds);
         let value = if folds {
             let li = lit(inout l, 1, false, v);
             let vs = espan_start(in l, raw);

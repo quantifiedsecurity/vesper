@@ -1,5 +1,5 @@
 use vesper_syntax::{
-    ast::{ExprKind, Item, PatternKind, Statement},
+    ast::{ExprKind, Item, Literal, PatternKind, Statement},
     parser,
 };
 
@@ -52,4 +52,30 @@ fn named_pattern_rest_is_last_and_lossless() {
     assert_eq!(parsed.syntax().text().to_string(), source);
     let invalid = parser::parse("fn f() { let Packet { .., header } = packet; }");
     assert!(!invalid.diagnostics.is_empty());
+}
+
+#[test]
+fn constant_patterns_fold_only_within_the_declared_width() {
+    let source = "const GOOD: u8 = (1 << 4) | (2 + 1);
+const OVERFLOW: u8 = (255 + 1) - 255;
+const SHIFT: u8 = 1 << 8;
+fn f(n: u8) -> u8 { match n { GOOD => 1, OVERFLOW => 2, SHIFT => 3, _ => 0 } }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[3] else {
+        panic!()
+    };
+    let ExprKind::Block {
+        tail: Some(body), ..
+    } = &function.body.as_ref().unwrap().kind
+    else {
+        panic!()
+    };
+    let ExprKind::Match { arms, .. } = &body.kind else {
+        panic!()
+    };
+    assert_eq!(arms[0].0.kind, PatternKind::Literal(Literal::Int(19)));
+    for (arm, name) in [(&arms[1], "OVERFLOW"), (&arms[2], "SHIFT")] {
+        assert!(matches!(&arm.0.kind, PatternKind::Constructor { name: n, .. } if n == name));
+    }
 }

@@ -166,6 +166,7 @@ fn members_are_checked_against_the_representation() {
 const COMMON: &str = "pub enum Class: u8 { Ld, Ldx, Alu = 4, Mask = 7 }
 enum Hidden: u8 { A = 1 }
 pub const LIMIT: u64 = 40;
+pub const FOLDED: u64 = (4 << 3) | (5 + 3);
 pub const TABLE: [u8; 3] = [1, 2, 3];
 const PRIVATE: u64 = 9;
 ";
@@ -272,10 +273,10 @@ fn constants_and_value_enums_are_imported_from_dependencies() {
             ),
             (
                 "src/lib.ves",
-                "use @demo/consts::common::{Class, LIMIT};
+                "use @demo/consts::common::{Class, FOLDED, LIMIT};
 fn main() -> u64 {
     match @demo/consts::common::Class::Alu {
-        Class::Alu => LIMIT,
+        Class::Alu => match LIMIT { FOLDED => LIMIT, _ => 0 },
         @demo/consts::common::Class::Ld => 1,
         _ => 2,
     }

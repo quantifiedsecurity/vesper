@@ -1328,6 +1328,16 @@ fn every_assembler_diagnostic_matches_rust() {
                 ),
             ],
         ),
+        (
+            "folded-constant-pattern",
+            &[
+                (
+                    "lib.ves",
+                    "use self::codes::{OPCODE};\nfn f(x: u8) -> u8 { match x { OPCODE => 1, _ => 0 } }\n",
+                ),
+                ("codes.ves", "pub const OPCODE: u8 = (1 << 4) | (2 + 1);\n"),
+            ],
+        ),
         // Private items, private and public re-export chains, generics,
         // trait bounds, handlers, closures and impl blocks across modules.
         (
