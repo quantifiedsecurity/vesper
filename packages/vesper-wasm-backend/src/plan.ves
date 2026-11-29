@@ -15,11 +15,14 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
-    TyKind, TyPass, Types, Vars, default_type, display, substitute, types_new, vars_new
+    TyKind, TyMode, TyPass, Types, Vars, default_type, display, substitute, types_new, vars_new
 };
 use @vesper/check-data::world::{Adt, Known, Variant, World, set_by_symbol, world_new};
 use @vesper/check-data::input::{Ctx};
-use self::host::{HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3, HOST_HYBRID_COMMANDS};
+use self::host::{
+    HOST_CLOCK, HOST_STDOUT, HOST_TRACE, HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3,
+    HOST_HYBRID_COMMANDS
+};
 use self::err::{WErr, werr, werr_syms};
 use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_new, pattern_end};
 
@@ -62,12 +65,12 @@ pub const SC_I8: u8 = 11;
 // An `f32`: its binary32 bits in the low half of a word (src/floats.ves).
 pub const SC_F32: u8 = 12;
 
-// Clause modes (`analysis::HandlerMode`). A clause that resumes other
-// than in tail position runs on a WasmFX continuation or in CPS, which
-// the port does not lower yet.
+// Clause modes (`analysis::HandlerMode`). Non-tail resumptions use WasmFX
+// or portable continuation-passing style (CPS).
 pub const M_ABORT: u8 = 0;
 pub const M_TAIL: u8 = 1;
-pub const M_OTHER: u8 = 2;
+pub const M_STACK_SWITCHING: u8 = 2;
+pub const M_CPS: u8 = 3;
 
 // Roles (`analysis::Role`).
 pub const R_ORDINARY: u8 = 0;
@@ -99,6 +102,9 @@ pub copy struct Syms {
     stdout: u32,
     clock: u32,
     trace: u32,
+    span_context: u32,
+    active_span: u32,
+    telemetry_attr: u32,
     // the `.vsys` libraries of @vesper-std/env and @vesper-std/fs
     // (`ffi_lowering::effect_name`), lowered over WASI (src/host.ves)
     ffi_env: u32,
@@ -147,6 +153,9 @@ pub fn syms_new(inout n: Names) -> Syms {
         stdout: n.intern(in "Stdout".as_bytes()),
         clock: n.intern(in "Clock".as_bytes()),
         trace: n.intern(in "Trace".as_bytes()),
+        span_context: n.intern(in "SpanContext".as_bytes()),
+        active_span: n.intern(in "ActiveSpan".as_bytes()),
+        telemetry_attr: n.intern(in "TelemetryAttr".as_bytes()),
         ffi_env: n.intern(in "Ffi$StdEnv".as_bytes()),
         ffi_fs: n.intern(in "Ffi$StdFs".as_bytes()),
         ffi_proc: n.intern(in "Ffi$StdProcess".as_bytes()),
@@ -950,31 +959,230 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
             } else {
                 HOST_HYBRID_COMMANDS
             };
-            let mut seen = false;
-            for j in 0..out.len() {
-                match out.try_get(j) {
-                    Option::Some(host_code) => {
-                        if host_code == code {
-                            seen = true;
-                        }
-                    },
-                    Option::None => {},
-                }
-            }
-            if !seen {
+            if !has_host(in out, code) {
                 out.push(code);
             }
             continue;
         }
-        if effect.name == ctx.syms.stdout
-            || effect.name == ctx.syms.clock
-            || effect.name == ctx.syms.trace
-        {
-            // The WASI host frames are lowered in part 2 of the port.
-            Fail::raise(werr(K_NOT_PORTED, 0, 32));
+        if effect.name == ctx.syms.clock || effect.name == ctx.syms.stdout {
+            let reference = ctx.facts.decl_of(effect.name);
+            if reference == 0 || effect.arg_count != 0 || effect.label != NONE32 {
+                Fail::raise(werr(K_ENTRY, 0, 33));
+            }
+            let decl = ctx.facts.decl(wrapping_sub(reference, 1));
+            if !decl.linear || decl.gen_count != 0 || decl.op_count != 1 {
+                Fail::raise(werr(K_ENTRY, 0, 33));
+            }
+            let op = ctx.facts.op(decl.op_start);
+            let signature = ctx.facts.sig(op.sig);
+            let result = ctx.default_ty(signature.result);
+            if signature.gen_count != 0 || signature.eff_count != 0 {
+                Fail::raise(werr(K_ENTRY, 0, 33));
+            }
+            let code = if effect.name == ctx.syms.clock {
+                if !ctx.names.spells(op.name, in "now_ns".as_bytes())
+                    || signature.pn != 0
+                    || ctx.types.name(result) != ctx.known.u64_
+                {
+                    Fail::raise(werr(K_ENTRY, 0, 33));
+                }
+                HOST_CLOCK
+            } else {
+                let unit = ctx.types.name(result) == ctx.known.unit || result == ctx.types.unit;
+                let param = ctx.facts.param(signature.p0);
+                if !ctx.names.spells(op.name, in "write".as_bytes())
+                    || signature.pn != 1
+                    || param.pass == TyPass::Inout
+                    || ctx.types.name(param.ty) != ctx.known.string
+                    || !unit
+                {
+                    Fail::raise(werr(K_ENTRY, 0, 33));
+                }
+                HOST_STDOUT
+            };
+            if !has_host(in out, code) {
+                out.push(code);
+            }
+            continue;
+        }
+        if effect.name == ctx.syms.trace && trace_capability(in ctx, effect) {
+            if !has_host(in out, HOST_TRACE) {
+                out.push(HOST_TRACE);
+            }
+            continue;
         }
         Fail::raise(werr(K_ENTRY, 0, 33));
     }
+}
+
+// The checked world marks the built-in Beacon ABI. Also require an unlabelled
+// instance and the canonical operation signatures, as Rust's host planner does.
+fn trace_capability(in ctx: Cx, effect: EffInst) -> bool {
+    let reference = ctx.facts.decl_of(effect.name);
+    if reference == 0 || effect.arg_count != 0 || effect.label != NONE32 {
+        return false;
+    }
+    let trace_active = match ctx.facts.trace_active {
+        Option::Some(active) => active,
+        Option::None => trace_records(in ctx),
+    };
+    if !trace_active {
+        return false;
+    }
+    let decl = ctx.facts.decl(wrapping_sub(reference, 1));
+    if !decl.linear || decl.gen_count != 0 || decl.op_count != 6 {
+        return false;
+    }
+    let span = ctx.syms.active_span;
+    let context = ctx.syms.span_context;
+    let u32_ = ctx.known.u32_;
+    let string = ctx.known.string;
+    let unit = ctx.known.unit;
+    trace_op(in ctx, decl.op_start, in "current_ctx", 0, context, (0, 0, 0))
+        && trace_op(in ctx, add(decl.op_start, 1), in "start_span", 2, span, (u32_, string, 0))
+        && trace_op(
+            in ctx,
+            add(decl.op_start, 2),
+            in "start_child",
+            3,
+            span,
+            (context, u32_, string)
+        )
+        && trace_op(in ctx, add(decl.op_start, 3), in "emit_ok", 2, unit, (span, ctx.known.u64_, 0))
+        && trace_op(in ctx, add(decl.op_start, 4), in "emit_err", 3, unit, (span, u32_, string))
+        && trace_op(
+            in ctx,
+            add(decl.op_start, 5),
+            in "emit_attr",
+            2,
+            unit,
+            (span, ctx.syms.telemetry_attr, 0)
+        )
+}
+
+// When Stage 2 assembles its own facts, verify the layout of the three
+// Beacon declarations before generating any canonical-ABI calls.
+fn trace_records(in ctx: Cx) -> bool {
+    let context = ctx.world.adt(ctx.world.lookup(ctx.syms.span_context));
+    let span = ctx.world.adt(ctx.world.lookup(ctx.syms.active_span));
+    let attr = ctx.world.adt(ctx.world.lookup(ctx.syms.telemetry_attr));
+    if !trace_record(in ctx, context, TyMode::Copy)
+        || !trace_record(in ctx, span, TyMode::Linear)
+        || !attr.is_enum
+        || attr.mode != TyMode::Copy
+        || attr.gn != 0
+        || attr.vn != 4
+    {
+        return false;
+    }
+    let u64_ = ctx.known.u64_;
+    let context_fields = w(ctx.world.variant(w(context.va)).fa);
+    let span_fields = w(ctx.world.variant(w(span.va)).fa);
+    trace_field(in ctx, context_fields, in "trace_id_hi", u64_)
+        && trace_field(in ctx, add(context_fields, 1), in "trace_id_lo", u64_)
+        && trace_field(in ctx, add(context_fields, 2), in "span_id", u64_)
+        && trace_field(in ctx, add(context_fields, 3), in "flags", ctx.syms.u8_)
+        && trace_field(in ctx, span_fields, in "ctx", ctx.syms.span_context)
+        && trace_field(in ctx, add(span_fields, 1), in "parent_span_id", u64_)
+        && trace_field(in ctx, add(span_fields, 2), in "start_mono_ns", u64_)
+        && trace_field(in ctx, add(span_fields, 3), in "schema_id", ctx.known.u32_)
+        && trace_variant(in ctx, w(attr.va), in "NoAttr", false)
+        && trace_variant(in ctx, add(w(attr.va), 1), in "Count", true)
+        && trace_variant(in ctx, add(w(attr.va), 2), in "Bytes", true)
+        && trace_variant(in ctx, add(w(attr.va), 3), in "Redacted", false)
+}
+
+fn trace_record(in ctx: Cx, adt: Adt, mode: u8) -> bool {
+    if adt.is_enum || adt.mode != mode || adt.gn != 0 || adt.vn != 1 {
+        return false;
+    }
+    let variant = ctx.world.variant(w(adt.va));
+    variant.named && variant.fc == 4
+}
+
+fn trace_field(in ctx: Cx, index: u64, in name: Str, ty: u32) -> bool {
+    let field = ctx.world.field(index);
+    field.modality == 0
+        && ctx.names.spells(field.name, in name.as_bytes())
+        && ctx.types.name(field.ty) == ty
+        && ctx.types.arity(field.ty) == 0
+}
+
+fn trace_variant(in ctx: Cx, index: u64, in name: Str, payload: bool) -> bool {
+    let variant = ctx.world.variant(index);
+    if variant.named || !ctx.names.spells(variant.name, in name.as_bytes()) {
+        return false;
+    }
+    if !payload {
+        return variant.fc == 0;
+    }
+    if variant.fc != 1 {
+        return false;
+    }
+    let field = ctx.world.field(w(variant.fa));
+    field.modality == 0
+        && ctx.types.name(field.ty) == ctx.known.u64_
+        && ctx.types.arity(field.ty) == 0
+}
+
+fn trace_op(
+    in ctx: Cx,
+    index: u64,
+    in name: Str,
+    count: u64,
+    output: u32,
+    inputs: (u32, u32, u32)
+) -> bool {
+    let op = ctx.facts.op(index);
+    let sig = ctx.facts.sig(op.sig);
+    let result = sig.result;
+    if !ctx.names.spells(op.name, in name.as_bytes())
+        || sig.gen_count != 0
+        || sig.eff_count != 0
+        || sig.pn != count
+    {
+        return false;
+    }
+    if ctx.types.name(result) != output && !(output == ctx.known.unit && result == ctx.types.unit) {
+        return false;
+    }
+    let (first, second, third) = inputs;
+    for i in 0..count {
+        let param = ctx.facts.param(add(sig.p0, i));
+        let expected = if i == 0 {
+            first
+        } else if i == 1 {
+            second
+        } else {
+            third
+        };
+        let pass = if i == 0 && expected == ctx.syms.active_span {
+            TyPass::Sink
+        } else {
+            TyPass::In
+        };
+        if param.pass != pass
+            || ctx.types.name(param.ty) != expected
+            || ctx.types.arity(param.ty) != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_host(in capabilities: ChunkSeq[u8], host: u8) -> bool {
+    for i in 0..capabilities.len() {
+        match capabilities.try_get(i) {
+            Option::Some(code) => {
+                if code == host {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
 }
 
 // The names of `ir` function `fn_index`'s first `n` parameters equal
@@ -1065,6 +1273,21 @@ pub fn plan(inout ctx: Cx) -> Plan eff [Fail[WErr]] {
     let mut p_clauses = ChunkSeq::new[HClause]();
     let mut p_hw = ChunkSeq::new[u32]();
     capabilities(inout ctx, inout p_host, entry);
+    if has_host(in p_host, HOST_CLOCK) {
+        let effect = ctx.syms.clock;
+        let key = prefixed_key(inout ctx, false, effect);
+        sorted_insert(in ctx.names, inout p_keys, key);
+    }
+    if has_host(in p_host, HOST_STDOUT) {
+        let effect = ctx.syms.stdout;
+        let key = prefixed_key(inout ctx, false, effect);
+        sorted_insert(in ctx.names, inout p_keys, key);
+    }
+    if has_host(in p_host, HOST_TRACE) {
+        let effect = ctx.syms.trace;
+        let key = prefixed_key(inout ctx, false, effect);
+        sorted_insert(in ctx.names, inout p_keys, key);
+    }
     let mut arity: u64 = 0;
     for decl_index in 0..ctx.facts.decls.len() {
         let decl = ctx.facts.decl(decl_index);
@@ -1538,6 +1761,8 @@ pub copy struct HClause {
 
 // One `handle` expression (`analysis::Handler`).
 pub copy struct Handler {
+    stack_switching: bool,
+    cps: bool,
     // the instance containing it and the instruction's value
     site: u32,
     dest: u64,
@@ -1584,6 +1809,8 @@ fn clause0() -> HClause {
 
 fn handler0() -> Handler {
     Handler {
+        stack_switching: false,
+        cps: false,
         site: 0,
         dest: 0,
         label: NONE32,
@@ -1753,10 +1980,6 @@ fn handler(
     dest: u64,
     operands_at: u64
 ) -> Handler eff [Fail[WErr]] {
-    if ctx.facts.stack_switching {
-        // WasmFX handlers are lowered in a later part of the port.
-        Fail::raise(werr(K_NOT_PORTED, 0, 44));
-    }
     // has state, state value, pool, aliases (n, pairs), moves
     let has_state = ctx.ir.word(operands_at);
     let state_val = ctx.ir.word(inc(operands_at));
@@ -1769,6 +1992,8 @@ fn handler(
     }
     let outer_vars = vars.vars();
     let mut hop_pos = fact.hop_start;
+    let mut stack_switching = false;
+    let mut cps = false;
     let label_word = hop(in ctx, hop_pos);
     let label = if label_word == 0 {
         NONE32
@@ -1886,7 +2111,7 @@ fn handler(
         }
         let caps = captures_h(in ctx, free_at, clause_nfree, aliases_at, n_aliases, outer);
         check_prefix(in ctx, wrapping_sub(clause_found, 1), in caps);
-        let mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume);
+        let mut mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume);
         // An `inout` operation argument is a cell copied back when the
         // operation returns: only a clause that resumes in tail position
         // makes all its writes before that.
@@ -1904,9 +2129,13 @@ fn handler(
                 Fail::raise(werr(K_UNSUPPORTED, U_INOUT_EFFECT_ARGUMENT, 53));
             }
         }
-        if mode == M_OTHER {
-            // A clause that resumes other than in tail position.
-            Fail::raise(werr(K_NOT_PORTED, 0, 54));
+        if mode == M_STACK_SWITCHING {
+            if ctx.facts.stack_switching {
+                stack_switching = true;
+            } else {
+                cps = true;
+                mode = M_CPS;
+            }
         }
         let cap_start = p_hw.len();
         for i in 0..caps.len() {
@@ -1952,6 +2181,8 @@ fn handler(
     let body = instance_name(inout ctx, body_fn, in vars);
     let ret = instance_name(inout ctx, ret_fn, in vars);
     Handler {
+        stack_switching: stack_switching,
+        cps: cps,
         site: site,
         dest: dest,
         label: label,
@@ -2026,7 +2257,7 @@ pub fn inst_operands(in ctx: Cx, op: u8, args_at: u64) -> ChunkSeq[u64] {
     out
 }
 
-fn contains64(in set: ChunkSeq[u64], value: u64) -> bool {
+pub fn contains64(in set: ChunkSeq[u64], value: u64) -> bool {
     for i in 0..set.len() {
         if u64_at(in set, i) == value {
             return true;
@@ -2255,7 +2486,7 @@ fn clause_mode(in ctx: Cx, fn_index: u64, resume: u32) -> u8 eff [Fail[WErr]] {
     if tail.len() == calls.len() && !used_elsewhere && returns_resumed {
         M_TAIL
     } else {
-        M_OTHER
+        M_STACK_SWITCHING
     }
 }
 

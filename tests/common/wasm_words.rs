@@ -394,7 +394,7 @@ pub enum Outcome {
 }
 
 /// One handler the port lowered: its site instance, its effect and each
-/// clause's operation index and mode (0 Abort, 1 Tail).
+/// clause's operation index and mode (0 Abort, 1 Tail, 2 StackSwitching, 3 CPS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortHandler {
     pub site: String,
@@ -464,6 +464,11 @@ const CLI_WIT: &str = "package wasi:cli@0.2.0;\n\ninterface run {\n  run: func()
 /// it, and only the functions the shims import.
 const CLOCKS_WIT: &str = r#"package wasi:clocks@0.2.0;
 
+interface monotonic-clock {
+  type instant = u64;
+  now: func() -> instant;
+}
+
 interface wall-clock {
   record datetime {
     seconds: u64,
@@ -474,6 +479,39 @@ interface wall-clock {
 /// The Cranelift component's interface (crates/vesper-cranelift-component,
 /// #2210), which a program calling `Ffi[Cranelift]` imports.
 const CRANELIFT_WIT: &str = include_str!("../../crates/vesper-cranelift-component/wit/vcl.wit");
+
+const BEACON_WIT: &str = "package vesper:beacon@0.1.0;
+
+interface trace {
+  record span-context {
+    trace-id-hi: u64,
+    trace-id-lo: u64,
+    span-id: u64,
+    %flags: u8,
+  }
+
+  record active-span {
+    ctx: span-context,
+    parent-span-id: u64,
+    start-mono-ns: u64,
+    schema-id: u32,
+  }
+
+  variant telemetry-attr {
+    no-attr,
+    count(u64),
+    bytes(u64),
+    redacted,
+  }
+
+  current-ctx: func() -> span-context;
+  start-span: func(schema-id: u32, name: string) -> active-span;
+  start-child: func(parent: span-context, schema-id: u32, name: string) -> active-span;
+  emit-ok: func(span: active-span, attr-u64: u64);
+  emit-err: func(span: active-span, err-code: u32, msg: string);
+  emit-attr: func(span: active-span, attr: telemetry-attr);
+}
+";
 
 const FILESYSTEM_WIT: &str = r#"package wasi:filesystem@0.2.0;
 
@@ -597,6 +635,11 @@ pub fn wrap(mut core: Vec<u8>, wit: &str, world: WasmWorld) -> Vec<u8> {
     resolve
         .push_source("vesper-cranelift.wit", CRANELIFT_WIT)
         .unwrap();
+    if wit.contains("import vesper:beacon/trace@0.1.0;") {
+        resolve
+            .push_source("vesper-beacon.wit", BEACON_WIT)
+            .unwrap();
+    }
     let pkg = resolve.push_source("vesper-program.wit", wit).unwrap();
     let name = match world {
         WasmWorld::Command => "program",
@@ -619,6 +662,18 @@ pub fn wrap(mut core: Vec<u8>, wit: &str, world: WasmWorld) -> Vec<u8> {
         .unwrap()
 }
 
+const STACK_SWITCHING_CLAUSE: u64 = 2;
+const CPS_CLAUSE: u64 = 3;
+
+pub fn uses_stack_switching(handlers: &[PortHandler]) -> bool {
+    handlers.iter().any(|handler| {
+        handler
+            .clauses
+            .iter()
+            .any(|&(_, mode)| mode == STACK_SWITCHING_CLAUSE)
+    })
+}
+
 /// The artifact's `handlers` for the port's report: operation names from
 /// the world, as `wasm_backend::compile` writes them.
 pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowering> {
@@ -633,10 +688,12 @@ pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowe
                 .map(|&(op, mode)| {
                     (
                         w.effects[&h.effect].ops[op].name.clone(),
-                        if mode == 0 {
-                            HandlerMode::Abort
-                        } else {
-                            HandlerMode::Tail
+                        match mode {
+                            0 => HandlerMode::Abort,
+                            1 => HandlerMode::Tail,
+                            STACK_SWITCHING_CLAUSE => HandlerMode::StackSwitching,
+                            CPS_CLAUSE => HandlerMode::Cps,
+                            _ => unreachable!("invalid handler mode {mode}"),
                         },
                     )
                 })
@@ -645,9 +702,36 @@ pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowe
         .collect()
 }
 
+pub fn port_host_imports(
+    w: &World,
+    entry: &str,
+    wit: &str,
+) -> Vec<vesper::wasm_backend::HostCapability> {
+    use vesper::wasm_backend::HostCapability;
+    let effects = &w.functions[entry].effects;
+    [
+        HostCapability::Stdout,
+        HostCapability::Clock,
+        HostCapability::Trace,
+    ]
+    .into_iter()
+    .filter(|cap| {
+        effects
+            .instances
+            .iter()
+            .any(|effect| effect.name == cap.effect())
+            && wit.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("import ")
+                    .and_then(|name| name.strip_suffix(';'))
+                    == Some(cap.interface())
+            })
+    })
+    .collect()
+}
+
 /// `wasm_backend::compile`'s artifact for a module the port returned, as the
-/// `wasm` hook hands it back. The port lowers no host capability and no
-/// WasmFX, so the module imports nothing.
+/// `wasm` hook hands it back.
 pub fn artifact(
     w: &World,
     entry: &str,
@@ -659,6 +743,7 @@ pub fn artifact(
 ) -> WasmArtifact {
     let f = &w.functions[entry];
     let component = wrap(core.clone(), &wit, o.world);
+    let imports = port_host_imports(w, entry, &wit);
     WasmArtifact {
         core,
         component,
@@ -670,8 +755,8 @@ pub fn artifact(
         },
         params: f.params.iter().map(|p| p.ty.clone()).collect(),
         result: vesper::numeric::default_type(&f.result),
-        stack_switching: false,
-        imports: vec![],
+        stack_switching: uses_stack_switching(handlers),
+        imports,
         handlers: handler_lowerings(w, handlers),
         functions,
     }

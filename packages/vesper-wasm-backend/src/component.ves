@@ -10,8 +10,9 @@ use @vesper/check-data::util::{add, inc, w};
 use self::enc::{Code, ValTy, code_new, function_bytes, vt};
 use self::err::{WErr, werr};
 use self::lower::{L, body_each, body_n, get32};
-use self::host::{active, wit_imports};
-use self::plan::{Shape};
+use self::host::{CLOCK_INTERFACE, STDOUT_INTERFACE, active, wit_imports};
+use self::trace_host::{TRACE_INTERFACE};
+use self::plan::{Shape, prefixed_key};
 
 const NONE32: u32 = 4294967295;
 const K_UNSUPPORTED: u8 = 0;
@@ -36,6 +37,8 @@ const SC_NEVER: u8 = 7;
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
+const SLOT_BYTES: i64 = 8;
+const ALIGN_I64: u64 = 3;
 
 const OP_UNREACHABLE: u8 = 0;
 const OP_NOP: u8 = 1;
@@ -903,7 +906,7 @@ fn lift(
         code.tee(block);
         code.op(OP_I32_WRAP_I64);
         code.get(len);
-        code.mem(OP_I64_STORE, 3, 0);
+        code.mem(OP_I64_STORE, ALIGN_I64, 0);
         code.get(block);
         code.op(OP_I32_WRAP_I64);
         code.i32_const(8);
@@ -1059,6 +1062,29 @@ fn export_realloc(inout lowerer: L) {
     lowerer.builder.export_func(in "cabi_realloc".as_bytes(), func);
 }
 
+fn host_frame(
+    inout lowerer: L,
+    inout code: Code,
+    inout locals: ChunkSeq[ValTy],
+    nparams: u64,
+    effect: u32,
+    slot: u32
+) {
+    if slot == NONE32 {
+        return;
+    }
+    let frame = temp(inout locals, nparams);
+    code.i64_const(SLOT_BYTES);
+    code.call(lowerer.alloc);
+    code.tee(frame);
+    code.op(OP_I32_WRAP_I64);
+    code.i64_const(wrapping_i64(slot));
+    code.mem(OP_I64_STORE, ALIGN_I64, 0);
+    code.get(frame);
+    let key = prefixed_key(inout lowerer.ctx, false, effect);
+    code.global_set(lowerer.env_global(key));
+}
+
 // `component::exports`: add the export wrappers for the entry and return
 // the WIT source.
 pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
@@ -1140,7 +1166,15 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
     let nparams = core_params.len();
     let mut locals = ChunkSeq::new[ValTy]();
     let mut code = code_new();
-    // (No host capability frames: a program with one is not ported yet.)
+    let stdout = lowerer.ctx.syms.stdout;
+    let stdout_slot = lowerer.host.stdout_slot;
+    host_frame(inout lowerer, inout code, inout locals, nparams, stdout, stdout_slot);
+    let clock = lowerer.ctx.syms.clock;
+    let clock_slot = lowerer.host.clock_slot;
+    host_frame(inout lowerer, inout code, inout locals, nparams, clock, clock_slot);
+    let trace = lowerer.ctx.syms.trace;
+    let trace_slot = lowerer.host.trace_slot;
+    host_frame(inout lowerer, inout code, inout locals, nparams, trace, trace_slot);
     let mut flat_params = ChunkSeq::new[u32]();
     for i in 0..core_params.len() {
         let flat_local = temp(inout locals, nparams);
@@ -1271,6 +1305,21 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
         text(inout src, in wit_result.as_slice());
     }
     text(inout src, in ";\n}\n\nworld program {\n".as_bytes());
+    if lowerer.host.stdout_slot != NONE32 && !lowerer.host.fs {
+        text(inout src, in "  import ".as_bytes());
+        text(inout src, in STDOUT_INTERFACE.as_bytes());
+        text(inout src, in ";\n".as_bytes());
+    }
+    if lowerer.host.clock_slot != NONE32 {
+        text(inout src, in "  import ".as_bytes());
+        text(inout src, in CLOCK_INTERFACE.as_bytes());
+        text(inout src, in ";\n".as_bytes());
+    }
+    if lowerer.host.trace_slot != NONE32 {
+        text(inout src, in "  import ".as_bytes());
+        text(inout src, in TRACE_INTERFACE.as_bytes());
+        text(inout src, in ";\n".as_bytes());
+    }
     text(inout src, in wit_imports(in lowerer.host).as_bytes());
     text(inout src, in run.as_slice());
     text(inout src, in "  export entry;\n}\n".as_bytes());
