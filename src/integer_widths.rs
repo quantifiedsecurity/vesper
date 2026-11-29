@@ -119,7 +119,7 @@ pub(crate) fn holds_wide(t: &Type) -> bool {
 /// module passed the parser's 1 MiB input limit they parsed to nothing and
 /// every builtin they declare went unknown (SH3 lane 7, #1246).
 pub(crate) fn parse_at(source: &str, base: usize) -> crate::parser::Parse {
-    let mut parsed = crate::parser::parse(source);
+    let mut parsed = crate::parser::parse_for_compilation(source, false);
     shift_spans(&mut parsed.module, base);
     shift_spans(&mut parsed.diagnostics, base);
     parsed

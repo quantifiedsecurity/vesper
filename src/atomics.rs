@@ -61,6 +61,7 @@
 //! compiled body to a process-wide Pulse pool ([`workers`]); a nested
 //! `parallel_for` inside a worker runs on that worker.
 use crate::{ast::*, check::World, numeric::IntegerKind};
+use std::sync::LazyLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod workers;
@@ -366,20 +367,49 @@ pub const PRELUDE: &str = include_str!("../packages/vesper-preludes/preludes/ato
 /// [`needs_prelude`] or [`needs_workers`]), with
 /// every span after `after`.
 pub(crate) fn prelude(module: &Module, after: usize) -> Module {
-    let source = match (needs_prelude(module), needs_workers(module)) {
+    static ATOMICS: LazyLock<Module> = LazyLock::new(|| parse_prelude(PRELUDE));
+    static WORKERS: LazyLock<Module> = LazyLock::new(|| parse_prelude(WORKERS_PRELUDE));
+    static BOTH: LazyLock<Module> =
+        LazyLock::new(|| parse_prelude(&format!("{PRELUDE}{WORKERS_PRELUDE}")));
+    let template = match (needs_prelude(module), needs_workers(module)) {
         (false, false) => return Module::default(),
-        (true, false) => PRELUDE.to_string(),
-        (false, true) => WORKERS_PRELUDE.to_string(),
-        (true, true) => format!("{PRELUDE}{WORKERS_PRELUDE}"),
+        (true, false) => &*ATOMICS,
+        (false, true) => &*WORKERS,
+        (true, true) => &*BOTH,
     };
     let end = after.max(crate::integer_widths::module_end(module));
-    let parsed = crate::integer_widths::parse_at(&source, end + 1);
+    let mut prelude = template.clone();
+    crate::integer_widths::shift_spans(&mut prelude, end + 1);
+    prelude
+}
+
+fn parse_prelude(source: &str) -> Module {
+    let parsed = crate::parser::parse_for_compilation(source, false);
     debug_assert!(
         parsed.diagnostics.is_empty(),
         "atomic prelude: {:?}",
         parsed.diagnostics
     );
     parsed.module
+}
+
+#[cfg(test)]
+#[test]
+fn cached_atomic_preludes_match_a_fresh_parse_at_each_offset() {
+    use crate::integer_widths::{module_end, parse_at};
+
+    let combined = format!("{PRELUDE}{WORKERS_PRELUDE}");
+    for (user, source) in [
+        ("fn f(a: Atomic[u64]) {}", PRELUDE),
+        ("fn f() { parallel_for() }", WORKERS_PRELUDE),
+        ("fn f(a: Atomic[u64]) { parallel_for() }", &combined),
+    ] {
+        let module = crate::parser::rust_parse(user).module;
+        for after in [0, user.len() * 2] {
+            let base = after.max(module_end(&module)) + 1;
+            assert_eq!(prelude(&module, after), parse_at(source, base).module);
+        }
+    }
 }
 
 /// Whether `name` is a function of the atomic prelude in `world`.
