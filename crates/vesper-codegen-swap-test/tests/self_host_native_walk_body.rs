@@ -5718,7 +5718,9 @@ const MIN_WIDE_READS_EMITTED: u64 = 16;
 /// `sum_on`), each passed the address of its place (`Codegen::address`).
 /// A struct with a sequence field lent through a wrapper the inliner
 /// folds away (`bag_wrap`, whose read of `b` is left dead), and lent
-/// beside a slice `in` argument (`bag_add_on`).
+/// beside a slice `in` argument (`bag_add_on`). An `inout` slice's
+/// element stores (`put_first`'s `set`, `put_at`'s and `put_both`'s
+/// `try_set`) through its view.
 const INOUT_LENDS: &str = "
 copy struct Cursor {
     at: u64,
@@ -5749,6 +5751,14 @@ fn local_bump(n: u64) -> u64 {
 fn put_first(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     xs.set(0, v);
 }
+fn put_at(inout w: Slice[u8], i: u64, v: u8) -> bool {
+    w.try_set(i, v)
+}
+fn put_both(inout w: Slice[u8], v: u8) -> u64 {
+    let a = if put_at(inout w, 0, v) { 1 } else { 0 };
+    let b = if w.try_set(9, v) { 2 } else { 0 };
+    wrapping_add(a, b)
+}
 fn fill_on(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     put_first(inout xs, v);
 }
@@ -5767,6 +5777,11 @@ fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
     v.push(5);
     v.push(n);
     fill_on(inout v.as_slice_mut(), 9);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(1);
+    bytes.push(2);
+    let put = put_both(inout bytes.as_slice_mut(), 7);
+    v.push(put);
     sum_on(inout v.as_slice_mut())
 }
 struct Bag {
@@ -5820,10 +5835,10 @@ fn vesper_inout_lends_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // bump, bump_twice, outer_bump, local_bump, fill_on, sum_on,
-        // bag_count, bag_wrap, bag_add and bag_add_on, at least once in
-        // each build.
-        let min_emitted = if cross() { 10 } else { 20 };
+        // bump, bump_twice, outer_bump, local_bump, put_first, fill_on,
+        // sum_on, put_at, put_both, bag_count, bag_wrap, bag_add and
+        // bag_add_on, at least once in each build.
+        let min_emitted = if cross() { 13 } else { 26 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
@@ -6022,3 +6037,362 @@ fn vesper_find_bytes_match() {
 /// both settings, both comparisons of a JIT-running host: the three
 /// scanners.
 const MIN_FIND_BYTES_EMITTED: u64 = 12;
+
+/// Sequence fields of `in` struct parameters read once at entry (#2873,
+/// crucible's `Fuzzer::cmp_row`, h3's `capsule_reader_core_at_boundary`):
+/// `seq_entry_view` loads the field's handle at entry, and every access
+/// in the loop takes it as its receiver.
+const FIELD_VIEWS: &str = "
+struct Bag {
+    width: u64,
+    xs: ChunkSeq[u64]
+}
+fn at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+fn bag_sum(in b: Bag) -> u64 {
+    let mut s: u64 = 0;
+    let mut j: u64 = 0;
+    loop {
+        if j >= b.width {
+            break;
+        }
+        s = wrapping_add(s, at(in b.xs.as_slice(), j));
+        j = wrapping_add(j, 1);
+    }
+    s
+}
+fn bag_first(in b: Bag) -> u64 {
+    wrapping_add(at(in b.xs.as_slice(), 0), b.width)
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    xs.push(3);
+    xs.push(4);
+    let b = Bag { width: 2, xs: xs };
+    wrapping_add(bag_sum(in b), bag_first(in b))
+}
+";
+
+#[test]
+fn vesper_sequence_field_views_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIELD_VIEWS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("field views", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "field views: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() { 4 } else { 8 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// 128-bit division and remainder (`Codegen::wide_divide`), the shape of
+/// the prelude's `checked_mul_u128` (highlight, hybrid_parse): one
+/// division per function by a nonzero divisor, each of the word
+/// algorithm's paths reached from `main`.
+const WIDE_DIVISIONS: &str = "
+fn tenth(x: u128) -> u128 {
+    x / 10
+}
+fn digit(x: u128) -> u128 {
+    x % 10
+}
+fn by_wide(x: u128) -> u128 {
+    x / 55340232221128654851
+}
+fn by_word(x: u128) -> u128 {
+    x % 18446744073709551557
+}
+fn signed_seventh(x: i128) -> i128 {
+    x / -7
+}
+fn signed_rem(x: i128) -> i128 {
+    x % 7
+}
+fn product(a: u128, b: u128) -> u64 {
+    match checked_mul_u128(a, b) {
+        Option::Some(p) => wrapping_u64(p),
+        Option::None => 1,
+    }
+}
+fn signed_product(a: i128, b: i128) -> u64 {
+    match checked_mul_i128(a, b) {
+        Option::Some(p) => wrapping_u64(p),
+        Option::None => 2,
+    }
+}
+fn main() -> u64 {
+    let big: u128 = rotate_right(widen_u128(7), 3);
+    let n: i128 = wrapping_i128(big);
+    let mut s: u64 = wrapping_u64(tenth(big)) ^ wrapping_u64(digit(big)) ^ wrapping_u64(tenth(widen_u128(99)));
+    s = s ^ wrapping_u64(by_wide(big)) ^ wrapping_u64(by_word(big)) ^ wrapping_u64(by_word(widen_u128(5)));
+    s = s ^ wrapping_u64(signed_seventh(n)) ^ wrapping_u64(signed_rem(n)) ^ wrapping_u64(signed_rem(widen_i128(-30)));
+    s = s ^ product(big, widen_u128(3)) ^ product(big, big) ^ product(widen_u128(0), big);
+    s ^ signed_product(n, widen_i128(-1)) ^ signed_product(widen_i128(-5), widen_i128(6))
+}
+";
+
+#[test]
+fn vesper_wide_divisions_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WIDE_DIVISIONS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("wide divisions", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "wide divisions: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_WIDE_DIVISIONS_EMITTED / 2
+        } else {
+            MIN_WIDE_DIVISIONS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} wide division functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `WIDE_DIVISIONS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_WIDE_DIVISIONS_EMITTED: u64 = 34;
+
+/// Range-checked shifts (`Codegen::shift`, #2873): an amount the checker
+/// cannot prove below the kind's width raises `Fail[ArithOverflow]`, the
+/// shape of beacon's `bin_range`.
+const CHECKED_SHIFTS: &str = "
+fn width(octave: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let one: u64 = 1;
+    one << (octave - 4)
+}
+fn down(x: u32, n: u32) -> u32 eff [Fail[ArithOverflow]] {
+    x >> n
+}
+fn arith(x: i64, n: i64) -> i64 eff [Fail[ArithOverflow]] {
+    x >> n
+}
+fn small(x: u8, n: u8) -> u8 eff [Fail[ArithOverflow]] {
+    x << n
+}
+fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+        wrapping_i64(width(9)) ^ widen_i64(down(4096, 3)) ^ arith(-64, 2)
+            ^ widen_i64(small(3, 2)) ^ wrapping_i64(width(80))
+    } with {
+        return value => value,
+        raise(overflow, resume) => -1,
+    }
+}
+";
+
+#[test]
+fn vesper_checked_shifts_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CHECKED_SHIFTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("checked shifts", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "checked shifts: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CHECKED_SHIFTS_EMITTED / 2
+        } else {
+            MIN_CHECKED_SHIFTS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} checked shift functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CHECKED_SHIFTS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_CHECKED_SHIFTS_EMITTED: u64 = 16;
+
+/// Calls of `fail_only` callees with a struct or enum result written
+/// through the result pointer (#2873), as bench's `analyze_pairs`: the
+/// storage first, the failure record last, the failure raised again.
+const FAILING_SRET_CALLS: &str = "
+enum Oops {
+    Empty,
+    Big,
+}
+struct Stats {
+    total: u64,
+    count: u64,
+    top: u64,
+}
+fn do_stats(in xs: Slice[u64], cap: u64) -> Stats eff [Fail[Oops]] {
+    if xs.len() == 0 {
+        Fail::raise(Oops::Empty);
+    }
+    let mut total: u64 = 0;
+    let mut top: u64 = 0;
+    for x in xs {
+        if x > cap {
+            Fail::raise(Oops::Big);
+        }
+        total = wrapping_add(total, x);
+        if x > top {
+            top = x;
+        }
+    }
+    Stats { total: total, count: xs.len(), top: top }
+}
+fn stats(in xs: Slice[u64], cap: u64) -> Stats eff [Fail[Oops]] {
+    do_stats(in xs, cap)
+}
+fn top_of(in xs: Slice[u64]) -> u64 eff [Fail[Oops]] {
+    let s = stats(in xs, 100);
+    s.top
+}
+fn spread(in xs: Slice[u64]) -> u64 eff [Fail[Oops]] {
+    let s = stats(in xs, 100);
+    wrapping_sub(wrapping_add(s.top, s.total), s.count)
+}
+fn main() -> i64 {
+    let mut v: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.push(3);
+    v.push(9);
+    v.push(4);
+    let mut big: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    big.push(500);
+    let empty: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    handle Fail[Oops] in {
+        wrapping_i64(spread(in v.as_slice())) ^ wrapping_i64(spread(in big.as_slice()))
+            ^ wrapping_i64(spread(in empty.as_slice())) ^ wrapping_i64(top_of(in v.as_slice()))
+    } with {
+        return value => value,
+        raise(error, resume) => match error {
+            Oops::Empty => 1000,
+            Oops::Big => 2000,
+        },
+    }
+}
+";
+
+#[test]
+fn vesper_failing_sret_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FAILING_SRET_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("failing sret calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "failing sret calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FAILING_SRET_EMITTED / 2
+        } else {
+            MIN_FAILING_SRET_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} failing sret call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FAILING_SRET_CALLS`' functions emitted from Vesper, both settings,
+/// both comparisons of a JIT-running host.
+const MIN_FAILING_SRET_EMITTED: u64 = 8;
+
+/// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
+/// parameter, as forge's `delimiters` clears its stack, and of a local.
+const CLEAR_SEQS: &str = "
+fn reset(inout s: ChunkSeq[u64], x: u64) -> u64 {
+    s.push(x);
+    s.clear();
+    s.push(wrapping_add(x, 1));
+    s.len()
+}
+
+fn local_clear(n: u64) -> u64 {
+    let mut s: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..n {
+        s.push(7);
+    }
+    s.clear();
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(3);
+    wrapping_i64(reset(inout s, 4) ^ local_clear(5) ^ s.len())
+}
+";
+
+#[test]
+fn vesper_clear_seqs_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CLEAR_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("clear_seqs", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "clear_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CLEAR_SEQS_EMITTED / 2
+        } else {
+            MIN_CLEAR_SEQS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} clearing functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CLEAR_SEQS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host (7 locally,
+/// none before `SEQ_CLEAR`).
+const MIN_CLEAR_SEQS_EMITTED: u64 = 6;

@@ -9,7 +9,7 @@
 //!
 //! ```sh
 //! cargo build --release -p vesper-serde-seed --example serde_abba_rust
-//! cargo build --release -p vesper-serde --example serde_abba
+//! cargo build --release -p vesper-serde --features vesper-port --example serde_abba
 //! target/release/examples/serde_abba driver \
 //!     target/release/examples/serde_abba_rust target/release/examples/serde_abba
 //! ```

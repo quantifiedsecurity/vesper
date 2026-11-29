@@ -6,7 +6,7 @@
 
 use super::*;
 
-/// `EmitIr`'s flag bits (`emit_*` in modules/driver/src/lib.ves): run the
+/// `EmitIr`'s flag bits (`emit_*` in packages/vesper-driver-passes/src/lib.ves): run the
 /// IR optimizer; hand the Vesper driver the lowering input instead of a
 /// program when the world encodes (#1894).
 const EMIT_OPTIMIZE: u8 = 1;
@@ -14,7 +14,7 @@ const EMIT_VESPER_LOWER: u8 = 2;
 
 // The ops of a native code request, `NativeObject`'s and `EmitClif`'s
 // argument `[op, has_policy, policy..]` (`native_*` in
-// modules/driver/src/lib.ves).
+// packages/vesper-driver-passes/src/lib.ves).
 /// The code, unverified.
 const NATIVE_PLAIN: u8 = 0;
 /// Whether the code needs the native verifiers: 1 or 0.
@@ -22,7 +22,7 @@ const NATIVE_NEEDS_VERIFY: u8 = 1;
 /// The verified code: the report record, then the code.
 const NATIVE_VERIFIED: u8 = 2;
 /// The @vesper/native-lib executable request (`native_exe_code` in
-/// modules/driver/src/native.ves, #1894): `NATIVE_EXE_MADE` with the
+/// packages/vesper-driver-passes/src/native.ves, #1894): `NATIVE_EXE_MADE` with the
 /// request as the text, or `NATIVE_EXE_DECLINED`.
 const NATIVE_EXE_REQUEST: u8 = 3;
 const NATIVE_EXE_DECLINED: i64 = 0;
@@ -52,7 +52,7 @@ impl Session {
             }
             Step::Run => {
                 // The Vesper driver checked the entry's shape over the world
-                // it holds (`run` in modules/driver/src/lib.ves, #2024).
+                // it holds (`run` in packages/vesper-driver-passes/src/lib.ves, #2024).
                 let world = &self.checked()?.world;
                 let entry = o.entry();
                 // The Vesper evaluator (#2053), unless it declines the program.
@@ -93,9 +93,9 @@ impl Session {
                 Ok(0)
             }
             Step::EmitIr => {
-                // Return codes for `emit_ir` in `modules/driver/src/lib.ves`:
+                // Return codes for `emit_ir` in `packages/vesper-driver-passes/src/lib.ves`:
                 // 2 when `self.text` holds the lowering input of
-                // `emit_ir_json` (modules/driver/src/ir.ves), 1 when it holds
+                // `emit_ir_json` (packages/vesper-driver-passes/src/ir.ves), 1 when it holds
                 // `ir_words::program_json_input` for
                 // `@vesper/place-ir::place_ir_json_bytes`, 0 for the Rust
                 // `serde_json` fallback (unencodable >64-bit literal types).

@@ -37,7 +37,7 @@
 // `FULL_REFRESH_VALUES` values reads every value from its register before
 // each instruction and each terminator, not just the operands.
 
-use @vesper/cranelift::codes::{Bin, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
+use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/cranelift::{
     Block, FuncId, Ty, Value, Var, append_block_param, call_args, cc_eq, cc_ne, cc_sge, cc_sgt,
     cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var,
@@ -56,13 +56,15 @@ use @vesper/cranelift::{
     module_get_data, call_conv_default, declare_function, ext_none, ext_sext, ext_uext,
     linkage_import, linkage_local, module_freestanding, sig_new, sig_param, sig_return,
     sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect, SigRef,
-    FuncRef, ins_jump0, ins_trapz, ins_isub, ins_bswap
+    FuncRef, ins_jump0, ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm,
+    ins_sshr_imm, vals2, ins_bswap
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::bytes::{find_bytes, seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
 };
+use super::wide::{emit_wide_binary, emit_wide_unary};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -70,6 +72,11 @@ use super::{
 use super::homes::{FIELD_HOME_WORDS};
 
 // The plan's lane codes (@vesper/codegen-scalar's `body.ves`).
+// An entry view's parameter word (`codegen_swap::body::VIEW_STEPS_SHIFT`,
+// #2873): the parameter index below, the count of field offsets after the
+// view's reads above.
+const VIEW_STEPS_SHIFT: u64 = 32;
+const VIEW_PARAM_MASK: u64 = 4294967295;
 const LANE_I64: u64 = 1;
 const LANE_F32: u64 = 2;
 const LANE_F64: u64 = 3;
@@ -104,6 +111,9 @@ const CK_SUB: u64 = 2;
 const CK_MUL: u64 = 3;
 const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
+// The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
+// range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
+const SHIFT_CHECKED: u64 = 1;
 
 // A raise descriptor's absence, and the tag word of a product.
 const NO_RAISE: u64 = 18446744073709551615;
@@ -185,6 +195,9 @@ const SEQ_AS_SLICE: u64 = 33;
 // A `ChunkSeq`'s `try_set` and checked `set` (#2750).
 const SEQ_TRY_SET: u64 = 34;
 const SEQ_SET: u64 = 35;
+// A slice's `try_set` and checked `set` (#2829), through its view.
+const SEQ_SLICE_TRY_SET: u64 = 58;
+const SEQ_SLICE_SET: u64 = 59;
 // `try_set`'s private slot for a store past the end (`discard_slot`).
 const DISCARD_BYTES: u32 = 16;
 // A `ChunkSeq`'s `push` (#2750).
@@ -225,6 +238,9 @@ const SEQ_WIDE: u64 = 46;
 // form, whether the receiver is a `ChunkSeq`, whether `find_either`, then
 // the `Option` words.
 const SEQ_FIND: u64 = 47;
+// `ChunkSeq::clear` of one-word elements: the length set to 0 when it
+// was not (`seq_set_len_if`).
+const SEQ_CLEAR: u64 = 48;
 // `seq::Wide::int_type`'s widths in bytes below a word.
 const WIDE_HALF: u64 = 2;
 const WIDE_QUARTER: u64 = 4;
@@ -397,12 +413,12 @@ const CB_WORD_CONVERT: u64 = 10;
 const CB_WRAPPING_BIN: u64 = 11;
 
 // Bit builtin and bitwise intrinsic codes.
-const BIT_OP_CLZ: u64 = 1;
-const BIT_OP_CTZ: u64 = 2;
-const BIT_OP_POPCNT: u64 = 3;
+pub const BIT_OP_CLZ: u64 = 1;
+pub const BIT_OP_CTZ: u64 = 2;
+pub const BIT_OP_POPCNT: u64 = 3;
 const BIT_OP_WRAPPING_SHL: u64 = 4;
 const BIT_OP_WRAPPING_SHR: u64 = 5;
-const BIT_OP_WRAPPING_NEG: u64 = 6;
+pub const BIT_OP_WRAPPING_NEG: u64 = 6;
 const BIT_INTR_AND: u64 = 1;
 const BIT_INTR_OR: u64 = 2;
 const BIT_INTR_XOR: u64 = 3;
@@ -433,31 +449,41 @@ const PNODE_FIELDS: u64 = 3;
 const PNODE_TAG: u64 = 4;
 
 // Sub-operations of `INST_WIDE_UNARY`.
-const WUN_BNOT: u64 = 1;
-const WUN_INEG: u64 = 2;
-const WUN_CONVERT: u64 = 3;
-const WUN_BIT: u64 = 4;
+pub const WUN_BNOT: u64 = 1;
+pub const WUN_INEG: u64 = 2;
+pub const WUN_CONVERT: u64 = 3;
+pub const WUN_BIT: u64 = 4;
 
 // Sub-operations of `INST_WIDE_BINARY`.
-const WBIN_IADD: u64 = 1;
-const WBIN_ISUB: u64 = 2;
-const WBIN_IMUL: u64 = 3;
-const WBIN_BAND: u64 = 4;
-const WBIN_BOR: u64 = 5;
-const WBIN_BXOR: u64 = 6;
-const WBIN_EQ: u64 = 7;
-const WBIN_NE: u64 = 8;
-const WBIN_SLT: u64 = 9;
-const WBIN_SLE: u64 = 10;
-const WBIN_SGT: u64 = 11;
-const WBIN_SGE: u64 = 12;
-const WBIN_ULT: u64 = 13;
-const WBIN_ULE: u64 = 14;
-const WBIN_UGT: u64 = 15;
-const WBIN_UGE: u64 = 16;
-const WBIN_SHL: u64 = 17;
-const WBIN_USHR: u64 = 18;
-const WBIN_SSHR: u64 = 19;
+pub const WBIN_IADD: u64 = 1;
+pub const WBIN_ISUB: u64 = 2;
+pub const WBIN_IMUL: u64 = 3;
+pub const WBIN_BAND: u64 = 4;
+pub const WBIN_BOR: u64 = 5;
+pub const WBIN_BXOR: u64 = 6;
+pub const WBIN_EQ: u64 = 7;
+pub const WBIN_NE: u64 = 8;
+pub const WBIN_SLT: u64 = 9;
+pub const WBIN_SLE: u64 = 10;
+pub const WBIN_SGT: u64 = 11;
+pub const WBIN_SGE: u64 = 12;
+pub const WBIN_ULT: u64 = 13;
+pub const WBIN_ULE: u64 = 14;
+pub const WBIN_UGT: u64 = 15;
+pub const WBIN_UGE: u64 = 16;
+pub const WBIN_SHL: u64 = 17;
+pub const WBIN_USHR: u64 = 18;
+pub const WBIN_SSHR: u64 = 19;
+pub const WBIN_UDIV: u64 = 20;
+pub const WBIN_SDIV: u64 = 21;
+pub const WBIN_UREM: u64 = 22;
+pub const WBIN_SREM: u64 = 23;
+// The 32-bit digits of `wide_div_words` (`Codegen::wide_div_words`): a
+// digit's bits, its base and mask, and the 64-bit word's top bit index.
+pub const DIGIT_BITS: i64 = 32;
+pub const DIGIT_BASE: i64 = 4294967296;
+pub const DIGIT_MASK: i64 = 4294967295;
+pub const WORD_TOP_BIT: i64 = 63;
 
 const KIND_WIDE_I128: u64 = 11;
 const KIND_WIDE_U128: u64 = 12;
@@ -489,7 +515,7 @@ const ARG_PARAMS: u64 = 3;
 const NO_LOCATION: u64 = 18446744073709551615;
 
 // Numeric constants.
-const WORD_BITS: u64 = 64;
+pub const WORD_BITS: u64 = 64;
 const KIND_U8: u64 = 1;
 const KIND_U16: u64 = 2;
 const KIND_U32: u64 = 3;
@@ -673,7 +699,7 @@ fn wide_const(inout b: Builder, lo: u64, hi: u64) -> Value eff [Ffi[Cranelift]] 
     ins_iconcat(inout b, low, high)
 }
 
-fn is_wide_kind(kind: u64) -> bool {
+pub fn is_wide_kind(kind: u64) -> bool {
     kind == KIND_WIDE_I128 || kind == KIND_WIDE_U128
 }
 
@@ -1052,114 +1078,6 @@ fn emit_write_op(inout b: Builder, wop: u64, old: Value, rhs: Value) -> Value ef
     } else {
         Value { id: invalid() }
     }
-}
-
-fn emit_wide_unary(
-    inout b: Builder,
-    wun: u64,
-    a: u64,
-    c: u64,
-    src: Value,
-    optimize: bool
-) -> Value eff [Ffi[Cranelift]] {
-    if wun == WUN_BNOT {
-        return ins_bnot(inout b, src);
-    }
-    if wun == WUN_INEG {
-        return ins_ineg(inout b, src);
-    }
-    if wun == WUN_CONVERT {
-        let x = if is_wide_kind(a) {
-            src
-        } else if !kind_unsigned(a) {
-            ins_sextend(inout b, ty_i128(), src)
-        } else {
-            ins_uextend(inout b, ty_i128(), src)
-        };
-        if is_wide_kind(c) {
-            return x;
-        }
-        let low = ins_ireduce(inout b, ty_i64(), x);
-        return coerce(inout b, low, c, optimize);
-    }
-    if wun == WUN_BIT {
-        if a == BIT_OP_CLZ {
-            let r = ins_clz(inout b, src);
-            return ins_ireduce(inout b, ty_i64(), r);
-        }
-        if a == BIT_OP_CTZ {
-            let r = ins_ctz(inout b, src);
-            return ins_ireduce(inout b, ty_i64(), r);
-        }
-        if a == BIT_OP_POPCNT {
-            let r = ins_popcnt(inout b, src);
-            return ins_ireduce(inout b, ty_i64(), r);
-        }
-        if a == BIT_OP_WRAPPING_NEG {
-            return ins_ineg(inout b, src);
-        }
-    }
-    Value { id: invalid() }
-}
-
-fn emit_wide_binary(
-    inout b: Builder,
-    wb: u64,
-    lhs: Value,
-    rhs: Value
-) -> Value eff [Ffi[Cranelift]] {
-    if wb == WBIN_IADD {
-        return ins_iadd(inout b, lhs, rhs);
-    }
-    if wb == WBIN_ISUB {
-        return ins_isub(inout b, lhs, rhs);
-    }
-    if wb == WBIN_IMUL {
-        return ins_imul(inout b, lhs, rhs);
-    }
-    if wb == WBIN_BAND {
-        return ins_band(inout b, lhs, rhs);
-    }
-    if wb == WBIN_BOR {
-        return ins_bor(inout b, lhs, rhs);
-    }
-    if wb == WBIN_BXOR {
-        return ins_bxor(inout b, lhs, rhs);
-    }
-    if wb == WBIN_SHL {
-        return ins_ishl(inout b, lhs, rhs);
-    }
-    if wb == WBIN_USHR {
-        return ins_ushr(inout b, lhs, rhs);
-    }
-    if wb == WBIN_SSHR {
-        return ins_sshr(inout b, lhs, rhs);
-    }
-    let cc = if wb == WBIN_EQ {
-        cc_eq()
-    } else if wb == WBIN_NE {
-        cc_ne()
-    } else if wb == WBIN_SLT {
-        cc_slt()
-    } else if wb == WBIN_SLE {
-        cc_sle()
-    } else if wb == WBIN_SGT {
-        cc_sgt()
-    } else if wb == WBIN_SGE {
-        cc_sge()
-    } else if wb == WBIN_ULT {
-        cc_ult()
-    } else if wb == WBIN_ULE {
-        cc_ule()
-    } else if wb == WBIN_UGT {
-        cc_ugt()
-    } else if wb == WBIN_UGE {
-        cc_uge()
-    } else {
-        return Value { id: invalid() };
-    };
-    let cmp = ins_icmp(inout b, cc, lhs, rhs);
-    ins_uextend(inout b, ty_i64(), cmp)
 }
 
 // The function's emission state.
@@ -2369,6 +2287,25 @@ impl Body {
         true
     }
 
+    // `Codegen::shift`'s range test of a checked `<<` or `>>` amount:
+    // `Fail[ArithOverflow]` (the raise descriptor next in `w`) when it is
+    // not below the kind's width (negative amounts are huge unsigned).
+    fn shift_range(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        ik: u64,
+        amount: Value
+    ) -> bool eff [Ffi[Cranelift]] {
+        let index = w.next();
+        let size = w.next();
+        let tag = w.next();
+        let bits = wrapping_i64(word_kind_bits(ik));
+        let bad = ins_icmp_imm(inout b, cc_uge(), amount, bits);
+        self.raising(inout b, inout m, inout w, bad, true, index, size, tag)
+    }
+
     // `Codegen::constant_table` (#2789): the table's words as anonymous
     // read-only data, a pointer to it, and that pointer itself when every
     // use only reads it, else a fresh copy (`alloc_uninit`, `copy_bytes`).
@@ -2670,16 +2607,21 @@ impl Body {
             self.ensure_runtime(inout b, inout m);
             return str_reserve(inout b, inout m, x, y);
         }
-        if form == SEQ_TRY_SET {
-            return self.seq_try_set(inout b, inout m, inout w, x, y, z);
+        if form == SEQ_TRY_SET || form == SEQ_SLICE_TRY_SET {
+            let slice = form == SEQ_SLICE_TRY_SET;
+            return self.seq_try_set(inout b, inout m, inout w, x, y, z, slice);
         }
-        if form == SEQ_SET {
+        if form == SEQ_SET || form == SEQ_SLICE_SET {
             let stride = w.next();
             let kind = w.next();
             let index = w.next();
             let size = w.next();
             let tag = w.next();
-            let (handle, start, len) = self.chunk_view(inout b, x);
+            let (handle, start, len) = if form == SEQ_SLICE_SET {
+                self.seq_view(inout b, x)
+            } else {
+                self.chunk_view(inout b, x)
+            };
             let valid = ins_icmp(inout b, cc_ult(), y, len);
             if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
                 return Value { id: invalid() };
@@ -2738,6 +2680,13 @@ impl Body {
         }
         if form == SEQ_WIDE {
             return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
+        }
+        if form == SEQ_CLEAR {
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let len = self.seq_word(inout b, x, HEADER_LEN);
+            let some = ins_icmp_imm(inout b, cc_ne(), len, 0);
+            seq_set_len_if(inout b, x, some, zero);
+            return zero;
         }
         if form == SEQ_FIND {
             return self.seq_find(inout b, inout m, inout w, x, y, z, dest);
@@ -3099,7 +3048,8 @@ impl Body {
         }
     }
 
-    // A sequence's `try_set` of element `y` to `z`: on the optimize path
+    // A sequence's `try_set` of element `y` to `z` (a slice's through its
+    // view when `slice`): on the optimize path
     // a store with no branch, past the end into the function's discard
     // slot (#1151); else a store behind the bounds test. Its value is the
     // test, widened.
@@ -3110,11 +3060,16 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        z: Value
+        z: Value,
+        slice: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let stride = w.next();
         let kind = w.next();
-        let (handle, start, len) = self.chunk_view(inout b, x);
+        let (handle, start, len) = if slice {
+            self.seq_view(inout b, x)
+        } else {
+            self.chunk_view(inout b, x)
+        };
         let valid = ins_icmp(inout b, cc_ult(), y, len);
         if self.optimize {
             if self.discard == invalid() {
@@ -3801,13 +3756,35 @@ impl Body {
                     inst_result(inout b, 0)
                 }
             } else {
+                // A struct or enum result (#2873) as for a call that cannot
+                // fail: the storage first, then the arguments and the record.
+                let result_size = w.next();
+                if (result_size != 0) != ((word & SRET_CALL) != 0) {
+                    return false;
+                }
+                let mut out = Value { id: invalid() };
+                if result_size != 0 {
+                    out = if self.sret != invalid() && has_call(in self.homes, dest) {
+                        Value { id: self.sret }
+                    } else {
+                        self.storage(inout b, in m, result_size)
+                    };
+                    let mut with_out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                    with_out.push(out.id);
+                    with_out.extend(in args.as_slice());
+                    args = with_out;
+                }
                 let status_call = (word & STATUS_CALL) != 0;
                 let size = w.next();
                 let record = self.alloc_record(inout b, in m, size, status_call);
                 args.push(record.id);
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());
-                let result = inst_result(inout b, 0);
+                let result = if result_size != 0 {
+                    out
+                } else {
+                    inst_result(inout b, 0)
+                };
                 let tag = if status_call {
                     inst_result(inout b, 1)
                 } else {
@@ -4150,6 +4127,9 @@ impl Body {
                 let rv = temp(inout b, y);
                 let lhs = operand(inout b, lv, k0, self.optimize);
                 let rhs = operand(inout b, rv, k1, self.optimize);
+                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
+                    return false;
+                }
                 let raw = ins_ishl(inout b, lhs, rhs);
                 coerce(inout b, raw, rk, self.optimize)
             } else if iex == IEX_USHR {
@@ -4157,6 +4137,9 @@ impl Body {
                 let rv = temp(inout b, y);
                 let lhs = operand(inout b, lv, k0, self.optimize);
                 let rhs = operand(inout b, rv, k1, self.optimize);
+                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
+                    return false;
+                }
                 let raw = ins_ushr(inout b, lhs, rhs);
                 coerce(inout b, raw, rk, self.optimize)
             } else if iex == IEX_SSHR {
@@ -4164,6 +4147,9 @@ impl Body {
                 let rv = temp(inout b, y);
                 let lhs = operand(inout b, lv, k0, self.optimize);
                 let rhs = operand(inout b, rv, k1, self.optimize);
+                if sub == SHIFT_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
+                    return false;
+                }
                 let raw = ins_sshr(inout b, lhs, rhs);
                 coerce(inout b, raw, rk, self.optimize)
             } else if iex == IEX_WORD_CONVERT {
@@ -4503,16 +4489,25 @@ impl Body {
             let k = w.next();
             let flane = w.next();
             let nsteps = w.next();
-            let mut ptr = self.use_local(inout b, k);
-            for _ in 0..nsteps {
-                let off = w.next();
-                ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(off));
-            }
-            // A struct field lent `in` is its address.
-            if flane == LANE_PRODUCT {
-                ptr
+            // A sequence field read at entry is its receiver (#2873).
+            let receiver = self.entry_read(dest);
+            if !is_invalid(receiver) {
+                for _ in 0..nsteps {
+                    let off = w.next();
+                }
+                receiver
             } else {
-                ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+                let mut ptr = self.use_local(inout b, k);
+                for _ in 0..nsteps {
+                    let off = w.next();
+                    ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(off));
+                }
+                // A struct field lent `in` is its address.
+                if flane == LANE_PRODUCT {
+                    ptr
+                } else {
+                    ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+                }
             }
         } else if kind == INST_SPLIT_WORD {
             use_var(inout b, self.leaf(w.next()))
@@ -4754,10 +4749,24 @@ impl Body {
                     if receiver.id == invalid() {
                         receiver = use_var(inout b, Var { id: var });
                     }
+                    let reads_at = v;
+                    v = wrapping_add(v, nr);
+                    // A sequence field of a struct parameter (#2873):
+                    // `Codegen::expr` of the field place, its handle loaded
+                    // from the field's address.
+                    let steps = at64(in self.views, v);
+                    v = wrapping_add(v, 1);
+                    if steps != 0 {
+                        let mut ptr = receiver;
+                        for _ in 0..steps {
+                            ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(at64(in self.views, v)));
+                            v = wrapping_add(v, 1);
+                        }
+                        receiver = ins_load(inout b, ty_i64(), PLAIN, ptr, 0);
+                    }
                     self.invariant.push(receiver.id);
-                    for _ in 0..nr {
-                        let i = at64(in self.views, v);
-                        v = wrapping_add(v, 1);
+                    for k in 0..nr {
+                        let i = at64(in self.views, wrapping_add(reads_at, k));
                         loop {
                             if self.entry_reads.len() > i {
                                 break;
@@ -5481,14 +5490,22 @@ pub fn emit_body_words(
         if count < wrapping_add(w.at, 2) {
             return BODY_ERROR;
         }
-        let p = w.next();
+        let word = w.next();
+        let p = word & VIEW_PARAM_MASK;
+        let steps = word >> VIEW_STEPS_SHIFT;
         let nr = w.next();
-        if p >= np || count < wrapping_add(w.at, nr) {
+        if p >= np || count < wrapping_add(wrapping_add(w.at, nr), steps) {
             return BODY_ERROR;
         }
         views.push(p);
         views.push(nr);
         for j in 0..nr {
+            views.push(w.next());
+        }
+        // A sequence field of a struct parameter (#2873): its fields'
+        // offsets.
+        views.push(steps);
+        for j in 0..steps {
             views.push(w.next());
         }
     }

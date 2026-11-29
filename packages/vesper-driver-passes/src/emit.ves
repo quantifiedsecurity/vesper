@@ -1,0 +1,345 @@
+// `vesper emit` and the native object of `vesper build` in Vesper: the
+// emit formats and the native codegen request, split out of lib.ves so each
+// file stays inside the self-host checker corpus's token limit (#2919).
+use self::host::{HostSession};
+use @vesper/driver::{Options, slot_output, slot_format, slot_policy, has, is};
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
+// Place IR JSON rendering for `vesper emit --format ir` (#2245, #1894).
+use @vesper/place-ir::{place_ir_json_bytes};
+// `vesper emit --format ir` in Vesper (#1894).
+use self::ir::{IrStatus, emit_ir_json};
+// The executable's native object in Vesper (#1894).
+use self::native::{native_exe_object};
+use super::{
+    count_error, error, error_word, io_error_text, is_failure, pass_failed, print, stderr_stream,
+    step_emit_clif, step_emit_hir, step_emit_ir, step_emit_lean, step_native_object, step_with,
+    text, value, write_output
+};
+
+// Both the link and emit paths use the same bytes from native codegen.
+pub fn write_object(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8]
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let r = native_code(inout s, in o, step_native_object(), inout object);
+    if r != 0 {
+        return r;
+    }
+    write_file(inout s, in path, in object.as_slice())
+}
+
+// The ops of a native code request `[op, has_policy, policy..]` to
+// `NativeObject` or `EmitClif` (`NATIVE_*` in src/driver/native.rs): the
+// unverified code, whether the verifiers run (1 or 0), and the verified
+// code after its report record.
+fn native_plain() -> u8 {
+    0
+}
+
+fn native_needs_verify() -> u8 {
+    1
+}
+
+fn native_verified() -> u8 {
+    2
+}
+
+// The session's @vesper/native-lib executable request (`NATIVE_EXE_REQUEST`
+// in src/driver/native.rs), and its answer when the request is the
+// session's text.
+fn native_exe_request() -> u8 {
+    3
+}
+
+fn native_exe_made() -> i64 {
+    1
+}
+
+fn native_request(op: u8) -> ChunkSeq[u8] {
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r.push(op);
+    r
+}
+
+// The little-endian word at `at` of `b` (0 past its end).
+pub fn word_at(in b: Slice[u8], at: u64) -> u64 {
+    let mut w: u64 = 0;
+    let mut k: u64 = 8;
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+        let byte = match b.try_get(wrapping_add(at, k)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        w = wrapping_shl_u64(w, 8) | widen_u64(byte);
+    }
+    w
+}
+
+// The native code of pass `which` (`step_native_object` or
+// `step_emit_clif`) into `out`: 0, or the exit code of its failure.
+// When the native verifiers run (a `--verify` flag or a capability effect
+// that implies one, lane 24), this reads the `--verify-policy` file,
+// prints the report and the verified line on stderr, and fails on
+// findings, as `native_code` in src/main.rs does.
+fn native_code(
+    inout s: HostSession,
+    in o: Options,
+    which: u32,
+    inout out: ChunkSeq[u8]
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut ask = native_request(native_needs_verify());
+    ask.push(0);
+    let needs = step_with(inout s, which, in ask.as_slice());
+    if is_failure(needs) {
+        return pass_failed(in s, needs);
+    }
+    if needs == 0 {
+        // The executable's object from @vesper/native-lib (native.ves,
+        // #1894) when the session makes a request it accepts.
+        if which == step_native_object() {
+            let mut ask_exe = native_request(native_exe_request());
+            ask_exe.push(0);
+            let made = step_with(inout s, which, in ask_exe.as_slice());
+            if is_failure(made) {
+                return pass_failed(in s, made);
+            }
+            if made == native_exe_made() {
+                let exe = text(in s);
+                match native_exe_object(in exe.as_slice()) {
+                    Option::Some(object) => {
+                        out = object;
+                        return 0;
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+        let mut req = native_request(native_plain());
+        req.push(0);
+        let r = step_with(inout s, which, in req.as_slice());
+        if is_failure(r) {
+            return pass_failed(in s, r);
+        }
+        out = text(in s);
+        return 0;
+    }
+    let mut req = native_request(native_verified());
+    if has(in o, slot_policy()) {
+        let path = value(in o, slot_policy());
+        let mut policy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let failed = handle Fail[IoError] in {
+            policy = read_path(in path.as_slice());
+            0
+        } with {
+            return v => v,
+            raise(e, _) => error_word(e),
+        };
+        if failed != 0 {
+            let mut m = path;
+            m.extend(in ": ".as_bytes());
+            let detail = io_error_text(wrapping_sub(failed, 2));
+            m.extend(in detail.as_slice());
+            return error(in m.as_slice());
+        }
+        // `fs::read_to_string`'s error for bytes that are not UTF-8.
+        match String::from_utf8(in policy.as_slice()) {
+            Option::Some(_) => {},
+            Option::None => {
+                let mut m = path;
+                m.extend(in ": stream did not contain valid UTF-8".as_bytes());
+                return error(in m.as_slice());
+            },
+        }
+        req.push(1);
+        req.extend(in policy.as_slice());
+    } else {
+        req.push(0);
+    }
+    let r = step_with(inout s, which, in req.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    // The record: the rendered report and the verifier names (each a
+    // length word and its bytes), then accepted, the finding count and the
+    // function count, then the code.
+    let rec = text(in s);
+    let b = rec.as_slice();
+    let report_len = word_at(in b, 0);
+    let report_end = wrapping_add(8, report_len);
+    let names_len = word_at(in b, report_end);
+    let names_start = wrapping_add(report_end, 8);
+    let names_end = wrapping_add(names_start, names_len);
+    let accepted = word_at(in b, names_end);
+    let findings = word_at(in b, wrapping_add(names_end, 8));
+    let functions = word_at(in b, wrapping_add(names_end, 16));
+    let code_start = wrapping_add(names_end, 24);
+    print(stderr_stream(), in b[8..report_end]);
+    if accepted == 0 {
+        return count_error(wrapping_i64(findings), in "native verifier finding(s)");
+    }
+    let line = fmt{
+        new;
+        write_str(in "verified "),
+        write_u64(functions),
+        write_str(in " emitted function(s): "),
+        write_bytes(in b[names_start..names_end]),
+        write_str(in "\n")
+    };
+    print(stderr_stream(), in line.as_slice());
+    out.extend(in b[code_start..b.len()]);
+    0
+}
+
+pub fn emit(
+    inout s: HostSession,
+    in o: Options
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
+    if is(in o, slot_format(), in "hir") {
+        return emit_text(inout s, in o, step_emit_hir(), in "".as_bytes());
+    }
+    if is(in o, slot_format(), in "ir") {
+        return emit_ir(inout s, in o);
+    }
+    if is(in o, slot_format(), in "lean") {
+        return emit_text(inout s, in o, step_emit_lean(), in "".as_bytes());
+    }
+    if is(in o, slot_format(), in "object") {
+        if !has(in o, slot_output()) {
+            return error(in "object output requires -o <path>".as_bytes());
+        }
+        let output = value(in o, slot_output());
+        return write_object(inout s, in o, in output.as_slice());
+    }
+    if is(in o, slot_format(), in "clif") {
+        let mut clif: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let r = native_code(inout s, in o, step_emit_clif(), inout clif);
+        if r != 0 {
+            return r;
+        }
+        return write_output(inout s, in o, in clif.as_slice());
+    }
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in "unknown output format '".as_bytes());
+    let format = value(in o, slot_format());
+    m.extend(in format.as_slice());
+    m.extend(in "'".as_bytes());
+    error(in m.as_slice())
+}
+
+// `EmitIr`'s flag bits (`EMIT_*` in src/driver/native.rs): run the IR
+// optimizer; hand over the lowering input when the session can encode it.
+fn emit_optimize() -> u8 {
+    1
+}
+
+fn emit_vesper_lower() -> u8 {
+    2
+}
+
+// `EmitIr`'s return codes (`EMIT_IR_*` in src/driver/native.rs) beside the
+// Rust fallback JSON (0): `text(in s)` holds `ir_words::program_json_input`
+// for `@vesper/place-ir::place_ir_json_bytes`, or the lowering input of
+// `emit_ir_json` (ir.ves).
+fn emit_ir_encoded() -> i64 {
+    1
+}
+
+fn emit_ir_lower_input() -> i64 {
+    2
+}
+
+// `vesper emit --format ir` (#1894): the lowering, the optimizer and the
+// JSON in Vesper over the session's encoded world (ir.ves); a program
+// `emit_ir_json` does not finish, or a world the session cannot encode,
+// is the session's own pass.
+fn emit_ir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let optimize: u8 = if o.optimize { emit_optimize() } else { 0 };
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(optimize | emit_vesper_lower());
+    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    if r == emit_ir_lower_input() {
+        let input = text(in s);
+        let (status, json) = emit_ir_json(in input.as_slice(), o.optimize);
+        if status == IrStatus::Ok {
+            return write_output(inout s, in o, in json.as_slice());
+        }
+        return emit_ir_rust(inout s, in o, optimize);
+    }
+    emit_ir_written(inout s, in o, r)
+}
+
+// The session's own `EmitIr` pass, with flag bits `flag`.
+fn emit_ir_rust(
+    inout s: HostSession,
+    in o: Options,
+    flag: u8
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(flag);
+    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    emit_ir_written(inout s, in o, r)
+}
+
+// The session's `EmitIr` text for return code `r`, rendered and written.
+fn emit_ir_written(
+    inout s: HostSession,
+    in o: Options,
+    r: i64
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let payload = text(in s);
+    if r == emit_ir_encoded() {
+        let rendered = place_ir_json_bytes(in payload.as_slice());
+        return write_output(inout s, in o, in rendered.as_slice());
+    }
+    write_output(inout s, in o, in payload.as_slice())
+}
+
+// An `emit` pass's text, to `-o <path>` or stdout (`write_output`).
+// `request` is the pass's own argument.
+pub fn emit_text(
+    inout s: HostSession,
+    in o: Options,
+    which: u32,
+    in request: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let r = step_with(inout s, which, in request);
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    let emitted = text(in s);
+    write_output(inout s, in o, in emitted.as_slice())
+}
+
+// Write `data` to `path`: 0, or the exit code of the error (Rust's
+// `Display` of the `io::Error`, as `fs::write`'s error reads).
+fn write_file(
+    inout s: HostSession,
+    in path: Slice[u8],
+    in data: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let failed = handle Fail[IoError] in {
+        write_path(in path, in data);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed == 0 {
+        return 0;
+    }
+    let message = io_error_text(wrapping_sub(failed, 2));
+    error(in message.as_slice())
+}

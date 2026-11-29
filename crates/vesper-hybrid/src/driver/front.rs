@@ -13,7 +13,7 @@ const DIAG_JSON_SINGLE: u8 = 0;
 /// `@vesper/driver::package_diagnostics_json` (package).
 const DIAG_JSON_PACKAGE: u8 = 1;
 /// Tag byte for `self.text` when `ReportSyntax` / `CheckReport` hands stderr
-/// diagnostic chunks to `modules/driver/src/lib.ves` (`emit_diagnostics`).
+/// diagnostic chunks to `packages/vesper-driver-passes/src/lib.ves` (`emit_diagnostics`).
 const DIAG_TEXT_STREAM: u8 = 2;
 
 /// Chunk tags inside `DIAG_TEXT_STREAM`.
@@ -280,7 +280,7 @@ impl Session {
                 self.report_check()
             }
             // `check::check`'s parts, sequenced by `check` in
-            // modules/driver/src/lib.ves (#1900).
+            // packages/vesper-driver-passes/src/lib.ves (#1900).
             Step::CheckUntyped => {
                 let rewrite = vesper::arrays::untyped_members(self.check_module()?);
                 Ok(match rewrite {

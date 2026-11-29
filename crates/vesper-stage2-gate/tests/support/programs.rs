@@ -52,6 +52,13 @@ pub fn build(stem: &str, manifest: &str, src: &str) -> Result<Vec<u8>, String> {
     built
 }
 
+/// Stage A's component for the package at `<dir>/wrap`, whose other
+/// packages the caller wrote under `dir` too.
+pub fn build_dir(dir: &Path) -> Result<Vec<u8>, String> {
+    let _one = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    build_compiler_package_probe(shared_stage_a(), dir)
+}
+
 /// `main`'s answer as the evaluator displayed it: the number, or "trap".
 pub fn answer(component: &[u8], ctx: &Ctx) -> String {
     match run(component, ctx) {
