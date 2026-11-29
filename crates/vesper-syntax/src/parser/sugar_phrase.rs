@@ -60,6 +60,7 @@ impl Parser<'_> {
         // Contextual core forms have priority at statement and expression starts.
         if (self.at_word(0, "for") && self.for_header())
             || (self.at_word(0, "loop") && self.nth(1) == K::LBrace)
+            || self.at_word(0, "while")
             || (self.at_word(0, "region")
                 && self.nth(1) == K::Lower
                 && matches!(self.nth(2), K::LParen | K::LBrace))

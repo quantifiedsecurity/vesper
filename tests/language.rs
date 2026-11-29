@@ -186,6 +186,28 @@ fn linear_handler() {
     );
 }
 #[test]
+fn core_while_rechecks_the_full_condition_after_continue() {
+    let source = "fn count(limit: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut count: u64 = 0;
+    while i < limit && count < 3 {
+        i = wrapping_add(i, 1);
+        if i == 2 { continue; }
+        count = wrapping_add(count, 1);
+    }
+    count
+}
+fn main() -> (u64, u64) { (count(0), count(10)) }";
+    assert_eq!(run(source), "(0, 3)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(0, 3)"
+    );
+    rejects("fn f() { while 1 { } }", "E0200");
+}
+
+#[test]
 fn handler_return_defaults_to_the_body_result() {
     let source = "linear effect Ask { fn ask() -> i64; }
 fn main() -> (i64, i64, i64) {

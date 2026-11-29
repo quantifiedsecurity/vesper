@@ -1175,6 +1175,14 @@ fn float_literals_match_rust_parse() {
 }
 
 #[test]
+fn core_while_matches_rust_parse() {
+    assert_eq!(
+        compare("fn f(x: u64, limit: u64) { while x < limit && x != 0 { x -= 1; } }"),
+        None
+    );
+}
+
+#[test]
 fn default_handler_return_matches_rust_parse() {
     for source in [
         "fn f() { handle Ask in { 1 } with { ask(k) => k(2), } }",
