@@ -1,7 +1,7 @@
 //! Static checking of fixed-size array writes and methods (§5, #1091):
 //! `a[i] op= v`, `a.set(i, v)` and `a.len()` on an array `[T; N]` (see
 //! `crate::arrays`). Reads `a[i]` are the tuple's dynamic index.
-use super::{Checker, Env, Place, Usage, integer, numeric};
+use super::{Checker, Env, Place, Usage, integer};
 use crate::arrays::{ARRAY_OPERATION, element};
 use crate::ast::*;
 
@@ -260,13 +260,7 @@ impl Checker<'_> {
             );
         }
         if op != "=" {
-            if !numeric(element_ty) {
-                self.error(
-                    "E0200",
-                    "compound assignment requires numeric operands",
-                    at.clone(),
-                );
-            }
+            self.check_compound_operands(op, element_ty, at.clone());
             if let Some(kind) = crate::numeric::IntegerKind::from_type(element_ty)
                 && crate::numeric::may_overflow(op, kind)
             {

@@ -2908,18 +2908,22 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.block());
         self.expect(K::With);
         self.expect(K::LBrace);
-        self.expect(K::Return);
-        let pat = self.pattern();
-        self.expect(K::FatArrow);
-        let outer_values = self.bound_values.mark();
-        pattern_bindings(&pat, &mut self.bound_values);
-        let ret = Box::new(Clause {
-            name: "return".into(),
-            pats: vec![pat],
-            body: self.expr(),
-        });
-        self.bound_values.restore(outer_values);
-        self.eat(K::Comma);
+        let ret = if self.eat(K::Return) {
+            let pat = self.pattern();
+            self.expect(K::FatArrow);
+            let outer_values = self.bound_values.mark();
+            pattern_bindings(&pat, &mut self.bound_values);
+            let ret = Clause {
+                name: "return".into(),
+                pats: vec![pat],
+                body: self.expr(),
+            };
+            self.bound_values.restore(outer_values);
+            self.eat(K::Comma);
+            ret
+        } else {
+            Self::identity_return("$handler_return".into(), &body, state.is_some())
+        };
         let mut ops = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let name = self.lower();
@@ -2942,12 +2946,45 @@ impl<'a> Parser<'a> {
                 effect: Effect { label, name, args },
                 state,
                 body,
-                ret,
+                ret: Box::new(ret),
                 ops,
             },
             span: start..self.end(),
         }
     }
+
+    fn identity_return(binder: String, body: &Expr, stateful: bool) -> Clause {
+        // Give the synthetic binding and its use the closing brace's span.
+        let at = body.span.end.saturating_sub(1)..body.span.end;
+        let value = Pattern {
+            integer_kind: None,
+            kind: PatternKind::Bind(binder.clone()),
+            span: at.clone(),
+        };
+        let pat = if stateful {
+            let state = Pattern {
+                integer_kind: None,
+                kind: PatternKind::Wild,
+                span: at.clone(),
+            };
+            Pattern {
+                integer_kind: None,
+                kind: PatternKind::Tuple(vec![value, state]),
+                span: at.clone(),
+            }
+        } else {
+            value
+        };
+        Clause {
+            name: "return".into(),
+            pats: vec![pat],
+            body: Expr {
+                kind: ExprKind::Name(binder),
+                span: at,
+            },
+        }
+    }
+
     /// `region r { body }` or `region r(capacity) { body }` (design §15.2):
     /// a lexical region capability `r`, encoded as a handler of the built-in
     /// [`REGION_EFFECT`] with a reserved return binder and no clauses.
@@ -2974,20 +3011,7 @@ impl<'a> Parser<'a> {
         }
         let body = Box::new(self.block());
         let span = start..self.end();
-        // The closing brace: no other expression or pattern starts there.
-        let at = body.span.end.saturating_sub(1)..body.span.end;
-        let ret = Box::new(Clause {
-            name: "return".into(),
-            pats: vec![Pattern {
-                integer_kind: None,
-                kind: PatternKind::Bind(marker.clone()),
-                span: at.clone(),
-            }],
-            body: Expr {
-                kind: ExprKind::Name(marker),
-                span: at,
-            },
-        });
+        let ret = Box::new(Self::identity_return(marker, &body, false));
         Expr {
             kind: ExprKind::Handle {
                 effect: Effect {

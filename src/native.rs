@@ -7993,15 +7993,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let bv = self.expr(b)?;
                 self.shift(op, kind, av, bv, &e.span)?
             }
-            ExprKind::Binary(op, a, b) if matches!(op.as_str(), "&" | "|" | "^") => {
-                let av = self.expr(a)?;
-                let bv = self.expr(b)?;
-                match op.as_str() {
-                    "&" => self.b.ins().band(av, bv),
-                    "|" => self.b.ins().bor(av, bv),
-                    _ => self.b.ins().bxor(av, bv),
-                }
-            }
             ExprKind::Binary(op, a, b)
                 if crate::strings::is_comparison(op)
                     && (crate::strings::is_text(&self.ty(a))
@@ -9372,6 +9363,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                 ("+" | "wrapping_add", false) => self.b.ins().iadd(a, b),
                 ("-" | "wrapping_sub", false) => self.b.ins().isub(a, b),
                 ("*" | "wrapping_mul", false) => self.b.ins().imul(a, b),
+                ("&", false) => self.b.ins().band(a, b),
+                ("|", false) => self.b.ins().bor(a, b),
+                ("^", false) => self.b.ins().bxor(a, b),
                 ("/", false) => {
                     if unsigned {
                         self.b.ins().udiv(a, b)

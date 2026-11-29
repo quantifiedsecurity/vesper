@@ -10,7 +10,15 @@ pub const TAGGED_LITERAL: SyntaxKind = SyntaxKind(223);
 /// for the two pipeline operators. All other infix operators associate left.
 pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
     let level = match k {
-        K::Eq | K::PlusEq | K::MinusEq | K::StarEq | K::SlashEq | K::PercentEq => 2,
+        K::Eq
+        | K::PlusEq
+        | K::MinusEq
+        | K::StarEq
+        | K::SlashEq
+        | K::PercentEq
+        | K::PipeEq
+        | K::AmpEq
+        | K::CaretEq => 2,
         K::Or => 4,
         K::And => 6,
         K::EqEq | K::Ne => 8,
@@ -55,7 +63,7 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
         K::EqEq | K::Ne => K::EqEq,
         K::Lt | K::Le | K::Shl | K::Gt | K::Ge | K::Shr => K::Lt,
         K::Pipe | K::PipeEq | K::Or => K::Pipe,
-        K::Caret => K::Caret,
+        K::Caret | K::CaretEq => K::Caret,
         K::Amp | K::AmpEq | K::And => K::Amp,
         K::Plus | K::Minus | K::PlusEq | K::MinusEq | K::Arrow => K::Plus,
         K::Star | K::Slash | K::Percent | K::StarEq | K::SlashEq | K::PercentEq => K::Star,
@@ -73,8 +81,6 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
                 | K::Bang
                 | K::FatArrow
                 | K::Arrow
-                | K::PipeEq
-                | K::AmpEq
         ) || core_operator(token.kind).is_some();
         if !symbol || tokens[end - 1].span.end != token.span.start {
             break;

@@ -851,7 +851,7 @@ fn define_ir_function(
                     })?;
                     let new_val = match op.as_str() {
                         "=" => rhs,
-                        "+=" | "-=" | "*=" | "/=" | "%=" => {
+                        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" => {
                             let cur = b.use_var(var);
                             let bin_op = &op[..1];
                             emit_arith_guard(&mut b, bin_op, cur, rhs, kind, arith_block);
