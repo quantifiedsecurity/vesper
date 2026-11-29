@@ -20,7 +20,6 @@
 use super::{Binding, Checker, Env, Usage, compatible, unresolved};
 use crate::ast::*;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// A `for` binding: its pattern, its type, whether it is nonzero, and its
 /// known integer range.
@@ -161,7 +160,7 @@ impl Checker<'_> {
         // keeps its facts. A borrowed `inout` parameter stays conservative.
         for (name, b) in &mut env.bindings {
             if written.contains(name) || (calls && b.pass == Pass::Inout) {
-                b.mutation = Arc::new(());
+                b.mutation = super::mutation_stamp();
                 b.integer = None;
                 b.nonzero = false;
             }
@@ -211,7 +210,7 @@ impl Checker<'_> {
                 b.range = range.map(|(lo, hi)| super::IntRange {
                     lo,
                     hi,
-                    at: std::sync::Arc::clone(&b.mutation),
+                    at: b.mutation,
                     looped: true,
                 });
             }

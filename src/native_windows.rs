@@ -481,22 +481,16 @@ impl Linker {
         self
     }
 
-    /// Find a linker: the Visual Studio `link.exe` for x64 (with its library
-    /// environment), else `lld-link` on `PATH`. A bare `link` on `PATH` is
-    /// never used, because Git for Windows and MSYS put coreutils `link`
-    /// there.
+    /// Prefer `lld-link` on `PATH`, using Visual Studio's library paths
+    /// when needed. Fall back to the x64 linker from Visual Studio.
     pub fn find() -> Result<Self, WindowsNativeError> {
-        if let Some(linker) = find_visual_studio_link() {
-            return Ok(linker);
-        }
         for name in ["lld-link", "lld-link.exe"] {
             if let Some(path) = find_on_path(name) {
-                return Ok(Self {
-                    program: path,
-                    flavor: LinkerFlavor::LldLink,
-                    env: Vec::new(),
-                });
+                return Ok(Self::explicit(&path).with_library_environment());
             }
+        }
+        if let Some(linker) = find_visual_studio_link() {
+            return Ok(linker);
         }
         Err(WindowsNativeError::LinkerNotFound(
             "install the Visual Studio C++ build tools (x64), put lld-link on PATH, or pass --linker <path>".into(),
@@ -519,6 +513,12 @@ impl Linker {
 
 #[cfg(windows)]
 fn find_visual_studio_link() -> Option<Linker> {
+    static LINKER: std::sync::OnceLock<Option<Linker>> = std::sync::OnceLock::new();
+    LINKER.get_or_init(detect_visual_studio_link).clone()
+}
+
+#[cfg(windows)]
+fn detect_visual_studio_link() -> Option<Linker> {
     let tool = find_msvc_tools::find_tool(MSVC_TARGET, "link.exe")?;
     if tool.is_clang_cl() {
         return None;
@@ -556,6 +556,7 @@ pub fn link_args(objects: &[PathBuf], output: &Path) -> Vec<OsString> {
         "/SUBSYSTEM:CONSOLE",
         "/MACHINE:X64",
         "/DEBUG:NONE",
+        "/OPT:REF,ICF",
     ]
     .into_iter()
     .map(OsString::from)

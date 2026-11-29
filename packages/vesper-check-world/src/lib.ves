@@ -30,6 +30,7 @@ use @vesper/check-collect::{
 };
 use @vesper/check-data::util::{put_text_words};
 use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use self::closures::{closure_free};
 
@@ -194,22 +195,32 @@ const CLOSE_BRACKET: u8 = 93;
 const WRITE_PREFIX_LEN: u64 = 2;
 const COLON: u8 = 58;
 const DIGIT_ZERO: u64 = 48;
-const KEY_SEPARATOR: u32 = 44;
 const DECIMAL: u64 = 10;
 
 // ---------------------------------------------------------------- the encoder
 
 // The harness encoder (`Enc` of tests/common/check_harness.rs): names and
 // types interned as they are first written, a type after its parts.
+copy struct TypeRow {
+    offset: u64,
+    len: u64,
+    next: u64
+}
+
 struct Enc {
     names: Interner,
-    // A type's words as decimal text -> its index.
-    types: Interner,
+    type_heads: FlatTable[u64, u64],
+    type_rows: ChunkSeq[TypeRow],
     type_words: ChunkSeq[u64]
 }
 
 fn enc_new() -> Enc {
-    Enc { names: interner_new(), types: interner_new(), type_words: ChunkSeq::new[u64]() }
+    Enc {
+        names: interner_new(),
+        type_heads: flat_table_new[u64, u64](),
+        type_rows: ChunkSeq::new[TypeRow](),
+        type_words: ChunkSeq::new[u64]()
+    }
 }
 
 fn name_of(inout e: Enc, in s: Str) -> u64 {
@@ -238,21 +249,44 @@ fn push_decimal(inout key: String, v: u64) {
 
 // The index of the type whose words are `words` (its parts already
 // interned, so the words identify it).
+// Fold the type words into a hash, then check the original words on a
+// hit. The row number is still its first-insertion index in the wire format.
+const TYPE_HASH_BASIS: u64 = 0xcbf29ce484222325;
+const TYPE_HASH_PRIME: u64 = 0x100000001b3;
+
+fn same_type(in pool: ChunkSeq[u64], row: TypeRow, in words: ChunkSeq[u64]) -> bool {
+    if row.len != words.len() {
+        return false;
+    }
+    for i in 0..row.len {
+        if pool.try_get(wrapping_add(row.offset, i)).unwrap_or(0) != words.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
 fn intern_type(inout e: Enc, in words: ChunkSeq[u64]) -> u64 {
-    let mut key = String::new();
+    let mut hash = TYPE_HASH_BASIS;
     for i in 0..words.len() {
-        let v = match words.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
+        hash = wrapping_mul(hash ^ words.try_get(i).unwrap_or(0), TYPE_HASH_PRIME);
+    }
+    let head = e.type_heads.get(hash).unwrap_or(NONE64);
+    let mut id = head;
+    loop {
+        let row = match e.type_rows.try_get(id) {
+            Option::Some(row) => row,
+            Option::None => break,
         };
-        push_decimal(inout key, v);
-        let ok = key.push_char(KEY_SEPARATOR);
+        if same_type(in e.type_words, row, in words) {
+            return id;
+        }
+        id = row.next;
     }
-    let before = e.types.len();
-    let id = widen_u64(e.types.intern(in key.as_str()).id());
-    if id == before {
-        e.type_words.extend(in words.as_slice());
-    }
+    let id = e.type_rows.len();
+    e.type_rows.push(TypeRow { offset: e.type_words.len(), len: words.len(), next: head });
+    e.type_words.extend(in words.as_slice());
+    let _ = e.type_heads.insert(hash, id);
     id
 }
 
@@ -1476,7 +1510,7 @@ fn finish(in e: Enc, in world: ChunkSeq[u64], in tail: ChunkSeq[u64], inout out:
         let ok = e.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout t);
         put_text_words(inout out, in t.as_bytes());
     }
-    out.push(e.types.len());
+    out.push(e.type_rows.len());
     out.extend(in e.type_words.as_slice());
     out.extend(in world.as_slice());
     out.extend(in tail.as_slice());

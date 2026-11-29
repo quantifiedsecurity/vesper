@@ -21,8 +21,11 @@ use @vesper/driver::{
     lib_has_instances, lib_default_name, record_format as driver_record_format, with_extension,
     windows_linker_flavor, windows_link_args_nul
 };
-use @vesper-std/env::{arg_count, arg_bytes, var_bytes, os, os_windows};
-use @vesper-std/process::{command_path, arg_bytes as proc_arg, spawn, wait, release, success};
+use @vesper-std/env::{arg_count, arg_bytes, var_bytes, os, os_linux, os_macos, os_windows};
+use @vesper-std/process::{
+    ProcCommand, command_path, arg_bytes as proc_arg, spawn, wait, release, success, stdio,
+    stdout_stream as process_stdout, stderr_stream as process_stderr, null as process_null
+};
 use @vesper-std/fs::{
     IoError, is_dir_path, is_file_path, read_path, write_path, replace_path, remove_file
 };
@@ -952,7 +955,12 @@ fn build(
         }
     } else {
         let linker = value(in o, slot_linker());
-        let failed = link(in linker.as_slice(), in object.as_slice(), in built.as_slice());
+        let failed = link(
+            in linker.as_slice(),
+            in object.as_slice(),
+            in built.as_slice(),
+            is(in o, slot_linker(), in DEFAULT_LINKER)
+        );
         if failed != 0 {
             return link_failed(in linker.as_slice(), failed);
         }
@@ -1023,23 +1031,70 @@ fn windows_link_explicit(
 // Run `<linker> <object> -o <path> -lm` with the CLI's stdio: 0 when it
 // succeeded, 1 when it failed, or 2 plus the spawn error's word (kind in
 // the low byte, the OS error in the high half) when it could not start.
+const DEFAULT_LINKER: Str = "cc";
+const MOLD_FLAG: Str = "-fuse-ld=mold";
+const LLD_FLAG: Str = "-fuse-ld=lld";
+const WILD_FLAG: Str = "-fuse-ld=wild";
+
+fn supports_linker(in flag: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut probe = command_path(in DEFAULT_LINKER.as_bytes());
+    proc_arg(inout probe, in flag.as_bytes());
+    proc_arg(inout probe, in "-Wl,--version".as_bytes());
+    stdio(inout probe, process_stdout(), process_null());
+    stdio(inout probe, process_stderr(), process_null());
+    let mut child = match spawn(probe) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let status = wait(inout child);
+    release(child);
+    match status {
+        Result::Ok(code) => success(code),
+        Result::Err(_) => false,
+    }
+}
+
 fn link(
     in linker: Slice[u8],
     in object: Slice[u8],
-    in path: Slice[u8]
-) -> u64 eff [Ffi[StdProcess]] {
-    link_with(in linker, in object, in path, true)
+    in path: Slice[u8],
+    default_driver: bool
+) -> u64 eff [Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut command = command_path(in linker);
+    if default_driver {
+        let platform = os();
+        if platform == os_macos() {
+            proc_arg(inout command, in "-Wl,-dead_strip".as_bytes());
+        } else if platform == os_linux() {
+            proc_arg(inout command, in "-Wl,--gc-sections".as_bytes());
+            if supports_linker(in MOLD_FLAG) {
+                proc_arg(inout command, in MOLD_FLAG.as_bytes());
+            } else if supports_linker(in LLD_FLAG) {
+                proc_arg(inout command, in LLD_FLAG.as_bytes());
+            } else if supports_linker(in WILD_FLAG) {
+                proc_arg(inout command, in WILD_FLAG.as_bytes());
+            }
+        }
+    }
+    link_object(command, in object, in path, true)
 }
 
-// `link`, with `-lm` only when `libm` (the verified code generator's
-// Mach-O object links without it).
 pub fn link_with(
     in linker: Slice[u8],
     in object: Slice[u8],
     in path: Slice[u8],
     libm: bool
 ) -> u64 eff [Ffi[StdProcess]] {
-    let mut c = command_path(in linker);
+    link_object(command_path(in linker), in object, in path, libm)
+}
+
+fn link_object(
+    sink command: ProcCommand,
+    in object: Slice[u8],
+    in path: Slice[u8],
+    libm: bool
+) -> u64 eff [Ffi[StdProcess]] {
+    let mut c = command;
     proc_arg(inout c, in object);
     proc_arg(inout c, in "-o".as_bytes());
     proc_arg(inout c, in path);
@@ -1084,7 +1139,9 @@ fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
         return pass_with(inout s, step_wasm_build(), in declined.as_slice());
     }
     let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if wit_component_command(in wit.as_slice(), in core.as_slice(), inout component) != 0 {
+    if wit_component_command(in wit.as_slice(), in core.as_slice(), inout component, !o.optimize)
+        != 0
+    {
         return pass(inout s, step_wasm_build());
     }
     let mut path = value(in o, slot_output());

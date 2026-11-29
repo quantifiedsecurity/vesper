@@ -245,19 +245,24 @@ pub(crate) fn prelude(module: &Module, after: usize) -> Module {
         })
         .collect();
     let end = after.max(crate::integer_widths::module_end(module));
-    let mut parsed = crate::integer_widths::parse_at(PRELUDE, end + 1);
-    debug_assert!(
-        parsed.diagnostics.is_empty(),
-        "string prelude: {:?}",
-        parsed.diagnostics
-    );
-    for item in &mut parsed.module.items {
+    static PARSED: std::sync::LazyLock<Module> = std::sync::LazyLock::new(|| {
+        let parsed = crate::parser::parse(PRELUDE);
+        debug_assert!(
+            parsed.diagnostics.is_empty(),
+            "strings prelude: {:?}",
+            parsed.diagnostics
+        );
+        parsed.module
+    });
+    let mut prelude = PARSED.clone();
+    crate::integer_widths::shift_spans(&mut prelude, end + 1);
+    for item in &mut prelude.items {
         if let Item::Impl { ty, methods, .. } = item {
             let ty = ty.name().to_string();
             methods.retain(|m| !defined.contains(&format!("{ty}::{}", m.name)));
         }
     }
-    parsed.module
+    prelude
 }
 
 /// The names of the prelude's functions as the checker registers them

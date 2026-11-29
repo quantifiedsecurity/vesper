@@ -39,7 +39,9 @@ impl Session {
                     .ok_or("driver: no check yet")?
                     .expression_types;
                 let parsed = self.parsed.as_mut().ok_or("driver: no parse yet")?;
-                optimize::optimize(&mut parsed.module, expression_types);
+                if !optimize::optimize(&mut parsed.module, expression_types) {
+                    return Ok(0);
+                }
                 let checked = check::check(&parsed.module);
                 if !checked.diagnostics.is_empty() {
                     return Err(format!(
@@ -152,6 +154,12 @@ impl Session {
         };
         let o = &self.o;
         let world = &self.checked()?.world;
+        let linking = o.command == "build";
+        let options = native::CodegenOptions {
+            emit_clif_text: clif,
+            function_sections: linking,
+            ..Default::default()
+        };
         match op {
             NATIVE_NEEDS_VERIFY => Ok(i64::from(
                 !o.verifiers.is_empty()
@@ -176,8 +184,15 @@ impl Session {
                 }
             }
             NATIVE_PLAIN => {
-                let (bytes, text) =
-                    native::object_with_options(world, o.entry(), o.target(), o.optimize)?;
+                let (bytes, text) = native::object_with_codegen_options(
+                    world,
+                    o.entry(),
+                    o.target(),
+                    o.optimize,
+                    None,
+                    None,
+                    options,
+                )?;
                 self.text = if clif { text.into_bytes() } else { bytes };
                 Ok(0)
             }
@@ -190,13 +205,14 @@ impl Session {
                     },
                     _ => nv::NativeVerifierPolicy::parse(utf8(policy)?)?,
                 };
-                let (bytes, text, report) = nv::verify_native_with_capabilities(
+                let (bytes, text, report) = nv::verify_native_with_options(
                     world,
                     o.entry(),
                     o.target(),
                     o.optimize,
                     &o.verifiers,
                     &policy,
+                    options,
                 )?;
                 let rendered = nv::render(&report, o.input(), &self.source);
                 let names: Vec<_> = report.verifiers.iter().map(|v| v.name()).collect();

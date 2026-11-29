@@ -31,7 +31,6 @@
 //! Worlds key expression types by span. Diagnostics are mapped back to the
 //! source span they were cloned from.
 use super::*;
-use serde::{Serialize, de::DeserializeOwned};
 
 /// Name prefix of bound stubs.
 const STUB: &str = "bound$";
@@ -71,88 +70,40 @@ struct Region {
     base: Option<usize>,
 }
 
-fn max_span_end<T: Serialize>(x: &T) -> usize {
-    let mut max = 0;
-    if let Ok(v) = serde_json::to_value(x) {
-        visit_spans(&v, &mut |s, e| max = max.max(s).max(e));
-    }
-    max
-}
-
-fn min_span_start<T: Serialize>(x: &T) -> usize {
-    let mut min = usize::MAX;
-    if let Ok(v) = serde_json::to_value(x) {
-        visit_spans(&v, &mut |s, _| min = min.min(s));
-    }
-    if min == usize::MAX { 0 } else { min }
-}
-
-/// AST spans serialize as `{"start": n, "end": m}`; nothing else in the AST
-/// has exactly those two fields.
-fn span_of(m: &serde_json::Map<String, serde_json::Value>) -> Option<(usize, usize)> {
-    if m.len() != 2 {
-        return None;
-    }
-    Some((
-        m.get("start")?.as_u64()? as usize,
-        m.get("end")?.as_u64()? as usize,
-    ))
-}
-
-fn visit_spans(v: &serde_json::Value, f: &mut dyn FnMut(usize, usize)) {
-    match v {
-        serde_json::Value::Object(m) => {
-            if let Some((s, e)) = span_of(m) {
-                f(s, e);
-            } else {
-                m.values().for_each(|v| visit_spans(v, f));
-            }
-        }
-        serde_json::Value::Array(a) => a.iter().for_each(|v| visit_spans(v, f)),
-        _ => {}
-    }
-}
-
-fn shift_spans(v: &mut serde_json::Value, by: isize) {
-    match v {
-        serde_json::Value::Object(m) => {
-            if let Some((s, e)) = span_of(m) {
-                m.insert("start".into(), (s as isize + by).into());
-                m.insert("end".into(), (e as isize + by).into());
-            } else {
-                m.values_mut().for_each(|v| shift_spans(v, by));
-            }
-        }
-        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| shift_spans(v, by)),
-        _ => {}
-    }
-}
-
-fn shifted<T: Serialize + DeserializeOwned + Clone>(x: &T, by: isize) -> T {
-    let Ok(mut v) = serde_json::to_value(x) else {
-        return x.clone();
-    };
-    shift_spans(&mut v, by);
-    serde_json::from_value(v).unwrap_or_else(|_| x.clone())
+fn extent(value: &mut impl VisitSpans) -> Span {
+    let mut lo = None;
+    let mut hi = 0;
+    value.visit_spans(&mut |span| {
+        lo = Some(lo.map_or(span.start, |previous: usize| previous.min(span.start)));
+        hi = hi.max(span.start).max(span.end);
+    });
+    lo.unwrap_or_default()..hi
 }
 
 impl SpanMap {
     pub(super) fn new(module: &Module) -> Self {
         SpanMap {
             regions: RefCell::new(vec![]),
-            next: RefCell::new(max_span_end(module) + 1),
+            next: RefCell::new(extent(&mut module.clone()).end + 1),
             stubs: RefCell::new(BTreeSet::new()),
         }
     }
 
     /// Moves `x` into a fresh range; `base` is where its spans came from
     /// (`None`: builtin source).
-    fn relocate_value<T: Serialize + DeserializeOwned + Clone>(&self, x: &T, builtin: bool) -> T {
-        let lo = min_span_start(x);
-        let hi = max_span_end(x).max(lo);
+    fn relocate_value<T: VisitSpans + Clone>(&self, value: &T, builtin: bool) -> T {
+        let mut out = value.clone();
+        let extent = extent(&mut out);
+        let lo = extent.start;
         let start = *self.next.borrow();
-        let out = shifted(x, start as isize - lo as isize);
-        let end = start + (hi - lo);
+        out.visit_spans(&mut |span| {
+            span.start = start + (span.start - lo);
+            // Recovery can leave an empty or inverted range.
+            span.end = start
+                .checked_add_signed(span.end as isize - lo as isize)
+                .unwrap_or(span.end);
+        });
+        let end = start + (extent.end - lo);
         self.regions.borrow_mut().push(Region {
             start,
             end,

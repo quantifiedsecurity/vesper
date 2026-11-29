@@ -4,7 +4,6 @@
 use super::{Checker, Env, Place, Usage, integer, numeric};
 use crate::arrays::{ARRAY_OPERATION, element};
 use crate::ast::*;
-use std::sync::Arc;
 
 impl Checker<'_> {
     /// Whether `index` is provably in `0..n` here: a constant or a
@@ -278,7 +277,7 @@ impl Checker<'_> {
             }
         }
         if let Some(binding) = env.bindings.get_mut(&p.root) {
-            binding.mutation = Arc::new(());
+            binding.mutation = super::mutation_stamp();
             binding.integer = None;
             binding.nonzero = false;
             binding.range = None;

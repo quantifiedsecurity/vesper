@@ -156,8 +156,10 @@ fn syntax_uses(e: &Expr) -> bool {
 }
 
 /// Items of the built-in region prelude.
-pub fn prelude() -> Vec<Item> {
-    crate::parser::parse(PRELUDE).module.items
+pub(crate) fn prelude() -> &'static [Item] {
+    static ITEMS: std::sync::LazyLock<Vec<Item>> =
+        std::sync::LazyLock::new(|| crate::parser::parse(PRELUDE).module.items);
+    &ITEMS
 }
 
 /// The capacity of a region block, or `None` when the handler is not one.

@@ -70,7 +70,81 @@ fn scratch(object: &Path) -> PathBuf {
     object.with_file_name(name)
 }
 
+// Bazel's per-file symlinks cannot be followed from a WASI preopen.
+// Materialize precisely the action inputs as regular files in its sandbox.
+fn stage2_build(args: &[std::ffi::OsString]) -> Result<(), String> {
+    use std::path::Component;
+
+    let [wasmtime, compiler, package, output, sources] = args else {
+        return Err(
+            "--stage2-build needs a Wasmtime binary, compiler, package, output and source list"
+                .into(),
+        );
+    };
+    let output = Path::new(output);
+    let parent = output.parent().ok_or("Stage 2 output needs a directory")?;
+    let file = output
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or("Stage 2 output must have a UTF-8 file name")?;
+    let stage = scratch(output);
+    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let result = (|| {
+        let names = std::fs::read_to_string(sources)
+            .map_err(|e| format!("{}: {e}", Path::new(sources).display()))?;
+        for line in names.lines() {
+            let (source, relative) = line
+                .split_once('\t')
+                .ok_or("invalid Stage 2 source entry")?;
+            let relative = Path::new(relative);
+            if !relative.starts_with("packages")
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Err(format!(
+                    "invalid Stage 2 source path {}",
+                    relative.display()
+                ));
+            }
+            let destination = stage.join(relative);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::copy(source, &destination)
+                .map_err(|e| format!("{source} -> {}: {e}", destination.display()))?;
+        }
+        let status = Command::new(wasmtime)
+            // Bazel's sandbox cannot write to Wasmtime's per-user cache.
+            .args(["run", "-C", "cache=n", "--dir"])
+            .arg(format!("{}::.", stage.display()))
+            .arg("--dir")
+            .arg(format!("{}::/out", parent.display()))
+            .args(["--argv0", "stage2"])
+            .arg(compiler)
+            .arg(package)
+            .arg(format!("/out/{file}"))
+            .arg("main")
+            .status()
+            .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
+        if !status.success() || !output.is_file() {
+            return Err(format!(
+                "Stage 2 did not produce {} ({status})",
+                output.display()
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(stage);
+    result
+}
+
 fn main_inner() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--stage2-build")) {
+        return stage2_build(&args.collect::<Vec<_>>());
+    }
     let a = parse()?;
     let vesper = need(a.vesper, "--vesper")?;
     let library = need(a.library, "--library")?;

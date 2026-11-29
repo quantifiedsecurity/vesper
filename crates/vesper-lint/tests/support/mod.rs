@@ -63,7 +63,7 @@ const FACTS_KIND: &str = "lint";
 /// The compiler that builds the checked facts, as a process (#2838):
 /// [`COMPILER_ENV`], else [`PORT_COMPILER_ENV`], else the port harness's
 /// build of the repository compiler
-/// (`target/vesper-port-compiler/<host>/debug`), else `target/debug/vesper`.
+/// (`target/vesper-port-compiler/<host>/port-compiler`), else `target/debug/vesper`.
 /// Bazel sets the variable.
 pub fn compiler() -> Option<PathBuf> {
     if let Some(path) =
@@ -84,7 +84,7 @@ pub fn compiler() -> Option<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .map(|host| host.path().join("debug").join(&exe));
+        .map(|host| host.path().join("port-compiler").join(&exe));
     harness
         .chain([target.join("debug").join(&exe)])
         .find(|path| path.is_file())
