@@ -523,6 +523,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the `vesper lsp` loop over the `hc_lsp_engine_*` seam of @vesper/driver-engines, the Rust session until the checker runs in Vesper (#1828 part 15), reading and writing the client through @vesper-std/process (part 16a); its JIT differentials are tests/self_host_lsp_core.rs `server_loop_matches_rust` and `live_loop_matches_rust`, and on wasm32-wasip2 driver-engines refuses the seam",
     ),
     (
+        "vesper-cli-commands",
+        "the commands that run in Vesper end to end (`vesper fmt`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
+    ),
+    (
         "vesper-driver-engines",
         "the command engines still in Rust (#1996), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 refuses each engine)",
     ),

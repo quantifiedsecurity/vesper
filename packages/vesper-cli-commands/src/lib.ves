@@ -1,0 +1,498 @@
+// @vesper/cli-commands: the `vesper` commands that run in Vesper end to
+// end (#2906), moved out of @vesper/driver-commands so that the Rust-free
+// `vesper` (@vesper/cli, #2831) runs them too. Nothing here calls an engine
+// still in Rust (`HybridCommands`). This file holds what every command
+// prints and parses with: the standard streams and Rust's `print!` panic,
+// UTF-8 checks, `Path` helpers and JSON text; `fmt` holds `vesper fmt`.
+use @vesper/driver::{Args, arg_start, arg_end};
+use @vesper-std/env::{os};
+use @vesper-std/fs::{IoError, error_text, write_stdout, write_stderr};
+
+// The status of a Rust program whose `main` panicked.
+pub const PANIC_EXIT: i64 = 101;
+
+pub enum Ascii: _ {
+    LineFeed = 10,
+    DoubleQuote = 34,
+    RightParen = 41,
+    Dash = 45,
+    Dot = 46,
+    Slash = 47,
+    Digit0 = 48,
+    Digit9 = 57,
+    Colon = 58,
+    Question = 63,
+    Semicolon = 59,
+    UpperA = 65,
+    UpperZ = 90,
+    Backslash = 92,
+    Underscore = 95,
+    LowerA = 97,
+    LowerZ = 122,
+    NonAsciiStart = 128,
+}
+
+// `run`'s result when the Rust CLI should run the command instead (the
+// driver's `delegate()`).
+pub fn delegate() -> i64 {
+    -1
+}
+
+pub fn stdout_stream() -> u32 {
+    1
+}
+
+pub fn stderr_stream() -> u32 {
+    2
+}
+
+pub fn arg(in args: Args, i: u64) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let start = arg_start(in args, i);
+    let end = arg_end(in args, i);
+    out.extend(in args.bytes[start..end]);
+    out
+}
+
+pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(byte) => byte,
+        Option::None => 0,
+    }
+}
+
+// A failed write to a standard stream: Rust's `print!`/`eprint!` panics
+// (`failed printing to stdout: <e>`), which ends the CLI with status 101.
+pub copy struct PrintFailed {
+    pub stream: u32,
+    pub error: IoError,
+}
+
+// `print!("{}", String::from_utf8_lossy(text))` on stdout, or `eprint!` on
+// stderr: the bytes go straight to the stream (Rust's stdout flushes every
+// line, and every text printed here ends one), and a failed write raises
+// `PrintFailed`, which `run` turns into Rust's panic.
+pub fn print(stream: u32, in text: Slice[u8]) eff [Ffi[StdFs], Fail[PrintFailed]] {
+    if utf8(in text) {
+        write_stream(stream, in text);
+    } else {
+        let fixed = lossy(in text);
+        write_stream(stream, in fixed.as_slice());
+    }
+}
+
+pub fn write_stream(stream: u32, in text: Slice[u8]) eff [Ffi[StdFs], Fail[PrintFailed]] {
+    handle Fail[IoError] in {
+        if stream == stderr_stream() {
+            write_stderr(in text);
+        } else {
+            write_stdout(in text);
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(PrintFailed { stream: stream, error: e }),
+    }
+}
+
+// `String::from_utf8_lossy`: each maximal ill-formed subpart of `bytes`
+// becomes U+FFFD (as `Utf8Chunks` splits it).
+pub fn lossy(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let lead = byte_at(in bytes, i);
+        if lead < Ascii::NonAsciiStart {
+            out.push(lead);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let mut cont_count: u64 = 0;
+        let mut lo: u8 = 128;
+        let mut hi: u8 = 191;
+        if lead >= 194 && lead <= 223 {
+            cont_count = 1;
+        } else if lead == 224 {
+            cont_count = 2;
+            lo = 160;
+        } else if (lead >= 225 && lead <= 236) || lead == 238 || lead == 239 {
+            cont_count = 2;
+        } else if lead == 237 {
+            cont_count = 2;
+            hi = 159;
+        } else if lead == 240 {
+            cont_count = 3;
+            lo = 144;
+        } else if lead >= 241 && lead <= 243 {
+            cont_count = 3;
+        } else if lead == 244 {
+            cont_count = 3;
+            hi = 143;
+        }
+        // The bytes of the longest valid prefix of a sequence.
+        let mut prefix_len: u64 = 1;
+        if cont_count != 0 {
+            loop {
+                if prefix_len > cont_count {
+                    break;
+                }
+                let cont_at = wrapping_add(i, prefix_len);
+                if cont_at >= bytes.len() {
+                    break;
+                }
+                let cont_byte = byte_at(in bytes, cont_at);
+                let in_range = if prefix_len == 1 {
+                    cont_byte >= lo && cont_byte <= hi
+                } else {
+                    cont_byte >= 128 && cont_byte <= 191
+                };
+                if !in_range {
+                    break;
+                }
+                prefix_len = wrapping_add(prefix_len, 1);
+            }
+        }
+        if cont_count != 0 && prefix_len == wrapping_add(cont_count, 1) {
+            out.extend(in bytes[i..wrapping_add(i, prefix_len)]);
+        } else {
+            out.push(239);
+            out.push(191);
+            out.push(189);
+        }
+        i = wrapping_add(i, prefix_len);
+    }
+    out
+}
+
+// `vesper: <message>` on stderr (`main`'s `Err` arm); exit code 1.
+pub fn fail(in message: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in "vesper: ".as_bytes());
+    line.extend(in message);
+    line.push(Ascii::LineFeed);
+    print(stderr_stream(), in line.as_slice());
+    1
+}
+
+// Rust's `Display` of the `io::Error` with this error word (the kind in
+// the low byte, the OS error in the high half): @vesper-std/fs's text.
+pub fn io_error_text(word: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    error_text(IoError {
+        kind: wrapping_u32(word & 255),
+        os: wrapping_u32(word >> 32),
+    })
+}
+
+pub fn is_separator(byte: u8, windows: bool) -> bool {
+    byte == Ascii::Slash || (windows && byte == Ascii::Backslash)
+}
+
+// `Path::join` of a relative `name`: an empty directory gives the name,
+// and a separator is added unless the directory ends with one.
+pub fn join(in dir: Slice[u8], in name: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    // `PathBuf::push` adds no separator after an ordinary bare drive (`C:`):
+    // `C:vesper-x.exe` is relative to drive C's current directory, not its
+    // root. A verbatim drive (`\\?\C:`) is not `is_drive()` and does get `\`.
+    if windows && bare_drive(in dir) {
+        path.extend(in name);
+        return path;
+    }
+    if dir.len() != 0 && !is_separator(byte_at(in dir, wrapping_sub(dir.len(), 1)), windows) {
+        if windows {
+            path.push(Ascii::Backslash);
+        } else {
+            path.push(Ascii::Slash);
+        }
+    }
+    path.extend(in name);
+    path
+}
+
+// Whether `dir` is an ordinary Windows drive prefix and nothing else: `X:`
+// (`Prefix::Disk`, with `X` an ASCII letter; the only prefix `is_drive()` accepts).
+pub fn bare_drive(in dir: Slice[u8]) -> bool {
+    dir.len() == 2 && ascii_letter(byte_at(in dir, 0)) && byte_at(in dir, 1) == Ascii::Colon
+}
+
+pub fn ascii_letter(byte: u8) -> bool {
+    (byte >= Ascii::UpperA && byte <= Ascii::UpperZ)
+        || (byte >= Ascii::LowerA && byte <= Ascii::LowerZ)
+}
+
+pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `Path::parent` of the executable's path: everything before its last
+// component, without the separators (and `.` components) before that;
+// none for a root or an empty path.
+pub fn parent(in path: Slice[u8], windows: bool, inout none: bool) -> ChunkSeq[u8] {
+    let root = root_len(in path, windows);
+    let verbatim = windows && starts_verbatim(in path);
+    let mut end = trim_back(in path, path.len(), root, windows, verbatim);
+    if end <= root {
+        none = true;
+        return ChunkSeq::new[u8]();
+    }
+    loop {
+        if end <= root || is_sep(byte_at(in path, wrapping_sub(end, 1)), windows, verbatim) {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    end = trim_back(in path, end, root, windows, verbatim);
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in path[0..end]);
+    out
+}
+
+pub fn is_sep(byte: u8, windows: bool, verbatim: bool) -> bool {
+    if verbatim {
+        byte == Ascii::Backslash
+    } else {
+        is_separator(byte, windows)
+    }
+}
+
+// `path[..end]` without trailing separators and `.` components, keeping the
+// first `root` bytes.
+pub fn trim_back(in path: Slice[u8], end: u64, root: u64, windows: bool, verbatim: bool) -> u64 {
+    let mut trimmed_end = end;
+    loop {
+        if trimmed_end <= root {
+            break;
+        }
+        let last = byte_at(in path, wrapping_sub(trimmed_end, 1));
+        if is_sep(last, windows, verbatim) {
+            trimmed_end = wrapping_sub(trimmed_end, 1);
+        } else if !verbatim
+            && last == Ascii::Dot
+            && (wrapping_sub(trimmed_end, 1) == root
+                || is_sep(byte_at(in path, wrapping_sub(trimmed_end, 2)), windows, verbatim))
+        {
+            // A `.` component, unless it is the path's first (`./x` keeps it).
+            if wrapping_sub(trimmed_end, 1) == 0 {
+                break;
+            }
+            trimmed_end = wrapping_sub(trimmed_end, 1);
+        } else {
+            break;
+        }
+    }
+    trimmed_end
+}
+
+pub fn starts_verbatim(in path: Slice[u8]) -> bool {
+    path.len() >= 4
+        && byte_at(in path, 0) == Ascii::Backslash
+        && byte_at(in path, 1) == Ascii::Backslash
+        && byte_at(in path, 2) == Ascii::Question
+        && byte_at(in path, 3) == Ascii::Backslash
+}
+
+// The bytes of the prefix and root of `path`: `/` on Unix; `X:`, `X:\`,
+// `\\?\X:\` or `\` on Windows.
+pub fn root_len(in path: Slice[u8], windows: bool) -> u64 {
+    if !windows {
+        if path.len() != 0 && byte_at(in path, 0) == Ascii::Slash {
+            return 1;
+        }
+        return 0;
+    }
+    let mut n: u64 = 0;
+    if starts_verbatim(in path) {
+        n = 4;
+        if path.len() >= 6
+            && ascii_letter(byte_at(in path, 4))
+            && byte_at(in path, 5) == Ascii::Colon
+        {
+            n = 6;
+        }
+        if n < path.len() && byte_at(in path, n) == Ascii::Backslash {
+            n = wrapping_add(n, 1);
+        }
+        return n;
+    }
+    if path.len() >= 2 && ascii_letter(byte_at(in path, 0)) && byte_at(in path, 1) == Ascii::Colon {
+        n = 2;
+    }
+    if n < path.len() && is_separator(byte_at(in path, n), true) {
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+pub fn span_at(in spans: Slice[u64], i: u64) -> u64 {
+    match spans.try_get(i) {
+        Option::Some(offset) => offset,
+        Option::None => 0,
+    }
+}
+
+// Rust's `str::from_utf8`: whether `bytes` is well-formed UTF-8 (no overlong
+// forms, surrogates or code points past U+10FFFF).
+pub fn utf8(in bytes: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let lead = byte_at(in bytes, i);
+        if lead < Ascii::NonAsciiStart {
+            i = wrapping_add(i, 1);
+        } else {
+            let mut cont_count: u64 = 0;
+            let mut lo: u8 = 128;
+            let mut hi: u8 = 191;
+            if lead >= 194 && lead <= 223 {
+                cont_count = 1;
+            } else if lead == 224 {
+                cont_count = 2;
+                lo = 160;
+            } else if lead >= 225 && lead <= 236 {
+                cont_count = 2;
+            } else if lead == 237 {
+                cont_count = 2;
+                hi = 159;
+            } else if lead == 238 || lead == 239 {
+                cont_count = 2;
+            } else if lead == 240 {
+                cont_count = 3;
+                lo = 144;
+            } else if lead >= 241 && lead <= 243 {
+                cont_count = 3;
+            } else if lead == 244 {
+                cont_count = 3;
+                hi = 143;
+            } else {
+                return false;
+            }
+            if wrapping_add(i, cont_count) >= bytes.len() {
+                return false;
+            }
+            let first_cont = byte_at(in bytes, wrapping_add(i, 1));
+            if first_cont < lo || first_cont > hi {
+                return false;
+            }
+            for k in 2..wrapping_add(cont_count, 1) {
+                let cont_byte = byte_at(in bytes, wrapping_add(i, k));
+                if cont_byte < 128 || cont_byte > 191 {
+                    return false;
+                }
+            }
+            i = wrapping_add(i, wrapping_add(cont_count, 1));
+        }
+    }
+    true
+}
+
+pub fn push_decimal(inout out: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_decimal(inout out, value / 10);
+    }
+    out.push(wrapping_u8(wrapping_add(value % 10, 48)));
+}
+
+pub fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        wrapping_add(nibble, 48)
+    } else {
+        wrapping_add(nibble, 87)
+    }
+}
+
+// A JSON string as serde_json writes it: `"` and `\` escaped, the control
+// bytes as `\b \f \n \r \t` or `\u00xx`, everything else as is.
+pub fn json_string(inout out: ChunkSeq[u8], in text: Slice[u8]) {
+    out.push(Ascii::DoubleQuote);
+    for i in 0..text.len() {
+        let byte = byte_at(in text, i);
+        if byte == Ascii::DoubleQuote || byte == Ascii::Backslash {
+            out.push(Ascii::Backslash);
+            out.push(byte);
+        } else if byte < 32 {
+            out.push(Ascii::Backslash);
+            if byte == 8 {
+                out.push(98);
+            } else if byte == 12 {
+                out.push(102);
+            } else if byte == 10 {
+                out.push(110);
+            } else if byte == 13 {
+                out.push(114);
+            } else if byte == 9 {
+                out.push(116);
+            } else {
+                out.extend(in "u00".as_bytes());
+                out.push(hex_digit(byte >> 4));
+                out.push(hex_digit(byte & 15));
+            }
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(Ascii::DoubleQuote);
+}
+
+// `"key":` (after a `,` unless it is the object's first key).
+pub fn json_key(inout out: ChunkSeq[u8], in key: Str, first: bool) {
+    if !first {
+        out.push(44);
+    }
+    json_string(inout out, in key.as_bytes());
+    out.push(Ascii::Colon);
+}
+
+pub fn json_bool(inout out: ChunkSeq[u8], value: bool) {
+    if value {
+        out.extend(in "true".as_bytes());
+    } else {
+        out.extend(in "false".as_bytes());
+    }
+}
+
+pub fn line(inout out: ChunkSeq[u8], in text: Slice[u8]) {
+    out.extend(in text);
+    out.push(Ascii::LineFeed);
+}
+
+// Rust's panic for a failed `print!`, as the CLI's panic hook writes it,
+// and the status a panicking `main` exits with. A failed write of the
+// message itself is ignored, as the hook ignores it.
+pub fn print_panic(failure: PrintFailed) -> i64 eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(
+        in "thread 'vesper' panicked at library/std/src/io/stdio.rs:\nfailed printing to "
+            .as_bytes()
+    );
+    if failure.stream == stderr_stream() {
+        message.extend(in "stderr: ".as_bytes());
+    } else {
+        message.extend(in "stdout: ".as_bytes());
+    }
+    let detail = error_text(failure.error);
+    message.extend(in detail.as_slice());
+    message.extend(
+        in "\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+            .as_bytes()
+    );
+    handle Fail[IoError] in {
+        write_stderr(in message.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    PANIC_EXIT
+}
