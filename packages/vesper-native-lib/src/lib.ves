@@ -69,13 +69,18 @@ use @vesper/place-ir::{Program, read_program};
 use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
-use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input_rest};
-use self::declare::{
-    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, copy_declared, declare_executable,
-    declare_library, declared_new, exports_new
+use @vesper/library-ir::{
+    Status as IrStatus, Walk, library_inline_apply, library_inline_input, library_inline_words,
+    library_walk_calls_input_rest, library_walk_segment
 };
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use self::generic::{HOMES_ENTRY, HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
+use self::declare::{
+    Declared, Exports, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, copy_declared,
+    declare_executable, declare_library, declared_new, exports_new
+};
+use @vesper/check-data::util::{le_word_at, stage2_heap_mark, stage2_heap_reset};
+use self::generic::{
+    HOMES_ENTRY, HOME_HEADER_WORDS, InstancePlans, NO_INSTANCE_PLAN, home_entry, instance_plans
+};
 use self::views::{graph_views};
 use @vesper/bounds-hoist::hoists::{VIEW_STEPS_SHIFT};
 
@@ -143,16 +148,15 @@ pub struct Reader {
 
 impl Reader {
     pub fn word(inout self, in req: Slice[u8]) -> u64 {
-        match req.try_read_u64_le(self.pos) {
-            Option::Some(v) => {
-                self.pos = wrapping_add(self.pos, WORD_BYTES);
-                v
-            }
-            Option::None => {
-                self.bad = true;
-                0
-            }
+        // Read through a scalar helper, which frees its `Option` (#2931).
+        let end = wrapping_add(self.pos, WORD_BYTES);
+        if end < self.pos || end > req.len() {
+            self.bad = true;
+            return 0;
         }
+        let v = le_word_at(in req, self.pos);
+        self.pos = end;
+        v
     }
 
     // The next string's bytes, copied.
@@ -696,7 +700,11 @@ fn plans_of(
     // A generic instance takes the plan of its own substituted graph
     // (generic.ves), never its generic graph's. On the optimize path every
     // graph is planned with the small-enum facts (facts.ves).
-    let generic = instance_plans(in program, in foreign, d.name_at.len(), d.optimize, executable);
+    let from = stage2_heap_mark();
+    let all = instance_plans(in program, in foreign, d.name_at.len(), d.optimize, executable);
+    // The instance planner's own read of the walk is dead now (GiBs on a
+    // compiler-sized program, #2931).
+    let generic = keep_instance_plans(in all, from);
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut row_whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if d.optimize {
@@ -863,7 +871,7 @@ fn push_dec(inout out: ChunkSeq[u8], value: u64) {
 
 // The library object of one request (see the top of this file).
 pub fn library_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, false)
+    object_of(in req, false, PHASE_ALL, in NO_WALK.as_bytes())
 }
 
 // `library_object`'s answer to `req` read back: whether it built the
@@ -892,8 +900,135 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // 128-bit entries or v2 glue. The C runtime's `main` is the entry, which
 // the host links with `cc <object> -o <path> -lm`.
 pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true)
+    object_of(in req, true, PHASE_ALL, in NO_WALK.as_bytes())
 }
+
+// `executable_object` in several runs, each with all of Stage 2's 4 GiB
+// (#2931): a compiler-sized program's library IR pipeline and its object
+// do not fit in one. `executable_walk` declares the instances (for their
+// errors and the task's optimize flag) and runs the pipeline's first
+// segment (@vesper/library-ir `Walk::Optimize`); the inliner's runs
+// (`executable_inline_input` and on) and then `executable_walk_hoist` run
+// the later ones over the walk file the last one wrote; `executable_object_walked` declares the instances
+// again and defines the object from the last walk file, answering as
+// `executable_object` does. A walk answer is `OK` and the walk file, or
+// `FAILED` and the error. The walk file is deterministic: one word, where
+// the request's calls input has its foreign-call facts
+// (`library_walk_calls_input_rest`'s `rest`), one for the optimize flag,
+// then the calls input the segment ended with.
+pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    object_of(in req, true, PHASE_WALK, in NO_WALK.as_bytes())
+}
+
+// The inliner in three runs (@vesper/library-ir `library_inline_input`,
+// `library_inline_words`, `library_inline_apply`): the inliner's input for
+// a walk file, the inliner's words for that input, and the walk file with
+// them applied. Each answers `OK` and its file, or `FAILED` and the error.
+pub fn executable_inline_input(in walk: Slice[u8]) -> ChunkSeq[u8] {
+    if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
+        return failure(in MALFORMED_WALK.as_bytes());
+    }
+    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
+    let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+    let to = walk.len();
+    let input = library_inline_input(in walk[from..to], optimize);
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
+        wrapping_add(input.len(), wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS))
+    );
+    push64(inout out, OK);
+    put_str(inout out, in input.as_slice());
+    out
+}
+
+pub fn executable_inline_words(in inliner_input: Slice[u8]) -> ChunkSeq[u8] {
+    let words = library_inline_words(in inliner_input);
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
+        wrapping_add(words.len(), wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS))
+    );
+    push64(inout out, OK);
+    put_str(inout out, in words.as_slice());
+    out
+}
+
+pub fn executable_inline_apply(in walk: Slice[u8], in words: Slice[u8]) -> ChunkSeq[u8] {
+    if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
+        return failure(in MALFORMED_WALK.as_bytes());
+    }
+    let rest = walk.try_read_u64_le(0).unwrap_or(0);
+    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
+    let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+    let to = walk.len();
+    let (status, out) = library_inline_apply(in walk[from..to], optimize, in words);
+    if status != IrStatus::Ok {
+        return walk_failure(status);
+    }
+    walk_answer(rest, optimize, in out.as_slice())
+}
+
+// An answer's words before its bytes: the status and their length.
+const ANSWER_HEADER_WORDS: u64 = 2;
+
+pub fn executable_walk_hoist(in walk: Slice[u8]) -> ChunkSeq[u8] {
+    executable_walk_more(in walk, Walk::Hoist)
+}
+
+fn executable_walk_more(in walk: Slice[u8], segment: u64) -> ChunkSeq[u8] {
+    if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
+        return failure(in MALFORMED_WALK.as_bytes());
+    }
+    let rest = walk.try_read_u64_le(0).unwrap_or(0);
+    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
+    let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+    let to = walk.len();
+    let (status, out, _rest) = library_walk_segment(in walk[from..to], optimize, segment);
+    if status != IrStatus::Ok {
+        return walk_failure(status);
+    }
+    walk_answer(rest, optimize, in out.as_slice())
+}
+
+pub fn executable_object_walked(
+    in req: Slice[u8],
+    in walk: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    object_of(in req, true, PHASE_DEFINE, in walk)
+}
+
+// The walk file's header words: `rest` and the optimize flag.
+const WALK_FILE_WORDS: u64 = 2;
+// The answer's words before the walked program: the status, the walk
+// file's length and its header.
+const WALK_HEADER_WORDS: u64 = 4;
+
+// `OK` and the walk file of `walk`.
+fn walk_answer(rest: u64, optimize: bool, in walk: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
+        wrapping_add(walk.len(), wrapping_mul(WORD_BYTES, WALK_HEADER_WORDS))
+    );
+    push64(inout out, OK);
+    push64(inout out, wrapping_add(walk.len(), wrapping_mul(WORD_BYTES, WALK_FILE_WORDS)));
+    push64(inout out, rest);
+    push64(inout out, if optimize { 1 } else { 0 });
+    out.extend(in walk);
+    out
+}
+
+// The library IR pipeline's refusal.
+fn walk_failure(status: u64) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in NO_WALK_PROGRAM.as_bytes());
+    push_dec(inout message, status);
+    failure(in message.as_slice())
+}
+
+// `object_of`'s phases: everything, the library IR pipeline alone, or the
+// object from a walk file.
+const PHASE_ALL: u64 = 0;
+const PHASE_WALK: u64 = 1;
+const PHASE_DEFINE: u64 = 2;
+// No walk file (`PHASE_ALL`, `PHASE_WALK`).
+const NO_WALK: Str = "";
+const MALFORMED_WALK: Str = "malformed walk file";
 
 // The triples' operating system word that makes the runtime's Windows
 // flag.
@@ -947,7 +1082,91 @@ fn keep_declared(sink d: Declared, from: u64) -> Declared {
     copy_declared(in d_t)
 }
 
-fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+// `g`, with the heap after `from` freed as `keep_declared` frees it. `g`
+// comes in as an `in` value and the copy goes out: Stage 2 makes an
+// `inout` argument's cell at the call, past `from`.
+fn keep_instance_plans(in g: InstancePlans, from: u64) -> InstancePlans {
+    let top = stage2_heap_mark();
+    let high = copy_instance_plans(in g);
+    if from == NO_HEAP_MARK {
+        return high;
+    }
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_instance_plans(in high)
+}
+
+// `keep_instance_plans` for `Plans`.
+fn keep_plans(in g: Plans, from: u64) -> Plans {
+    let top = stage2_heap_mark();
+    let high = copy_plans(in g);
+    if from == NO_HEAP_MARK {
+        return high;
+    }
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_plans(in high)
+}
+
+fn copy_plans(in g: Plans) -> Plans {
+    Plans {
+        nested: dup_words(in g.nested),
+        words: dup_words(in g.words),
+        at: dup_words(in g.at),
+        graph: dup_words(in g.graph),
+        home_at: dup_words(in g.home_at),
+        homes: dup_words(in g.homes),
+        view_at: dup_words(in g.view_at),
+        views: dup_words(in g.views),
+        why: dup_words(in g.why),
+    }
+}
+
+// `keep_instance_plans` for `CallWords`.
+fn keep_call_words(in g: CallWords, from: u64) -> CallWords {
+    let top = stage2_heap_mark();
+    let high = CallWords { words: dup_words(in g.words), at: dup_words(in g.at) };
+    if from == NO_HEAP_MARK {
+        return high;
+    }
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    CallWords { words: dup_words(in high.words), at: dup_words(in high.at) }
+}
+
+fn copy_instance_plans(in g: InstancePlans) -> InstancePlans {
+    InstancePlans {
+        main: dup_words(in g.main),
+        main_why: dup_words(in g.main_why),
+        words: dup_words(in g.words),
+        at: dup_words(in g.at),
+        generic: dup_words(in g.generic),
+        why: dup_words(in g.why),
+    }
+}
+
+// One bulk copy.
+fn dup_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::with_capacity[u64](seq.len());
+    out.extend(in seq.as_slice());
+    out
+}
+
+fn object_of(
+    in req: Slice[u8],
+    executable: bool,
+    phase: u64,
+    in walk_in: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
     let flags = r.bytes(in req);
@@ -991,23 +1210,91 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
     // The declarations' own read of the program is dead now, and a
     // compiler-sized program's is more than a GiB (#2931).
     let d = keep_declared(sink d, declare_from);
+    if phase == PHASE_DEFINE {
+        if walk_in.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
+            module_free(m);
+            return failure(in MALFORMED_WALK.as_bytes());
+        }
+        let rest_in = walk_in.try_read_u64_le(0).unwrap_or(0);
+        let walk_start = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
+        let walk_end = walk_in.len();
+        return define_walked(
+            sink m,
+            in req,
+            inout r,
+            in triple.as_slice(),
+            in calls.as_slice(),
+            in exports,
+            in d,
+            in walk_in[walk_start..walk_end],
+            rest_in,
+            locations,
+            executable
+        );
+    }
+    if phase == PHASE_WALK {
+        module_free(m);
+        let (status, walk, rest) = library_walk_segment(
+            in calls.as_slice(),
+            d.optimize,
+            Walk::Optimize
+        );
+        if status != IrStatus::Ok {
+            return walk_failure(status);
+        }
+        return walk_answer(rest, d.optimize, in walk.as_slice());
+    }
     let (status, walk, rest) = library_walk_calls_input_rest(in calls.as_slice(), d.optimize);
     if status != IrStatus::Ok {
         module_free(m);
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        message.extend(in NO_WALK_PROGRAM.as_bytes());
-        push_dec(inout message, status);
-        return failure(in message.as_slice());
+        return walk_failure(status);
     }
+    define_walked(
+        sink m,
+        in req,
+        inout r,
+        in triple.as_slice(),
+        in calls.as_slice(),
+        in exports,
+        in d,
+        in walk.as_slice(),
+        rest,
+        locations,
+        executable
+    )
+}
+
+// `object_of` after the library IR pipeline: the body plans, the
+// definitions and the object, from the walked program `walk` (`rest`:
+// where the request's calls input has its foreign-call facts).
+fn define_walked(
+    sink m: Module,
+    in req: Slice[u8],
+    inout r: Reader,
+    in triple: Slice[u8],
+    in calls: Slice[u8],
+    in exports: Exports,
+    in d: Declared,
+    in walk: Slice[u8],
+    rest: u64,
+    locations: u64,
+    executable: bool
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
         calls.len()
     } else {
         rest
     };
-    let plans = plans_of(in walk.as_slice(), in calls[from..calls.len()], in d, executable);
+    // Each step reads the walk's program again and leaves that read
+    // behind: only its answer is kept (#2931).
+    let plans_from = stage2_heap_mark();
+    let all_plans = plans_of(in walk, in calls[from..calls.len()], in d, executable);
+    let plans = keep_plans(in all_plans, plans_from);
     let count = d.ids.len();
-    let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), count);
-    let runtime = runtime_words(in triple.as_slice());
+    let callees_from = stage2_heap_mark();
+    let all_callees = call_words_of(in walk, in plans.nested.as_slice(), count);
+    let callees = keep_call_words(in all_callees, callees_from);
+    let runtime = runtime_words(in triple);
     let mut pending: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     let mut pending_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // A library stops at its first refused definition. An executable
