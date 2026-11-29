@@ -3811,6 +3811,7 @@ const FFI_VSYS: &str = r#"sys library Probe (
     }
     fn probe_stat(fd: i32, nocapture inout st: Words) -> ForeignVal[i32] errno;
     fn probe_look(nocapture in st: Words) -> ForeignVal[u64];
+    fn probe_put(fd: i32, nocapture in buf: CSlice[u8]) -> ForeignVal[i64] errno;
 }
 "#;
 
@@ -3923,7 +3924,13 @@ fn looked() -> u64 eff [Ffi[Probe]] {
     let st = new_words();
     Probe::probe_look(in st)
 }
+fn put_once(fd: i32, in data: Slice[u8]) -> i64 eff [Ffi[Probe]] {
+    let end = data.len();
+    let (n, _e) = Probe::probe_put(fd, in data[1..end]);
+    n
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _pt = put_once(2, in \"xy\".as_bytes());
     let _sa = stat_of(5);
     let _lk = looked();
     let _va = varied(1, 2);
@@ -4246,9 +4253,10 @@ const MIN_FNPTRS_BODIES: u64 = 14;
 /// refusable call's `Result`) and `status`, `moved` and `opens` (`errno`
 /// imports' `(value, code)` pairs, one refusable) and `varied` and
 /// `controlled` (variadic calls) and `new_words`, `stat_of` and `looked`
-/// (a struct in its C layout lent `inout` and `in` to a pointer), at both
-/// optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 50;
+/// (a struct in its C layout lent `inout` and `in` to a pointer) and
+/// `put_once` (a sub-slice lent to C after the bounds check's branch, every
+/// argument read again before the call), at both optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 54;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
