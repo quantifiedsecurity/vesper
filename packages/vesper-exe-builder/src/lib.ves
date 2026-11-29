@@ -6,7 +6,7 @@
 // pinned wasmtime CLI runs it with nothing else
 // (`//:vesper-exe-builder.wasm`).
 //
-//     exe-builder <package> <triple> <object> <status>
+//     exe-builder <package> <triple> <object> <status> [phase]
 //
 // `vesper build` (src/main.rs) compiles the package's `main` into an object
 // (`native::object_with_options`, an optimized `compile_entry` with an
@@ -27,10 +27,20 @@
 //
 // The two steps are @vesper/exe-builder::object's, which the Rust-free
 // `vesper build` (packages/vesper-cli) runs too.
+//
+// A compiler-sized program's build does not fit in one run's 4 GiB
+// (#2931): the host then runs the builder once per phase, each run with a
+// fresh memory. Phase `request` parks the request; the phases after it
+// (`object_phase`: walk, inline-input, inline, inline-apply, hoist,
+// object) each read the files the ones before parked. A parking phase's
+// status is `object 7` (`OBJECT_PARKED`); with no phase, one run does
+// them all.
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, write_path};
 use self::object::{
-    OBJECT_BUILT, OBJECT_TRAPPED, STEP_IO, object_from_request, park_request, parked_text
+    OBJECT_BUILT, OBJECT_PARKED, OBJECT_TRAPPED, PHASE_FACTS, PHASE_HOIST, PHASE_INLINE,
+    PHASE_INLINE_APPLY, PHASE_INLINE_INPUT, PHASE_MAIN, PHASE_OBJECT, PHASE_WALK, STEP_IO,
+    object_from_request, object_phase, park_request, parked_text
 };
 
 // The positional arguments, after the program name.
@@ -39,6 +49,22 @@ const ARG_TRIPLE: u64 = 2;
 const ARG_OBJECT: u64 = 3;
 const ARG_STATUS: u64 = 4;
 const POSITIONAL_ARGS: u64 = 5;
+const ARG_PHASE: u64 = 5;
+
+// The phase argument's phases, besides `object_phase`'s: every step in
+// one run (no argument), the request alone, or an unknown name.
+const PHASE_ALL: u64 = 0;
+const PHASE_REQUEST: u64 = 8;
+const PHASE_UNKNOWN: u64 = 9;
+const PHASE_REQUEST_ARG: Str = "request";
+const PHASE_WALK_ARG: Str = "walk";
+const PHASE_INLINE_INPUT_ARG: Str = "inline-input";
+const PHASE_INLINE_ARG: Str = "inline";
+const PHASE_INLINE_APPLY_ARG: Str = "inline-apply";
+const PHASE_HOIST_ARG: Str = "hoist";
+const PHASE_FACTS_ARG: Str = "facts";
+const PHASE_MAIN_ARG: Str = "main";
+const PHASE_OBJECT_ARG: Str = "object";
 const TAG_OBJECT: Str = "object ";
 const NEWLINE: u8 = 10;
 
@@ -71,10 +97,11 @@ fn status_line(inout out: ChunkSeq[u8], reason: u64) {
     out.push(NEWLINE);
 }
 
-// After `park_request`: the object step, then the status file. The exit
-// status.
+// After `park_request`: the object step (or `phase`), then the status
+// file. The exit status.
 fn finish(
     reason: u64,
+    phase: u64,
     in object: Slice[u8],
     in status: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[Cranelift], Fail[IoError]] {
@@ -86,7 +113,11 @@ fn finish(
         let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
         status_line(inout pending, OBJECT_TRAPPED);
         write_path(in status, in pending.as_slice());
-        let built = object_from_request(in object);
+        let built = if phase == PHASE_ALL {
+            object_from_request(in object)
+        } else {
+            object_phase(in object, phase)
+        };
         if built.reason == STEP_IO {
             return EXIT_IO;
         }
@@ -112,14 +143,72 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     let triple = arg(ARG_TRIPLE);
     let object = arg(ARG_OBJECT);
     let status = arg(ARG_STATUS);
-    let reason = park_request(in root.as_slice(), in triple.as_slice(), in object.as_slice());
+    let phase = if arg_count() > POSITIONAL_ARGS {
+        let phase_arg = arg(ARG_PHASE);
+        phase_of(in phase_arg.as_slice())
+    } else {
+        PHASE_ALL
+    };
+    if phase == PHASE_UNKNOWN {
+        return EXIT_USAGE;
+    }
+    // A later phase reads the request an earlier run parked.
+    let reason = if phase == PHASE_ALL || phase == PHASE_REQUEST {
+        park_request(in root.as_slice(), in triple.as_slice(), in object.as_slice())
+    } else {
+        OBJECT_BUILT
+    };
     if reason == STEP_IO {
         return EXIT_IO;
     }
     handle Fail[IoError] in {
-        finish(reason, in object.as_slice(), in status.as_slice())
+        if reason == OBJECT_BUILT && phase == PHASE_REQUEST {
+            let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            status_line(inout report, OBJECT_PARKED);
+            write_path(in status.as_slice(), in report.as_slice());
+            EXIT_OK
+        } else {
+            finish(reason, phase, in object.as_slice(), in status.as_slice())
+        }
     } with {
         return v => v,
         raise(_e, _k) => EXIT_IO,
     }
+}
+
+// The phase an argument names.
+fn phase_of(in a: Slice[u8]) -> u64 {
+    if same_bytes(in a, in PHASE_REQUEST_ARG.as_bytes()) {
+        PHASE_REQUEST
+    } else if same_bytes(in a, in PHASE_WALK_ARG.as_bytes()) {
+        PHASE_WALK
+    } else if same_bytes(in a, in PHASE_INLINE_INPUT_ARG.as_bytes()) {
+        PHASE_INLINE_INPUT
+    } else if same_bytes(in a, in PHASE_INLINE_ARG.as_bytes()) {
+        PHASE_INLINE
+    } else if same_bytes(in a, in PHASE_INLINE_APPLY_ARG.as_bytes()) {
+        PHASE_INLINE_APPLY
+    } else if same_bytes(in a, in PHASE_HOIST_ARG.as_bytes()) {
+        PHASE_HOIST
+    } else if same_bytes(in a, in PHASE_FACTS_ARG.as_bytes()) {
+        PHASE_FACTS
+    } else if same_bytes(in a, in PHASE_MAIN_ARG.as_bytes()) {
+        PHASE_MAIN
+    } else if same_bytes(in a, in PHASE_OBJECT_ARG.as_bytes()) {
+        PHASE_OBJECT
+    } else {
+        PHASE_UNKNOWN
+    }
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
 }
