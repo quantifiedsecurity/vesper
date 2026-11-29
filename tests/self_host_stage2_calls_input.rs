@@ -1035,6 +1035,16 @@ const ELEMENT_VIEW_LIBRARIES: &[(&str, &str, bool)] = &[
         "pub fn bump(i: u64) -> u64 { let mut v = ChunkSeq::new[u64](); v.push(i); match v.try_get_mut(0) { Option::Some(x) => { x = wrapping_add(x, 1); }, Option::None => {} } v.len() }",
         true,
     ),
+    (
+        "checked_copy_read",
+        "pub fn at(i: u64) -> u64 { let mut v = ChunkSeq::new[u64](); v.push(i); v[?0] ?? 0 }",
+        false,
+    ),
+    (
+        "checked_write",
+        "pub fn bump(i: u64) -> bool { let mut v = ChunkSeq::new[u64](); v.push(i); v[?0] = 9u64 }",
+        true,
+    ),
 ];
 
 /// Stage 2 sets the element-views world flag exactly when Rust's checker
