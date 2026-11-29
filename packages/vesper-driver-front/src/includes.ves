@@ -2,8 +2,8 @@
 // `packages::expand_includes` of src/packages.rs in Vesper. Every
 // `include_str("path")` call of a module is replaced by a string literal
 // holding the package file at `path` (relative to the directory of the
-// package's `Loom.toml`), escaped as `serde_json::to_string` escapes it, and
-// a call over several lines keeps its line breaks after the literal, so the
+// package's `Loom.toml`), escaped as `parser::quote_string_literal` escapes it,
+// and a call over several lines keeps its line breaks after the literal, so the
 // lines after it keep their numbers.
 //
 // A call is the name (not after `.` or `::`), `(`, a string literal and
@@ -46,15 +46,15 @@ const NEWLINE: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
 const TAB: u8 = 9;
 const SPACE: u8 = 32;
-const BACKSPACE: u8 = 8;
-const FORM_FEED: u8 = 12;
 const OPEN_PAREN: u8 = 40;
 const CLOSE_PAREN: u8 = 41;
+const CLOSE_BRACE: u8 = 125;
 const DOT: u8 = 46;
 const COLON: u8 = 58;
 const NUL: u8 = 0;
 const UNDERSCORE: u8 = 95;
-// The first byte that is not a control character (JSON escapes those).
+// The first byte that is not a control character (the literal escapes
+// those).
 const FIRST_PRINTABLE: u8 = 32;
 const HEX_DIGITS: Str = "0123456789abcdef";
 const NIBBLE_BITS: u8 = 4;
@@ -287,8 +287,10 @@ fn call_error(in s: Slice[u8], start: u64, in why: Slice[u8]) -> IncludeText {
     IncludeText::IncludeRejected(message)
 }
 
-// `text` as a string literal, escaped as `serde_json::to_string` escapes it.
-fn push_json_string(inout out: ChunkSeq[u8], in text: Slice[u8]) {
+// `text` as a Vesper string literal (`parser::quote_string_literal`):
+// `"` and `\\` escaped, `\0`, `\n`, `\r`, `\t`, and any other control
+// character as `\u{..}` in lowercase hex without leading zeros.
+fn push_string_literal(inout out: ChunkSeq[u8], in text: Slice[u8]) {
     let hex = HEX_DIGITS.as_bytes();
     out.push(QUOTE);
     for i in 0..text.len() {
@@ -296,20 +298,22 @@ fn push_json_string(inout out: ChunkSeq[u8], in text: Slice[u8]) {
         if c == QUOTE || c == BACKSLASH {
             out.push(BACKSLASH);
             out.push(c);
+        } else if c == NUL {
+            out.extend(in "\\0".as_bytes());
         } else if c == NEWLINE {
             out.extend(in "\\n".as_bytes());
         } else if c == CARRIAGE_RETURN {
             out.extend(in "\\r".as_bytes());
         } else if c == TAB {
             out.extend(in "\\t".as_bytes());
-        } else if c == BACKSPACE {
-            out.extend(in "\\b".as_bytes());
-        } else if c == FORM_FEED {
-            out.extend(in "\\f".as_bytes());
         } else if c < FIRST_PRINTABLE {
-            out.extend(in "\\u00".as_bytes());
-            out.push(at(in hex, widen_u64(c >> NIBBLE_BITS)));
+            out.extend(in "\\u{".as_bytes());
+            let high = c >> NIBBLE_BITS;
+            if high != 0 {
+                out.push(at(in hex, widen_u64(high)));
+            }
             out.push(at(in hex, widen_u64(c & NIBBLE_MASK)));
+            out.push(CLOSE_BRACE);
         } else {
             out.push(c);
         }
@@ -383,7 +387,7 @@ pub fn expand_includes(
                 },
             };
             out.extend(in s[copied..start]);
-            push_json_string(inout out, in contents.as_slice());
+            push_string_literal(inout out, in contents.as_slice());
             for k in start..j {
                 if at(in s, k) == NEWLINE {
                     out.push(NEWLINE);
