@@ -804,10 +804,20 @@ fn equality_cannot_discard_linear_instances() {
 }
 
 #[test]
+fn type_prefixed_call_supplies_the_owner_arguments() {
+    assert_eq!(
+        run(
+            "fn main() -> u64 { let mut s = ChunkSeq[u64]::with_capacity(1); s.push(42); s[?0] ?? 0 }"
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn explicit_effect_row_argument() {
     assert_eq!(
         run(
-            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle Ask in { apply[Ask](|| eff [Ask] Ask::ask()) } with { return x => x, ask(k) => k(42), } }"
+            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle Ask in { apply[eff [Ask]](|| eff [Ask] Ask::ask()) } with { return x => x, ask(k) => k(42), } }"
         ),
         "42"
     );
@@ -816,7 +826,7 @@ fn explicit_effect_row_argument() {
 fn explicit_named_effect_row_argument() {
     assert_eq!(
         run(
-            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle outer: Ask in { handle inner: Ask in { apply[outer: Ask](|| eff [outer: Ask] outer.ask()) } with { return x => x, ask(k) => k(2), } } with { return x => x, ask(k) => k(42), } }"
+            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle outer: Ask in { handle inner: Ask in { apply[eff [outer: Ask]](|| eff [outer: Ask] outer.ask()) } with { return x => x, ask(k) => k(2), } } with { return x => x, ask(k) => k(42), } }"
         ),
         "42"
     );
@@ -824,7 +834,7 @@ fn explicit_named_effect_row_argument() {
 #[test]
 fn explicit_open_row_cannot_widen() {
     rejects(
-        "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn bad[r: eff]() -> i64 eff [r] { apply[r](|| eff [Ask] Ask::ask()) }",
+        "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn bad[r: eff]() -> i64 eff [r] { apply[eff r](|| eff [Ask] Ask::ask()) }",
         "E0406",
     );
 }
