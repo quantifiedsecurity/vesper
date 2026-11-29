@@ -15,9 +15,12 @@ use self::kinds::{
     k_whitespace, k_comment, k_block_comment, k_upper, k_lower, k_float, k_int, k_string, k_error,
     k_backtick, k_bom, k_shebang, k_eof, k_self_kw, k_state, k_linear, k_with, k_shl_eq, k_shr_eq,
     k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr,
-    k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating
+    k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte
 };
-use self::util::{inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl, integer_radix};
+use self::util::{
+    inc, add, byte, u8_at, u32_at, u64_at, w32, word_at, narrow, shl, integer_radix,
+    character_scalar
+};
 use self::words::{keyword, lower_word, upper_word};
 use self::diag::{diag_push, diag_push_limit, limit_message, limit_message_observed};
 
@@ -160,6 +163,45 @@ fn string(in b: Slice[u8], at: u64) -> (u8, u64) {
         } else {
             return (k_error(), i);
         }
+    }
+}
+
+const ASCII_APOSTROPHE: u8 = 39;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_BYTE_PREFIX: u8 = 98;
+
+// Scan through escaped apostrophes. A completed token is valid only if it
+// decodes to exactly one scalar of the requested kind.
+fn character(in source: Slice[u8], at: u64, byte_literal: bool) -> (u8, u64) {
+    let start = add(at, if byte_literal { 2 } else { 1 });
+    let mut current = start;
+    let limit = source.len();
+    loop {
+        if current >= limit {
+            return (k_error(), limit);
+        }
+        let next = byte(in source, current);
+        if next == ASCII_APOSTROPHE {
+            let kind = if character_scalar(in source, start, current, byte_literal).is_none() {
+                k_error()
+            } else if byte_literal {
+                k_byte()
+            } else {
+                k_character()
+            };
+            return (kind, inc(current));
+        }
+        if next == 10 || next == 13 {
+            return (k_error(), current);
+        }
+        if next == ASCII_BACKSLASH {
+            let following = byte(in source, inc(current));
+            if inc(current) >= limit || following == 10 || following == 13 {
+                return (k_error(), current);
+            }
+            current = inc(current);
+        }
+        current = inc(current);
     }
 }
 
@@ -910,11 +952,15 @@ fn lex_tokens(
                 end = inc(end);
             }
             (k_shebang(), end)
+        } else if byte_of(w, 0) == ASCII_APOSTROPHE {
+            character(in b, at, false)
         } else if class == 3 {
             let first = byte_of(w, 0);
             let next = byte_of(w, 1);
             let tail = byte_of(w, 2);
-            if first == 97 && next == 115 && tail == 124 {
+            if first == ASCII_BYTE_PREFIX && next == ASCII_APOSTROPHE {
+                character(in b, at, true)
+            } else if first == 97 && next == 115 && tail == 124 {
                 (k_cast_saturating(), add(at, 3))
             } else if first == 97 && next == 115 && (tail == 37 || tail == 63) {
                 (

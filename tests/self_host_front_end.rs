@@ -279,6 +279,10 @@ fn edge_cases_and_typed_errors() {
                 "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
                 Expect::Seed,
             ),
+            (r"fn f() { 'λ'; b'\xFF'; '\u{1F642}'; b'\'' }", Expect::Seed),
+            ("fn f() { 'ab'; }", Expect::LexError(9)),
+            ("fn f() { b'λ'; }", Expect::LexError(9)),
+            (r"fn f() { b'\u{65}'; }", Expect::LexError(9)),
             // Longest-match numbers: floats, exponents, radices and separators.
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),

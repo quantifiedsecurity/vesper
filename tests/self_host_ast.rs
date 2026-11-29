@@ -998,6 +998,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
+        r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",

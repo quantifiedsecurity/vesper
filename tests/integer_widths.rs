@@ -320,6 +320,22 @@ fn saturating_casts_clamp_and_handle_floats() {
 }
 
 #[test]
+fn scalar_literals_have_fixed_integer_types() {
+    agree(
+        r"const SEP: u8 = b':';
+          fn classify(x: u8) -> u32 {
+              match x { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' }
+          }
+          fn main() -> (u32, u32, u32, u8) {
+              (classify(b':'), classify(b'\xFF'), classify(b' '), b'\'')
+          }",
+        "(955, 128578, 0, 39)",
+    );
+    rejects("fn f() -> u8 { 'a' }", "E0200");
+    rejects("fn f() -> u32 { b'a' }", "E0200");
+}
+
+#[test]
 fn conversions_agree_between_every_pair_of_kinds() {
     for from in INTEGER_KINDS {
         let values = boundaries(from);

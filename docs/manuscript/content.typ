@@ -481,7 +481,7 @@ PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *
                  | '[' TypeArgs ']' '(' ArgList? ')'   (* LL(2) generic instantiation *)
                  | '[' IndexSel ']'                    (* LL(2) slice or tile projection *)
                  | '.' LowerIdent                      (* field access or method receiver *)
-                 | '?' ;                               (* Fail::raise, or None early return *)
+                 | '?' ;                               (* propagate failure or return early *)
 
 ArgList        ::= Arg ( ',' Arg )* ','? ;
 Arg            ::= GhostMod? PassMode? Expr ;
@@ -512,9 +512,14 @@ IntLit         ::= DecDigits | /0[xX][0-9a-fA-F_]+/
                  | /0[bB][01][01_]*/ | /0[oO][0-7][0-7_]*/ ;
 FloatLit       ::= DecDigits ( '.' DecDigits Exponent? | Exponent ) ;
 Exponent       ::= ( 'e' | 'E' ) ( '+' | '-' )? DecDigits ;
+Literal        ::= IntLit | FloatLit | StringLit | CharacterLit | ByteLit | 'true' | 'false' ;
+CharacterLit   ::= APOSTROPHE ( RawScalar | Escape ) APOSTROPHE ;
+ByteLit        ::= 'b' APOSTROPHE ( RawASCII | ByteEscape ) APOSTROPHE ;
 ```
 
 Within a numeric token, `_` is a separator and contributes no digit. Each decimal float component starts with a digit. For example, `1_000.5_00e-0_3` has the same value as `1000.500e-03`. Binary and octal integer literals require a digit immediately after the radix prefix. For example, `0b10_10` and `0o12` both denote ten. Array lengths can use these same integer spellings.
+
+A character literal such as `'λ'` or `'\u{1F642}'` denotes one Unicode scalar of type `u32`. A byte literal such as `b'/'` or `b'\xFF'` denotes one `u8`. Both forms can appear in patterns. Raw characters exclude the delimiter, backslash, and ASCII bytes below 0x20. A byte literal accepts one ASCII source character or a byte escape. Its `\xNN` denotes the byte itself. Unicode escapes are available in character and text literals. The lexer diagnoses malformed escapes, invalid scalars, and literals containing more than one value.
 
 Raw strings open with `r"` or an `r` followed by one or more `#` characters and a quote. They close at a quote followed by as many hashes as the opener. They copy their contents verbatim, including backslashes and line breaks. For example, `r#"C:\new"#` contains a backslash followed by `new`. The lexer recognizes raw strings before adjacent tagged literals.
 
@@ -595,9 +600,7 @@ The following additions and migrations are design proposals. They describe how t
 
 ==== Literals and operators
 
-Reserve `b"..."` and `b'c'` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A character literal `'c'` denotes one Unicode scalar of type `u32`. A byte literal `b'c'` denotes one `u8`, and a byte string denotes a read-only `Slice[u8]` over static storage. Byte literals accept ASCII source characters and byte escapes, so no UTF-8 encoding step changes their length. Invalid scalars, multiple characters in a character literal and out-of-range byte escapes receive lexical diagnostics.
-
-Byte literals use `\xNN` to insert the byte itself. Unicode escapes are for text and character literals.
+Reserve `b"..."` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A byte string denotes a read-only `Slice[u8]` over static storage. It accepts ASCII source characters and byte escapes, so UTF-8 encoding cannot change its length.
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 
