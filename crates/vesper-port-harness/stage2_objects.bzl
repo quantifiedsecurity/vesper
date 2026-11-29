@@ -1,7 +1,8 @@
 """Ports built by the Stage 2 port builder by default (Rust retirement R1, #2834).
 
-Each name is a port library (the `library` of a `vesper_port_object`, the
-second field of tests/self_host_codegen_export/ports.rs) whose object, interface
+Each name is a port library (the `library` of a `vesper_port_object`: the
+second field of tests/self_host_codegen_export/ports.rs, or `hybrid_<dir>` for
+a crates/vesper-hybrid/modules directory, #2902) whose object, interface
 and binding the Stage 2 port builder writes byte-identical with
 `vesper build --lib` for x86_64-unknown-linux-gnu. tools/bazel/vesper_port.bzl
 builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
