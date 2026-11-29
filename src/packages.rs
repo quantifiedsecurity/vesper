@@ -1614,6 +1614,7 @@ impl Loader<'_> {
         resolver.reexports();
         let mut diagnostics = vec![];
         resolver.overrides(&mut diagnostics);
+        resolver.module_aliases(&mut diagnostics);
         for (file, d) in diagnostics {
             self.diagnostics.push(PackageDiagnostic {
                 file: Some(file),
@@ -1800,6 +1801,14 @@ impl Loader<'_> {
                             n.span.clone(),
                         ) {
                             Ok(found) => found,
+                            Err(d)
+                                if d.code == UNKNOWN_IMPORT
+                                    && resolver
+                                        .imported_module(target_pkg, &target_path, u, n)
+                                        .is_some() =>
+                            {
+                                continue;
+                            }
                             Err(d) => {
                                 self.diagnostics.push(PackageDiagnostic {
                                     file: Some(file),
@@ -2018,6 +2027,7 @@ struct Resolver<'a> {
     tables: BTreeMap<ModuleKey, Table>,
     /// `pub use` names of each module: local name -> the original item.
     reexported: BTreeMap<ModuleKey, BTreeMap<String, (ItemKey, Kind)>>,
+    aliases: BTreeMap<ModuleKey, BTreeMap<String, ModuleKey>>,
     /// Items the root module re-exports, renamed to the root's local name
     /// so the export path sees them as root items (`pub use self::m::f;`).
     renamed: BTreeMap<ItemKey, String>,
@@ -2064,6 +2074,7 @@ impl<'a> Resolver<'a> {
             root,
             tables,
             reexported: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             renamed: BTreeMap::new(),
         }
     }
@@ -2126,6 +2137,87 @@ impl<'a> Resolver<'a> {
             ));
         }
         Ok((target_pkg, path, module_shown))
+    }
+    fn imported_module(
+        &self,
+        package: usize,
+        parent: &[String],
+        import: &UseDecl,
+        name: &UseName,
+    ) -> Option<ModuleKey> {
+        if import.public
+            || !name
+                .alias
+                .as_deref()
+                .is_some_and(|alias| alias.starts_with(|c: char| c.is_ascii_lowercase()))
+        {
+            return None;
+        }
+        let mut path = parent.to_vec();
+        path.push(name.name.clone());
+        let key = (package, path);
+        self.tables.contains_key(&key).then_some(key)
+    }
+
+    fn module_aliases(&mut self, diagnostics: &mut Vec<(usize, Diagnostic)>) {
+        for (package, source) in self.packages.iter().enumerate() {
+            for module in &source.modules {
+                let mut aliases = BTreeMap::new();
+                for import in &module.parsed.uses {
+                    if import.public || import.names.iter().all(|name| name.alias.is_none()) {
+                        continue;
+                    }
+                    let Ok((target, path, shown)) = self.use_module(package, &module.path, import)
+                    else {
+                        continue;
+                    };
+                    let same = target == package && path == module.path;
+                    for name in &import.names {
+                        let Some(key) = self.imported_module(target, &path, import, name) else {
+                            continue;
+                        };
+                        let lookup =
+                            self.lookup(target, &path, &name.name, same, &shown, name.span.clone());
+                        if !lookup.is_err_and(|d| d.code == UNKNOWN_IMPORT)
+                            || self
+                                .group(target, &path, &name.name, same, &shown, name.span.clone())
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        let local = name.local().to_owned();
+                        match aliases.entry(local) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(key);
+                            }
+                            std::collections::btree_map::Entry::Occupied(entry)
+                                if *entry.get() != key =>
+                            {
+                                diagnostics.push((
+                                    module.file,
+                                    Diagnostic::new(
+                                        AMBIGUOUS,
+                                        format!(
+                                            "module alias '{}' is imported from different modules",
+                                            entry.key()
+                                        ),
+                                        name.span.clone(),
+                                    ),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !aliases.is_empty() {
+                    self.aliases.insert((package, module.path.clone()), aliases);
+                }
+            }
+        }
+    }
+
+    fn module_alias(&self, package: usize, path: &[String], alias: &str) -> Option<&ModuleKey> {
+        self.aliases.get(&(package, path.to_vec()))?.get(alias)
     }
     /// A path root: `self` (the package root), `super` repeated `supers`
     /// times (ancestors of `current`) or a dependency `@scope/name`.
@@ -2429,7 +2521,16 @@ impl<'a> Resolver<'a> {
         } else {
             (None, 0, &segments[1..])
         };
-        let (pkg, base, shown) = self.root_of(p, current, package, supers, span.clone())?;
+        let (pkg, base, shown) =
+            if let Some((pkg, path)) = self.module_alias(p, current, segments[0]) {
+                let shown = std::iter::once(self.packages[*pkg].name.as_str())
+                    .chain(path.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                (*pkg, path.clone(), shown)
+            } else {
+                self.root_of(p, current, package, supers, span.clone())?
+            };
         if rest.is_empty() {
             return Err(Diagnostic::new(
                 UNKNOWN_IMPORT,
@@ -2706,7 +2807,14 @@ impl Renamer<'_> {
             *n = target;
             return;
         }
-        if is_qualified(n) {
+        let (package, module) = self
+            .definition(span)
+            .map_or((self.package, self.module), |(p, m)| (*p, m.as_slice()));
+        if is_qualified(n)
+            || n.split_once("::").is_some_and(|(head, _)| {
+                self.resolver.module_alias(package, module, head).is_some()
+            })
+        {
             self.qualified(n, span);
             return;
         }

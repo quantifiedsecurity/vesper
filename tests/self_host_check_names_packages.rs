@@ -1224,6 +1224,23 @@ fn every_assembler_diagnostic_matches_rust() {
         ),
     ];
     let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "module_aliases",
+            &[(
+                "lib.ves",
+                "use @demo::geo::shapes as geo;\nfn receive(p: geo::Point) -> u64 { geo::area(p) }\nfn range() -> u64 { receive(geo::Point { x: 1, y: 2 }) }\nfn tag(p: geo::Shape) -> u64 { match p { geo::Shape::Line(x) => x, _ => 0 } }\nfn invalid() -> u64 { geo::hidden_helper() }",
+            )],
+        ),
+        (
+            "duplicate_module_alias",
+            &[
+                (
+                    "lib.ves",
+                    "use @demo::geo::shapes as geo;\nuse self::other as geo;\n",
+                ),
+                ("other.ves", "pub fn f() -> u64 { 1 }"),
+            ],
+        ),
         // E0111: no module, no item (with and without the `.vsys` help),
         // not a dependency, an optional dependency, `super` above the root.
         (

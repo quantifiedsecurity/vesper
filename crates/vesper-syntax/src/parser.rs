@@ -946,7 +946,7 @@ impl<'a> Parser<'a> {
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
-            K::Lower => self.text(0) == "super" && self.nth(1) == K::ColonColon,
+            K::Lower => self.nth(1) == K::ColonColon,
             K::At => {
                 // The adjacent tokens of a package name, then `::`.
                 let mut end = self.tokens[self.index(0)].span.end;

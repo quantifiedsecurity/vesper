@@ -8,10 +8,10 @@
 
 use @vesper-std/intern::{symbol_from_id};
 use self::state::{
-    St, at32, at64, const_of, const_prefix, intern_buf, intern_str, join_path, kind_both, kind_has,
-    kind_sugar, kind_value, emit, err, find_module, hi, inc, lo, mod_path_into, mod_path_len,
-    mod_seg, n32, none, pair, push_decimal, push_sym, sym_byte, sym_len, sym_less, sym_path_split,
-    sym_slice, sym_starts, w
+    St, at32, at64, at8, const_of, const_prefix, intern_buf, intern_str, join_path, kind_both,
+    kind_has, kind_sugar, kind_value, emit, err, find_module, hi, inc, lo, mod_path_into,
+    mod_path_len, mod_seg, n32, none, pair, push_decimal, push_sym, sym_byte, sym_len, sym_less,
+    sym_path_split, sym_slice, sym_starts, w
 };
 
 pub fn no_key() -> u64 {
@@ -296,6 +296,91 @@ pub fn use_module(inout loader: St, cur_module: u32, use_row: u32, inout shown: 
         loader.err_msg.push_str(in msg);
     }
     module
+}
+
+fn module_alias_candidate(in loader: St, use_row: u64, name_row: u64) -> bool {
+    let alias = at32(in loader.import_alias, name_row);
+    if alias == none() || at8(in loader.use_public, use_row) != 0 {
+        return false;
+    }
+    let ascii_a: u8 = 97;
+    let ascii_z: u8 = 122;
+    let first = sym_byte(in loader, alias, 0);
+    ascii_a <= first && first <= ascii_z
+}
+
+pub fn imported_module(in loader: St, parent: u32, use_row: u64, name_row: u64) -> u32 {
+    if !module_alias_candidate(in loader, use_row, name_row) {
+        return none();
+    }
+    let mut path = ChunkSeq::new[u32]();
+    mod_path_into(in loader, parent, inout path);
+    path.push(at32(in loader.import_name, name_row));
+    let package = at32(in loader.mod_pkg, w(parent));
+    find_module(in loader, package, in path)
+}
+
+pub fn collect_module_aliases(inout loader: St) {
+    let mut shown = String::new();
+    for module_row in 0..loader.mod_pkg.len() {
+        let module = n32(module_row);
+        let use_first = w(at32(in loader.mod_use_first, module_row));
+        let use_count = w(at32(in loader.mod_use_len, module_row));
+        for i in 0..use_count {
+            let u = wrapping_add(use_first, i);
+            let name_first = w(at32(in loader.use_names_first, u));
+            let name_count = w(at32(in loader.use_names_len, u));
+            let mut parent = none();
+            for j in 0..name_count {
+                let row = wrapping_add(name_first, j);
+                if !module_alias_candidate(in loader, u, row) {
+                    continue;
+                }
+                if parent == none() {
+                    parent = use_module(inout loader, module, n32(u), inout shown);
+                    if parent == none() {
+                        loader.err_code = 0;
+                        break;
+                    }
+                }
+                let target = imported_module(in loader, parent, u, row);
+                if target == none() {
+                    continue;
+                }
+                let start = at32(in loader.import_start, row);
+                let end = at32(in loader.import_end, row);
+                let name = at32(in loader.import_name, row);
+                let same = parent == module;
+                let found_group = group(inout loader, parent, name, same, in shown, start, end);
+                if found_group != 0 {
+                    loader.err_code = 0;
+                    continue;
+                }
+                let (key, _) = lookup(inout loader, parent, name, same, in shown, start, end);
+                let missing = key == no_key() && loader.err_code == unknown_import();
+                loader.err_code = 0;
+                if !missing {
+                    continue;
+                }
+                let local = local_of(in loader, row);
+                let binding = pair(module, local);
+                match loader.module_aliases.get(binding) {
+                    Option::None => {
+                        loader.module_aliases.insert(binding, target);
+                    },
+                    Option::Some(old) => if old != target {
+                        err(inout loader, ambiguous(), start, end);
+                        let mut message = String::new();
+                        message.push_str(in "module alias '");
+                        push_sym(in loader, local, inout message);
+                        message.push_str(in "' is imported from different modules");
+                        loader.err_msg.push_str(in message);
+                        emit(inout loader, at32(in loader.mod_file, module_row));
+                    },
+                }
+            }
+        }
+    }
 }
 
 // `Resolver::lookup`: item `name` of `target_module`, declared there (and
@@ -741,16 +826,20 @@ pub fn qualified(inout loader: St, cur_module: u32, path: u32, start: u32, end: 
     }
     let mut base: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut shown = String::new();
-    let pkg = root_of(
-        inout loader,
-        cur_module,
-        package,
-        supers,
-        start,
-        end,
-        inout base,
-        inout shown
-    );
+    let pkg = match loader.module_aliases.get(pair(cur_module, head)) {
+        Option::Some(alias) => {
+            let target = at32(in loader.mod_pkg, w(alias));
+            mod_path_into(in loader, alias, inout base);
+            push_sym(in loader, at32(in loader.pkg_name, w(target)), inout shown);
+            for i in 0..base.len() {
+                shown.push_str(in "::");
+                push_sym(in loader, at32(in base, i), inout shown);
+            }
+            target
+        },
+        Option::None =>
+            root_of(inout loader, cur_module, package, supers, start, end, inout base, inout shown),
+    };
     if pkg == none() {
         return none();
     }
