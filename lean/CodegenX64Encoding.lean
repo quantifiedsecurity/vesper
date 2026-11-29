@@ -21,8 +21,8 @@ the encoding is a byte list and the specification is a prefix decoder.
   (`mod` in bits 7:6, `reg` in 5:3, `r/m` in 2:0), the SIB byte where
   `r/m = 100`, and the little-endian displacement and immediate fields. It
   accepts only the operand forms the emitter writes (register operands with
-  `mod = 11`; memory operands `[rsp + disp32]` with SIB `24`, and
-  `[rbp + disp32]`), and rejects the others rather than misreading them.
+  `mod = 11`; memory operands based on `rsp` with SIB `24`, or on `rbp`,
+  with a nonnegative `disp8` or a `disp32`), and rejects other forms.
   Displacements, immediates and branch offsets are the raw fields; the
   processor reads them sign-extended (except `imm64` and the `B8+r` forms).
 * `encode` is the encoder, byte by byte like `x86_64.rs`.
@@ -66,9 +66,9 @@ inductive Base | rsp | rbp
   deriving DecidableEq, Repr
 
 inductive Inst
-  /-- `MOV r64, [base + disp32]` (`REX.W 8B /r`). -/
+  /-- `MOV r64, [base + displacement]` (`REX.W 8B /r`). -/
   | load (r : Nat) (b : Base) (disp : Nat)
-  /-- `MOV [base + disp32], r64` (`REX.W 89 /r`). -/
+  /-- `MOV [base + displacement], r64` (`REX.W 89 /r`). -/
   | store (r : Nat) (b : Base) (disp : Nat)
   /-- `MOV r64, imm64` (`REX.W B8+r io`). -/
   | movabs (r imm : Nat)
@@ -175,17 +175,25 @@ def regModRM : List Nat → Option ((Nat × Nat) × List Nat)
   | m :: r => if modOf m = 3 then some ((regOf m, rmOf m), r) else none
   | [] => none
 
-/-- A memory ModRM operand: `[rsp + disp32]` (`mod = 10`, `r/m = 100`, SIB
-`24`: base `rsp`, no index) or `[rbp + disp32]` (`mod = 10`, `r/m = 101`).
-Returns `reg`, the base and the displacement. -/
+/-- The first byte with its sign bit set. The emitter uses `disp8` only
+for nonnegative stack offsets. -/
+def disp8Limit : Nat := 0x80
+
+def readMemDisp : Nat → List Nat → Option (Nat × List Nat)
+  | 1, d :: r => if d < disp8Limit then some (d, r) else none
+  | 2, r => rdLE 4 r
+  | _, _ => none
+
+/-- A memory ModRM operand with `r/m = 100` (SIB `24`: base `rsp`, no index)
+or `r/m = 101` (base `rbp`), and a `disp8` or `disp32` for that base. -/
 def memModRM : List Nat → Option ((Nat × Base × Nat) × List Nat)
   | m :: r =>
-    if modOf m = 2 ∧ rmOf m = 4 then
+    if rmOf m = 4 then
       match r with
-      | 0x24 :: r => (rdLE 4 r).map fun (d, r) => ((regOf m, .rsp, d), r)
+      | 0x24 :: r => (readMemDisp (modOf m) r).map fun (d, r) => ((regOf m, .rsp, d), r)
       | _ => none
-    else if modOf m = 2 ∧ rmOf m = 5 then
-      (rdLE 4 r).map fun (d, r) => ((regOf m, .rbp, d), r)
+    else if rmOf m = 5 then
+      (readMemDisp (modOf m) r).map fun (d, r) => ((regOf m, .rbp, d), r)
     else none
   | [] => none
 
@@ -221,7 +229,7 @@ def decodeW : List Nat → Option (Inst × List Nat)
     else
       match r with
       | m :: t =>
-        if o = 0x89 ∧ modOf m = 2 then
+        if o = 0x89 ∧ modOf m ≠ 3 then
           (memModRM (m :: t)).map fun ((g, b, d), r) => (.store g b d, r)
         else
           match aluOf o, regModRM (m :: t) with
@@ -300,9 +308,18 @@ def memOp (reg : Nat) : Base → Nat → List Nat
   | .rsp, d => [0x84 + reg * 8, 0x24] ++ le 4 d
   | .rbp, d => [0x85 + reg * 8] ++ le 4 d
 
+/-- A stack load or store uses `disp8` when sign extension preserves its
+offset. Stack probes still use the fixed-width `memOp`. -/
+def moveMemOp (reg : Nat) (base : Base) (d : Nat) : List Nat :=
+  if d < disp8Limit then
+    match base with
+    | .rsp => [0x44 + reg * 8, 0x24, d]
+    | .rbp => [0x45 + reg * 8, d]
+  else memOp reg base d
+
 def encode : Inst → List Nat
-  | .load r b d => [0x48, 0x8b] ++ memOp r b d
-  | .store r b d => [0x48, 0x89] ++ memOp r b d
+  | .load r b d => [0x48, 0x8b] ++ moveMemOp r b d
+  | .store r b d => [0x48, 0x89] ++ moveMemOp r b d
   | .movabs r n => [0x48, 0xb8 + r] ++ le 8 n
   | .alu op d s => [0x48, op.code, rr s d]
   | .imul d s => [0x48, 0x0f, 0xaf, rr d s]
@@ -390,11 +407,25 @@ theorem memModRM_memOp (g : Nat) (b : Base) (d : Nat) (rest : List Nat) (hg : g 
   · have e1 : modOf (0x84 + g * 8) = 2 := by simp only [modOf]; omega
     have e2 : rmOf (0x84 + g * 8) = 4 := by simp only [rmOf]; omega
     have e3 : regOf (0x84 + g * 8) = g := by simp only [regOf]; omega
-    simp [memOp, memModRM, e1, e2, e3, rdLE_le 4 d rest h4]
+    simp [memOp, memModRM, readMemDisp, e1, e2, e3, rdLE_le 4 d rest h4]
   · have e1 : modOf (0x85 + g * 8) = 2 := by simp only [modOf]; omega
     have e2 : rmOf (0x85 + g * 8) = 5 := by simp only [rmOf]; omega
     have e3 : regOf (0x85 + g * 8) = g := by simp only [regOf]; omega
-    simp [memOp, memModRM, e1, e2, e3, rdLE_le 4 d rest h4]
+    simp [memOp, memModRM, readMemDisp, e1, e2, e3, rdLE_le 4 d rest h4]
+
+theorem memModRM_moveMemOp (g : Nat) (b : Base) (d : Nat) (rest : List Nat) (hg : g < 8)
+    (hd : d < 2 ^ 32) : memModRM (moveMemOp g b d ++ rest) = some ((g, b, d), rest) := by
+  by_cases short : d < disp8Limit
+  · cases b
+    · have e1 : modOf (0x44 + g * 8) = 1 := by simp only [modOf]; omega
+      have e2 : rmOf (0x44 + g * 8) = 4 := by simp only [rmOf]; omega
+      have e3 : regOf (0x44 + g * 8) = g := by simp only [regOf]; omega
+      simp [moveMemOp, memModRM, readMemDisp, short, e1, e2, e3]
+    · have e1 : modOf (0x45 + g * 8) = 1 := by simp only [modOf]; omega
+      have e2 : rmOf (0x45 + g * 8) = 5 := by simp only [rmOf]; omega
+      have e3 : regOf (0x45 + g * 8) = g := by simp only [regOf]; omega
+      simp [moveMemOp, memModRM, readMemDisp, short, e1, e2, e3]
+  · simpa [moveMemOp, short] using memModRM_memOp g b d rest hg hd
 
 /-- The specification reads back every well-formed instruction, whatever
 bytes follow it. -/
@@ -403,17 +434,14 @@ theorem decode_encode (i : Inst) (h : i.Wf) (rest : List Nat) :
   cases i with
   | load r b d =>
     obtain ⟨h1, h2⟩ := h
-    simp [encode, decode, decodeW, memModRM_memOp r b d rest h1 h2]
+    simp [encode, decode, decodeW, memModRM_moveMemOp r b d rest h1 h2]
   | store r b d =>
     obtain ⟨h1, h2⟩ := h
-    have hm := memModRM_memOp r b d rest h1 h2
-    cases b
-    · have e1 : modOf (0x84 + r * 8) = 2 := by simp only [modOf]; omega
-      simp only [memOp, List.cons_append, List.nil_append] at hm
-      simp [encode, memOp, decode, decodeW, e1, hm]
-    · have e1 : modOf (0x85 + r * 8) = 2 := by simp only [modOf]; omega
-      simp only [memOp, List.cons_append, List.nil_append] at hm
-      simp [encode, memOp, decode, decodeW, e1, hm]
+    have hm := memModRM_moveMemOp r b d rest h1 h2
+    cases b <;> by_cases short : d < disp8Limit <;>
+      simp only [moveMemOp, short, ite_true, ite_false, memOp, List.cons_append,
+        List.nil_append] at hm <;>
+      simp [encode, moveMemOp, short, memOp, decode, decodeW, modOf, hm] <;> omega
   | movabs r n =>
     obtain ⟨h1, h2⟩ := h
     have e1 : (0xb8 + r) / 8 = 0xb8 / 8 := by omega
@@ -547,9 +575,10 @@ theorem encode_bytes (i : Inst) (h : i.Wf) : ∀ b ∈ encode i, b < 256 := by
   have hl : ∀ k n, ∀ b ∈ le k n, b < 256 := le_lt
   cases i <;> simp only [Inst.Wf] at h <;> (try cases ‹Base›) <;> (try cases ‹Alu›) <;>
     (try cases ‹G3›) <;> (try cases ‹G1›) <;> (try cases ‹Sse›) <;>
-    simp only [encode, memOp, rr, Alu.code, G3.digit, G1.digit, Sse.code, List.cons_append,
+    simp only [encode, moveMemOp, memOp, rr, Alu.code, G3.digit, G1.digit, Sse.code] <;>
+    (try split) <;> simp only [disp8Limit, List.cons_append,
       List.nil_append, List.forall_mem_cons, List.not_mem_nil,
-      false_implies, and_true, implies_true] <;>
+      false_implies, and_true, implies_true] at * <;>
     (repeat' apply And.intro) <;> (first | omega | exact hl _ _)
 
 theorem encode_ne_nil (i : Inst) : encode i ≠ [] := by
@@ -877,7 +906,9 @@ def samples : List M :=
   ([Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp) ++
   [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave,
    .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
-   .ldh 3, .sth 3, .ldh 300, .sth 300]
+   .ldh 3, .sth 3, .ldh 300, .sth 300,
+   .ld .r0 (.slot 0), .st (.out 15) .r1, .ld .r2 (.slot 16), .ld .r2 (.inn 13),
+   .st (.inn 14) .r0]
 
 /-- Windows samples: `(instruction, frame bytes, suffix)`. -/
 def windowsSamples : List (M × Nat) :=
@@ -899,6 +930,7 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.X64.rr_fields
 #print axioms Vesper.VerifiedCodegen.X64.regModRM_rr
 #print axioms Vesper.VerifiedCodegen.X64.memModRM_memOp
+#print axioms Vesper.VerifiedCodegen.X64.memModRM_moveMemOp
 #print axioms Vesper.VerifiedCodegen.X64.decode_encode
 #print axioms Vesper.VerifiedCodegen.X64.encode_bytes
 #print axioms Vesper.VerifiedCodegen.X64.encode_ne_nil

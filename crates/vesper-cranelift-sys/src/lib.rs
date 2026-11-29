@@ -599,25 +599,89 @@ fn value(v: u32) -> ir::Value {
 fn block(v: u32) -> ir::Block {
     ir::Block::from_u32(v)
 }
-/// The values of an argument list. [`INVALID`] (the answer of a failed
-/// call) is an error here rather than a Cranelift panic, so the call fails
-/// the same way in every build: debug or release, native or in the Wasm
-/// component, where a panic cannot be caught (#2210).
-fn values(ptr: *const u32, len: usize) -> Result<Vec<ir::Value>, String> {
-    // SAFETY: the `.vsys` CSlice contract.
-    unsafe { slice(ptr, len) }
-        .iter()
-        .map(|&v| {
-            if v == INVALID {
-                Err("invalid value number in an argument list".to_string())
-            } else {
-                Ok(value(v))
-            }
-        })
-        .collect()
+/// Most calls and branches pass at most this many operands.
+const INLINE_ARGUMENT_CAPACITY: usize = 8;
+
+enum Arguments<T> {
+    Inline {
+        storage: [T; INLINE_ARGUMENT_CAPACITY],
+        len: usize,
+    },
+    Heap(Vec<T>),
 }
-fn block_args(ptr: *const u32, len: usize) -> Result<Vec<BlockArg>, String> {
-    Ok(values(ptr, len)?.into_iter().map(BlockArg::Value).collect())
+
+impl<T> Arguments<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { storage, len } => &storage[..*len],
+            Self::Heap(values) => values,
+        }
+    }
+}
+
+/// Decode directly to the operands the instruction needs. Report [`INVALID`]
+/// as an error in all builds, including the Wasm component where a panic
+/// cannot be caught (#2210).
+fn arguments<T: Copy>(
+    ptr: *const u32,
+    len: usize,
+    convert: impl Fn(ir::Value) -> T,
+) -> Result<Arguments<T>, String> {
+    // SAFETY: the `.vsys` CSlice contract.
+    let ids = unsafe { slice(ptr, len) };
+    let items = ids.iter().map(|&v| {
+        if v == INVALID {
+            Err("invalid value number in an argument list".to_string())
+        } else {
+            Ok(convert(value(v)))
+        }
+    });
+    if ids.len() > INLINE_ARGUMENT_CAPACITY {
+        return items.collect::<Result<Vec<_>, _>>().map(Arguments::Heap);
+    }
+    let mut storage = [convert(value(0)); INLINE_ARGUMENT_CAPACITY];
+    for (slot, item) in storage.iter_mut().zip(items) {
+        *slot = item?;
+    }
+    Ok(Arguments::Inline {
+        storage,
+        len: ids.len(),
+    })
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    #[test]
+    fn short_and_long_operands_keep_their_order() {
+        let ids: [u32; INLINE_ARGUMENT_CAPACITY + 1] = std::array::from_fn(|i| (i + 1) as u32);
+        for len in [0, 1, INLINE_ARGUMENT_CAPACITY, ids.len()] {
+            let args = arguments(ids.as_ptr(), len, BlockArg::Value).unwrap();
+            let expected: Vec<_> = ids[..len]
+                .iter()
+                .map(|&id| BlockArg::Value(value(id)))
+                .collect();
+            assert_eq!(args.as_slice(), expected);
+            assert_eq!(
+                matches!(args, Arguments::Inline { .. }),
+                len <= INLINE_ARGUMENT_CAPACITY
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_operands_are_errors_in_both_storage_paths() {
+        let mut ids = [1; INLINE_ARGUMENT_CAPACITY + 1];
+        ids[INLINE_ARGUMENT_CAPACITY - 1] = INVALID;
+        for len in [INLINE_ARGUMENT_CAPACITY, ids.len()] {
+            let err = arguments(ids.as_ptr(), len, std::convert::identity).err();
+            assert_eq!(
+                err.as_deref(),
+                Some("invalid value number in an argument list")
+            );
+        }
+    }
 }
 fn copy_out(src: &[u8], offset: u64, out: *mut u8, len: usize) -> u64 {
     // SAFETY: the `.vsys` CSlice contract.
@@ -2521,8 +2585,11 @@ pub unsafe extern "C" fn vcl_call(
     let answer: u32 = {
         with_builder(b, INVALID, |b| {
             // Converted inside the panic boundary: an invalid number panics.
-            let args = values(args, args_len)?;
-            let i = b.fb().ins().call(ir::FuncRef::from_u32(fref), &args);
+            let args = arguments(args, args_len, std::convert::identity)?;
+            let i = b
+                .fb()
+                .ins()
+                .call(ir::FuncRef::from_u32(fref), args.as_slice());
             placed(b, i);
             Ok(b.fb().inst_results(i).len() as u32)
         })
@@ -2552,11 +2619,12 @@ pub unsafe extern "C" fn vcl_call_indirect(
     let answer: u32 = {
         with_builder(b, INVALID, |b| {
             // Converted inside the panic boundary: an invalid number panics.
-            let args = values(args, args_len)?;
-            let i = b
-                .fb()
-                .ins()
-                .call_indirect(ir::SigRef::from_u32(sigref), value(callee), &args);
+            let args = arguments(args, args_len, std::convert::identity)?;
+            let i = b.fb().ins().call_indirect(
+                ir::SigRef::from_u32(sigref),
+                value(callee),
+                args.as_slice(),
+            );
             placed(b, i);
             Ok(b.fb().inst_results(i).len() as u32)
         })
@@ -2584,8 +2652,11 @@ pub unsafe extern "C" fn vcl_return_call(
 ) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let args = values(args, args_len)?;
-        let i = b.fb().ins().return_call(ir::FuncRef::from_u32(fref), &args);
+        let args = arguments(args, args_len, std::convert::identity)?;
+        let i = b
+            .fb()
+            .ins()
+            .return_call(ir::FuncRef::from_u32(fref), args.as_slice());
         placed(b, i);
         Ok(())
     });
@@ -2606,8 +2677,8 @@ pub unsafe extern "C" fn vcl_return_call(
 pub unsafe extern "C" fn vcl_jump(b: *mut Builder, blk: u32, args: *const u32, args_len: usize) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let args = block_args(args, args_len)?;
-        let i = b.fb().ins().jump(block(blk), &args);
+        let args = arguments(args, args_len, BlockArg::Value)?;
+        let i = b.fb().ins().jump(block(blk), args.as_slice());
         placed(b, i);
         Ok(())
     });
@@ -2637,12 +2708,15 @@ pub unsafe extern "C" fn vcl_brif(
 ) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let t = block_args(then_args, then_len)?;
-        let e = block_args(else_args, else_len)?;
-        let i = b
-            .fb()
-            .ins()
-            .brif(value(c), block(then_blk), &t, block(else_blk), &e);
+        let then_args = arguments(then_args, then_len, BlockArg::Value)?;
+        let else_args = arguments(else_args, else_len, BlockArg::Value)?;
+        let i = b.fb().ins().brif(
+            value(c),
+            block(then_blk),
+            then_args.as_slice(),
+            block(else_blk),
+            else_args.as_slice(),
+        );
         placed(b, i);
         Ok(())
     });
@@ -2665,8 +2739,8 @@ pub unsafe extern "C" fn vcl_brif(
 pub unsafe extern "C" fn vcl_return(b: *mut Builder, vals: *const u32, len: usize) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let vals = values(vals, len)?;
-        let i = b.fb().ins().return_(&vals);
+        let vals = arguments(vals, len, std::convert::identity)?;
+        let i = b.fb().ins().return_(vals.as_slice());
         placed(b, i);
         Ok(())
     });

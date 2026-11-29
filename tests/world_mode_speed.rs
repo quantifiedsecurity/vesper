@@ -93,6 +93,13 @@ fn assert_same(world: &World, qs: &[Query], what: &str) -> usize {
     n
 }
 
+fn cold_world(world: &World) -> World {
+    World {
+        adts: (*world.adts).clone().into(),
+        ..world.clone()
+    }
+}
+
 #[test]
 fn corpus_modes_match_the_reference() {
     // Every n-th corpus world (`WORLD_MODE_STEP`, default 1 in release
@@ -106,22 +113,47 @@ fn corpus_modes_match_the_reference() {
     assert!(!corpus.is_empty());
     let (mut total, mut memo) = (0, 0);
     for case in &corpus {
-        let world = case.world.clone();
+        let world = cold_world(&case.world);
         let qs = queries(&world);
         total += assert_same(&world, &qs, &case.name);
-        // The same queries again, now from the memo, and backwards on a
-        // fresh clone so that different expansions are recorded first.
-        assert_same(&world, &qs, &case.name);
-        let fresh = case.world.clone();
-        assert_eq!(fresh.mode_cache_len(), 0, "a clone starts empty");
-        let backwards: Vec<_> = qs.iter().rev().cloned().collect();
-        assert_same(&fresh, &backwards, &case.name);
+        // A clone answers from the same memo. Use a fresh memo for the
+        // reverse pass so that different expansions are recorded first.
+        let cloned = world.clone();
+        assert_same(&cloned, &qs, &case.name);
         memo += world.mode_cache_len();
+        let backwards: Vec<_> = qs.iter().rev().cloned().collect();
+        assert_same(&cold_world(&world), &backwards, &case.name);
     }
     println!(
         "{} worlds, {total} queries, {memo} memoized expansions",
         corpus.len()
     );
+}
+
+#[test]
+fn cloned_world_shares_modes_until_a_declaration_changes() {
+    let module = vesper::parser::parse(
+        "copy struct Leaf { value: i64 } copy struct Container { leaf: Leaf }",
+    )
+    .module;
+    let (world, errors) = World::collect(&module);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut edited = world.clone();
+    let ty = Type::named("Container");
+    let bounds = BTreeMap::new();
+    assert_eq!(world.mode(&ty, &bounds), Mode::Copy);
+    let entries = world.mode_cache_len();
+    assert!(entries > 0);
+    assert_eq!(edited.mode_cache_len(), entries);
+    edited.adts.get_mut("Leaf").unwrap().mode = Mode::Linear;
+    assert_eq!(edited.mode_cache_len(), 0);
+    assert_eq!(edited.mode(&ty, &bounds), Mode::Linear);
+    assert_eq!(world.mode(&ty, &bounds), Mode::Copy);
+    assert_eq!(world.mode_cache_len(), entries);
+
+    // Invalidate the memo even once the edited snapshot has one owner.
+    edited.adts.get_mut("Leaf").unwrap().mode = Mode::Affine;
+    assert_eq!(edited.mode(&ty, &bounds), Mode::Affine);
 }
 
 /// A small deterministic generator (xorshift64*).
@@ -231,9 +263,12 @@ fn random_worlds_match_the_reference() {
     for seed in 0..400 {
         let (world, qs) = random_world(seed);
         total += assert_same(&world, &qs, &format!("seed {seed}"));
-        let fresh = world.clone();
         let backwards: Vec<_> = qs.iter().rev().cloned().collect();
-        assert_same(&fresh, &backwards, &format!("seed {seed}, backwards"));
+        assert_same(
+            &cold_world(&world),
+            &backwards,
+            &format!("seed {seed}, backwards"),
+        );
     }
     println!("400 random worlds, {total} queries");
 }
@@ -259,7 +294,7 @@ fn bench_world_mode() {
         let start = std::time::Instant::now();
         let mut memo_sum = 0u64;
         for (w, qs) in &all {
-            let w = w.clone();
+            let w = cold_world(w);
             for (t, b) in qs {
                 memo_sum += w.mode(t, b) as u64;
             }
