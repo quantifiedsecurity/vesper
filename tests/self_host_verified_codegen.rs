@@ -445,22 +445,13 @@ fn x86_64_linux_executables_match_rust() {
     );
 }
 
-#[test]
-fn x86_64_immediate_boundaries_match_rust() {
-    let parsed = vesper::parser::parse(
-        "fn main() -> (u64, u64, u64, u64, u64, u64) {
-            (0, 4294967295, 4294967296, 18446744071562067967,
-                18446744071562067968, 18446744073709551615)
-        }",
-    );
+fn immediate_boundaries_match_rust(source: &str, targets: &[verified::Target]) {
+    let parsed = vesper::parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = vesper::check::check(&parsed.module);
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     let build = entry("build_words");
-    for target in [
-        verified::Target::X86_64_LINUX,
-        verified::Target::X86_64_WINDOWS,
-    ] {
+    for &target in targets {
         let options = verified::Options {
             protocol: verified::ResultProtocol::Words,
             ..verified::Options::new(target)
@@ -470,6 +461,34 @@ fn x86_64_immediate_boundaries_match_rust() {
         assert_eq!(status, 0, "{target:?}");
         assert_eq!(bytes, artifact.bytes, "{target:?}");
     }
+}
+
+#[test]
+fn x86_64_immediate_boundaries_match_rust() {
+    immediate_boundaries_match_rust(
+        "fn main() -> (u64, u64, u64, u64, u64, u64) {
+            (0, 4294967295, 4294967296, 18446744071562067967,
+                18446744071562067968, 18446744073709551615)
+        }",
+        &[
+            verified::Target::X86_64_LINUX,
+            verified::Target::X86_64_WINDOWS,
+        ],
+    );
+}
+
+#[test]
+fn aarch64_and_rv64_immediate_boundaries_match_rust() {
+    immediate_boundaries_match_rust(
+        "fn main() -> (u64, u64, u64, u64, u64, u64, u64) {
+            (0, 2047, 2048, 65535, 0x1234000000000001, 0xfffffffffffff800, 0xfffffffffffff7ff)
+        }",
+        &[
+            verified::Target::AARCH64_LINUX,
+            verified::Target::AARCH64_MACOS,
+            verified::Target::RISCV64_LINUX,
+        ],
+    );
 }
 
 #[test]

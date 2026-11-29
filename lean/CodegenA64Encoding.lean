@@ -810,10 +810,15 @@ def Br.inst : Br → Int → Inst
   | .cbz r, off => .cbz r off
   | .cbnz r, off => .cbnz r off
 
-/-- `movz`/`movk` the 64-bit immediate (always four instructions). -/
+/-- Skip upper halfwords already cleared by `movz`. -/
+def immUpper (d hw part : Nat) : List Item :=
+  if part = 0 then [] else [.ins (.movk d hw part)]
+
+/-- `movz` followed by `movk` for the nonzero upper halfwords. -/
 def imm (d w : Nat) : List Item :=
-  [.ins (.movz d 0 (w % 2 ^ 16)), .ins (.movk d 1 (w / 2 ^ 16 % 2 ^ 16)),
-   .ins (.movk d 2 (w / 2 ^ 32 % 2 ^ 16)), .ins (.movk d 3 (w / 2 ^ 48 % 2 ^ 16))]
+  .ins (.movz d 0 (w % 2 ^ 16)) ::
+    (immUpper d 1 (w / 2 ^ 16 % 2 ^ 16) ++ immUpper d 2 (w / 2 ^ 32 % 2 ^ 16) ++
+      immUpper d 3 (w / 2 ^ 48 % 2 ^ 16))
 
 /-- The base register and scaled offset of a frame word. -/
 def frame : Loc → Nat × Nat
@@ -949,9 +954,22 @@ def mBounded : M → Prop
   | _ => True
 
 theorem imm_ok (d w : Nat) (hd : d < 32) : ∀ it ∈ imm d w, it.Ok := by
-  simp only [imm, List.mem_cons, List.not_mem_nil, or_false]
+  have upper (hw part : Nat) (hh : hw < 4) (hp : part < 2 ^ 16) :
+      ∀ it ∈ immUpper d hw part, it.Ok := by
+    intro it hit
+    unfold immUpper at hit
+    split at hit
+    · simp at hit
+    · simp at hit
+      subst hit
+      exact ⟨hd, hh, hp⟩
   intro it hit
-  rcases hit with rfl | rfl | rfl | rfl <;> simp only [Item.Ok, Inst.Wf] <;> omega
+  simp only [imm, List.mem_cons, List.mem_append] at hit
+  rcases hit with rfl | (hit | hit) | hit
+  · simp only [Item.Ok, Inst.Wf]; omega
+  · exact upper 1 _ (by decide) (by omega) it hit
+  · exact upper 2 _ (by decide) (by omega) it hit
+  · exact upper 3 _ (by decide) (by omega) it hit
 
 theorem ldst_ok (load : Bool) (r : Nat) (l : Loc) (hr : r < 32)
     (hl : match l with | .slot n | .out n => n < 4096 | .inn n => n + 2 < 4096 | .heap _ => True) :
@@ -1003,7 +1021,9 @@ theorem emit_length (m : M) : (emit m).length ≤ 8 := by
   cases m with
   | ld _ l | st l _ => simp [emit, ldst]
   | enter words => simp only [emit, subSp]; split <;> split <;> simp
-  | imm _ _ => simp [emit, imm]
+  | imm _ _ =>
+    simp only [emit, imm, List.length_cons, List.length_append, immUpper]
+    split <;> split <;> split <;> simp
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> decide
   | wrap op | fop op => cases op <;> decide
@@ -1038,7 +1058,8 @@ def samples : List M :=
   ([Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp) ++
   [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .enter 1000, .enter 512, .leave,
    .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
-   .ldh 3, .sth 3, .ldh 300, .sth 300]
+   .ldh 3, .sth 3, .ldh 300, .sth 300,
+   .imm .r0 0, .imm .r1 0xffff, .imm .r2 0x1234000000000001]
 
 def listing : String :=
   String.join (samples.map fun m =>

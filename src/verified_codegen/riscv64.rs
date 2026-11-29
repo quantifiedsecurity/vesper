@@ -233,6 +233,8 @@ fn imm(a: &mut Asm, rd: u32, w: u64) {
 const IMM_CHUNKS: u32 = 5;
 const IMM_CHUNK_BITS: u32 = 11;
 const IMM_CHUNK_MASK: u64 = 0x7ff;
+const ADDI_IMM_MIN: i64 = -(1 << IMM_CHUNK_BITS);
+const ADDI_IMM_MAX: i64 = (1 << IMM_CHUNK_BITS) - 1;
 
 /// `jal rd, label`.
 fn jal(a: &mut Asm, rd: u32, l: Label) {
@@ -303,7 +305,14 @@ pub fn emit(a: &mut Asm, m: &M) -> Result<(), VerifiedError> {
     match *m {
         M::Ld(r, l) => ldst(a, true, reg(r), l),
         M::St(l, r) => ldst(a, false, reg(r), l),
-        M::Imm(r, w) => imm(a, reg(r), w),
+        M::Imm(r, w) => {
+            let signed = w as i64;
+            if (ADDI_IMM_MIN..=ADDI_IMM_MAX).contains(&signed) {
+                addi(a, reg(r), ZERO, signed as i32);
+            } else {
+                imm(a, reg(r), w);
+            }
+        }
         // add a0, a0, a1; carry iff the sum is below an operand
         M::AddChk(Sign::U) => {
             add(a, A0, A0, A1);
@@ -541,7 +550,14 @@ pub fn exits(a: &mut Asm) {
 /// ([`super::asm::encoding_samples`]), in the format
 /// `lean/CodegenRv64Encoding.lean` prints.
 pub fn encoding_listing() -> String {
-    super::asm::encoding_listing(&super::asm::encoding_samples(), emit)
+    let mut samples = super::asm::encoding_samples();
+    samples.extend([
+        M::Imm(Reg::R0, ADDI_IMM_MIN as u64),
+        M::Imm(Reg::R1, ADDI_IMM_MAX as u64),
+        M::Imm(Reg::R2, (ADDI_IMM_MAX + 1) as u64),
+        M::Imm(Reg::R0, (ADDI_IMM_MIN - 1) as u64),
+    ]);
+    super::asm::encoding_listing(&samples, emit)
 }
 
 #[cfg(test)]

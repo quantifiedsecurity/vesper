@@ -1202,10 +1202,21 @@ theorem sim_imm (r : Reg) (w : Int) (hw : Word w) :
     RSim fr base lab (flag (.imm r w) k) (code lab (emit (.imm r w))) s (Mach.step (.imm r w) m) := by
   have hn : (((w % 2 ^ 64).toNat : Nat) : Int) = w := by unfold Word W at hw; omega
   simp only [Mach.step, RSim]
-  rw [show emit (.imm r w) = imm (regX r) (w % 2 ^ 64).toNat ++ [] from (List.append_nil _).symm]
+  have hw' : w % 18446744073709551616 = w := by unfold Word W at hw; omega
+  have hs0 : signedImm (w % 2 ^ 64).toNat % 18446744073709551616 = w := by
+    unfold signedImm
+    rw [hn]
+    split <;> omega
+  have hs : signedImm w.toNat % 18446744073709551616 = w := by
+    simpa only [Int.reducePow, hw'] using hs0
+  by_cases hf : Imm12 (signedImm (w % 2 ^ 64).toNat)
+  · simp only [emit, literal, hf, ite_true]
+    cases r <;> rv_unfold <;>
+      (rv 0 [hp, regX, a0, a1, a2];
+       rv_fin hc [hp, hs, hw', Int.zero_add, next_x, wx_x, regX, a0, a1, a2])
+  simp only [emit, literal, hf, ite_false]
   refine imm_lands (regX r) _ (by cases r <;> decide) (by omega) hp ?_
   rw [hn]
-  have hw' : w % 18446744073709551616 = w := by unfold Word W at hw; omega
   cases r <;>
   · refine lands_done ⟨by simp only [setPc_pc, code, imm, placeL, List.length_cons, List.length_nil, List.append_nil]; rfl, ?_⟩
     rv_corr hc [hp, hw', regX, a0, a1, a2]

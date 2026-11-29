@@ -502,6 +502,14 @@ def imm (rd w : Nat) : List Item :=
    .ins (.slli rd rd 11), .ins (.i .ori rd rd (w / 2 ^ 11 % 2048)),
    .ins (.slli rd rd 11), .ins (.i .ori rd rd (w % 2048))]
 
+/-- The signed interpretation of a 64-bit register word. -/
+def signedImm (w : Nat) : Int := if w < 2 ^ 63 then w else (w : Int) - 2 ^ 64
+
+instance (w : Int) : Decidable (Imm12 w) := by unfold Imm12; infer_instance
+
+def literal (rd w : Nat) : List Item :=
+  if Imm12 (signedImm w) then [addi rd zero (signedImm w)] else imm rd w
+
 /-- The base register and byte offset of a frame word. -/
 def frame : Loc → Nat × Nat
   | .slot n | .out n => (sp, n * 8)
@@ -547,7 +555,7 @@ def fopOf : FloatOp → FOp
 def emit : M → List Item
   | .ld r l => ldst true (regX r) l
   | .st l r => ldst false (regX r) l
-  | .imm r w => imm (regX r) (w % 2 ^ 64).toNat
+  | .imm r w => literal (regX r) (w % 2 ^ 64).toNat
   | .addchk .u => [.ins (.r .add a0 a0 a1)] ++ branchTo .bgeu a0 a1 ovf
   | .addchk .s => [addi t0 a0 0, .ins (.r .add a0 a0 a1), .ins (.r .slt t1 a1 zero),
       .ins (.r .slt t0 a0 t0)] ++ branchTo .beq t1 t0 ovf
@@ -729,7 +737,14 @@ theorem emit_ok (m : M) (hm : mBounded m) : ∀ it ∈ emit m, it.Ok := by
   | ld r l => exact ldst_ok true (regX r) l (by cases r <;> decide) hm
   | st l r => exact ldst_ok false (regX r) l (by cases r <;> decide) hm
   | imm r w =>
-    exact imm_ok (regX r) _ (by cases r <;> decide) (show (w % 2 ^ 64).toNat < 2 ^ 64 by omega)
+    have hr : regX r < 32 := by cases r <;> decide
+    simp only [emit, literal]
+    split
+    · intro it hit
+      simp only [List.mem_singleton] at hit
+      subst hit
+      exact ⟨hr, by decide, by assumption⟩
+    · exact imm_ok (regX r) _ hr (by omega)
   | enter words =>
     intro it hit
     simp only [emit, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hit
@@ -754,7 +769,7 @@ theorem emit_length (m : M) : (emit m).length ≤ 24 := by
   cases m with
   | ld _ l | st l _ => simp only [emit, ldst]; split <;> simp [imm]
   | enter words => simp only [emit, subSp]; split <;> simp [imm]
-  | imm _ _ => simp [emit, imm]
+  | imm _ _ => simp only [emit, literal]; split <;> simp [imm]
   | addchk sg | subchk sg | mulchk sg | div sg | rem sg | negchk sg =>
     cases sg <;> decide
   | wrap op | fop op => cases op <;> decide
@@ -791,7 +806,8 @@ def samples : List M :=
   [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave, .trap .overflow, .trap .divZero,
    .trap .unreachable, .trap .region] ++
   -- Milestone 8: heap words.
-  [.ldh 3, .sth 3, .ldh 300, .sth 300]
+  [.ldh 3, .sth 3, .ldh 300, .sth 300,
+   .imm .r0 0xfffffffffffff800, .imm .r1 2047, .imm .r2 2048, .imm .r0 0xfffffffffffff7ff]
 
 def listing : String :=
   String.join (samples.map fun m =>

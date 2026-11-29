@@ -87,12 +87,17 @@ const STR_X: u32 = 0xf900_0000;
 const MOVZ: u32 = 0xd280_0000;
 /// `movk xd, #imm16, lsl #(16 * hw)`.
 const MOVK: u32 = 0xf280_0000;
-/// `movz`/`movk` the 64-bit immediate (always four instructions).
+const IMM_HALFWORDS: u32 = 4;
+const IMM_HALFWORD_BITS: u32 = 16;
+
+/// Initialize the register with `movz`, then write only nonzero upper halfwords.
 fn imm(a: &mut Asm, rd: u32, w: u64) {
-    for hw in 0..4u32 {
-        let part = ((w >> (16 * hw)) & 0xffff) as u32;
-        let op = if hw == 0 { MOVZ } else { MOVK };
-        a.u32(op | hw << HW_SHIFT | part << IMM16_SHIFT | rd);
+    a.u32(MOVZ | u32::from(w as u16) << IMM16_SHIFT | rd);
+    for hw in 1..IMM_HALFWORDS {
+        let part = (w >> (IMM_HALFWORD_BITS * hw)) as u16;
+        if part != 0 {
+            a.u32(MOVK | hw << HW_SHIFT | u32::from(part) << IMM16_SHIFT | rd);
+        }
     }
 }
 /// `b.cond label`.
@@ -370,6 +375,11 @@ pub fn encoding_listing() -> String {
         .position(|m| *m == M::Enter(300))
         .expect("the samples hold enter 300");
     samples.splice(at + 1..at + 1, [M::Enter(1000), M::Enter(512)]);
+    samples.extend([
+        M::Imm(Reg::R0, 0),
+        M::Imm(Reg::R1, 0xffff),
+        M::Imm(Reg::R2, 0x1234_0000_0000_0001),
+    ]);
     super::asm::encoding_listing(&samples, emit)
 }
 
