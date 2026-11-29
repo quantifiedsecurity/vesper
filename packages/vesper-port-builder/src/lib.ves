@@ -26,25 +26,16 @@
 //
 // The exit status is 0 unless an argument is missing or a file could not
 // be read or written.
+//
+// The steps are @vesper/port-builder::steps', which the Rust-free
+// `vesper build --lib` (packages/vesper-cli) runs too.
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/export-build::{DECLINE_NONE, export_files_dir};
-use @vesper/export-build::native_request::{native_request};
-use @vesper/native-lib::{library_object_bytes};
+use @vesper/export-build::{DECLINE_NONE};
 use @vesper-std/env::{arg_bytes, arg_count};
-use @vesper-std/fs::{IoError, read_path, write_path};
-
-// The object was written.
-pub const OBJECT_BUILT: u64 = 0;
-// Stage 2's front end made no calls input for the library; the object
-// path holds why (empty when the parked interface did not read back).
-pub const OBJECT_NO_CALLS: u64 = 1;
-// @vesper/native-lib answered with an error, which the object path holds.
-pub const OBJECT_FAILED: u64 = 2;
-// The export outputs were declined, so the object was not attempted.
-pub const OBJECT_SKIPPED: u64 = 3;
-// @vesper/native-lib trapped (Stage 2's memory ran out): the builder's run
-// fails with this status written.
-pub const OBJECT_TRAPPED: u64 = 4;
+use @vesper-std/fs::{IoError, write_path};
+use self::steps::{
+    EXPORT_IO, OBJECT_BUILT, OBJECT_SKIPPED, OBJECT_TRAPPED, export_step, object_step, request_step
+};
 
 // The positional arguments, after the program name.
 const ARG_PACKAGE: u64 = 1;
@@ -61,9 +52,6 @@ const TAG_EXPORT: Str = "export ";
 const TAG_OBJECT: Str = "object ";
 const NEWLINE: u8 = 10;
 
-// `export_step`'s and `request_step`'s answer when a file could not be
-// read or written (beyond every `DECLINE_*` and `OBJECT_*`).
-const EXPORT_IO: u64 = 255;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
 
@@ -71,9 +59,6 @@ const NO_HEAP_MARK: u64 = 0;
 const EXIT_OK: u64 = 0;
 const EXIT_USAGE: u64 = 2;
 const EXIT_IO: u64 = 1;
-
-// The bytes of a request or status word.
-const WORD_BYTES: u64 = 8;
 
 // Decimal digits, from ASCII `0`.
 const DECIMAL_BASE: u64 = 10;
@@ -110,57 +95,6 @@ fn status_line(inout out: ChunkSeq[u8], tag: Str, reason: u64) {
     out.extend(in tag.as_bytes());
     push_dec(inout out, reason);
     out.push(NEWLINE);
-}
-
-fn put_word(inout out: ChunkSeq[u8], v: u64) {
-    let at = out.len();
-    out.resize(wrapping_add(at, WORD_BYTES), 0);
-    let ok = out.try_write_u64_le(at, v);
-}
-
-fn put_bytes(inout out: ChunkSeq[u8], in b: Slice[u8]) {
-    put_word(inout out, b.len());
-    out.extend(in b);
-}
-
-// Parks the request for the library at `root` (whose interface is parked
-// at `object`) at `object`, as @vesper/export-build's `native_request`
-// makes it or read from the `--request` file. `OBJECT_BUILT` when it was
-// parked, else why not, or `EXPORT_IO` when a file could not be read or
-// written.
-fn request_step(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in object: Slice[u8],
-    has_request: bool,
-    in request: Slice[u8]
-) -> u64 eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        let (reason, req) = if has_request {
-            (OBJECT_BUILT, read_path(in request))
-        } else {
-            let parked = read_path(in object);
-            let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
-            let start = WORD_BYTES;
-            let end = wrapping_add(start, n);
-            if end < start || end > parked.len() {
-                (OBJECT_NO_CALLS, ChunkSeq::new[u8]())
-            } else {
-                let (made, req) = native_request(
-                    in root,
-                    in triple,
-                    in parked[start..end],
-                    in parked[end..parked.len()]
-                );
-                (if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }, req)
-            }
-        };
-        write_path(in object, in req.as_slice());
-        reason
-    } with {
-        return v => v,
-        raise(_e, _k) => EXPORT_IO,
-    }
 }
 
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
@@ -215,7 +149,9 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
         has_types,
         in types.as_slice(),
         in object.as_slice(),
+        true,
         in interface.as_slice(),
+        true,
         in binding.as_slice()
     );
     if scratch != NO_HEAP_MARK {
@@ -244,63 +180,37 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     }
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     status_line(inout report, TAG_EXPORT, export_reason);
-    handle Fail[IoError] in {
-        let mut reported = object_reason;
-        if object_reason == OBJECT_BUILT {
-            // Stage 2's 4 GiB memory can run out in native-lib, which traps
-            // the builder: the status names that until the object is
-            // written, and the harness reads it after a failed run.
-            let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            pending.extend(in report.as_slice());
-            status_line(inout pending, TAG_OBJECT, OBJECT_TRAPPED);
+    let mut reported = object_reason;
+    if object_reason == OBJECT_BUILT {
+        // Stage 2's 4 GiB memory can run out in native-lib, which traps the
+        // builder: the status names that until the object is written, and
+        // the harness reads it after a failed run.
+        let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        pending.extend(in report.as_slice());
+        status_line(inout pending, TAG_OBJECT, OBJECT_TRAPPED);
+        let written = handle Fail[IoError] in {
             write_path(in status.as_slice(), in pending.as_slice());
-            let req = read_path(in object.as_slice());
-            // A refused object's path holds native-lib's error instead.
-            let (built, bytes) = library_object_bytes(in req.as_slice());
-            write_path(in object.as_slice(), in bytes.as_slice());
-            reported = if built { OBJECT_BUILT } else { OBJECT_FAILED };
+            EXIT_OK
+        } with {
+            return v => v,
+            raise(_e, _k) => EXIT_IO,
+        };
+        if written != EXIT_OK {
+            return EXIT_IO;
         }
-        // An `OBJECT_NO_CALLS` object's path holds why no calls input was
-        // made (`request_step` wrote it over what was parked).
-        status_line(inout report, TAG_OBJECT, reported);
+        reported = object_step(in object.as_slice());
+        if reported == EXPORT_IO {
+            return EXIT_IO;
+        }
+    }
+    // An `OBJECT_NO_CALLS` object's path holds why no calls input was made
+    // (`request_step` wrote it over what was parked).
+    status_line(inout report, TAG_OBJECT, reported);
+    handle Fail[IoError] in {
         write_path(in status.as_slice(), in report.as_slice());
         EXIT_OK
     } with {
         return v => v,
         raise(_e, _k) => EXIT_IO,
-    }
-}
-
-// The export outputs of the library at `root`: writes the interface and
-// the binding, and parks @vesper/native-lib's view of the interface at
-// `object`. @vesper/export-build's `DECLINE_*`, or `EXPORT_IO` when a file
-// could not be written.
-fn export_step(
-    in root: Slice[u8],
-    in library: Slice[u8],
-    in triple: Slice[u8],
-    has_types: bool,
-    in types: Slice[u8],
-    in object: Slice[u8],
-    in interface: Slice[u8],
-    in binding: Slice[u8]
-) -> u64 eff [Ffi[StdFs]] {
-    let files = export_files_dir(in root, in library, in triple, has_types, in types);
-    if files.declined != DECLINE_NONE {
-        return widen_u64(files.declined);
-    }
-    handle Fail[IoError] in {
-        write_path(in interface, in files.interface.as_slice());
-        write_path(in binding, in files.binding.as_slice());
-        // The parked interface: its length, its bytes, then the instance
-        // wrappers' source.
-        let mut parked: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_bytes(inout parked, in files.native.as_slice());
-        parked.extend(in files.wrappers.as_slice());
-        write_path(in object, in parked.as_slice());
-        widen_u64(DECLINE_NONE)
-    } with {
-        return v => v,
-        raise(_e, _k) => EXPORT_IO,
     }
 }

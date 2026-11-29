@@ -9,14 +9,28 @@
 // object at `<path>` with the extension `vesper.o`, removed once the link
 // succeeds.
 //
-// Everything else `build` takes says it is not here yet: `--lib`, a single
+// `build --lib` is @vesper/port-builder's three steps (`build_lib`
+// below): the interface and binding from @vesper/export-build, then the
+// object from @vesper/native-lib's library mode, as `vesper build --lib`
+// writes them, with its summary line.
+//
+// Everything else `build` takes says it is not here yet: a single
 // source file, `--target bpf` and `wasm32-wasip2`, Windows targets,
 // `--no-opt` and the split optimizer flags, `--target-features`, the
 // verifier flags, `--tee`, `--codegen` and `--link-search`.
 use @vesper/driver::{
-    Args, Options, cmd_build, eq, exclusive, has, item_count, lib_mode, parse, parsed_help,
-    parsed_ok, slot_entry, slot_input, slot_linker, slot_output, slot_target, slot_target_features,
-    value_end, value_start, with_extension
+    Args, Options, cmd_build, eq, exclusive, has, item_count, lib_default_name, lib_has_instances,
+    lib_job_checks, lib_mode, parse, parsed_help, parsed_ok, slot_entry, slot_input, slot_interface,
+    slot_lib_name, slot_linker, slot_output, slot_rust_binding, slot_rust_types, slot_target,
+    slot_target_features, value_end, value_start, with_extension
+};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/codegen-export::iface::{
+    ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
+};
+use @vesper/export-build::{DECLINE_NONE};
+use @vesper/port-builder::steps::{
+    EXPORT_IO, export_step, object_step, parked_interface, request_step
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::is_windows;
@@ -25,7 +39,7 @@ use @vesper/exe-builder::object::{
 };
 use @vesper-std/env::os_name;
 use @vesper-std/fs::{
-    IoError, arch_name, error_text, is_file_path, remove_file, write_stderr, write_stdout
+    IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_stderr, write_stdout
 };
 use @vesper-std/process::{ProcCommand, arg_bytes, command_path, release, spawn, success, wait};
 
@@ -71,13 +85,38 @@ const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
 const LINKER_NOT_INVOKED: Str = "could not invoke native linker '";
 const LINKER_NOT_INVOKED_END: Str = "': ";
 const LINKER_FAILED: Str = "native linker failed";
+const INPUT_SEP: Str = ": ";
 const BUILT: Str = "built ";
 
 // What did not come from the Rust CLI: why a build stopped here.
 const WHAT_NOT_YET: Str = "build";
 const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
 // What `build` does not take yet, after `vesper: build `.
-const NOT_YET_LIB: Str = "--lib";
+const NOT_YET_INSTANCE: Str = "--lib with --instance";
+const NOT_YET_LIB_FILE: Str = "--lib of a single source file";
+const NOT_YET_LIB_NO_OPT: Str = "--lib with --no-opt";
+// Why Stage 2's library steps stopped, after `vesper: build --lib: `.
+const LIB_PREFIX: Str = "build --lib: ";
+const LIB_DECLINED: Str = "Stage 2's export plan declined the library (reason ";
+const LIB_DECLINED_END: Str = ")";
+const LIB_NO_INTERFACE: Str = "the parked interface did not read back";
+// `vesper build --lib`'s summary: `built <object> (<n> exported
+// function(s), <abi>)`.
+const LIB_SUMMARY_COUNT: Str = " (";
+const LIB_SUMMARY_FUNCTIONS: Str = " exported function(s), ";
+const LIB_SUMMARY_END: Str = ")";
+// The interface's ABI tags, by version (`EXPORT_ABI*`), and the answer of
+// `abi_version` for one that is none of them.
+const ABI_V1: u64 = 1;
+const ABI_V2: u64 = 2;
+const ABI_V3: u64 = 3;
+const ABI_V4: u64 = 4;
+const ABI_UNKNOWN: u64 = 0;
+// Decimal digits, from ASCII `0`.
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
 const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
 const NOT_YET_NO_OPT: Str = "--no-opt";
 const NOT_YET_FEATURES: Str = "--target-features";
@@ -94,10 +133,12 @@ fn str_bytes(in s: Str) -> ChunkSeq[u8] {
     out
 }
 
-// The value of option slot `k`.
+// The value of option slot `k`, or empty when it was not given.
 fn value(in o: Options, k: u64) -> ChunkSeq[u8] {
     let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    out.extend(in o.text[value_start(in o, k)..value_end(in o, k)]);
+    if has(in o, k) {
+        out.extend(in o.text[value_start(in o, k)..value_end(in o, k)]);
+    }
     out
 }
 
@@ -183,6 +224,37 @@ fn remove(in path: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     }
 }
 
+// Whether `input` is a package: a directory with a `Loom.toml`.
+fn is_package(in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    manifest.extend(in input);
+    manifest.extend(in MANIFEST.as_bytes());
+    is_file_path(in manifest.as_slice())
+}
+
+// A source file the Rust CLI could not read (`<input>: <error>`): the
+// failed command's status once the error is printed, else `EXIT_OK`.
+fn unreadable(in input: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let failed = handle Fail[IoError] in {
+        let _text = read_path(in input);
+        Option::None
+    } with {
+        return v => v,
+        raise(e, _k) => Option::Some(e),
+    };
+    match failed {
+        Option::Some(e) => {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            m.extend(in input);
+            m.extend(in INPUT_SEP.as_bytes());
+            let text = error_text(e);
+            m.extend(in text.as_slice());
+            error(in m.as_slice())
+        },
+        Option::None => EXIT_OK,
+    }
+}
+
 // `<linker> <object> -o <path> -lm`, with the CLI's standard streams.
 fn link(
     in linker: Slice[u8],
@@ -225,9 +297,6 @@ fn not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[Io
 
 // What `build` does not take here yet, or empty.
 fn declined(in o: Options) -> ChunkSeq[u8] {
-    if lib_mode(in o) {
-        return str_bytes(in NOT_YET_LIB);
-    }
     if exclusive(in o) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
@@ -270,15 +339,19 @@ pub fn run_build(
     if o.command != cmd_build() {
         return not_yet_str(in NOT_YET_COMMAND);
     }
+    if lib_mode(in o) {
+        return build_lib(in o);
+    }
     let what = declined(in o);
     if what.len() != 0 {
         return not_yet(in what.as_slice());
     }
     let input = value(in o, slot_input());
-    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    manifest.extend(in input.as_slice());
-    manifest.extend(in MANIFEST.as_bytes());
-    if !is_file_path(in manifest.as_slice()) {
+    if !is_package(in input.as_slice()) {
+        let unreadable = unreadable(in input.as_slice());
+        if unreadable != EXIT_OK {
+            return unreadable;
+        }
         return not_yet_str(in NOT_YET_FILE);
     }
     let entry = value(in o, slot_entry());
@@ -340,5 +413,221 @@ pub fn run_build(
     line.extend(in path.as_slice());
     line.push(NEWLINE);
     write_stdout(in line.as_slice());
+    EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// `build --lib`.
+
+fn push_dec(inout out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_dec(inout out, value / DECIMAL_BASE);
+    }
+    out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+// `vesper: build --lib: <what>` on stderr.
+fn lib_error(in what: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut m = str_bytes(in LIB_PREFIX);
+    m.extend(in what);
+    error(in m.as_slice())
+}
+
+// Whether symbol `sym` of the interface's names is `tag`.
+fn sym_is(in i: Iface, sym: u32, in tag: Str) -> bool {
+    let b = tag.as_bytes();
+    let n = i.names.size(sym);
+    if n != b.len() {
+        return false;
+    }
+    for k in 0..n {
+        if i.names.byte(sym, k) != b.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The version of the interface's ABI tag (`ABI_V*`), or `ABI_UNKNOWN`: a
+// word, so it outlives the heap of the steps after it.
+fn abi_version(in i: Iface) -> u64 {
+    if sym_is(in i, i.abi, in ABI_V1_TAG) {
+        return ABI_V1;
+    }
+    if sym_is(in i, i.abi, in ABI_V2_TAG) {
+        return ABI_V2;
+    }
+    if sym_is(in i, i.abi, in ABI_V3_TAG) {
+        return ABI_V3;
+    }
+    if sym_is(in i, i.abi, in ABI_V4_TAG) {
+        return ABI_V4;
+    }
+    ABI_UNKNOWN
+}
+
+fn abi_tag(version: u64) -> Str {
+    if version == ABI_V2 {
+        return ABI_V2_TAG;
+    }
+    if version == ABI_V3 {
+        return ABI_V3_TAG;
+    }
+    if version == ABI_V4 {
+        return ABI_V4_TAG;
+    }
+    ABI_V1_TAG
+}
+
+// Free Stage 2's heap back to `scratch` (a no-op outside it).
+fn reset_heap(scratch: u64) {
+    if scratch != NO_HEAP_MARK {
+        stage2_heap_reset(scratch);
+    }
+}
+
+// Remove what a failed `build --lib` wrote: the object's path and, when
+// asked for, the interface and the binding (the Rust CLI writes none of
+// them when the library does not compile).
+fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
+    let object = value(in o, slot_output());
+    remove_quietly(in object.as_slice());
+    if has(in o, slot_interface()) {
+        let interface = value(in o, slot_interface());
+        remove_quietly(in interface.as_slice());
+    }
+    if has(in o, slot_rust_binding()) {
+        let binding = value(in o, slot_rust_binding());
+        remove_quietly(in binding.as_slice());
+    }
+}
+
+// `vesper build --lib` with the parsed options `o`. The exit status.
+fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    // The Rust CLI loads the input before it checks the library flags.
+    let input = value(in o, slot_input());
+    if !is_package(in input.as_slice()) {
+        let unreadable = unreadable(in input.as_slice());
+        if unreadable != EXIT_OK {
+            return unreadable;
+        }
+    }
+    let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lib_job_checks(in o, inout checks);
+    if checks.len() != 0 {
+        return error(in checks.as_slice());
+    }
+    if lib_has_instances(in o) {
+        return not_yet_str(in NOT_YET_INSTANCE);
+    }
+    if !o.optimize || !o.ast_optimize {
+        return not_yet_str(in NOT_YET_LIB_NO_OPT);
+    }
+    let what = declined(in o);
+    if what.len() != 0 {
+        return not_yet(in what.as_slice());
+    }
+    if !is_package(in input.as_slice()) {
+        return not_yet_str(in NOT_YET_LIB_FILE);
+    }
+    let triple = if has(in o, slot_target()) {
+        value(in o, slot_target())
+    } else {
+        host_triple()
+    };
+    if triple.len() == 0 {
+        return not_yet_str(in NOT_YET_HOST);
+    }
+    let name = if has(in o, slot_lib_name()) {
+        value(in o, slot_lib_name())
+    } else {
+        lib_default_name(in input.as_slice(), false)
+    };
+    let object = value(in o, slot_output());
+    let interface = value(in o, slot_interface());
+    let binding = value(in o, slot_rust_binding());
+    let types = value(in o, slot_rust_types());
+    // Step 1: the interface and the binding, and the interface parked at
+    // the object's path.
+    let scratch = stage2_heap_mark();
+    let exported = export_step(
+        in input.as_slice(),
+        in name.as_slice(),
+        in triple.as_slice(),
+        has(in o, slot_rust_types()),
+        in types.as_slice(),
+        in object.as_slice(),
+        has(in o, slot_interface()),
+        in interface.as_slice(),
+        has(in o, slot_rust_binding()),
+        in binding.as_slice()
+    );
+    reset_heap(scratch);
+    if exported == EXPORT_IO {
+        remove_lib_outputs(in o);
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        m.extend(in object.as_slice());
+        m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+        return error(in m.as_slice());
+    }
+    if exported != widen_u64(DECLINE_NONE) {
+        remove_lib_outputs(in o);
+        let mut m = str_bytes(in LIB_DECLINED);
+        push_dec(inout m, exported);
+        m.extend(in LIB_DECLINED_END.as_bytes());
+        return lib_error(in m.as_slice());
+    }
+    // The summary's words, read from the parked interface before the
+    // request step overwrites it.
+    let (functions, abi) = match parked_interface(in object.as_slice()) {
+        Option::Some(parked) => {
+            let i = read_iface(in parked.as_slice());
+            (i.fns.len(), abi_version(in i))
+        },
+        Option::None => {
+            remove_lib_outputs(in o);
+            return lib_error(in LIB_NO_INTERFACE.as_bytes());
+        },
+    };
+    // Step 2: native-lib's request, parked at the object's path.
+    let scratch = stage2_heap_mark();
+    let requested = request_step(
+        in input.as_slice(),
+        in triple.as_slice(),
+        in object.as_slice(),
+        false,
+        in object.as_slice()
+    );
+    reset_heap(scratch);
+    if requested != OBJECT_BUILT {
+        // The object's path holds why no calls input was made.
+        let text = parked_text(in object.as_slice());
+        remove_lib_outputs(in o);
+        if requested == EXPORT_IO {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            m.extend(in object.as_slice());
+            m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+            return error(in m.as_slice());
+        }
+        return lib_error(in text.as_slice());
+    }
+    // Step 3: the object, over the request.
+    let built = object_step(in object.as_slice());
+    if built != OBJECT_BUILT {
+        let text = parked_text(in object.as_slice());
+        remove_lib_outputs(in o);
+        return lib_error(in text.as_slice());
+    }
+    if !o.json {
+        let mut line = str_bytes(in BUILT);
+        line.extend(in object.as_slice());
+        line.extend(in LIB_SUMMARY_COUNT.as_bytes());
+        push_dec(inout line, functions);
+        line.extend(in LIB_SUMMARY_FUNCTIONS.as_bytes());
+        line.extend(in abi_tag(abi).as_bytes());
+        line.extend(in LIB_SUMMARY_END.as_bytes());
+        line.push(NEWLINE);
+        write_stdout(in line.as_slice());
+    }
     EXIT_OK
 }
