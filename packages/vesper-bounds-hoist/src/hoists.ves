@@ -20,6 +20,9 @@ const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // A hoist read's value, below its row (`Hoists.reads`).
 const READ_VALUE_MASK: u64 = 4294967295;
+// Where an entry view row's parameter word carries its field count
+// (`codegen_swap::body::VIEW_STEPS_SHIFT`, #2873).
+pub const VIEW_STEPS_SHIFT: u64 = 32;
 const OP_READ: u8 = 3;
 const OP_BIND: u8 = 4;
 const OP_CALL: u8 = 9;
@@ -651,18 +654,23 @@ pub fn header_hoists_text(in f: Fun, inout o: ChunkSeq[u8]) {
 }
 
 // `NativeCodegen::entry_views` of `f` (src/native.rs): each slice
-// parameter the whole function reads once at entry, as its parameter
-// index, its read count and the reads' value ids (sorted, each once). False
-// when a hoist is any other (a loop preheader's, a field's, a sequence's),
-// which the body hook leaves to the walk.
+// parameter the whole function reads once at entry, and each sequence field
+// of an `in` struct parameter (#2873), as its parameter index (with the
+// field count above `VIEW_STEPS_SHIFT`), its read count, the reads' value
+// ids (sorted, each once) and, for a field, each field name on the way as
+// its byte count and bytes. False when a hoist is any other (a loop
+// preheader's, a sequence parameter's), which the body hook leaves to the
+// walk.
 pub fn entry_view_rows(in f: Fun, inout out: ChunkSeq[u64]) -> bool {
     let us = users_of(in f);
     let mut h = hoists_new();
     header_hoists(in f, in us, inout h);
     let mut reads: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..h.rows.len() {
         let x = row(in h, k);
-        if !x.entry || f.depth(x.place) != 1 {
+        if !x.entry {
             return false;
         }
         let root = f.root_of(x.place);
@@ -673,7 +681,21 @@ pub fn entry_view_rows(in f: Fun, inout out: ChunkSeq[u64]) -> bool {
                 break;
             }
         }
-        if param == NONE64 || (f.param(param).flags & TY_SLICE) == 0 {
+        if param == NONE64 {
+            return false;
+        }
+        // The field names from the root down (a field row is only made
+        // for a sequence field of an `in` parameter).
+        path.clear();
+        let mut at = x.place;
+        loop {
+            if f.depth(at) <= 1 {
+                break;
+            }
+            path.push(f.last(at));
+            at = f.parent(at);
+        }
+        if path.len() == 0 && (f.param(param).flags & TY_SLICE) == 0 {
             return false;
         }
         reads.clear();
@@ -683,10 +705,18 @@ pub fn entry_view_rows(in f: Fun, inout out: ChunkSeq[u64]) -> bool {
                 let new = insert(inout reads, n32(r & READ_VALUE_MASK));
             }
         }
-        out.push(param);
+        out.push(param | (path.len() << VIEW_STEPS_SHIFT));
         out.push(reads.len());
         for q in 0..reads.len() {
             out.push(w(u32_at(in reads, q)));
+        }
+        for q in 0..path.len() {
+            name.clear();
+            f.put_name(u32_at(in path, wrapping_sub(wrapping_sub(path.len(), q), 1)), inout name);
+            out.push(name.len());
+            for b in 0..name.len() {
+                out.push(widen_u64(u8_at(in name, b)));
+            }
         }
     }
     true
