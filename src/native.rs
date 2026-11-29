@@ -4340,7 +4340,8 @@ impl<M: Module> Codegen<'_, '_, M> {
         // #2614) and loaded back after the call.
         // A struct or slice parameter borrowed `inout` (#2829) is lent the
         // address of the caller's place: a local, or a struct field of one
-        // (`Codegen::address`); a slice only as a whole local.
+        // (`Codegen::address`); a slice as a whole local, or as a view with
+        // no place (#2653).
         let lent_type = |t: &Type| {
             crate::seq::is_slice_type(t)
                 || (!crate::seq::is_seq_type(t)
@@ -4360,6 +4361,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                 locals.contains_key(&place.root)
                     && (place.path.is_empty() || !crate::seq::is_slice_type(&p.ty))
             });
+            // A slice view with no place (`s[lo..hi]`, #2653) passes a
+            // fresh copy of its header, as `call_function_into` does.
+            let lent_view = a.place.is_none() && crate::seq::is_slice_type(&p.ty);
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
                 // A scalar handed on `sink` (#2962), such as a linear
@@ -4368,6 +4372,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 (Pass::Sink, Pass::Sink) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
+                (Pass::Inout, Pass::Inout) if lent_view => {}
                 // A `ChunkSeq` field of a local (#3104) is lent the
                 // address of its handle word (`Codegen::address`), as a
                 // struct field is.

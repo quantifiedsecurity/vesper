@@ -674,6 +674,11 @@ pub const ARG_INOUT: u64 = 1;
 // slice header copied for it (0 for a struct), and its path's field
 // offsets, whose address the callee takes.
 pub const ARG_PLACE: u64 = 2;
+// A slice view with no place (`s[lo..hi]`, tensor's `attend`) lent
+// `inout` (#2653): its value joins `ops` as an `in` argument's does, then
+// the size of its header, copied into fresh storage (`expr` of its
+// `ir_temp`).
+pub const ARG_VIEW: u64 = 3;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -4006,7 +4011,7 @@ impl Gen {
             && (slice || chunk)
             && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
         {
-            if kept != 0 || self.body_any_call_lends(widen_u64(i.dest)) {
+            if kept != 0 || self.body_foreign_call_lends(widen_u64(i.dest)) {
                 return false;
             }
             extra.push(SEQ_SUB_SLICE);
@@ -4656,16 +4661,17 @@ impl Gen {
         true
     }
 
-    // Whether any call of the function, foreign or not, takes value `v`
-    // `inout`: a `s[lo..hi]` view lent so is lowered from its place
-    // expression by the Rust walk, which the plan does not follow.
-    fn body_any_call_lends(in self, v: u64) -> bool {
+    // Whether a foreign call of the function takes value `v` `inout`: a
+    // `s[lo..hi]` view lent so is lowered from its place expression by the
+    // Rust walk, which the plan does not follow. A direct call takes the
+    // view's value (`ARG_VIEW`).
+    fn body_foreign_call_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Call {
+                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
                     continue;
                 }
                 for k in 0..self.program.op(inc(i.a)) {
@@ -6059,7 +6065,18 @@ impl Gen {
                 let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
                 let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
                 if root == 0 {
-                    return false;
+                    if !self.body_operand(in h, inc(at), inout ops) {
+                        return false;
+                    }
+                    let view = n32(u64_at(in h.vty, u64_at(in ops, wrapping_sub(ops.len(), 1))));
+                    let view_ty = default_type(inout self.ctx.types, view);
+                    let copied = self.body_product_size(view_ty);
+                    if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
+                        return false;
+                    }
+                    extra.push(ARG_VIEW);
+                    extra.push(copied);
+                    continue;
                 }
                 let l = self.body_local(in h, wrapping_sub(root, 1));
                 if l == NONE64 {
