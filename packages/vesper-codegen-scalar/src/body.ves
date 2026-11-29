@@ -289,6 +289,39 @@ const BYTES_CMP_LABEL: Str = "BytesCmp";
 const SEQ_SUB_SLICE: u64 = 50;
 const SUB_SLICE_LABEL: Str = "SubSlice";
 const SUB_SLICE_OPERANDS: u64 = 3;
+// `SeqOp::BoundsGuard` (#2653), after its sequence-ness flag:
+// `guard_form`'s fields, then whether an earlier guard's verdict is its
+// last operand (`bounds_hoist::native`'s `hoisted_seq_op`).
+const SEQ_BOUNDS_GUARD: u64 = 51;
+// A guard's operands before its form's terms (`lo`, `hi`, the sequence).
+const GUARD_FIXED_OPERANDS: u64 = 3;
+const GUARD_RECEIVER_OPERAND: u64 = 2;
+// `guard_form`'s fields, by index.
+const GUARD_FIELD_PLUS: u64 = 2;
+const GUARD_FIELD_MINUS: u64 = 3;
+const GUARD_FIELD_SCALED: u64 = 4;
+const GUARD_FIELD_OUTER_PLUS: u64 = 5;
+const GUARD_FIELD_OUTER_MINUS: u64 = 6;
+// `PoolKind::Guard`'s label bit fields (`ir_words.rs` `made_payload`).
+const GUARD_INCLUSIVE_BIT: u64 = 1;
+const GUARD_NEGATED_BIT: u64 = 2;
+const GUARD_SCALED_BIT: u64 = 4;
+const GUARD_PLUS_SHIFT: u64 = 8;
+const GUARD_MINUS_SHIFT: u64 = 12;
+const GUARD_OUTER_PLUS_SHIFT: u64 = 16;
+const GUARD_OUTER_MINUS_SHIFT: u64 = 20;
+const GUARD_WIDTH_SHIFT: u64 = 24;
+const GUARD_NIBBLE_MASK: u64 = 15;
+const GUARD_BYTE_MASK: u64 = 255;
+// The walk's `Debug` text of a guard, and its fields' keys in
+// `guard_form`'s order (each key unique in the text).
+const GUARD_TEXT_PREFIX: Str = "BoundsGuard { ";
+const GUARD_TEXT_KEYS: Str = "inclusive: | negated: | plus: | minus: | scaled: | outer_plus: | outer_minus: | width: ";
+const GUARD_KEY_SEPARATOR: u8 = 124;
+const DEBUG_TRUE_FIRST: u8 = 116;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
 const FIND_BYTE_LABEL: Str = "FindByte";
 const FIND_EITHER_LABEL: Str = "FindEither";
 const FIND_BYTE_OPERANDS: u64 = 2;
@@ -671,6 +704,102 @@ fn keeps_length(in names: Names, s: u32) -> bool {
 // (`PoolKind::MakeSeq`, @vesper/place-ir-lower).
 fn seq_row(kind: u64) -> bool {
     kind == PoolKind::Seq || kind == PoolKind::MakeSeq
+}
+
+// A bounds guard's form (`SeqOp::BoundsGuard`) from its pool row:
+// `inclusive`, `negated`, `plus`, `minus`, `scaled`, `outer_plus`,
+// `outer_minus` and `width` (`GUARD_FIELD_*`), from the bit fields of a
+// row `bounds_hoist` made (`PoolKind::Guard`) or the walk's `Debug` text.
+// Empty for any other row.
+fn guard_form(in names: Names, kind: u64, label: u32) -> ChunkSeq[u64] {
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if kind == PoolKind::Guard {
+        let bits = widen_u64(label);
+        let width = (bits >> GUARD_WIDTH_SHIFT) & GUARD_BYTE_MASK;
+        out.push(
+            if (bits & GUARD_INCLUSIVE_BIT) != 0 {
+                1
+            } else {
+                0
+            }
+        );
+        out.push(
+            if (bits & GUARD_NEGATED_BIT) != 0 {
+                1
+            } else {
+                0
+            }
+        );
+        out.push((bits >> GUARD_PLUS_SHIFT) & GUARD_NIBBLE_MASK);
+        out.push((bits >> GUARD_MINUS_SHIFT) & GUARD_NIBBLE_MASK);
+        out.push(if (bits & GUARD_SCALED_BIT) != 0 { 1 } else { 0 });
+        out.push((bits >> GUARD_OUTER_PLUS_SHIFT) & GUARD_NIBBLE_MASK);
+        out.push((bits >> GUARD_OUTER_MINUS_SHIFT) & GUARD_NIBBLE_MASK);
+        out.push(if width == 0 { 1 } else { width });
+        return out;
+    }
+    if !seq_row(kind) || !names.has_prefix(label, in GUARD_TEXT_PREFIX.as_bytes()) {
+        return out;
+    }
+    let text = names.text.as_slice();
+    let (from, to) = (names.start(label), names.end(label));
+    let keys = GUARD_TEXT_KEYS.as_bytes();
+    let mut start: u64 = 0;
+    for k in 0..inc(keys.len()) {
+        if k < keys.len() && keys.try_get(k).unwrap_or(0) != GUARD_KEY_SEPARATOR {
+            continue;
+        }
+        let at = find_text(in text, from, to, in keys, start, k);
+        if at == NONE64 {
+            out.clear();
+            return out;
+        }
+        out.push(debug_number(in text, at));
+        start = inc(k);
+    }
+    out
+}
+
+// Where `keys[k0..k1]` first occurs in `text[from..to]`, past its end;
+// NONE64 if nowhere.
+fn find_text(in text: Slice[u8], from: u64, to: u64, in keys: Slice[u8], k0: u64, k1: u64) -> u64 {
+    let n = wrapping_sub(k1, k0);
+    let mut at = from;
+    loop {
+        if add(at, n) > to {
+            return NONE64;
+        }
+        let mut same = true;
+        for j in 0..n {
+            if text.try_get(add(at, j)).unwrap_or(0) != keys.try_get(add(k0, j)).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return add(at, n);
+        }
+        at = inc(at);
+    }
+}
+
+// The `Debug` value at `at` of `text`: 1 for `true`, 0 for `false`, else
+// its decimal digits.
+fn debug_number(in text: Slice[u8], at: u64) -> u64 {
+    if text.try_get(at).unwrap_or(0) == DEBUG_TRUE_FIRST {
+        return 1;
+    }
+    let mut v: u64 = 0;
+    let mut k = at;
+    loop {
+        let c = text.try_get(k).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            break;
+        }
+        v = add(wrapping_mul(v, DECIMAL_BASE), wrapping_sub(widen_u64(c), widen_u64(DIGIT_ZERO)));
+        k = inc(k);
+    }
+    v
 }
 
 // The label of a sequence operation's pool row as the Rust walk spells
@@ -3682,6 +3811,10 @@ impl Gen {
                 return false;
             }
         }
+        let guard = guard_form(in self.ctx.names, row.kind, row.label);
+        if guard.len() != 0 {
+            return self.body_bounds_guard(in h, n, kept, in guard, in ops, inout extra);
+        }
         if n == 0 {
             if label != self.ops.seq_new || kept != 0 || !self.body_seq_type(i.ty) {
                 return false;
@@ -3799,9 +3932,20 @@ impl Gen {
         // A read `bounds_hoist` proved in bounds (`Hoisted(TryGet)`,
         // `Hoisted(Get)`): its access's form plus `SEQ_HOISTED`, with no
         // bounds check (#2653).
-        let hoisted = label == ops_s.seq_hoisted_try_get || label == ops_s.seq_hoisted_get;
+        let hoisted = label == ops_s.seq_hoisted_try_get
+            || label == ops_s.seq_hoisted_get
+            || label == ops_s.seq_hoisted_set
+            || label == ops_s.seq_hoisted_try_set;
         let label = if label == ops_s.seq_hoisted_try_get {
             ops_s.seq_try_get
+        } else if label == ops_s.seq_hoisted_try_set {
+            ops_s.seq_try_set
+        } else if label == ops_s.seq_hoisted_set {
+            if chunk {
+                ops_s.seq_set
+            } else {
+                ops_s.seq_slice_set
+            }
         } else if label != ops_s.seq_hoisted_get {
             label
         } else if chunk {
@@ -3810,7 +3954,19 @@ impl Gen {
             ops_s.seq_slice_get
         };
         let unchecked = if hoisted { SEQ_HOISTED } else { 0 };
-        if hoisted && (n != 2 || !(slice || chunk)) {
+        let store = label == ops_s.seq_try_set
+            || label == ops_s.seq_set
+            || label == ops_s.seq_slice_set;
+        if hoisted
+            && (
+                n != if store {
+                    3
+                } else {
+                    2
+                }
+                || !(slice || chunk)
+            )
+        {
             return false;
         }
         // A `try_get` fused with its block's `match`: the bounds check and
@@ -3919,7 +4075,10 @@ impl Gen {
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let try_set = label == ops_s.seq_try_set;
-            extra.push(
+            // A store `bounds_hoist` proved in bounds (`Hoisted(Set)`,
+            // `Hoisted(TrySet)`): no check, nothing raised.
+            extra.push(add(
+                unchecked,
                 if slice && try_set {
                     SEQ_SLICE_TRY_SET
                 } else if slice {
@@ -3929,10 +4088,10 @@ impl Gen {
                 } else {
                     SEQ_SET
                 }
-            );
+            ));
             extra.push(stride);
             extra.push(self.body_kind(elem));
-            if try_set {
+            if try_set || hoisted {
                 return true;
             }
             return self.body_raise(
@@ -4194,6 +4353,58 @@ impl Gen {
         false
     }
 
+    // `SeqOp::BoundsGuard` (#2653): `lo`, `hi`, the guarded sequence, the
+    // form's terms, then an earlier guard's verdict, if any. The plan
+    // holds whether the sequence is a `ChunkSeq`, then `guard`'s fields
+    // (`guard_form`) and whether the verdict is there.
+    fn body_bounds_guard(
+        inout self,
+        in h: Header,
+        n: u64,
+        kept: u64,
+        in guard: ChunkSeq[u64],
+        in ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let plus = u64_at(in guard, GUARD_FIELD_PLUS);
+        let minus = u64_at(in guard, GUARD_FIELD_MINUS);
+        let mut terms = add(plus, minus);
+        if u64_at(in guard, GUARD_FIELD_SCALED) != 0 {
+            terms = add(
+                terms,
+                add(
+                    1,
+                    add(
+                        u64_at(in guard, GUARD_FIELD_OUTER_PLUS),
+                        u64_at(in guard, GUARD_FIELD_OUTER_MINUS)
+                    )
+                )
+            );
+        }
+        let operands = add(GUARD_FIXED_OPERANDS, terms);
+        let has_ok = n == inc(operands);
+        if kept != 0 || (n != operands && !has_ok) {
+            return false;
+        }
+        let receiver = default_type(
+            inout self.ctx.types,
+            n32(u64_at(in h.vty, u64_at(in ops, GUARD_RECEIVER_OPERAND)))
+        );
+        let node = self.ctx.types.node(receiver);
+        let k = self.ctx.world.k;
+        if node.kind != TyKind::Named
+            || node.n != 1
+            || (node.name != k.slice && node.name != k.chunk_seq)
+        {
+            return false;
+        }
+        extra.push(SEQ_BOUNDS_GUARD);
+        extra.push(if node.name == k.chunk_seq { 1 } else { 0 });
+        extra.extend(in guard.as_slice());
+        extra.push(if has_ok { 1 } else { 0 });
+        true
+    }
+
     // Whether any call of the function, foreign or not, takes value `v`
     // `inout`: a `s[lo..hi]` view lent so is lowered from its place
     // expression by the Rust walk, which the plan does not follow.
@@ -4237,7 +4448,7 @@ impl Gen {
     // Whether value `v` is the receiver a string operation borrows
     // `inout` (`reserve`, #2653) or a slice's element store borrows
     // (`try_set`, `set`, #2829): the local's storage itself.
-    fn body_seq_lends(in self, v: u64) -> bool {
+    fn body_seq_lends(inout self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -4246,10 +4457,13 @@ impl Gen {
                 if i.op != Op::Seq {
                     continue;
                 }
-                let label = self.program.pool_row(self.program.op(i.a)).label;
+                let row = self.program.pool_row(self.program.op(i.a));
+                let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
                 if label != self.ops.seq_str_reserve
                     && label != self.ops.seq_try_set
                     && label != self.ops.seq_slice_set
+                    && label != self.ops.seq_hoisted_set
+                    && label != self.ops.seq_hoisted_try_set
                 {
                     continue;
                 }
