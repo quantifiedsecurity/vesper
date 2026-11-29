@@ -14,7 +14,7 @@ mod pact_binding;
 #[path = "../../../../tests/common/pact_words.rs"]
 mod pact_words;
 
-use super::{Registry, Swap, check_words, must, on, open, pass, stats};
+use super::{Registry, Swap, check_words, must, on, pass, stats};
 
 /// Packages whose trait declarations the Vesper declaration pass checked.
 static PACT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -211,10 +211,7 @@ const VESPER_PACT_SESSION: vesper::pact_frontend::PactSessionTable =
 pub(super) const SWAPS: &[Swap] = &[
     pass("declaration_pass", "pact-declarations", "#2517"),
     pass("pact_session", "pact-session", "#2684"),
-    open(
-        "builtin_wanted",
-        "flip gate FAIL ~4.2x: the swap encodes the whole module to answer one bit (scripts/ci/flip-gate/pact-builtin-wanted.json, #2684)",
-    ),
+    pass("builtin_wanted", "pact-builtin-wanted", "#2684"),
     pass("deps_pass", "pact-deps", "#2684"),
 ];
 

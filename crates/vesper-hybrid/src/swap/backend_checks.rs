@@ -13,7 +13,7 @@ mod backend_checks_binding;
 #[path = "../../../../tests/common/backend_checks_input.rs"]
 mod backend_checks_input;
 
-use super::{Registry, Swap, env_off, on, open};
+use super::{Registry, Swap, env_off, on, pass};
 
 /// Backend verifier runs answered by Vesper (`@vesper/backend-checks`).
 static VERIFIER_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -42,10 +42,7 @@ fn vesper_verifiers(
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
-pub(super) const SWAPS: &[Swap] = &[open(
-    "verifiers",
-    "flip gate FAIL 1.94x: encoding compiles each function for the stack verifier (scripts/ci/flip-gate/backend-checks.json, #2684)",
-)];
+pub(super) const SWAPS: &[Swap] = &[pass("verifiers", "backend-checks", "#2684")];
 
 pub(super) fn register(r: &mut Registry) {
     if on("verifiers") && !env_off("VESPER_HYBRID_VERIFIERS") {
