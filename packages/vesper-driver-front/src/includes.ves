@@ -8,12 +8,11 @@
 //
 // A call is the name (not after `.` or `::`), `(`, a string literal and
 // `)`, with any whitespace between; comments and string literals are not
-// searched. A call the Rust loader rejects (a path that leaves the
-// package, no `)` after the path, a file that cannot be read as UTF-8) is
-// `IncludeText::IncludeRejected`: the Rust loader then loads the graph and
-// reports the error exactly as before.
+// searched. A call the loader rejects (a path that leaves the package, no
+// `)` after the path, a file that cannot be read as UTF-8) is
+// `IncludeText::IncludeRejected` with the loader's error.
 
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::{IoError, error_text, read_path};
 use @vesper/cli-commands::{join};
 
 // The expansion of one module's text.
@@ -22,9 +21,21 @@ pub enum IncludeText {
     NoIncludes,
     // The text with every call expanded.
     IncludesExpanded(ChunkSeq[u8]),
-    // A call the Rust loader rejects.
-    IncludeRejected,
+    // A call the loader rejects, with its error: `line <n>: include_str:
+    // <why>`.
+    IncludeRejected(ChunkSeq[u8]),
 }
+
+// The errors of a call (`include_path` and `expand_includes`).
+const NOT_CLOSED: Str = "the path's string literal is not closed";
+const BAD_ESCAPE: Str = "the path's only escapes are `\\\\` and `\\\"`";
+const OUTSIDE_PACKAGE: Str = "` must be a relative path of `/`-separated names inside the package, with no empty, `.` or `..` name";
+const NO_CLOSE_PAREN: Str = "expected `)` after the path";
+// `fs::read_to_string`'s error for bytes that are not UTF-8.
+pub const NOT_UTF8: Str = "stream did not contain valid UTF-8";
+
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
 
 // The bytes the expansion reads.
 const SLASH: u8 = 47;
@@ -158,10 +169,11 @@ fn method_or_path(in s: Slice[u8], start: u64) -> bool {
 // The path of an `include_str` literal (with its quotes), as
 // `include_path` reads it: `\\` and `\"` are its only escapes, and it is
 // `/`-separated names, none empty, `.` or `..`, and none holding `\`, `:`
-// or NUL. `None` is the Rust loader's error.
-fn include_path(in lit: Slice[u8]) -> Option[ChunkSeq[u8]] {
+// or NUL. `why` gets the loader's error when there is none.
+fn include_path(in lit: Slice[u8], inout why: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
     let n = lit.len();
     if n < 2 || at(in lit, 0) != QUOTE || at(in lit, wrapping_sub(n, 1)) != QUOTE {
+        why.extend(in NOT_CLOSED.as_bytes());
         return Option::None;
     }
     let last = wrapping_sub(n, 1);
@@ -175,6 +187,7 @@ fn include_path(in lit: Slice[u8]) -> Option[ChunkSeq[u8]] {
         if c == BACKSLASH {
             let e = at(in lit, wrapping_add(i, 1));
             if wrapping_add(i, 1) >= last || (e != BACKSLASH && e != QUOTE) {
+                why.extend(in BAD_ESCAPE.as_bytes());
                 return Option::None;
             }
             path.push(e);
@@ -185,6 +198,9 @@ fn include_path(in lit: Slice[u8]) -> Option[ChunkSeq[u8]] {
         }
     }
     if !inside_package(in path.as_slice()) {
+        why.extend(in "`".as_bytes());
+        why.extend(in path.as_slice());
+        why.extend(in OUTSIDE_PACKAGE.as_bytes());
         return Option::None;
     }
     Option::Some(path)
@@ -211,22 +227,64 @@ fn inside_package(in p: Slice[u8]) -> bool {
     true
 }
 
-// The UTF-8 text of the file at `path`, or `None` (an I/O error, or bytes
-// that are not UTF-8: `fs::read_to_string`'s errors).
-fn read_utf8(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+// What an I/O call ended with.
+pub enum IoEnd {
+    IoDone,
+    IoFailed(IoError),
+}
+
+// The UTF-8 text of the file at `path`, or `None` and `fs::read_to_string`'s
+// error in `why` (an I/O error, or bytes that are not UTF-8).
+fn read_utf8(in path: Slice[u8], inout why: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
-        Option::Some(read_path(in path))
+        bytes = read_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(bytes) => match String::from_utf8(in bytes.as_slice()) {
-            Option::Some(_) => Option::Some(bytes),
-            Option::None => Option::None,
+        IoEnd::IoDone => {},
+        IoEnd::IoFailed(e) => {
+            let t = error_text(e);
+            why.extend(in t.as_slice());
+            return Option::None;
         },
-        Option::None => Option::None,
     }
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(_) => Option::Some(bytes),
+        Option::None => {
+            why.extend(in NOT_UTF8.as_bytes());
+            Option::None
+        },
+    }
+}
+
+// `n` in decimal, after `out`.
+pub fn push_decimal(inout out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        push_decimal(inout out, n / DECIMAL_BASE);
+    }
+    out.push(wrapping_u8(wrapping_add(n % DECIMAL_BASE, DIGIT_ZERO)));
+}
+
+// The loader's error of the call at `start`: `line <n>: include_str: <why>`.
+fn call_error(in s: Slice[u8], start: u64, in why: Slice[u8]) -> IncludeText {
+    let mut line: u64 = 1;
+    for k in 0..start {
+        if at(in s, k) == NEWLINE {
+            line = wrapping_add(line, 1);
+        }
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "line ".as_bytes());
+    push_decimal(inout message, line);
+    message.extend(in ": ".as_bytes());
+    message.extend(in INCLUDE_STR.as_bytes());
+    message.extend(in ": ".as_bytes());
+    message.extend(in why);
+    IncludeText::IncludeRejected(message)
 }
 
 // `text` as a string literal, escaped as `serde_json::to_string` escapes it.
@@ -304,18 +362,25 @@ pub fn expand_includes(
                 continue;
             }
             let literal_end = string_end(in s, j);
-            let path = match include_path(in s[j..literal_end]) {
+            let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let path = match include_path(in s[j..literal_end], inout why) {
                 Option::Some(p) => p,
-                Option::None => return IncludeText::IncludeRejected,
+                Option::None => return call_error(in s, start, in why.as_slice()),
             };
             j = skip_spaces(in s, literal_end);
             if j >= n || at(in s, j) != CLOSE_PAREN {
-                return IncludeText::IncludeRejected;
+                return call_error(in s, start, in NO_CLOSE_PAREN.as_bytes());
             }
             let file = join(in dir, in path.as_slice(), windows);
-            let contents = match read_utf8(in file.as_slice()) {
+            let contents = match read_utf8(in file.as_slice(), inout why) {
                 Option::Some(t) => t,
-                Option::None => return IncludeText::IncludeRejected,
+                Option::None => {
+                    let mut read_why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    read_why.extend(in file.as_slice());
+                    read_why.extend(in ": ".as_bytes());
+                    read_why.extend(in why.as_slice());
+                    return call_error(in s, start, in read_why.as_slice());
+                },
             };
             out.extend(in s[copied..start]);
             push_json_string(inout out, in contents.as_slice());

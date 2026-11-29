@@ -96,6 +96,37 @@ fn corpus_packages(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The source text of a `test` block (`test {`).
+const TEST_BLOCK: &str = "test {";
+
+/// Whether a `.ves` file of the package's own source directories (not its
+/// nested packages) has a test block: the package is checked with
+/// `--include-tests` too.
+fn has_tests(package: &Path) -> bool {
+    fn find(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().map(|e| e.path()).any(|path| {
+            if path.is_dir() {
+                !path.join("Loom.toml").is_file() && find(&path)
+            } else {
+                path.extension().is_some_and(|x| x == "ves")
+                    && std::fs::read_to_string(&path).is_ok_and(|t| t.contains(TEST_BLOCK))
+            }
+        })
+    }
+    std::fs::read_dir(package).is_ok_and(|entries| {
+        entries.flatten().map(|e| e.path()).any(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("src"))
+                && find(&path)
+        })
+    })
+}
+
 fn run(compiler: &Path, cwd: &Path, args: &[&str], stats: Option<&str>) -> Output {
     let mut c = Command::new(compiler);
     c.current_dir(cwd)
@@ -198,8 +229,17 @@ fn package_load_matches_the_default_compiler() {
     for package in &packages {
         let shown = package.strip_prefix(&root).unwrap_or(package);
         let shown = shown.to_string_lossy().replace('\\', "/");
-        for args in [&["check"][..], &["check", "--json"][..]] {
-            if args.len() > 1 && !shown.starts_with("tests/fixtures/packages") {
+        let tests = has_tests(package);
+        for args in [
+            &["check"][..],
+            &["check", "--json"][..],
+            &["check", "--include-tests"][..],
+        ] {
+            let json = args.contains(&"--json");
+            if json && !shown.starts_with("tests/fixtures/packages") {
+                continue;
+            }
+            if args.contains(&"--include-tests") && !tests {
                 continue;
             }
             let mut argv = args.to_vec();
@@ -233,7 +273,7 @@ fn package_load_matches_the_default_compiler() {
                     String::from_utf8_lossy(&stderr),
                 ));
             }
-            if args.len() > 1 {
+            if json {
                 continue;
             }
             let (assembled, fallback) = answered(&report);
