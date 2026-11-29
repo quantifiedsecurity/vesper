@@ -171,3 +171,5 @@ Folded integer constant patterns passed all nine constant-item tests, all 15 val
 Explicit `in` on scalar and vector intrinsics passed all 20 integer-width tests, all 16 host vector tests, and the Rust and Vesper checker comparison. Exclusive and consuming operand markers still report `E0308`. The rebuilt site and 275-page PDF passed publication checks. The pass-mode documentation is flagged for manuscript owner review.
 
 Mutable conditional patterns passed all 116 language tests, both frontend comparisons, and the AST differential. The evaluator and JIT both returned `(42, 7, 42)` for the branch and loop scope test. The rebuilt site and 275-page PDF passed publication checks. The conditional pattern rules are flagged for manuscript owner review.
+
+The 28 migrated foreign manifests produced identical canonical bytes in all 112 before-and-after comparisons. The Rust and Vesper parsers agreed on the repository corpus and all 4,357 mutations. The filesystem, crypto and Cranelift packages passed source checks. The rebuilt site and 275-page PDF passed publication checks. The foreign declaration examples are flagged for manuscript owner review.
