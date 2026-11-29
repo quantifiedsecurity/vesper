@@ -20,7 +20,6 @@ use std::{hint::black_box, sync::Arc};
 
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 use vesper_core::ast::Diagnostic;
-use vesper_span::LineIndex;
 
 fn source() -> String {
     let pieces = [
@@ -82,10 +81,11 @@ fn diagnostics(s: &str) -> Vec<Diagnostic> {
 }
 
 macro_rules! workloads {
-    ($module:ident, $krate:ident) => {
+    ($module:ident, $krate:ident, $span:ident) => {
         pub mod $module {
             use super::*;
             use ::$krate::*;
+            use ::$span::LineIndex;
 
             pub struct Input {
                 pub index: &'static LineIndex,
@@ -97,8 +97,7 @@ macro_rules! workloads {
                 let text = source();
                 // Leaked so the prepared report can live beside it.
                 let index: &'static LineIndex = Box::leak(Box::new(
-                    LineIndex::new(Arc::from(text.as_str()), vesper_span::Limits::default())
-                        .unwrap(),
+                    LineIndex::new(Arc::from(text.as_str()), ::$span::Limits::default()).unwrap(),
                 ));
                 let data = diagnostics(&text);
                 let labels: usize = data.iter().map(|d| 1 + d.related.len()).sum();
@@ -128,8 +127,10 @@ macro_rules! workloads {
         }
     };
 }
-workloads!(rust_build, diagnostics_seed);
-workloads!(port_build, vesper_diagnostics);
+// Each build with its own span crate: the seed links the frozen span seed,
+// this package the span port.
+workloads!(rust_build, diagnostics_seed, span_seed);
+workloads!(port_build, vesper_diagnostics, vesper_span);
 
 fn run(workload: &str, arm: &str) -> Box<dyn FnMut() -> u64> {
     let workload = workload.to_string();
