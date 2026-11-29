@@ -60,7 +60,8 @@ use @vesper/cranelift::{
     ins_sshr_imm, vals2, ins_bswap
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/codegen-seq-emit::bytes::{find_bytes, seq_fill_elems};
+use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
+use @vesper/codegen-seq-emit::bytes::{compare_bytes, find_bytes, seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
 };
@@ -241,6 +242,13 @@ const SEQ_FIND: u64 = 47;
 // `ChunkSeq::clear` of one-word elements: the length set to 0 when it
 // was not (`seq_set_len_if`).
 const SEQ_CLEAR: u64 = 48;
+// `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
+// (#2653): the form, whether each is a `ChunkSeq`, whether folding case,
+// whether `cmp`.
+const SEQ_COMPARE_BYTES: u64 = 49;
+// `s[lo..hi]` of a slice or `ChunkSeq` (#2653): the form and whether the
+// receiver is a `ChunkSeq`.
+const SEQ_SUB_SLICE: u64 = 50;
 // `seq::Wide::int_type`'s widths in bytes below a word.
 const WIDE_HALF: u64 = 2;
 const WIDE_QUARTER: u64 = 4;
@@ -2783,6 +2791,36 @@ impl Body {
             seq_set_len_if(inout b, x, some, zero);
             return zero;
         }
+        if form == SEQ_SUB_SLICE {
+            let chunk = w.next() != 0;
+            self.ensure_runtime(inout b, inout m);
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            return sub_slice(inout b, inout m, handle, start, len, y, z);
+        }
+        if form == SEQ_COMPARE_BYTES {
+            let chunk = w.next() != 0;
+            let src_chunk = w.next() != 0;
+            let fold = w.next() != 0;
+            let order = w.next() != 0;
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
+            let (h2, start2, len2) = if src_chunk {
+                self.chunk_view(inout b, y)
+            } else {
+                self.seq_view(inout b, y)
+            };
+            let q = self.seq_elem_addr(inout b, h2, start2, zero, STRIDE_BYTE);
+            return compare_bytes(inout b, in m, p, q, len, len2, order, fold, self.optimize);
+        }
         if form == SEQ_FIND {
             return self.seq_find(inout b, inout m, inout w, x, y, z, dest);
         }
@@ -3284,6 +3322,11 @@ impl Body {
         let stride = w.next();
         let local = w.next();
         let from_seq = w.next() != 0;
+        // A field receiver's offsets from its root local (#2653).
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
         let source = if from_seq {
             self.chunk_view(inout b, y)
         } else {
@@ -3302,7 +3345,7 @@ impl Body {
             desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
             source: source,
         };
-        self.reserve_then(inout b, inout m, x, needed, local, in ChunkSeq::new[u64](), t);
+        self.reserve_then(inout b, inout m, x, needed, local, in steps, t);
         ins_iconst(inout b, ty_i64(), 0)
     }
 
@@ -3652,7 +3695,14 @@ impl Body {
                     id: wrapping_u32(at64(in self.fused, wrapping_add(at, FUSED_ADDR)))
                 };
                 let addr = use_var(inout b, addr_var);
-                let element = load_elem(inout b, addr, stride, lane);
+                // A struct or tuple element is copied (`seq_load_elem`).
+                let element = if lane == LANE_PRODUCT {
+                    let copy = self.storage(inout b, in m, stride);
+                    self.copy_words(inout b, addr, copy, stride);
+                    copy
+                } else {
+                    load_elem(inout b, addr, stride, lane)
+                };
                 self.def_local(inout b, local, element);
             }
             ins_iconst(inout b, ty_i64(), 0)

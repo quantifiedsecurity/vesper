@@ -232,7 +232,8 @@ const SEQ_NEW: u64 = 37;
 const SEQ_RESIZE: u64 = 38;
 // A `ChunkSeq`'s `extend` from a slice or a sequence (`seq_reserve_then`
 // with `SEQ_EXTEND_TAIL`): the element's stride, the receiver's local,
-// then whether the source is a sequence.
+// whether the source is a sequence, then a field receiver's offset count
+// and offsets from that local (none for the local itself).
 const SEQ_EXTEND: u64 = 39;
 // `seq_elem_desc`'s flag bits and the shift of its integer bit count.
 const ELEM_SIGNED: u64 = 2;
@@ -275,6 +276,19 @@ const SEQ_FIND: u64 = 47;
 // 0 when it was not.
 const SEQ_CLEAR: u64 = 48;
 const CLEAR_LABEL: Str = "Clear";
+// `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
+// (`byte_scan_op`, #2653): the form, whether the receiver and the source
+// are `ChunkSeq`s, whether folding case, whether `cmp`.
+const SEQ_COMPARE_BYTES: u64 = 49;
+const BYTES_EQ_LABEL: Str = "BytesEq";
+const EQ_IGNORE_CASE_LABEL: Str = "EqIgnoreAsciiCase";
+const BYTES_CMP_LABEL: Str = "BytesCmp";
+// `s[lo..hi]` of a slice or `ChunkSeq` (`SeqOp::SubSlice`, #2653): the
+// form and whether the receiver is a `ChunkSeq`. Its interval fault calls
+// the sequence runtime.
+const SEQ_SUB_SLICE: u64 = 50;
+const SUB_SLICE_LABEL: Str = "SubSlice";
+const SUB_SLICE_OPERANDS: u64 = 3;
 const FIND_BYTE_LABEL: Str = "FindByte";
 const FIND_EITHER_LABEL: Str = "FindEither";
 const FIND_BYTE_OPERANDS: u64 = 2;
@@ -3316,7 +3330,12 @@ impl Gen {
                     extra.push(NO_LOCAL);
                 } else {
                     let k = self.body_local(in h, bound);
-                    if k == NONE64 {
+                    // A split local loads its words from the element
+                    // (`split_write`), not yet planned.
+                    if k == NONE64
+                        || (u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
+                            && self.split_of(k) != NONE64)
+                    {
                         return false;
                     }
                     extra.push(k);
@@ -3769,6 +3788,46 @@ impl Gen {
                 }
             }
         }
+        if n == SUB_SLICE_OPERANDS
+            && (slice || chunk)
+            && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
+        {
+            if kept != 0 || self.body_any_call_lends(widen_u64(i.dest)) {
+                return false;
+            }
+            extra.push(SEQ_SUB_SLICE);
+            extra.push(if chunk { 1 } else { 0 });
+            return true;
+        }
+        let fold = self.ctx.names.spells(label, in EQ_IGNORE_CASE_LABEL.as_bytes());
+        let order = self.ctx.names.spells(label, in BYTES_CMP_LABEL.as_bytes());
+        if n == 2 && (fold || order || self.ctx.names.spells(label, in BYTES_EQ_LABEL.as_bytes())) {
+            let (stride, _) = self.body_elem(receiver);
+            let source = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 1)))
+            );
+            let sn = self.ctx.types.node(source);
+            let src_chunk = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
+            let src_slice = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.slice;
+            if !(slice || chunk)
+                || stride != STRIDE_BYTE
+                || kept != 0
+                || !(src_chunk || src_slice)
+            {
+                return false;
+            }
+            let (src_stride, _) = self.body_elem(source);
+            if src_stride != STRIDE_BYTE {
+                return false;
+            }
+            extra.push(SEQ_COMPARE_BYTES);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(if src_chunk { 1 } else { 0 });
+            extra.push(if fold { 1 } else { 0 });
+            extra.push(if order { 1 } else { 0 });
+            return true;
+        }
         let find_byte = self.ctx.names.spells(label, in FIND_BYTE_LABEL.as_bytes());
         let find_either = self.ctx.names.spells(label, in FIND_EITHER_LABEL.as_bytes());
         if (find_byte && n == FIND_BYTE_OPERANDS) || (find_either && n == FIND_EITHER_OPERANDS) {
@@ -3807,7 +3866,19 @@ impl Gen {
             if !(slice || chunk) || n != 2 || label != ops_s.seq_try_get || kept != 0 {
                 return false;
             }
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_elem(receiver);
+            let mut stride = word_stride;
+            let mut lane = word_lane;
+            if stride == 0 {
+                // A struct or tuple element with nothing to drop: the arm's
+                // bind copies it (`seq_load_elem`).
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+                lane = LANE_PRODUCT;
+            }
             if stride == 0 {
                 return false;
             }
@@ -3960,7 +4031,11 @@ impl Gen {
         }
         if chunk && n == 2 && label == ops_s.seq_extend {
             let (stride, lane) = self.body_elem(receiver);
-            let l = self.body_receiver_local(in h, i);
+            let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut l = self.body_receiver_local(in h, i);
+            if l == NONE64 {
+                l = self.body_receiver_field(in h, i, inout steps);
+            }
             let source = default_type(
                 inout self.ctx.types,
                 n32(u64_at(in h.vty, u64_at(in ops, 1)))
@@ -3975,6 +4050,8 @@ impl Gen {
             extra.push(stride);
             extra.push(l);
             extra.push(if from_seq { 1 } else { 0 });
+            extra.push(steps.len());
+            extra.extend(in steps.as_slice());
             return true;
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
@@ -4149,6 +4226,29 @@ impl Gen {
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
                 if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    if self.program.op(at) == PASS_INOUT && self.program.op(inc(at)) == v {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Whether any call of the function, foreign or not, takes value `v`
+    // `inout`: a `s[lo..hi]` view lent so is lowered from its place
+    // expression by the Rust walk, which the plan does not follow.
+    fn body_any_call_lends(in self, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call {
                     continue;
                 }
                 for k in 0..self.program.op(inc(i.a)) {
@@ -4997,6 +5097,7 @@ impl Gen {
                     || pool.label == self.ops.seq_extend
                     || pool.label == self.ops.seq_str_reserve
                     || pool.label == self.ops.seq_with_capacity
+                    || self.ctx.names.spells(pool.label, in SUB_SLICE_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
