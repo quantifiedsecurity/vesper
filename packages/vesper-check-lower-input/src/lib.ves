@@ -26,6 +26,12 @@
 //   `regions_input_words` and `regions_from_source`, which runs the world
 //   task (`seq::check_world`, `tiled::check_world_adts`) over it
 //   in-process.
+// - atomics.ves: @vesper/check-loops-atomics' atomics task section (the
+//   prelude flags, the world's functions, the module's items and the
+//   lowered program's reads, writes and projections), for
+//   `atomics_input_words` and `atomics_from_source`, which runs
+//   `needs_prelude`, `needs_workers`, `check_world` and `check_program`
+//   over it in-process.
 //
 // `ir_check_from_source` goes on in-process: @vesper/place-ir-lower lowers
 // the stream, ircheck.ves writes the IR check's program section from the
@@ -37,22 +43,28 @@
 // tests/self_host_check_fip_input.rs the fip checks' diagnostics to
 // `fip::check_world`'s (`fip_from_source` and its mutants), and
 // tests/self_host_check_regions_input.rs the world task's diagnostics to
-// Rust's (`regions_from_source` and its mutants).
+// Rust's (`regions_from_source` and its mutants), and
+// tests/self_host_check_atomics_input.rs the atomics checks' diagnostics to
+// Rust's (`atomics_from_source` and its mutants).
 
 use @vesper/check-collect::{Collected, checked_collected, region_active};
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
-use @vesper/check-data::input::{Reader, put_world, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind};
 use @vesper/check-data::util::{copy_seq};
 use @vesper/check-fip::{check_fip_bytes};
+use @vesper/check-loops-atomics::{check_atomics_bytes};
 use @vesper/check-regions-seqs::{regions_seqs_world_bytes};
 use @vesper/check-world::{typing_input_words};
 use @vesper/ir-check::{ir_check_task};
-use @vesper/place-ir::{put_names, put_program, put_types};
+use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
 use @vesper/place-ir-lower::ast::{read_ast};
-use @vesper/place-ir-lower::lower::{l_new, lower_all};
+use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+use self::atomics::{
+    atomics_as_written, atomics_cell, atomics_mutant_count, atomics_section, ir_section, preludes
+};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks};
 use self::regions::{
@@ -103,6 +115,12 @@ const DECLINED_ADT_TABLE: u64 = 12;
 // The regions world task only: a `tiled(N)` width the context's 32-bit
 // `tile` word (N + 1) does not hold.
 const DECLINED_WIDE_TILE: u64 = 13;
+// The atomics task only: a node lacks a child the Rust AST always holds
+// (atomics.ves), so the Rust encoder's words are not known.
+const DECLINED_ATOMICS_SHAPE: u64 = 14;
+// The atomics task only: a lowered function's value types are not in id
+// order, which the checker's lookup (and the Rust `BTreeMap`) needs.
+const DECLINED_VALUE_ORDER: u64 = 15;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -233,6 +251,11 @@ fn lower_input(in source: Str) -> LowerInput {
         Option::Some(t) => t,
         Option::None => return declined(code),
     };
+    lower_typed(inout t)
+}
+
+// `lower_input` of a typed world.
+fn lower_typed(inout t: Typed) -> LowerInput {
     let facts = closure_facts(in t.ck);
     let section = lowering_section(inout t.ck.ctx, in t.w, sink facts);
     if section.foreign {
@@ -411,6 +434,199 @@ pub fn regions_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
         let answer = regions_check(in input);
         out.push(answer.len());
         out.extend(in answer.as_slice());
+    }
+    out
+}
+
+// @vesper/check-loops-atomics' atomics task input from a context and a
+// collected world (`atomics_vesper` of tests/self_host_check_loops_atomics.rs
+// over the checked world, as mutant `mutant` rewrites it): `PRODUCED`, the
+// context, then the atomics section (atomics.ves) and, with `lowered`
+// and for the world as written and its cell mutant, the Place IR of
+// `program` (else no functions), or a decline code. `checked` is the
+// count of bodies core typing checked.
+fn atomics_stream(
+    inout ctx: Ctx,
+    in w: Collected,
+    checked: u64,
+    mutant: u64,
+    in program: Program,
+    lowered: bool
+) -> ChunkSeq[u64] {
+    let section = atomics_section(inout ctx, in w, mutant);
+    if section.shape {
+        return status(DECLINED_ATOMICS_SHAPE);
+    }
+    if section.bodies != checked {
+        return status(DECLINED_UNCHECKED);
+    }
+    let mut ir = ChunkSeq::new[u64]();
+    if lowered && mutant <= atomics_cell() {
+        if !ir_section(inout ctx, in program, mutant == atomics_cell(), inout ir) {
+            return status(DECLINED_VALUE_ORDER);
+        }
+    } else {
+        ir.push(0);
+    }
+    if has_wide_literal(in ctx.types) {
+        return status(DECLINED_WIDE_LITERAL);
+    }
+    let mut out = status(PRODUCED);
+    put_names(inout out, in ctx.names);
+    put_types(inout out, in ctx.types);
+    put_world(in ctx.world, inout out);
+    out.extend(in section.words.as_slice());
+    out.extend(in ir.as_slice());
+    out
+}
+
+// The lowered program of a typed world (`lower_check_words`' lowering),
+// or None with the decline code in `code` (`lower_input_words`' codes, or
+// `DECLINED_LOWERING`).
+fn lowered_world(inout t: Typed, inout code: u64) -> Option[L] {
+    let lowering = lower_typed(inout t);
+    let first = word_at(in lowering.words, 0);
+    if first != PRODUCED {
+        code = first;
+        return Option::None;
+    }
+    let buf = le_bytes(in lowering.words, 1);
+    let bytes = buf.as_slice();
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let ast = read_ast(inout reader, in bytes, in ctx);
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 {
+        code = DECLINED_LOWERING;
+        return Option::None;
+    }
+    Option::Some(l)
+}
+
+// @vesper/check-loops-atomics' atomics task input of `source` after
+// `PRODUCED`, or a decline code (the typed world's: `DECLINED_WORLD`,
+// `DECLINED_COLLECT`, `DECLINED_REGION`, `DECLINED_TYPING`,
+// `DECLINED_ROWS`; for a world with the atomic prelude, whose Place IR
+// the checker reads, the lowering's: `DECLINED_FOREIGN`,
+// `DECLINED_UNCHECKED`, `DECLINED_WIDE_LITERAL`, `DECLINED_LOWERING`;
+// then `DECLINED_ATOMICS_SHAPE`, `DECLINED_UNCHECKED`,
+// `DECLINED_VALUE_ORDER` or `DECLINED_WIDE_LITERAL`). The context is the
+// one core typing ends with, or for a world with the atomic prelude the
+// lowering's (core typing's, with the names and types lowering adds).
+pub fn atomics_input_words(in source: Str) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed(in source, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    if !preludes(in t.w).atomic {
+        let empty = program_new();
+        return atomics_stream(
+            inout t.ck.ctx,
+            in t.w,
+            t.checked,
+            atomics_as_written(),
+            in empty,
+            false
+        );
+    }
+    let mut l = match lowered_world(inout t, inout code) {
+        Option::Some(l) => l,
+        Option::None => return status(code),
+    };
+    atomics_stream(inout l.ctx, in t.w, t.checked, atomics_as_written(), in l.program, true)
+}
+
+// Runs the atomics task over an atomics input stream: `PRODUCED` then its
+// text as `check_atomics` packs it (the prelude line, then the
+// diagnostics of `check_world` and `check_program`), or the stream's
+// decline code.
+fn atomics_check(in input: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let first = word_at(in input, 0);
+    if first != PRODUCED {
+        return status(first);
+    }
+    let buf = le_bytes(in input, 1);
+    let text = check_atomics_bytes(in buf.as_slice());
+    let mut out = status(PRODUCED);
+    out.extend(in text.as_slice());
+    out
+}
+
+// `needs_prelude`, `needs_workers`, `check_world` and `check_program` of
+// `source`'s checked world and lowered program from the source alone:
+// `PRODUCED` then the text, or a decline code (`atomics_input_words`'
+// codes).
+pub fn atomics_from_source(in source: Str) -> ChunkSeq[u64] {
+    atomics_check(in atomics_input_words(in source))
+}
+
+// Appends one mutant's answer (its word count, then the answer) to `out`;
+// the answer's decline code, or `PRODUCED`.
+fn put_answer(inout out: ChunkSeq[u64], in answer: ChunkSeq[u64]) -> u64 {
+    out.push(answer.len());
+    out.extend(in answer.as_slice());
+    word_at(in answer, 0)
+}
+
+// `atomics_from_source` of the world as written and of the differential's
+// mutants of it (atomics.ves; `cell_mutant` and `atomic_mutant` of
+// tests/self_host_check_loops_atomics.rs), on one typed world: `PRODUCED`,
+// then per mutant its answer's word count and the answer; or the typed
+// world's decline code, or a mutant's.
+//
+// A world with neither prelude answers every mutant as written: the
+// checker then runs neither `check_world` nor `check_program`, and its
+// prelude line reads only the module's items (and, for its shortcut, the
+// names they intern), which no mutant rewrites.
+pub fn atomics_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed(in source, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    let p = preludes(in t.w);
+    let mut out = status(PRODUCED);
+    if !p.atomic {
+        let empty = program_new();
+        let written = atomics_check(
+            in atomics_stream(
+                inout t.ck.ctx,
+                in t.w,
+                t.checked,
+                atomics_as_written(),
+                in empty,
+                false
+            )
+        );
+        for m in 0..atomics_mutant_count() {
+            let answer = if m == atomics_as_written() || !p.workers {
+                copy_seq(in written)
+            } else {
+                atomics_check(
+                    in atomics_stream(inout t.ck.ctx, in t.w, t.checked, m, in empty, false)
+                )
+            };
+            let first = put_answer(inout out, in answer);
+            if first != PRODUCED {
+                return status(first);
+            }
+        }
+        return out;
+    }
+    let mut l = match lowered_world(inout t, inout code) {
+        Option::Some(l) => l,
+        Option::None => return status(code),
+    };
+    for m in 0..atomics_mutant_count() {
+        let answer = atomics_check(
+            in atomics_stream(inout l.ctx, in t.w, t.checked, m, in l.program, true)
+        );
+        let first = put_answer(inout out, in answer);
+        if first != PRODUCED {
+            return status(first);
+        }
     }
     out
 }

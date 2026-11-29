@@ -1,0 +1,1426 @@
+// The atomics task section of @vesper/check-loops-atomics' input
+// (`check_atomics`: the task words `atomics_vesper` of
+// tests/self_host_check_loops_atomics.rs writes after the harness
+// context), written from the collected world's sources
+// (@vesper/check-collect) and the lowered program (@vesper/place-ir) into
+// a check-data context, as fip.ves writes the fip task section: names are
+// its symbols and types its type ids.
+//
+// The section is the world's two prelude flags (`atomic_prelude`,
+// `workers_prelude`), the world's functions in name order (`world_functions`:
+// `read_fns` of ast.ves), the module's items (`module_items`: `read_items`)
+// and the Place IR's `Read`, `Write` and `Project` instructions with each
+// function's locals, parameters and value types (`ir_section`: `read_ir`).
+//
+// Every node is written in pre-order as the Rust `AstEnc` writes it (kind,
+// start, end, then its words), with what the checker decides from the
+// world's declarations: a handler the checker skips (a capability effect
+// or an undeclared one), an operation clause it does not check, the result
+// a closure's function frame expects (an annotated `let`, or a parameter
+// of a non-generic world function called by name), and whether a
+// function's effect row may run on a `parallel_for` worker. A region block
+// is never written: a world whose `Region` effect is the built-in one is
+// declined before this section (lib.ves `typed`). A node missing a child
+// the Rust AST always holds marks the section (`shape`), and the world is
+// declined.
+//
+// A mutant (`ATOMICS_*`) rewrites the world as the Rust differential does
+// (`atomic_mutant` and `cell_mutant` of tests/self_host_check_loops_atomics.rs),
+// so the checker's diagnostics can be compared on worlds that are not
+// clean.
+
+use @vesper/ast::{
+    AdtNode, Ast, ConfNode, ExprNode, FieldNode, ItemNode, TraitNode, VariantNode, expr_at, list_at,
+    list_len, none, pat_at, type_at
+};
+use @vesper/check-collect::{
+    Collected, Entry, entry_at, key_text, name_is, name_text, shift_of, sorted_keys, word32
+};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/place-ir::{Op, Program};
+use @vesper-std/arena::{idx_from_raw};
+use self::ircheck::{sorted_syms};
+use self::section::{
+    arg_node, clause_node, effect_decl_node, effect_node, effects_node, flag, fn_node, impl_node,
+    name, name_str, param_node, record_at, stmt_node, ty
+};
+
+const NONE32: u32 = 4294967295;
+
+// The mutants of the Rust differential: the world as written with its
+// program, the program's `cell_mutant`, then `atomic_mutant` 1 to 8 of
+// the world (no program): every literal order rotated by 1 to 4, orders
+// made non-literal (5), `Atomic::new` calls made struct literals (6),
+// `parallel_for` data made `inout` (7) and its body a name that is not a
+// function (8).
+pub fn atomics_as_written() -> u64 {
+    0
+}
+
+pub fn atomics_cell() -> u64 {
+    1
+}
+
+// The number of mutants, the world as written included.
+pub fn atomics_mutant_count() -> u64 {
+    10
+}
+
+// `atomic_mutant`'s numbering: mutant `m` past the cell mutant is world
+// rewrite `m - atomics_cell()`: rotations 1 to 4, then these.
+const NON_LITERAL: u64 = 5;
+const STRUCT_LITERAL: u64 = 6;
+const INOUT_DATA: u64 = 7;
+const NOT_A_FUNCTION_BODY: u64 = 8;
+
+// The memory orders in `atomics::ORDERS` order, and their path prefix.
+const ORDER_COUNT: u64 = 5;
+// The positions of the orders in `ORDERS`.
+const AT_RELAXED: u64 = 0;
+const AT_ACQUIRE: u64 = 1;
+const AT_RELEASE: u64 = 2;
+const AT_ACQ_REL: u64 = 3;
+const ORDER_PREFIX: Str = "MemoryOrder::";
+const RELAXED: Str = "Relaxed";
+const ACQUIRE: Str = "Acquire";
+const RELEASE: Str = "Release";
+const ACQ_REL: Str = "AcqRel";
+const SEQ_CST: Str = "SeqCst";
+// The names the mutants write.
+const ORDER_VARIABLE: Str = "order";
+const NOT_A_FUNCTION: Str = "not_a_function";
+const ATOMIC_NEW: Str = "Atomic::new";
+const PARALLEL_FOR: Str = "parallel_for";
+const ATOMIC_TYPE: Str = "Atomic";
+const CELL_FIELD: Str = "cell";
+// The arguments of the calls the mutants rewrite.
+const ATOMIC_NEW_ARGS: u64 = 1;
+const PARALLEL_FOR_ARGS: u64 = 3;
+const PARALLEL_FOR_DATA: u64 = 0;
+const PARALLEL_FOR_BODY: u64 = 2;
+
+// `capability_effects::is_capability_effect`, `ffi_lowering`'s foreign
+// effect prefix and `fip::ALLOC_EFFECT` (`atomics::worker_row`).
+const CONST_TIME: Str = "ConstTime";
+const REALTIME: Str = "Realtime";
+const DET_FLOAT: Str = "DetFloat";
+const CONST_DENORM: Str = "ConstDenorm";
+const ISA: Str = "Isa";
+const FOREIGN_PREFIX: Str = "Ffi$";
+const ALLOC_EFFECT: Str = "Alloc";
+
+const SELF_NAME: Str = "self";
+
+// Pass words (`pass_word`: 0 In, 1 Inout, 2 Sink).
+const PASS_INOUT: u8 = 1;
+
+// The Rust `AstEnc` numbering of expressions (ast.ves of
+// @vesper/check-loops-atomics).
+const LX_LIT: u64 = 0;
+const LX_NAME: u64 = 1;
+const LX_TUPLE: u64 = 2;
+const LX_STRUCT: u64 = 3;
+const LX_BLOCK: u64 = 4;
+const LX_CALL: u64 = 5;
+const LX_FIELD: u64 = 6;
+const LX_TRY: u64 = 7;
+const LX_UNARY: u64 = 8;
+const LX_INDEX: u64 = 9;
+const LX_BINARY: u64 = 10;
+const LX_ASSIGN: u64 = 11;
+const LX_IF: u64 = 12;
+const LX_MATCH: u64 = 13;
+const LX_CLOSURE: u64 = 14;
+const LX_HANDLE: u64 = 15;
+const LX_LOOP: u64 = 16;
+const LX_FOR: u64 = 17;
+const LX_RANGE: u64 = 18;
+const LX_BREAK: u64 = 19;
+const LX_CONTINUE: u64 = 20;
+const LX_RETURN: u64 = 21;
+
+// The `AstEnc` numbering of patterns.
+const LP_WILD: u64 = 0;
+const LP_BIND: u64 = 1;
+const LP_LIT: u64 = 2;
+const LP_TUPLE: u64 = 3;
+const LP_CTOR: u64 = 4;
+
+// A block statement's tag: a `let`, or an expression.
+const STMT_LET: u64 = 0;
+const STMT_EXPR: u64 = 1;
+
+// A handler's flag bits: it has state, it is a region block (never
+// written: see above), the checker skips it.
+const HANDLE_STATE: u64 = 1;
+const HANDLE_SKIPPED: u64 = 4;
+
+// The item tags of `read_items`.
+const I_ADT: u64 = 0;
+const I_FUNCTION: u64 = 1;
+const I_EFFECT: u64 = 2;
+const I_IMPL: u64 = 3;
+const I_TRAIT: u64 = 4;
+const I_CONFORMANCE: u64 = 5;
+
+// The instruction tags of `read_ir`.
+const IR_READ: u64 = 0;
+const IR_WRITE: u64 = 1;
+const IR_PROJECT: u64 = 2;
+
+// @vesper/ast expression kinds.
+const A_LITERAL: u8 = 1;
+const A_NAME: u8 = 2;
+const A_TUPLE: u8 = 3;
+const A_STRUCT: u8 = 4;
+const A_BLOCK: u8 = 5;
+const A_CALL: u8 = 6;
+const A_FIELD: u8 = 7;
+const A_INDEX: u8 = 8;
+const A_TRY: u8 = 9;
+const A_UNARY: u8 = 10;
+const A_BINARY: u8 = 11;
+const A_ASSIGN: u8 = 12;
+const A_IF: u8 = 13;
+const A_MATCH: u8 = 14;
+const A_CLOSURE: u8 = 15;
+const A_HANDLE: u8 = 16;
+const A_LOOP: u8 = 17;
+const A_FOR: u8 = 18;
+const A_RANGE: u8 = 19;
+const A_BREAK: u8 = 20;
+const A_RETURN: u8 = 21;
+const A_CONTINUE: u8 = 22;
+
+// @vesper/ast pattern kinds.
+const AP_WILD: u8 = 1;
+const AP_BIND: u8 = 2;
+const AP_LITERAL: u8 = 3;
+const AP_TUPLE: u8 = 4;
+const AP_CTOR: u8 = 5;
+
+// @vesper/ast item kinds.
+const AI_ADT: u8 = 1;
+const AI_FUNCTION: u8 = 2;
+const AI_EFFECT: u8 = 3;
+const AI_IMPL: u8 = 4;
+const AI_TRAIT: u8 = 5;
+const AI_CONFORMANCE: u8 = 6;
+
+// @vesper/ast statement kind of a `let`, and type kinds.
+const AST_LET: u8 = 1;
+const T_FN: u8 = 3;
+const T_INFER: u8 = 5;
+
+// @vesper/ast lists of two-word records: a struct expression's fields
+// (name, value), a constructor pattern's fields (name, pattern) and a
+// match's arms (pattern, body).
+const STRUCT_FIELD_WIDTH: u64 = 2;
+const STRUCT_FIELD_VALUE: u64 = 1;
+const CTOR_FIELD_WIDTH: u64 = 2;
+const CTOR_FIELD_NAME: u64 = 0;
+const CTOR_FIELD_PATTERN: u64 = 1;
+const ARM_WIDTH: u64 = 2;
+const ARM_PATTERN: u64 = 0;
+const ARM_BODY: u64 = 1;
+
+// World table sources (`Entry.src` of check-collect).
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_WIDTH: u8 = 4;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+// Operand offsets of the Place IR rows (@vesper/place-ir's `operands` and
+// `header`). A function header's parameter: name, pass, projection count,
+// the projections, then type, start, end; after the parameters its result
+// and effect types, the bounds (pairs), the linear names, the values
+// (pairs) and the locals (pairs).
+const PARAM_COUNT: u64 = 2;
+const PARAM_PROJECTIONS: u64 = 3;
+const PARAM_TAIL_WORDS: u64 = 3;
+const RESULT_AND_EFFECTS: u64 = 2;
+const PAIR_WORDS: u64 = 2;
+const PAIR_SECOND: u64 = 1;
+// `read`: root, path. `write`: place. `project`: value, field.
+const READ_PATH: u64 = 1;
+const PROJECT_FIELD: u64 = 1;
+// A written place's separator.
+const DOT: u8 = 46;
+
+// What a body is written in: a world function (`world`, with the
+// checker's facts and the mutant's rewrite `rewrite`, 0 for none) or a
+// module item (`world: None` in the Rust encoder).
+copy struct Env {
+    world: bool,
+    rewrite: u64,
+}
+
+struct Ae {
+    out: ChunkSeq[u64],
+    // A node lacked a child the Rust AST always holds.
+    shape: bool,
+    // World functions with a body.
+    bodies: u64
+}
+
+fn push(inout ae: Ae, x: u64) {
+    ae.out.push(x);
+}
+
+fn span(inout ae: Ae, start: u32, end: u32, shift: u32) {
+    ae.out.push(add(widen_u64(start), widen_u64(shift)));
+    ae.out.push(add(widen_u64(end), widen_u64(shift)));
+}
+
+// ---------------------------------------------------------------- nodes
+
+fn item_node(in a: Ast, i: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
+}
+
+fn adt_node(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn variant_node(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: none(), named: false }
+    )
+}
+
+fn field_node(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 }
+    )
+}
+
+fn trait_node(in a: Ast, i: u32) -> TraitNode {
+    a.traits.get_or(
+        idx_from_raw[TraitNode](i),
+        TraitNode {
+            name: none(),
+            public: false,
+            generics: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn conf_node(in a: Ast, i: u32) -> ConfNode {
+    a.confs.get_or(
+        idx_from_raw[ConfNode](i),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: none(),
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: none(),
+            assoc: none(),
+            methods: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+// ---------------------------------------------------------------- text
+
+// The bytes of `s`.
+fn text_bytes(in s: String) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        match s.try_byte_at(i) {
+            Option::Some(b) => out.push(b),
+            Option::None => break,
+        }
+        i = inc(i);
+    }
+    out
+}
+
+fn bytes_start_with(in t: ChunkSeq[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    let n = p.len();
+    if t.len() < n {
+        return false;
+    }
+    for i in 0..n {
+        if t.try_get(i).unwrap_or(0) != p.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bytes_are(in t: ChunkSeq[u8], in s: Str) -> bool {
+    let b = s.as_bytes();
+    let n = b.len();
+    t.len() == n && bytes_start_with(in t, s)
+}
+
+fn text_is(in t: String, in s: Str) -> bool {
+    bytes_are(in text_bytes(in t), s)
+}
+
+// The memory order at `i` of `atomics::ORDERS`.
+fn order_at(i: u64) -> Str {
+    if i == AT_RELAXED {
+        RELAXED
+    } else if i == AT_ACQUIRE {
+        ACQUIRE
+    } else if i == AT_RELEASE {
+        RELEASE
+    } else if i == AT_ACQ_REL {
+        ACQ_REL
+    } else {
+        SEQ_CST
+    }
+}
+
+// The position in `ORDERS` of the order `MemoryOrder::X` spells, or
+// `ORDER_COUNT`.
+fn order_index(in t: String) -> u64 {
+    let bytes = text_bytes(in t);
+    if !bytes_start_with(in bytes, ORDER_PREFIX) {
+        return ORDER_COUNT;
+    }
+    let prefix = ORDER_PREFIX.as_bytes();
+    let from = prefix.len();
+    let mut rest = ChunkSeq::new[u8]();
+    for i in from..bytes.len() {
+        rest.push(bytes.try_get(i).unwrap_or(0));
+    }
+    for i in 0..ORDER_COUNT {
+        if bytes_are(in rest, order_at(i)) {
+            return i;
+        }
+    }
+    ORDER_COUNT
+}
+
+// The symbol a `Name` expression writes: its name, or the mutant's
+// rewrite of a literal order (`atomic_mutant` 1 to 5).
+fn name_expr(inout ctx: Ctx, in a: Ast, sym: u32, rewrite: u64) -> u64 {
+    if rewrite == 0 || rewrite > NON_LITERAL {
+        return name(inout ctx, in a, sym);
+    }
+    let t = name_text(in a, sym);
+    let i = order_index(in t);
+    if i == ORDER_COUNT {
+        return widen_u64(name_str(inout ctx, in t.as_str()));
+    }
+    if rewrite == NON_LITERAL {
+        return widen_u64(name_str(inout ctx, ORDER_VARIABLE));
+    }
+    let mut rotated = String::new();
+    rotated.push_str(in ORDER_PREFIX);
+    rotated.push_str(in order_at(wrapping_add(i, rewrite) % ORDER_COUNT));
+    widen_u64(name_str(inout ctx, in rotated.as_str()))
+}
+
+fn is_capability(in t: String) -> bool {
+    text_is(in t, CONST_TIME)
+        || text_is(in t, REALTIME)
+        || text_is(in t, DET_FLOAT)
+        || text_is(in t, CONST_DENORM)
+        || text_is(in t, ISA)
+}
+
+// `world.effects.get(name)`: whether the world declares the effect, its
+// operation count, and whether one of its operations is named `op`.
+copy struct EffectOps {
+    declared: bool,
+    ops: u64,
+    has_op: bool,
+}
+
+fn ops_in(in a: Ast, node: u32, in op: String) -> EffectOps {
+    let d = effect_decl_node(in a, node);
+    let n = list_len(in a, d.ops);
+    let mut found = false;
+    for i in 0..n {
+        let f = fn_node(in a, list_at(in a, d.ops, i));
+        let t = name_text(in a, f.name);
+        if text_is(in t, op.as_str()) {
+            found = true;
+        }
+    }
+    EffectOps { declared: true, ops: n, has_op: found }
+}
+
+fn effect_ops(in w: Collected, e: Entry, in op: String) -> EffectOps {
+    if e.src == SRC_BASE {
+        ops_in(in w.s.base, e.node, in op)
+    } else if e.src == SRC_MODULE {
+        ops_in(in w.s.module, e.node, in op)
+    } else if e.src == SRC_STRINGS {
+        ops_in(in w.s.strings, e.node, in op)
+    } else if e.src == SRC_WIDTH {
+        ops_in(in w.s.width, e.node, in op)
+    } else if e.src == SRC_ATOMICS {
+        ops_in(in w.s.atomics, e.node, in op)
+    } else if e.src == SRC_FLOATS {
+        ops_in(in w.s.floats, e.node, in op)
+    } else if e.src == SRC_SECRET {
+        ops_in(in w.s.secret, e.node, in op)
+    } else if e.src == SRC_REGION {
+        ops_in(in w.s.region, e.node, in op)
+    } else {
+        ops_in(in w.s.option, e.node, in op)
+    }
+}
+
+fn world_effect(in w: Collected, in effect: String, in op: String) -> EffectOps {
+    match w.c.effects.keys.lookup(in effect.as_str()) {
+        Option::Some(sym) => effect_ops(in w, entry_at(in w.c.effects, sym.id()), in op),
+        Option::None => EffectOps { declared: false, ops: 0, has_op: false },
+    }
+}
+
+// `atomics::worker_row` of effects node `effects` of `a`; a module item
+// (`world: None`) takes only the empty closed row.
+fn worker_row(in w: Collected, in a: Ast, effects: u32, world: bool) -> bool {
+    if effects == none() {
+        return true;
+    }
+    let n = effects_node(in a, effects);
+    if n.tail != none() {
+        return false;
+    }
+    let count = list_len(in a, n.instances);
+    if !world {
+        return count == 0;
+    }
+    let no_op = String::new();
+    for i in 0..count {
+        let e = effect_node(in a, list_at(in a, n.instances, i));
+        if e.label != none() {
+            return false;
+        }
+        let t = name_text(in a, e.name);
+        let foreign = bytes_start_with(in text_bytes(in t), FOREIGN_PREFIX);
+        let mut alloc = false;
+        if text_is(in t, ALLOC_EFFECT) {
+            let d = world_effect(in w, in t, in no_op);
+            alloc = d.declared && d.ops == 0;
+        }
+        if !is_capability(in t) && !foreign && !alloc {
+            return false;
+        }
+    }
+    true
+}
+
+// The type a call argument's closure is checked against, as its function
+// frame's expected result (`AstEnc::arg_expected`): the result of
+// parameter `i` of `x`, a non-generic world function, when that parameter
+// is not `inout`, has no projections and has a function type; else NONE32.
+fn hint_in(inout ctx: Ctx, in a: Ast, x: Entry, i: u64) -> u32 {
+    let f = fn_node(in a, x.node);
+    let mut generics = list_len(in a, f.generics);
+    let mut self_ty = none();
+    if x.imp != none() {
+        let b = impl_node(in a, x.imp);
+        generics = add(generics, list_len(in a, b.generics));
+        self_ty = b.ty;
+    }
+    if generics != 0 || i >= list_len(in a, f.params) {
+        return NONE32;
+    }
+    let p = param_node(in a, list_at(in a, f.params, i));
+    if p.pass == PASS_INOUT || list_len(in a, p.projections) != 0 {
+        return NONE32;
+    }
+    let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
+    let t = if self_ty != none() && infer && name_is(in a, p.name, SELF_NAME) {
+        self_ty
+    } else {
+        p.ty
+    };
+    if t == none() || type_at(in a, t).kind != T_FN {
+        return NONE32;
+    }
+    ty(inout ctx, in a, type_at(in a, t).b)
+}
+
+fn arg_hint(inout ctx: Ctx, in w: Collected, in callee: String, i: u64) -> u32 {
+    let x = match w.c.functions.keys.lookup(in callee.as_str()) {
+        Option::Some(sym) => entry_at(in w.c.functions, sym.id()),
+        Option::None => return NONE32,
+    };
+    if x.src == SRC_BASE {
+        hint_in(inout ctx, in w.s.base, x, i)
+    } else if x.src == SRC_MODULE {
+        hint_in(inout ctx, in w.s.module, x, i)
+    } else if x.src == SRC_STRINGS {
+        hint_in(inout ctx, in w.s.strings, x, i)
+    } else if x.src == SRC_WIDTH {
+        hint_in(inout ctx, in w.s.width, x, i)
+    } else if x.src == SRC_ATOMICS {
+        hint_in(inout ctx, in w.s.atomics, x, i)
+    } else if x.src == SRC_FLOATS {
+        hint_in(inout ctx, in w.s.floats, x, i)
+    } else if x.src == SRC_SECRET {
+        hint_in(inout ctx, in w.s.secret, x, i)
+    } else if x.src == SRC_REGION {
+        hint_in(inout ctx, in w.s.region, x, i)
+    } else {
+        hint_in(inout ctx, in w.s.option, x, i)
+    }
+}
+
+// Whether `x` is a closure whose result is `Infer`: only such a closure
+// reads the expected type its parent passes.
+fn closure_infers(in a: Ast, x: u32) -> bool {
+    if x == none() {
+        return false;
+    }
+    let n = expr_at(in a, x);
+    n.kind == A_CLOSURE && (n.c == none() || type_at(in a, n.c).kind == T_INFER)
+}
+
+// ---------------------------------------------------------------- patterns
+
+fn pattern(inout ae: Ae, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) {
+    if p == none() {
+        ae.shape = true;
+        push(inout ae, LP_WILD);
+        push(inout ae, 0);
+        push(inout ae, 0);
+        return;
+    }
+    let n = pat_at(in a, p);
+    if n.kind == AP_BIND {
+        push(inout ae, LP_BIND);
+        span(inout ae, n.start, n.end, shift);
+        push(inout ae, name(inout ctx, in a, n.a));
+    } else if n.kind == AP_TUPLE {
+        push(inout ae, LP_TUPLE);
+        span(inout ae, n.start, n.end, shift);
+        let k = list_len(in a, n.a);
+        push(inout ae, k);
+        for i in 0..k {
+            pattern(inout ae, inout ctx, in a, list_at(in a, n.a, i), shift);
+        }
+    } else if n.kind == AP_CTOR {
+        push(inout ae, LP_CTOR);
+        span(inout ae, n.start, n.end, shift);
+        push(inout ae, name(inout ctx, in a, n.a));
+        let k = list_len(in a, n.b) / CTOR_FIELD_WIDTH;
+        push(inout ae, k);
+        for i in 0..k {
+            let field = record_at(in a, n.b, i, CTOR_FIELD_WIDTH, CTOR_FIELD_NAME);
+            push(inout ae, name(inout ctx, in a, field));
+            pattern(
+                inout ae,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, CTOR_FIELD_WIDTH, CTOR_FIELD_PATTERN),
+                shift
+            );
+        }
+    } else if n.kind == AP_LITERAL {
+        push(inout ae, LP_LIT);
+        span(inout ae, n.start, n.end, shift);
+    } else {
+        if n.kind != AP_WILD {
+            ae.shape = true;
+        }
+        push(inout ae, LP_WILD);
+        span(inout ae, n.start, n.end, shift);
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+// A child the Rust AST always holds.
+fn kid(inout ae: Ae, inout ctx: Ctx, in w: Collected, in a: Ast, x: u32, shift: u32, env: Env) {
+    expr(inout ae, inout ctx, in w, in a, x, shift, env, NONE32);
+}
+
+// `Some(x)` written as 1 then `x`, `None` as 0.
+fn opt_kid(inout ae: Ae, inout ctx: Ctx, in w: Collected, in a: Ast, x: u32, shift: u32, env: Env) {
+    if x == none() {
+        push(inout ae, 0);
+    } else {
+        push(inout ae, 1);
+        kid(inout ae, inout ctx, in w, in a, x, shift, env);
+    }
+}
+
+// One expression (`AstEnc::expr_hinted`). `hint` is the result of the
+// function type the parent checks `x` against (NONE32 for none), which a
+// closure with an `Infer` result expects.
+fn expr(
+    inout ae: Ae,
+    inout ctx: Ctx,
+    in w: Collected,
+    in a: Ast,
+    x: u32,
+    shift: u32,
+    env: Env,
+    hint: u32
+) {
+    if x == none() {
+        ae.shape = true;
+        push(inout ae, LX_LIT);
+        push(inout ae, 0);
+        push(inout ae, 0);
+        return;
+    }
+    let n = expr_at(in a, x);
+    if n.kind == A_CALL {
+        call(inout ae, inout ctx, in w, in a, n, shift, env);
+        return;
+    }
+    if n.kind == A_CLOSURE {
+        push(inout ae, LX_CLOSURE);
+        span(inout ae, n.start, n.end, shift);
+        let k = list_len(in a, n.a);
+        push(inout ae, k);
+        for i in 0..k {
+            let p = param_node(in a, list_at(in a, n.a, i));
+            push(inout ae, widen_u64(ty(inout ctx, in a, p.ty)));
+        }
+        let result = ty(inout ctx, in a, n.c);
+        push(inout ae, widen_u64(result));
+        let infers = n.c == none() || type_at(in a, n.c).kind == T_INFER;
+        let expected = if infers && hint != NONE32 {
+            hint
+        } else {
+            result
+        };
+        push(inout ae, widen_u64(expected));
+        kid(inout ae, inout ctx, in w, in a, n.e, shift, env);
+        return;
+    }
+    if n.kind == A_HANDLE {
+        handle(inout ae, inout ctx, in w, in a, n, shift, env);
+        return;
+    }
+    if n.kind == A_BLOCK {
+        block(inout ae, inout ctx, in w, in a, n, shift, env);
+        return;
+    }
+    if n.kind == A_LITERAL {
+        push(inout ae, LX_LIT);
+        span(inout ae, n.start, n.end, shift);
+    } else if n.kind == A_NAME {
+        push(inout ae, LX_NAME);
+        span(inout ae, n.start, n.end, shift);
+        push(inout ae, name_expr(inout ctx, in a, n.a, env.rewrite));
+    } else if n.kind == A_TUPLE {
+        push(inout ae, LX_TUPLE);
+        span(inout ae, n.start, n.end, shift);
+        let k = list_len(in a, n.a);
+        push(inout ae, k);
+        for i in 0..k {
+            kid(inout ae, inout ctx, in w, in a, list_at(in a, n.a, i), shift, env);
+        }
+    } else if n.kind == A_STRUCT {
+        push(inout ae, LX_STRUCT);
+        span(inout ae, n.start, n.end, shift);
+        push(inout ae, name(inout ctx, in a, n.a));
+        let k = list_len(in a, n.b) / STRUCT_FIELD_WIDTH;
+        push(inout ae, k);
+        for i in 0..k {
+            let v = record_at(in a, n.b, i, STRUCT_FIELD_WIDTH, STRUCT_FIELD_VALUE);
+            kid(inout ae, inout ctx, in w, in a, v, shift, env);
+        }
+    } else if n.kind == A_FIELD {
+        push(inout ae, LX_FIELD);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+        push(inout ae, name(inout ctx, in a, n.b));
+    } else if n.kind == A_TRY {
+        push(inout ae, LX_TRY);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+    } else if n.kind == A_UNARY {
+        push(inout ae, LX_UNARY);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+    } else if n.kind == A_LOOP {
+        push(inout ae, LX_LOOP);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+    } else if n.kind == A_INDEX {
+        push(inout ae, LX_INDEX);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+        kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+    } else if n.kind == A_BINARY || n.kind == A_ASSIGN {
+        push(
+            inout ae,
+            if n.kind == A_BINARY {
+                LX_BINARY
+            } else {
+                LX_ASSIGN
+            }
+        );
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+        kid(inout ae, inout ctx, in w, in a, n.c, shift, env);
+    } else if n.kind == A_IF {
+        push(inout ae, LX_IF);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+        kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+        opt_kid(inout ae, inout ctx, in w, in a, n.c, shift, env);
+    } else if n.kind == A_MATCH {
+        push(inout ae, LX_MATCH);
+        span(inout ae, n.start, n.end, shift);
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+        let k = list_len(in a, n.b) / ARM_WIDTH;
+        push(inout ae, k);
+        for i in 0..k {
+            pattern(
+                inout ae,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, ARM_WIDTH, ARM_PATTERN),
+                shift
+            );
+            kid(
+                inout ae,
+                inout ctx,
+                in w,
+                in a,
+                record_at(in a, n.b, i, ARM_WIDTH, ARM_BODY),
+                shift,
+                env
+            );
+        }
+    } else if n.kind == A_FOR {
+        push(inout ae, LX_FOR);
+        span(inout ae, n.start, n.end, shift);
+        pattern(inout ae, inout ctx, in a, n.a, shift);
+        kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+        kid(inout ae, inout ctx, in w, in a, n.c, shift, env);
+    } else if n.kind == A_RANGE {
+        push(inout ae, LX_RANGE);
+        span(inout ae, n.start, n.end, shift);
+        push(inout ae, widen_u64(n.c));
+        kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+        kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+    } else if n.kind == A_BREAK || n.kind == A_RETURN {
+        push(
+            inout ae,
+            if n.kind == A_BREAK {
+                LX_BREAK
+            } else {
+                LX_RETURN
+            }
+        );
+        span(inout ae, n.start, n.end, shift);
+        opt_kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+    } else if n.kind == A_CONTINUE {
+        push(inout ae, LX_CONTINUE);
+        span(inout ae, n.start, n.end, shift);
+    } else {
+        ae.shape = true;
+        push(inout ae, LX_LIT);
+        span(inout ae, n.start, n.end, shift);
+    }
+}
+
+// A block: its statements (a `let` as its pattern, type and value, which
+// is checked against the type), then its tail.
+fn block(
+    inout ae: Ae,
+    inout ctx: Ctx,
+    in w: Collected,
+    in a: Ast,
+    n: ExprNode,
+    shift: u32,
+    env: Env
+) {
+    push(inout ae, LX_BLOCK);
+    span(inout ae, n.start, n.end, shift);
+    let k = list_len(in a, n.a);
+    push(inout ae, k);
+    for i in 0..k {
+        let st = stmt_node(in a, list_at(in a, n.a, i));
+        if st.kind == AST_LET {
+            push(inout ae, STMT_LET);
+            pattern(inout ae, inout ctx, in a, st.pat, shift);
+            push(inout ae, widen_u64(ty(inout ctx, in a, st.ty)));
+            let mut hint = NONE32;
+            if closure_infers(in a, st.value)
+                && st.ty != none()
+                && type_at(in a, st.ty).kind == T_FN
+            {
+                hint = ty(inout ctx, in a, type_at(in a, st.ty).b);
+            }
+            expr(inout ae, inout ctx, in w, in a, st.value, shift, env, hint);
+        } else {
+            push(inout ae, STMT_EXPR);
+            kid(inout ae, inout ctx, in w, in a, st.value, shift, env);
+        }
+    }
+    opt_kid(inout ae, inout ctx, in w, in a, n.b, shift, env);
+}
+
+// A call: its callee, explicit type arguments, then each argument's pass
+// and value, with the mutants' rewrites of `Atomic::new` and
+// `parallel_for` calls.
+fn call(
+    inout ae: Ae,
+    inout ctx: Ctx,
+    in w: Collected,
+    in a: Ast,
+    n: ExprNode,
+    shift: u32,
+    env: Env
+) {
+    let args = list_len(in a, n.c);
+    let types = list_len(in a, n.b);
+    let mut callee = String::new();
+    let mut named = false;
+    if n.a != none() && expr_at(in a, n.a).kind == A_NAME {
+        callee = name_text(in a, expr_at(in a, n.a).a);
+        named = true;
+    }
+    if env.rewrite == STRUCT_LITERAL && text_is(in callee, ATOMIC_NEW) && args == ATOMIC_NEW_ARGS {
+        push(inout ae, LX_STRUCT);
+        span(inout ae, n.start, n.end, shift);
+        push(inout ae, widen_u64(name_str(inout ctx, ATOMIC_TYPE)));
+        push(inout ae, ATOMIC_NEW_ARGS);
+        let arg = arg_node(in a, list_at(in a, n.c, 0));
+        kid(inout ae, inout ctx, in w, in a, arg.expr, shift, env);
+        return;
+    }
+    let workers = text_is(in callee, PARALLEL_FOR) && args == PARALLEL_FOR_ARGS;
+    push(inout ae, LX_CALL);
+    span(inout ae, n.start, n.end, shift);
+    kid(inout ae, inout ctx, in w, in a, n.a, shift, env);
+    push(inout ae, types);
+    for i in 0..types {
+        push(inout ae, widen_u64(ty(inout ctx, in a, list_at(in a, n.b, i))));
+    }
+    push(inout ae, args);
+    for i in 0..args {
+        let arg = arg_node(in a, list_at(in a, n.c, i));
+        if workers && env.rewrite == INOUT_DATA && i == PARALLEL_FOR_DATA {
+            push(inout ae, widen_u64(PASS_INOUT));
+        } else {
+            push(inout ae, widen_u64(arg.pass));
+        }
+        if workers && env.rewrite == NOT_A_FUNCTION_BODY && i == PARALLEL_FOR_BODY {
+            if arg.expr == none() {
+                ae.shape = true;
+            }
+            let body = expr_at(in a, arg.expr);
+            push(inout ae, LX_NAME);
+            span(inout ae, body.start, body.end, shift);
+            push(inout ae, widen_u64(name_str(inout ctx, NOT_A_FUNCTION)));
+        } else {
+            let mut hint = NONE32;
+            if env.world && types == 0 && named && closure_infers(in a, arg.expr) {
+                hint = arg_hint(inout ctx, in w, in callee, i);
+            }
+            expr(inout ae, inout ctx, in w, in a, arg.expr, shift, env, hint);
+        }
+    }
+}
+
+// A handler: its flags, the state value, the body, the return clause's
+// body, then each operation clause (whether the checker checks it, and
+// its body).
+fn handle(
+    inout ae: Ae,
+    inout ctx: Ctx,
+    in w: Collected,
+    in a: Ast,
+    n: ExprNode,
+    shift: u32,
+    env: Env
+) {
+    let effect = name_text(in a, effect_node(in a, n.a).name);
+    let clauses = list_len(in a, n.e);
+    if n.a == none() || clauses == 0 {
+        ae.shape = true;
+    }
+    let no_op = String::new();
+    let declared = world_effect(in w, in effect, in no_op).declared;
+    let skipped = env.world && (is_capability(in effect) || !declared);
+    let mut flags: u64 = 0;
+    if n.b != none() {
+        flags = flags | HANDLE_STATE;
+    }
+    if skipped {
+        flags = flags | HANDLE_SKIPPED;
+    }
+    push(inout ae, LX_HANDLE);
+    span(inout ae, n.start, n.end, shift);
+    push(inout ae, flags);
+    if n.b != none() {
+        kid(inout ae, inout ctx, in w, in a, n.c, shift, env);
+    }
+    kid(inout ae, inout ctx, in w, in a, n.d, shift, env);
+    let ret = clause_node(in a, list_at(in a, n.e, 0));
+    kid(inout ae, inout ctx, in w, in a, ret.body, shift, env);
+    let ops = if clauses == 0 {
+        0
+    } else {
+        wrapping_sub(clauses, 1)
+    };
+    push(inout ae, ops);
+    for i in 1..clauses {
+        let c = clause_node(in a, list_at(in a, n.e, i));
+        let mut checked = true;
+        if env.world {
+            let op = name_text(in a, c.name);
+            let d = world_effect(in w, in effect, in op);
+            checked = !d.declared || d.has_op;
+        }
+        push(inout ae, flag(checked));
+        kid(inout ae, inout ctx, in w, in a, c.body, shift, env);
+    }
+}
+
+// ---------------------------------------------------------------- functions
+
+// One function record (`AstEnc::function`): name, generics, whether its
+// row may run on a worker, parameters (pass, type), result, body. A world
+// function is written under its world key, with its `impl` block's
+// generics and `self` type (`World::collect`).
+fn fn_words(
+    inout ae: Ae,
+    inout ctx: Ctx,
+    in w: Collected,
+    in a: Ast,
+    node: u32,
+    imp: u32,
+    key: u32,
+    shift: u32,
+    env: Env
+) {
+    let f = fn_node(in a, node);
+    if key == NONE32 {
+        push(inout ae, name(inout ctx, in a, f.name));
+    } else {
+        push(inout ae, widen_u64(key));
+    }
+    let mut generics = list_len(in a, f.generics);
+    let mut self_ty = none();
+    if imp != none() {
+        let b = impl_node(in a, imp);
+        generics = add(generics, list_len(in a, b.generics));
+        self_ty = b.ty;
+    }
+    push(inout ae, generics);
+    push(inout ae, flag(worker_row(in w, in a, f.effects, env.world)));
+    let k = list_len(in a, f.params);
+    push(inout ae, k);
+    for i in 0..k {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        push(inout ae, widen_u64(p.pass));
+        let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
+        if self_ty != none() && infer && name_is(in a, p.name, SELF_NAME) {
+            push(inout ae, widen_u64(ty(inout ctx, in a, self_ty)));
+        } else {
+            push(inout ae, widen_u64(ty(inout ctx, in a, p.ty)));
+        }
+    }
+    push(inout ae, widen_u64(ty(inout ctx, in a, f.result)));
+    if f.body == none() {
+        push(inout ae, 0);
+    } else {
+        if env.world {
+            ae.bodies = inc(ae.bodies);
+        }
+        push(inout ae, 1);
+        kid(inout ae, inout ctx, in w, in a, f.body, shift, env);
+    }
+}
+
+fn world_fn(inout ae: Ae, inout ctx: Ctx, in w: Collected, x: Entry, key: u32, env: Env) {
+    let sh = shift_of(in w.s, x.src);
+    if x.src == SRC_BASE {
+        fn_words(inout ae, inout ctx, in w, in w.s.base, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_MODULE {
+        fn_words(inout ae, inout ctx, in w, in w.s.module, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_STRINGS {
+        fn_words(inout ae, inout ctx, in w, in w.s.strings, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_WIDTH {
+        fn_words(inout ae, inout ctx, in w, in w.s.width, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_ATOMICS {
+        fn_words(inout ae, inout ctx, in w, in w.s.atomics, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_FLOATS {
+        fn_words(inout ae, inout ctx, in w, in w.s.floats, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_SECRET {
+        fn_words(inout ae, inout ctx, in w, in w.s.secret, x.node, x.imp, key, sh, env);
+    } else if x.src == SRC_REGION {
+        fn_words(inout ae, inout ctx, in w, in w.s.region, x.node, x.imp, key, sh, env);
+    } else {
+        fn_words(inout ae, inout ctx, in w, in w.s.option, x.node, x.imp, key, sh, env);
+    }
+}
+
+// A list of functions of a module item: the count, then each.
+fn fn_list(inout ae: Ae, inout ctx: Ctx, in w: Collected, list: u32, env: Env) {
+    let k = list_len(in w.s.module, list);
+    push(inout ae, k);
+    for i in 0..k {
+        let f = list_at(in w.s.module, list, i);
+        fn_words(inout ae, inout ctx, in w, in w.s.module, f, none(), NONE32, 0, env);
+    }
+}
+
+// The module items (`module_items`): per item its tag, then an ADT's name
+// and the types of every variant's fields; a function; an effect's,
+// trait's or conformance's functions; an `impl`'s type and methods.
+fn module_items(inout ae: Ae, inout ctx: Ctx, in w: Collected) {
+    let env = Env { world: false, rewrite: 0 };
+    let count = w.s.module.m_items.len();
+    push(inout ae, count);
+    for i in 0..count {
+        let item = item_node(in w.s.module, word32(in w.s.module.m_items, i));
+        if item.kind == AI_ADT {
+            let d = adt_node(in w.s.module, item.node);
+            push(inout ae, I_ADT);
+            push(inout ae, name(inout ctx, in w.s.module, d.name));
+            let mut types = ChunkSeq::new[u64]();
+            for v in 0..list_len(in w.s.module, d.variants) {
+                let variant = variant_node(in w.s.module, list_at(in w.s.module, d.variants, v));
+                for f in 0..list_len(in w.s.module, variant.fields) {
+                    let field = field_node(
+                        in w.s.module,
+                        list_at(in w.s.module, variant.fields, f)
+                    );
+                    types.push(widen_u64(ty(inout ctx, in w.s.module, field.ty)));
+                }
+            }
+            push(inout ae, types.len());
+            ae.out.extend(in types.as_slice());
+        } else if item.kind == AI_FUNCTION {
+            push(inout ae, I_FUNCTION);
+            fn_words(inout ae, inout ctx, in w, in w.s.module, item.node, none(), NONE32, 0, env);
+        } else if item.kind == AI_EFFECT {
+            push(inout ae, I_EFFECT);
+            fn_list(inout ae, inout ctx, in w, effect_decl_node(in w.s.module, item.node).ops, env);
+        } else if item.kind == AI_IMPL {
+            let b = impl_node(in w.s.module, item.node);
+            push(inout ae, I_IMPL);
+            push(inout ae, widen_u64(ty(inout ctx, in w.s.module, b.ty)));
+            fn_list(inout ae, inout ctx, in w, b.methods, env);
+        } else if item.kind == AI_TRAIT {
+            push(inout ae, I_TRAIT);
+            fn_list(inout ae, inout ctx, in w, trait_node(in w.s.module, item.node).methods, env);
+        } else if item.kind == AI_CONFORMANCE {
+            push(inout ae, I_CONFORMANCE);
+            fn_list(inout ae, inout ctx, in w, conf_node(in w.s.module, item.node).methods, env);
+        } else {
+            ae.shape = true;
+            push(inout ae, I_TRAIT);
+            push(inout ae, 0);
+        }
+    }
+}
+
+// `world.atomic_prelude` and `world.workers_prelude`: the atomics prelude
+// the world collected declares the `Atomic` cell type, and `parallel_for`.
+pub copy struct Preludes {
+    atomic: bool,
+    workers: bool,
+}
+
+pub fn preludes(in w: Collected) -> Preludes {
+    let mut p = Preludes { atomic: false, workers: false };
+    for i in 0..w.s.atomics.m_items.len() {
+        let item = item_node(in w.s.atomics, word32(in w.s.atomics.m_items, i));
+        if item.kind == AI_ADT
+            && name_is(in w.s.atomics, adt_node(in w.s.atomics, item.node).name, ATOMIC_TYPE)
+        {
+            p.atomic = true;
+        }
+        if item.kind == AI_FUNCTION
+            && name_is(in w.s.atomics, fn_node(in w.s.atomics, item.node).name, PARALLEL_FOR)
+        {
+            p.workers = true;
+        }
+    }
+    p
+}
+
+// The atomics task section before its Place IR: the prelude flags, the
+// world's functions and the module's items. `shape` says whether a node
+// lacked a child the Rust AST holds, and `bodies` counts the world
+// functions with a body.
+pub struct AtomicsSection {
+    words: ChunkSeq[u64],
+    shape: bool,
+    bodies: u64
+}
+
+pub fn atomics_section(inout ctx: Ctx, in w: Collected, mutant: u64) -> AtomicsSection {
+    let mut ae = Ae { out: ChunkSeq::new[u64](), shape: false, bodies: 0 };
+    let p = preludes(in w);
+    push(inout ae, flag(p.atomic));
+    push(inout ae, flag(p.workers));
+    let rewrite = if mutant > atomics_cell() {
+        wrapping_sub(mutant, atomics_cell())
+    } else {
+        0
+    };
+    let env = Env { world: true, rewrite: rewrite };
+    let functions = sorted_keys(in w.c.functions);
+    push(inout ae, functions.len());
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        let key = key_text(in w.c.functions, id);
+        let sym = name_str(inout ctx, in key.as_str());
+        world_fn(inout ae, inout ctx, in w, entry_at(in w.c.functions, id), sym, env);
+    }
+    module_items(inout ae, inout ctx, in w);
+    AtomicsSection { words: ae.out, shape: ae.shape, bodies: ae.bodies }
+}
+
+// ---------------------------------------------------------------- Place IR
+
+// Whether type `t` is `Atomic[T]` (`atomics::cell_type`).
+fn is_cell(in ctx: Ctx, atomic: u32, t: u64) -> bool {
+    if atomic == NONE32 {
+        return false;
+    }
+    let node = ctx.types.node(n32(t));
+    node.kind == TyKind::Named && node.name == atomic && node.n == 1
+}
+
+// The type of value `v` in the pairs at `values`, or None.
+fn value_type(in p: Program, values: u64, v: u64) -> Option[u64] {
+    let n = p.op(values);
+    for i in 0..n {
+        let at = add(inc(values), wrapping_mul(i, PAIR_WORDS));
+        if p.op(at) == v {
+            return Option::Some(p.op(add(at, PAIR_SECOND)));
+        }
+    }
+    Option::None
+}
+
+// The root of written place `place` (`place.split('.').next()`), as a
+// symbol (NONE32 when it was never interned).
+fn place_root(in names: Names, place: u32) -> u32 {
+    let mut root = ChunkSeq::new[u8]();
+    for i in 0..names.size(place) {
+        let b = names.byte(place, i);
+        if b == DOT {
+            break;
+        }
+        root.push(b);
+    }
+    names.lookup(in root.as_slice())
+}
+
+// One function of `ir_section`: name, locals, parameters, values (pairs
+// of name or value and type), then its `Read`, `Write` and `Project`
+// instructions in block order. With `cell`, every read, write and
+// projection of an `Atomic` root or value names the private cell
+// (`cell_mutant`). Returns whether the values are in id order (the order
+// the checker's lookup needs, and the Rust `BTreeMap`'s).
+fn ir_function(
+    inout ctx: Ctx,
+    in p: Program,
+    fi: u64,
+    cell: bool,
+    inout out: ChunkSeq[u64]
+) -> bool {
+    let f = p.function(fi);
+    let atomic = ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
+    let cell_sym = name_str(inout ctx, CELL_FIELD);
+    let params = f.ha;
+    let np = p.op(params);
+    let mut pos = inc(params);
+    let mut param_pairs = ChunkSeq::new[u64]();
+    param_pairs.push(np);
+    for i in 0..np {
+        let k = p.op(add(pos, PARAM_COUNT));
+        let tail = add(add(pos, PARAM_PROJECTIONS), k);
+        param_pairs.push(p.op(pos));
+        param_pairs.push(p.op(tail));
+        pos = add(tail, PARAM_TAIL_WORDS);
+    }
+    pos = add(pos, RESULT_AND_EFFECTS);
+    let bounds = p.op(pos);
+    pos = add(inc(pos), wrapping_mul(bounds, PAIR_WORDS));
+    let linear = p.op(pos);
+    let values = add(inc(pos), linear);
+    let nv = p.op(values);
+    let locals = add(inc(values), wrapping_mul(nv, PAIR_WORDS));
+    let nl = p.op(locals);
+    out.push(w(f.name));
+    out.push(nl);
+    for i in 0..wrapping_mul(nl, PAIR_WORDS) {
+        out.push(p.op(add(inc(locals), i)));
+    }
+    out.extend(in param_pairs.as_slice());
+    out.push(nv);
+    let mut ordered = true;
+    for i in 0..nv {
+        let at = add(inc(values), wrapping_mul(i, PAIR_WORDS));
+        if i != 0 && p.op(at) <= p.op(wrapping_sub(at, PAIR_WORDS)) {
+            ordered = false;
+        }
+        out.push(p.op(at));
+        out.push(p.op(add(at, PAIR_SECOND)));
+    }
+    // The parameter pairs in program operand form, for `root_type`.
+    let mut insts = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    for bi in 0..f.bc {
+        let bk = p.block(add(f.b0, bi));
+        for k in 0..bk.ic {
+            let i = p.inst(add(bk.i0, k));
+            if i.op == Op::Read {
+                let root = p.op(i.a);
+                let path = p.op(add(i.a, READ_PATH));
+                let mut segment: u64 = 0;
+                if p.path(path).n != 0 {
+                    segment = inc(w(p.path_name(path, 0)));
+                }
+                if cell && root_is_cell(in ctx, in p, atomic, locals, in param_pairs, root) {
+                    segment = inc(w(cell_sym));
+                }
+                insts.push(IR_READ);
+                insts.push(i.s0);
+                insts.push(i.s1);
+                insts.push(root);
+                insts.push(segment);
+                count = inc(count);
+            } else if i.op == Op::Write {
+                let mut place = p.op(i.a);
+                if cell {
+                    let root = place_root(in ctx.names, n32(place));
+                    if root != NONE32
+                        && root_is_cell(in ctx, in p, atomic, locals, in param_pairs, w(root))
+                    {
+                        let mut text = ChunkSeq::new[u8]();
+                        ctx.names.write(root, inout text);
+                        text.push(DOT);
+                        text.extend(in CELL_FIELD.as_bytes());
+                        place = w(ctx.names.intern(in text.as_slice()));
+                    }
+                }
+                insts.push(IR_WRITE);
+                insts.push(i.s0);
+                insts.push(i.s1);
+                insts.push(place);
+                count = inc(count);
+            } else if i.op == Op::Project {
+                let v = p.op(i.a);
+                let mut field = p.op(add(i.a, PROJECT_FIELD));
+                if cell {
+                    let cell_value = match value_type(in p, values, v) {
+                        Option::Some(t) => is_cell(in ctx, atomic, t),
+                        Option::None => false,
+                    };
+                    if cell_value {
+                        field = w(cell_sym);
+                    }
+                }
+                insts.push(IR_PROJECT);
+                insts.push(i.s0);
+                insts.push(i.s1);
+                insts.push(v);
+                insts.push(field);
+                count = inc(count);
+            }
+        }
+    }
+    out.push(count);
+    out.extend(in insts.as_slice());
+    ordered
+}
+
+// `root_type` over the locals at `locals` and the parameters' (name,
+// type) pairs, then `cell_type`.
+fn root_is_cell(
+    in ctx: Ctx,
+    in p: Program,
+    atomic: u32,
+    locals: u64,
+    in params: ChunkSeq[u64],
+    root: u64
+) -> bool {
+    let nl = p.op(locals);
+    for i in 0..nl {
+        let at = add(inc(locals), wrapping_mul(i, PAIR_WORDS));
+        if p.op(at) == root {
+            return is_cell(in ctx, atomic, p.op(add(at, PAIR_SECOND)));
+        }
+    }
+    let np = match params.try_get(0) {
+        Option::Some(n) => n,
+        Option::None => 0,
+    };
+    for i in 0..np {
+        let at = inc(wrapping_mul(i, PAIR_WORDS));
+        let name_word = match params.try_get(at) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if name_word == root {
+            let t = match params.try_get(add(at, PAIR_SECOND)) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            return is_cell(in ctx, atomic, t);
+        }
+    }
+    false
+}
+
+// The Place IR section (`ir_section`): the program's functions in name
+// order (the Rust program's `BTreeMap`). Returns whether every function's
+// values are in id order.
+pub fn ir_section(inout ctx: Ctx, in p: Program, cell: bool, inout out: ChunkSeq[u64]) -> bool {
+    let n = p.fn_count();
+    let mut names = ChunkSeq::with_capacity[u32](n);
+    for fi in 0..n {
+        names.push(p.function(fi).name);
+    }
+    let order = sorted_syms(in ctx.names, in names);
+    out.push(n);
+    let mut ordered = true;
+    for k in 0..order.len() {
+        let fn_name = u32_at(in order, k);
+        for fi in 0..n {
+            if p.function(fi).name == fn_name {
+                if !ir_function(inout ctx, in p, fi, cell, inout out) {
+                    ordered = false;
+                }
+                break;
+            }
+        }
+    }
+    ordered
+}
