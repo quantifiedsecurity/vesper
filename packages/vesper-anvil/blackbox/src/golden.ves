@@ -1,0 +1,141 @@
+const CARRIAGE_RETURN: u8 = 13;
+const LINE_FEED: u8 = 10;
+const SCRATCH_TOKEN: Str = "$SCRATCH";
+
+enum PathByte: _ {
+    Slash = 47,
+    Backslash = 92,
+    Space = 32,
+    Tab = 9,
+    Colon = 58,
+    DoubleQuote = 34,
+    SingleQuote = 39,
+    LeftParen = 40,
+    RightParen = 41,
+    LeftBracket = 91,
+    RightBracket = 93,
+}
+
+pub copy enum GoldenVerdict {
+    Matches,
+    Differs,
+    OutputTruncated
+}
+
+// Replace literal scratch paths and CRLF line endings. Keep all other bytes,
+// including trailing whitespace, so golden matching detects output drift.
+pub fn match_output(
+    in actual: Slice[u8],
+    in expected: Slice[u8],
+    in scratch: Str,
+    truncated: bool
+) -> GoldenVerdict {
+    if truncated {
+        return GoldenVerdict::OutputTruncated;
+    }
+    let normalized = normalize(in actual, in scratch.as_bytes());
+    let empty_path = "".as_bytes();
+    let fixture = normalize(in expected, in empty_path);
+    if same(in normalized.as_slice(), in fixture.as_slice()) {
+        GoldenVerdict::Matches
+    } else {
+        GoldenVerdict::Differs
+    }
+}
+
+fn path_boundary(byte: Option[u8]) -> bool {
+    match byte {
+        Option::None => true,
+        Option::Some(value) => value == PathByte::Space
+            || value == PathByte::Tab
+            || value == CARRIAGE_RETURN
+            || value == LINE_FEED
+            || value == PathByte::Colon
+            || value == PathByte::DoubleQuote
+            || value == PathByte::SingleQuote
+            || value == PathByte::LeftParen
+            || value == PathByte::RightParen
+            || value == PathByte::LeftBracket
+            || value == PathByte::RightBracket,
+    }
+}
+
+fn starts_at(in bytes: Slice[u8], start: u64, in prefix: Slice[u8]) -> bool {
+    if prefix.len() == 0 || prefix.len() > wrapping_sub(bytes.len(), start) {
+        return false;
+    }
+    if start != 0 && !path_boundary(bytes.try_get(wrapping_sub(start, 1))) {
+        return false;
+    }
+    let after = bytes.try_get(wrapping_add(start, prefix.len()));
+    if after != Option::Some(PathByte::Slash)
+        && after != Option::Some(PathByte::Backslash)
+        && !path_boundary(after)
+    {
+        return false;
+    }
+    let mut index = start;
+    for byte in prefix {
+        if bytes.try_get(index) != Option::Some(byte) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+fn normalize(in raw: Slice[u8], in scratch: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut pos: u64 = 0;
+    loop {
+        match raw.try_get(pos) {
+            Option::Some(byte) => {
+                let next = wrapping_add(pos, 1);
+                if starts_at(in raw, pos, in scratch) {
+                    bytes.extend(in SCRATCH_TOKEN.as_bytes());
+                    pos = wrapping_add(pos, scratch.len());
+                } else if byte == CARRIAGE_RETURN && raw.try_get(next) == Option::Some(LINE_FEED) {
+                    bytes.push(LINE_FEED);
+                    pos = wrapping_add(next, 1);
+                } else {
+                    bytes.push(byte);
+                    pos = next;
+                }
+            },
+            Option::None => {
+                break;
+            },
+        }
+    }
+    bytes
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index: u64 = 0;
+    for byte in left {
+        if right.try_get(index) != Option::Some(byte) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+test {
+    // @case scratch_and_windows_lines("error: C:\\scratch\\item.ves\r\n", "error: $SCRATCH\\item.ves\n", "C:\\scratch", false, GoldenVerdict::Matches)
+    // @case preserves_other_paths("/tmp/run-other /a/tmp/run", "/tmp/run-other /a/tmp/run", "/tmp/run", false, GoldenVerdict::Matches)
+    // @case preserves_spaces("hello \n", "hello\n", "", false, GoldenVerdict::Differs)
+    // @case refuses_prefix("same", "same", "", true, GoldenVerdict::OutputTruncated)
+    fn test_golden(
+        in actual: Str,
+        in fixture: Str,
+        in scratch: Str,
+        cut: bool,
+        expected: GoldenVerdict
+    ) -> bool {
+        match_output(in actual.as_bytes(), in fixture.as_bytes(), in scratch, cut) == expected
+    }
+}

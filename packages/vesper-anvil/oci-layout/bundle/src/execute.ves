@@ -1,0 +1,471 @@
+use @vesper-std/fs::{IoError, is_executable_path, kind_dir, read_nofollow_limit, symlink_metadata};
+use @vesper-std/process::{ExitStatus};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/blackbox::{
+    BlackBoxProc, Captured, CommandSpec, Limits, add_arg, discard, finish, poll, prepare, start,
+    stop
+};
+use @vesper/lsp-proof-run::json::{
+    ARRAY, NONE, STRING, Doc, failed, field, item, items, kind, parse, put_str_of, root, u64_value,
+    unique_field
+};
+use self::{BundleLease, bundle_path, release};
+use self::cgroup::{JOIN_CGROUP};
+
+const MAX_CONFIG_BYTES: u64 = 1048576;
+const MAX_USER_ID: u64 = 4294967294;
+const SLASH: u8 = 47;
+const NUL: u8 = 0;
+const EQUALS: u8 = 61;
+
+pub copy enum BundleRunError {
+    BundleRunRootful,
+    InvalidProcessSpec,
+    InvalidLauncher,
+    InvalidPodNetwork,
+    BundleExecutionFailed,
+}
+
+copy enum BundleNetwork {
+    Isolated,
+    Pod,
+}
+
+pub linear struct RunningBundle {
+    bundle: BundleLease,
+    process: BlackBoxProc,
+    network: BundleNetwork,
+}
+
+pub linear struct BundleStartFailure {
+    pub bundle: BundleLease,
+    pub reason: BundleRunError,
+}
+
+struct ProcessSpec {
+    args: ChunkSeq[String],
+    environment: ChunkSeq[String],
+    cwd: String,
+    uid: u64,
+    gid: u64,
+}
+
+fn child(in parent: Str, in name: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in parent);
+    path.push_str(in "/");
+    path.push_str(in name);
+    path
+}
+
+fn text(in doc: Doc, id: u64) -> Option[String] {
+    if kind(in doc, id) != STRING {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    put_str_of(inout bytes, in doc, id);
+    if bytes.as_slice().find_byte(NUL).is_some() {
+        return Option::None;
+    }
+    String::from_utf8(in bytes.as_slice())
+}
+
+fn strings(in doc: Doc, id: u64) -> Option[ChunkSeq[String]] {
+    if kind(in doc, id) != ARRAY {
+        return Option::None;
+    }
+    let mut values = ChunkSeq::new[String]();
+    for index in 0..items(in doc, id) {
+        match text(in doc, item(in doc, id, index)) {
+            Option::Some(value) => values.push(value),
+            Option::None => {
+                return Option::None;
+            },
+        }
+    }
+    Option::Some(values)
+}
+
+fn user_id(in doc: Doc, user: u64, in name: Str) -> Option[u64] {
+    match u64_value(in doc, unique_field(in doc, user, in name)) {
+        Option::Some(id) => if id <= MAX_USER_ID {
+            Option::Some(id)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn process_spec(in bundle: Str) -> Option[ProcessSpec] eff [Ffi[StdFs], Fail[IoError]] {
+    let config = child(in bundle, in "config.json");
+    let opened = read_nofollow_limit(in config.as_bytes(), wrapping_add(MAX_CONFIG_BYTES, 1));
+    if !opened.id.regular
+        || opened.id.size != opened.bytes.len()
+        || opened.id.size > MAX_CONFIG_BYTES
+    {
+        return Option::None;
+    }
+    let doc = parse(in opened.bytes.as_slice());
+    let process = unique_field(in doc, root(in doc), in "process");
+    let user = unique_field(in doc, process, in "user");
+    let groups = field(in doc, user, in "additionalGids");
+    if failed(in doc)
+        || (groups != NONE
+            && (unique_field(in doc, user, in "additionalGids") != groups
+                || kind(in doc, groups) != ARRAY
+                || items(in doc, groups) != 0))
+    {
+        return Option::None;
+    }
+    match (
+        strings(in doc, unique_field(in doc, process, in "args")),
+        strings(in doc, unique_field(in doc, process, in "env")),
+        text(in doc, unique_field(in doc, process, in "cwd")),
+        user_id(in doc, user, in "uid"),
+        user_id(in doc, user, in "gid")
+    ) {
+        (
+            Option::Some(args),
+            Option::Some(environment),
+            Option::Some(cwd),
+            Option::Some(uid),
+            Option::Some(gid)
+        ) => {
+            if args.len() == 0 || cwd.as_bytes().try_get(0) != Option::Some(SLASH) {
+                return Option::None;
+            }
+            Option::Some(ProcessSpec {
+                args: args,
+                environment: environment,
+                cwd: cwd,
+                uid: uid,
+                gid: gid
+            })
+        },
+        _ => Option::None,
+    }
+}
+
+fn add(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+fn number(inout spec: CommandSpec, value: u64) -> bool eff [Ffi[StdProcess]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    put_u64(inout bytes, value);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(number) => add(inout spec, in number.as_str()),
+        Option::None => false,
+    }
+}
+
+fn set_value(inout spec: CommandSpec, in item: Str) -> bool eff [Ffi[StdProcess]] {
+    let bytes = item.as_bytes();
+    let equals = match bytes.find_byte(EQUALS) {
+        Option::Some(equals) => equals,
+        Option::None => {
+            return false;
+        },
+    };
+    if equals == 0 {
+        return false;
+    }
+    match (
+        String::from_utf8(in bytes[0..equals]),
+        String::from_utf8(in bytes[wrapping_add(equals, 1)..bytes.len()])
+    ) {
+        (Option::Some(key), Option::Some(value)) => add(inout spec, in "--setenv")
+            && add(inout spec, in key.as_str())
+            && add(inout spec, in value.as_str()),
+        _ => false,
+    }
+}
+
+fn configure(
+    inout spec: CommandSpec,
+    in rootfs: Str,
+    in process: ProcessSpec,
+    network: BundleNetwork
+) -> bool eff [Ffi[StdProcess]] {
+    if !add(inout spec, in "--unshare-user")
+        || !add(inout spec, in "--disable-userns")
+        || !add(inout spec, in "--uid")
+        || !number(inout spec, process.uid)
+        || !add(inout spec, in "--gid")
+        || !number(inout spec, process.gid)
+        || !add(inout spec, in "--unshare-pid")
+        || !add(inout spec, in "--unshare-ipc")
+        || !add(inout spec, in "--unshare-uts")
+        || (network == BundleNetwork::Isolated && !add(inout spec, in "--unshare-net"))
+        || !add(inout spec, in "--die-with-parent")
+        || !add(inout spec, in "--cap-drop")
+        || !add(inout spec, in "ALL")
+        || !add(inout spec, in "--bind")
+        || !add(inout spec, in rootfs)
+        || !add(inout spec, in "/")
+        || !add(inout spec, in "--proc")
+        || !add(inout spec, in "/proc")
+        || !add(inout spec, in "--dev")
+        || !add(inout spec, in "/dev")
+        || !add(inout spec, in "--tmpfs")
+        || !add(inout spec, in "/tmp")
+        || !add(inout spec, in "--remount-ro")
+        || !add(inout spec, in "/")
+        || !add(inout spec, in "--chdir")
+        || !add(inout spec, in process.cwd.as_str())
+        || !add(inout spec, in "--clearenv")
+    {
+        return false;
+    }
+    for value in process.environment {
+        if !set_value(inout spec, in value.as_str()) {
+            return false;
+        }
+    }
+    if !add(inout spec, in "--") {
+        return false;
+    }
+    let mut first = true;
+    for value in process.args {
+        if first && value.as_bytes().len() == 0 {
+            return false;
+        }
+        first = false;
+        if !add(inout spec, in value.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bundle_command(
+    in lease: BundleLease,
+    in bubblewrap: Str,
+    limits: Limits,
+    network: BundleNetwork,
+    in launcher: Str,
+    in group: Str
+) -> Result[CommandSpec, BundleRunError] eff [
+    Ffi[AnvilBundle],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Fail[IoError]
+] {
+    if AnvilBundle::geteuid() == 0 {
+        return Result::Err(BundleRunError::BundleRunRootful);
+    }
+    if network == BundleNetwork::Pod {
+        let private = handle Fail[IoError] in {
+            self::pod_network::available()
+        } with {
+            return verified => verified,
+            raise(_, _) => false,
+        };
+        if !private {
+            return Result::Err(BundleRunError::InvalidPodNetwork);
+        }
+    }
+    if bubblewrap.as_bytes().try_get(0) != Option::Some(SLASH)
+        || !is_executable_path(in bubblewrap.as_bytes())
+    {
+        return Result::Err(BundleRunError::InvalidLauncher);
+    }
+    let bundle = bundle_path(in lease);
+    let rootfs = child(in bundle.as_str(), in "rootfs");
+    if symlink_metadata(in rootfs.as_str()).kind != kind_dir() {
+        return Result::Err(BundleRunError::InvalidProcessSpec);
+    }
+    let process = match process_spec(in bundle.as_str()) {
+        Option::Some(process) => process,
+        Option::None => {
+            return Result::Err(BundleRunError::InvalidProcessSpec);
+        },
+    };
+    let prepared = if group.as_bytes().len() == 0 {
+        prepare(in bubblewrap, in bundle.as_str(), limits)
+    } else {
+        prepare(in launcher, in bundle.as_str(), limits)
+    };
+    let mut spec = match prepared {
+        Result::Ok(spec) => spec,
+        Result::Err(_error) => {
+            return Result::Err(BundleRunError::InvalidLauncher);
+        },
+    };
+    let prefixed = group.as_bytes().len() == 0
+        || (add(inout spec, in JOIN_CGROUP)
+            && add(inout spec, in group)
+            && add(inout spec, in bubblewrap));
+    if !prefixed || !configure(inout spec, in rootfs.as_str(), in process, network) {
+        discard(sink spec);
+        return Result::Err(BundleRunError::InvalidProcessSpec);
+    }
+    Result::Ok(spec)
+}
+
+/// Run the bundle's OCI process in private Linux namespaces with bounded output.
+pub fn run_bundle(
+    in lease: BundleLease,
+    in bubblewrap: Str,
+    limits: Limits
+) -> Result[Captured, BundleRunError] eff [
+    Ffi[AnvilBundle],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Fail[IoError]
+] {
+    match bundle_command(in lease, in bubblewrap, limits, BundleNetwork::Isolated, in "", in "") {
+        Result::Ok(spec) => match @vesper-test/blackbox::run(sink spec) {
+            Result::Ok(output) => Result::Ok(output),
+            Result::Err(_) => Result::Err(BundleRunError::BundleExecutionFailed),
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+/// Transfer a bundle to a live process lease. A launch failure returns the idle bundle.
+pub fn start_bundle(
+    sink lease: BundleLease,
+    in bubblewrap: Str,
+    limits: Limits
+) -> Result[RunningBundle, BundleStartFailure] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    start_bundle_with_network(
+        sink lease,
+        in bubblewrap,
+        limits,
+        BundleNetwork::Isolated,
+        in "",
+        in ""
+    )
+}
+
+/// Start in the current pod's private loopback network. The kernel must show
+/// that this unprivileged user namespace owns the network and has only loopback.
+pub fn start_pod_bundle(
+    sink lease: BundleLease,
+    in bubblewrap: Str,
+    limits: Limits
+) -> Result[RunningBundle, BundleStartFailure] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    start_bundle_with_network(sink lease, in bubblewrap, limits, BundleNetwork::Pod, in "", in "")
+}
+
+pub fn start_grouped_pod_bundle(
+    sink lease: BundleLease,
+    in bubblewrap: Str,
+    in launcher: Str,
+    in group: Str,
+    limits: Limits
+) -> Result[RunningBundle, BundleStartFailure] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    if group.as_bytes().try_get(0) != Option::Some(SLASH)
+        || launcher.as_bytes().try_get(0) != Option::Some(SLASH)
+        || !is_executable_path(in launcher.as_bytes())
+    {
+        return Result::Err(BundleStartFailure {
+            bundle: lease,
+            reason: BundleRunError::InvalidLauncher
+        });
+    }
+    start_bundle_with_network(
+        sink lease,
+        in bubblewrap,
+        limits,
+        BundleNetwork::Pod,
+        in launcher,
+        in group
+    )
+}
+
+fn start_bundle_with_network(
+    sink lease: BundleLease,
+    in bubblewrap: Str,
+    limits: Limits,
+    network: BundleNetwork,
+    in launcher: Str,
+    in group: Str
+) -> Result[RunningBundle, BundleStartFailure] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    let command: Result[CommandSpec, BundleRunError] = handle Fail[IoError] in {
+        bundle_command(in lease, in bubblewrap, limits, network, in launcher, in group)
+    } with {
+        return value => value,
+        raise(_, _) => Result::Err(BundleRunError::InvalidProcessSpec),
+    };
+    match command {
+        Result::Ok(spec) => match start(sink spec) {
+            Result::Ok(process) => Result::Ok(RunningBundle {
+                bundle: lease,
+                process: process,
+                network: network,
+            }),
+            Result::Err(_) => Result::Err(BundleStartFailure {
+                bundle: lease,
+                reason: BundleRunError::BundleExecutionFailed,
+            }),
+        },
+        Result::Err(error) => Result::Err(BundleStartFailure { bundle: lease, reason: error }),
+    }
+}
+
+/// Wait for a loopback connection and optional banner while collecting service output.
+/// The caller retains the service lease on every outcome.
+pub fn await_pod_tcp(
+    inout running: RunningBundle,
+    in probe: Str,
+    port: u16,
+    in banner: Str,
+    timeout_ms: u64
+) -> Result[Unit, self::readiness::PodReadinessError] eff [
+    Ffi[AnvilBundle],
+    Ffi[StdFs],
+    Ffi[StdProcess]
+] {
+    if running.network != BundleNetwork::Pod {
+        return Result::Err(self::readiness::PodReadinessError::NotPodBundle);
+    }
+    let workspace = bundle_path(in running.bundle);
+    self::readiness::await_tcp(
+        inout running.process,
+        in workspace.as_str(),
+        in probe,
+        port,
+        in banner,
+        timeout_ms
+    )
+}
+
+/// Drain output and check for exit while retaining the lease. A zero wait checks immediately.
+pub fn poll_bundle(
+    inout running: RunningBundle,
+    wait_ms: u64
+) -> Result[Option[ExitStatus], BundleRunError] eff [Ffi[StdProcess]] {
+    match poll(inout running.process, wait_ms) {
+        Result::Ok(status) => Result::Ok(status),
+        Result::Err(_) => Result::Err(BundleRunError::BundleExecutionFailed),
+    }
+}
+
+/// Wait with the configured deadline, then release the process and its bundle.
+pub fn finish_bundle(
+    sink running: RunningBundle
+) -> Result[Captured, BundleRunError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let RunningBundle { bundle, process, network: _ } = running;
+    let output = finish(sink process);
+    release(sink bundle);
+    match output {
+        Result::Ok(captured) => Result::Ok(captured),
+        Result::Err(_) => Result::Err(BundleRunError::BundleExecutionFailed),
+    }
+}
+
+/// Stop the process group, then release its bundle.
+pub fn stop_bundle(
+    sink running: RunningBundle
+) -> Result[Captured, BundleRunError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let RunningBundle { bundle, process, network: _ } = running;
+    let output = stop(sink process);
+    release(sink bundle);
+    match output {
+        Result::Ok(captured) => Result::Ok(captured),
+        Result::Err(_) => Result::Err(BundleRunError::BundleExecutionFailed),
+    }
+}

@@ -1,0 +1,378 @@
+use self::filesystem::{FS_INPUTS};
+use @vesper-test/anvil::{NetworkPolicy};
+use @vesper-std/toml::{Doc, parse};
+
+const CONSUMER_NAME: Str = "@vesper-test/anvil-consumer";
+
+enum TextByte: _ {
+    Space = 32,
+    Quote = 34,
+    Slash = 47,
+    Colon = 58,
+    Backslash = 92,
+    Delete = 127,
+}
+
+pub copy enum OverlayError {
+    InvalidProductionManifest,
+    InvalidTestManifest,
+    InvalidTestCeiling,
+    InvalidDevelopmentDependency,
+}
+
+fn put(inout out: ChunkSeq[u8], in text: Str) {
+    out.extend(in text.as_bytes());
+}
+
+fn same(in bytes: Slice[u8], in value: Str) -> bool {
+    let target = value.as_bytes();
+    if bytes.len() != target.len() {
+        return false;
+    }
+    for index in 0..bytes.len() {
+        if bytes.try_get(index) != target.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+// Encode decoded text without allowing it to inject a TOML delimiter or a
+// second TOML field. Control characters are unsupported in suite metadata.
+fn write_quoted(inout out: ChunkSeq[u8], in bytes: Slice[u8], path: bool) -> bool {
+    out.push(TextByte::Quote);
+    if path {
+        put(inout out, in "../");
+    }
+    for byte in bytes {
+        if byte < TextByte::Space || byte == TextByte::Delete {
+            return false;
+        }
+        if byte == TextByte::Quote || byte == TextByte::Backslash {
+            out.push(TextByte::Backslash);
+        }
+        out.push(byte);
+    }
+    out.push(TextByte::Quote);
+    true
+}
+
+fn field_string(in doc: Doc, parent: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    match doc.field(parent, in key) {
+        Option::Some(id) => doc.string_bytes(id),
+        Option::None => Option::None,
+    }
+}
+
+fn write_string_array(inout out: ChunkSeq[u8], in doc: Doc, id: u32) -> bool {
+    let items = match doc.array_values(id) {
+        Option::Some(ids) => ids,
+        Option::None => {
+            return false;
+        },
+    };
+    put(inout out, in "[");
+    let mut first = true;
+    for item in items.as_slice() {
+        let value = match doc.string_bytes(item) {
+            Option::Some(bytes) => bytes,
+            Option::None => {
+                return false;
+            },
+        };
+        if !first {
+            put(inout out, in ", ");
+        }
+        if !write_quoted(inout out, in value.as_slice(), false) {
+            return false;
+        }
+        first = false;
+    }
+    put(inout out, in "]");
+    true
+}
+
+pub fn network_policy(in source: Slice[u8]) -> Option[NetworkPolicy] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(sandbox) => sandbox,
+        Option::None => {
+            return Option::Some(NetworkPolicy::HostLoopback);
+        },
+    };
+    match doc.field(sandbox, in "network_policy") {
+        Option::None => Option::Some(NetworkPolicy::HostLoopback),
+        Option::Some(field) => match doc.string_bytes(field) {
+            Option::Some(value) => {
+                if same(in value.as_slice(), in "hermetic_netns") {
+                    Option::Some(NetworkPolicy::IsolatedNetwork)
+                } else if same(in value.as_slice(), in "host_loopback") {
+                    Option::Some(NetworkPolicy::HostLoopback)
+                } else {
+                    Option::None
+                }
+            },
+            Option::None => Option::None,
+        },
+    }
+}
+
+fn ceiling(
+    inout out: ChunkSeq[u8],
+    in production: Doc,
+    package: u32,
+    in config: Doc,
+    root: u32
+) -> bool {
+    put(inout out, in "capability_ceiling = ");
+    match config.field(root, in "test-sandbox") {
+        Option::Some(sandbox) => {
+            let fields = match config.table_fields(sandbox) {
+                Option::Some(values) => values,
+                Option::None => {
+                    return false;
+                },
+            };
+            for field in fields {
+                let name = field.name.as_slice();
+                if !same(in name, in "test_capability_ceiling")
+                    && !same(in name, in "ci_missing_service")
+                    && !same(in name, in "network_policy")
+                    && !same(in name, in "scratch_quota_mib")
+                    && !same(in name, in FS_INPUTS)
+                {
+                    return false;
+                }
+            }
+            match config.field(sandbox, in "test_capability_ceiling") {
+                Option::Some(id) => {
+                    return write_string_array(inout out, in config, id);
+                },
+                Option::None => {},
+            }
+        },
+        Option::None => {},
+    }
+    match production.field(package, in "capability_ceiling") {
+        Option::Some(id) => write_string_array(inout out, in production, id),
+        Option::None => {
+            put(inout out, in "[]");
+            true
+        },
+    }
+}
+
+fn dependency(inout out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u32) -> bool {
+    let fields = match doc.table_fields(id) {
+        Option::Some(entries) => entries,
+        Option::None => {
+            return false;
+        },
+    };
+    if !write_quoted(inout out, in name, false) {
+        return false;
+    }
+    put(inout out, in " = { ");
+    let mut has_path = false;
+    let mut has_version = false;
+    let mut first = true;
+    for field in fields {
+        let key = field.name.as_slice();
+        if !first {
+            put(inout out, in ", ");
+        }
+        first = false;
+        if same(in key, in "version") || same(in key, in "path") {
+            let value = match doc.string_bytes(field.value) {
+                Option::Some(bytes) => bytes,
+                Option::None => {
+                    return false;
+                },
+            };
+            let path = same(in key, in "path");
+            if path {
+                let start = value.try_get(0);
+                if start == Option::None
+                    || start == Option::Some(TextByte::Slash)
+                    || start == Option::Some(TextByte::Backslash)
+                    || value.as_slice().find_byte(TextByte::Colon) != Option::None
+                {
+                    return false;
+                }
+                has_path = true;
+            } else {
+                has_version = true;
+            }
+            out.extend(in key);
+            put(inout out, in " = ");
+            if !write_quoted(inout out, in value.as_slice(), path) {
+                return false;
+            }
+        } else if same(in key, in "effects") {
+            put(inout out, in "effects = ");
+            if !write_string_array(inout out, in doc, field.value) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    put(inout out, in " }\n");
+    has_path && has_version
+}
+
+fn dev_dependencies(
+    inout out: ChunkSeq[u8],
+    in config: Doc,
+    root: u32,
+    in owner: Slice[u8]
+) -> bool {
+    let table = match config.field(root, in "dev-dependencies") {
+        Option::Some(id) => id,
+        Option::None => {
+            return true;
+        },
+    };
+    let fields = match config.table_fields(table) {
+        Option::Some(entries) => entries,
+        Option::None => {
+            return false;
+        },
+    };
+    let owner_text = match String::from_utf8(in owner) {
+        Option::Some(text) => text,
+        Option::None => {
+            return false;
+        },
+    };
+    for field in fields {
+        let name = field.name.as_slice();
+        if same(in name, in owner_text.as_str())
+            || same(in name, in CONSUMER_NAME)
+            || !dependency(inout out, in config, in name, field.value)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Emit a production-agnostic consumer manifest for a staging directory
+// directly inside the project. Dev paths in Anvil.toml are project-relative.
+pub fn consumer_manifest(
+    in production: Slice[u8],
+    in overlay: Slice[u8]
+) -> Result[ChunkSeq[u8], OverlayError] {
+    let prod = parse(in production);
+    let root = match prod.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidProductionManifest);
+        },
+    };
+    let package = match prod.field(root, in "package") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidProductionManifest);
+        },
+    };
+    let name = match field_string(in prod, package, in "name") {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidProductionManifest);
+        },
+    };
+    let version = match field_string(in prod, package, in "version") {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidProductionManifest);
+        },
+    };
+    let edition = match field_string(in prod, package, in "edition") {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidProductionManifest);
+        },
+    };
+    let config = parse(in overlay);
+    let cfg = match config.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidTestManifest);
+        },
+    };
+    let tables = match config.table_fields(cfg) {
+        Option::Some(values) => values,
+        Option::None => {
+            return Result::Err(OverlayError::InvalidTestManifest);
+        },
+    };
+    for table in tables {
+        let name = table.name.as_slice();
+        if !same(in name, in "dev-dependencies")
+            && !same(in name, in "test-sandbox")
+            && !same(in name, in "test-containers")
+            && !same(in name, in "test-artifacts")
+        {
+            return Result::Err(OverlayError::InvalidTestManifest);
+        }
+    }
+    let mut out = ChunkSeq::new[u8]();
+    put(inout out, in "[package]\nname = ");
+    if same(in name.as_slice(), in CONSUMER_NAME)
+        || !write_quoted(inout out, in CONSUMER_NAME.as_bytes(), false)
+    {
+        return Result::Err(OverlayError::InvalidProductionManifest);
+    }
+    put(inout out, in "\nversion = \"0.1.0\"\nedition = ");
+    if !write_quoted(inout out, in edition.as_slice(), false) {
+        return Result::Err(OverlayError::InvalidProductionManifest);
+    }
+    put(inout out, in "\nforbid_unsafe_ffi = true\n");
+    if !ceiling(inout out, in prod, package, in config, cfg) {
+        return Result::Err(OverlayError::InvalidTestCeiling);
+    }
+
+    put(inout out, in "\n\n[dependencies]\n");
+    if !write_quoted(inout out, in name.as_slice(), false) {
+        return Result::Err(OverlayError::InvalidProductionManifest);
+    }
+    put(inout out, in " = { path = \"..\", version = ");
+    let mut exact = ChunkSeq::new[u8]();
+    put(inout exact, in "=");
+    exact.extend(in version.as_slice());
+    if !write_quoted(inout out, in exact.as_slice(), false) {
+        return Result::Err(OverlayError::InvalidProductionManifest);
+    }
+    put(inout out, in " }\n");
+    if !dev_dependencies(inout out, in config, cfg, in name.as_slice()) {
+        return Result::Err(OverlayError::InvalidDevelopmentDependency);
+    }
+    Result::Ok(out)
+}
+
+test {
+    const LIBRARY: Str = "[package]\nname = '@vesper-test/library'\nversion = '0.1.0'\nedition = '2026'\ncapability_ceiling = ['Fail']\n";
+
+    fn test_owned_package_cannot_be_replaced_by_development_dependency() -> bool {
+        let test_config = "[dev-dependencies]\n'@vesper-test/library' = { version = '^0.1', path = '../other' }\n";
+        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes()) {
+            Result::Err(OverlayError::InvalidDevelopmentDependency) => true,
+            _ => false,
+        }
+    }
+
+    fn test_unsupported_sandbox_constraint_is_rejected() -> bool {
+        let test_config = "[test-sandbox]\nreuse_scope = 128\n";
+        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes()) {
+            Result::Err(OverlayError::InvalidTestCeiling) => true,
+            _ => false,
+        }
+    }
+}

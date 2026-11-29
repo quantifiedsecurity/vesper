@@ -1,0 +1,396 @@
+use @vesper-std/bytes::views::{rsplit_once, starts_with};
+use @vesper-std/fs::{
+    IoError, canonicalize, create_dir_mode, exists, kind_dir, not_found, read_nofollow_limit,
+    remove_dir, symlink_metadata, write
+};
+use @vesper-std/fs::sys::{os_close, os_open};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/anvil::{POD_WORKSPACE_PREFIX};
+
+const CGROUP2_SUPER_MAGIC: i64 = 0x63677270;
+const PRIVATE_DIRECTORY: u32 = 448;
+const BYTES_PER_MIB: u64 = 1048576;
+const CPU_PERIOD_US: u64 = 1000000;
+const MILLICORES_PER_CPU: u64 = 1000;
+pub const JOIN_CGROUP: Str = "--join-cgroup";
+const SERVICE_PREFIX: Str = "service-";
+const SLASH: u8 = 47;
+const HYPHEN: u8 = 45;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const CLEANUP_RETRIES: u64 = 100;
+const CLEANUP_INTERVAL_US: u32 = 10000;
+const OWNERSHIP_FILE: Str = "cgroup-scope";
+const MAX_SCOPE_PATH_BYTES: u64 = 4096;
+const MAX_CONTROL_BYTES: u64 = 128;
+const LF: u8 = 10;
+
+pub copy struct CgroupLimits {
+    pub memory_mib: u32,
+    pub cpu_millicores: u32,
+}
+
+pub copy enum CgroupError {
+    InvalidCgroupDelegation,
+    InvalidCgroupLimits,
+    CgroupSetupFailed,
+    CgroupCleanupFailed,
+}
+
+pub linear struct CgroupScope {
+    path: String,
+}
+
+fn joined(in parent: Str, in name: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in parent);
+    path.push_str(in "/");
+    path.push_str(in name);
+    path
+}
+
+fn cgroup2(in path: Str) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    if path.as_bytes().try_get(0) != Option::Some(SLASH) {
+        return false;
+    }
+    let mut error: u64 = 0;
+    let fd = os_open(in path.as_bytes(), 0, inout error);
+    if fd < 0 {
+        return false;
+    }
+    let mut stats = CgroupFsStats {
+        filesystem: 0,
+        block_size: 0,
+        blocks: 0,
+        free_blocks: 0,
+        available_blocks: 0,
+        files: 0,
+        free_files: 0,
+        filesystem_id: 0,
+        name_length: 0,
+        fragment_size: 0,
+        flags: 0,
+        spare0: 0,
+        spare1: 0,
+        spare2: 0,
+        spare3: 0,
+    };
+    let status = AnvilBundle::fstatfs(fd, inout stats);
+    os_close(fd);
+    status == 0 && stats.filesystem == CGROUP2_SUPER_MAGIC
+}
+
+fn valid_suite(in name: Slice[u8]) -> bool {
+    let prefix = POD_WORKSPACE_PREFIX.as_bytes();
+    if !starts_with(in name, in prefix) {
+        return false;
+    }
+    let mut digits: u64 = 0;
+    let mut separator = false;
+    for index in prefix.len()..name.len() {
+        let byte = match name.try_get(index) {
+            Option::Some(byte) => byte,
+            Option::None => {
+                return false;
+            },
+        };
+        if byte == HYPHEN && !separator && digits != 0 {
+            separator = true;
+            digits = 0;
+        } else if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+            digits = wrapping_add(digits, 1);
+        } else {
+            return false;
+        }
+    }
+    separator && digits != 0
+}
+
+fn valid_service(in name: Slice[u8]) -> bool {
+    let prefix = SERVICE_PREFIX.as_bytes();
+    if name.len() <= prefix.len() || !starts_with(in name, in prefix) {
+        return false;
+    }
+    for byte in name[prefix.len()..name.len()] {
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return false;
+        }
+    }
+    true
+}
+
+fn scoped_service(in path: Slice[u8]) -> bool {
+    let (parent_end, service) = match rsplit_once(in path, in "/".as_bytes()) {
+        Option::Some(split) => split,
+        Option::None => {
+            return false;
+        },
+    };
+    if !valid_service(in path[service..path.len()]) {
+        return false;
+    }
+    match rsplit_once(in path[0..parent_end], in "/".as_bytes()) {
+        Option::Some((_, suite)) => valid_suite(in path[suite..parent_end]),
+        Option::None => false,
+    }
+}
+
+fn scope_path(
+    in root: Str,
+    in workspace: Str
+) -> Option[String] eff [Ffi[AnvilBundle], Ffi[StdFs], Fail[IoError]] {
+    let bytes = workspace.as_bytes();
+    let mut start: u64 = 0;
+    for index in 0..bytes.len() {
+        if bytes.try_get(index) == Option::Some(SLASH) {
+            start = wrapping_add(index, 1);
+        }
+    }
+    if !valid_suite(in bytes[start..bytes.len()]) || !cgroup2(in root) {
+        return Option::None;
+    }
+    let unique = canonicalize(in root);
+    match (
+        String::from_utf8(in unique.as_slice()),
+        String::from_utf8(in bytes[start..bytes.len()])
+    ) {
+        (Option::Some(parent), Option::Some(name)) => Option::Some(joined(
+            in parent.as_str(),
+            in name.as_str()
+        )),
+        _ => Option::None,
+    }
+}
+
+fn write_control(in path: Str, in name: Str, in value: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let control = joined(in path, in name);
+    write(in control.as_str(), in value)
+}
+
+pub fn service_path(in scope: Str, index: u64) -> Option[String] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in SERVICE_PREFIX.as_bytes());
+    put_u64(inout name, index);
+    match String::from_utf8(in name.as_slice()) {
+        Option::Some(name) => Option::Some(joined(in scope, in name.as_str())),
+        Option::None => Option::None,
+    }
+}
+
+fn set_limit(
+    in path: Str,
+    in name: Str,
+    in value: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let control = joined(in path, in name);
+    write(in control.as_str(), in value);
+    let opened = read_nofollow_limit(in control.as_bytes(), MAX_CONTROL_BYTES);
+    let end = value.len();
+    opened.id.regular
+        && opened.bytes.len() == wrapping_add(end, 1)
+        && opened.bytes.try_get(end) == Option::Some(LF)
+        && opened.bytes[0..end].eq(in value)
+}
+
+fn configure(in path: Str, limits: CgroupLimits) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut memory = ChunkSeq::new[u8]();
+    put_u64(inout memory, wrapping_mul(widen_u64(limits.memory_mib), BYTES_PER_MIB));
+    if !set_limit(in path, in "memory.max", in memory.as_slice()) {
+        return false;
+    }
+    if limits.cpu_millicores != 0 {
+        let mut cpu = ChunkSeq::new[u8]();
+        let quota = wrapping_mul(
+            widen_u64(limits.cpu_millicores),
+            CPU_PERIOD_US / MILLICORES_PER_CPU
+        );
+        put_u64(inout cpu, quota);
+        cpu.extend(in " ".as_bytes());
+        put_u64(inout cpu, CPU_PERIOD_US);
+        return set_limit(in path, in "cpu.max", in cpu.as_slice());
+    }
+    true
+}
+
+fn remove_empty(in scope: Str) -> bool eff [Ffi[StdFs]] {
+    let failure = handle Fail[IoError] in {
+        let entries = list_dir_path(in scope.as_bytes());
+        for index in 0..entry_count(in entries) {
+            if entry_kind(in entries, index) == kind_dir() {
+                let from = entry_start(in entries, index);
+                let to = entry_end(in entries, index);
+                match String::from_utf8(in entries.bytes[from..to]) {
+                    Option::Some(name) => {
+                        if !valid_service(in name.as_bytes()) {
+                            return false;
+                        }
+                        let path = joined(in scope, in name.as_str());
+                        remove_dir(in path.as_str());
+                    },
+                    Option::None => {
+                        return false;
+                    },
+                }
+            }
+        }
+        remove_dir(in scope);
+        IoError { kind: 0, os: 0 }
+    } with {
+        return failure => failure,
+        raise(error, _) => error,
+    };
+    failure.kind == 0 || (failure.kind == not_found() && !exists(in scope))
+}
+
+fn remove_scope(in path: Str) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    if remove_empty(in path) {
+        return true;
+    }
+    let killed = handle Fail[IoError] in {
+        write_control(in path, in "cgroup.kill", in "1".as_bytes());
+        true
+    } with {
+        return killed => killed,
+        raise(_, _) => false,
+    };
+    if !killed {
+        return false;
+    }
+    for _ in 0..CLEANUP_RETRIES {
+        if remove_empty(in path) {
+            return true;
+        }
+        let _slept = AnvilBundle::usleep(CLEANUP_INTERVAL_US);
+    }
+    false
+}
+
+fn populate(
+    in path: Str,
+    in limits: ChunkSeq[CgroupLimits],
+    need_cpu: bool
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let controllers = if need_cpu { "+memory +cpu" } else { "+memory" };
+    write_control(in path, in "cgroup.subtree_control", in controllers.as_bytes());
+    let mut index: u64 = 0;
+    for limit in limits {
+        let target = match service_path(in path, index) {
+            Option::Some(target) => target,
+            Option::None => {
+                return false;
+            },
+        };
+        create_dir_mode(in target.as_str(), PRIVATE_DIRECTORY);
+        if !configure(in target.as_str(), limit) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+/// Create one kernel cgroup per service under an administrator-delegated cgroup v2 directory.
+pub fn acquire(
+    in root: Str,
+    in workspace: Str,
+    in limits: ChunkSeq[CgroupLimits]
+) -> Result[CgroupScope, CgroupError] eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    if AnvilBundle::geteuid() == 0 {
+        return Result::Err(CgroupError::InvalidCgroupDelegation);
+    }
+    if limits.len() == 0 {
+        return Result::Err(CgroupError::InvalidCgroupLimits);
+    }
+    let mut need_cpu = false;
+    for limit in limits {
+        if limit.memory_mib == 0 {
+            return Result::Err(CgroupError::InvalidCgroupLimits);
+        }
+        need_cpu = need_cpu || limit.cpu_millicores != 0;
+    }
+    let path = match handle Fail[IoError] in {
+        scope_path(in root, in workspace)
+    } with {
+        return path => path,
+        raise(_, _) => Option::None,
+    }
+    {
+        Option::Some(path) => path,
+        Option::None => {
+            return Result::Err(CgroupError::InvalidCgroupDelegation);
+        },
+    };
+    let created = handle Fail[IoError] in {
+        create_dir_mode(in path.as_str(), PRIVATE_DIRECTORY);
+        true
+    } with {
+        return created => created,
+        raise(_, _) => false,
+    };
+    if !created {
+        return Result::Err(CgroupError::InvalidCgroupDelegation);
+    }
+    let configured = handle Fail[IoError] in {
+        write_control(in workspace, in OWNERSHIP_FILE, in path.as_bytes());
+        populate(in path.as_str(), in limits, need_cpu)
+    } with {
+        return configured => configured,
+        raise(_, _) => false,
+    };
+    if configured {
+        Result::Ok(CgroupScope { path: path })
+    } else if remove_scope(in path.as_str()) {
+        Result::Err(CgroupError::CgroupSetupFailed)
+    } else {
+        Result::Err(CgroupError::CgroupCleanupFailed)
+    }
+}
+
+pub fn scope_directory(in scope: CgroupScope) -> String {
+    let mut dir = String::new();
+    dir.push_str(in scope.path.as_str());
+    dir
+}
+
+/// Move the calling process into its service cgroup before executing the workload.
+pub fn enter(in path: Str) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    if !scoped_service(in path.as_bytes()) || !cgroup2(in path) {
+        return false;
+    }
+    handle Fail[IoError] in {
+        write_control(in path, in "cgroup.procs", in "0".as_bytes());
+        true
+    } with {
+        return entered => entered,
+        raise(_, _) => false,
+    }
+}
+
+pub fn release(sink scope: CgroupScope) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    let CgroupScope { path } = scope;
+    remove_scope(in path.as_str())
+}
+
+/// Reap a runner-owned scope left behind after the supervisor stops.
+pub fn recover(in root: Str, in workspace: Str) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let owner = joined(in workspace, in OWNERSHIP_FILE);
+        let opened = read_nofollow_limit(in owner.as_bytes(), MAX_SCOPE_PATH_BYTES);
+        match scope_path(in root, in workspace) {
+            Option::Some(path) => {
+                if !opened.id.regular
+                    || !opened.bytes.as_slice().eq(in path.as_bytes())
+                    || symlink_metadata(in path.as_str()).kind != kind_dir()
+                {
+                    return false;
+                }
+                remove_scope(in path.as_str())
+            },
+            Option::None => false,
+        }
+    } with {
+        return cleaned => cleaned,
+        raise(error, _) => error.kind == not_found(),
+    }
+}

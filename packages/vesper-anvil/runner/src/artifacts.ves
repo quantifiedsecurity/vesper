@@ -1,0 +1,118 @@
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, canonicalize_path, is_executable_path};
+use @vesper-std/toml::{parse};
+use @vesper-test/anvil::artifact::{COMPILER_BINDING, binding_key};
+use self::report::{SuiteResult};
+
+enum PathByte: _ {
+    Nul = 0,
+    Slash = 47,
+    Backslash = 92,
+    Colon = 58,
+}
+
+pub struct SuiteVariable {
+    pub name: String,
+    pub value: String,
+}
+
+fn same(in left: Str, in right: Str) -> bool {
+    left == right
+}
+
+pub fn read_bindings(in source: Slice[u8]) -> Result[ChunkSeq[SuiteVariable], SuiteResult] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => {
+            return Result::Err(SuiteResult::InvalidManifest);
+        },
+    };
+    let mut bindings = ChunkSeq::new[SuiteVariable]();
+    let table = match doc.field(root, in "test-artifacts") {
+        Option::Some(table) => table,
+        Option::None => {
+            return Result::Ok(bindings);
+        },
+    };
+    let fields = match doc.table_fields(table) {
+        Option::Some(fields) => fields,
+        Option::None => {
+            return Result::Err(SuiteResult::InvalidArtifactBinding);
+        },
+    };
+    for field in fields {
+        let key = match String::from_utf8(in field.name.as_slice()) {
+            Option::Some(name) => binding_key(in name.as_str()),
+            Option::None => Option::None,
+        };
+        let (name, path) = match (key, doc.string_bytes(field.value)) {
+            (Option::Some(key), Option::Some(path)) => (key, path),
+            _ => {
+                return Result::Err(SuiteResult::InvalidArtifactBinding);
+            },
+        };
+        if same(in name.as_str(), in COMPILER_BINDING)
+            || path.len() == 0
+            || path.as_slice().find_byte(PathByte::Nul) != Option::None
+        {
+            return Result::Err(SuiteResult::InvalidArtifactBinding);
+        }
+        match String::from_utf8(in path.as_slice()) {
+            Option::Some(path) => bindings.push(SuiteVariable { name: name, value: path }),
+            Option::None => {
+                return Result::Err(SuiteResult::InvalidArtifactBinding);
+            },
+        }
+    }
+    Result::Ok(bindings)
+}
+
+pub fn resolve_project_path(
+    in base: Slice[u8],
+    in path: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let drive_root = path.try_get(1) == Option::Some(PathByte::Colon)
+        && (path.try_get(2) == Option::Some(PathByte::Slash)
+            || path.try_get(2) == Option::Some(PathByte::Backslash));
+    let windows_root = os() == os_windows()
+        && (drive_root || path.try_get(0) == Option::Some(PathByte::Backslash));
+    if path.try_get(0) == Option::Some(PathByte::Slash) || windows_root {
+        return canonicalize_path(in path);
+    }
+    let mut joined = ChunkSeq::new[u8]();
+    joined.extend(in base);
+    joined.push(PathByte::Slash);
+    joined.extend(in path);
+    canonicalize_path(in joined.as_slice())
+}
+
+pub fn export_bindings(
+    in base: Slice[u8],
+    in bindings: ChunkSeq[SuiteVariable]
+) -> Result[ChunkSeq[SuiteVariable], SuiteResult] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut exported = ChunkSeq::new[SuiteVariable]();
+    for binding in bindings {
+        let path = handle Fail[IoError] in {
+            let canonical = resolve_project_path(in base, in binding.value.as_bytes());
+            if is_executable_path(in canonical.as_slice()) {
+                String::from_utf8(in canonical.as_slice())
+            } else {
+                Option::None
+            }
+        } with {
+            return path => path,
+            raise(_, _) => Option::None,
+        };
+        match (path, String::from_utf8(in binding.name.as_bytes())) {
+            (Option::Some(path), Option::Some(name)) => exported.push(SuiteVariable {
+                name: name,
+                value: path,
+            }),
+            _ => {
+                return Result::Err(SuiteResult::ArtifactUnavailable);
+            },
+        }
+    }
+    Result::Ok(exported)
+}

@@ -1,0 +1,595 @@
+use @vesper-std/toml::{Doc, parse};
+use self::{
+    NamedPort, Readiness, ServiceLimits, ServiceOptions, image_readiness, make_tcp_readiness
+};
+
+const DEFAULT_READY_MS: u64 = 30000;
+const MAX_PORT: i64 = 65535;
+const MAX_MEMORY_MIB: i64 = 4294967295;
+pub const CGROUP_ROOT_ENV: Str = "ANVIL_CGROUP_ROOT";
+
+enum LabelByte: _ {
+    Digit0 = 48,
+    Digit9 = 57,
+    LowerA = 97,
+    LowerZ = 122,
+    Underscore = 95,
+    Dot = 46,
+    Slash = 47,
+    Colon = 58,
+    Backslash = 92,
+    ControlLimit = 32,
+    Delete = 127,
+}
+
+pub struct Service {
+    pub name: String,
+    pub image: String,
+    pub manifest_file: String,
+    pub options: ServiceOptions,
+    pub backend_preference: ChunkSeq[ServiceBackend],
+    pub reuse_scope: ServiceReuse,
+}
+
+pub copy enum ServiceBackend {
+    LinuxNamespace,
+    AetherSnapshot,
+    OciSocket,
+}
+
+pub copy enum ServiceReuse {
+    BackendDefault,
+    IsolatedSuite,
+    FreshTest,
+    SnapshotFork,
+}
+
+pub copy struct AvailableBackends {
+    pub linux_namespace: bool,
+    pub aether_snapshot: bool,
+    pub oci_socket: bool,
+    pub fresh_test: bool,
+}
+
+pub copy enum ServiceConfigError {
+    InvalidServiceDocument,
+    InvalidServiceTable,
+    InvalidServiceName(u64),
+    InvalidServiceDefinition(u64),
+}
+
+fn lower(byte: u8) -> bool {
+    byte >= LabelByte::LowerA && byte <= LabelByte::LowerZ
+}
+
+fn valid_name(in name: Slice[u8]) -> bool {
+    match name.try_get(0) {
+        Option::Some(first) => {
+            if !lower(first) {
+                return false;
+            }
+        },
+        Option::None => {
+            return false;
+        },
+    }
+    for byte in name {
+        if !lower(byte)
+            && byte != LabelByte::Underscore
+            && (byte < LabelByte::Digit0 || byte > LabelByte::Digit9)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_port_name(in name: Str) -> bool {
+    valid_name(in name.as_bytes())
+}
+
+fn local_file(in path: Str) -> bool {
+    let mut count: u64 = 0;
+    let mut only_dots = true;
+    for byte in path.as_bytes() {
+        if byte == LabelByte::Slash {
+            if count == 0 || (only_dots && count <= 2) {
+                return false;
+            }
+            count = 0;
+            only_dots = true;
+        } else {
+            if byte < LabelByte::ControlLimit
+                || byte == LabelByte::Delete
+                || byte == LabelByte::Backslash
+                || byte == LabelByte::Colon
+            {
+                return false;
+            }
+            count = wrapping_add(count, 1);
+            only_dots = only_dots && byte == LabelByte::Dot;
+        }
+    }
+    count != 0 && (!only_dots || count > 2)
+}
+
+fn field_string(in doc: Doc, id: u32, in key: Str) -> Option[String] {
+    match doc.field(id, in key) {
+        Option::Some(field) => match doc.string_bytes(field) {
+            Option::Some(value) => String::from_utf8(in value.as_slice()),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn field_integer(in doc: Doc, id: u32, in key: Str, default: i64) -> Option[i64] {
+    match doc.field(id, in key) {
+        Option::Some(field) => doc.integer(field),
+        Option::None => Option::Some(default),
+    }
+}
+
+fn same(in value: Str, in wanted: Str) -> bool {
+    value == wanted
+}
+
+fn read_limits(in doc: Doc, id: u32) -> Option[ServiceLimits] {
+    let memory = field_integer(in doc, id, in "memory_limit_mib", 0);
+    let port = field_integer(in doc, id, in "container_port", 0);
+    let probe = match doc.field(id, in "readiness_probe") {
+        Option::Some(field) => field,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let timeout = field_integer(in doc, probe, in "timeout_ms", wrapping_i64(DEFAULT_READY_MS));
+    match (memory, port, timeout) {
+        (Option::Some(mib), Option::Some(tcp), Option::Some(millis)) => {
+            if mib <= 0 || mib > MAX_MEMORY_MIB || tcp < 0 || tcp > MAX_PORT || millis <= 0 {
+                return Option::None;
+            }
+            Option::Some(ServiceLimits {
+                memory_mib: wrapping_u32(mib),
+                container_port: wrapping_u16(tcp),
+                readiness_timeout_ms: wrapping_u64(millis),
+            })
+        },
+        _ => Option::None,
+    }
+}
+
+fn read_ports(in doc: Doc, service: u32) -> Option[ChunkSeq[NamedPort]] {
+    let mut ports = ChunkSeq::new[NamedPort]();
+    let rows = match doc.field(service, in "expose_ports") {
+        Option::None => {
+            return Option::Some(ports);
+        },
+        Option::Some(field) => match doc.array_values(field) {
+            Option::Some(values) => values,
+            Option::None => {
+                return Option::None;
+            },
+        },
+    };
+    for value in rows {
+        match (
+            field_string(in doc, value, in "name"),
+            field_integer(in doc, value, in "container_port", 0)
+        ) {
+            (Option::Some(name), Option::Some(number)) => {
+                let fields = match doc.table_fields(value) {
+                    Option::Some(fields) => fields,
+                    Option::None => {
+                        return Option::None;
+                    },
+                };
+                if fields.len() != 2
+                    || !valid_port_name(in name.as_str())
+                    || number <= 0
+                    || number > MAX_PORT
+                {
+                    return Option::None;
+                }
+                let port = wrapping_u16(number);
+                for previous in ports {
+                    if previous.container_port == port || names_match(in previous.name, in name) {
+                        return Option::None;
+                    }
+                }
+                ports.push(NamedPort { name: name, container_port: port });
+            },
+            _ => {
+                return Option::None;
+            },
+        }
+    }
+    Option::Some(ports)
+}
+
+fn read_readiness(in doc: Doc, service: u32, in ports: ChunkSeq[NamedPort]) -> Option[Readiness] {
+    let probe = match doc.field(service, in "readiness_probe") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let kind = match field_string(in doc, probe, in "kind") {
+        Option::Some(value) => value,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    if same(in kind.as_str(), in "healthcheck") {
+        return Option::Some(image_readiness());
+    }
+    if !same(in kind.as_str(), in "tcp_banner") {
+        return Option::None;
+    }
+    let port = match field_string(in doc, probe, in "port") {
+        Option::Some(value) => value,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let banner = match doc.field(probe, in "banner") {
+        Option::None => String::new(),
+        Option::Some(_) => match field_string(in doc, probe, in "banner") {
+            Option::Some(value) => value,
+            Option::None => {
+                return Option::None;
+            },
+        },
+    };
+    let mut index: u64 = 0;
+    for candidate in ports {
+        if names_match(in candidate.name, in port) {
+            return make_tcp_readiness(index, sink banner);
+        }
+        index = wrapping_add(index, 1);
+    }
+    Option::None
+}
+
+fn read_options(in doc: Doc, id: u32) -> Option[ServiceOptions] {
+    match (
+        read_limits(in doc, id),
+        field_integer(in doc, id, in "cpu_millicores", 0),
+        read_ports(in doc, id)
+    ) {
+        (Option::Some(limits), Option::Some(cpu), Option::Some(ports)) => {
+            if cpu < 0
+                || cpu > MAX_MEMORY_MIB
+                || (cpu == 0 && doc.field(id, in "cpu_millicores").is_some())
+                || (doc.field(id, in "container_port").is_some()
+                    && doc.field(id, in "expose_ports").is_some())
+            {
+                return Option::None;
+            }
+            let readiness = match read_readiness(in doc, id, in ports) {
+                Option::Some(value) => value,
+                Option::None => {
+                    return Option::None;
+                },
+            };
+            Option::Some(ServiceOptions {
+                readiness: readiness,
+                limits: limits,
+                cpu_millicores: wrapping_u32(cpu),
+                ports: ports
+            })
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn endpoint_name(in service: Str, in port: Str) -> String {
+    let mut name = String::new();
+    name.push_str(in "ANVIL_");
+    name.push_str(in service);
+    if !same(in port, in "") {
+        name.push_str(in "_");
+        name.push_str(in port);
+    }
+    name.push_str(in "_PORT");
+    name
+}
+
+fn names_match(in first: String, in second: String) -> bool {
+    same(in first.as_str(), in second.as_str())
+}
+
+fn register_endpoint(inout used: ChunkSeq[String], sink key: String) -> bool {
+    for previous in used {
+        if names_match(in previous, in key) {
+            return false;
+        }
+    }
+    used.push(key);
+    true
+}
+
+fn supported_fields(in doc: Doc, id: u32) -> bool {
+    let fields = match doc.table_fields(id) {
+        Option::Some(rows) => rows,
+        Option::None => {
+            return false;
+        },
+    };
+    for field in fields {
+        let name = match String::from_utf8(in field.name.as_slice()) {
+            Option::Some(text) => text,
+            Option::None => {
+                return false;
+            },
+        };
+        if !same(in name.as_str(), in "oci_image")
+            && !same(in name.as_str(), in "manifest_file")
+            && !same(in name.as_str(), in "memory_limit_mib")
+            && !same(in name.as_str(), in "container_port")
+            && !same(in name.as_str(), in "cpu_millicores")
+            && !same(in name.as_str(), in "expose_ports")
+            && !same(in name.as_str(), in "readiness_probe")
+            && !same(in name.as_str(), in "backend_preference")
+            && !same(in name.as_str(), in "reuse_scope")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn backend_choices(in doc: Doc, id: u32) -> Option[ChunkSeq[ServiceBackend]] {
+    let mut preferences = ChunkSeq::new[ServiceBackend]();
+    let field = match doc.field(id, in "backend_preference") {
+        Option::Some(field) => field,
+        Option::None => {
+            preferences.push(ServiceBackend::OciSocket);
+            return Option::Some(preferences);
+        },
+    };
+    let choices = match doc.array_values(field) {
+        Option::Some(choices) => choices,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    for choice in choices {
+        let name = match doc.string_bytes(choice) {
+            Option::Some(bytes) => match String::from_utf8(in bytes.as_slice()) {
+                Option::Some(name) => name,
+                Option::None => {
+                    return Option::None;
+                },
+            },
+            Option::None => {
+                return Option::None;
+            },
+        };
+        let backend = if same(in name.as_str(), in "linux_netns") {
+            ServiceBackend::LinuxNamespace
+        } else if same(in name.as_str(), in "oci_socket") {
+            ServiceBackend::OciSocket
+        } else if same(in name.as_str(), in "aether_microvm") {
+            ServiceBackend::AetherSnapshot
+        } else {
+            return Option::None;
+        };
+        for previous in preferences {
+            if previous == backend {
+                return Option::None;
+            }
+        }
+        preferences.push(backend);
+    }
+    if preferences.len() == 0 {
+        Option::None
+    } else {
+        Option::Some(preferences)
+    }
+}
+
+fn read_reuse_scope(in doc: Doc, id: u32) -> Option[ServiceReuse] {
+    if doc.field(id, in "reuse_scope").is_none() {
+        return Option::Some(ServiceReuse::BackendDefault);
+    }
+    match field_string(in doc, id, in "reuse_scope") {
+        Option::Some(scope) => {
+            let name = scope.as_str();
+            if same(in name, in "per_suite_isolated_topic") {
+                Option::Some(ServiceReuse::IsolatedSuite)
+            } else if same(in name, in "per_test_fresh") {
+                Option::Some(ServiceReuse::FreshTest)
+            } else if same(in name, in "aether_snapshot_fork") {
+                Option::Some(ServiceReuse::SnapshotFork)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// Services with explicit TCP probes use the selected named port and banner.
+pub fn tcp_readiness(in service: Service) -> Option[u16] {
+    self::readiness_port(in service.options)
+}
+
+pub fn supports_backend(in service: Service, backend: ServiceBackend, fresh_test: bool) -> bool {
+    let scope_allowed = match service.reuse_scope {
+        ServiceReuse::BackendDefault => true,
+        ServiceReuse::IsolatedSuite => backend != ServiceBackend::OciSocket,
+        ServiceReuse::FreshTest => fresh_test,
+        ServiceReuse::SnapshotFork => backend == ServiceBackend::AetherSnapshot,
+    };
+    if !scope_allowed {
+        return false;
+    }
+    if (backend == ServiceBackend::LinuxNamespace && tcp_readiness(in service).is_none())
+        || (backend == ServiceBackend::OciSocket && service.manifest_file.as_bytes().len() == 0)
+    {
+        return false;
+    }
+    for allowed in service.backend_preference {
+        if allowed == backend {
+            return true;
+        }
+    }
+    false
+}
+
+fn available(backend: ServiceBackend, choices: AvailableBackends) -> bool {
+    match backend {
+        ServiceBackend::LinuxNamespace => choices.linux_namespace,
+        ServiceBackend::AetherSnapshot => choices.aether_snapshot,
+        ServiceBackend::OciSocket => choices.oci_socket,
+    }
+}
+
+fn common(in services: ChunkSeq[Service], backend: ServiceBackend, fresh_test: bool) -> bool {
+    for service in services {
+        if !supports_backend(in service, backend, fresh_test) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Use the first service's ordering among backends admitted by every service.
+pub fn select_backend(
+    in services: ChunkSeq[Service],
+    choices: AvailableBackends
+) -> Option[ServiceBackend] {
+    match services.try_get(0) {
+        Option::Some(first) => {
+            for backend in first.backend_preference {
+                if available(backend, choices) && common(in services, backend, choices.fresh_test) {
+                    return Option::Some(backend);
+                }
+            }
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// manifest_file paths are
+// relative to the project's root and cannot contain traversal components.
+pub fn read_services(in source: Slice[u8]) -> Result[ChunkSeq[Service], ServiceConfigError] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(ServiceConfigError::InvalidServiceDocument);
+        },
+    };
+    let entries = match doc.field(root, in "test-containers") {
+        Option::Some(id) => doc.table_fields(id),
+        Option::None => {
+            return Result::Ok(ChunkSeq::new[Service]());
+        },
+    };
+    let entries = match entries {
+        Option::Some(fields) => fields,
+        Option::None => {
+            return Result::Err(ServiceConfigError::InvalidServiceTable);
+        },
+    };
+    let mut services = ChunkSeq::new[Service]();
+    let mut endpoint_names = ChunkSeq::new[String]();
+    for field in entries {
+        let index = services.len();
+        if !valid_name(in field.name.as_slice()) {
+            return Result::Err(ServiceConfigError::InvalidServiceName(index));
+        }
+        let name = match String::from_utf8(in field.name.as_slice()) {
+            Option::Some(text) => text,
+            Option::None => {
+                return Result::Err(ServiceConfigError::InvalidServiceName(index));
+            },
+        };
+        let id = field.value;
+        if !supported_fields(in doc, id) {
+            return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+        }
+        let preferences = match backend_choices(in doc, id) {
+            Option::Some(preferences) => preferences,
+            Option::None => {
+                return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+            },
+        };
+        let reuse_scope = match read_reuse_scope(in doc, id) {
+            Option::Some(scope) => scope,
+            Option::None => {
+                return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+            },
+        };
+        let manifest_required = doc.field(id, in "manifest_file").is_some()
+            || (preferences.len() == 1
+                && preferences.try_get(0) == Option::Some(ServiceBackend::OciSocket));
+        let manifest = if manifest_required {
+            field_string(in doc, id, in "manifest_file")
+        } else {
+            Option::Some(String::new())
+        };
+        match (field_string(in doc, id, in "oci_image"), manifest, read_options(in doc, id)) {
+            (Option::Some(image), Option::Some(file), Option::Some(options)) => {
+                if manifest_required && !local_file(in file.as_str()) {
+                    return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+                }
+                if options.limits.container_port != 0
+                    && !register_endpoint(
+                        inout endpoint_names,
+                        sink endpoint_name(in name.as_str(), in "")
+                    )
+                {
+                    return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+                }
+                for port in options.ports {
+                    if !register_endpoint(
+                        inout endpoint_names,
+                        sink endpoint_name(in name.as_str(), in port.name.as_str())
+                    ) {
+                        return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+                    }
+                }
+                services.push(Service {
+                    name: name,
+                    image: image,
+                    manifest_file: file,
+                    options: options,
+                    backend_preference: preferences,
+                    reuse_scope: reuse_scope,
+                });
+            },
+            _ => {
+                return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+            },
+        }
+    }
+    Result::Ok(services)
+}
+
+test {
+    fn test_manifest_file_path_rejects_traversal() -> bool {
+        !local_file(in "../manifest.json")
+            && !local_file(in "registry/../manifest.json")
+            && !local_file(in "/manifest.json")
+            && local_file(in "registry/manifest.json")
+    }
+
+    fn test_healthcheck_configuration() -> bool {
+        let source = "[test-containers.kafka]\noci_image = 'image'\nmanifest_file = 'registry/manifest.json'\nmemory_limit_mib = 64\ncontainer_port = 9092\nreadiness_probe = { kind = 'healthcheck', timeout_ms = 800 }\n";
+        match read_services(in source.as_bytes()) {
+            Result::Ok(services) => {
+                for service in services {
+                    return same(in service.name.as_str(), in "kafka")
+                        && service.options.limits.container_port == 9092
+                        && service.options.limits.readiness_timeout_ms == 800;
+                }
+                false
+            },
+            Result::Err(_) => false,
+        }
+    }
+}

@@ -1,0 +1,189 @@
+use @vesper-test/anvil::{RunEnvironment};
+use @vesper-test/anvil-containers::{container_logs, save_logs};
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fs::{IoError, error_text, write_stderr, write_stdout};
+use self::affected::{print_affected};
+use self::execution::{parse};
+use self::report::{SuiteResult, memory_budget_detail, message, report, save};
+use @vesper-std/toml::{put_u64};
+use self::suite::{project_plan, run_project};
+
+const USAGE: Str = "Usage: vesper-anvil [--require-all-capabilities] [--engines all|unit | --mutate [--mutate-dependency FILE] [--mutant-offset N] [--max-mutants N]] <PROJECT> [COMPILER]\n       vesper-anvil --plan <PROJECT>\nRuns loose PROJECT/tests/*.ves files and explicitly manifested consumer packages.\nCOMPILER defaults to VESPER_COMPILER when launched as vesper anvil.\nSet ANVIL_JUNIT to a report file path to emit JUnit XML.\nSet ANVIL_CONTAINER_LOG to save container logs on failures.\nSet ANVIL_TRACE_DIR to preserve new replay capsules from failed suites.\nSet ANVIL_MEMORY_BUDGET_MIB to cap planned harness, scratch, and service memory.\nOn Linux, set ANVIL_TCP_PROBE, ANVIL_WATCHDOG, and ANVIL_NETNS to the corresponding helper executable paths. ANVIL_BWRAP overrides the Bubblewrap path for filesystem isolation.\n";
+const FAILURE: i64 = 1;
+const UNSUPPORTED: i64 = 77;
+const PLAN_FLAG: Str = "--plan";
+const USAGE_ERROR: i64 = 2;
+const EXPECTED_ARG_COUNT_WITH_COMPILER: u64 = 3;
+
+fn print_error(in message: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in message.as_bytes());
+    write_stderr(in "\n".as_bytes());
+}
+
+fn help(in value: Str) -> bool {
+    value == "--help" || value == "-h"
+}
+
+fn same(in left: Str, in right: Str) -> bool {
+    left == right
+}
+
+fn ci_environment() -> bool eff [Ffi[StdEnv]] {
+    match var(in "ROLE") {
+        Option::Some(value) => same(in value.as_str(), in "CI"),
+        Option::None => false,
+    }
+}
+
+fn print_plan(in project: Str) -> i64 eff [Ffi[StdFs], Fail[IoError]] {
+    let plan = match project_plan(in project) {
+        Result::Ok(plan) => plan,
+        Result::Err(error) => {
+            let detail = message(error);
+            print_error(in detail);
+            return USAGE_ERROR;
+        },
+    };
+    let memory = widen_u64(plan.resources.memory_mib());
+    let mut json = ChunkSeq::new[u8]();
+    json.extend(in "{\"schema\":1,\"memory_mib\":".as_bytes());
+    put_u64(inout json, memory);
+    json.extend(in ",\"service_count\":".as_bytes());
+    put_u64(inout json, plan.service_count);
+    json.extend(in ",\"bazel_tag\":\"resources:memory:".as_bytes());
+    put_u64(inout json, memory);
+    json.extend(in "\"}\n".as_bytes());
+    write_stdout(in json.as_slice());
+    0
+}
+
+fn dispatch() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let first = match arg(1) {
+        Option::Some(path) => path,
+        Option::None => {
+            write_stderr(in USAGE.as_bytes());
+            return USAGE_ERROR;
+        },
+    };
+    if help(in first.as_str()) {
+        write_stdout(in USAGE.as_bytes());
+        return 0;
+    }
+    if same(in first.as_str(), in "--affected") {
+        match (arg(2), arg(3), arg(4), arg(5)) {
+            (
+                Option::Some(workspace),
+                Option::Some(project),
+                Option::Some(changes),
+                Option::None
+            ) => {
+                print_affected(in workspace.as_str(), in project.as_str(), in changes.as_str());
+                return 0;
+            },
+            _ => {
+                return USAGE_ERROR;
+            },
+        }
+    }
+    if same(in first.as_str(), in PLAN_FLAG) {
+        if arg_count() == EXPECTED_ARG_COUNT_WITH_COMPILER {
+            match arg(2) {
+                Option::Some(project) => {
+                    return print_plan(in project.as_str());
+                },
+                Option::None => {},
+            }
+        }
+        write_stderr(in USAGE.as_bytes());
+        return USAGE_ERROR;
+    }
+    let invocation = match parse() {
+        Result::Ok(invocation) => invocation,
+        Result::Err(detail) => {
+            print_error(in detail.as_str());
+            return USAGE_ERROR;
+        },
+    };
+    let environment = if invocation.strict || ci_environment() {
+        RunEnvironment::ContinuousIntegration
+    } else {
+        RunEnvironment::Developer
+    };
+    let report_path = match var(in "ANVIL_JUNIT") {
+        Option::Some(path) => path,
+        Option::None => String::new(),
+    };
+    let report_enabled = !same(in report_path.as_str(), in "");
+    let mut summary = report(report_enabled);
+    let log_path = match var(in "ANVIL_CONTAINER_LOG") {
+        Option::Some(path) => path,
+        Option::None => String::new(),
+    };
+    let mut logs = container_logs(!same(in log_path.as_str(), in ""));
+    let outcome = handle Fail[IoError] in {
+        run_project(
+            in invocation.compiler.as_str(),
+            in invocation.project.as_str(),
+            invocation.execution,
+            environment,
+            inout summary,
+            inout logs
+        )
+    } with {
+        return result => result,
+        raise(error, _) => {
+            let text = error_text(error);
+            write_stderr(in text.as_slice());
+            write_stderr(in "\n".as_bytes());
+            SuiteResult::IoFailed
+        },
+    };
+    handle Fail[IoError] in {
+        save_logs(in logs, in log_path.as_str());
+    } with {
+        return _ => (),
+        raise(_, _) => print_error(in "Anvil could not write the container log"),
+    };
+    if report_enabled {
+        save(inout summary, in report_path.as_str(), in invocation.project.as_str(), outcome);
+    }
+    match outcome {
+        SuiteResult::AllPassed => 0,
+        SuiteResult::SuiteFailed | SuiteResult::IoFailed => FAILURE,
+        _ => {
+            let detail = message(outcome);
+            let mut line = ChunkSeq::new[u8]();
+            line.extend(in detail.as_bytes());
+            memory_budget_detail(inout line, outcome);
+            line.extend(in "\n".as_bytes());
+            write_stderr(in line.as_slice());
+            match outcome {
+                SuiteResult::InvalidManifest
+                    | SuiteResult::InvalidArtifactBinding
+                    | SuiteResult::InvalidCompiler
+                    | SuiteResult::InvalidMemoryBudget => USAGE_ERROR,
+                SuiteResult::UnsupportedServices => UNSUPPORTED,
+                _ => FAILURE,
+            }
+        },
+    }
+}
+
+pub fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        dispatch()
+    } with {
+        return result => result,
+        raise(error, _) => {
+            let text = error_text(error);
+            handle Fail[IoError] in {
+                write_stderr(in text.as_slice());
+                write_stderr(in "\n".as_bytes());
+            } with {
+                return _ => (),
+                raise(_, _) => (),
+            };
+            FAILURE
+        },
+    }
+}

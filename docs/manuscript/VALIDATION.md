@@ -37,6 +37,97 @@ The wrapping shift grammar passed publication checks with the same counts.
 The lossless, modular and checked cast grammar passed publication checks with 274 pages, 348 bookmarks, 678 links and 186 preserved code blocks.
 
 The saturating arithmetic grammar passed publication checks with the same counts.
+## Anvil insertion
+
+Chapter 26 adds Anvil integration planning and black-box testing. Typst 0.15.1 produced a 272-page PDF with 44 chapters, 341 bookmarks, 700 links, and 187 code blocks. The Aspect verifier reported no layout errors. The insertion preserved all existing listings, manuscript anchors, and website guide URLs.
+
+The Vesper planner and black-box suites passed 20 tests. Separate consumer packages ran the planner example and exercised live subprocess truncation and timeout cleanup on Linux.
+
+The standalone Anvil runner discovered and executed a public-API consumer package, continued after a failed suite, and gave distinct unsupported and required-service failure statuses. The Vesper OCI verifier accepted the pinned byte sequence and rejected a changed byte sequence.
+
+A loose integration suite used a development-only process dependency. The staged consumer rejected a private import with `E0112`, ran the next file, and removed its staging directories. The production manifest was byte-for-byte unchanged.
+
+Six container adapter tests passed. A Vesper mock of the Podman CLI exercised service acquisition, health-check failure, loopback port export to a real consumer test, cleanup after a suite failure, and refusal of rootful operation. Podman was unavailable in the verification workspace.
+
+The Aspect Anvil regression passed 29 package tests and ran both public consumer suites. The checked-in Podman fixture verified digest mismatch rejection, rootful refusal, service cleanup on success and failure, and strict CI refusal when a service runtime is unavailable. The strict integration command also passed for the Anvil package.
+
+The Anvil regression emitted eight JUnit reports with valid XML and matching case counts. The reports distinguished suite failures, readiness failures, a local unsupported service, and a missing service in strict CI. A strict run continued to a successful project after an invalid project and emitted one report for each.
+
+Anvil captured service logs before removing containers after a failed suite, health check, and startup in the compiled Podman fixture. A separate run with rootless Podman 5.4.2 and a locally built pinned image emitted a JUnit failure and the startup stderr, then removed the container. The workspace does not delegate cgroups to the rootless user, so the memory-limited service could not start.
+
+The Vesper verdict-key tests checked the effect of each identity field, OCI digest order and count, and rejection of host-loopback, unverified isolation, and hardware-counter runs. An evaluator test and a compiled consumer matched a reference vector computed with `b3sum`. The current runner continues to disable verdict caching.
+
+The strict Aspect command rejected a two-service plan requiring 18,433 MiB against its default 18,432 MiB ceiling and reported both values in JUnit. The compiled Podman fixture checked rejection before any runtime call, invalid budget handling, and admission of a 320 MiB project under a 320 MiB ceiling.
+
+The compiled service fixture exercised the legacy port and two named ports, a 1,250-millicore quota, rejection of ambiguous endpoint names, and cleanup after a non-loopback mapping. Rootless Podman accepted the CPU quota and created both loopback mappings. The workspace cgroup restriction still prevents live service startup.
+
+The native Vesper TCP probe connected to a loopback listener and matched a banner split across reads. The runner admitted a live banner, timed out a silent listener, and removed the mock container lease. The Aspect regression exercised the selected named port, missing probe, invalid port name, and failed readiness cleanup.
+
+The Anvil fixture reaped a dead runner lease before creating services and preserved live and foreign leases. A separate rootless Podman test used an owner process terminated with SIGKILL and verified that only its tagged container was removed. The host still blocks startup of memory-limited rootless services.
+
+The Linux watchdog survived SIGKILL of the runner process group and reaped the fixture container before another run. A separate rootless Podman test verified removal of the dead owner’s tagged container while preserving the live owner’s container.
+
+Both Anvil planning commands produced parseable JSON without a container runtime. A two-service plan reported 1,344 MiB and `resources:memory:1344`, while malformed service port configuration produced an error and no plan.
+
+Anvil path selection followed local transitive, development, and consumer package dependencies, including a dependency cycle and a deleted path. In a two-project Git fixture, a shared dependency change ran only its consumer. A separate root `Cargo.lock`-only commit selected no projects.
+
+Anvil preserved two failing suites’ same-named replay capsules, their keys, and their original suite paths after staging cleanup. An unchanged capsule from a manifested suite was excluded. `vesper replay` authenticated an archived capsule and replayed all three retained records.
+
+A staged Anvil consumer passed the compiler’s differential engine check. The direct runner and strict Aspect task both killed a mutation in a project-relative production dependency. A weaker fixture let the mutation survive and returned failure without changing the production file. Anvil rejected conflicting execution modes before project startup.
+
+A staged Vesper consumer observed only loopback in a fresh Linux user and network namespace. A connection that succeeded in the host namespace was refused inside the launcher. Its effective and bounding capability sets were empty and `NoNewPrivs` was set. The regression also rejected missing or unconfirmed launchers and prevented Podman from starting services in this profile.
+
+Anvil included a 32 MiB scratch quota in its 288 MiB resource plan. The workspace denied rootless tmpfs mounting. Both host-loopback and isolated-network runs failed before invoking the compiler and removed their staging directories. The regression includes an oversized-write check for hosts that allow the mount.
+
+A compiled Anvil artifact consumer matched `b3sum` for a symlinked fixture larger than one read chunk and for the 918,404,072-byte compiler executable. The artifact API resolves an explicit binding and reports a digest for the contents it read.
+
+A staged Anvil suite resolved absolute and project-relative artifact bindings to the same canonical executable, including a symlink and paths containing spaces. The runner rejected reserved or malformed names, missing executables, and directories before starting suites.
+
+The Anvil verdict cache round-tripped a passing record, distinguished an absent key, and rejected a truncated entry. Eight concurrent publishers and eight readers observed complete records in a compiled Linux fixture. Linux lookup also rejected a symlink to a valid record.
+
+A staged Vesper suite ran under Bubblewrap filesystem and network isolation. It read its declared input and could neither write it nor see an undeclared neighboring file. Its private tmpfs rejected a 2 MiB write with a 1 MiB quota. A launcher that emitted no sandbox confirmation failed before the suite ran.
+
+A loose failure and a manifested failure produced fresh replay capsules under Bubblewrap. `vesper replay` authenticated both archives with their preserved keys. The manifested suite’s existing target symlink and stale output stayed intact. A passing suite left no replay archive.
+
+The compiled OCI verifier accepted empty, multi-chunk, and 16,000,001-byte blobs against reference SHA-256 digests. It rejected a wrong size, tampered bytes, an invalid digest path, and a symlink at the blob path. Split SHA-256 updates matched an independent reference across a block boundary.
+
+Anvil verified a directly pinned OCI manifest with a JSON config and tar and gzip layers in manifest order. Independent same-size changes to the config and second layer returned separate digest errors. The regression also checks duplicate required fields, a wrong layer size, and an index supplied in place of an image manifest.
+
+The compiled Anvil bundle API ran rootless umoci inside Bubblewrap on tar and gzip layers. It applied ordinary and opaque whiteouts, released read-only tree entries, and rejected a same-size layer mutation without leaving its staging workspace.
+
+The compiled Anvil launcher ran a pinned BusyBox command with its OCI environment and working directory. A separate Bubblewrap probe checked numeric user and group mapping and rejected a write to the image root. The launcher timed out an eight-second image command at a 150 ms deadline and released its workspace.
+
+A compiled consumer collected a pinned BusyBox command through a running bundle lease and explicitly stopped an eight-second command. A rejected relative launcher returned its idle bundle. The three paths left no bundle workspace or BusyBox process.
+
+A zero-wait poll observed a running BusyBox process, and repeated polls preserved a completed process's exit status. A compiled black-box consumer drained 100,000 output lines while retaining its 32-byte capture limit, then collected the already exited child.
+
+The compiled pod launcher preserved the caller's numeric UID and GID in a separate Linux network namespace. Its child saw only active loopback, empty effective, permitted, bounding, and ambient capability sets, and `NoNewPrivs` enabled. A relative supervisor path was rejected before launch.
+
+A compiled consumer rejected an OCI pod launch on the outside network and released its idle bundle. Two pinned BusyBox images exchanged an HTTP response across separate root filesystems on the verified private loopback. Collecting the client and stopping the server removed both bundle workspaces.
+
+An OCI pod fixture passed TCP connection readiness, timed out waiting for an absent banner, and rejected an invalid probe path. A short-lived service reported its early exit and remained available for collection. A separate high-output run reached its probe deadline and retained exactly the 65,536-byte capture limit. Both fixtures removed the service workspaces.
+
+The pod supervisor started two pinned BusyBox HTTP services and collected both responses from one command on their private loopback. It also reported a command deadline and a second-service readiness deadline. The fixture left no service workspaces or BusyBox processes.
+
+The standard Anvil runner selected the Linux backend for two pinned BusyBox services, exported both named ports, and reported a passing Vesper suite in JUnit XML. A strict run without the pod helper failed before invoking the suite. Killing a live supervisor stopped its compiler command and services, produced a failed suite report, and removed the staging directories, including read-only OCI entries.
+
+A native pod suite fetched responses from two services with scratch alone and with both filesystem and scratch isolation. Both profiles rejected a 2 MiB write against a 1 MiB quota. The filesystem profile denied writes to a declared input and hid an undeclared input. A deliberately failing property archived a capsule that authenticated with `vesper replay`.
+
+The native runner rejected requested CPU quotas with an unset delegation, a synthetic directory, or the real cgroup v2 mount without write delegation. In each case the suite stayed stopped. The successful delegation case requires a writable delegated subtree, which this workspace lacks. The regression can exercise that case through `ANVIL_TEST_CGROUP_ROOT`.
+
+The standalone runner cached a passing isolated suite, reused it with a passing JUnit case, and executed the suite again after a dependency change. Two failures published no verdict. A fresh pass repaired a damaged record. A launcher that failed to confirm isolation could not reuse the verdict.
+
+A two-service suite selected its common Linux namespace backend from different preference lists and reached both pinned services over private loopback. An Aether-only suite generated a resource plan and failed before launch because no Aether runtime was available. Duplicate backend entries were rejected.
+
+Two suites configured with `per_suite_isolated_topic` each launched a private Linux pod and reached both pinned services. Anvil generated plans for `per_test_fresh` and `aether_snapshot_fork`. Strict execution rejected both before launching a substitute backend. An unknown reuse scope produced a manifest error.
+
+A pure suite with two pinned services reused its native pod verdict without rerunning the test command. A same-size change to one service’s OCI config caused the cached run to fail. Restoring the original bytes allowed the verdict to be reused again.
+
+Compiled black-box callbacks wrote scratch fixtures, confirmed the child’s working directory, and removed each private directory after return or an I/O error. The package test rejected both a traversal path and a duplicate fixture name.
+
+A compiled Linux black-box client initialized and shut down `vesper lsp --stdio`. It also timed out on a blocked write to a sleeping child and reaped it. A separate native fixture round-tripped a 1 MiB frame and two consecutive frames, then closed stdin and observed a clean exit.
+
+Three loose Boolean functions ran in three separately launched native pods with two pinned services. Anvil selected overlapping names independently and reported a single false return as one JUnit failure. The same cases retained filesystem isolation when requested. A case-row project was rejected before starting services.
 
 ## Tempest insertion: 28 November 2026
 

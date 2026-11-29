@@ -1,0 +1,87 @@
+use @vesper-std/fs::{
+    IoError, create_dir_all, invalid_input, not_found, read_nofollow_limit, replace_path
+};
+use @vesper-std/hash::blake3::{digest_bytes, digest_hex};
+use @vesper-test/anvil::verdict::{VerdictKey, key_digest};
+
+const RECORD_VERSION: Str = "vesper-anvil-pass-v1\n";
+const FILE_EXTENSION: Str = ".verdict";
+const SLASH: u8 = 47;
+
+pub copy enum Lookup {
+    Missing,
+    Passed,
+    InvalidRecord,
+}
+
+struct Entry {
+    path: ChunkSeq[u8],
+    record: ChunkSeq[u8],
+}
+
+fn entry(in directory: Str, key: VerdictKey) -> Entry eff [Fail[IoError]] {
+    if directory.as_bytes().len() == 0 {
+        return Fail::raise(IoError { kind: invalid_input(), os: 0 });
+    }
+    let digest = key_digest(key);
+    let mut hex = String::new();
+    digest_hex(digest, inout hex);
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory.as_bytes());
+    path.push(SLASH);
+    path.extend(in hex.as_bytes());
+    path.extend(in FILE_EXTENSION.as_bytes());
+
+    let mut record = ChunkSeq::new[u8]();
+    record.extend(in RECORD_VERSION.as_bytes());
+    digest_bytes(digest, inout record);
+    Entry { path: path, record: record }
+}
+
+fn matches(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for index in 0..left.len() {
+        if left.try_get(index) != right.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read a passing verdict from the caller's trusted cache directory.
+/// Only a complete record for this key counts as a hit.
+pub fn lookup(in directory: Str, key: VerdictKey) -> Lookup eff [Ffi[StdFs], Fail[IoError]] {
+    let cache_entry = entry(in directory, key);
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(
+            in cache_entry.path.as_slice(),
+            wrapping_add(cache_entry.record.len(), 1)
+        );
+        if opened.id.regular
+            && matches(in opened.bytes.as_slice(), in cache_entry.record.as_slice())
+        {
+            Lookup::Passed
+        } else {
+            Lookup::InvalidRecord
+        }
+    } with {
+        return result => result,
+        raise(error, _) => {
+            if error.kind == not_found() {
+                Lookup::Missing
+            } else {
+                Fail::raise(error)
+            }
+        },
+    }
+}
+
+/// Publish a passing verdict after the caller's isolated execution succeeds.
+/// Concurrent publishers of the same key write identical records.
+pub fn store_passed(in directory: Str, key: VerdictKey) eff [Ffi[StdFs], Fail[IoError]] {
+    let cache_entry = entry(in directory, key);
+    create_dir_all(in directory);
+    replace_path(in cache_entry.path.as_slice(), in cache_entry.record.as_slice());
+}

@@ -1,0 +1,413 @@
+use @vesper-std/fs::{
+    IoError, already_exists, canonicalize, copy, create_dir_all, create_dir_mode,
+    is_executable_path, kind_dir, kind_file, other, permission_denied, process_id, remove_dir_all,
+    symlink_metadata, symlink_metadata_path, write
+};
+use @vesper-std/fs::sys::{os_set_permissions};
+use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, list_dir_path};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/anvil::{image_digest_offset};
+use @vesper-test/anvil::oci::{OCI_UNPACK_TIMEOUT_MS};
+use @vesper-test/anvil-oci-layout::{ImageError, verify_image};
+use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, run};
+
+const PRIVATE_MODE: u32 = 448;
+const MAX_ATTEMPTS: u64 = 64;
+const CAPTURE_BYTES: u64 = 1048576;
+const SHA256_LABEL_BYTES: u64 = 7;
+const TAG_ARGUMENT: Str = ":anvil";
+const LAYOUT_VERSION: Str = "{\"imageLayoutVersion\":\"1.0.0\"}\n";
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+
+pub copy enum BundleError {
+    Rootful,
+    InvalidTools,
+    Image(ImageError),
+    SnapshotFailed,
+    UnpackFailed,
+    InvalidBundle,
+    WorkspaceCleanupFailed,
+}
+
+pub linear struct BundleLease {
+    workspace: String,
+    bundle: String,
+}
+
+fn joined(in parent: Str, in leaf: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in parent);
+    path.push_str(in "/");
+    path.push_str(in leaf);
+    path
+}
+
+fn reserve(in parent: Str) -> Option[String] eff [Ffi[StdFs], Fail[IoError]] {
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut suffix = ChunkSeq::new[u8]();
+        suffix.extend(in ".anvil-oci-".as_bytes());
+        put_u64(inout suffix, widen_u64(process_id()));
+        suffix.extend(in "-".as_bytes());
+        put_u64(inout suffix, attempt);
+        let path = match String::from_utf8(in suffix.as_slice()) {
+            Option::Some(suffix) => joined(in parent, in suffix.as_str()),
+            Option::None => {
+                return Option::None;
+            },
+        };
+        let created = handle Fail[IoError] in {
+            create_dir_mode(in path.as_str(), PRIVATE_MODE);
+            true
+        } with {
+            return created => created,
+            raise(error, _) => {
+                if error.kind == already_exists() {
+                    false
+                } else {
+                    Fail::raise(error)
+                }
+            },
+        };
+        if created {
+            return Option::Some(path);
+        }
+    }
+    Option::None
+}
+
+// Rootless unpack can preserve directories that their owner cannot write.
+fn make_directories_removable(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let metadata = symlink_metadata_path(in path);
+    if metadata.kind != kind_dir() {
+        return;
+    }
+    if metadata.mode & PRIVATE_MODE != PRIVATE_MODE {
+        let mut error: u64 = 0;
+        if os_set_permissions(in path, PRIVATE_MODE, inout error) != 0 {
+            return Fail::raise(IoError { kind: other(), os: wrapping_u32(error) });
+        }
+    }
+    let entries = list_dir_path(in path);
+    for index in 0..entry_count(in entries) {
+        if entry_kind(in entries, index) == kind_dir() {
+            let child = entry_join(in path, in entries, index);
+            make_directories_removable(in child.as_slice());
+        }
+    }
+}
+
+pub fn remove_workspace(in workspace: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let failure = handle Fail[IoError] in {
+        remove_dir_all(in workspace);
+        IoError { kind: 0, os: 0 }
+    } with {
+        return failure => failure,
+        raise(error, _) => error,
+    };
+    if failure.kind == 0 {
+        return;
+    }
+    if failure.kind != permission_denied() {
+        return Fail::raise(failure);
+    }
+    make_directories_removable(in workspace.as_bytes());
+    remove_dir_all(in workspace);
+}
+
+fn copy_blob(
+    in source: Str,
+    in destination: Str,
+    in hex: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+    match String::from_utf8(in hex) {
+        Option::Some(hex) => {
+            let from = joined(in source, in hex.as_str());
+            let to = joined(in destination, in hex.as_str());
+            Option::Some(copy(in from.as_str(), in to.as_str()))
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn copy_validated_blob(
+    in source: Str,
+    in destination: Str,
+    in digest: Str,
+    size: u64
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = digest.as_bytes();
+    let start = SHA256_LABEL_BYTES;
+    copy_blob(in source, in destination, in bytes[start..bytes.len()]) == Option::Some(size)
+}
+
+fn snapshot_image(
+    in source: Str,
+    in reference: Str,
+    in layout: Str
+) -> Result[Unit, BundleError] eff [Ffi[StdFs], Fail[IoError]] {
+    let image = match verify_image(in source, in reference) {
+        Result::Ok(image) => image,
+        Result::Err(error) => {
+            return Result::Err(BundleError::Image(error));
+        },
+    };
+    let source_blobs = joined(in source, in "blobs/sha256");
+    let snapshot_blobs = joined(in layout, in "blobs/sha256");
+    create_dir_all(in snapshot_blobs.as_str());
+
+    let start = match image_digest_offset(in reference) {
+        Result::Ok(start) => start,
+        Result::Err(_error) => {
+            return Result::Err(BundleError::SnapshotFailed);
+        },
+    };
+    let pin = reference.as_bytes();
+    let size = match copy_blob(
+        in source_blobs.as_str(),
+        in snapshot_blobs.as_str(),
+        in pin[start..pin.len()]
+    ) {
+        Option::Some(size) => size,
+        Option::None => {
+            return Result::Err(BundleError::SnapshotFailed);
+        },
+    };
+    if !copy_validated_blob(
+        in source_blobs.as_str(),
+        in snapshot_blobs.as_str(),
+        in image.config.digest.as_str(),
+        image.config.size
+    ) {
+        return Result::Err(BundleError::SnapshotFailed);
+    }
+    for layer in image.layers {
+        if !copy_validated_blob(
+            in source_blobs.as_str(),
+            in snapshot_blobs.as_str(),
+            in layer.blob.digest.as_str(),
+            layer.blob.size
+        ) {
+            return Result::Err(BundleError::SnapshotFailed);
+        }
+    }
+
+    match verify_image(in layout, in reference) {
+        Result::Ok(_ignored) => {},
+        Result::Err(_error) => {
+            return Result::Err(BundleError::SnapshotFailed);
+        },
+    };
+    let mut index = ChunkSeq::new[u8]();
+    index.extend(
+        in "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:"
+            .as_bytes()
+    );
+    index.extend(in pin[start..pin.len()]);
+    index.extend(in "\",\"size\":".as_bytes());
+    put_u64(inout index, size);
+    index.extend(
+        in ",\"annotations\":{\"org.opencontainers.image.ref.name\":\"anvil\"}}]}\n".as_bytes()
+    );
+    let marker = joined(in layout, in "oci-layout");
+    write(in marker.as_str(), in LAYOUT_VERSION.as_bytes());
+    let metadata = joined(in layout, in "index.json");
+    write(in metadata.as_str(), in index.as_slice());
+    Result::Ok(())
+}
+
+fn add(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+fn bind(inout spec: CommandSpec, in flag: Str, in path: Str) -> bool eff [Ffi[StdProcess]] {
+    add(inout spec, in flag) && add(inout spec, in path) && add(inout spec, in path)
+}
+
+fn unpack(
+    in bubblewrap: Str,
+    in umoci: Str,
+    in workspace: Str,
+    in layout: Str,
+    in bundle: Str
+) -> Result[Unit, BundleError] eff [Ffi[StdProcess]] {
+    let mut image = String::new();
+    image.push_str(in layout);
+    image.push_str(in TAG_ARGUMENT);
+    let limits = Limits {
+        timeout_ms: OCI_UNPACK_TIMEOUT_MS,
+        capture_bytes_per_stream: CAPTURE_BYTES
+    };
+    let mut spec = match prepare(in bubblewrap, in workspace, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_error) => {
+            return Result::Err(BundleError::InvalidTools);
+        },
+    };
+    let configured = add(inout spec, in "--unshare-user")
+        && add(inout spec, in "--disable-userns")
+        && add(inout spec, in "--unshare-pid")
+        && add(inout spec, in "--unshare-net")
+        && add(inout spec, in "--die-with-parent")
+        && add(inout spec, in "--cap-drop")
+        && add(inout spec, in "ALL")
+        && add(inout spec, in "--dev")
+        && add(inout spec, in "/dev")
+        && add(inout spec, in "--proc")
+        && add(inout spec, in "/proc")
+        && bind(inout spec, in "--ro-bind", in "/usr")
+        && bind(inout spec, in "--ro-bind-try", in "/lib")
+        && bind(inout spec, in "--ro-bind-try", in "/lib64")
+        && bind(inout spec, in "--ro-bind", in umoci)
+        && bind(inout spec, in "--bind", in workspace)
+        && bind(inout spec, in "--ro-bind", in layout)
+        && add(inout spec, in "--remount-ro")
+        && add(inout spec, in "/")
+        && add(inout spec, in "--chdir")
+        && add(inout spec, in workspace)
+        && add(inout spec, in "--")
+        && add(inout spec, in umoci)
+        && add(inout spec, in "unpack")
+        && add(inout spec, in "--rootless")
+        && add(inout spec, in "--image")
+        && add(inout spec, in image.as_str())
+        && add(inout spec, in bundle);
+    if !configured {
+        discard(sink spec);
+        return Result::Err(BundleError::InvalidTools);
+    }
+    match run(sink spec) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) => if status.exited
+                && status.code == 0
+                && !output.truncated
+            {
+                Result::Ok(())
+            } else {
+                Result::Err(BundleError::UnpackFailed)
+            },
+            _ => Result::Err(BundleError::UnpackFailed),
+        },
+        Result::Err(_error) => Result::Err(BundleError::UnpackFailed),
+    }
+}
+
+fn assemble(
+    in source: Str,
+    in reference: Str,
+    in workspace: Str,
+    in bubblewrap: Str,
+    in umoci: Str
+) -> Result[String, BundleError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let layout = joined(in workspace, in "layout");
+    let destination = joined(in workspace, in "bundle");
+    match snapshot_image(in source, in reference, in layout.as_str()) {
+        Result::Ok(_ignored) => {},
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    match unpack(
+        in bubblewrap,
+        in umoci,
+        in workspace,
+        in layout.as_str(),
+        in destination.as_str()
+    ) {
+        Result::Ok(_ignored) => {},
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    let root = joined(in destination.as_str(), in "rootfs");
+    let config = joined(in destination.as_str(), in "config.json");
+    let valid = handle Fail[IoError] in {
+        symlink_metadata(in root.as_str()).kind == kind_dir()
+            && symlink_metadata(in config.as_str()).kind == kind_file()
+    } with {
+        return valid => valid,
+        raise(_, _) => false,
+    };
+    if !valid {
+        return Result::Err(BundleError::InvalidBundle);
+    }
+    remove_dir_all(in layout.as_str());
+    Result::Ok(destination)
+}
+
+fn tool(in path: Str) -> bool eff [Ffi[StdFs]] {
+    path.as_bytes().try_get(0) == Option::Some(SLASH) && is_executable_path(in path.as_bytes())
+}
+
+/// Prepare a rootless bundle from a directly pinned image in a caller-owned layout.
+/// The unpacker's only writable host mount is the private bundle workspace.
+pub fn prepare_bundle(
+    in source: Str,
+    in reference: Str,
+    in work_root: Str,
+    in bubblewrap: Str,
+    in umoci: Str
+) -> Result[BundleLease, BundleError] eff [
+    Ffi[AnvilBundle],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Fail[IoError]
+] {
+    if AnvilBundle::geteuid() == 0 {
+        return Result::Err(BundleError::Rootful);
+    }
+    if !tool(in bubblewrap) || !tool(in umoci) {
+        return Result::Err(BundleError::InvalidTools);
+    }
+    let absolute = canonicalize(in work_root);
+    let parent = match String::from_utf8(in absolute.as_slice()) {
+        Option::Some(parent) => parent,
+        Option::None => {
+            return Result::Err(BundleError::SnapshotFailed);
+        },
+    };
+    // umoci uses the colon as the separator between its layout path and tag.
+    if absolute.as_slice().find_byte(COLON).is_some() {
+        return Result::Err(BundleError::SnapshotFailed);
+    }
+    let workspace = match reserve(in parent.as_str()) {
+        Option::Some(workspace) => workspace,
+        Option::None => {
+            return Result::Err(BundleError::SnapshotFailed);
+        },
+    };
+    let outcome: Result[String, BundleError] = handle Fail[IoError] in {
+        assemble(in source, in reference, in workspace.as_str(), in bubblewrap, in umoci)
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(BundleError::SnapshotFailed),
+    };
+    match outcome {
+        Result::Ok(bundle) => Result::Ok(BundleLease { workspace: workspace, bundle: bundle }),
+        Result::Err(error) => {
+            let cleaned = handle Fail[IoError] in {
+                remove_workspace(in workspace.as_str());
+                true
+            } with {
+                return cleaned => cleaned,
+                raise(_, _) => false,
+            };
+            if cleaned {
+                Result::Err(error)
+            } else {
+                Result::Err(BundleError::WorkspaceCleanupFailed)
+            }
+        },
+    }
+}
+
+pub fn bundle_path(in lease: BundleLease) -> String {
+    let mut path = String::new();
+    path.push_str(in lease.bundle.as_str());
+    path
+}
+
+pub fn release(sink lease: BundleLease) eff [Ffi[StdFs], Fail[IoError]] {
+    let BundleLease { workspace, bundle: _bundle } = lease;
+    remove_workspace(in workspace.as_str())
+}

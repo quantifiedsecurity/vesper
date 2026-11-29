@@ -1,0 +1,423 @@
+use @vesper-std/bytes::views::{starts_with};
+use @vesper-std/env::{arg, arg_count, current_dir, var, var_at_bytes, var_count};
+use @vesper-std/fmt::text::{parse_u64_str};
+use @vesper-std/fs::{
+    IoError, kind_dir, read_nofollow_limit, symlink_metadata, write_stderr, write_stdout
+};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/anvil::{POD_WORKSPACE_PREFIX};
+use @vesper-std/process::{
+    arg as process_arg, command, inherit, release, spawn, stderr_stream, stdio, stdout_stream, wait
+};
+use @vesper-test/anvil-containers::{readiness_banner};
+use @vesper-test/anvil-containers::config::{
+    CGROUP_ROOT_ENV, Service, ServiceBackend, endpoint_name, read_services, supports_backend,
+    tcp_readiness
+};
+use @vesper-test/anvil-oci-bundle::{remove_workspace};
+use @vesper-test/anvil-oci-bundle::cgroup::{CgroupLimits, JOIN_CGROUP, enter, recover};
+use @vesper-test/anvil-oci-bundle::supervisor::{
+    PodError, PodOptions, PodService, run_limited_pod, run_pod
+};
+use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, set_env};
+
+const WORKSPACE: u64 = 1;
+const LAYOUT: u64 = 2;
+const BWRAP: u64 = 3;
+const UMOCI: u64 = 4;
+const TCP_PROBE: u64 = 5;
+const CONFIG: u64 = 6;
+const TIMEOUT: u64 = 7;
+const PROGRAM: u64 = 8;
+const FIRST_COMMAND_ARG: u64 = 9;
+const EXACT_CASE_ARGS: u64 = 5;
+const WORKER_GROUP: u64 = 2;
+const WORKER_EXECUTABLE: u64 = 3;
+const WORKER_FIRST_ARG: u64 = 4;
+const CONFIG_LIMIT: u64 = 1048576;
+const CAPTURE_BYTES: u64 = 1048576;
+const EQUAL: u8 = 61;
+const SLASH: u8 = 47;
+const POD_FAILED: i64 = 125;
+
+fn argv(index: u64) -> String eff [Ffi[StdEnv]] {
+    match arg(index) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    }
+}
+
+fn copy_text(in source: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in source);
+    value
+}
+
+fn export_artifact(in variable: Slice[u8], inout suite: CommandSpec) -> bool eff [Ffi[StdProcess]] {
+    if !starts_with(in variable, in "ANVIL_ARTIFACT_".as_bytes()) {
+        return true;
+    }
+    let split = match variable.find_byte(EQUAL) {
+        Option::Some(index) => index,
+        Option::None => {
+            return false;
+        },
+    };
+    match (
+        String::from_utf8(in variable[0..split]),
+        String::from_utf8(in variable[wrapping_add(split, 1)..variable.len()])
+    ) {
+        (Option::Some(key), Option::Some(value)) => set_env(
+            inout suite,
+            in key.as_str(),
+            in value.as_str()
+        )
+            == Result::Ok(()),
+        _ => false,
+    }
+}
+
+fn endpoint(
+    inout suite: CommandSpec,
+    in service: Str,
+    in name: Str,
+    port: u16
+) -> bool eff [Ffi[StdProcess]] {
+    let key = endpoint_name(in service, in name);
+    let mut bytes = ChunkSeq::new[u8]();
+    put_u64(inout bytes, widen_u64(port));
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(value) => set_env(inout suite, in key.as_str(), in value.as_str())
+            == Result::Ok(()),
+        Option::None => false,
+    }
+}
+
+fn configure(
+    inout suite: CommandSpec,
+    in cwd: Str,
+    in executable: Str,
+    in services: ChunkSeq[Service]
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    if !sandbox_command(in executable) && !configure_default(inout suite, in cwd, in executable) {
+        return false;
+    }
+    for index in FIRST_COMMAND_ARG..arg_count() {
+        let argument = argv(index);
+        if add_arg(inout suite, in argument.as_str()) != Result::Ok(()) {
+            return false;
+        }
+    }
+    configure_environment(inout suite, in services)
+}
+
+fn sandbox_command(in program: Str) -> bool {
+    program == "--suite-sandbox"
+}
+
+fn configure_default(
+    inout suite: CommandSpec,
+    in cwd: Str,
+    in executable: Str
+) -> bool eff [Ffi[StdProcess]] {
+    for flag in [
+        "--unshare-user",
+        "--disable-userns",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--dev-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--chdir"
+    ] {
+        if add_arg(inout suite, in flag) != Result::Ok(()) {
+            return false;
+        }
+    }
+    add_arg(inout suite, in cwd) == Result::Ok(())
+        && add_arg(inout suite, in "--") == Result::Ok(())
+        && add_arg(inout suite, in executable) == Result::Ok(())
+}
+
+fn configure_environment(
+    inout suite: CommandSpec,
+    in services: ChunkSeq[Service]
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    for index in 0..var_count() {
+        match var_at_bytes(index) {
+            Option::Some(variable) => {
+                if !export_artifact(in variable.as_slice(), inout suite) {
+                    return false;
+                }
+            },
+            Option::None => {
+                return false;
+            },
+        }
+    }
+    for service in services {
+        let port = service.options.limits.container_port;
+        if port != 0 && !endpoint(inout suite, in service.name.as_str(), in "", port) {
+            return false;
+        }
+        for named in service.options.ports {
+            if !endpoint(
+                inout suite,
+                in service.name.as_str(),
+                in named.name.as_str(),
+                named.container_port
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn exact_case_command() -> bool eff [Ffi[StdEnv]] {
+    let count = arg_count();
+    if count < wrapping_add(FIRST_COMMAND_ARG, EXACT_CASE_ARGS) {
+        return false;
+    }
+    let start = wrapping_sub(count, EXACT_CASE_ARGS);
+    let program = argv(PROGRAM);
+    if start != FIRST_COMMAND_ARG && !sandbox_command(in program.as_str()) {
+        return false;
+    }
+    let verb = argv(start);
+    let include = argv(wrapping_add(start, 2));
+    let selector = argv(wrapping_add(start, 3));
+    let name = argv(wrapping_add(start, 4));
+    verb.as_bytes().eq(in "run".as_bytes())
+        && include.as_bytes().eq(in "--include-tests".as_bytes())
+        && selector.as_bytes().eq(in "--entry".as_bytes())
+        && name.as_bytes().len() > 0
+}
+
+fn descriptors(
+    in definitions: ChunkSeq[Service],
+    controlled: bool,
+    exact_case: bool
+) -> Option[ChunkSeq[PodService]] {
+    let mut services = ChunkSeq::new[PodService]();
+    let mut ports = ChunkSeq::new[u16]();
+    for service in definitions {
+        if !supports_backend(in service, ServiceBackend::LinuxNamespace, exact_case)
+            || (!controlled && service.options.cpu_millicores != 0)
+        {
+            return Option::None;
+        }
+        for port in service.options.ports {
+            for existing in ports {
+                if existing == port.container_port {
+                    return Option::None;
+                }
+            }
+            ports.push(port.container_port);
+        }
+        let port = match tcp_readiness(in service) {
+            Option::Some(port) => port,
+            Option::None => {
+                return Option::None;
+            },
+        };
+        services.push(PodService {
+            image: copy_text(in service.image.as_str()),
+            port: port,
+            banner: readiness_banner(in service.options.readiness),
+            readiness_ms: service.options.limits.readiness_timeout_ms,
+        });
+    }
+    Option::Some(services)
+}
+
+fn cgroup_root() -> String eff [Ffi[StdEnv]] {
+    match var(in CGROUP_ROOT_ENV) {
+        Option::Some(root) => root,
+        Option::None => String::new(),
+    }
+}
+
+fn run() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if arg_count() < FIRST_COMMAND_ARG {
+        return POD_FAILED;
+    }
+    let config = argv(CONFIG);
+    let opened = read_nofollow_limit(in config.as_bytes(), CONFIG_LIMIT);
+    if !opened.id.regular
+        || opened.id.size >= CONFIG_LIMIT
+        || opened.id.size != opened.bytes.len()
+    {
+        return POD_FAILED;
+    }
+    let definitions = match read_services(in opened.bytes.as_slice()) {
+        Result::Ok(services) => services,
+        Result::Err(_) => {
+            return POD_FAILED;
+        },
+    };
+    let root = cgroup_root();
+    let controlled = root.as_bytes().len() != 0;
+    let services = match descriptors(in definitions, controlled, exact_case_command()) {
+        Option::Some(services) => services,
+        Option::None => {
+            return POD_FAILED;
+        },
+    };
+    let options = PodOptions {
+        workspace: argv(WORKSPACE),
+        layout: argv(LAYOUT),
+        bubblewrap: argv(BWRAP),
+        umoci: argv(UMOCI),
+        tcp_probe: argv(TCP_PROBE),
+        capture_bytes_per_service_stream: CAPTURE_BYTES,
+    };
+    let timeout = argv(TIMEOUT);
+    let millis = match parse_u64_str(in timeout.as_str()) {
+        Result::Ok(millis) => millis,
+        Result::Err(_) => {
+            return POD_FAILED;
+        },
+    };
+    let executable = argv(PROGRAM);
+    let cwd = current_dir();
+    let limits = Limits { timeout_ms: millis, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut suite = match prepare(in options.bubblewrap.as_str(), in cwd.as_str(), limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => {
+            return POD_FAILED;
+        },
+    };
+    if !configure(inout suite, in cwd.as_str(), in executable.as_str(), in definitions) {
+        discard(sink suite);
+        return POD_FAILED;
+    }
+    let outcome = if controlled {
+        let mut resources = ChunkSeq::new[CgroupLimits]();
+        for service in definitions {
+            resources.push(CgroupLimits {
+                memory_mib: service.options.limits.memory_mib,
+                cpu_millicores: service.options.cpu_millicores,
+            });
+        }
+        let launcher = argv(0);
+        run_limited_pod(
+            sink suite,
+            in services,
+            in options,
+            in root.as_str(),
+            in launcher.as_str(),
+            in resources
+        )
+    } else {
+        run_pod(sink suite, in services, in options)
+    };
+    match outcome {
+        Result::Ok(output) => {
+            write_stdout(in output.stdout_bytes.as_slice());
+            write_stderr(in output.stderr_bytes.as_slice());
+            match output.completion {
+                Completion::Exited(status) => if status.exited && !output.truncated {
+                    widen_i64(status.code)
+                } else {
+                    POD_FAILED
+                },
+                _ => POD_FAILED,
+            }
+        },
+        Result::Err(PodError::PodCgroupFailed(_)) => {
+            write_stderr(in "Anvil could not establish the delegated pod cgroups\n".as_bytes());
+            POD_FAILED
+        },
+        Result::Err(_) => POD_FAILED,
+    }
+}
+
+fn cleanup(in path: Str) -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let bytes = path.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) == Option::Some(SLASH) {
+            start = wrapping_add(i, 1);
+        }
+    }
+    if bytes.try_get(0) != Option::Some(SLASH)
+        || !starts_with(in bytes[start..bytes.len()], in POD_WORKSPACE_PREFIX.as_bytes())
+        || symlink_metadata(in path).kind != kind_dir()
+    {
+        return POD_FAILED;
+    }
+    let root = cgroup_root();
+    if root.as_bytes().len() != 0 && !recover(in root.as_str(), in path) {
+        return POD_FAILED;
+    }
+    remove_workspace(in path);
+    0
+}
+
+fn cleanup_flag(in flag: Str) -> bool {
+    flag == "--cleanup"
+}
+
+fn join_flag(in flag: Str) -> bool {
+    flag == JOIN_CGROUP
+}
+
+fn run_in_cgroup() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let group = argv(WORKER_GROUP);
+    let executable = argv(WORKER_EXECUTABLE);
+    if arg_count() < WORKER_FIRST_ARG
+        || executable.as_bytes().try_get(0) != Option::Some(SLASH)
+        || !enter(in group.as_str())
+    {
+        return POD_FAILED;
+    }
+    let mut child = command(in executable.as_str());
+    for index in WORKER_FIRST_ARG..arg_count() {
+        let value = argv(index);
+        process_arg(inout child, in value.as_str());
+    }
+    stdio(inout child, stdout_stream(), inherit());
+    stdio(inout child, stderr_stream(), inherit());
+    match spawn(sink child) {
+        Result::Ok(child) => {
+            let mut child = child;
+            let status = wait(inout child);
+            release(sink child);
+            match status {
+                Result::Ok(exit) => if exit.exited {
+                    widen_i64(exit.code)
+                } else {
+                    POD_FAILED
+                },
+                Result::Err(_) => POD_FAILED,
+            }
+        },
+        Result::Err(_) => POD_FAILED,
+    }
+}
+
+fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let flag = argv(WORKSPACE);
+        if join_flag(in flag.as_str()) {
+            return run_in_cgroup();
+        }
+        if arg_count() == 3 && cleanup_flag(in flag.as_str()) {
+            let path = argv(LAYOUT);
+            return cleanup(in path.as_str());
+        }
+        let status = run();
+        if status == POD_FAILED {
+            write_stderr(in "Anvil could not complete the native pod suite\n".as_bytes());
+        }
+        status
+    } with {
+        return status => status,
+        raise(_, _) => POD_FAILED,
+    }
+}

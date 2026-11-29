@@ -1,0 +1,219 @@
+use @vesper-std/hash::blake3::{Digest, blake3_derive_key, digest_bytes};
+use self::{IntegrationPlan};
+use self::oci::{ManifestDigest, append_manifest_digest};
+
+const KEY_CONTEXT: Str = "Vesper Anvil integration verdict key v1";
+const BYTE_BITS: u32 = 8;
+
+pub copy enum IsolationEvidence {
+    Unverified,
+    HermeticNamespaceInstalled,
+}
+
+pub copy struct SuiteIdentity {
+    pub transitive_functions: Digest,
+    pub binary_artifact: Digest,
+    pub test_sandbox: Digest,
+}
+
+pub copy struct VerdictKey {
+    digest: Digest,
+}
+
+impl Eq for VerdictKey {}
+
+pub fn key_digest(key: VerdictKey) -> Digest {
+    key.digest
+}
+
+fn append_word(inout output: ChunkSeq[u8], value: u64) {
+    let mut shift: u32 = 0;
+    for _ in 0..8 {
+        output.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+        shift = wrapping_add(shift, BYTE_BITS);
+    }
+}
+
+// The backend supplies evidence only after installation. The ordered image
+// digests must cover the whole service topology in the execution order.
+pub fn verdict_key(
+    in plan: IntegrationPlan,
+    isolation: IsolationEvidence,
+    identity: SuiteIdentity,
+    in manifests: ChunkSeq[ManifestDigest],
+    in target_isa: Str
+) -> Option[VerdictKey] {
+    if isolation != IsolationEvidence::HermeticNamespaceInstalled {
+        return Option::None;
+    }
+    lookup_key(in plan, identity, in manifests, in target_isa)
+}
+
+/// Calculate a lookup key before installing isolation. A hit remains tentative
+/// until the backend verifies the artifacts and installs the requested isolation.
+pub fn lookup_key(
+    in plan: IntegrationPlan,
+    identity: SuiteIdentity,
+    in manifests: ChunkSeq[ManifestDigest],
+    in target_isa: Str
+) -> Option[VerdictKey] {
+    let target = target_isa.as_bytes();
+    if !plan.cache_eligible() || target.len() == 0 {
+        return Option::None;
+    }
+    let mut material = ChunkSeq::new[u8]();
+    digest_bytes(identity.transitive_functions, inout material);
+    digest_bytes(identity.binary_artifact, inout material);
+    append_word(inout material, manifests.len());
+    for manifest in manifests {
+        append_manifest_digest(in manifest, inout material);
+    }
+    digest_bytes(identity.test_sandbox, inout material);
+    append_word(inout material, target.len());
+    material.extend(in target);
+    Option::Some(VerdictKey { digest: blake3_derive_key(in KEY_CONTEXT, in material.as_slice()) })
+}
+
+test {
+    use @vesper-std/hash::blake3::{blake3, digest_hex};
+    use self::{NetworkPolicy, plan};
+    use self::oci::{verified_manifest_digest};
+
+    const HELLO_PIN: Str = "ghcr.io/org/service@sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    const EMPTY_PIN: Str = "ghcr.io/org/service@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn identity() -> SuiteIdentity {
+        SuiteIdentity {
+            transitive_functions: blake3(in "functions".as_bytes()),
+            binary_artifact: blake3(in "artifact".as_bytes()),
+            test_sandbox: blake3(in "sandbox".as_bytes()),
+        }
+    }
+
+    fn test_requires_installed_isolation_and_no_hardware_counters() -> bool {
+        let empty = ChunkSeq::new[ManifestDigest]();
+        let installed = IsolationEvidence::HermeticNamespaceInstalled;
+        let requested = plan(NetworkPolicy::IsolatedNetwork, false);
+        let loopback = plan(NetworkPolicy::HostLoopback, false);
+        let pmu = plan(NetworkPolicy::IsolatedNetwork, true);
+        verdict_key(in requested, installed, identity(), in empty, in "x86_64").is_some()
+            && verdict_key(in loopback, installed, identity(), in empty, in "x86_64")
+                == Option::None
+            && verdict_key(in pmu, installed, identity(), in empty, in "x86_64") == Option::None
+            && verdict_key(in requested, installed, identity(), in empty, in "") == Option::None
+            && verdict_key(
+                in requested,
+                IsolationEvidence::Unverified,
+                identity(),
+                in empty,
+                in "x86_64"
+            )
+                == Option::None
+    }
+
+    fn fixture_key(
+        identity: SuiteIdentity,
+        in manifests: ChunkSeq[ManifestDigest],
+        in target: Str
+    ) -> Option[VerdictKey] {
+        let requested = plan(NetworkPolicy::IsolatedNetwork, false);
+        verdict_key(
+            in requested,
+            IsolationEvidence::HermeticNamespaceInstalled,
+            identity,
+            in manifests,
+            in target
+        )
+    }
+
+    fn test_identity_fields_change_the_key() -> bool {
+        let empty = ChunkSeq::new[ManifestDigest]();
+        let base = identity();
+        let changed = blake3(in "changed".as_bytes());
+        let reference = fixture_key(base, in empty, in "x86_64");
+        reference == fixture_key(identity(), in empty, in "x86_64")
+            && reference != fixture_key(base, in empty, in "aarch64")
+            && reference
+                != fixture_key(
+                    SuiteIdentity {
+                        transitive_functions: changed,
+                        binary_artifact: base.binary_artifact,
+                        test_sandbox: base.test_sandbox
+                    },
+                    in empty,
+                    in "x86_64"
+                )
+            && reference
+                != fixture_key(
+                    SuiteIdentity {
+                        transitive_functions: base.transitive_functions,
+                        binary_artifact: changed,
+                        test_sandbox: base.test_sandbox
+                    },
+                    in empty,
+                    in "x86_64"
+                )
+            && reference
+                != fixture_key(
+                    SuiteIdentity {
+                        transitive_functions: base.transitive_functions,
+                        binary_artifact: base.binary_artifact,
+                        test_sandbox: changed
+                    },
+                    in empty,
+                    in "x86_64"
+                )
+    }
+
+    fn push_hello(inout manifests: ChunkSeq[ManifestDigest]) -> bool {
+        match verified_manifest_digest(in HELLO_PIN, in "hello".as_bytes()) {
+            Result::Ok(digest) => {
+                manifests.push(digest);
+                true
+            },
+            Result::Err(_) => false,
+        }
+    }
+
+    fn push_empty(inout manifests: ChunkSeq[ManifestDigest]) -> bool {
+        match verified_manifest_digest(in EMPTY_PIN, in "".as_bytes()) {
+            Result::Ok(digest) => {
+                manifests.push(digest);
+                true
+            },
+            Result::Err(_) => false,
+        }
+    }
+
+    fn matches_reference(in hex: Str) -> bool {
+        hex == "a634d34165f9032014aec1b32b0617b39b5fd549dd61a79dce78bde513717289"
+    }
+
+    fn test_verified_manifest_count_content_and_order_change_the_key() -> bool {
+        let mut empty_then_hello = ChunkSeq::new[ManifestDigest]();
+        let mut hello_then_empty = ChunkSeq::new[ManifestDigest]();
+        if !push_empty(inout empty_then_hello) || !push_hello(inout hello_then_empty) {
+            return false;
+        }
+        let empty_only = fixture_key(identity(), in empty_then_hello, in "x86_64");
+        let hello_only = fixture_key(identity(), in hello_then_empty, in "x86_64");
+        if !push_empty(inout hello_then_empty) || !push_hello(inout empty_then_hello) {
+            return false;
+        }
+        let forward = fixture_key(identity(), in hello_then_empty, in "x86_64");
+        let reverse = fixture_key(identity(), in empty_then_hello, in "x86_64");
+        hello_only != empty_only
+            && hello_only != forward
+            && empty_only != reverse
+            && forward != reverse
+            && match forward
+        {
+            Option::Some(key) => {
+                let mut hex = String::new();
+                digest_hex(key_digest(key), inout hex);
+                matches_reference(in hex.as_str())
+            },
+            Option::None => false,
+        }
+    }
+}

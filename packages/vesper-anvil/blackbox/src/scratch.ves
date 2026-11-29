@@ -1,0 +1,253 @@
+use @vesper-std/fmt::{write_u64};
+use @vesper-std/fs::{
+    IoError, already_exists, canonicalize, create_dir_mode, create_new, kind_dir, not_found,
+    process_id, remove_dir_all, symlink_metadata
+};
+use self::{absolute_path};
+
+const RESERVE_ATTEMPTS: u64 = 64;
+const PRIVATE_MODE: u32 = 448;
+const SLASH: u8 = 47;
+const DASH: u8 = 45;
+const BACKSLASH: u8 = 92;
+const COLON: u8 = 58;
+const DOT: u8 = 46;
+const SPACE: u8 = 32;
+const CONTROL_LIMIT: u8 = 32;
+const SCRATCH_PREFIX: Str = ".anvil-scratch-";
+
+pub linear struct ScratchDir {
+    location: String,
+}
+
+pub copy enum ScratchError {
+    InvalidScratchParent,
+    InvalidScratchLeaf,
+    ScratchNamesExhausted,
+    ScratchIo(IoError),
+    ScratchCleanup(IoError),
+}
+
+/// Atomically reserve a private child directory using a fixed leaf prefix.
+pub fn reserve_directory(
+    in project: Slice[u8],
+    in prefix: Str
+) -> Option[String] eff [Ffi[StdFs], Fail[IoError]] {
+    if !valid_leaf(in prefix.as_bytes()) {
+        return Option::None;
+    }
+    let pid = widen_u64(process_id());
+    for index in 0..RESERVE_ATTEMPTS {
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in project);
+        path.push(SLASH);
+        path.extend(in prefix.as_bytes());
+        write_u64(inout path, pid);
+        path.push(DASH);
+        write_u64(inout path, index);
+        let name = match String::from_utf8(in path.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => {
+                return Option::None;
+            },
+        };
+        let created = handle Fail[IoError] in {
+            create_dir_mode(in name.as_str(), PRIVATE_MODE);
+            true
+        } with {
+            return ok => ok,
+            raise(error, _) => {
+                if error.kind == already_exists() {
+                    false
+                } else {
+                    Fail::raise(error)
+                }
+            },
+        };
+        if created {
+            return Option::Some(name);
+        }
+    }
+    Option::None
+}
+
+/// Allocate a private directory inside a caller-supplied scratch root.
+pub fn open(in parent: Str) -> Result[ScratchDir, ScratchError] eff [Ffi[StdFs]] {
+    if !absolute_path(in parent.as_bytes()) {
+        return Result::Err(ScratchError::InvalidScratchParent);
+    }
+    handle Fail[IoError] in {
+        let canonical = canonicalize(in parent);
+        let directory = match String::from_utf8(in canonical.as_slice()) {
+            Option::Some(directory) => directory,
+            Option::None => {
+                return Result::Err(ScratchError::InvalidScratchParent);
+            },
+        };
+        if symlink_metadata(in directory.as_str()).kind != kind_dir() {
+            return Result::Err(ScratchError::InvalidScratchParent);
+        }
+        match reserve_directory(in canonical.as_slice(), in SCRATCH_PREFIX) {
+            Option::Some(location) => Result::Ok(ScratchDir { location: location }),
+            Option::None => Result::Err(ScratchError::ScratchNamesExhausted),
+        }
+    } with {
+        return opened => opened,
+        raise(error, _) => Result::Err(ScratchError::ScratchIo(error)),
+    }
+}
+
+pub fn path(in scratch: ScratchDir) -> String {
+    let mut path = String::new();
+    path.push_str(in scratch.location.as_str());
+    path
+}
+
+fn valid_leaf(in name: Slice[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    let final_byte = name.try_get(wrapping_sub(name.len(), 1));
+    if final_byte == Option::Some(DOT) || final_byte == Option::Some(SPACE) {
+        return false;
+    }
+    for byte in name {
+        if byte < CONTROL_LIMIT || byte == SLASH || byte == BACKSLASH || byte == COLON {
+            return false;
+        }
+    }
+    true
+}
+
+/// Create one file in the scratch directory and return its absolute path.
+pub fn write_file(
+    in scratch: ScratchDir,
+    in name: Str,
+    in data: Slice[u8]
+) -> Result[String, ScratchError] eff [Ffi[StdFs]] {
+    if !valid_leaf(in name.as_bytes()) {
+        return Result::Err(ScratchError::InvalidScratchLeaf);
+    }
+    let mut location = path(in scratch);
+    location.push_str(in "/");
+    location.push_str(in name);
+    let failure: Option[IoError] = handle Fail[IoError] in {
+        create_new(in location.as_str(), in data);
+    } with {
+        return _ => Option::None,
+        raise(error, _) => Option::Some(error),
+    };
+    match failure {
+        Option::Some(error) => Result::Err(ScratchError::ScratchIo(error)),
+        Option::None => Result::Ok(location),
+    }
+}
+
+pub fn close(sink scratch: ScratchDir) -> Result[Unit, ScratchError] eff [Ffi[StdFs]] {
+    let ScratchDir { location } = scratch;
+    handle Fail[IoError] in {
+        remove_dir_all(in location.as_str());
+    } with {
+        return _ => Result::Ok(()),
+        raise(error, _) => if error.kind == not_found() {
+            Result::Ok(())
+        } else {
+            Result::Err(ScratchError::ScratchCleanup(error))
+        },
+    }
+}
+
+/// Run a callback with a scratch directory and remove it on return or I/O failure.
+pub fn with_scratch[R: mod affine](
+    in parent: Str,
+    body: fn(in ScratchDir) -> R eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]]
+) -> Result[R, ScratchError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in parent) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    let outcome: Result[R, ScratchError] = handle Fail[IoError] in {
+        body(in scratch)
+    } with {
+        return result => Result::Ok(result),
+        raise(error, _) => Result::Err(ScratchError::ScratchIo(error)),
+    };
+    match close(sink scratch) {
+        Result::Ok(_) => outcome,
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+test {
+    use @vesper-std/fs::{exists, invalid_input, read_string};
+    use @vesper-std/fs::walk::{entry_count, list_dir_path};
+
+    fn exercise(
+        in scratch: ScratchDir
+    ) -> Option[String] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+        let name = "diagnostic.ves";
+        let source = "fn probe() -> bool { true }";
+        let strict_leaf = match write_file(in scratch, in "../escaped.ves", in source.as_bytes()) {
+            Result::Err(ScratchError::InvalidScratchLeaf) => true,
+            _ => false,
+        };
+        match write_file(in scratch, in name, in source.as_bytes()) {
+            Result::Ok(file) => {
+                let duplicate = match write_file(in scratch, in name, in "".as_bytes()) {
+                    Result::Err(ScratchError::ScratchIo(_)) => true,
+                    _ => false,
+                };
+                let content = read_string(in file.as_str());
+                if strict_leaf && duplicate && content.as_bytes().eq(in source.as_bytes()) {
+                    Option::Some(path(in scratch))
+                } else {
+                    Option::None
+                }
+            },
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    fn fail_after_write(
+        in scratch: ScratchDir
+    ) -> Unit eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+        let _ = write_file(in scratch, in "before-failure", in "retained until cleanup".as_bytes());
+        Fail::raise(IoError { kind: invalid_input(), os: 0 })
+    }
+
+    fn test_scratch_removes_files_after_return_and_io_failure()
+        -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+        let canonical = canonicalize(in ".");
+        let root = match String::from_utf8(in canonical.as_slice()) {
+            Option::Some(root) => root,
+            Option::None => {
+                return false;
+            },
+        };
+        let parent = match open(in root.as_str()) {
+            Result::Ok(parent) => parent,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let location = path(in parent);
+        let valid = handle Fail[IoError] in {
+            let cleaned = match with_scratch(in location.as_str(), exercise) {
+                Result::Ok(Option::Some(child)) => !exists(in child.as_str()),
+                _ => false,
+            };
+            let failed = match with_scratch(in location.as_str(), fail_after_write) {
+                Result::Err(ScratchError::ScratchIo(error)) => error.kind == invalid_input(),
+                _ => false,
+            };
+            let children = list_dir_path(in location.as_bytes());
+            cleaned && failed && entry_count(in children) == 0
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        };
+        close(sink parent) == Result::Ok(()) && valid
+    }
+}

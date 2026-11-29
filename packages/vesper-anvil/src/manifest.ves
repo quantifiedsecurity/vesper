@@ -1,0 +1,274 @@
+use @vesper-std/toml::{Doc, parse};
+use self::{
+    CapabilitySet, ConfigError, IntegrationPlan, MissingServicePolicy, NetworkPolicy,
+    capability_set, plan
+};
+
+const MAX_MEMORY_MIB: i64 = 4294967295;
+
+pub copy struct ManifestPlan {
+    pub resources: IntegrationPlan,
+    pub service_count: u64,
+    pub scratch_quota_mib: u32,
+    pub missing_service: MissingServicePolicy,
+}
+
+pub copy enum ManifestError {
+    InvalidToml,
+    InvalidSandbox,
+    InvalidMissingPolicy,
+    InvalidScratchQuota,
+    ScratchMemoryOverflow,
+    InvalidServices,
+    InvalidProductionCeiling,
+    InvalidService(u64),
+    ServiceConfig(u64, ConfigError),
+}
+
+// Read the test planner's fields without mutating the production document or
+// its lockfile. Capabilities, runtime preferences, and container lifecycle
+// are owned by the caller. A caller reports isolation independently.
+pub fn plan_manifest(
+    in source: Slice[u8],
+    network: NetworkPolicy,
+    hardware_pmu: bool
+) -> Result[ManifestPlan, ManifestError] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(ManifestError::InvalidToml);
+        },
+    };
+    let missing = match missing_policy(in doc, root) {
+        Result::Ok(policy) => policy,
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    let quota = match scratch_quota(in doc, root) {
+        Result::Ok(quota) => quota,
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    let mut resources = plan(network, hardware_pmu);
+    if resources.reserve_memory(quota) != Result::Ok(()) {
+        return Result::Err(ManifestError::ScratchMemoryOverflow);
+    }
+    let mut service_count: u64 = 0;
+    match doc.field(root, in "test-containers") {
+        Option::None => {},
+        Option::Some(id) => {
+            let rows = match doc.table_values(id) {
+                Option::Some(values) => values,
+                Option::None => {
+                    return Result::Err(ManifestError::InvalidServices);
+                },
+            };
+            for row in rows.as_slice() {
+                match add_service(in doc, row, inout resources, service_count) {
+                    Result::Ok(_) => {},
+                    Result::Err(error) => {
+                        return Result::Err(error);
+                    },
+                }
+                service_count = wrapping_add(service_count, 1);
+            }
+        },
+    }
+    Result::Ok(ManifestPlan {
+        resources: resources,
+        service_count: service_count,
+        scratch_quota_mib: quota,
+        missing_service: missing
+    })
+}
+
+// Read only the explicit production ceiling, even when a sandbox grants
+// additional capabilities. Missing or malformed ceilings are rejected.
+pub fn production_ceiling(in source: Slice[u8]) -> Result[CapabilitySet, ManifestError] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(ManifestError::InvalidToml);
+        },
+    };
+    let package = match doc.field(root, in "package") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(ManifestError::InvalidProductionCeiling);
+        },
+    };
+    let ceiling = match doc.field(package, in "capability_ceiling") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Err(ManifestError::InvalidProductionCeiling);
+        },
+    };
+    let items = match doc.array_values(ceiling) {
+        Option::Some(ids) => ids,
+        Option::None => {
+            return Result::Err(ManifestError::InvalidProductionCeiling);
+        },
+    };
+    let mut capabilities = capability_set();
+    for id in items.as_slice() {
+        match doc.string_bytes(id) {
+            Option::Some(name) => {
+                if name.len() == 0 {
+                    return Result::Err(ManifestError::InvalidProductionCeiling);
+                }
+                capabilities.add_bytes(in name.as_slice());
+            },
+            Option::None => {
+                return Result::Err(ManifestError::InvalidProductionCeiling);
+            },
+        }
+    }
+    Result::Ok(capabilities)
+}
+
+fn missing_policy(in doc: Doc, root: u32) -> Result[MissingServicePolicy, ManifestError] {
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Ok(MissingServicePolicy::FailClosed);
+        },
+    };
+    if !doc.is_table(sandbox) {
+        return Result::Err(ManifestError::InvalidSandbox);
+    }
+    let raw = match doc.field(sandbox, in "ci_missing_service") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Ok(MissingServicePolicy::FailClosed);
+        },
+    };
+    match doc.string_bytes(raw) {
+        Option::Some(value) => {
+            let bytes = value.as_slice();
+            if matches(in bytes, in "fail_closed") {
+                return Result::Ok(MissingServicePolicy::FailClosed);
+            }
+            if matches(in bytes, in "skip_local") {
+                return Result::Ok(MissingServicePolicy::ReportUnsupported);
+            }
+            Result::Err(ManifestError::InvalidMissingPolicy)
+        },
+        Option::None => Result::Err(ManifestError::InvalidMissingPolicy),
+    }
+}
+
+fn scratch_quota(in doc: Doc, root: u32) -> Result[u32, ManifestError] {
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Ok(0);
+        },
+    };
+    let field = match doc.field(sandbox, in "scratch_quota_mib") {
+        Option::Some(id) => id,
+        Option::None => {
+            return Result::Ok(0);
+        },
+    };
+    match doc.integer(field) {
+        Option::Some(mib) => if mib > 0 && mib <= MAX_MEMORY_MIB {
+            Result::Ok(wrapping_u32(mib))
+        } else {
+            Result::Err(ManifestError::InvalidScratchQuota)
+        },
+        Option::None => Result::Err(ManifestError::InvalidScratchQuota),
+    }
+}
+
+fn add_service(
+    in doc: Doc,
+    id: u32,
+    inout plan: IntegrationPlan,
+    index: u64
+) -> Result[Unit, ManifestError] {
+    let image = match doc.field(id, in "oci_image") {
+        Option::Some(field) => doc.string_bytes(field),
+        Option::None => Option::None,
+    };
+    let memory = match doc.field(id, in "memory_limit_mib") {
+        Option::Some(field) => doc.integer(field),
+        Option::None => Option::None,
+    };
+    match (image, memory) {
+        (Option::Some(reference), Option::Some(mib)) => {
+            if mib < 0 || mib > MAX_MEMORY_MIB {
+                return Result::Err(ManifestError::InvalidService(index));
+            }
+            match plan.add_container_bytes(in reference.as_slice(), wrapping_u32(mib)) {
+                Result::Ok(_) => Result::Ok(()),
+                Result::Err(error) => Result::Err(ManifestError::ServiceConfig(index, error)),
+            }
+        },
+        _ => Result::Err(ManifestError::InvalidService(index)),
+    }
+}
+
+fn matches(in bytes: Slice[u8], in text: Str) -> bool {
+    let expected = text.as_bytes();
+    if bytes.len() != expected.len() {
+        return false;
+    }
+    for index in 0..bytes.len() {
+        if bytes.try_get(index) != expected.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    fn test_manifest_reserves_all_services() -> bool {
+        let source = "[package]\nname = 'library'\n[test-sandbox]\nci_missing_service = 'skip_local'\n[test-containers.one]\noci_image = 'org/one@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 32\n[test-containers.two]\noci_image = 'org/two@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 64\n";
+        match plan_manifest(in source.as_bytes(), NetworkPolicy::IsolatedNetwork, false) {
+            Result::Ok(receipt) => receipt.service_count == 2
+                && receipt.resources.memory_mib() == 352
+                && receipt.resources.cache_eligible()
+                && receipt.missing_service == MissingServicePolicy::ReportUnsupported,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_manifest_reports_floating_image() -> bool {
+        let source = "[test-containers.service]\noci_image = 'org/service:latest'\nmemory_limit_mib = 64\n";
+        plan_manifest(in source.as_bytes(), NetworkPolicy::HostLoopback, false)
+            == Result::Err(ManifestError::ServiceConfig(0, ConfigError::UnpinnedImage))
+    }
+
+    fn test_sandbox_capabilities_do_not_enter_published_ceiling() -> bool {
+        let source = "[package]\ncapability_ceiling = ['Fail']\n[test-sandbox]\ntest_capability_ceiling = ['Fail', 'Ffi[StdProcess]']\n";
+        let ceiling = match production_ceiling(in source.as_bytes()) {
+            Result::Ok(caps) => caps,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let mut locks = capability_set();
+        locks.add(in "Fail");
+        let valid = self::verify_capability_isolation(in ceiling, in locks) == Result::Ok(());
+        locks.add(in "Ffi[StdProcess]");
+        valid
+            && self::verify_capability_isolation(in ceiling, in locks)
+                == Result::Err(ConfigError::PublishedCapabilityOutsideCeiling(1))
+    }
+
+    fn test_manifest_defaults_to_fail_closed() -> bool {
+        match plan_manifest(
+            in "[package]\nname = 'library'".as_bytes(),
+            NetworkPolicy::HostLoopback,
+            false
+        ) {
+            Result::Ok(receipt) => receipt.resources.memory_mib() == 256
+                && receipt.missing_service == MissingServicePolicy::FailClosed,
+            Result::Err(_) => false,
+        }
+    }
+}

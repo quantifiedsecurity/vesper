@@ -1,0 +1,62 @@
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, replace};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-test/anvil::{NetworkPolicy, plan};
+use @vesper-test/anvil::oci::{ManifestDigest};
+use @vesper-test/anvil::verdict::{
+    IsolationEvidence, SuiteIdentity, VerdictKey, key_digest, verdict_key
+};
+use @vesper-test/anvil-cache::{Lookup, lookup, store_passed};
+
+fn key_for(in source: Str) -> Option[VerdictKey] {
+    let request = plan(NetworkPolicy::IsolatedNetwork, false);
+    let identity = SuiteIdentity {
+        transitive_functions: blake3(in source.as_bytes()),
+        binary_artifact: blake3(in "compiler".as_bytes()),
+        test_sandbox: blake3(in "sandbox".as_bytes()),
+    };
+    let manifests = ChunkSeq::new[ManifestDigest]();
+    verdict_key(
+        in request,
+        IsolationEvidence::HermeticNamespaceInstalled,
+        identity,
+        in manifests,
+        in "x86_64-linux"
+    )
+}
+
+fn overwrite(in directory: Str, key: VerdictKey) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut path = String::new();
+    path.push_str(in directory);
+    path.push_str(in "/");
+    digest_hex(key_digest(key), inout path);
+    path.push_str(in ".verdict");
+    replace(in path.as_str(), in "partial record".as_bytes());
+}
+
+test {
+    fn test_passing_verdict_round_trips_and_rejects_damage()
+        -> bool eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+        match (var(in "ANVIL_CACHE_TEST"), key_for(in "suite"), key_for(in "other")) {
+            (Option::Some(directory), Option::Some(key), Option::Some(other)) => {
+                if lookup(in directory.as_str(), key) != Lookup::Missing {
+                    return false;
+                }
+                store_passed(in directory.as_str(), key);
+                store_passed(in directory.as_str(), key);
+                if lookup(in directory.as_str(), key) != Lookup::Passed
+                    || lookup(in directory.as_str(), other) != Lookup::Missing
+                {
+                    return false;
+                }
+                overwrite(in directory.as_str(), key);
+                if lookup(in directory.as_str(), key) != Lookup::InvalidRecord {
+                    return false;
+                }
+                store_passed(in directory.as_str(), key);
+                lookup(in directory.as_str(), key) == Lookup::Passed
+            },
+            _ => false,
+        }
+    }
+}

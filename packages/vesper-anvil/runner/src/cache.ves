@@ -1,0 +1,335 @@
+use @vesper-std/env::{var};
+use @vesper-std/fmt::text::{parse_u64_str};
+use @vesper-std/fs::{FileId, IoError, canonicalize, read_nofollow_limit, same_file};
+use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
+use @vesper-std/hash::blake3::{Digest, blake3, blake3_new_derive_key, digest_bytes};
+use @vesper-test/anvil::{IntegrationPlan, image_digest_offset};
+use @vesper-test/anvil::oci::{ManifestDigest, OCI_MANIFEST_LIMIT_BYTES, verified_manifest_digest};
+use @vesper-test/anvil::verdict::{SuiteIdentity, VerdictKey, lookup_key};
+use @vesper-test/anvil-artifacts::{digest_executable};
+use @vesper-test/anvil-cache::{Lookup, lookup, store_passed};
+use @vesper-test/anvil-cache::inputs::{local_sources};
+use @vesper-test/anvil-containers::config::{Service};
+use self::pod::{PodLaunch};
+use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, run};
+
+const CACHE_ENV: Str = "ANVIL_VERDICT_CACHE";
+const SLASH: u8 = 47;
+const PROBE_TIMEOUT_MS: u64 = 5000;
+const PROBE_CAPTURE: u64 = 1024;
+pub const STAT: Str = "/usr/bin/stat";
+const NETWORK_NAMESPACE: Str = "/proc/self/ns/net";
+const LINE_FEED: u8 = 10;
+
+pub struct VerdictReuse {
+    directory: String,
+    plan: IntegrationPlan,
+    tools: Digest,
+    tool_inputs: ChunkSeq[ToolInput],
+    manifests: ChunkSeq[ManifestDigest],
+    sandbox: Digest,
+}
+
+struct ToolInput {
+    path: String,
+    original: String,
+    identity: FileId,
+    digest: Digest,
+}
+
+fn executable(in original: Str) -> Option[ToolInput] eff [Ffi[StdFs], Fail[IoError]] {
+    let location = canonicalize(in original);
+    let path = match String::from_utf8(in location.as_slice()) {
+        Option::Some(path) => path,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let before = read_nofollow_limit(in location.as_slice(), 0);
+    let digest = match digest_executable(in path.as_str()) {
+        Result::Ok(digest) => digest,
+        Result::Err(_) => {
+            return Option::None;
+        },
+    };
+    let after = read_nofollow_limit(in location.as_slice(), 0);
+    if !same_file(before.id, after.id) || before.id.perm != after.id.perm {
+        return Option::None;
+    }
+    let mut value = String::new();
+    value.push_str(in original);
+    Option::Some(ToolInput { path: path, original: value, identity: after.id, digest: digest })
+}
+
+fn unchanged_tool(in tool: ToolInput) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let current = canonicalize(in tool.original.as_str());
+    if !current.as_slice().eq(in tool.path.as_bytes()) {
+        return false;
+    }
+    let opened = read_nofollow_limit(in current.as_slice(), 0);
+    same_file(tool.identity, opened.id) && tool.identity.perm == opened.id.perm
+}
+
+fn unchanged_tools(in reuse: VerdictReuse) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        for tool in reuse.tool_inputs {
+            if !unchanged_tool(in tool) {
+                return false;
+            }
+        }
+        true
+    } with {
+        return unchanged => unchanged,
+        raise(_, _) => false,
+    }
+}
+
+pub fn configured(
+    in compiler: Str,
+    in launcher: Str,
+    in sandbox: Slice[u8],
+    plan: IntegrationPlan,
+    in pod: Option[PodLaunch],
+    in services: ChunkSeq[Service]
+) -> Option[VerdictReuse] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let directory = match var(in CACHE_ENV) {
+        Option::Some(directory) => directory,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    if directory.as_bytes().try_get(0) != Option::Some(SLASH) || !plan.cache_eligible() {
+        return Option::None;
+    }
+    handle Fail[IoError] in {
+        let mut inputs = ChunkSeq::new[ToolInput]();
+        if !add_tool(inout inputs, in compiler) || !add_tool(inout inputs, in STAT) {
+            return Option::None;
+        }
+        let mut manifests = ChunkSeq::new[ManifestDigest]();
+        match pod {
+            Option::Some(pod) => {
+                if !add_tool(inout inputs, in pod.launcher.as_str())
+                    || !add_tool(inout inputs, in pod.supervisor.as_str())
+                    || !add_tool(inout inputs, in pod.bubblewrap.as_str())
+                    || !add_tool(inout inputs, in pod.umoci.as_str())
+                    || !add_tool(inout inputs, in pod.probe.as_str())
+                {
+                    return Option::None;
+                }
+                for service in services {
+                    match cached_manifest(in pod.layout.as_str(), in service.image.as_str()) {
+                        Option::Some(manifest) => manifests.push(manifest),
+                        Option::None => {
+                            return Option::None;
+                        },
+                    }
+                }
+            },
+            Option::None => {
+                if !add_tool(inout inputs, in launcher) {
+                    return Option::None;
+                }
+            },
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        for tool in inputs {
+            digest_bytes(tool.digest, inout bytes);
+        }
+        Option::Some(VerdictReuse {
+            directory: directory,
+            plan: plan,
+            tools: blake3(in bytes.as_slice()),
+            tool_inputs: inputs,
+            manifests: manifests,
+            sandbox: blake3(in sandbox),
+        })
+    } with {
+        return reuse => reuse,
+        raise(_, _) => Option::None,
+    }
+}
+
+// The key uses the pinned manifest. The supervisor separately verifies the
+// entire layout and probes the live services before a cached result can pass.
+fn cached_manifest(
+    in layout: Str,
+    in image: Str
+) -> Option[ManifestDigest] eff [Ffi[StdFs], Fail[IoError]] {
+    let start = match image_digest_offset(in image) {
+        Result::Ok(start) => start,
+        Result::Err(_) => {
+            return Option::None;
+        },
+    };
+    let pin = image.as_bytes();
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in layout.as_bytes());
+    path.extend(in "/blobs/sha256/".as_bytes());
+    path.extend(in pin[start..pin.len()]);
+    let opened = read_nofollow_limit(in path.as_slice(), wrapping_add(OCI_MANIFEST_LIMIT_BYTES, 1));
+    if !opened.id.regular
+        || opened.id.size > OCI_MANIFEST_LIMIT_BYTES
+        || opened.id.size != opened.bytes.len()
+    {
+        return Option::None;
+    }
+    match verified_manifest_digest(in image, in opened.bytes.as_slice()) {
+        Result::Ok(manifest) => Option::Some(manifest),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn add_tool(
+    inout inputs: ChunkSeq[ToolInput],
+    in path: Str
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    match executable(in path) {
+        Option::Some(input) => {
+            inputs.push(input);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+pub fn namespace_id() -> u64 eff [Ffi[StdFs]] {
+    let mut error: u64 = 0;
+    let fd = os_open(in NETWORK_NAMESPACE.as_bytes(), 0, inout error);
+    if fd < 0 {
+        return 0;
+    }
+    let id = os_file_id(fd, inout error);
+    os_close(fd);
+    if error == 0 { id.ino } else { 0 }
+}
+
+pub fn configure_probe(inout command: CommandSpec) -> bool eff [Ffi[StdProcess]] {
+    for arg in ["-L", "-c", "%i"] {
+        if add_arg(inout command, in arg) != Result::Ok(()) {
+            return false;
+        }
+    }
+    add_arg(inout command, in NETWORK_NAMESPACE) == Result::Ok(())
+}
+
+fn attest(
+    in path: Str,
+    in launcher: Str,
+    in marker: Str
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let host = namespace_id();
+    let limits = Limits { timeout_ms: PROBE_TIMEOUT_MS, capture_bytes_per_stream: PROBE_CAPTURE };
+    let mut command = match prepare(in launcher, in path, limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    if add_arg(inout command, in STAT) != Result::Ok(()) || !configure_probe(inout command) {
+        discard(sink command);
+        return false;
+    }
+    match run(sink command) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(exit) => exit.exited
+                && exit.code == 0
+                && !output.truncated
+                && distinct_network(in output.stdout_bytes.as_slice(), in marker, host),
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+pub fn distinct_network(in output: Slice[u8], in marker: Str, host: u64) -> bool {
+    let prefix = marker.as_bytes();
+    if host == 0 || output.len() <= prefix.len() || !output[0..prefix.len()].eq(in prefix) {
+        return false;
+    }
+    let end = wrapping_sub(output.len(), 1);
+    if output.try_get(end) != Option::Some(LINE_FEED) || end <= prefix.len() {
+        return false;
+    }
+    match String::from_utf8(in output[prefix.len()..end]) {
+        Option::Some(text) => match parse_u64_str(in text.as_str()) {
+            Result::Ok(guest) => guest != 0 && guest != host,
+            Result::Err(_) => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn candidate(in reuse: VerdictReuse, sources: Digest, in label: Slice[u8]) -> Option[VerdictKey] {
+    let mut material = ChunkSeq::new[u8]();
+    digest_bytes(reuse.sandbox, inout material);
+    material.extend(in label);
+    let mut digest = blake3_new_derive_key(in "Vesper Anvil runner sandbox v1");
+    digest.update(in material.as_slice());
+    let identity = SuiteIdentity {
+        transitive_functions: sources,
+        binary_artifact: reuse.tools,
+        test_sandbox: digest.finalize(),
+    };
+    lookup_key(in reuse.plan, identity, in reuse.manifests, in "linux-native")
+}
+
+pub copy struct VerdictCandidate {
+    key: VerdictKey,
+    sources: Digest,
+}
+
+pub fn prepare_verdict(
+    in reuse: VerdictReuse,
+    in path: Str,
+    in label: Slice[u8],
+    in launcher: Str,
+    in marker: Str
+) -> Option[VerdictCandidate] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let sources = match local_sources(in path) {
+        Option::Some(sources) => sources,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    if (reuse.manifests.len() == 0 && !attest(in path, in launcher, in marker))
+        || !unchanged_tools(in reuse)
+    {
+        return Option::None;
+    }
+    match candidate(in reuse, sources, in label) {
+        Option::Some(key) => Option::Some(VerdictCandidate { key: key, sources: sources }),
+        Option::None => Option::None,
+    }
+}
+
+pub fn current(
+    in reuse: VerdictReuse,
+    candidate: VerdictCandidate,
+    in path: Str
+) -> bool eff [Ffi[StdFs]] {
+    unchanged_tools(in reuse) && local_sources(in path) == Option::Some(candidate.sources)
+}
+
+pub fn reused(in reuse: VerdictReuse, candidate: VerdictCandidate) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        lookup(in reuse.directory.as_str(), candidate.key) == Lookup::Passed
+    } with {
+        return hit => hit,
+        raise(_, _) => false,
+    }
+}
+
+pub fn remember(in reuse: VerdictReuse, candidate: VerdictCandidate, in path: Str) eff [
+    Ffi[StdFs]
+] {
+    if !current(in reuse, candidate, in path) {
+        return;
+    }
+    handle Fail[IoError] in {
+        store_passed(in reuse.directory.as_str(), candidate.key);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}

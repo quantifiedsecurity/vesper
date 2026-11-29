@@ -1,0 +1,267 @@
+use @vesper-std/fs::{
+    IoError, Opened, canonicalize_path, kind_dir, kind_file, read_nofollow_limit, same_file
+};
+use @vesper-std/fs::walk::{
+    entry_count, entry_end, entry_join, entry_kind, entry_start, list_dir_path, walk_path
+};
+use @vesper-std/hash::blake3::{Blake3, Digest, blake3_new_derive_key};
+use @vesper-std/toml::{Doc, parse};
+
+const MANIFEST: Str = "Loom.toml";
+const LOCKFILE: Str = "Loom.lock";
+const INPUT_LIMIT: u64 = 16777216;
+const HASH_CONTEXT: Str = "Vesper Anvil local package inputs v1";
+const SLASH: u8 = 47;
+const NUL: u8 = 0;
+const BITS_PER_BYTE: u32 = 8;
+const WORD_BYTES: u32 = 8;
+
+struct Graph {
+    digest: Blake3,
+    seen: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn mark(inout hash: Blake3, in kind: Str) {
+    frame(inout hash, in kind.as_bytes());
+}
+
+fn join(in base: Slice[u8], in suffix: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in base);
+    path.push(SLASH);
+    path.extend(in suffix);
+    path
+}
+
+fn frame(inout hash: Blake3, in bytes: Slice[u8]) {
+    let mut header = ChunkSeq::new[u8]();
+    for index in 0..WORD_BYTES {
+        header.push(wrapping_u8(wrapping_shr_u64(bytes.len(), wrapping_mul(index, BITS_PER_BYTE))));
+    }
+    hash.update(in header.as_slice());
+    hash.update(in bytes);
+}
+
+fn opened(in path: Slice[u8]) -> Option[Opened] eff [Ffi[StdFs], Fail[IoError]] {
+    let source = read_nofollow_limit(in path, wrapping_add(INPUT_LIMIT, 1));
+    let current = read_nofollow_limit(in path, 0);
+    if !source.id.regular
+        || source.id.size > INPUT_LIMIT
+        || source.id.size != source.bytes.len()
+        || !same_file(source.id, current.id)
+        || source.id.perm != current.id.perm
+    {
+        return Option::None;
+    }
+    Option::Some(source)
+}
+
+fn hash_file(
+    inout hash: Blake3,
+    in path: Slice[u8],
+    in name: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    match opened(in path) {
+        Option::Some(file) => {
+            mark(inout hash, in "file");
+            frame(inout hash, in name);
+            frame(inout hash, in file.bytes.as_slice());
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn pure_package(in doc: Doc, package: u32) -> bool {
+    if doc.field(package, in "vsys").is_some() {
+        return false;
+    }
+    let field = match doc.field(package, in "capability_ceiling") {
+        Option::Some(field) => field,
+        Option::None => {
+            return false;
+        },
+    };
+    let entries = match doc.array_values(field) {
+        Option::Some(entries) => entries,
+        Option::None => {
+            return false;
+        },
+    };
+    for entry in entries {
+        match doc.string_bytes(entry) {
+            Option::Some(effect) => {
+                if !effect.as_slice().eq(in "Alloc".as_bytes())
+                    && !effect.as_slice().eq(in "Fail".as_bytes())
+                {
+                    return false;
+                }
+            },
+            Option::None => {
+                return false;
+            },
+        }
+    }
+    true
+}
+
+fn source_tree(
+    inout hash: Blake3,
+    in path: Slice[u8],
+    in name: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    mark(inout hash, in "tree");
+    frame(inout hash, in name);
+    let files = walk_path(in path);
+    for index in 0..entry_count(in files) {
+        let kind = entry_kind(in files, index);
+        if kind == kind_file() {
+            let start = entry_start(in files, index);
+            let end = entry_end(in files, index);
+            let absolute = entry_join(in path, in files, index);
+            if !hash_file(inout hash, in absolute.as_slice(), in files.bytes[start..end]) {
+                return false;
+            }
+        } else if kind != kind_dir() {
+            return false;
+        }
+    }
+    mark(inout hash, in "end of tree");
+    true
+}
+
+fn files(inout hash: Blake3, in root: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = list_dir_path(in root);
+    let mut source_found = false;
+    for index in 0..entry_count(in entries) {
+        let start = entry_start(in entries, index);
+        let end = entry_end(in entries, index);
+        let name = entries.bytes[start..end];
+        if name.eq(in "src".as_bytes()) || name.eq(in "src-linux".as_bytes()) {
+            if entry_kind(in entries, index) != kind_dir() {
+                return false;
+            }
+            let path = entry_join(in root, in entries, index);
+            if !source_tree(inout hash, in path.as_slice(), in name) {
+                return false;
+            }
+            source_found = true;
+        } else if name.eq(in LOCKFILE.as_bytes()) {
+            let path = entry_join(in root, in entries, index);
+            if !hash_file(inout hash, in path.as_slice(), in name) {
+                return false;
+            }
+        }
+    }
+    source_found
+}
+
+fn dependencies(
+    inout graph: Graph,
+    in doc: Doc,
+    root: u32,
+    in base: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let table = match doc.field(root, in "dependencies") {
+        Option::Some(table) => table,
+        Option::None => {
+            return true;
+        },
+    };
+    let entries = match doc.table_fields(table) {
+        Option::Some(entries) => entries,
+        Option::None => {
+            return false;
+        },
+    };
+    for entry in entries {
+        let path = match doc.field(entry.value, in "path") {
+            Option::Some(field) => match doc.string_bytes(field) {
+                Option::Some(path) => path,
+                Option::None => {
+                    return false;
+                },
+            },
+            Option::None => {
+                return false;
+            },
+        };
+        if path.len() == 0
+            || path.as_slice().try_get(0) == Option::Some(SLASH)
+            || path.as_slice().find_byte(NUL).is_some()
+        {
+            return false;
+        }
+        let combined = join(in base, in path.as_slice());
+        let resolved = canonicalize_path(in combined.as_slice());
+        mark(inout graph.digest, in "dependency");
+        frame(inout graph.digest, in entry.name.as_slice());
+        if !visit(inout graph, in resolved.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn visit(inout graph: Graph, in path: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    for visited in graph.seen {
+        if visited.as_slice().eq(in path) {
+            mark(inout graph.digest, in "alias");
+            frame(inout graph.digest, in path);
+            return true;
+        }
+    }
+    let mut directory = ChunkSeq::new[u8]();
+    directory.extend(in path);
+    graph.seen.push(directory);
+    let manifest_path = join(in path, in MANIFEST.as_bytes());
+    let manifest = match opened(in manifest_path.as_slice()) {
+        Option::Some(manifest) => manifest,
+        Option::None => {
+            return false;
+        },
+    };
+    let doc = parse(in manifest.bytes.as_slice());
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => {
+            return false;
+        },
+    };
+    let package = match doc.field(root, in "package") {
+        Option::Some(package) => package,
+        Option::None => {
+            return false;
+        },
+    };
+    if !pure_package(in doc, package) {
+        return false;
+    }
+    mark(inout graph.digest, in "package");
+    frame(inout graph.digest, in manifest.bytes.as_slice());
+    if !files(inout graph.digest, in path) || !dependencies(inout graph, in doc, root, in path) {
+        return false;
+    }
+    mark(inout graph.digest, in "end of package");
+    true
+}
+
+/// Fingerprint local Linux package inputs with explicitly pure capability ceilings.
+/// Return no digest for incomplete graphs, foreign interfaces, or symbolic sources.
+pub fn local_sources(in root: Str) -> Option[Digest] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let canonical = canonicalize_path(in root.as_bytes());
+        let mut graph = Graph {
+            digest: blake3_new_derive_key(in HASH_CONTEXT),
+            seen: ChunkSeq::new[ChunkSeq[u8]]()
+        };
+        if visit(inout graph, in canonical.as_slice()) {
+            Option::Some(graph.digest.finalize())
+        } else {
+            Option::None
+        }
+    } with {
+        return result => result,
+        raise(_, _) => Option::None,
+    }
+}

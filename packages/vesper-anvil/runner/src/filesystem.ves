@@ -1,0 +1,272 @@
+use @vesper-std/fs::{IoError};
+use @vesper-std/toml::{parse, put_u64};
+use @vesper-test/anvil::artifact::{BINDING_PREFIX};
+use @vesper-test/blackbox::{CommandSpec, add_arg};
+use self::artifacts::{SuiteVariable, resolve_project_path};
+use self::report::{SuiteResult};
+use self::traces::{replay_directory, replay_scaffold};
+
+const TMP: Str = "/tmp";
+pub const FS_INPUTS: Str = "filesystem_read";
+const BYTES_PER_MIB: u64 = 1048576;
+const NUL: u8 = 0;
+
+pub fn read_paths(in source: Slice[u8]) -> Result[Option[ChunkSeq[String]], SuiteResult] {
+    let doc = parse(in source);
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => {
+            return Result::Err(SuiteResult::InvalidManifest);
+        },
+    };
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(sandbox) => sandbox,
+        Option::None => {
+            return Result::Ok(Option::None);
+        },
+    };
+    let field = match doc.field(sandbox, in FS_INPUTS) {
+        Option::Some(field) => field,
+        Option::None => {
+            return Result::Ok(Option::None);
+        },
+    };
+    let items = match doc.array_values(field) {
+        Option::Some(items) => items,
+        Option::None => {
+            return Result::Err(SuiteResult::InvalidManifest);
+        },
+    };
+    let mut paths = ChunkSeq::new[String]();
+    for item in items.as_slice() {
+        match doc.string_bytes(item) {
+            Option::Some(bytes) => {
+                if bytes.len() == 0 || bytes.as_slice().find_byte(NUL).is_some() {
+                    return Result::Err(SuiteResult::InvalidManifest);
+                }
+                match String::from_utf8(in bytes.as_slice()) {
+                    Option::Some(path) => paths.push(path),
+                    Option::None => {
+                        return Result::Err(SuiteResult::InvalidManifest);
+                    },
+                }
+            },
+            Option::None => {
+                return Result::Err(SuiteResult::InvalidManifest);
+            },
+        }
+    }
+    Result::Ok(Option::Some(paths))
+}
+
+fn starts_with(in path: Str, in prefix: Str) -> bool {
+    let bytes = path.as_bytes();
+    let head = prefix.as_bytes();
+    if head.len() > bytes.len() {
+        return false;
+    }
+    for index in 0..head.len() {
+        if bytes.try_get(index) != head.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_input(in path: Str) -> bool {
+    path != "/"
+        && path != TMP
+        && path != "/proc"
+        && !starts_with(in path, in "/proc/")
+        && path != "/dev"
+        && !starts_with(in path, in "/dev/")
+}
+
+pub fn resolve_inputs(
+    in project: Slice[u8],
+    in paths: ChunkSeq[String]
+) -> Option[ChunkSeq[String]] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let mut inputs = ChunkSeq::new[String]();
+        for path in paths {
+            let resolved = resolve_project_path(in project, in path.as_bytes());
+            match String::from_utf8(in resolved.as_slice()) {
+                Option::Some(path) => {
+                    if !valid_input(in path.as_str()) {
+                        return Option::None;
+                    }
+                    inputs.push(path);
+                },
+                Option::None => {
+                    return Option::None;
+                },
+            }
+        }
+        Option::Some(inputs)
+    } with {
+        return inputs => inputs,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn add(inout spec: CommandSpec, in arg: Str) -> bool eff [Ffi[StdProcess]] {
+    add_arg(inout spec, in arg) == Result::Ok(())
+}
+
+fn bind(inout spec: CommandSpec, in option: Str, in path: Str) -> bool eff [Ffi[StdProcess]] {
+    valid_input(in path)
+        && add(inout spec, in option)
+        && add(inout spec, in path)
+        && add(inout spec, in path)
+}
+
+fn mount_replay_output(
+    inout spec: CommandSpec,
+    in suite: Str,
+    in staging: Str
+) -> bool eff [Ffi[StdProcess]] {
+    let scaffold = replay_scaffold(in staging);
+    let source = replay_directory(in staging.as_bytes());
+    let destination = replay_directory(in suite.as_bytes());
+    match (
+        String::from_utf8(in source.as_slice()),
+        String::from_utf8(in destination.as_slice()),
+        String::from_utf8(in scaffold.as_slice())
+    ) {
+        (Option::Some(source), Option::Some(destination), Option::Some(scaffold)) =>
+        // The last overlay source takes priority. Its directory masks an existing
+        // target symlink before the writable replay path is mounted.
+        add(inout spec, in "--overlay-src")
+            && add(inout spec, in suite)
+            && add(inout spec, in "--overlay-src")
+            && add(inout spec, in scaffold.as_str())
+            && add(inout spec, in "--ro-overlay")
+            && add(inout spec, in suite)
+            && add(inout spec, in "--bind")
+            && add(inout spec, in source.as_str())
+            && add(inout spec, in destination.as_str()),
+        _ => false,
+    }
+}
+
+fn namespaces(inout spec: CommandSpec, isolate_network: bool) -> bool eff [Ffi[StdProcess]] {
+    add(inout spec, in "--die-with-parent")
+        && add(inout spec, in "--unshare-user")
+        && add(inout spec, in "--disable-userns")
+        && add(inout spec, in "--unshare-pid")
+        && (!isolate_network || add(inout spec, in "--unshare-net"))
+        && add(inout spec, in "--cap-drop")
+        && add(inout spec, in "ALL")
+}
+
+fn mount_tmp(inout spec: CommandSpec, in path: Str, quota: u32) -> bool eff [Ffi[StdProcess]] {
+    if quota != 0 {
+        let mut digits = ChunkSeq::new[u8]();
+        put_u64(inout digits, wrapping_mul(widen_u64(quota), BYTES_PER_MIB));
+        match String::from_utf8(in digits.as_slice()) {
+            Option::Some(size) => {
+                if !add(inout spec, in "--size") || !add(inout spec, in size.as_str()) {
+                    return false;
+                }
+            },
+            Option::None => {
+                return false;
+            },
+        }
+    }
+    add(inout spec, in "--tmpfs") && add(inout spec, in path)
+}
+
+fn temp_environment(inout spec: CommandSpec, in path: Str) -> bool eff [Ffi[StdProcess]] {
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        if !add(inout spec, in "--setenv")
+            || !add(inout spec, in key)
+            || !add(inout spec, in path)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn configure_pod_scratch(
+    inout spec: CommandSpec,
+    in suite: Str,
+    in scratch: Str,
+    in verifier: Str,
+    in compiler: Str,
+    quota: u32
+) -> bool eff [Ffi[StdProcess]] {
+    namespaces(inout spec, false)
+        && add(inout spec, in "--dev-bind")
+        && add(inout spec, in "/")
+        && add(inout spec, in "/")
+        && add(inout spec, in "--proc")
+        && add(inout spec, in "/proc")
+        && mount_tmp(inout spec, in scratch, quota)
+        && add(inout spec, in "--chdir")
+        && add(inout spec, in suite)
+        && temp_environment(inout spec, in scratch)
+        && add(inout spec, in "--")
+        && add(inout spec, in verifier)
+        && add(inout spec, in "--inside-scratch")
+        && add(inout spec, in compiler)
+}
+
+pub fn configure(
+    inout spec: CommandSpec,
+    in project: Str,
+    in suite: Str,
+    in compiler: Str,
+    in verifier: Str,
+    in dependency: Str,
+    in replay_staging: Str,
+    in inputs: ChunkSeq[String],
+    in environment: ChunkSeq[SuiteVariable],
+    isolate_network: bool,
+    scratch_quota_mib: u32
+) -> bool eff [Ffi[StdProcess]] {
+    if !namespaces(inout spec, isolate_network)
+        || !add(inout spec, in "--dev")
+        || !add(inout spec, in "/dev")
+        || !add(inout spec, in "--proc")
+        || !add(inout spec, in "/proc")
+    {
+        return false;
+    }
+    if !mount_tmp(inout spec, in TMP, scratch_quota_mib)
+        || !bind(inout spec, in "--ro-bind", in "/usr")
+        || !bind(inout spec, in "--ro-bind-try", in "/bin")
+        || !bind(inout spec, in "--ro-bind-try", in "/lib")
+        || !bind(inout spec, in "--ro-bind-try", in "/lib64")
+        || !bind(inout spec, in "--ro-bind", in project)
+        || !bind(inout spec, in "--ro-bind", in verifier)
+        || !bind(inout spec, in "--ro-bind", in compiler)
+        || (dependency.as_bytes().len() != 0 && !bind(inout spec, in "--ro-bind", in dependency))
+    {
+        return false;
+    }
+    for path in inputs {
+        if !bind(inout spec, in "--ro-bind", in path.as_str()) {
+            return false;
+        }
+    }
+    for binding in environment {
+        if starts_with(in binding.name.as_str(), in BINDING_PREFIX)
+            && !bind(inout spec, in "--ro-bind", in binding.value.as_str())
+        {
+            return false;
+        }
+    }
+    (replay_staging.as_bytes().len() == 0
+        || mount_replay_output(inout spec, in suite, in replay_staging))
+        && add(inout spec, in "--remount-ro")
+        && add(inout spec, in "/")
+        && add(inout spec, in "--chdir")
+        && add(inout spec, in suite)
+        && temp_environment(inout spec, in TMP)
+        && add(inout spec, in "--")
+        && add(inout spec, in verifier)
+        && add(inout spec, in "--inside-filesystem")
+        && add(inout spec, in compiler)
+}

@@ -1,0 +1,1011 @@
+use @vesper-test/anvil::{ConfigError};
+use @vesper-test/anvil::oci::{verify_manifest};
+use @vesper-test/blackbox::{Limits, Captured, Completion, prepare, add_arg, discard, run, set_env};
+use @vesper-std/fs::{IoError, read_path_limit, write};
+use @vesper-std/toml::{put_u64};
+use self::recovery::{Scope, stale_runner, untracked};
+
+const COMMAND_TIMEOUT_MS: u64 = 30000;
+const MAX_BANNER_BYTES: u64 = 256;
+const NUL: u8 = 0;
+const CAPTURE_BYTES: u64 = 65536;
+const LOG_TIMEOUT_MS: u64 = 5000;
+const PROJECT_LOG_LIMIT: u64 = 1048576;
+const LOG_TRUNCATED: Str = "\n[Anvil project container log limit reached]\n";
+const CONTAINER_ID_BYTES: u64 = 64;
+const UUID_BYTES: u64 = 36;
+const UUID_FIRST_SEPARATOR: u64 = 8;
+const UUID_SECOND_SEPARATOR: u64 = 13;
+const UUID_THIRD_SEPARATOR: u64 = 18;
+const UUID_FOURTH_SEPARATOR: u64 = 23;
+const OWNER_LABEL: Str = "io.vesper.anvil.owner";
+const PROJECT_LABEL: Str = "io.vesper.anvil.scope";
+const RUNNER_LABEL: Str = "io.vesper.anvil.runner";
+const OWNER_PREFIX: Str = "vesper-anvil-";
+const RECOVERY_FORMAT: Str = "{{.ID}}\t{{.Names}}\t{{index .Labels \"io.vesper.anvil.owner\"}}\t{{index .Labels \"io.vesper.anvil.runner\"}}\t{{index .Labels \"io.vesper.anvil.scope\"}}";
+const MAX_PORT: u32 = 65535;
+const PORT_RADIX: u32 = 10;
+const PID_LIMIT: Str = "--pids-limit=256";
+
+enum Ascii: _ {
+    Tab = 9,
+    LineFeed = 10,
+    CarriageReturn = 13,
+    Space = 32,
+    Dash = 45,
+    Digit0 = 48,
+    Digit9 = 57,
+    LowerA = 97,
+    LowerF = 102,
+}
+
+pub struct Podman {
+    pub executable: String,
+    pub work_dir: String,
+    pub home: String,
+    pub runtime_dir: String,
+}
+
+pub copy struct ServiceLimits {
+    pub memory_mib: u32,
+    pub readiness_timeout_ms: u64,
+    // 0 means no published port. Other values publish one TCP port on
+    // loopback with a runtime-assigned host port.
+    pub container_port: u16,
+}
+
+pub struct NamedPort {
+    pub name: String,
+    pub container_port: u16,
+}
+
+pub struct Readiness {
+    tcp_port: Option[u64],
+    banner: String,
+}
+
+pub fn image_readiness() -> Readiness {
+    Readiness { tcp_port: Option::None, banner: String::new() }
+}
+
+fn valid_banner(in value: Str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() <= MAX_BANNER_BYTES && bytes.find_byte(NUL) == Option::None
+}
+
+pub fn make_tcp_readiness(index: u64, sink banner: String) -> Option[Readiness] {
+    if valid_banner(in banner.as_str()) {
+        Option::Some(Readiness { tcp_port: Option::Some(index), banner: banner })
+    } else {
+        Option::None
+    }
+}
+
+pub fn needs_tcp_probe(in readiness: Readiness) -> bool {
+    readiness.tcp_port.is_some()
+}
+
+pub struct ServiceOptions {
+    pub readiness: Readiness,
+    pub limits: ServiceLimits,
+    pub cpu_millicores: u32,
+    pub ports: ChunkSeq[NamedPort],
+}
+
+pub fn readiness_port(in options: ServiceOptions) -> Option[u16] {
+    match options.readiness.tcp_port {
+        Option::Some(index) => match options.ports.try_get(index) {
+            Option::Some(port) => Option::Some(port.container_port),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn readiness_banner(in readiness: Readiness) -> String {
+    let mut banner = String::new();
+    banner.push_str(in readiness.banner.as_str());
+    banner
+}
+
+pub copy enum ContainerError {
+    InvalidContainerLimits,
+    BadImage(ConfigError),
+    RootlessRuntimeUnavailable,
+    OwnerIdUnavailable,
+    ContainerCreateFailed,
+    ContainerStartFailed,
+    ServiceNotReady,
+    EndpointUnavailable,
+    ContainerCleanupFailed,
+}
+
+pub linear struct ContainerLease {
+    runtime: Podman,
+    id: String,
+    legacy_port: bool,
+    ports: ChunkSeq[u16],
+}
+
+pub struct ContainerLogs {
+    enabled: bool,
+    data: ChunkSeq[u8],
+}
+
+pub fn container_logs(enabled: bool) -> ContainerLogs {
+    ContainerLogs { enabled: enabled, data: ChunkSeq::new[u8]() }
+}
+
+pub fn save_logs(in logs: ContainerLogs, in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    if logs.data.len() > 0 {
+        write(in path, in logs.data.as_slice());
+    }
+}
+
+fn log_bytes(inout logs: ContainerLogs, in bytes: Slice[u8]) {
+    let marker = LOG_TRUNCATED.as_bytes();
+    let limit = wrapping_sub(PROJECT_LOG_LIMIT, marker.len());
+    if logs.data.len() > limit {
+        return;
+    }
+    let remaining = wrapping_sub(limit, logs.data.len());
+    if bytes.len() > remaining {
+        logs.data.extend(in bytes[0..remaining]);
+        logs.data.extend(in marker);
+    } else {
+        logs.data.extend(in bytes);
+    }
+}
+
+fn log_text(inout logs: ContainerLogs, in value: Str) {
+    log_bytes(inout logs, in value.as_bytes());
+}
+
+fn log_start_failure(inout logs: ContainerLogs, in service: Str, in captured: Captured) {
+    if !logs.enabled {
+        return;
+    }
+    log_text(inout logs, in "=== podman start: ");
+    log_text(inout logs, in service);
+    log_text(inout logs, in " ===\n");
+    log_bytes(inout logs, in captured.stdout_bytes.as_slice());
+    log_bytes(inout logs, in captured.stderr_bytes.as_slice());
+    log_text(inout logs, in "\n");
+    if captured.truncated {
+        log_text(inout logs, in "[Anvil startup output truncated]\n");
+    }
+}
+
+fn capture_logs(in runtime: Podman, in id: Str, in service: Str, inout logs: ContainerLogs) eff [
+    Ffi[StdProcess]
+] {
+    if !logs.enabled || logs.data.len() >= PROJECT_LOG_LIMIT {
+        return;
+    }
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "logs");
+    push(inout args, in "--tail");
+    push(inout args, in "200");
+    push(inout args, in id);
+    log_text(inout logs, in "=== service ");
+    log_text(inout logs, in service);
+    log_text(inout logs, in " ===\n");
+    match invoke(in runtime, in args, LOG_TIMEOUT_MS) {
+        Option::Some(captured) => {
+            log_bytes(inout logs, in captured.stdout_bytes.as_slice());
+            log_text(inout logs, in "\n");
+            log_bytes(inout logs, in captured.stderr_bytes.as_slice());
+            log_text(inout logs, in "\n");
+            if captured.truncated {
+                log_text(inout logs, in "[Anvil container output truncated]\n");
+            } else if code(in captured) != Option::Some(0) {
+                log_text(inout logs, in "[Anvil could not retrieve complete container logs]\n");
+            }
+        },
+        Option::None => log_text(inout logs, in "[Anvil could not retrieve container logs]\n"),
+    }
+}
+
+pub fn capture_lease_logs(
+    in lease: ContainerLease,
+    in service: Str,
+    inout logs: ContainerLogs
+) eff [Ffi[StdProcess]] {
+    capture_logs(in lease.runtime, in lease.id.as_str(), in service, inout logs);
+}
+
+pub fn published_port(in lease: ContainerLease) -> Option[u16] {
+    if lease.legacy_port {
+        lease.ports.try_get(0)
+    } else {
+        Option::None
+    }
+}
+
+pub fn published_named_port(in lease: ContainerLease, index: u64) -> Option[u16] {
+    if lease.legacy_port {
+        Option::None
+    } else {
+        lease.ports.try_get(index)
+    }
+}
+
+fn whitespace(byte: u8) -> bool {
+    byte == Ascii::Space
+        || byte == Ascii::Tab
+        || byte == Ascii::LineFeed
+        || byte == Ascii::CarriageReturn
+}
+
+fn clean(in raw: Slice[u8]) -> Option[String] {
+    let mut first: u64 = 0;
+    let mut last = raw.len();
+    loop {
+        match raw.try_get(first) {
+            Option::Some(byte) => {
+                if first >= last || !whitespace(byte) {
+                    break;
+                }
+                first = wrapping_add(first, 1);
+            },
+            _ => {
+                break;
+            },
+        }
+    }
+    loop {
+        if last <= first {
+            break;
+        }
+        match raw.try_get(wrapping_sub(last, 1)) {
+            Option::Some(byte) => {
+                if !whitespace(byte) {
+                    break;
+                }
+                last = wrapping_sub(last, 1);
+            },
+            _ => {
+                break;
+            },
+        }
+    }
+    String::from_utf8(in raw[first..last])
+}
+
+fn same(in value: Str, in wanted: Str) -> bool {
+    value == wanted
+}
+
+fn hex(byte: u8) -> bool {
+    (byte >= Ascii::Digit0 && byte <= Ascii::Digit9)
+        || (byte >= Ascii::LowerA && byte <= Ascii::LowerF)
+}
+
+fn container_id(in value: Str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != CONTAINER_ID_BYTES {
+        return false;
+    }
+    for byte in bytes {
+        if !hex(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_uuid(in text: Str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != UUID_BYTES {
+        return false;
+    }
+    let mut index: u64 = 0;
+    for byte in bytes {
+        let separated = index == UUID_FIRST_SEPARATOR
+            || index == UUID_SECOND_SEPARATOR
+            || index == UUID_THIRD_SEPARATOR
+            || index == UUID_FOURTH_SEPARATOR;
+        if (separated && byte != Ascii::Dash) || (!separated && !hex(byte)) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+fn text(in value: Str) -> String {
+    match String::from_utf8(in value.as_bytes()) {
+        Option::Some(owned) => owned,
+        Option::None => String::new(),
+    }
+}
+
+fn clone_runtime(in runtime: Podman) -> Podman {
+    Podman {
+        executable: text(in runtime.executable.as_str()),
+        work_dir: text(in runtime.work_dir.as_str()),
+        home: text(in runtime.home.as_str()),
+        runtime_dir: text(in runtime.runtime_dir.as_str()),
+    }
+}
+
+fn push(inout args: ChunkSeq[String], in arg: Str) {
+    args.push(text(in arg));
+}
+
+fn invoke(
+    in runtime: Podman,
+    in args: ChunkSeq[String],
+    timeout_ms: u64
+) -> Option[Captured] eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut cmd = match prepare(
+        in runtime.executable.as_str(),
+        in runtime.work_dir.as_str(),
+        limits
+    ) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => {
+            return Option::None;
+        },
+    };
+    let configured = set_env(inout cmd, in "HOME", in runtime.home.as_str()) == Result::Ok(())
+        && set_env(inout cmd, in "XDG_RUNTIME_DIR", in runtime.runtime_dir.as_str())
+            == Result::Ok(())
+        && set_env(inout cmd, in "PATH", in "/usr/local/bin:/usr/bin:/bin") == Result::Ok(());
+    if !configured {
+        discard(sink cmd);
+        return Option::None;
+    }
+    for value in args {
+        if add_arg(inout cmd, in value.as_str()) != Result::Ok(()) {
+            discard(sink cmd);
+            return Option::None;
+        }
+    }
+    match run(sink cmd) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn code(in capture: Captured) -> Option[i64] {
+    if capture.truncated {
+        return Option::None;
+    }
+    match capture.completion {
+        Completion::Exited(status) => if status.exited {
+            Option::Some(status.code)
+        } else {
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+fn output(
+    in runtime: Podman,
+    in args: ChunkSeq[String],
+    timeout_ms: u64
+) -> Option[String] eff [Ffi[StdProcess]] {
+    match invoke(in runtime, in args, timeout_ms) {
+        Option::Some(captured) => {
+            if code(in captured) == Option::Some(0) {
+                clean(in captured.stdout_bytes.as_slice())
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn rootless(in runtime: Podman) -> bool eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "info");
+    push(inout args, in "--format");
+    push(inout args, in "{{.Host.Security.Rootless}}");
+    match output(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(value) => same(in value.as_str(), in "true"),
+        Option::None => false,
+    }
+}
+
+fn owner_name() -> Option[String] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let raw = read_path_limit(in "/proc/sys/kernel/random/uuid".as_bytes(), CAPTURE_BYTES);
+        match clean(in raw.as_slice()) {
+            Option::Some(uuid) => {
+                if !valid_uuid(in uuid.as_str()) {
+                    Option::None
+                } else {
+                    let mut name = text(in OWNER_PREFIX);
+                    name.push_str(in uuid.as_str());
+                    Option::Some(name)
+                }
+            },
+            Option::None => Option::None,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn decimal(value: u64, in before: Str, in after: Str) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in before.as_bytes());
+    put_u64(inout bytes, value);
+    bytes.extend(in after.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(owned) => owned,
+        Option::None => String::new(),
+    }
+}
+
+fn label_pair(in key: Str, in value: Str) -> String {
+    let mut label = text(in key);
+    label.push_str(in "=");
+    label.push_str(in value);
+    label
+}
+
+fn add_label(inout args: ChunkSeq[String], in key: Str, in value: Str) {
+    push(inout args, in "--label");
+    args.push(label_pair(in key, in value));
+}
+
+fn create_args(
+    in reference: Str,
+    in owner: String,
+    in options: ServiceOptions,
+    in scope: Scope
+) -> ChunkSeq[String] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "create");
+    push(inout args, in "--pull=never");
+    push(inout args, in "--cap-drop=ALL");
+    push(inout args, in "--security-opt=no-new-privileges");
+    push(inout args, in PID_LIMIT);
+    push(inout args, in "--name");
+    push(inout args, in owner.as_str());
+    add_label(inout args, in OWNER_LABEL, in owner.as_str());
+    if !same(in scope.tag.as_str(), in "") {
+        add_label(inout args, in PROJECT_LABEL, in scope.tag.as_str());
+        add_label(inout args, in RUNNER_LABEL, in scope.runner.as_str());
+    }
+    push(inout args, in "--memory");
+    args.push(decimal(widen_u64(options.limits.memory_mib), in "", in "m"));
+    if options.cpu_millicores > 0 {
+        // A one-second period represents positive whole millicores exactly.
+        push(inout args, in "--cpu-period=1000000");
+        let quota = wrapping_mul(widen_u64(options.cpu_millicores), 1000);
+        args.push(decimal(quota, in "--cpu-quota=", in ""));
+    }
+    if options.limits.container_port > 0 {
+        publish_arg(inout args, options.limits.container_port);
+    }
+    for port in options.ports {
+        publish_arg(inout args, port.container_port);
+    }
+    if options.limits.container_port == 0 && options.ports.len() == 0 {
+        push(inout args, in "--network=none");
+    }
+    push(inout args, in "--");
+    push(inout args, in reference);
+    args
+}
+
+fn publish_arg(inout args: ChunkSeq[String], port: u16) {
+    push(inout args, in "--publish");
+    args.push(decimal(widen_u64(port), in "127.0.0.1::", in "/tcp"));
+}
+
+fn remove(in runtime: Podman, in id: Str) -> bool eff [Ffi[StdProcess]] {
+    if !container_id(in id) {
+        return false;
+    }
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "rm");
+    push(inout args, in "--force");
+    push(inout args, in "--volumes");
+    push(inout args, in "--ignore");
+    push(inout args, in id);
+    match invoke(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(result) => code(in result) == Option::Some(0),
+        Option::None => false,
+    }
+}
+
+fn recovery_candidate(
+    in row: Slice[u8],
+    in scope: Scope,
+    owner_only: bool
+) -> Option[String] eff [Ffi[StdFs]] {
+    let mut separators = ChunkSeq::new[u64]();
+    for index in 0..row.len() {
+        if row.try_get(index) == Option::Some(Ascii::Tab) {
+            separators.push(index);
+        }
+    }
+    if separators.len() != 4 {
+        return Option::None;
+    }
+    let a = separators.try_get(0).unwrap_or(0);
+    let b = separators.try_get(1).unwrap_or(0);
+    let c = separators.try_get(2).unwrap_or(0);
+    let d = separators.try_get(3).unwrap_or(0);
+    let id = match String::from_utf8(in row[0..a]) {
+        Option::Some(id) => id,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let name_start = wrapping_add(a, 1);
+    let owner_start = wrapping_add(b, 1);
+    let runner_start = wrapping_add(c, 1);
+    let scope_start = wrapping_add(d, 1);
+    if !container_id(in id.as_str())
+        || !equal_bytes(in row[scope_start..row.len()], in scope.tag.as_bytes())
+        || !equal_bytes(in row[name_start..b], in row[owner_start..c])
+        || !owner_valid(in row[owner_start..c])
+        || (owner_only && !equal_bytes(in row[runner_start..d], in scope.runner.as_bytes()))
+        || !stale_runner(in row[runner_start..d])
+    {
+        return Option::None;
+    }
+    Option::Some(id)
+}
+
+fn equal_bytes(in first: Slice[u8], in second: Slice[u8]) -> bool {
+    if first.len() != second.len() {
+        return false;
+    }
+    for index in 0..first.len() {
+        if first.try_get(index) != second.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+fn owner_valid(in name: Slice[u8]) -> bool {
+    let prefix = OWNER_PREFIX.as_bytes();
+    if name.len() != wrapping_add(prefix.len(), UUID_BYTES)
+        || !equal_bytes(in name[0..prefix.len()], in prefix)
+    {
+        return false;
+    }
+    match String::from_utf8(in name[prefix.len()..name.len()]) {
+        Option::Some(uuid) => valid_uuid(in uuid.as_str()),
+        Option::None => false,
+    }
+}
+
+pub fn reap_stale(in runtime: Podman, in scope: Scope) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    reap_selected(in runtime, in scope, false)
+}
+
+pub fn reap_owner(in runtime: Podman, in scope: Scope) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    reap_selected(in runtime, in scope, true)
+}
+
+fn reap_selected(
+    in runtime: Podman,
+    in scope: Scope,
+    owner_only: bool
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if same(in scope.tag.as_str(), in "") {
+        return true;
+    }
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "ps");
+    push(inout args, in "--all");
+    push(inout args, in "--no-trunc");
+    push(inout args, in "--filter");
+    let mut filter = text(in "label=");
+    filter.push_str(in PROJECT_LABEL);
+    filter.push_str(in "=");
+    filter.push_str(in scope.tag.as_str());
+    args.push(filter);
+    push(inout args, in "--format");
+    push(inout args, in RECOVERY_FORMAT);
+    match output(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(rows) => reap_text(in runtime, in scope, in rows.as_str(), owner_only),
+        Option::None => false,
+    }
+}
+
+fn reap_text(
+    in runtime: Podman,
+    in scope: Scope,
+    in text: Str,
+    owner_only: bool
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let rows = text.as_bytes();
+    let mut begin: u64 = 0;
+    let mut complete = true;
+    for end in 0..wrapping_add(rows.len(), 1) {
+        if end != rows.len() && rows.try_get(end) != Option::Some(Ascii::LineFeed) {
+            continue;
+        }
+        match recovery_candidate(in rows[begin..end], in scope, owner_only) {
+            Option::Some(id) => {
+                complete = remove(in runtime, in id.as_str()) && complete;
+            },
+            Option::None => {},
+        }
+        begin = wrapping_add(end, 1);
+    }
+    complete
+}
+
+fn reject_created(in runtime: Podman, in name: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "container");
+    push(inout args, in "exists");
+    push(inout args, in name);
+    match invoke(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(result) => if code(in result) == Option::Some(1) {
+            return true;
+        },
+        Option::None => {
+            return false;
+        },
+    }
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "container");
+    push(inout args, in "inspect");
+    push(inout args, in "--format");
+    push(inout args, in "{{.Id}} {{index .Config.Labels \"io.vesper.anvil.owner\"}}");
+    push(inout args, in name);
+    match output(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(row) => remove_owned(in runtime, in row.as_str(), in name),
+        Option::None => false,
+    }
+}
+
+fn remove_owned(in runtime: Podman, in row: Str, in owner: Str) -> bool eff [Ffi[StdProcess]] {
+    let bytes = row.as_bytes();
+    let label = wrapping_add(CONTAINER_ID_BYTES, 1);
+    if bytes.len() <= label || bytes.try_get(CONTAINER_ID_BYTES) != Option::Some(Ascii::Space) {
+        return false;
+    }
+    match (
+        String::from_utf8(in bytes[0..CONTAINER_ID_BYTES]),
+        String::from_utf8(in bytes[label..bytes.len()])
+    ) {
+        (Option::Some(id), Option::Some(found)) => {
+            if !same(in found.as_str(), in owner) {
+                return false;
+            }
+            remove(in runtime, in id.as_str())
+        },
+        _ => false,
+    }
+}
+
+fn ready(in runtime: Podman, in id: Str, timeout_ms: u64) -> bool eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "wait");
+    push(inout args, in "--condition=healthy");
+    push(inout args, in id);
+    match invoke(in runtime, in args, timeout_ms) {
+        Option::Some(result) => if code(in result) != Option::Some(0) {
+            return false;
+        },
+        Option::None => {
+            return false;
+        },
+    }
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "container");
+    push(inout args, in "inspect");
+    push(inout args, in "--format");
+    push(inout args, in "{{.State.Running}} {{.State.Health.Status}}");
+    push(inout args, in id);
+    let healthy = output(in runtime, in args, COMMAND_TIMEOUT_MS);
+    match healthy {
+        Option::Some(status) => same(in status.as_str(), in "true healthy"),
+        Option::None => false,
+    }
+}
+
+fn parse_port(in value: Str) -> Option[u16] {
+    let prefix = "127.0.0.1:".as_bytes();
+    let bytes = value.as_bytes();
+    if bytes.len() <= prefix.len() {
+        return Option::None;
+    }
+    for index in 0..prefix.len() {
+        if bytes.try_get(index) != prefix.try_get(index) {
+            return Option::None;
+        }
+    }
+    let mut port: u32 = 0;
+    for byte in bytes[prefix.len()..bytes.len()] {
+        if byte < Ascii::Digit0 || byte > Ascii::Digit9 {
+            return Option::None;
+        }
+        port = wrapping_add(
+            wrapping_mul(port, PORT_RADIX),
+            widen_u32(wrapping_sub(byte, Ascii::Digit0))
+        );
+        if port > MAX_PORT {
+            return Option::None;
+        }
+    }
+    if port == 0 {
+        Option::None
+    } else {
+        Option::Some(wrapping_u16(port))
+    }
+}
+
+fn mapped_port(
+    in runtime: Podman,
+    in id: Str,
+    container_port: u16
+) -> Option[u16] eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "port");
+    push(inout args, in id);
+    args.push(decimal(widen_u64(container_port), in "", in "/tcp"));
+    match output(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(endpoint) => parse_port(in endpoint.as_str()),
+        Option::None => Option::None,
+    }
+}
+
+fn wait_tcp(
+    in runtime: Podman,
+    in executable: Str,
+    port: u16,
+    in banner: Str,
+    timeout_ms: u64
+) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut child = match prepare(in executable, in runtime.work_dir.as_str(), limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let port = decimal(widen_u64(port), in "", in "");
+    if add_arg(inout child, in port.as_str()) != Result::Ok(())
+        || add_arg(inout child, in banner) != Result::Ok(())
+    {
+        discard(sink child);
+        return false;
+    }
+    match run(sink child) {
+        Result::Ok(captured) => code(in captured) == Option::Some(0),
+        Result::Err(_) => false,
+    }
+}
+
+fn start_ready(
+    in runtime: Podman,
+    in id: Str,
+    in options: ServiceOptions,
+    in tcp_probe: Str,
+    in service: Str,
+    inout logs: ContainerLogs
+) -> Result[ChunkSeq[u16], ContainerError] eff [Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[String]();
+    push(inout args, in "start");
+    push(inout args, in id);
+    match invoke(in runtime, in args, COMMAND_TIMEOUT_MS) {
+        Option::Some(status) => {
+            if code(in status) != Option::Some(0) {
+                log_start_failure(inout logs, in service, in status);
+                return Result::Err(ContainerError::ContainerStartFailed);
+            }
+        },
+        Option::None => {
+            return Result::Err(ContainerError::ContainerStartFailed);
+        },
+    }
+    if !needs_tcp_probe(in options.readiness)
+        && !ready(in runtime, in id, options.limits.readiness_timeout_ms)
+    {
+        return Result::Err(ContainerError::ServiceNotReady);
+    }
+    let mut ports = ChunkSeq::new[u16]();
+    if options.limits.container_port > 0 {
+        match mapped_port(in runtime, in id, options.limits.container_port) {
+            Option::Some(port) => ports.push(port),
+            Option::None => {
+                return Result::Err(ContainerError::EndpointUnavailable);
+            },
+        }
+    }
+    for requested in options.ports {
+        match mapped_port(in runtime, in id, requested.container_port) {
+            Option::Some(port) => ports.push(port),
+            Option::None => {
+                return Result::Err(ContainerError::EndpointUnavailable);
+            },
+        }
+    }
+    match options.readiness.tcp_port {
+        Option::Some(index) => {
+            match ports.try_get(index) {
+                Option::Some(port) => {
+                    if !wait_tcp(
+                        in runtime,
+                        in tcp_probe,
+                        port,
+                        in options.readiness.banner.as_str(),
+                        options.limits.readiness_timeout_ms
+                    ) {
+                        return Result::Err(ContainerError::ServiceNotReady);
+                    }
+                },
+                Option::None => {
+                    return Result::Err(ContainerError::EndpointUnavailable);
+                },
+            }
+        },
+        Option::None => {},
+    }
+    Result::Ok(ports)
+}
+
+// Podman resolves only a digest-pinned image already available locally. The
+// caller supplies the matching original manifest bytes. The runtime must be
+// trusted and report rootless operation, and the image must define a health check.
+pub fn acquire(
+    in runtime: Podman,
+    in reference: Str,
+    in manifest: Slice[u8],
+    limits: ServiceLimits
+) -> Result[ContainerLease, ContainerError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut logs = container_logs(false);
+    acquire_logged(in runtime, in reference, in manifest, limits, in "", inout logs)
+}
+
+pub fn acquire_logged(
+    in runtime: Podman,
+    in reference: Str,
+    in manifest: Slice[u8],
+    limits: ServiceLimits,
+    in service: Str,
+    inout logs: ContainerLogs
+) -> Result[ContainerLease, ContainerError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let options = ServiceOptions {
+        readiness: image_readiness(),
+        limits: limits,
+        cpu_millicores: 0,
+        ports: ChunkSeq::new[NamedPort]()
+    };
+    acquire_configured(
+        in runtime,
+        in reference,
+        in manifest,
+        in options,
+        in "",
+        in service,
+        inout logs
+    )
+}
+
+pub fn acquire_configured(
+    in runtime: Podman,
+    in reference: Str,
+    in manifest: Slice[u8],
+    in options: ServiceOptions,
+    in tcp_probe: Str,
+    in service: Str,
+    inout logs: ContainerLogs
+) -> Result[ContainerLease, ContainerError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let scope = untracked();
+    acquire_scoped(
+        in runtime,
+        in reference,
+        in manifest,
+        in options,
+        in tcp_probe,
+        in service,
+        in scope,
+        inout logs
+    )
+}
+
+pub fn acquire_scoped(
+    in runtime: Podman,
+    in reference: Str,
+    in manifest: Slice[u8],
+    in options: ServiceOptions,
+    in tcp_probe: Str,
+    in service: Str,
+    in scope: Scope,
+    inout logs: ContainerLogs
+) -> Result[ContainerLease, ContainerError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if options.limits.memory_mib == 0
+        || options.limits.readiness_timeout_ms == 0
+        || (needs_tcp_probe(in options.readiness) && same(in tcp_probe, in ""))
+        || (options.limits.container_port != 0 && options.ports.len() != 0)
+    {
+        return Result::Err(ContainerError::InvalidContainerLimits);
+    }
+    match verify_manifest(in reference, in manifest) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            return Result::Err(ContainerError::BadImage(error));
+        },
+    }
+    if !rootless(in runtime) {
+        return Result::Err(ContainerError::RootlessRuntimeUnavailable);
+    }
+    let owner = match owner_name() {
+        Option::Some(name) => name,
+        Option::None => {
+            return Result::Err(ContainerError::OwnerIdUnavailable);
+        },
+    };
+    let args = create_args(in reference, in owner, in options, in scope);
+    let created = output(in runtime, in args, COMMAND_TIMEOUT_MS);
+    let id = match created {
+        Option::Some(id) => {
+            if !container_id(in id.as_str()) {
+                if !reject_created(in runtime, in owner.as_str()) {
+                    return Result::Err(ContainerError::ContainerCleanupFailed);
+                }
+                return Result::Err(ContainerError::ContainerCreateFailed);
+            }
+            id
+        },
+        Option::None => {
+            if !reject_created(in runtime, in owner.as_str()) {
+                return Result::Err(ContainerError::ContainerCleanupFailed);
+            }
+            return Result::Err(ContainerError::ContainerCreateFailed);
+        },
+    };
+    match start_ready(
+        in runtime,
+        in id.as_str(),
+        in options,
+        in tcp_probe,
+        in service,
+        inout logs
+    ) {
+        Result::Ok(ports) => Result::Ok(ContainerLease {
+            runtime: clone_runtime(in runtime),
+            id: id,
+            legacy_port: options.limits.container_port != 0,
+            ports: ports,
+        }),
+        Result::Err(error) => {
+            capture_logs(in runtime, in id.as_str(), in service, inout logs);
+            if remove(in runtime, in id.as_str()) {
+                Result::Err(error)
+            } else {
+                Result::Err(ContainerError::ContainerCleanupFailed)
+            }
+        },
+    }
+}
+
+pub fn release(sink lease: ContainerLease) -> Result[Unit, ContainerError] eff [Ffi[StdProcess]] {
+    let ContainerLease { runtime, id, legacy_port: _, ports: _ } = lease;
+    if remove(in runtime, in id.as_str()) {
+        Result::Ok(())
+    } else {
+        Result::Err(ContainerError::ContainerCleanupFailed)
+    }
+}
+
+test {
+    // @case loopback("127.0.0.1:49152", 49152)
+    // @case public_binding("0.0.0.0:49152", 0)
+    // @case out_of_range("127.0.0.1:65536", 0)
+    // @case extra_binding("127.0.0.1:49152\n0.0.0.0:49152", 0)
+    fn test_bound_port(in raw: Str, wanted: u16) -> bool {
+        match parse_port(in raw) {
+            Option::Some(port) => port == wanted,
+            Option::None => wanted == 0,
+        }
+    }
+}

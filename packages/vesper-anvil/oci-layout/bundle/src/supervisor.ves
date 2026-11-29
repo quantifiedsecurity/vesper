@@ -1,0 +1,375 @@
+use @vesper-test/blackbox::{
+    BlackBoxProc, Captured, CommandSpec, Limits, command_timeout, discard, poll, start, stop
+};
+use @vesper-std/fs::{IoError};
+use self::{BundleError, BundleLease, prepare_bundle, release};
+use self::cgroup::{
+    CgroupError, CgroupLimits, acquire, release as release_cgroups, scope_directory, service_path
+};
+use self::execute::{
+    BundleRunError, BundleStartFailure, RunningBundle, await_pod_tcp, poll_bundle, start_pod_bundle,
+    start_grouped_pod_bundle, stop_bundle
+};
+use self::readiness::{PodReadinessError, monotonic_ms};
+
+const WATCH_INTERVAL_MS: u64 = 10;
+
+pub struct PodOptions {
+    pub layout: String,
+    pub workspace: String,
+    pub bubblewrap: String,
+    pub umoci: String,
+    pub tcp_probe: String,
+    pub capture_bytes_per_service_stream: u64,
+}
+
+pub struct PodService {
+    pub image: String,
+    pub port: u16,
+    pub banner: String,
+    pub readiness_ms: u64,
+}
+
+pub copy enum PodError {
+    InvalidPodServices,
+    PodPreparationFailed(BundleError),
+    PodPreparationIo,
+    PodStartFailed(BundleRunError),
+    PodReadinessFailed(PodReadinessError),
+    PodServiceUnavailable,
+    PodSuiteLaunchFailed,
+    PodSuiteWaitFailed,
+    PodSuiteTimedOut,
+    PodClockUnavailable,
+    PodCleanupFailed,
+    PodCgroupFailed(CgroupError),
+}
+
+linear struct ServiceNode {
+    lease: RunningBundle,
+    next: Option[Box[ServiceNode]],
+}
+
+linear struct ServiceScan {
+    leases: Option[Box[ServiceNode]],
+    healthy: bool,
+}
+
+fn valid(in services: ChunkSeq[PodService], in options: PodOptions) -> bool {
+    if services.len() == 0 || options.capture_bytes_per_service_stream == 0 {
+        return false;
+    }
+    let mut ports = ChunkSeq::new[u16]();
+    for service in services {
+        if service.port == 0 || service.readiness_ms == 0 {
+            return false;
+        }
+        for port in ports {
+            if port == service.port {
+                return false;
+            }
+        }
+        ports.push(service.port);
+    }
+    true
+}
+
+fn release_bundle(sink lease: BundleLease) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        release(sink lease);
+        true
+    } with {
+        return cleaned => cleaned,
+        raise(_, _) => false,
+    }
+}
+
+fn stop_service(sink lease: RunningBundle) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        match stop_bundle(sink lease) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    } with {
+        return cleaned => cleaned,
+        raise(_, _) => false,
+    }
+}
+
+fn close(sink leases: Option[Box[ServiceNode]]) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    match leases {
+        Option::None => true,
+        Option::Some(Box(ServiceNode { lease, next })) => {
+            let stopped = stop_service(sink lease);
+            let remaining = close(sink next);
+            stopped && remaining
+        },
+    }
+}
+
+fn scan(sink leases: Option[Box[ServiceNode]]) -> ServiceScan eff [Ffi[StdProcess]] {
+    match leases {
+        Option::None => ServiceScan { leases: Option::None, healthy: true },
+        Option::Some(Box(ServiceNode { lease, next })) => {
+            let mut lease = lease;
+            let healthy = poll_bundle(inout lease, 0) == Result::Ok(Option::None);
+            let ServiceScan { leases, healthy: remaining } = scan(sink next);
+            let node = ServiceNode { lease: lease, next: leases };
+            ServiceScan { leases: Option::Some(Box::new(node)), healthy: healthy && remaining }
+        },
+    }
+}
+
+fn scan_active(inout leases: Option[Box[ServiceNode]]) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let before = replace(inout leases, Option::None);
+    let ServiceScan { leases: after, healthy } = scan(sink before);
+    let removed = replace(inout leases, after);
+    close(sink removed) && healthy
+}
+
+fn prepare_service(
+    in service: PodService,
+    in options: PodOptions
+) -> Result[BundleLease, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    let prepared = handle Fail[IoError] in {
+        match prepare_bundle(
+            in options.layout.as_str(),
+            in service.image.as_str(),
+            in options.workspace.as_str(),
+            in options.bubblewrap.as_str(),
+            in options.umoci.as_str()
+        ) {
+            Result::Ok(lease) => Result::Ok(lease),
+            Result::Err(error) => Result::Err(PodError::PodPreparationFailed(error)),
+        }
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(PodError::PodPreparationIo),
+    };
+    prepared
+}
+
+fn start_service(
+    in service: PodService,
+    in options: PodOptions,
+    in launcher: Str,
+    in group: Str
+) -> Result[RunningBundle, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    let lease = match prepare_service(in service, in options) {
+        Result::Ok(lease) => lease,
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    let limits = Limits {
+        timeout_ms: service.readiness_ms,
+        capture_bytes_per_stream: options.capture_bytes_per_service_stream,
+    };
+    let started = if group.as_bytes().len() == 0 {
+        start_pod_bundle(sink lease, in options.bubblewrap.as_str(), limits)
+    } else {
+        start_grouped_pod_bundle(
+            sink lease,
+            in options.bubblewrap.as_str(),
+            in launcher,
+            in group,
+            limits
+        )
+    };
+    let mut running = match started {
+        Result::Ok(running) => running,
+        Result::Err(failure) => {
+            let BundleStartFailure { bundle, reason } = failure;
+            return if release_bundle(sink bundle) {
+                Result::Err(PodError::PodStartFailed(reason))
+            } else {
+                Result::Err(PodError::PodCleanupFailed)
+            };
+        },
+    };
+    match await_pod_tcp(
+        inout running,
+        in options.tcp_probe.as_str(),
+        service.port,
+        in service.banner.as_str(),
+        service.readiness_ms
+    ) {
+        Result::Ok(_) => Result::Ok(running),
+        Result::Err(error) => if stop_service(sink running) {
+            Result::Err(PodError::PodReadinessFailed(error))
+        } else {
+            Result::Err(PodError::PodCleanupFailed)
+        },
+    }
+}
+
+fn supervise_suite(
+    inout suite: BlackBoxProc,
+    inout leases: Option[Box[ServiceNode]],
+    started: u64,
+    timeout_ms: u64
+) -> Result[Unit, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    loop {
+        if !scan_active(inout leases) {
+            return Result::Err(PodError::PodServiceUnavailable);
+        }
+        let elapsed = match monotonic_ms() {
+            Option::Some(now) => wrapping_sub(now, started),
+            Option::None => {
+                return Result::Err(PodError::PodClockUnavailable);
+            },
+        };
+        if elapsed >= timeout_ms {
+            return Result::Err(PodError::PodSuiteTimedOut);
+        }
+        let remaining = wrapping_sub(timeout_ms, elapsed);
+        let sleep_ms = if remaining < WATCH_INTERVAL_MS {
+            remaining
+        } else {
+            WATCH_INTERVAL_MS
+        };
+        match poll(inout suite, sleep_ms) {
+            Result::Ok(Option::None) => {},
+            Result::Ok(Option::Some(_)) => return if scan_active(inout leases) {
+                Result::Ok(())
+            } else {
+                Result::Err(PodError::PodServiceUnavailable)
+            },
+            Result::Err(_) => {
+                return Result::Err(PodError::PodSuiteWaitFailed);
+            },
+        }
+    }
+}
+
+fn run_suite(
+    sink suite: CommandSpec,
+    inout leases: Option[Box[ServiceNode]]
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    if !scan_active(inout leases) {
+        discard(sink suite);
+        return Result::Err(PodError::PodServiceUnavailable);
+    }
+    let timeout_ms = command_timeout(in suite);
+    let started = match monotonic_ms() {
+        Option::Some(value) => value,
+        Option::None => {
+            discard(sink suite);
+            return Result::Err(PodError::PodClockUnavailable);
+        },
+    };
+    let mut suite = match start(sink suite) {
+        Result::Ok(child) => child,
+        Result::Err(_) => {
+            return Result::Err(PodError::PodSuiteLaunchFailed);
+        },
+    };
+    let outcome = supervise_suite(inout suite, inout leases, started, timeout_ms);
+    match stop(sink suite) {
+        Result::Ok(captured) => match outcome {
+            Result::Ok(_) => Result::Ok(captured),
+            Result::Err(error) => Result::Err(error),
+        },
+        Result::Err(_) => Result::Err(PodError::PodCleanupFailed),
+    }
+}
+
+/// Prepare services in order, run the suite in the pod, and close every acquired lease.
+/// Invoke inside the Linux pod launcher. Service readiness ports must be distinct.
+pub fn run_pod(
+    sink suite: CommandSpec,
+    in services: ChunkSeq[PodService],
+    in options: PodOptions
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    supervise(sink suite, in services, in options, in "", in "")
+}
+
+pub fn run_limited_pod(
+    sink suite: CommandSpec,
+    in services: ChunkSeq[PodService],
+    in options: PodOptions,
+    in root: Str,
+    in launcher: Str,
+    in limits: ChunkSeq[CgroupLimits]
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    if limits.len() != services.len() || !valid(in services, in options) {
+        discard(sink suite);
+        return Result::Err(PodError::InvalidPodServices);
+    }
+    let scope = match acquire(in root, in options.workspace.as_str(), in limits) {
+        Result::Ok(scope) => scope,
+        Result::Err(error) => {
+            discard(sink suite);
+            return Result::Err(PodError::PodCgroupFailed(error));
+        },
+    };
+    let directory = scope_directory(in scope);
+    let outcome = supervise(
+        sink suite,
+        in services,
+        in options,
+        in launcher,
+        in directory.as_str()
+    );
+    if release_cgroups(sink scope) {
+        outcome
+    } else {
+        Result::Err(PodError::PodCleanupFailed)
+    }
+}
+
+fn supervise(
+    sink suite: CommandSpec,
+    in services: ChunkSeq[PodService],
+    in options: PodOptions,
+    in launcher: Str,
+    in scope: Str
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    if !valid(in services, in options) {
+        discard(sink suite);
+        return Result::Err(PodError::InvalidPodServices);
+    }
+    let mut leases: Option[Box[ServiceNode]] = Option::None;
+    let mut index: u64 = 0;
+    for service in services {
+        let group = if scope.as_bytes().len() == 0 {
+            String::new()
+        } else {
+            match service_path(in scope, index) {
+                Option::Some(group) => group,
+                Option::None => {
+                    discard(sink suite);
+                    let _cleaned = close(sink leases);
+                    return Result::Err(PodError::PodCgroupFailed(CgroupError::InvalidCgroupLimits));
+                },
+            }
+        };
+        index = wrapping_add(index, 1);
+        match start_service(in service, in options, in launcher, in group.as_str()) {
+            Result::Ok(lease) => {
+                let next = replace(inout leases, Option::None);
+                let node = ServiceNode { lease: lease, next: next };
+                let removed = replace(inout leases, Option::Some(Box::new(node)));
+                if !close(sink removed) {
+                    discard(sink suite);
+                    let _cleaned = close(sink leases);
+                    return Result::Err(PodError::PodCleanupFailed);
+                }
+            },
+            Result::Err(error) => {
+                discard(sink suite);
+                return if close(sink leases) {
+                    Result::Err(error)
+                } else {
+                    Result::Err(PodError::PodCleanupFailed)
+                };
+            },
+        }
+    }
+    let outcome = run_suite(sink suite, inout leases);
+    if close(sink leases) {
+        outcome
+    } else {
+        Result::Err(PodError::PodCleanupFailed)
+    }
+}

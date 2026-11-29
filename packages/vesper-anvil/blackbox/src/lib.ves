@@ -1,0 +1,396 @@
+use @vesper-std/fs::{IoError};
+use @vesper-std/fmt::{write_u64};
+use @vesper/lsp::{Body, Cursor, Perr, default_limits, read_frame};
+use @vesper-std/process::{
+    ProcCommand,
+    ProcChild,
+    ExitStatus,
+    command,
+    cwd,
+    arg,
+    env,
+    env_clear,
+    stdio,
+    stdin_stream,
+    stdout_stream,
+    stderr_stream,
+    null,
+    capture,
+    pipe_input,
+    monotonic_millis,
+    send_input,
+    close_input,
+    capture_limit,
+    process_group,
+    spawn,
+    wait_timeout,
+    kill_tree,
+    stdout,
+    stderr,
+    truncated,
+    release,
+};
+
+pub copy struct Limits {
+    pub timeout_ms: u64,
+    pub capture_bytes_per_stream: u64,
+}
+
+pub copy enum BlackBoxError {
+    InvalidLimits,
+    InvalidExecutableOrDirectory,
+    InvalidArgument,
+    InvalidEnvironment,
+    SpawnFailed(IoError),
+    WaitFailed(IoError),
+    CleanupFailed(IoError),
+    InteractiveUnavailable,
+    InputFailed(IoError),
+    InputTimedOut,
+    FrameLimitExceeded,
+    InvalidServerFrame(Perr),
+    FrameEnded,
+    FrameTimedOut,
+}
+
+pub copy enum Completion {
+    Exited(ExitStatus),
+    TimedOut(ExitStatus),
+    Stopped(ExitStatus),
+}
+
+pub struct Captured {
+    pub completion: Completion,
+    pub stdout_bytes: ChunkSeq[u8],
+    pub stderr_bytes: ChunkSeq[u8],
+    pub truncated: bool,
+}
+
+pub linear struct CommandSpec {
+    process: ProcCommand,
+    timeout_ms: u64,
+}
+
+pub linear struct BlackBoxProc {
+    child: ProcChild,
+    timeout_ms: u64,
+    exit_status: Option[ExitStatus],
+    frame_offset: u64,
+}
+
+enum Ascii: _ {
+    Nul = 0,
+    Equals = 61,
+    Colon = 58,
+    Slash = 47,
+    Backslash = 92,
+    UpperA = 65,
+    UpperZ = 90,
+    LowerA = 97,
+    LowerZ = 122,
+}
+
+pub fn absolute_path(in path: Slice[u8]) -> bool {
+    if path.find_byte(Ascii::Nul) != Option::None {
+        return false;
+    }
+    match (path.try_get(0), path.try_get(1), path.try_get(2)) {
+        (Option::Some(Ascii::Slash), _, _) => true,
+        (Option::Some(drive), Option::Some(Ascii::Colon), Option::Some(separator)) => {
+            ((drive >= Ascii::UpperA && drive <= Ascii::UpperZ)
+                || (drive >= Ascii::LowerA && drive <= Ascii::LowerZ))
+                && (separator == Ascii::Slash || separator == Ascii::Backslash)
+        },
+        _ => false,
+    }
+}
+
+// Supply artifact and work-directory paths explicitly. A scrubbed environment
+// and a null stdin make the default command independent of the caller's shell.
+pub fn prepare(
+    in executable: Str,
+    in scratch: Str,
+    limits: Limits
+) -> Result[CommandSpec, BlackBoxError] eff [Ffi[StdProcess]] {
+    if limits.timeout_ms == 0 || limits.capture_bytes_per_stream == 0 {
+        return Result::Err(BlackBoxError::InvalidLimits);
+    }
+    if !absolute_path(in executable.as_bytes()) || !absolute_path(in scratch.as_bytes()) {
+        return Result::Err(BlackBoxError::InvalidExecutableOrDirectory);
+    }
+    let mut child = command(in executable);
+    cwd(inout child, in scratch);
+    env_clear(inout child);
+    env(inout child, in "LC_ALL", in "C");
+    env(inout child, in "TZ", in "UTC");
+    env(inout child, in "TMPDIR", in scratch);
+    env(inout child, in "TEMP", in scratch);
+    env(inout child, in "TMP", in scratch);
+    stdio(inout child, stdin_stream(), null());
+    stdio(inout child, stdout_stream(), capture());
+    stdio(inout child, stderr_stream(), capture());
+    process_group(inout child);
+    capture_limit(inout child, limits.capture_bytes_per_stream);
+    Result::Ok(CommandSpec { process: child, timeout_ms: limits.timeout_ms })
+}
+
+pub fn add_arg(
+    inout spec: CommandSpec,
+    in argument: Str
+) -> Result[Unit, BlackBoxError] eff [Ffi[StdProcess]] {
+    if argument.as_bytes().find_byte(Ascii::Nul) != Option::None {
+        return Result::Err(BlackBoxError::InvalidArgument);
+    }
+    arg(inout spec.process, in argument);
+    Result::Ok(())
+}
+
+pub fn set_env(
+    inout spec: CommandSpec,
+    in key: Str,
+    in value: Str
+) -> Result[Unit, BlackBoxError] eff [Ffi[StdProcess]] {
+    let name = key.as_bytes();
+    if name.len() == 0
+        || name.find_byte(Ascii::Nul) != Option::None
+        || name.find_byte(Ascii::Equals) != Option::None
+        || value.as_bytes().find_byte(Ascii::Nul) != Option::None
+    {
+        return Result::Err(BlackBoxError::InvalidEnvironment);
+    }
+    env(inout spec.process, in key, in value);
+    Result::Ok(())
+}
+
+pub fn discard(sink spec: CommandSpec) eff [Ffi[StdProcess]] {
+    let CommandSpec { process, timeout_ms: _ } = spec;
+    @vesper-std/process::discard(sink process);
+}
+
+pub fn command_timeout(in spec: CommandSpec) -> u64 {
+    spec.timeout_ms
+}
+
+// A started process is a linear lease. Every normal return path must pass it
+// to finish or stop. Both consume the lease and close its capture handles.
+pub fn start(sink spec: CommandSpec) -> Result[BlackBoxProc, BlackBoxError] eff [Ffi[StdProcess]] {
+    let CommandSpec { process, timeout_ms } = spec;
+    match spawn(sink process) {
+        Result::Ok(child) => Result::Ok(BlackBoxProc {
+            child: child,
+            timeout_ms: timeout_ms,
+            exit_status: Option::None,
+            frame_offset: 0,
+        }),
+        Result::Err(error) => Result::Err(BlackBoxError::SpawnFailed(error)),
+    }
+}
+
+/// Start a child with writable stdin and bounded stdout and stderr capture.
+pub fn start_piped(
+    sink spec: CommandSpec
+) -> Result[BlackBoxProc, BlackBoxError] eff [Ffi[StdProcess]] {
+    let mut spec = spec;
+    if !pipe_input(inout spec.process) {
+        discard(sink spec);
+        return Result::Err(BlackBoxError::InteractiveUnavailable);
+    }
+    start(sink spec)
+}
+
+/// Send one LSP Content-Length frame. A write failure or timeout can leave
+/// a partial frame in the stream. The caller should stop the lease on error.
+pub fn write_frame(
+    inout proc: BlackBoxProc,
+    in body: Slice[u8],
+    millis: u64
+) -> Result[Unit, BlackBoxError] eff [Ffi[StdProcess]] {
+    if body.len() > default_limits().max_body_bytes {
+        return Result::Err(BlackBoxError::FrameLimitExceeded);
+    }
+    let mut frame = ChunkSeq::new[u8]();
+    frame.extend(in "Content-Length: ".as_bytes());
+    write_u64(inout frame, body.len());
+    frame.extend(in "\r\n\r\n".as_bytes());
+    frame.extend(in body);
+    match send_input(inout proc.child, in frame.as_slice(), millis) {
+        Result::Ok(count) => if count == frame.len() {
+            Result::Ok(())
+        } else {
+            close_input(inout proc.child);
+            Result::Err(BlackBoxError::InputTimedOut)
+        },
+        Result::Err(error) => {
+            close_input(inout proc.child);
+            Result::Err(BlackBoxError::InputFailed(error))
+        },
+    }
+}
+
+const FRAME_POLL_MS: u64 = 10;
+
+fn parsed(in data: Slice[u8], inout cursor: Cursor) -> Result[Option[Body], Perr] {
+    handle Fail[Perr] in {
+        read_frame(in data, inout cursor, default_limits())
+    } with {
+        return body => Result::Ok(body),
+        raise(kind, _) => Result::Err(kind),
+    }
+}
+
+/// Read the next complete LSP frame, keeping unread bytes for the next call.
+/// A timeout preserves the cursor and any partial frame.
+pub fn read_frame_timeout(
+    inout proc: BlackBoxProc,
+    millis: u64
+) -> Result[ChunkSeq[u8], BlackBoxError] eff [Ffi[StdProcess]] {
+    let started = match monotonic_millis() {
+        Option::Some(value) => value,
+        Option::None => {
+            return Result::Err(BlackBoxError::InteractiveUnavailable);
+        },
+    };
+    let mut interval: u64 = 0;
+    loop {
+        let exited = match poll(inout proc, interval) {
+            Result::Ok(exit) => exit.is_some(),
+            Result::Err(error) => {
+                return Result::Err(error);
+            },
+        };
+        let captured = stdout(in proc.child);
+        let mut cursor = Cursor { pos: proc.frame_offset };
+        match parsed(in captured.as_slice(), inout cursor) {
+            Result::Ok(Option::Some(body)) => {
+                let mut payload = ChunkSeq::new[u8]();
+                payload.extend(in captured[body.start..wrapping_add(body.start, body.len)]);
+                proc.frame_offset = cursor.pos;
+                return Result::Ok(payload);
+            },
+            Result::Ok(Option::None) => {},
+            Result::Err(Perr::PTruncated) => {
+                if exited && !truncated(in proc.child) {
+                    return Result::Err(BlackBoxError::InvalidServerFrame(Perr::PTruncated));
+                }
+            },
+            Result::Err(error) => {
+                return Result::Err(BlackBoxError::InvalidServerFrame(error));
+            },
+        }
+        if truncated(in proc.child) {
+            return Result::Err(BlackBoxError::FrameLimitExceeded);
+        }
+        if exited {
+            return Result::Err(BlackBoxError::FrameEnded);
+        }
+        let elapsed = match monotonic_millis() {
+            Option::Some(value) => wrapping_sub(value, started),
+            Option::None => {
+                return Result::Err(BlackBoxError::InteractiveUnavailable);
+            },
+        };
+        if elapsed >= millis {
+            return Result::Err(BlackBoxError::FrameTimedOut);
+        }
+        let remaining = wrapping_sub(millis, elapsed);
+        interval = if remaining < FRAME_POLL_MS {
+            remaining
+        } else {
+            FRAME_POLL_MS
+        };
+    }
+}
+
+pub fn end_input(inout proc: BlackBoxProc) eff [Ffi[StdProcess]] {
+    close_input(inout proc.child);
+}
+
+pub fn run(sink spec: CommandSpec) -> Result[Captured, BlackBoxError] eff [Ffi[StdProcess]] {
+    match start(sink spec) {
+        Result::Ok(proc) => finish(sink proc),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+/// Drain output without consuming the lease. A zero wait checks immediately.
+/// Report exit after the process ends and its streams are drained. Subsequent polls,
+/// finish, and stop retain that status.
+pub fn poll(
+    inout proc: BlackBoxProc,
+    wait_ms: u64
+) -> Result[Option[ExitStatus], BlackBoxError] eff [Ffi[StdProcess]] {
+    if proc.exit_status.is_some() {
+        return Result::Ok(proc.exit_status);
+    }
+    match wait_timeout(inout proc.child, wait_ms) {
+        Result::Ok(status) => {
+            proc.exit_status = status;
+            Result::Ok(status)
+        },
+        Result::Err(error) => Result::Err(BlackBoxError::WaitFailed(error)),
+    }
+}
+
+// Apply the configured waiting budget from the time finish is invoked.
+pub fn finish(sink proc: BlackBoxProc) -> Result[Captured, BlackBoxError] eff [Ffi[StdProcess]] {
+    let BlackBoxProc { child, timeout_ms, exit_status, frame_offset: _ } = proc;
+    match exit_status {
+        Option::Some(status) => {
+            return collect(sink child, Result::Ok(Completion::Exited(status)));
+        },
+        Option::None => {},
+    }
+    let mut child = child;
+    close_input(inout child);
+    let completion = match wait_timeout(inout child, timeout_ms) {
+        Result::Ok(Option::Some(status)) => Result::Ok(Completion::Exited(status)),
+        Result::Ok(Option::None) => match kill_tree(inout child) {
+            Result::Ok(status) => Result::Ok(Completion::TimedOut(status)),
+            Result::Err(error) => Result::Err(BlackBoxError::CleanupFailed(error)),
+        },
+        Result::Err(error) => Result::Err(BlackBoxError::WaitFailed(error)),
+    };
+    collect(sink child, completion)
+}
+
+// Request explicit group cleanup after an external client has exercised the
+// running process. The process API closes streams without further draining.
+pub fn stop(sink proc: BlackBoxProc) -> Result[Captured, BlackBoxError] eff [Ffi[StdProcess]] {
+    let BlackBoxProc { child, timeout_ms: _, exit_status, frame_offset: _ } = proc;
+    match exit_status {
+        Option::Some(status) => {
+            return collect(sink child, Result::Ok(Completion::Exited(status)));
+        },
+        Option::None => {},
+    }
+    let mut child = child;
+    let completion = match kill_tree(inout child) {
+        Result::Ok(status) => Result::Ok(Completion::Stopped(status)),
+        Result::Err(error) => Result::Err(BlackBoxError::CleanupFailed(error)),
+    };
+    collect(sink child, completion)
+}
+
+fn collect(
+    sink child: ProcChild,
+    completion: Result[Completion, BlackBoxError]
+) -> Result[Captured, BlackBoxError] eff [Ffi[StdProcess]] {
+    match completion {
+        Result::Ok(done) => {
+            let captured_out = stdout(in child);
+            let captured_err = stderr(in child);
+            let cut = truncated(in child);
+            release(sink child);
+            Result::Ok(Captured {
+                completion: done,
+                stdout_bytes: captured_out,
+                stderr_bytes: captured_err,
+                truncated: cut,
+            })
+        },
+        Result::Err(error) => {
+            release(sink child);
+            Result::Err(error)
+        },
+    }
+}
