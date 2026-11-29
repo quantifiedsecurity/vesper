@@ -264,3 +264,5 @@ Explicit `in` on scalar and vector intrinsics passed all 20 integer-width tests,
 Mutable conditional patterns passed all 116 language tests, both frontend comparisons, and the AST differential. The evaluator and JIT both returned `(42, 7, 42)` for the branch and loop scope test. The rebuilt site and 275-page PDF passed publication checks. The conditional pattern rules are flagged for manuscript owner review.
 
 The 28 migrated foreign manifests produced identical canonical bytes in all 112 before-and-after comparisons. The Rust and Vesper parsers agreed on the repository corpus and all 4,357 mutations. The filesystem, crypto and Cranelift packages passed source checks. The rebuilt site and 275-page PDF passed publication checks. The foreign declaration examples are flagged for manuscript owner review.
+
+Constant initializer cycle diagnostics passed all 10 constant-item tests and all 15 value-enum tests. The checker rejected direct, indirect and cross-module cycles, including unused constants. The rebuilt site and 282-page PDF passed publication checks. The constant declaration rules are flagged for manuscript owner review.
