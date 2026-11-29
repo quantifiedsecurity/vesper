@@ -6956,6 +6956,99 @@ fn vesper_copy_from_matches() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_COPY_FROM_EMITTED: u64 = 16;
 
+/// `copy_within` and `try_copy_within` (#2653): h3's `drain_front`
+/// (`try_copy_within` on a `ChunkSeq` lent `inout`, its fit unused),
+/// warp's header shift (overlapping, toward the front), a move toward the
+/// back over an overlap, a slice lent `inout` raising `IndexOutOfBounds`
+/// when the interval does not fit, and a field receiver.
+const COPY_WITHIN: &str = "
+copy struct Pkt {
+    data: ChunkSeq[u8],
+    n: u64,
+}
+
+fn drain_front(inout s: ChunkSeq[u32], from: u64) {
+    let n = s.len();
+    let _m = s.try_copy_within(from, n, 0);
+    s.truncate(wrapping_sub(n, from));
+}
+
+fn shift(inout out: Slice[u8], lo: u64, hi: u64, at: u64) eff [Fail[RuntimeError]] {
+    out.copy_within(lo, hi, at);
+}
+
+fn back(inout p: Pkt, k: u64) -> bool {
+    let n = p.data.len();
+    p.data.try_copy_within(0, wrapping_sub(n, k), k)
+}
+
+fn moves() -> u64 eff [Fail[RuntimeError]] {
+    let mut s: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    s.push(1);
+    s.push(2);
+    s.push(3);
+    s.push(4);
+    drain_front(inout s, 1);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(12, 7);
+    shift(inout bytes.as_slice_mut(), 4, 10, 1);
+    let mut p = Pkt { data: bytes, n: 0 };
+    let ok = back(inout p, 3);
+    let no = back(inout p, 40);
+    let mut t: u64 = 0;
+    if ok {
+        t = wrapping_add(t, 1);
+    }
+    if no {
+        t = wrapping_add(t, 2);
+    }
+    shift(inout p.data.as_slice_mut(), 6, 4, 0);
+    wrapping_add(wrapping_add(t, s.len()), p.data.len())
+}
+
+fn main() -> i64 {
+    let s = handle Fail[RuntimeError] in { moves() } with { return v => v, raise(e, k) => 4141, };
+    wrapping_i64(s)
+}
+";
+
+#[test]
+fn vesper_copy_within_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(COPY_WITHIN);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("copy_within", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "copy_within (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_COPY_WITHIN_EMITTED / 2
+            } else {
+                MIN_COPY_WITHIN_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} copy_within functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `COPY_WITHIN`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_COPY_WITHIN_EMITTED: u64 = 8;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
