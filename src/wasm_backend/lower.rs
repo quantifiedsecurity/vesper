@@ -3896,6 +3896,28 @@ impl<'l, 'a> Emit<'l, 'a> {
             ]);
             return Ok(d);
         }
+        if let Some(base) = crate::numeric::wrapping_shift(op)
+            && let (Some(kind), Some(_)) = (integer(s1), integer(s2))
+        {
+            let shift = match base {
+                "<<" => I::I64Shl,
+                _ if kind.unsigned() => I::I64ShrU,
+                _ => I::I64ShrS,
+            };
+            self.code.extend([
+                I::LocalGet(x),
+                I::LocalGet(y),
+                I::I64Const(i64::from(kind.bits()) - 1),
+                I::I64And,
+                shift,
+            ]);
+            if kind.bits() < 64 {
+                self.code
+                    .extend([I::I64Const(kind.mask() as i64), I::I64And]);
+            }
+            self.push(I::LocalSet(d));
+            return Ok(d);
+        }
         let kind = match (integer(s1), integer(s2)) {
             (Some(a), Some(b)) => {
                 if a.unsigned() {

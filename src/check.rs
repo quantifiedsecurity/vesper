@@ -2251,7 +2251,9 @@ impl Checker<'_> {
             {
                 self.string_comparison(l, r, env)
             }
-            ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() =>
+            {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
             ExprKind::Binary(op, l, r) if crate::numeric::wrapping_operator(op).is_some() => self
@@ -4595,6 +4597,8 @@ impl Checker<'_> {
                     .and_then(crate::numeric::wrapping_intrinsic)
                 {
                     k.wrapping(op, a, b)
+                } else if crate::numeric::wrapping_shift(op).is_some() {
+                    k.shift(op, a, b).ok()?
                 } else {
                     integer_widths_rules::fact_checked(k, op, a, b).ok()?
                 }

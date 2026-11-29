@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// Every lexer token kind, in discriminant order (the CST stores tokens as
 /// `SyntaxKind(TokenKind as u16)`).
-const TOKEN_KINDS: [K; 90] = [
+const TOKEN_KINDS: [K; 92] = [
     K::Whitespace,
     K::Comment,
     K::BlockComment,
@@ -108,6 +108,8 @@ const TOKEN_KINDS: [K; 90] = [
     K::WrapAdd,
     K::WrapSub,
     K::WrapMul,
+    K::WrapShl,
+    K::WrapShr,
 ];
 
 fn token_kind(raw: SyntaxKind) -> K {
