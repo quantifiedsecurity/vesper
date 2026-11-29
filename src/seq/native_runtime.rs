@@ -14,14 +14,14 @@
 //! Generated code frees the sequences and strings it drops
 //! ([`vesper_seq_free`], [`vesper_str_release`]). [`live_allocations`]
 //! counts the live headers and separate buffers of this thread, as the
-//! executable's `vesper_seq_live` counter does.
+//! library ABI's `vesper_seq_live` counter does.
 //!
 //! The JIT also records each live header and string buffer, so that
 //! [`finish`] frees what generated code left (a sequence or string a JIT
 //! entry returns is copied out and then freed there) and [`stray_frees`]
 //! counts drops of something that is not live, which would be a double free
-//! in an executable. Executables and libraries, which the ports measure,
-//! keep only their counter.
+//! in an executable. Libraries that expose live allocations keep a counter
+//! for their callers.
 //!
 //! An allocation that cannot be satisfied (including a capacity whose size
 //! overflows) ends the process with a message, as an executable exits with

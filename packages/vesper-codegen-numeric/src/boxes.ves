@@ -11,12 +11,7 @@ use @vesper/cranelift::{
     cc_eq,
     cc_ult,
     create_block,
-    data_align,
-    data_new,
-    data_zeroinit,
-    declare_data,
     declare_function,
-    define_data,
     import_data,
     import_function,
     ins_atomic_rmw,
@@ -58,32 +53,16 @@ const BOX_OOM_TRAP: u32 = 72;
 // `AtomicRmwOp::Add` in the shim's codes.
 const ATOMIC_ADD: u32 = 1;
 
-// `live_counter`: the zeroed, eight-byte aligned, writable counter word.
-fn box_live_counter(inout module: Module) -> Option[DataId] eff [Ffi[Cranelift]] {
-    match module_get_data(inout module, in "vesper_box_live".as_bytes()) {
-        Some(id) => return Some(id),
-        None => {},
-    }
-    let id = declare_data(inout module, in "vesper_box_live".as_bytes(), linkage_local(), true);
-    let mut data = match data_new() {
-        Some(data) => data,
-        None => return None,
-    };
-    data_zeroinit(inout data, 8);
-    data_align(inout data, 8);
-    if define_data(inout module, id, data) {
-        Some(id)
-    } else {
-        None
-    }
-}
-
 fn box_count(
     inout builder: Builder,
     in module: Module,
-    live: DataId,
+    counter: Option[DataId],
     delta: i64
 ) eff [Ffi[Cranelift]] {
+    let live = match counter {
+        Some(live) => live,
+        None => return,
+    };
     let data = import_data(inout builder, in module, live);
     let address = ins_symbol_value(inout builder, ty_i64(), data);
     let delta_value = rt_k(inout builder, delta);
@@ -91,8 +70,7 @@ fn box_count(
 }
 
 // `declare_or_define` and `declare_or_define_free` on a module that holds
-// neither yet: `alloc` and `free` select them, in that order; the counter
-// is defined once.
+// neither yet: `alloc` and `free` select them, in that order.
 pub fn define_box_runtime(
     inout module: Module,
     alloc: bool,
@@ -101,10 +79,7 @@ pub fn define_box_runtime(
     if !alloc && !free {
         return true;
     }
-    let live = match box_live_counter(inout module) {
-        Some(counter) => counter,
-        None => return false,
-    };
+    let live = module_get_data(inout module, in "vesper_box_live".as_bytes());
     if alloc {
         let missing = match module_get_function(inout module, in "vesper_box_alloc".as_bytes()) {
             Some(_) => false,
@@ -126,7 +101,7 @@ pub fn define_box_runtime(
     true
 }
 
-fn box_define_alloc(inout module: Module, live: DataId) -> bool eff [Ffi[Cranelift]] {
+fn box_define_alloc(inout module: Module, live: Option[DataId]) -> bool eff [Ffi[Cranelift]] {
     let calloc = rt_import(inout module, in "calloc".as_bytes(), 2, true);
     let exit_fn = rt_import(inout module, in "exit".as_bytes(), 1, false);
     let alloc_sig = rt_sig(inout module, 1, true);
@@ -168,7 +143,7 @@ fn box_define_alloc(inout module: Module, live: DataId) -> bool eff [Ffi[Craneli
     rt_finish(inout module, alloc_id, builder)
 }
 
-fn box_define_free(inout module: Module, live: DataId) -> bool eff [Ffi[Cranelift]] {
+fn box_define_free(inout module: Module, live: Option[DataId]) -> bool eff [Ffi[Cranelift]] {
     let free_sig = rt_sig(inout module, 1, false);
     let libc_free = declare_function(
         inout module,

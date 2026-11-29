@@ -1370,6 +1370,10 @@ fn compile_exports<M: Module>(
         }
         ids.insert(key.clone(), id);
     }
+    if interface.is_v2() {
+        super::seq_native::aot_runtime::enable_live_counter(m)?;
+        crate::fip::aot_runtime::enable_live_counter(m)?;
+    }
     let clif = define_instances_observed_with_trace(
         m,
         world,

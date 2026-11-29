@@ -16,23 +16,21 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 /// The local data word holding the number of live boxes.
 pub(crate) const LIVE_COUNTER: &str = "vesper_box_live";
+const LIVE_COUNTER_BYTES: usize = size_of::<u64>();
 
-fn live_counter<M: Module>(m: &mut M) -> Result<DataId, String> {
+pub(crate) fn enable_live_counter<M: Module>(m: &mut M) -> Result<(), String> {
     let e = |err: cranelift_module::ModuleError| err.to_string();
-    if let Some(cranelift_module::FuncOrDataId::Data(id)) = m.get_name(LIVE_COUNTER) {
-        return Ok(id);
-    }
     let id = m
         .declare_data(LIVE_COUNTER, Linkage::Local, true, false)
         .map_err(e)?;
     let mut zero = DataDescription::new();
-    zero.define_zeroinit(8);
-    zero.set_align(8);
-    m.define_data(id, &zero).map_err(e)?;
-    Ok(id)
+    zero.define_zeroinit(LIVE_COUNTER_BYTES);
+    zero.set_align(LIVE_COUNTER_BYTES as u64);
+    m.define_data(id, &zero).map_err(e)
 }
 
-fn count<M: Module>(b: &mut FunctionBuilder, m: &mut M, live: DataId, delta: i64) {
+fn count<M: Module>(b: &mut FunctionBuilder, m: &mut M, live: Option<DataId>, delta: i64) {
+    let Some(live) = live else { return };
     let data = m.declare_data_in_func(live, b.func);
     let address = b.ins().symbol_value(types::I64, data);
     let delta = b.ins().iconst(types::I64, delta);
@@ -43,6 +41,13 @@ fn count<M: Module>(b: &mut FunctionBuilder, m: &mut M, live: DataId, delta: i64
         address,
         delta,
     );
+}
+
+fn live_counter<M: Module>(m: &M) -> Option<DataId> {
+    match m.get_name(LIVE_COUNTER) {
+        Some(cranelift_module::FuncOrDataId::Data(id)) => Some(id),
+        _ => None,
+    }
 }
 
 pub fn declare_or_define<M: Module>(m: &mut M) -> Result<FuncId, String> {
@@ -69,7 +74,7 @@ pub fn declare_or_define<M: Module>(m: &mut M) -> Result<FuncId, String> {
         };
         return Ok(func_id);
     }
-    let live = live_counter(m)?;
+    let live = live_counter(m);
     let mut calloc_sig = m.make_signature();
     calloc_sig.params.push(AbiParam::new(types::I64));
     calloc_sig.params.push(AbiParam::new(types::I64));
@@ -157,7 +162,7 @@ pub fn declare_or_define_free<M: Module>(m: &mut M) -> Result<FuncId, String> {
         };
         return Ok(func_id);
     }
-    let live = live_counter(m)?;
+    let live = live_counter(m);
     let mut free_sig = m.make_signature();
     free_sig.params.push(AbiParam::new(types::I64));
     let libc_free = m
