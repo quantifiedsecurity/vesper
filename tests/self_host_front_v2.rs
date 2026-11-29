@@ -696,6 +696,8 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f() { handle E in { 0 } with { return x => x } let y = 1; region r { 1 } y }",
         "fn copy(copy: u64) -> u64 { copy } fn affine() {} struct S { copy: u64, affine: u8 } fn f() { let copy = copy(1); let s = S { copy, affine: 2 }; s.copy(); copy[0]; match copy { copy => copy } g(sink copy, inout affine, sink with); for copy in 0..2 {} }",
         "copy struct P { x: u64 } pub affine enum E { A } struct H { p: P @@ copy } fn id[T: mod copy + Ord](x: fn @copy (u64) -> u64) {} fn c() { |x| @affine x; }",
+        "copy struct Callbacks { pub hot copy get: copy fn() -> u64, copy: u64 } fn check[T: copy + Ord](x: T) -> T { x } fn call() { f[linear fn()](x); }",
+        "struct F { copy x: u64 @@ copy } fn g[T: copy + mod linear](x: T, h: copy fn @affine()) {}",
         "fn f() { let in = 1; let fn = 2; let (a, mod) = (1, 2); } fn g(match: u64, struct: u8) {} fn h() { let x = s.impl; }",
     ]
     .iter()

@@ -1002,6 +1002,9 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+    fn at_mode(&self, offset: usize) -> bool {
+        matches!(self.nth(offset), K::Copy | K::Affine | K::Linear)
+    }
     /// A pass mode (`in`, `inout`, `sink`) in a function type, where one is
     /// always a mode.
     fn pass(&mut self) -> (Pass, bool) {
@@ -1041,8 +1044,8 @@ impl<'a> Parser<'a> {
                     // is recovered from use by `vesper::tensor_types`.
                     self.bump_token();
                 } else {
-                    // `T: Ord`, `T: mod copy`, or several joined by `+`
-                    // (`T: mod copy + Ord + Hash`).
+                    // Trait bounds and an optional usage bound share one list.
+                    let mut saw_mode = false;
                     loop {
                         if self.at(K::Upper) {
                             let start = self.start();
@@ -1054,7 +1057,13 @@ impl<'a> Parser<'a> {
                                 owner: String::new(),
                             });
                         } else {
-                            self.expect(K::Mod);
+                            if !self.at_mode(0) {
+                                self.expect(K::Mod);
+                            }
+                            if saw_mode {
+                                self.error("duplicate modal bound");
+                            }
+                            saw_mode = true;
                             bound = self.mode().unwrap_or_else(|| {
                                 self.error("expected modal bound");
                                 Mode::Linear
@@ -1084,17 +1093,23 @@ impl<'a> Parser<'a> {
             if self.at_word(0, "pub")
                 && ((self.nth(1) == K::Lower && self.nth(2) == K::Colon)
                     || ((self.at_word(1, "hot") || self.at_word(1, "cold"))
-                        && self.nth(2) == K::Lower
-                        && self.nth(3) == K::Colon))
+                        && (self.nth(2) == K::Lower && self.nth(3) == K::Colon || self.at_mode(2)))
+                    || self.at_mode(1))
             {
                 self.bump_token();
             }
-            let temperature = if self.at_word(0, "hot") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Hot)
-            } else if self.at_word(0, "cold") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Cold)
+            let temperature =
+                if self.at_word(0, "hot") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Hot)
+                } else if self.at_word(0, "cold") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Cold)
+                } else {
+                    None
+                };
+            let leading = if self.nth(1) != K::Colon {
+                self.mode()
             } else {
                 None
             };
@@ -1113,12 +1128,15 @@ impl<'a> Parser<'a> {
                 self.builder.finish_node();
             }
             let modality = if self.eat(K::AtAt) {
+                if leading.is_some() {
+                    self.error("duplicate field modality");
+                }
                 Some(self.mode().unwrap_or_else(|| {
                     self.error("expected field modality");
                     Mode::Linear
                 }))
             } else {
-                None
+                leading
             };
             out.push(Field {
                 name,
@@ -1959,11 +1977,19 @@ impl<'a> Parser<'a> {
     }
     fn ty_inner(&mut self) -> Type {
         self.builder.start_node(TYPE);
+        let leading = if self.at_mode(0) && self.nth(1) == K::Fn {
+            self.mode()
+        } else {
+            None
+        };
         let result = if self.eat(K::Fn) {
             let mode = if self.eat(K::At) {
+                if leading.is_some() {
+                    self.error("duplicate function type modality");
+                }
                 self.mode().unwrap_or(Mode::Affine)
             } else {
-                Mode::Affine
+                leading.unwrap_or(Mode::Affine)
             };
             self.function_signature(mode)
         } else if self.eat(K::LParen) {
@@ -3525,6 +3551,7 @@ impl<'a> Parser<'a> {
                         || scoped_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
+                        || (self.at_mode(1) && self.nth(2) == K::Fn)
                         // `f[self::m::T](x)`, `f[@scope/name::T](x)`: a
                         // qualified type argument (ch 11.3).
                         || self.nth(1) == K::At

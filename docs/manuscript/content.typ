@@ -309,7 +309,8 @@ Vis            ::= 'pub' ;
 GhostMod       ::= 'ghost' ;                           (* runtime presence rho = 0 *)
 StorageSpec    ::= 'wire' | 'tiled' '(' IntLit ')' ;   (* Bridge ABI or Strata AoSoA *)
 
-ModeAxis       ::= 'copy' | 'affine' | 'linear'        (* Usage axis: default 'affine' *)
+UsageMode      ::= 'copy' | 'affine' | 'linear' ;
+ModeAxis       ::= UsageMode
                  | 'portable' | 'pinned'               (* Cross-shard transfer axis *)
                  | 'uncontended' | 'contended'         (* Shared reference contention *)
                  | 'unordered' | 'lifo' ;              (* Stack-ordered discharge axis *)
@@ -321,13 +322,15 @@ TypeParam      ::= UpperIdent ( ':' ParamBounds )?
                  | LowerIdent ':' 'clock'              (* guarded recursion clock kappa *)
                  | '@' LowerIdent ':' PrimType         (* refinement index binder *)
                  | LowerIdent ':' 'pred' '(' TypeList ')' ; (* Horn abstract refinement *)
-ParamBounds    ::= 'mod' ModeSpec | Path ( '+' Path )* ;
+ParamBounds    ::= ParamBound ( '+' ParamBound )* ;
+ParamBound     ::= 'mod'? UsageMode | Path ;
 
 (* ==================== 3. ADTS, QUOTIENTS, EFFECTS & TRAITS ============= *)
 StructDecl     ::= GhostMod? StorageSpec? ModeSpec? 'struct' UpperIdent TypeParams?
                    ( '{' FieldDeclList? '}' | ';' ) ;
 FieldDeclList  ::= FieldDecl ( ',' FieldDecl )* ','? ;
-FieldDecl      ::= Vis? GhostMod? TempTier? LowerIdent ':' Type ( '@@' ModeSpec )? ;
+FieldDecl      ::= Vis? GhostMod? TempTier? UsageMode? LowerIdent ':' Type
+                   ( '@@' UsageMode )? ;
 TempTier       ::= 'hot' | 'cold' ;                    (* tiled(N) AoSoA column tier *)
 
 EnumDecl       ::= GhostMod? 'open'? ModeSpec? 'enum' UpperIdent TypeParams?
@@ -402,7 +405,7 @@ PatternRefType ::= BaseType ( 'is' RefinePat )? ( '@' ModeSpec )? ;
 LaterType      ::= 'Later' '[' LowerIdent ',' Type ']' ;
 DynType        ::= 'dyn' Path ;
 
-FnType         ::= 'fn' ( '@' ModeSpec )? '(' ParamTypeList? ')'
+FnType         ::= UsageMode? 'fn' ( '@' UsageMode? )? '(' ParamTypeList? ')'
                    ( '->' GhostMod? Type )? EffClause? ;
 ParamTypeList  ::= ( GhostMod? PassMode? Type ( '~>' Type )? ) ( ',' ParamTypeList )? ;
 
@@ -572,6 +575,8 @@ during declaration collection and type checking.
 
 *Option fallback.* Both fallback operators evaluate the left operand once. If it is `Some`, the expression yields its payload. On `None`, `option ?? fallback` evaluates and yields the fallback, which has the payload type. On `None`, `option !? error` evaluates the error and dispatches it under the same rules as `Result::Err(error)?`. The operators associate to the right. They bind more tightly than assignment and more loosely than pipelines.
 
+*Usage qualifiers.* Put `copy`, `affine` or `linear` before the item keyword, field name or function type, as in `copy struct Scratch`, `copy id: u32` and `linear fn()`. A field qualifier must respect the mode of the field's type. A type parameter can combine its usage bound with trait bounds, as in `T: copy + Ord`. The existing spellings `id: u32 @@copy`, `fn @linear ()` and `T: mod copy + Ord` express the same modes. A single field, function type or type parameter may specify its usage mode at most once.
+
 *Checked indexing.* `s[?i]` evaluates a `ChunkSeq[T]` or `Slice[T]` receiver and its `u64` index once, in that order. It yields `Some` for an in-bounds element and `None` otherwise. A match on a non-copy element of a sequence or slice place lends the element under the ordinary element-view rules. With `s[?i] = value`, an in-bounds element of a mutable place is borrowed exclusively while `value` is evaluated, assigned under the ordinary overwrite rules, and the expression yields `true`. An out-of-bounds index yields `false` immediately. Both forms perform the bounds test without raising an effect.
 
 *Or-patterns.* A `match` arm `p1 | p2 | ... => e` has one or more alternatives: it means exactly the arms `p1 => e`, `p2 => e`, ... in that order, so the value takes the first alternative that matches, every alternative counts toward exhaustiveness, and the body is checked once per alternative, with that alternative's bindings. Every alternative must bind the same names at the same types (`E0214`); a diagnostic in the shared body is reported once. `|` separates alternatives only at the top of an arm's pattern: nested or-patterns (`Some(1 | 2)`), a leading `|` and guards are not part of the grammar. _Current implementation:_ backends see one arm per alternative, so the body's code is emitted once per alternative; the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not accept or-patterns.
@@ -617,7 +622,7 @@ The following additions and migrations are design proposals. They describe how t
 
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters, including intrinsics. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. An `in` parameter expecting `Slice[T]` or `Str` may borrow a `ChunkSeq[T]` or `String` directly. The inserted view lives for the call and obeys the same overlap and escape rules as an explicit view.
 
-Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
+Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
 
 `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
