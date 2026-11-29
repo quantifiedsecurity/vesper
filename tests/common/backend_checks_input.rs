@@ -468,6 +468,21 @@ fn policy(e: &mut Enc, p: &NativeVerifierPolicy) {
     e.opt_str(d.reduction_order.as_deref());
 }
 
+/// `verify_function`'s verdict on an emitted function (input.ves): valid,
+/// invalid (then its error), or not run because the detfloat verifier does
+/// not audit the function.
+const VERDICT_OK: u64 = 0;
+const VERDICT_INVALID: u64 = 1;
+const VERDICT_NOT_RUN: u64 = 2;
+
+/// The status of an emitted function's machine code (input.ves): compiled
+/// (then the code), failed (then the error), no ISA, or not compiled
+/// because the stack verifier does not reach it.
+const CODE_COMPILED: u64 = 0;
+const CODE_FAILED: u64 = 1;
+const CODE_NO_ISA: u64 = 2;
+const CODE_NOT_REACHED: u64 = 3;
+
 /// Encodes one verification run (input.ves documents the sections).
 pub fn encode(
     world: &World,
@@ -640,36 +655,33 @@ pub fn encode(
                 }
             }
         }
-        // Cranelift's verdict on the function (Kinetic's audit runs it): 0,
-        // 1 and its error, or 2 when the detfloat verifier does not audit it.
+        // Cranelift's verdict on the function (Kinetic's audit runs it).
         if audited(&f.key) {
             let flags =
                 cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
             match cranelift_codegen::verify_function(&f.function, &flags) {
                 Ok(()) => {
-                    e.put(0);
+                    e.put(VERDICT_OK);
                     e.str("");
                 }
                 Err(err) => {
-                    e.put(1);
+                    e.put(VERDICT_INVALID);
                     e.str(&err.to_string());
                 }
             }
         } else {
-            e.put(2);
+            e.put(VERDICT_NOT_RUN);
             e.str("");
         }
         // The machine code the stack verifier measures.
-        // 0 and the code, 1 and its error, 2 when the ISA failed, 3 when the
-        // stack verifier does not reach it.
         match &isa {
-            Ok(_) if !compile => e.put(3),
+            Ok(_) if !compile => e.put(CODE_NOT_REACHED),
             Ok(isa) => {
                 let mut ctx = Context::for_function(f.function.clone());
                 match ctx.compile(&**isa, &mut ControlPlane::default()) {
                     Ok(compiled) => {
                         let code = compiled.code_buffer();
-                        e.put(0);
+                        e.put(CODE_COMPILED);
                         e.put(code.len() as u64);
                         let words: Vec<u64> = code
                             .chunks(8)
@@ -692,13 +704,13 @@ pub fn encode(
                         e.strs(&libcalls);
                     }
                     Err(err) => {
-                        e.put(1);
+                        e.put(CODE_FAILED);
                         e.str(&format!("{:?}", err.inner));
                         compile = !emitted_mode;
                     }
                 }
             }
-            Err(_) => e.put(2),
+            Err(_) => e.put(CODE_NO_ISA),
         }
         clif(&mut e, &f.function);
     }
