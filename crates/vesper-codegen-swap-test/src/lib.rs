@@ -286,11 +286,20 @@ pub fn host_target() -> Option<&'static str> {
 /// Loads the Loom package at `dir` (repository-relative), with the `.vsys`
 /// libraries its graph carries, checked for the host.
 pub fn foreign_package(repo: &std::path::Path, dir: &str) -> vesper::ffi_lowering::ForeignChecked {
+    foreign_package_for(repo, dir, host_target())
+}
+
+/// [`foreign_package`] checked for `triple`'s `.vsys` sources instead of
+/// the host's: for a package built to an object for [`target`], whose
+/// libraries must name the object's triple.
+pub fn foreign_package_for(
+    repo: &std::path::Path,
+    dir: &str,
+    triple: Option<&str>,
+) -> vesper::ffi_lowering::ForeignChecked {
     let p = vesper::packages::load(&repo.join(dir)).unwrap_or_else(|e| panic!("{dir}: {e:?}"));
     assert!(p.ok(), "{dir}: {:?} {:?}", p.diagnostics, p.manifest_errors);
-    let imports = p
-        .imports(host_target())
-        .unwrap_or_else(|e| panic!("{dir}: {e:?}"));
+    let imports = p.imports(triple).unwrap_or_else(|e| panic!("{dir}: {e:?}"));
     vesper::ffi_lowering::check_module(&p.module, &imports).unwrap_or_else(|e| panic!("{dir}: {e}"))
 }
 

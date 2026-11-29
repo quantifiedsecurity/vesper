@@ -3635,6 +3635,15 @@ fn foreign_bodies(vsys: &str, source: &str, label: &str) -> (Diff, u64) {
     checked_bodies(&checked, "main", label)
 }
 
+/// The triple `checked_bodies` builds its objects for: the job's cross
+/// target, else Linux x86-64.
+fn body_target() -> &'static str {
+    target().unwrap_or(DEFAULT_BODY_TARGET)
+}
+
+/// `body_target` off a cross job.
+const DEFAULT_BODY_TARGET: &str = "x86_64-unknown-linux-gnu";
+
 /// Builds `checked` from `entry` with and without the body hook at both
 /// optimizer settings: the differences and the bodies that came from
 /// Vesper.
@@ -3644,7 +3653,7 @@ fn checked_bodies(
     label: &str,
 ) -> (Diff, u64) {
     vesper();
-    let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+    let target = body_target();
     let mut total = Diff::default();
     let before = EMITTED.load(Ordering::Relaxed);
     for optimize in [true, false] {
@@ -4749,9 +4758,12 @@ fn vesper_string_building_matches() {
 fn vesper_bodies_of_the_std_driver_match() {
     big_stack(|| {
         vesper();
-        let checked = vesper_codegen_swap_test::foreign_package(
+        // Checked for the triple `checked_bodies` builds the objects for,
+        // so the std libraries' `.vsys` sources match it on a cross job.
+        let checked = vesper_codegen_swap_test::foreign_package_for(
             &check_harness::repo(),
             "crates/vesper-std-driver/vesper",
+            Some(body_target()),
         );
         let (total, emitted) = checked_bodies(&checked, "run", "stddriver");
         eprintln!(
