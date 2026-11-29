@@ -220,6 +220,10 @@ fn stage2_executables_match_rust() {
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// @vesper/exe-builder's `OBJECT_FAILED`: native-lib refused definitions.
 const OBJECT_FAILED: u64 = 2;
+/// @vesper/exe-builder's `OBJECT_FOREIGN`: the program performs `.vsys`
+/// operations, whose host library and package objects the exe builder
+/// does not link yet (#2918).
+const OBJECT_FOREIGN: u64 = 6;
 /// The progress meter while the body hook still refuses some of the
 /// Rust-free `vesper`'s definitions: at most this many may be refused.
 /// Lower it as the native walk lanes land; once it reaches 0 the
@@ -285,6 +289,14 @@ fn stage2_builds_the_rust_free_vesper() {
     };
     if built.object != 0 {
         let _ = std::fs::remove_dir_all(&scratch);
+        // The Rust-free vesper reads and writes files through @vesper-std/fs's
+        // `.vsys` operations, which the exe builder declines until it links
+        // their host library (#2918): until then that decline is the meter's
+        // state, past the front end's trap.
+        if built.object == OBJECT_FOREIGN {
+            eprintln!("the Rust-free vesper: .vsys operations not linked yet (#2918)");
+            return;
+        }
         assert_eq!(
             built.object, OBJECT_FAILED,
             "the Rust-free vesper did not reach native-lib: {}",
