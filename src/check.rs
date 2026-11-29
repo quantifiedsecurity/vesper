@@ -2254,6 +2254,14 @@ impl Checker<'_> {
             ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
+            ExprKind::Binary(op, l, r) if crate::numeric::wrapping_operator(op).is_some() => self
+                .wrapping_operands(
+                    op,
+                    [l.as_ref(), r.as_ref()].into_iter(),
+                    env,
+                    e.span.clone(),
+                    expected,
+                ),
             ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
                 let arithmetic = bit || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
@@ -4505,6 +4513,17 @@ impl Checker<'_> {
                 );
             }
         }
+        self.wrapping_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
+    }
+
+    fn wrapping_operands<'a>(
+        &mut self,
+        spelling: &str,
+        operands: impl Iterator<Item = &'a Expr> + Clone,
+        env: &mut Env,
+        span: Span,
+        expected: &Type,
+    ) -> Type {
         let goal = if crate::numeric::IntegerKind::from_type(expected).is_some()
             && !matches!(expected, Type::IntLiteral(_))
         {
@@ -4514,13 +4533,13 @@ impl Checker<'_> {
         };
         let mut common = goal.clone();
         let mut actual = vec![];
-        for a in args {
+        for operand in operands.clone() {
             let goal = if matches!(common, Type::IntLiteral(_)) {
                 Type::Infer
             } else {
                 common.clone()
             };
-            let t = self.expr_expected(&a.expr, env, Usage::Own, &goal);
+            let t = self.expr_expected(operand, env, Usage::Own, &goal);
             if matches!(common, Type::Infer | Type::IntLiteral(_)) {
                 common = match (&common, &t) {
                     (Type::IntLiteral(x), Type::IntLiteral(y)) => Type::IntLiteral((*x).max(*y)),
@@ -4533,16 +4552,16 @@ impl Checker<'_> {
         if crate::numeric::IntegerKind::from_type(&common).is_none() {
             self.error(
                 "E0200",
-                format!("'{name}' requires integer operands of one kind, found {common}"),
+                format!("'{spelling}' requires integer operands of one kind, found {common}"),
                 span.clone(),
             );
             return Type::Infer;
         }
-        for (a, t) in args.iter().zip(&actual) {
-            self.expect_type(&common, t, a.expr.span.clone());
-            if matches!(t, Type::IntLiteral(_)) {
+        for (operand, ty) in operands.zip(&actual) {
+            self.expect_type(&common, ty, operand.span.clone());
+            if matches!(ty, Type::IntLiteral(_)) {
                 self.types
-                    .insert((a.expr.span.start, a.expr.span.end), common.clone());
+                    .insert((operand.span.start, operand.span.end), common.clone());
             }
         }
         common
@@ -4572,7 +4591,13 @@ impl Checker<'_> {
             ExprKind::Binary(op, a, b) => {
                 let k = kind(a).or_else(|| kind(e))?;
                 let (a, b) = (self.integer_fact(a, env)?, self.integer_fact(b, env)?);
-                integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    k.wrapping(op, a, b)
+                } else {
+                    integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                }
             }
             ExprKind::Call { callee, args, .. } => {
                 let ExprKind::Name(name) = &callee.kind else {

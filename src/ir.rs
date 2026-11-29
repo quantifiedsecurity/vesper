@@ -945,7 +945,8 @@ impl Lower<'_> {
                 } else {
                     self.expr(b)
                 };
-                self.emit(Op::Binary(op.clone(), a, b), e, false)
+                let opcode = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                self.emit(Op::Binary(opcode.into(), a, b), e, false)
             }
             ExprKind::Assign(op, p, v) => {
                 let value = self.expr(v);

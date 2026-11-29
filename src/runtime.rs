@@ -3367,6 +3367,7 @@ fn unary(op: &str, v: Value) -> Result<Value, Fault> {
 /// Binary operators under `vesper.arith.checked/1`. Integer operands share a
 /// kind; an untyped `Int` operand adopts its unsigned partner's kind.
 fn binary(op: &str, a: Value, b: Value) -> Result<Value, Fault> {
+    let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
     if wide_kind(&a).is_some() || wide_kind(&b).is_some() {
         return wide_binary(op, &a, &b);
     }

@@ -29,8 +29,8 @@ pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
         K::Caret => 14,
         K::Amp => 16,
         K::Shl | K::Shr => 18,
-        K::Plus | K::Minus => 20,
-        K::Star | K::Slash | K::Percent => 22,
+        K::Plus | K::Minus | K::WrapAdd | K::WrapSub => 20,
+        K::Star | K::Slash | K::Percent | K::WrapMul => 22,
         _ => return None,
     };
     Some((level, level == 2))
@@ -67,8 +67,10 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
         K::Pipe | K::PipeEq | K::Or => K::Pipe,
         K::Caret | K::CaretEq => K::Caret,
         K::Amp | K::AmpEq | K::And => K::Amp,
-        K::Plus | K::Minus | K::PlusEq | K::MinusEq | K::Arrow => K::Plus,
-        K::Star | K::Slash | K::Percent | K::StarEq | K::SlashEq | K::PercentEq => K::Star,
+        K::Plus | K::Minus | K::PlusEq | K::MinusEq | K::Arrow | K::WrapAdd | K::WrapSub => K::Plus,
+        K::Star | K::Slash | K::Percent | K::StarEq | K::SlashEq | K::PercentEq | K::WrapMul => {
+            K::Star
+        }
         _ => return None,
     };
     let mut end = start + 2;

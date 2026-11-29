@@ -135,6 +135,7 @@ fn corpus_files() -> Vec<(&'static Case, String)> {
 fn small_sources_match_rust() {
     let sources = [
         "fn f(x: u32) -> u32 { x + 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "struct P { x: i64, y: i64 } fn g(p: P) -> i64 { p.x * p.y }",
         "enum E { A, B(u8) } fn h(e: E) -> u8 { match e { E::A => 0, E::B(v) => v } }",
         "effect Log { fn log(x: u64) -> u64; } fn k() -> u64 eff [Log] { Log::log(1) + 2 }",
