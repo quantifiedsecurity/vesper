@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod release;
-// The port-backed package `vesper-semver` forwards `compare`,
+// With the `vesper-port` feature, `vesper-semver` forwards `compare`,
 // `Projection::is_subset_of` and `check_release` to the Vesper port in
-// vesper/ through src/port.rs; the seed package `vesper-semver-seed` (the
-// compiler's copy) keeps the Rust code below.
+// vesper/ through src/port.rs; the default build and the seed package
+// `vesper-semver-seed` (the compiler's copy) keep the Rust code below.
 #[cfg(vesper_port)]
 mod port;
 // Generated and committed, but kept outside src/ so formatters, which
@@ -22,9 +22,10 @@ mod port;
 #[path = "../port/binding.rs"]
 mod port_binding;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-semver`, `"rust"` for the seed copy `vesper-semver-seed` that the
-/// compiler links.
+/// Which build this is: `"vesper"` when the Vesper port runs (package
+/// `vesper-semver` with the `vesper-port` feature), and `"rust"` otherwise
+/// (the default build, and the seed copy `vesper-semver-seed` that the
+/// compiler links).
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Live sequence allocations of the Vesper port (for leak tests); always 0
