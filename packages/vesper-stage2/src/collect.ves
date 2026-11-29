@@ -57,10 +57,10 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
 use self::traits::{
-    AssociatedBinding, AssociatedDecl, BoundRow, ConfRow, ModelUseRow, MonoPlan, TraitInfo,
-    TraitRow, generated_name, inst_at, inst_vars, is_dropped, key_segment, mark_bounded, mark_stub,
-    mono_plan_new, normalize_associated, stub_name, stub_of, thunk_at, trait_index, trait_info_new,
-    vtable_stub_name
+    AssociatedBinding, AssociatedDecl, BoundRow, ConfRow, ModelUseRow, MonoPlan, ProjectionSite,
+    TraitInfo, TraitRow, generated_name, inst_at, inst_vars, is_dropped, key_segment, mark_bounded,
+    mark_stub, mono_plan_new, normalize_associated, projection_owner, stub_name, stub_of, thunk_at,
+    trait_index, trait_info_new, vtable_stub_name
 };
 
 pub copy struct FnInfo {
@@ -405,7 +405,7 @@ fn collect_generics_into(
 }
 
 fn sub_self_ty(inout types: Types, self_name: u32, self_ty: u32, ty: u32) -> u32 {
-    if self_ty == NONE32 {
+    if self_ty == NONE32 || self_name == NONE32 {
         return ty;
     }
     let k = types.kind(ty);
@@ -1188,7 +1188,7 @@ fn collect_program_with(
         );
         add_instances(in plan, inout types, inout params, inout fns);
     }
-    normalize_function_types(in tr, in names, inout types, inout fns, inout params);
+    normalize_function_types(in tr, in plan, in names, inout types, inout fns, inout params);
     let opt_sym = names.intern(in "Option".as_bytes());
     let has_opt = match world.by_name.try_get(w(opt_sym)) {
         Option::Some(v) => v != 0,
@@ -1798,6 +1798,7 @@ fn collect_program_with(
 
 fn normalize_function_types(
     in tr: TraitInfo,
+    in plan: MonoPlan,
     in names: Names,
     inout types: Types,
     inout fns: ChunkSeq[FnInfo],
@@ -1811,13 +1812,19 @@ fn normalize_function_types(
             Option::Some(f) => f,
             Option::None => continue,
         };
+        let origin = if f.inst == 0 {
+            f.name
+        } else {
+            inst_at(in plan, w(wrapping_sub(f.inst, 1))).origin
+        };
+        let conf = projection_owner(in tr, origin);
         let offset = wrapping_shl_u64(w(f.mod_idx), 32);
         let result = normalize_associated(
             in tr,
             in names,
             inout types,
             f.result,
-            offset | w(f.start)
+            ProjectionSite { span: offset | w(f.start), conf: conf }
         );
         if result != f.result {
             f.result = result;
@@ -1832,7 +1839,7 @@ fn normalize_function_types(
                         in names,
                         inout types,
                         p.ty,
-                        offset | w(p.start)
+                        ProjectionSite { span: offset | w(p.start), conf: conf }
                     );
                     if ty != p.ty {
                         let mut normalized = p;
@@ -2003,6 +2010,11 @@ fn collect_conformance(
         }
     }
     let f0 = n32(tr.cf_fn.len());
+    let has_bindings = gn == 0
+        && list_len(in ast, tref.args) == 0
+        && list_len(in ast, c.assoc) != 0;
+    // Keep `Self` in the raw signature until the owning conformance is known.
+    let signature_self = if has_bindings { NONE32 } else { self_name };
     let wn = list_len(in ast, c.wheres);
     let mc = list_len(in ast, c.methods);
     for k in 0..mc {
@@ -2024,7 +2036,7 @@ fn collect_conformance(
             fn_node,
             gname,
             c.generics,
-            self_name,
+            signature_self,
             self_ty,
             mod_idx,
             inout names,
@@ -2059,7 +2071,7 @@ fn collect_conformance(
         }
     }
     let conf = tr.confs.len();
-    if gn == 0 && list_len(in ast, tref.args) == 0 {
+    if has_bindings {
         for ai in 0..list_len(in ast, c.assoc) {
             let binding_id = list_at(in ast, c.assoc, ai);
             match ast.assoc_binds.get(idx_from_raw[AssocBindNode](binding_id)) {
@@ -2079,11 +2091,7 @@ fn collect_conformance(
                         inout cache,
                         inout tmp
                     );
-                    tr.associated.push(AssociatedBinding {
-                        conf: conf,
-                        name: name,
-                        ty: sub_self_ty(inout types, self_name, self_ty, ty)
-                    });
+                    tr.associated.push(AssociatedBinding { conf: conf, name: name, ty: ty });
                 },
                 Option::None => {},
             }

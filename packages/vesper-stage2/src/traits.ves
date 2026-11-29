@@ -410,44 +410,32 @@ pub fn select_conf(
     NONE64
 }
 
-fn concrete_projection(
-    in tr: TraitInfo,
-    in names: Names,
-    inout types: Types,
-    owner: u32,
-    trait_ty: u32,
-    assoc_ty: u32,
-    span: u64
-) -> u32 {
-    let requested = types.name(trait_ty);
-    let assoc = types.name(assoc_ty);
-    if types.arity(trait_ty) != 0 {
-        return NONE32;
+pub copy struct ProjectionSite {
+    span: u64,
+    conf: u64,
+}
+
+pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
+    if tr.associated.len() == 0 {
+        return NONE64;
     }
-    let any = names.spells(requested, in ANY_TRAIT.as_bytes());
-    let mut trait_name = NONE32;
-    for i in 0..tr.assoc_decls.len() {
-        match tr.assoc_decls.try_get(i) {
-            Option::Some(decl) => {
-                if decl.name == assoc && (any || decl.trait_name == requested) {
-                    if trait_name != NONE32 && trait_name != decl.trait_name {
-                        return NONE32;
-                    }
-                    trait_name = decl.trait_name;
-                }
-            },
-            Option::None => {},
+    for ci in 0..tr.confs.len() {
+        let conf = conf_at(in tr, ci);
+        for i in 0..w(conf.fnn) {
+            if u32_at(in tr.cf_fn, wrapping_add(w(conf.f0), i)) == function {
+                return ci;
+            }
         }
     }
-    if trait_name == NONE32 {
-        return NONE32;
-    }
-    let selected = select_conf(in tr, inout types, trait_name, NONE32, owner, span);
+    NONE64
+}
+
+fn associated_binding(in tr: TraitInfo, conf: u64, assoc: u32) -> u32 {
     let mut result = NONE32;
     for i in 0..tr.associated.len() {
         match tr.associated.try_get(i) {
             Option::Some(binding) => {
-                if binding.conf == selected && binding.name == assoc {
+                if binding.conf == conf && binding.name == assoc {
                     if result != NONE32 {
                         return NONE32;
                     }
@@ -460,18 +448,64 @@ fn concrete_projection(
     result
 }
 
+fn concrete_projection(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    owner: u32,
+    from_self: bool,
+    trait_ty: u32,
+    assoc_ty: u32,
+    site: ProjectionSite
+) -> (u32, u64) {
+    let requested = types.name(trait_ty);
+    let assoc = types.name(assoc_ty);
+    if types.arity(trait_ty) != 0 {
+        return (NONE32, NONE64);
+    }
+    let any = names.spells(requested, in ANY_TRAIT.as_bytes());
+    if from_self && site.conf != NONE64 {
+        let conf = conf_at(in tr, site.conf);
+        if any || conf.trait_name == requested {
+            let binding = associated_binding(in tr, site.conf, assoc);
+            if binding != NONE32 {
+                return (binding, site.conf);
+            }
+        }
+    }
+    let mut trait_name = NONE32;
+    for i in 0..tr.assoc_decls.len() {
+        match tr.assoc_decls.try_get(i) {
+            Option::Some(decl) => {
+                if decl.name == assoc && (any || decl.trait_name == requested) {
+                    if trait_name != NONE32 && trait_name != decl.trait_name {
+                        return (NONE32, NONE64);
+                    }
+                    trait_name = decl.trait_name;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if trait_name == NONE32 {
+        return (NONE32, NONE64);
+    }
+    let selected = select_conf(in tr, inout types, trait_name, NONE32, owner, site.span);
+    (associated_binding(in tr, selected, assoc), selected)
+}
+
 pub fn normalize_associated(
     in tr: TraitInfo,
     in names: Names,
     inout types: Types,
     ty: u32,
-    span: u64
+    site: ProjectionSite
 ) -> u32 {
     if tr.associated.len() == 0 {
         return ty;
     }
     let mut budget = PROJECTION_WORK;
-    normalize_associated_type(in tr, in names, inout types, ty, span, 0, inout budget)
+    normalize_associated_type(in tr, in names, inout types, ty, site, 0, inout budget)
 }
 
 fn normalize_associated_type(
@@ -479,7 +513,7 @@ fn normalize_associated_type(
     in names: Names,
     inout types: Types,
     ty: u32,
-    span: u64,
+    site: ProjectionSite,
     depth: u64,
     inout budget: u64
 ) -> u32 {
@@ -488,6 +522,9 @@ fn normalize_associated_type(
     }
     budget = wrapping_sub(budget, 1);
     let node = types.node(ty);
+    if site.conf != NONE64 && is_projection_self(in names, in types, ty) {
+        return conf_at(in tr, site.conf).self_ty;
+    }
     let next = wrapping_add(depth, 1);
     if node.kind == TyKind::Named
         && node.n == PROJECTION_ARITY
@@ -496,23 +533,25 @@ fn normalize_associated_type(
         let raw_owner = types.arg(ty, 0);
         let trait_ty = types.arg(ty, 1);
         let assoc_ty = types.arg(ty, 2);
+        let from_self = is_projection_self(in names, in types, raw_owner);
         let owner = normalize_associated_type(
             in tr,
             in names,
             inout types,
             raw_owner,
-            span,
+            site,
             next,
             inout budget
         );
-        let resolved = concrete_projection(
+        let (resolved, selected) = concrete_projection(
             in tr,
             in names,
             inout types,
             owner,
+            from_self,
             trait_ty,
             assoc_ty,
-            span
+            site
         );
         if resolved == NONE32 || resolved == ty {
             return ty;
@@ -522,7 +561,7 @@ fn normalize_associated_type(
             in names,
             inout types,
             resolved,
-            span,
+            ProjectionSite { span: site.span, conf: selected },
             next,
             inout budget
         );
@@ -543,7 +582,7 @@ fn normalize_associated_type(
             in names,
             inout types,
             arg,
-            span,
+            site,
             next,
             inout budget
         );
@@ -554,7 +593,7 @@ fn normalize_associated_type(
         }
     }
     let result = if node.kind == TyKind::Fn {
-        normalize_associated_type(in tr, in names, inout types, node.r, span, next, inout budget)
+        normalize_associated_type(in tr, in names, inout types, node.r, site, next, inout budget)
     } else {
         node.r
     };
@@ -562,6 +601,11 @@ fn normalize_associated_type(
         return ty;
     }
     types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
+}
+
+fn is_projection_self(in names: Names, in types: Types, ty: u32) -> bool {
+    let node = types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && names.spells(node.name, in "Self".as_bytes())
 }
 
 // `key_segment`: the injective encoding of a type in generated names.
