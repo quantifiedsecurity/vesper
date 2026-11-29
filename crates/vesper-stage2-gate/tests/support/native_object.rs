@@ -290,7 +290,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              let flags = bit_xor(bit_or(bit_and(left, 255), 256), 3);\n\
              let tag: u32 = 2147483649;\n\
              (widen_i64(bit_shr(x, n)), widen_u64(flags), widen_u64(rotate_left(y, rotation)),\n\
-              widen_u64(rotate_right(tag, 33)), widen_i64(!x))\n\
+              widen_u64(rotate_right(tag, 33)), widen_i64(~x))\n\
          }\n\
          copy struct NestedCallMarker {}\n\
          copy struct NestedCallBits { measurement: (f32, f64), tag: i8, marker: NestedCallMarker }\n\
