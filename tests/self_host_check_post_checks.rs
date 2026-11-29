@@ -1,0 +1,288 @@
+//! #1179 Stage 2 slice 4f: `post_checks_from_source` of
+//! `@vesper/check-lower-input` reports the diagnostics `check::check_core`
+//! adds after a clean front end (the tiled ADT, slice, string, atomics, fip
+//! and IR checks, under Rust's gates), from source alone, or declines the
+//! input with the reason. @vesper/cli's front end asks it when
+//! `checked_fields` of `@vesper/check-diagnostics` declines with
+//! "post-checks".
+//!
+//! - `small_sources_match_rust` pins a clean world and a few post-check
+//!   errors.
+//! - `post_checks_match_rust` takes every single corpus file whose front
+//!   end `checked_fields` finds clean, and each clean corpus file with one
+//!   post-check mutant appended, and compares the answer's bytes with the
+//!   hybrid's `push_diag_fields` encoding of Rust's
+//!   `check::check(...).diagnostics`. It prints how many match, how many
+//!   each reason declines, and asserts that none differ.
+
+#[path = "common/check_harness.rs"]
+mod check_harness;
+
+use check_harness::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+fn post_entry() -> &'static Entry {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        PACKAGE
+            .get_or_init(|| Package::load("packages/vesper-check-lower-input"))
+            .entry("post_checks_packed", true)
+    })
+}
+
+fn front_entry() -> &'static Entry {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        PACKAGE
+            .get_or_init(|| Package::load("packages/vesper-check-diagnostics"))
+            .entry("checked_fields_packed", true)
+    })
+}
+
+/// The first byte of a `*_packed` answer.
+const FIELDS_TAG: u8 = b'F';
+const DECLINED_TAG: u8 = b'X';
+
+/// `checked_fields`' decline for a clean front end: the post-checks are
+/// left to `post_checks_from_source`.
+const REASON_CLEAN: &str = "post-checks";
+
+/// The fewest inputs whose post-check diagnostics match Rust's, over the
+/// whole corpus (clean files and mutants).
+const MIN_MATCHED: usize = 200;
+
+/// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
+/// counts the whole corpus.
+fn sampled() -> bool {
+    std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > 1)
+}
+
+/// Sources past this size are left out, as the harness corpus does.
+const MAX_SOURCE_BYTES: usize = 1 << 20;
+
+/// A packed answer: `Ok(bytes)` for `Fields`, `Err(reason)` for `Declined`.
+fn unpacked(words: &[u64]) -> Result<Vec<u8>, String> {
+    let len = words[0] as usize;
+    let mut bytes: Vec<u8> = words[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
+    bytes.truncate(len);
+    match bytes.split_first() {
+        Some((&FIELDS_TAG, rest)) => Ok(rest.to_vec()),
+        Some((&DECLINED_TAG, rest)) => Err(String::from_utf8_lossy(rest).into_owned()),
+        _ => panic!("no tag: {bytes:?}"),
+    }
+}
+
+fn front(source: &str) -> Result<Vec<u8>, String> {
+    unpacked(&front_entry().words(source.as_bytes()))
+}
+
+fn post(source: &str) -> Result<Vec<u8>, String> {
+    unpacked(&post_entry().words(source.as_bytes()))
+}
+
+/// `push_diag_fields` of crates/vesper-hybrid/src/driver/front.rs, as the
+/// hybrid writes Rust's diagnostics for `report_of` of @vesper/driver.
+fn hybrid_fields(ds: &[vesper::ast::Diagnostic]) -> Vec<u8> {
+    let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut out = vec![];
+    push_u64(&mut out, ds.len() as u64);
+    for d in ds {
+        push_str(&mut out, &d.code);
+        push_str(&mut out, &d.message);
+        push_u64(&mut out, d.span.start as u64);
+        push_u64(&mut out, d.span.end as u64);
+        push_u64(&mut out, d.related.len() as u64);
+        for r in &d.related {
+            push_u64(&mut out, r.span.start as u64);
+            push_u64(&mut out, r.span.end as u64);
+            push_str(&mut out, &r.message);
+        }
+        match &d.help {
+            Some(h) => {
+                push_u64(&mut out, 1);
+                push_str(&mut out, h);
+            }
+            None => push_u64(&mut out, 0),
+        }
+    }
+    out
+}
+
+/// Rust's diagnostics of the parsed `source`, or `None` when it does not
+/// parse cleanly.
+fn rust(source: &str) -> Option<Vec<vesper::ast::Diagnostic>> {
+    let parsed = vesper::parser::parse(source);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    Some(vesper::check::check(&parsed.module).diagnostics)
+}
+
+/// The single-file corpus: every `.ves` file under the harness's corpus
+/// roots outside a package, in path order, with its text.
+fn single_files() -> Vec<(String, String)> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                if !p.join("Loom.toml").exists() {
+                    walk(&p, out);
+                }
+            } else if p.extension().is_some_and(|e| e == "ves") {
+                out.push(p);
+            }
+        }
+    }
+    let mut paths = vec![];
+    for d in ["tests/fixtures", "examples"] {
+        walk(&repo().join(d), &mut paths);
+    }
+    let stride = std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1usize)
+        .max(1);
+    paths
+        .into_iter()
+        .step_by(stride)
+        .filter_map(|p| {
+            let source = std::fs::read_to_string(&p).ok()?;
+            let name = p.strip_prefix(repo()).unwrap_or(&p).display().to_string();
+            (source.len() <= MAX_SOURCE_BYTES).then_some((name, source))
+        })
+        .collect()
+}
+
+/// Functions and types appended to clean corpus files, one per file in
+/// turn: each breaks a post-check rule (a `Slice` or `Str` where it may
+/// not appear) while the front end stays clean.
+const MUTANTS: &[&str] = &[
+    "fn mutant_slice_nested(in s: (Slice[u64], u64)) -> u64 { 0 }",
+    "fn mutant_slice_sink(s: Slice[u64]) -> u64 { 0 }",
+    "struct MutantSliceField { s: Slice[u64] }",
+    "fn mutant_str_inout(inout s: Str) -> u64 { 0 }",
+    "fn mutant_str_sink(s: Str) -> u64 { 0 }",
+    "struct MutantStrField { s: Str }",
+    "fn mutant_str_tuple(in s: (Str, u64)) -> u64 { 0 }",
+    "fn mutant_clean(x: u64) -> u64 { x }",
+];
+
+#[derive(Default)]
+struct Tally {
+    matched: usize,
+    rows: usize,
+    with_help: usize,
+    declined: BTreeMap<String, usize>,
+    differ: Vec<String>,
+    /// Not a clean front end (`checked_fields` reports or declines
+    /// otherwise), no clean parse, or a Rust panic.
+    left_out: usize,
+}
+
+impl Tally {
+    fn compare(&mut self, name: &str, source: &str) {
+        let r = std::panic::catch_unwind(|| rust(source));
+        let Ok(Some(r)) = r else {
+            self.left_out += 1;
+            return;
+        };
+        let clean = std::panic::catch_unwind(|| front(source));
+        if !matches!(&clean, Ok(Err(reason)) if reason == REASON_CLEAN) {
+            self.left_out += 1;
+            return;
+        }
+        match std::panic::catch_unwind(|| post(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => {
+                self.matched += 1;
+                self.rows += r.len();
+                self.with_help += r.iter().filter(|d| d.help.is_some()).count();
+            }
+            Ok(Ok(_)) => {
+                let codes: Vec<_> = r
+                    .iter()
+                    .map(|d| format!("{} {}..{} {}", d.code, d.span.start, d.span.end, d.message))
+                    .collect();
+                self.differ.push(format!("{name}: rust {codes:?}"));
+            }
+            Ok(Err(reason)) => *self.declined.entry(reason).or_default() += 1,
+            Err(_) => self.differ.push(format!("{name}: the Vesper chain failed")),
+        }
+    }
+
+    fn report(&self, label: &str) {
+        let declined: usize = self.declined.values().sum();
+        eprintln!(
+            "{label}: {} match ({} diagnostics, {} with help), {declined} declined, {} differ, \
+             {} left out (front end not clean, no clean parse or Rust panics)",
+            self.matched,
+            self.rows,
+            self.with_help,
+            self.differ.len(),
+            self.left_out
+        );
+        let mut reasons: Vec<_> = self.declined.iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (reason, n) in reasons {
+            eprintln!("  declined {reason}: {n}");
+        }
+        for d in self.differ.iter().take(16) {
+            eprintln!("  {d}");
+        }
+    }
+}
+
+#[test]
+fn small_sources_match_rust() {
+    let sources = [
+        "fn f(x: u64) -> u64 { x }",
+        "struct S { s: Str } fn f(x: u64) -> u64 { x }",
+        "fn g(inout s: Str) -> u64 { 0 }",
+        "fn h(in s: (Slice[u64], u64)) -> u64 { 0 }",
+    ];
+    for source in sources {
+        let r = rust(source).expect("parses");
+        assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
+        assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
+    }
+}
+
+#[test]
+fn post_checks_match_rust() {
+    let _quiet = quiet_panics();
+    let files = single_files();
+    let mut corpus = Tally::default();
+    for (name, source) in &files {
+        corpus.compare(name, source);
+    }
+    corpus.report("corpus files");
+    let mut mutants = Tally::default();
+    for (i, (name, source)) in files.iter().enumerate() {
+        let mutant = MUTANTS[i % MUTANTS.len()];
+        let source = format!("{source}\n{mutant}\n");
+        mutants.compare(&format!("{name} + {mutant}"), &source);
+    }
+    mutants.report("corpus files with a post-check mutant");
+    assert_eq!(corpus.differ.len() + mutants.differ.len(), 0);
+    let matched = corpus.matched + mutants.matched;
+    if !sampled() {
+        assert!(
+            matched >= MIN_MATCHED,
+            "{matched} match, fewer than {MIN_MATCHED}"
+        );
+    }
+}

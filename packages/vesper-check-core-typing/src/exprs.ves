@@ -39,7 +39,9 @@ use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
 use self::report::{bound_error, ctor_word, error, fail, literal_range, mismatch};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
-use self::unhandled::{closure_observed, open_row, resolved, undeclared, unhandled};
+use self::unhandled::{
+    callee_rows_unported, closure_observed, open_row, resolved, undeclared, unhandled
+};
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
     OpFacts, begin_run, facts_new, finish_run, note_body, note_pattern, op_fails, write_ops
@@ -127,7 +129,8 @@ const NO_MODE: u32 = 0;
 // `latent_capability`'s closure origin `c<start>`.
 const CLOSURE_ORIGIN: u8 = 99;
 const FAIL_NAME: Str = "Fail";
-// The name `Checker::call` gives a called function value.
+// The name `Checker::call` gives a called function value in its arity
+// message.
 const CLOSURE_NAME: Str = "<closure>";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 const RUNTIME_ERROR: Str = "RuntimeError";
@@ -453,6 +456,16 @@ pub struct Ck {
     // leave (E0213), and handled bodies with handler state, whose linear
     // state a `return` would discard (E0402): neither is ported.
     no_return: u64,
+    // Set while `apply` checks a call of a function value (`value_call`),
+    // whose signature has no name.
+    value_callee: bool,
+    // Set when a `ChunkSeq` place was passed where a shared `Slice` is
+    // expected (`shared_sequence_view`): Rust rewrites the module to borrow
+    // the whole slice and checks that again (`Checker::view_args`).
+    view_rewrite: bool,
+    // Set when a `?` on `Result` returns the error early (`EarlyTry::Result`):
+    // Rust rewrites the module to a match and checks that again.
+    early_try: bool,
     // Loops entered before the innermost handler: a `break` or `continue`
     // that would leave a handler is not ported.
     loop_floor: u64,
@@ -587,6 +600,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         alias_to: ChunkSeq::new[u32](),
         handlers: 0,
         no_return: 0,
+        value_callee: false,
+        view_rewrite: false,
+        early_try: false,
         loop_floor: 0,
         env: ChunkSeq::new[Bind](),
         bounds: bounds_new(),
@@ -3784,6 +3800,7 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         && ret_err != NONE32
         && compatible(in ck.ctx.types, known, ret_err, error_ty);
     if returns_error {
+        ck.early_try = true;
         if ck.no_return != 0 {
             ck.skip = true;
             return hole;
@@ -4496,7 +4513,10 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         });
     }
     let sig = FnSig {
-        name: ck.ctx.names.intern(in CLOSURE_NAME.as_bytes()),
+        // No symbol: interning `CLOSURE_NAME` here would add a name Rust's
+        // world does not hold to every checked context (the arity message
+        // interns it when it reports).
+        name: 0,
         generic_start: 0,
         generic_count: 0,
         param_start: n32(param_start),
@@ -4509,7 +4529,9 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         effect: NONE32,
         row_tail: 0
     };
+    ck.value_callee = true;
     let result = apply(inout ck, sig, ex, NONE32, expected);
+    ck.value_callee = false;
     ck.params.truncate(param_start);
     if (ck.frames.len() != 0 || handler_observing(in ck)) && !ck.skip {
         // The value's row (`apply` of a `<closure>` function).
@@ -5004,6 +5026,19 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     }
     if ck.frames.len() != 0 || handler_observing(in ck) {
         callee_effects(inout ck, sig, in vars);
+    } else {
+        let mut capability: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..w(sig.inst_count) {
+            let inst = ck.inst(add(w(sig.inst_start), i));
+            capability.push(
+                if is_capability_effect(in ck, inst.name) {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+        callee_rows_unported(inout ck, sig, in capability);
     }
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {
@@ -5232,6 +5267,9 @@ fn apply_args(
     in types: ChunkSeq[u32],
     inout vars: Vars
 ) -> u32 {
+    // This call's own flag: calls in the arguments are not value calls.
+    let value_callee = ck.value_callee;
+    ck.value_callee = false;
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let generics = fn_generics(in ck, sig);
@@ -5255,10 +5293,15 @@ fn apply_args(
     }
     let call_args = actuals_of(in ck, ex, receiver);
     if call_args.len() != w(sig.param_count) {
+        let shown = if value_callee {
+            ck.ctx.names.intern(in CLOSURE_NAME.as_bytes())
+        } else {
+            sig.name
+        };
         fail(
             inout ck,
             "E0207 '$n' expects $d arguments, found $d",
-            w(sig.name),
+            w(shown),
             w(sig.param_count),
             call_args.len(),
             ex.start,

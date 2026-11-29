@@ -4,11 +4,13 @@
 // (an open row), core typing writes a `U effect` row after the function's
 // `F` row, so a consumer of its diagnostics knows they may be incomplete.
 
-use @vesper/check-data::util::{add, n32, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{TyKind};
 use self::exprs::{Ck, FnSig, Inst, cap_at, same_inst_args};
 
 const ROW_UNHANDLED: Str = "U ";
+// `Names::lookup`'s answer for a name the table does not hold.
+const NO_NAME: u32 = 4294967295;
 // Expression kinds (keep equal to exprs.ves).
 const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
@@ -50,6 +52,37 @@ fn declared(in ck: Ck, request: Inst) -> bool {
     false
 }
 
+// Whether `request` takes a function type and the checked function's row
+// has more than one capability of its effect: Rust keys capabilities by
+// their arguments without a function's mode, so an exact match may still
+// resolve to another of them (E0400).
+// How many capabilities of the checked function's own row are of the
+// effect `name`.
+fn same_name_count(in ck: Ck, name: u32) -> u64 {
+    let sig = ck.fsig(ck.current);
+    let mut count: u64 = 0;
+    for i in 0..w(sig.inst_count) {
+        if ck.inst(add(w(sig.inst_start), i)).name == name {
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}
+
+fn ambiguous_by_mode(in ck: Ck, request: Inst) -> bool {
+    let mut takes_fn = false;
+    for j in 0..w(request.arg_count) {
+        let arg = u32_at(in ck.inst_args, add(w(request.arg_start), j));
+        if ck.ctx.types.node(arg).kind == TyKind::Fn {
+            takes_fn = true;
+        }
+    }
+    if !takes_fn {
+        return false;
+    }
+    same_name_count(in ck, request.name) > 1
+}
+
 // A request outside a closure that no capability resolves: Rust's E0401
 // unless the function's row declares it.
 pub fn unhandled(inout ck: Ck, request: Inst) {
@@ -89,10 +122,51 @@ pub fn open_row(inout ck: Ck, sig: FnSig) {
     put_row(inout ck, sig.name);
 }
 
+// A callee's row outside closures and observing handlers, which core
+// typing does not substitute there: a `U effect` row for each effect the
+// checked function's row may not declare (Rust's E0401 or E0400), judged
+// on the callee's arguments as written (an argument naming a callee
+// generic never matches, so it is written too), and for an open row
+// (E0406). `capability` marks the built-in capability effects, which
+// constrain callees and are never requested from the caller.
+pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8]) {
+    if sig.row_tail != 0 {
+        open_row(inout ck, sig);
+    }
+    for i in 0..w(sig.inst_count) {
+        if u8_at(in capability, i) != 0 {
+            continue;
+        }
+        let written = ck.inst(add(w(sig.inst_start), i));
+        // A callee's label names its own capability: the caller's row
+        // provides it by effect and arguments, which one capability of
+        // that effect settles.
+        let request = if same_name_count(in ck, written.name) == 1 {
+            Inst {
+                name: written.name,
+                label: 0,
+                arg_start: written.arg_start,
+                arg_count: written.arg_count
+            }
+        } else {
+            written
+        };
+        if !declared(in ck, request) || ambiguous_by_mode(in ck, request) {
+            put_row(inout ck, request.name);
+        }
+    }
+}
+
 // Whether the function's row declares `Fail[error]`.
 fn declares_fail(inout ck: Ck, in error: Str) -> bool {
-    let fail = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
-    let error_sym = ck.ctx.names.intern(in error.as_bytes());
+    // Lookups, not interns: a name the world does not hold is declared by
+    // no row, and adding one would shift every later name's id in the
+    // context the lowering reads.
+    let fail = ck.ctx.names.lookup(in FAIL_NAME.as_bytes());
+    let error_sym = ck.ctx.names.lookup(in error.as_bytes());
+    if fail == NO_NAME || error_sym == NO_NAME {
+        return false;
+    }
     let sig = ck.fsig(ck.current);
     for i in 0..w(sig.inst_count) {
         let d = ck.inst(add(w(sig.inst_start), i));

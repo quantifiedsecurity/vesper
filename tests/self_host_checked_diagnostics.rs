@@ -339,11 +339,11 @@ fn small_sources_match_rust() {
     }
     // A clean world needs the checks the chain does not run yet.
     assert_eq!(
-        vesper("fn f(x: u64) -> u64 { x + 1 }"),
+        vesper("fn f(x: u64) -> u64 { x }"),
         Answer::Declined("post-checks".into())
     );
     assert_eq!(
-        vesper_fields("fn f(x: u64) -> u64 { x + 1 }"),
+        vesper_fields("fn f(x: u64) -> u64 { x }"),
         Err("post-checks".into())
     );
 }
