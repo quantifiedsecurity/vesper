@@ -49,6 +49,9 @@ def vesper_hybrid(module_deps = {}, divergent = {}, **kwargs):
             srcs = native.glob([package + "/src/**/*.ves"]),
             manifest = package + "/Loom.toml",
             deps = module_deps.get(library, []),
+            # @vesper/driver-passes (//:driver_passes_package) builds on the
+            # parse module (#2919).
+            visibility = ["//visibility:public"],
         )
         vesper_port_object(
             name = library + "_vesper",

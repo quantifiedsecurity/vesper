@@ -35,9 +35,10 @@ mod lemire;
 mod pow5;
 mod stage2;
 
-// The port-backed build (package `vesper-serde`, cfg(vesper_port)) forwards
-// the scalar codecs to the Vesper port in vesper/ through `port`; the seed
-// copy (`vesper-serde-seed`, which the compiler links) keeps the Rust code.
+// With the `vesper-port` feature (cfg(vesper_port)), `vesper-serde` forwards
+// the scalar codecs to the Vesper port in vesper/ through `port`; the default
+// build and the seed copy (`vesper-serde-seed`, which the compiler links)
+// keep the Rust code.
 #[cfg(vesper_port)]
 mod port;
 // Generated and committed, but kept outside src/ so formatters, which
@@ -50,9 +51,10 @@ mod port_binding;
 #[cfg(vesper_port)]
 pub(crate) use port::types as port_types;
 
-/// Which build this is: `"vesper"` for the port-backed package
-/// `vesper-serde`, `"rust"` for the seed copy `vesper-serde-seed` that the
-/// compiler links.
+/// Which build this is: `"vesper"` when the Vesper port runs (package
+/// `vesper-serde` with the `vesper-port` feature), and `"rust"` otherwise
+/// (the default build, and the seed copy `vesper-serde-seed` that the
+/// compiler links).
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Live sequence allocations of the Vesper port (0 in the Rust build), for
