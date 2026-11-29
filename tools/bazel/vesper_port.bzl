@@ -20,7 +20,7 @@ Two ways to link the object:
 The object, interface and binding of each library in `STAGE2_OBJECTS`
 (crates/vesper-port-harness/stage2_objects.bzl: the ports whose Stage 2
 object is byte-identical with the Rust compiler's) come from the Stage 2
-port builder (`//:vesper-port-builder.wasm`, run by the pinned wasmtime CLI)
+port builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI)
 on x86_64 Linux, through `vesper-port-build`, which runs `//:bin/vesper`
 instead if the builder declines (Rust retirement R1, #2834). A port with
 `edits` (a deliberately divergent object) stays with `//:bin/vesper`.
@@ -34,6 +34,7 @@ checks that with a query. See docs/maintenance/porting-a-crate.md.
 """
 
 load("//crates/vesper-port-harness:stage2_objects.bzl", "STAGE2_OBJECTS")
+load("//tools/loom:inputs.bzl", "LOOM_SOURCE_DIRS")
 
 # The object targets the configured platform, never the build machine's
 # CPU features (remote executors may have more than the test machine).
@@ -56,18 +57,15 @@ VesperPackageInfo = provider(
 )
 
 def _vesper_package_impl(ctx):
-    own = [ctx.file.manifest] + ctx.files.srcs + ctx.files.vsys + ctx.files.objects
+    own = [ctx.file.manifest] + ctx.files.srcs + ctx.files.data + ctx.files.vsys + ctx.files.objects
     prefixes = [
-        ctx.file.manifest.dirname + d
-        for d in ("/src/", "/src-wasip2/", "/src-linux/", "/src-macos/", "/src-windows/")
+        ctx.file.manifest.dirname + "/" + directory + "/"
+        for directory in LOOM_SOURCE_DIRS
     ]
     for f in ctx.files.srcs:
         if not any([f.path.startswith(p) for p in prefixes]):
             fail("%s is outside the package source directories" % f.path)
-    for f in ctx.files.vsys:
-        if f.dirname != ctx.file.manifest.dirname:
-            fail("%s is not next to %s" % (f.path, ctx.file.manifest.path))
-    for f in ctx.files.objects:
+    for f in ctx.files.vsys + ctx.files.objects + ctx.files.data:
         if not f.path.startswith(ctx.file.manifest.dirname + "/"):
             fail("%s is not under %s" % (f.path, ctx.file.manifest.dirname))
     files = depset(own, transitive = [d[VesperPackageInfo].files for d in ctx.attr.deps])
@@ -86,9 +84,10 @@ vesper_package = rule(
         ),
         "manifest": attr.label(allow_single_file = ["Loom.toml"], mandatory = True),
         "srcs": attr.label_list(allow_files = [".ves"], doc = "Every file under src/ (use a glob)."),
+        "data": attr.label_list(allow_files = True, doc = "Package-relative files read by include_str."),
         "vsys": attr.label_list(
             allow_files = [".vsys"],
-            doc = "The `.vsys` libraries the manifest's `[package] vsys` field names (next to it).",
+            doc = "The `.vsys` libraries the manifest's `[package] vsys` field names.",
         ),
         "objects": attr.label_list(
             allow_files = True,
@@ -100,7 +99,7 @@ vesper_package = rule(
 Stage2PortToolsInfo = provider(
     doc = "What vesper_port_object needs to try the Stage 2 port builder; all None when off.",
     fields = {
-        "builder": "`vesper-port-builder.wasm` (a File), or None.",
+        "builder": "The Wasm or precompiled port builder (a File), or None.",
         "tool": "`vesper-port-build` (FilesToRunProvider), or None.",
         "wasmtime": "The pinned wasmtime CLI (FilesToRunProvider), or None.",
     },
@@ -150,9 +149,9 @@ names one of these. Its default names one without a builder, so a query of
 a port object's dependencies never reaches the builder.""",
     attrs = {
         "builder": attr.label(
-            allow_single_file = [".wasm"],
+            allow_single_file = [".wasm", ".cwasm"],
             cfg = _without_stage2_ports,
-            doc = "`//:vesper-port-builder.wasm`.",
+            doc = "`//:vesper-port-builder.cwasm` or the raw Wasm component.",
         ),
         "tool": attr.label(
             executable = True,
@@ -217,7 +216,7 @@ def _vesper_port_object_impl(ctx):
         builder = stage2.builder
         wasmtime = stage2.wasmtime.executable
         args = ctx.actions.args()
-        args.add("--builder", builder)
+        args.add("--precompiled-builder" if builder.extension == "cwasm" else "--builder", builder)
         args.add("--wasmtime", wasmtime)
         args.add("--vesper", ctx.executable._vesper)
         args.add("--library", ctx.attr.library)

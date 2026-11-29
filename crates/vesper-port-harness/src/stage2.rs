@@ -117,6 +117,16 @@ pub fn wasmtime() -> PathBuf {
 /// `Err` is a failure to run it at all (missing CLI, trap, unreadable
 /// status), which callers also answer with the Rust compiler.
 pub fn build(r: &Request<'_>) -> Result<Outcome, String> {
+    build_port(r, false)
+}
+
+/// Run the port builder from a trusted artifact built by the same Wasmtime
+/// for this execution platform. Wasmtime loads precompiled artifacts as native code.
+pub fn build_precompiled(r: &Request<'_>) -> Result<Outcome, String> {
+    build_port(r, true)
+}
+
+fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
     std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
     // Regular files only: the builder reads its input through a WASI
     // preopen, which refuses absolute symlinks (Bazel's sandbox inputs).
@@ -146,8 +156,11 @@ pub fn build(r: &Request<'_>) -> Result<Outcome, String> {
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
     let mut command = Command::new(r.wasmtime);
+    command.arg("run");
+    if precompiled {
+        command.args(["-C", "cache=n", "--allow-precompiled"]);
+    }
     command
-        .arg("run")
         .arg("--dir")
         .arg(format!("{}::{GUEST_ROOT}", base.display()))
         .args(["--argv0", "port-builder"])

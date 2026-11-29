@@ -49,14 +49,21 @@ impl<M: Module> Codegen<'_, '_, M> {
         if text.is_empty() {
             return Ok(self.str_value(len, zero, zero));
         }
-        let id = self
-            .m
-            .declare_anonymous_data(false, false)
-            .map_err(|e| e.to_string())?;
-        let mut data = DataDescription::new();
-        data.define(text.as_bytes().to_vec().into_boxed_slice());
-        data.set_align(8);
-        self.m.define_data(id, &data).map_err(|e| e.to_string())?;
+        let bytes = text.as_bytes();
+        let id = if let Some(&id) = self.strings.get(bytes) {
+            id
+        } else {
+            let id = self
+                .m
+                .declare_anonymous_data(false, false)
+                .map_err(|e| e.to_string())?;
+            let mut data = DataDescription::new();
+            let bytes: Box<[u8]> = bytes.into();
+            data.define(bytes.clone());
+            self.m.define_data(id, &data).map_err(|e| e.to_string())?;
+            self.strings.insert(bytes, id);
+            id
+        };
         let global = self.m.declare_data_in_func(id, self.b.func);
         let pointer = self.m.target_config().pointer_type();
         let address = self.b.ins().symbol_value(pointer, global);

@@ -1,8 +1,8 @@
 // Literal text: the values `vesper_syntax::parser` gives Float and String
 // tokens. A Float is `str::parse::<f64>` (correctly rounded, ties to even,
-// overflow to infinity), computed exactly over a small big-integer type; a
-// String is `serde_json::from_str` of the token (JSON escapes, surrogate
-// pairs), or the empty string when that fails.
+// overflow to infinity), ignoring `_` separators and rounding with a small
+// big-integer type. A String is `serde_json::from_str` of the token (JSON
+// escapes, surrogate pairs), or the empty string when that fails.
 
 // ---------------------------------------------------------------- strings
 
@@ -348,14 +348,20 @@ fn round_bits(in m: ChunkSeq[u64], x: i64, sticky: bool) -> u64 {
     wrapping_shl_u64(biased, 52) | (kept & 4503599627370495)
 }
 
-fn digit(in src: ChunkSeq[u8], i: u64) -> u64 {
+const DIGIT_SEPARATOR: u8 = 95;
+
+fn number_byte(in src: ChunkSeq[u8], i: u64) -> u8 {
     match src.try_get(i) {
-        Option::Some(c) => if c >= 48 && c <= 57 {
-            widen_u64(wrapping_sub(c, 48))
-        } else {
-            10
-        },
-        Option::None => 10,
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+fn digit(c: u8) -> u64 {
+    if c >= 48 && c <= 57 {
+        widen_u64(wrapping_sub(c, 48))
+    } else {
+        10
     }
 }
 
@@ -369,8 +375,7 @@ fn discard_digit(sticky: bool, exponent: i64, digit: u64, fractional: bool) -> (
     (sticky || digit != 0, scale)
 }
 
-// The f64 bit pattern of Float token `start..end` of `src`
-// (`[0-9]+.[0-9]+([eE][+-]?[0-9]+)?` or `[0-9]+[eE][+-]?[0-9]+`).
+// The f64 bit pattern of Float token `start..end` of `src`.
 pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     let mut d = ChunkSeq::new[u64]();
     let mut nd: i64 = 0;
@@ -382,16 +387,17 @@ pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
         if i >= end {
             break;
         }
-        let c = match src.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
+        let c = number_byte(in src, i);
+        if c == DIGIT_SEPARATOR {
+            i = wrapping_add(i, 1);
+            continue;
+        }
         if c == 46 {
             frac = true;
             i = wrapping_add(i, 1);
             continue;
         }
-        let v = digit(in src, i);
+        let v = digit(c);
         if v == 10 {
             break;
         }
@@ -420,10 +426,7 @@ pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     if i < end {
         i = wrapping_add(i, 1);
         let mut neg = false;
-        let c = match src.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
+        let c = number_byte(in src, i);
         if c == 43 || c == 45 {
             neg = c == 45;
             i = wrapping_add(i, 1);
@@ -433,7 +436,12 @@ pub fn parse_float(in src: ChunkSeq[u8], start: u64, end: u64) -> u64 {
             if i >= end {
                 break;
             }
-            let v = digit(in src, i);
+            let c = number_byte(in src, i);
+            if c == DIGIT_SEPARATOR {
+                i = wrapping_add(i, 1);
+                continue;
+            }
+            let v = digit(c);
             if v == 10 {
                 break;
             }
@@ -625,6 +633,7 @@ test {
     // @case at_negative_cutoff(in "1e-327", 0x0000000000000000)
     // @case integer_half_even_down(in "9007199254740993e0", 0x4340000000000000)
     // @case fractional_half_even_up(in "1.00000000000000033306690738754696212708950042724609375", 0x3ff0000000000002)
+    // @case separated_decimal(in "1_000.5_00e-0_3", 0x3ff0020c49ba5e35)
     fn test_parse_float(in token: Str, expected_bits: u64) -> bool {
         let mut source = ChunkSeq::new[u8]();
         source.extend(in "prefix".as_bytes());

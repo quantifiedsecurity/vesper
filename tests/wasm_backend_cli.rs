@@ -37,6 +37,36 @@ fn build_writes_a_runnable_component() {
     );
     assert!(String::from_utf8_lossy(&status.stdout).contains("wasm32-wasip2 component"));
     let bytes = std::fs::read(&out).unwrap();
+    let mut stripped = bytes.clone();
+    vesper::wasm_backend::strip_component_names(&mut stripped).unwrap();
+    assert_eq!(
+        stripped.len(),
+        bytes.len(),
+        "optimized output retains names"
+    );
+
+    let unoptimized = temp("shapes-with-names.wasm");
+    let result = vesper()
+        .args([
+            "build",
+            "--no-opt",
+            "--target",
+            "wasm32-wasip2",
+            "tests/fixtures/wasm_backend/shapes.ves",
+            "-o",
+        ])
+        .arg(&unoptimized)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut with_names = std::fs::read(unoptimized).unwrap();
+    let named_size = with_names.len();
+    vesper::wasm_backend::strip_component_names(&mut with_names).unwrap();
+    assert!(with_names.len() < named_size);
     let mut config = Config::new();
     config.wasm_component_model(true);
     let engine = Engine::new(&config).unwrap();

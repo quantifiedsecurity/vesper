@@ -42,6 +42,21 @@ fn resolve(mut v: ValueId, aliases: &BTreeMap<ValueId, ValueId>) -> ValueId {
     v
 }
 pub fn optimize(world: &World, program: &mut ir::Program) -> Result<usize, String> {
+    let mut eliminated = saturate(program)?;
+    eliminated += fip_reuse_pass(world, program)?;
+    ir::thread_tokens(program);
+    let errors = crate::ir_check::validate(world, program);
+    if !errors.is_empty() {
+        return Err(format!(
+            "optimized IR failed ownership validation: {errors:?}"
+        ));
+    }
+    Ok(eliminated)
+}
+
+/// Runs only the read-forwarding pass. The caller validates the real IR
+/// after applying these replacements when it saturates synthetic fragments.
+pub(crate) fn saturate(program: &mut ir::Program) -> Result<usize, String> {
     let mut eliminated = 0;
     for f in program.functions.values_mut() {
         let mut aliases = BTreeMap::new();
@@ -204,24 +219,14 @@ pub fn optimize(world: &World, program: &mut ir::Program) -> Result<usize, Strin
             }
         }
     }
-    eliminated += fip_reuse_pass(world, program)?;
-    ir::thread_tokens(program);
-    let errors = crate::ir_check::validate(world, program);
-    if !errors.is_empty() {
-        return Err(format!(
-            "optimized IR failed ownership validation: {errors:?}"
-        ));
-    }
     Ok(eliminated)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReuseSlotInfo {
-    slot_id: i64,
     bind_dest: ValueId,
     slot_index: usize,
     key: String,
-    rank: i64,
     size: u32,
 }
 
@@ -243,16 +248,6 @@ fn flows_to_return(f: &ir::FunctionIr, mut b: usize, mut v: ValueId) -> bool {
     }
     false
 }
-
-const FIP_RULES: &str = r#"(sort ReuseObj)
-(constructor SlotRef (i64) ReuseObj)
-(constructor AllocRef (i64) ReuseObj)
-(relation slot_tag (i64 String i64))
-(relation alloc_tag (i64 String i64))
-(rule ((= a (AllocRef aid)) (= s (SlotRef sid))
-       (alloc_tag aid k r) (slot_tag sid k r))
-      ((union a s)))
-"#;
 
 pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize, String> {
     if !crate::fip::active(world) {
@@ -423,11 +418,9 @@ pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize,
                                     },
                                 );
                                 joined.push(ReuseSlotInfo {
-                                    slot_id: 0,
                                     bind_dest: canon_bind,
                                     slot_index: 0,
                                     key: s0.key.clone(),
-                                    rank: 0,
                                     size: s0.size,
                                 });
                             }
@@ -439,29 +432,11 @@ pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize,
                 };
             let mut caller_used = active_preds.iter().any(|&p| exit_caller_used[p]);
 
-            let mut next_slot_id: i64 = 0;
-            let mut next_alloc_id: i64 = 0;
-            let mut key_ranks: BTreeMap<String, i64> = BTreeMap::new();
-            let mut code = FIP_RULES.to_owned();
-            for s in &mut live {
-                let r = *key_ranks.get(&s.key).unwrap_or(&0);
-                key_ranks.insert(s.key.clone(), r + 1);
-                s.slot_id = next_slot_id;
-                s.rank = r;
-                code.push_str(&format!("(let sl{0} (SlotRef {0}))\n", s.slot_id));
-                code.push_str(&format!(
-                    "(slot_tag {} {:?} {})\n",
-                    s.slot_id, s.key, s.rank
-                ));
-                next_slot_id += 1;
-            }
-
-            #[derive(Clone)]
             enum PendingKind {
                 BoxNew(usize),
                 CallSlot(ValueId),
             }
-            let mut pending: Vec<(i64, ReuseSlotInfo, PendingKind)> = vec![];
+            let mut pending: Vec<(ReuseSlotInfo, PendingKind)> = vec![];
             let block_len = f.blocks[b].instructions.len();
             for (inst_idx, inst) in f.blocks[b].instructions.iter().enumerate() {
                 match &inst.op {
@@ -474,18 +449,10 @@ pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize,
                         {
                             let (key, size) =
                                 crate::fip::slot_key(world, &src_fn.generics, &inner_ty)?;
-                            let r = *key_ranks.get(&key).unwrap_or(&0);
-                            key_ranks.insert(key.clone(), r + 1);
-                            let sid = next_slot_id;
-                            next_slot_id += 1;
-                            code.push_str(&format!("(let sl{sid} (SlotRef {sid}))\n"));
-                            code.push_str(&format!("(slot_tag {sid} {key:?} {r})\n"));
                             live.push(ReuseSlotInfo {
-                                slot_id: sid,
                                 bind_dest: inst.dest,
                                 slot_index,
                                 key,
-                                rank: r,
                                 size,
                             });
                         }
@@ -499,14 +466,7 @@ pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize,
                                 crate::fip::slot_key(world, &src_fn.generics, inner)?;
                             if let Some(pos) = live.iter().position(|s| s.key == need_key) {
                                 let chosen = live.remove(pos);
-                                let aid = next_alloc_id;
-                                next_alloc_id += 1;
-                                code.push_str(&format!("(let al{aid} (AllocRef {aid}))\n"));
-                                code.push_str(&format!(
-                                    "(alloc_tag {aid} {need_key:?} {})\n",
-                                    chosen.rank
-                                ));
-                                pending.push((aid, chosen, PendingKind::BoxNew(inst_idx)));
+                                pending.push((chosen, PendingKind::BoxNew(inst_idx)));
                             }
                         }
                     }
@@ -530,14 +490,7 @@ pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize,
                                     .insert(inst.dest, crate::fip::CallSlot::CallerSlot);
                             } else if let Some(pos) = live.iter().position(|s| s.key == need_key) {
                                 let chosen = live.remove(pos);
-                                let aid = next_alloc_id;
-                                next_alloc_id += 1;
-                                code.push_str(&format!("(let al{aid} (AllocRef {aid}))\n"));
-                                code.push_str(&format!(
-                                    "(alloc_tag {aid} {need_key:?} {})\n",
-                                    chosen.rank
-                                ));
-                                pending.push((aid, chosen, PendingKind::CallSlot(inst.dest)));
+                                pending.push((chosen, PendingKind::CallSlot(inst.dest)));
                             }
                         }
                     }
@@ -545,44 +498,30 @@ pub fn fip_reuse_pass(world: &World, program: &mut ir::Program) -> Result<usize,
                 }
             }
 
-            if !pending.is_empty() {
-                code.push_str("(run 4)\n");
-                let mut egraph = egglog::EGraph::default();
-                egraph
-                    .parse_and_run_program(None, &code)
-                    .map_err(|e| format!("@fip egglog constructor reuse: {e}"))?;
-                for (aid, chosen, kind) in pending {
-                    let verified = egraph
-                        .update(|fs| -> Result<bool, egglog::Error> {
-                            Ok(fs.eclass_of("AllocRef", aid)?
-                                == fs.eclass_of("SlotRef", chosen.slot_id)?)
-                        })
-                        .map_err(|e| e.to_string())?;
-                    if verified {
-                        matched += 1;
-                        match kind {
-                            PendingKind::BoxNew(inst_idx) => {
-                                if let Op::Fip { op, .. } =
-                                    &mut f.blocks[b].instructions[inst_idx].op
-                                {
-                                    *op = crate::fip::FipOp::BoxReuse {
-                                        bind_dest: chosen.bind_dest,
-                                        slot_index: chosen.slot_index,
-                                        size: chosen.size,
-                                    };
-                                }
-                            }
-                            PendingKind::CallSlot(dest) => {
-                                f.fip_call_slots.insert(
-                                    dest,
-                                    crate::fip::CallSlot::ReuseSlot {
-                                        bind_dest: chosen.bind_dest,
-                                        slot_index: chosen.slot_index,
-                                        size: chosen.size,
-                                    },
-                                );
-                            }
+            // Each pending rewrite consumed a distinct live slot with the
+            // required layout key. The equality graph used to union exactly
+            // those pairs, then read the same matches back.
+            for (chosen, kind) in pending {
+                matched += 1;
+                match kind {
+                    PendingKind::BoxNew(inst_idx) => {
+                        if let Op::Fip { op, .. } = &mut f.blocks[b].instructions[inst_idx].op {
+                            *op = crate::fip::FipOp::BoxReuse {
+                                bind_dest: chosen.bind_dest,
+                                slot_index: chosen.slot_index,
+                                size: chosen.size,
+                            };
                         }
+                    }
+                    PendingKind::CallSlot(dest) => {
+                        f.fip_call_slots.insert(
+                            dest,
+                            crate::fip::CallSlot::ReuseSlot {
+                                bind_dest: chosen.bind_dest,
+                                slot_index: chosen.slot_index,
+                                size: chosen.size,
+                            },
+                        );
                     }
                 }
             }

@@ -33,7 +33,7 @@ GitHub Pages runs the same typesetting command with the same pinned compiler bef
 
 The publication uses PDF 1.7, embedded Libertinus Serif, DejaVu Sans Mono, and New Computer Modern Math fonts, searchable text, a linked contents page, and PDF bookmarks. The bundled-font flag keeps layout independent of installed fonts.
 
-The current manuscript edition is 28 November 2026. Chapter 25 covers Tempest model and history checking and its Nightmare Mode storage model. [VALIDATION.md](VALIDATION.md) records publication checks separately from compiler and model validation.
+The current manuscript edition is 29 November 2026. Chapter 2 records the numeric literal syntax and the proposed surface revision for owner review. [VALIDATION.md](VALIDATION.md) records publication checks separately from compiler and model validation.
 
 ## Verify
 

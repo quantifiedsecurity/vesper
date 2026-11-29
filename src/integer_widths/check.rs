@@ -95,6 +95,24 @@ impl Checker<'_> {
             );
         }
     }
+
+    pub(super) fn check_compound_operands(&mut self, op: &str, ty: &Type, span: Span) {
+        if matches!(op, "&=" | "|=" | "^=") {
+            if !super::integer(ty) {
+                self.error(
+                    "E0200",
+                    "bitwise assignment requires integer operands",
+                    span,
+                );
+            }
+        } else if op != "=" && !super::numeric(ty) {
+            self.error(
+                "E0200",
+                "compound assignment requires numeric operands",
+                span,
+            );
+        }
+    }
     /// Prefix `!` on an integer operand is its bitwise complement, `~`
     /// (manuscript ch. 3, "Integer kinds"): records the span, so the module
     /// is rewritten to `~` and checked again, and returns whether `t` is an

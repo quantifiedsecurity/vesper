@@ -255,7 +255,7 @@ impl Checker<'_> {
         // `inout` argument of a call does.
         for (place, _) in &places {
             if let Some(binding) = env.bindings.get_mut(&place.root) {
-                binding.mutation = std::sync::Arc::new(());
+                binding.mutation = super::mutation_stamp();
                 binding.integer = None;
                 binding.nonzero = false;
             }
@@ -733,7 +733,7 @@ impl Checker<'_> {
             let t = self.place(&p, env, Usage::Borrow(Pass::Inout), base.span.clone());
             self.types.insert((base.span.start, base.span.end), t);
             if let Some(b) = env.bindings.get_mut(&p.root) {
-                b.mutation = std::sync::Arc::new(());
+                b.mutation = super::mutation_stamp();
             }
         } else {
             self.expr(base, env, Usage::Borrow(Pass::In));

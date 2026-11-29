@@ -283,10 +283,27 @@ pub fn emit_and_collect(
     target: Option<&str>,
     optimize: bool,
 ) -> Result<(Vec<u8>, String, Vec<EmittedFunction>), String> {
+    emit_and_collect_with_options(world, entry, target, optimize, Default::default())
+}
+
+fn emit_and_collect_with_options(
+    world: &World,
+    entry: &str,
+    target: Option<&str>,
+    optimize: bool,
+    options: crate::native::CodegenOptions,
+) -> Result<(Vec<u8>, String, Vec<EmittedFunction>), String> {
     let mut functions = Vec::new();
     let mut observer = |f: EmittedFunction| functions.push(f);
-    let (bytes, clif) =
-        crate::native::object_with_observer(world, entry, target, optimize, Some(&mut observer))?;
+    let (bytes, clif) = crate::native::object_with_codegen_options(
+        world,
+        entry,
+        target,
+        optimize,
+        Some(&mut observer),
+        None,
+        options,
+    )?;
     Ok((bytes, clif, functions))
 }
 
@@ -1173,10 +1190,33 @@ pub fn verify_native_with_capabilities(
     requested: &BTreeSet<NativeVerifier>,
     base: &NativeVerifierPolicy,
 ) -> Result<(Vec<u8>, String, NativeVerifierReport), String> {
+    verify_native_with_options(
+        world,
+        entry,
+        target,
+        optimize,
+        requested,
+        base,
+        Default::default(),
+    )
+}
+
+/// Run the requested and implied verifiers with explicit codegen options.
+pub fn verify_native_with_options(
+    world: &World,
+    entry: &str,
+    target: Option<&str>,
+    optimize: bool,
+    requested: &BTreeSet<NativeVerifier>,
+    base: &NativeVerifierPolicy,
+    options: crate::native::CodegenOptions,
+) -> Result<(Vec<u8>, String, NativeVerifierReport), String> {
     let mut verifiers = requested.clone();
     verifiers.extend(capability_verifiers(world));
     if verifiers.is_empty() {
-        let (bytes, clif) = crate::native::object_with_options(world, entry, target, optimize)?;
+        let (bytes, clif) = crate::native::object_with_codegen_options(
+            world, entry, target, optimize, None, None, options,
+        )?;
         let report = NativeVerifierReport {
             verifiers,
             functions: 0,
@@ -1186,7 +1226,8 @@ pub fn verify_native_with_capabilities(
         };
         return Ok((bytes, clif, report));
     }
-    let (bytes, clif, functions) = emit_and_collect(world, entry, target, optimize)?;
+    let (bytes, clif, functions) =
+        emit_and_collect_with_options(world, entry, target, optimize, options)?;
     let derived = derive_policy(
         world,
         &functions,

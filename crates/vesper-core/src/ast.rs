@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ops::Range};
 
+mod spans;
+pub use spans::VisitSpans;
+
 pub type Span = Range<usize>;
 pub type TypeMap = std::collections::BTreeMap<(usize, usize), Type>;
 /// A supplied secondary source label. Its range and causal meaning are

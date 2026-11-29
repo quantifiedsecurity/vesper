@@ -15,15 +15,18 @@ use self::kinds::{
     k_colon_colon, k_dot, k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq,
     k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
-    k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq, kind_name
+    k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
+    kind_name, k_caret_eq
 };
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word
+    w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word,
+    w_while
 };
 use self::util::{
-    inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl
+    inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
+    integer_radix
 };
 use self::tree::{Event, NodeKind};
 use self::diag::{diags_new, diag_push_limit, limit_message};
@@ -527,39 +530,40 @@ fn hex_value(c: u8) -> u64 {
     }
 }
 
-// The value of the Int token `i` (`_` removed), and whether it is at most
-// `u64::MAX` (otherwise `literal` reports E0002 and uses 0).
-fn int_value(in p: P, i: u64) -> (bool, u64) {
-    let s = tstart(in p, i);
-    let e = tend(in p, i);
-    let src = p.src.as_slice();
-    let x = byte(in src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && byte(in src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { add(s, 2) } else { s };
+fn integer_start(in src: Slice[u8], s: u64, e: u64) -> (u64, u64) {
+    let radix = if wrapping_sub(e, s) >= 2 && byte(in src, s) == 48 {
+        integer_radix(byte(in src, inc(s)))
+    } else {
+        10
+    };
+    (if radix == 10 { s } else { add(s, 2) }, radix)
+}
+
+// Decode an Int token up to u64::MAX.
+pub fn integer_word(in src: Slice[u8], s: u64, e: u64) -> (bool, u64) {
+    let (from, radix) = integer_start(in src, s, e);
     let mut v: u64 = 0;
-    let mut digits: u64 = 0;
+    let mut has_digit = false;
     for j in from..e {
         let c = byte(in src, j);
         if c != 95 {
             let d = hex_value(c);
-            if hex {
-                if v > 1152921504606846975 {
-                    return (false, 0);
-                }
-                v = wrapping_add(shl(v, 4), d);
-            } else {
-                if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_mul(v, 10), d);
-            }
-            digits = inc(digits);
+            let product = match checked_mul_u64(v, radix) {
+                Option::Some(n) => n,
+                Option::None => return (false, 0),
+            };
+            v = match checked_add_u64(product, d) {
+                Option::Some(n) => n,
+                Option::None => return (false, 0),
+            };
+            has_digit = true;
         }
     }
-    if digits == 0 {
-        return (false, 0);
-    }
-    (true, v)
+    (has_digit, v)
+}
+
+fn int_value(in p: P, i: u64) -> (bool, u64) {
+    integer_word(in p.src.as_slice(), tstart(in p, i), tend(in p, i))
 }
 
 // Whether the text of Int token `i` parses as a `u32` (`str::parse`).
@@ -658,20 +662,12 @@ const M_U64: u8 = 1;
 const M_I128: u8 = 2;
 const M_U128: u8 = 3;
 
-fn int_class(in p: P, i: u64) -> u8 {
-    let (ok, _) = int_value(in p, i);
-    if ok {
-        return M_U64;
-    }
-    let s = tstart(in p, i);
-    let e = tend(in p, i);
-    let src = p.src.as_slice();
-    let x = byte(in src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && byte(in src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { add(s, 2) } else { s };
-    let base: u128 = if hex { 16 } else { 10 };
+// Decode the wide magnitude after the word-sized fast path fails.
+pub fn integer_wide(in src: Slice[u8], s: u64, e: u64) -> Option[u128] {
+    let (from, radix) = integer_start(in src, s, e);
+    let base = widen_u128(radix);
     let mut v: u128 = 0;
-    let mut digits: u64 = 0;
+    let mut has_digit = false;
     for j in from..e {
         let c = byte(in src, j);
         if c != 95 {
@@ -679,24 +675,37 @@ fn int_class(in p: P, i: u64) -> u8 {
             v = match checked_mul_u128(v, base) {
                 Option::Some(m) => m,
                 Option::None => {
-                    return M_NONE;
+                    return Option::None;
                 }
             };
             v = match checked_add_u128(v, d) {
                 Option::Some(a) => a,
                 Option::None => {
-                    return M_NONE;
+                    return Option::None;
                 }
             };
-            digits = inc(digits);
+            has_digit = true;
         }
     }
-    if digits == 0 {
-        M_NONE
-    } else if v <= widen_u128(1) << 127 {
-        M_I128
+    if has_digit {
+        Option::Some(v)
     } else {
-        M_U128
+        Option::None
+    }
+}
+
+fn int_class(in p: P, i: u64) -> u8 {
+    let (ok, _) = int_value(in p, i);
+    if ok {
+        return M_U64;
+    }
+    match integer_wide(in p.src.as_slice(), tstart(in p, i), tend(in p, i)) {
+        Option::Some(v) => if v <= widen_u128(1) << 127 {
+            M_I128
+        } else {
+            M_U128
+        },
+        Option::None => M_NONE,
     }
 }
 
@@ -1584,7 +1593,7 @@ fn max_array_length() -> u64 {
     65536
 }
 
-// `Parser::array_length`: the decimal or hex literal `N` of `[T; N]` and
+// `Parser::array_length`: the integer literal `N` of `[T; N]` and
 // `[x; N]`, 0 after an error.
 fn array_length(inout p: P) -> u64 {
     if !at(in p, k_int()) {
@@ -2178,6 +2187,7 @@ fn statement_anchor(in p: P) -> bool {
         || k == k_return()
         || k == k_if()
         || (k == k_handle() && handle_starts(in p))
+        || at_word(in p, 0, w_while())
 }
 
 // `Parser::recover_statement`: an ERROR_NODE over the tokens up to the
@@ -2277,6 +2287,8 @@ fn expr_inner(inout p: P) -> Ex {
         if_expr(inout p)
     } else if w == w_loop() && nth(in p, 1) == k_l_brace() {
         loop_expr(inout p)
+    } else if w == w_while() {
+        while_expr(inout p)
     } else if w == w_for() && for_header(in p, cur) {
         for_expr(inout p)
     } else if w == w_break() && !bound(in p, tsym(in p, cur)) {
@@ -2303,6 +2315,14 @@ fn loop_expr(inout p: P) -> Ex {
     bump(inout p);
     let body = block(inout p);
     ex(x_loop(), start, last_end(in p), body.h)
+}
+
+fn while_expr(inout p: P) -> Ex {
+    let start = cur_start(in p);
+    bump(inout p);
+    let (mark, _, condition) = condition_head(inout p);
+    let body = condition_block(inout p, mark);
+    ex(x_loop(), start, last_end(in p), hmax(condition.h, body.h))
 }
 
 fn for_header(in p: P, cur: u64) -> bool {
@@ -2363,6 +2383,24 @@ fn restricted(inout p: P) -> Ex {
     e
 }
 
+fn condition_head(inout p: P) -> (u64, bool, Ex) {
+    let mark = p.binds.len();
+    let has_pat = eat(inout p, k_let());
+    if has_pat {
+        pattern(inout p);
+        expect(inout p, k_eq());
+    }
+    (mark, has_pat, restricted(inout p))
+}
+
+fn condition_block(inout p: P, mark: u64) -> Ex {
+    let outer = p.vals_trail.len();
+    bind_values(inout p, mark);
+    let body = block(inout p);
+    vals_restore(inout p, outer);
+    body
+}
+
 fn if_expr(inout p: P) -> Ex {
     let previous = p.depth;
     if !enter(inout p) {
@@ -2370,8 +2408,8 @@ fn if_expr(inout p: P) -> Ex {
     }
     let start = cur_start(in p);
     expect(inout p, k_if());
-    let condition = restricted(inout p);
-    let then = block(inout p);
+    let (mark, has_pat, condition) = condition_head(inout p);
+    let then = condition_block(inout p, mark);
     let mut h = hmax(condition.h, then.h);
     if eat(inout p, k_else()) {
         let otherwise = if at(in p, k_if()) {
@@ -2381,7 +2419,7 @@ fn if_expr(inout p: P) -> Ex {
         };
         h = hmax(h, otherwise.h);
     }
-    let e = ex(x_if(), start, last_end(in p), h);
+    let e = ex(if has_pat { x_match() } else { x_if() }, start, last_end(in p), h);
     p.depth = previous;
     record(inout p, e)
 }
@@ -2500,16 +2538,17 @@ fn handle_expr(inout p: P) -> Ex {
     h = hmax(h, body.h);
     expect(inout p, k_with());
     expect(inout p, k_l_brace());
-    expect(inout p, k_return());
-    let mark = p.binds.len();
-    pattern(inout p);
-    expect(inout p, k_fat_arrow());
-    let outer = p.vals_trail.len();
-    bind_values(inout p, mark);
-    let ret = expr(inout p);
-    vals_restore(inout p, outer);
-    h = hmax(h, ret.h);
-    eat(inout p, k_comma());
+    if eat(inout p, k_return()) {
+        let mark = p.binds.len();
+        pattern(inout p);
+        expect(inout p, k_fat_arrow());
+        let outer = p.vals_trail.len();
+        bind_values(inout p, mark);
+        let ret = expr(inout p);
+        vals_restore(inout p, outer);
+        h = hmax(h, ret.h);
+        eat(inout p, k_comma());
+    }
     loop {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
             break;
@@ -2574,7 +2613,7 @@ fn binary_operand(inout p: P, min: u64, pipe: bool) -> Ex {
 const PRECEDENCE: [u64; 128] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 10, 10, 11, 11, 11, 4, 4, 5,
-    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 8, 7, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0,
 ];
@@ -3664,7 +3703,7 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
         10
     } else if next == k_pipe() || next == k_pipe_eq() || next == k_or() {
         12
-    } else if next == k_caret() {
+    } else if next == k_caret() || next == k_caret_eq() {
         14
     } else if next == k_amp() || next == k_amp_eq() || next == k_and() {
         16
@@ -3700,8 +3739,6 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
             || k == k_bang()
             || k == k_fat_arrow()
             || k == k_arrow()
-            || k == k_pipe_eq()
-            || k == k_amp_eq()
             || precedence(k) != 0;
         if !symbol || tend(in p, wrapping_sub(end, 1)) != tstart(in p, end) {
             break;
@@ -3902,6 +3939,7 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
     let cur = idx(in p, 0);
     if (at_word(in p, 0, w_for()) && for_header(in p, cur))
         || (at_word(in p, 0, w_loop()) && nth(in p, 1) == k_l_brace())
+        || at_word(in p, 0, w_while())
         || (at_word(in p, 0, w_region())
             && nth(in p, 1) == k_lower()
             && (nth(in p, 2) == k_l_paren() || nth(in p, 2) == k_l_brace()))

@@ -11,6 +11,9 @@
 //!     [--rust-types <path>]
 //! ```
 //!
+//! Bazel supplies `--precompiled-builder` instead of `--builder` when it
+//! has already compiled the component with the same pinned Wasmtime CLI.
+//!
 //! Without `--target` (a configuration with no Vesper target) the Rust
 //! compiler builds the port for the host, as before.
 use std::path::{Path, PathBuf};
@@ -20,10 +23,15 @@ use vesper_port_harness::stage2;
 
 /// The scratch directory beside the object, for the status file.
 const SCRATCH_SUFFIX: &str = "stage2";
+const PRECOMPILED_BUILDER: &str = "--precompiled-builder";
+const STAGE2_BUILD: &str = "--stage2-build";
+const STAGE2_BUILD_PRECOMPILED: &str = "--stage2-build-precompiled";
+const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
 
 #[derive(Default)]
 struct Args {
     builder: Option<PathBuf>,
+    precompiled: bool,
     wasmtime: Option<PathBuf>,
     vesper: Option<PathBuf>,
     library: Option<String>,
@@ -43,7 +51,10 @@ fn parse() -> Result<Args, String> {
             .next()
             .ok_or_else(|| format!("{flag} requires a value"))?;
         match flag.as_str() {
-            "--builder" => a.builder = Some(value.into()),
+            "--builder" | PRECOMPILED_BUILDER => {
+                a.builder = Some(value.into());
+                a.precompiled = flag == PRECOMPILED_BUILDER;
+            }
             "--wasmtime" => a.wasmtime = Some(value.into()),
             "--vesper" => a.vesper = Some(value.into()),
             "--library" => a.library = Some(value),
@@ -70,7 +81,120 @@ fn scratch(object: &Path) -> PathBuf {
     object.with_file_name(name)
 }
 
+fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [wasmtime, component, output] = args else {
+        return Err(format!(
+            "{STAGE2_PRECOMPILE} needs Wasmtime, a component and an output"
+        ));
+    };
+    // An explicit target keeps Wasmtime from enabling CPU features from the
+    // current worker. Bazel can reuse the result on other workers of this
+    // execution platform.
+    let vendor_os = match std::env::consts::OS {
+        "linux" => "unknown-linux-gnu",
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        os => return Err(format!("no pinned Wasmtime target for {os}")),
+    };
+    let target = format!("{}-{vendor_os}", std::env::consts::ARCH);
+    let status = Command::new(wasmtime)
+        .args(["compile", "-C", "cache=n", "--target", &target, "-o"])
+        .arg(output)
+        .arg(component)
+        .status()
+        .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
+    if !status.success() {
+        return Err(format!(
+            "Wasmtime could not precompile {} ({status})",
+            Path::new(component).display()
+        ));
+    }
+    Ok(())
+}
+
+// Bazel's per-file symlinks cannot be followed from a WASI preopen.
+// Materialize precisely the action inputs as regular files in its sandbox.
+fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), String> {
+    use std::path::Component;
+
+    let [wasmtime, compiler, package, output, sources] = args else {
+        return Err(
+            "Stage 2 build needs Wasmtime, a compiler, a package, an output and a source list"
+                .into(),
+        );
+    };
+    let output = Path::new(output);
+    let parent = output.parent().ok_or("Stage 2 output needs a directory")?;
+    let file = output
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or("Stage 2 output must have a UTF-8 file name")?;
+    let stage = scratch(output);
+    std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let result = (|| {
+        let names = std::fs::read_to_string(sources)
+            .map_err(|e| format!("{}: {e}", Path::new(sources).display()))?;
+        for line in names.lines() {
+            let (source, relative) = line
+                .split_once('\t')
+                .ok_or("invalid Stage 2 source entry")?;
+            let relative = Path::new(relative);
+            if !relative.starts_with("packages")
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Err(format!(
+                    "invalid Stage 2 source path {}",
+                    relative.display()
+                ));
+            }
+            let destination = stage.join(relative);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::copy(source, &destination)
+                .map_err(|e| format!("{source} -> {}: {e}", destination.display()))?;
+        }
+        let mut command = Command::new(wasmtime);
+        // Bazel's sandbox cannot write to Wasmtime's per-user cache.
+        command.args(["run", "-C", "cache=n"]);
+        if precompiled {
+            command.arg("--allow-precompiled");
+        }
+        let status = command
+            .arg("--dir")
+            .arg(format!("{}::.", stage.display()))
+            .arg("--dir")
+            .arg(format!("{}::/out", parent.display()))
+            .args(["--argv0", "stage2"])
+            .arg(compiler)
+            .arg(package)
+            .arg(format!("/out/{file}"))
+            .arg("main")
+            .status()
+            .map_err(|e| format!("{}: {e}", Path::new(wasmtime).display()))?;
+        if !status.success() || !output.is_file() {
+            return Err(format!(
+                "Stage 2 did not produce {} ({status})",
+                output.display()
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(stage);
+    result
+}
+
 fn main_inner() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(STAGE2_BUILD) => return stage2_build(&args.collect::<Vec<_>>(), false),
+        Some(STAGE2_BUILD_PRECOMPILED) => return stage2_build(&args.collect::<Vec<_>>(), true),
+        Some(STAGE2_PRECOMPILE) => return stage2_precompile(&args.collect::<Vec<_>>()),
+        _ => (),
+    }
     let a = parse()?;
     let vesper = need(a.vesper, "--vesper")?;
     let library = need(a.library, "--library")?;
@@ -91,7 +215,12 @@ fn main_inner() -> Result<(), String> {
             rust_types: a.rust_types.as_deref(),
             scratch: &scratch(&object),
         };
-        match stage2::build(&request) {
+        let outcome = if a.precompiled {
+            stage2::build_precompiled(&request)
+        } else {
+            stage2::build(&request)
+        };
+        match outcome {
             Ok(o) if o.built() => return Ok(()),
             outcome => {
                 if std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {

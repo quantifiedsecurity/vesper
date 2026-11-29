@@ -36,7 +36,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::isa::TargetIsa;
 
 use crate::check::World;
@@ -616,12 +615,12 @@ fn build_image_with_rust_patch(
     // `cranelift-object` 0.125 panics (`unimplemented!`) on relocations it
     // cannot express for an ISA; that is a typed rejection here.
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::native::object_for_isa(
+        crate::native::object_for_isa_with_machine_code(
             world,
             entry,
             isa.clone(),
             options.optimize,
-            Some(&mut observe),
+            &mut observe,
         )
     }))
     .map_err(|_| {
@@ -629,7 +628,7 @@ fn build_image_with_rust_patch(
             "the object writer cannot express a relocation for this target".into(),
         )
     })?;
-    let (user_object, clif) = compiled.map_err(FreestandingError::Codegen)?;
+    let (user_object, clif, machine_code) = compiled.map_err(FreestandingError::Codegen)?;
     if target == FreestandingTarget::Riscv64Imac {
         checks::reject_floating_point(&emitted)?;
     }
@@ -639,19 +638,17 @@ fn build_image_with_rust_patch(
         .ok_or_else(|| FreestandingError::Codegen(format!("entry '{entry}' was not emitted")))?;
     let entry_func_id = entry_fn.func_id;
 
-    // Compile every function once more on its own: the trap records and the
-    // code bytes, which must equal the object's bytes.
     let mut traps = Vec::new();
     let mut code_sizes = BTreeMap::new();
     for f in &emitted {
-        let mut ctx = cranelift_codegen::Context::for_function(f.function.clone());
-        let compiled = ctx
-            .compile(&*isa, &mut ControlPlane::default())
-            .map_err(|e| FreestandingError::Codegen(format!("{}: {:?}", f.symbol, e.inner)))?;
-        let code = compiled.code_buffer().to_vec();
-        (ops.compare_code)(&user_object, &f.symbol, &code)?;
+        let (code, sites) = machine_code
+            .get(&cranelift_module::FuncId::from_u32(f.func_id))
+            .ok_or_else(|| {
+                FreestandingError::Codegen(format!("missing code for '{}'", f.symbol))
+            })?;
+        (ops.compare_code)(&user_object, &f.symbol, code)?;
         code_sizes.insert(f.symbol.clone(), code.len());
-        for t in compiled.buffer.traps() {
+        for t in sites {
             traps.push((f.symbol.clone(), u64::from(t.offset), t.code));
         }
     }

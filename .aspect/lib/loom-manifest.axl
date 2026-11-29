@@ -1,0 +1,207 @@
+"""Read the TOML fields that describe a Loom package's build graph."""
+
+# Tokens retain whether they were quoted, so a quoted delimiter or dotted
+# package name is never mistaken for TOML punctuation.
+_PUNCTUATION = "[]{}=,."
+_STRING = "string"
+_WORD = "word"
+_HEX = "0123456789abcdef"
+
+
+def _decode_string(raw, quote, path):
+    multiline = len(quote) == 3
+    if multiline:
+        raw = raw.replace("\r\n", "\n").removeprefix("\n")
+    if quote.startswith("'"):
+        return raw
+
+    # Basic TOML strings share JSON escapes. Normalize TOML's multiline
+    # syntax and eight-digit Unicode escapes before decoding.
+    encoded = ['"']
+    skip_until = 0
+    for i in range(len(raw)):
+        if i < skip_until:
+            continue
+        char = raw[i:i + 1]
+        if char == "\\":
+            after = raw[i + 1:].lstrip(" \t")
+            if multiline and after.startswith("\n"):
+                skip_until = len(raw) - len(after.lstrip(" \t\n"))
+            elif raw[i + 1:i + 2] == "U":
+                digits = raw[i + 2:i + 10].lower()
+                if len(digits) != 8 or any([digit not in _HEX for digit in digits.elems()]):
+                    fail(path + ": invalid TOML Unicode escape")
+                codepoint = int(digits, 16)
+                if codepoint <= 0xffff:
+                    encoded.append("\\u" + digits[4:])
+                elif codepoint <= 0x10ffff:
+                    scalar = codepoint - 0x10000
+                    encoded.append("\\u%x\\u%x" % (0xd800 + scalar // 1024, 0xdc00 + scalar % 1024))
+                else:
+                    fail(path + ": invalid TOML Unicode scalar")
+                skip_until = i + 10
+            else:
+                encoded.append(raw[i:i + 2])
+                skip_until = i + 2
+        elif char == '"':
+            encoded.append('\\"')
+        elif char == "\n" and multiline:
+            encoded.append("\\n")
+        elif char == "\t":
+            encoded.append("\\t")
+        else:
+            encoded.append(char)
+    decoded = json.try_decode("".join(encoded) + '"')
+    if decoded == None:
+        fail(path + ": invalid TOML basic string")
+    return decoded
+
+
+def _tokens(text, path):
+    tokens = []
+    word = ""
+    quote = ""
+    string_start = 0
+    escaped = False
+    comment = False
+    chars = text.elems()
+    skip_until = 0
+    for i, char in enumerate(chars):
+        if i < skip_until:
+            continue
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote.startswith('"'):
+                escaped = True
+            elif text[i:i + len(quote)] == quote:
+                raw = text[string_start:i]
+                skip_until = i + len(quote)
+                if len(quote) == 3:
+                    ending = text[skip_until:skip_until + 2]
+                    if ending.startswith(char):
+                        suffix = ending if ending.endswith(char) else char
+                        skip_until += len(suffix)
+                        raw += suffix
+                tokens.append((_STRING, _decode_string(raw, quote, path)))
+                quote = ""
+            continue
+        if comment:
+            if char != "\n":
+                continue
+            comment = False
+        if char not in _PUNCTUATION + " \t\r\n#\"'":
+            word += char
+            continue
+        if word:
+            tokens.append((_WORD, word))
+            word = ""
+        if char == "#":
+            comment = True
+        elif char in "\"'":
+            quote = char * 3 if text[i:i + 3] == char * 3 else char
+            string_start = i + len(quote)
+            skip_until = string_start
+        elif char in _PUNCTUATION or char == "\n":
+            tokens.append((char, char))
+    if quote:
+        fail(path + ": unterminated TOML string")
+    if word:
+        tokens.append((_WORD, word))
+    return tokens + [("\n", "\n")]
+
+
+def _key(tokens, path):
+    if not tokens or len(tokens) % 2 == 0:
+        fail(path + ": expected a TOML key")
+    for i, (kind, _) in enumerate(tokens):
+        if (i % 2 == 0 and kind not in [_STRING, _WORD]) or (i % 2 == 1 and kind != "."):
+            fail(path + ": expected a TOML key")
+    return [value for _, value in tokens[::2]]
+
+
+def _split(tokens, delimiter, path):
+    groups, stack = [], []
+    start = 0
+    for i, (kind, _) in enumerate(tokens):
+        if kind == delimiter and not stack:
+            if i != start:
+                groups.append(tokens[start:i])
+            start = i + 1
+        elif kind in ["[", "{"]:
+            stack.append("]" if kind == "[" else "}")
+        elif kind in ["]", "}"]:
+            if not stack or stack.pop() != kind:
+                fail(path + ": unbalanced TOML delimiters")
+    if stack:
+        fail(path + ": unbalanced TOML delimiters")
+    if start < len(tokens):
+        groups.append(tokens[start:])
+    return groups
+
+
+def _assignment(tokens, path):
+    parts = _split(tokens, "=", path)
+    if len(parts) != 2:
+        fail(path + ": expected a TOML assignment")
+    return _key(parts[0], path), parts[1]
+
+
+def _string(value, field, path):
+    if len(value) != 1 or value[0][0] != _STRING:
+        fail(path + ": expected a string for " + field)
+    return value[0][1]
+
+
+def _strings(value, field, path):
+    if value[0][0] != "[" or value[-1][0] != "]":
+        fail(path + ": expected an array for " + field)
+    return [_string(item, field, path) for item in _split(value[1:-1], ",", path)]
+
+
+def _inline_entries(value, field, path):
+    if value[0][0] != "{" or value[-1][0] != "}":
+        fail(path + ": expected a TOML table for " + field)
+    return [_assignment(item, path) for item in _split(value[1:-1], ",", path)]
+
+
+def _entries(text, path):
+    entries = []
+    table = []
+    for statement in _split(_tokens(text, path), "\n", path):
+        if statement[0][0] == "[":
+            header = statement[1:-1]
+            if header[0][0] == "[":
+                header = header[1:-1]
+            table = _key(header, path)
+            continue
+        key, value = _assignment([token for token in statement if token[0] != "\n"], path)
+        key = table + key
+        if key in [["package"], ["dependencies"]]:
+            entries.extend([(key + field, item) for field, item in _inline_entries(value, key[0], path)])
+        else:
+            entries.append((key, value))
+    return entries
+
+
+def read_loom_manifest(text, path):
+    package, deps = {}, {}
+    for key, value in _entries(text, path):
+        if key[0] == "package" and len(key) == 2:
+            if key[1] == "name":
+                package["name"] = _string(value, "package.name", path)
+            elif key[1] in ["vsys", "objects"]:
+                package[key[1]] = _strings(value, "package." + key[1], path)
+        elif key[0] == "dependencies" and len(key) >= 2:
+            dep = key[1]
+            if dep not in deps:
+                deps[dep] = None
+            if key[2:] == ["path"]:
+                deps[dep] = _string(value, dep + ".path", path)
+            elif len(key) == 2:
+                for field, field_value in _inline_entries(value, dep, path):
+                    if field == ["path"]:
+                        deps[dep] = _string(field_value, dep + ".path", path)
+    if not package.get("name"):
+        fail(path + ": missing package.name")
+    return struct(name = package["name"], deps = deps, vsys = package.get("vsys", []), objects = package.get("objects", []))
