@@ -233,6 +233,24 @@ fn result_try_prefers_a_compatible_fail_capability() {
 }
 
 #[test]
+fn effect_row_aliases_preserve_lexical_dispatch() {
+    differential(
+        "effect-row-aliases",
+        "effect alias Read = [Failure, Empty];
+         effect alias Empty = [];
+         fn read() -> u64 eff [Read] {
+             let x: Option[u64] = Option::None;
+             x !? 42u64
+         }
+         effect alias Failure = [Fail[u64]];
+         fn main() -> u64 {
+             handle Fail[u64] in { read() } with { raise(e, k) => e }
+         }",
+        42,
+    );
+}
+
+#[test]
 fn require_some_prefers_a_lexical_failure_handler() {
     differential(
         "option-required-failure",

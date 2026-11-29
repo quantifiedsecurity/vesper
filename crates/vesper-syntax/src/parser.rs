@@ -26,6 +26,7 @@ pub const TYPE: SyntaxKind = SyntaxKind(204);
 pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
+mod effect_aliases;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -464,6 +465,7 @@ fn parse_module_profile(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        effect_aliases: vec![],
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -508,6 +510,13 @@ fn parse_module_profile(
     }
     if !surface {
         lower_const_uses(&mut module);
+        if !p.halted
+            && !p.effect_aliases.is_empty()
+            && let Err(diagnostic) =
+                effect_aliases::expand(&mut module, std::mem::take(&mut p.effect_aliases), p.limits)
+        {
+            p.diagnostic(diagnostic);
+        }
     }
     let green = p.builder.finish();
     if let Some(macros) = macros
@@ -549,6 +558,7 @@ struct Parser<'a> {
     uses: Vec<UseDecl>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
+    effect_aliases: Vec<effect_aliases::Alias>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -1368,6 +1378,23 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
+        }
+        if self.at(K::Effect) && self.at_word(1, "alias") {
+            if public {
+                self.error("effect-row aliases are local to their module");
+            }
+            self.bump_token();
+            self.bump_token();
+            let name = self.upper();
+            self.expect(K::Eq);
+            let row = self.effect_row();
+            self.expect(K::Semi);
+            self.effect_aliases.push(effect_aliases::Alias {
+                name,
+                row,
+                span: start..self.end(),
+            });
+            return None;
         }
         if self.at_word(0, "trait") {
             return Some((Item::Trait(self.trait_decl(start, public)), public));
@@ -2506,6 +2533,9 @@ impl<'a> Parser<'a> {
         if !self.eat(K::Eff) {
             return Effects::default();
         }
+        self.effect_row()
+    }
+    fn effect_row(&mut self) -> Effects {
         self.expect(K::LBracket);
         let mut out = Effects::default();
         while !self.at(K::RBracket) && !self.at(K::Eof) {

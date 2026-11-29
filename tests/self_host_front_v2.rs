@@ -587,6 +587,8 @@ fn parser_test_corpus_matches_the_rust_parser() {
 #[test]
 fn edge_cases_and_limits_match_the_rust_parser() {
     let mut cases: Vec<String> = [
+        "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+        "pub effect alias Private = [];",
         // Qualified paths, `pub use`, `super` and open intervals (#1106).
         "use super::super::m::{a, B as C, state as linear};",
         "pub use self::m::f; pub use @a/b-c::m::T; pub use super::x; pub use x::y; pub use;",
@@ -1419,6 +1421,8 @@ fn editor_mode_matches_parse_recovery_on_edge_cases() {
     let mut cases: Vec<String> = [
         "",
         "   // only trivia\n",
+        "effect alias Local = [Fail[u64]]; fn f() eff [Local] {}",
+        "effect alias Broken = [Fail[u64]; fn f() {}",
         "fn f() { x. }",
         "fn f() { a.b.c. }",
         "fn f() { (a).b. ; self.x. ; state.y. }",
