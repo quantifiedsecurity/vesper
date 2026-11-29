@@ -1,0 +1,108 @@
+//! The language tour's Wasm module (`@vesper/tour`, website/), built by
+//! Stage 2 as a bare core module that a browser loads with no imports.
+mod support;
+
+use support::*;
+use wasmtime::{Engine, Instance, Module, Store, TypedFunc};
+
+/// The entry export of a Stage 2 core module (packages/vesper-wit-component).
+const ENTRY_EXPORT: &str = "vesper:program/entry@0.1.0#main";
+const TOUR_PACKAGE: &str = "packages/vesper-tour";
+/// `cabi_realloc`'s alignment for a byte buffer.
+const BYTE_ALIGN: i32 = 1;
+/// The entry returns the address of a (pointer, length) pair of 32-bit words.
+const WORD_BYTES: usize = 4;
+
+/// Requests and the responses the Rust tour (src/browser_tour.rs) gives.
+const CASES: &[(&str, &str)] = &[
+    (
+        r#"{"source":"fn main()->i64{42}","mode":"format"}"#,
+        r#"{"ok":true,"output":"fn main() -> i64 {\n    42\n}\n"}"#,
+    ),
+    (
+        r#"{"source":"fn main(","mode":"format","test_case":null}"#,
+        r#"{"ok":false,"output":"Syntax { offset: 8 }"}"#,
+    ),
+    (
+        r#"{"source":"","mode":"nope"}"#,
+        r#"{"ok":false,"output":"Invalid Vesper tour request."}"#,
+    ),
+    (
+        r#"not json"#,
+        r#"{"ok":false,"output":"Invalid Vesper tour request."}"#,
+    ),
+];
+
+/// The tour module, instantiated: `call` runs one request.
+struct Tour {
+    store: Store<()>,
+    instance: Instance,
+}
+
+impl Tour {
+    fn new(bytes: &[u8]) -> Tour {
+        let engine = Engine::default();
+        let module = Module::new(&engine, bytes).expect("compile the tour module");
+        let imports: Vec<String> = module
+            .imports()
+            .map(|i| format!("{}::{}", i.module(), i.name()))
+            .collect();
+        assert!(imports.is_empty(), "the tour module imports {imports:?}");
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[]).expect("instantiate");
+        Tour { store, instance }
+    }
+
+    fn call(&mut self, request: &str) -> String {
+        let realloc: TypedFunc<(i32, i32, i32, i32), i32> = self
+            .instance
+            .get_typed_func(&mut self.store, "cabi_realloc")
+            .expect("cabi_realloc");
+        let entry: TypedFunc<(i32, i32), i32> = self
+            .instance
+            .get_typed_func(&mut self.store, ENTRY_EXPORT)
+            .expect("entry");
+        let memory = self
+            .instance
+            .get_memory(&mut self.store, "memory")
+            .expect("memory");
+        let len = i32::try_from(request.len()).expect("request length");
+        let at = realloc
+            .call(&mut self.store, (0, 0, BYTE_ALIGN, len))
+            .expect("realloc");
+        memory
+            .write(&mut self.store, at as usize, request.as_bytes())
+            .expect("write request");
+        let ret = entry.call(&mut self.store, (at, len)).expect("tour entry") as usize;
+        let mut words = [0u8; 2 * WORD_BYTES];
+        memory
+            .read(&self.store, ret, &mut words)
+            .expect("result area");
+        let ptr = u32::from_le_bytes(words[..WORD_BYTES].try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(words[WORD_BYTES..].try_into().unwrap()) as usize;
+        let mut out = vec![0u8; n];
+        memory
+            .read(&self.store, ptr, &mut out)
+            .expect("result text");
+        String::from_utf8(out).expect("UTF-8 response")
+    }
+}
+
+#[test]
+fn tour_core_module_answers_requests() {
+    with_large_stack(|| {
+        let dir = fresh("tour");
+        let a = stage_a(&dir);
+        let out = dir.join("vesper-tour.wasm");
+        let bytes = a
+            .build_core(&dir, &[TOUR_PACKAGE, "/out/vesper-tour.wasm"], &out)
+            .unwrap_or_else(|e| panic!("{e}"));
+        if let Some(copy) = std::env::var_os("VESPER_TOUR_WASM_OUT") {
+            std::fs::write(&copy, &bytes).expect("copy the tour module");
+        }
+        let mut tour = Tour::new(&bytes);
+        for (request, want) in CASES {
+            assert_eq!(tour.call(request), *want, "request {request}");
+        }
+    });
+}

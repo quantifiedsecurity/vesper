@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub const ENTRY_INTERFACE: &str = "vesper:program/entry@0.1.0";
 /// The preamble of a WebAssembly component (layer 1, version 0x0d).
 pub const COMPONENT_HEADER: &[u8] = b"\0asm\x0d\x00\x01\x00";
+/// The preamble of a core WebAssembly module (version 1).
+pub const CORE_MODULE_HEADER: &[u8] = b"\0asm\x01\x00\x00\x00";
 /// The committed seed, relative to the repository.
 pub const SEED: &str = "bootstrap/stage2-seed/stage2.wasm";
 /// How a Git LFS pointer file starts (the seed is stored in LFS).
@@ -496,6 +498,15 @@ pub struct Compiler {
     pub syms: Option<PathBuf>,
 }
 
+/// What a Stage 2 build writes.
+#[derive(Clone, Copy, Debug)]
+enum Output {
+    /// A WASI 0.2 component (the default).
+    Component,
+    /// The bare core module (`VESPER_STAGE2_CORE`).
+    Core,
+}
+
 impl Compiler {
     pub fn new(label: &str, bytes: Vec<u8>, syms: Option<PathBuf>) -> Compiler {
         let prepared =
@@ -513,6 +524,27 @@ impl Compiler {
     /// `/out`; `out` is the host path of the output. Returns the component
     /// it wrote.
     pub fn build(&self, dir: &Path, args: &[&'static str], out: &Path) -> Result<Vec<u8>, String> {
+        self.build_as(dir, args, out, Output::Component)
+    }
+
+    /// Like `build`, but writes the bare core module (`VESPER_STAGE2_CORE`),
+    /// for hosts without the component model such as a browser.
+    pub fn build_core(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+    ) -> Result<Vec<u8>, String> {
+        self.build_as(dir, args, out, Output::Core)
+    }
+
+    fn build_as(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+        output: Output,
+    ) -> Result<Vec<u8>, String> {
         remove_stage2_sidecars(out);
         let mut argv = vec!["stage2"];
         argv.extend_from_slice(args);
@@ -521,7 +553,10 @@ impl Compiler {
             .prepared
             .run(&Ctx {
                 args: argv,
-                env: vec![("VESPER_STAGE2_SYMS", "1")],
+                env: match output {
+                    Output::Component => vec![("VESPER_STAGE2_SYMS", "1")],
+                    Output::Core => vec![("VESPER_STAGE2_SYMS", "1"), ("VESPER_STAGE2_CORE", "1")],
+                },
                 dirs: vec![
                     (repo(), ".".into()),
                     (repo(), "/repo".into()),
@@ -536,9 +571,13 @@ impl Compiler {
             return Err(format_stage2_error(&self.label, code, Some(out)));
         }
         let bytes = std::fs::read(out).unwrap_or_default();
-        if !bytes.starts_with(COMPONENT_HEADER) {
+        let header = match output {
+            Output::Component => COMPONENT_HEADER,
+            Output::Core => CORE_MODULE_HEADER,
+        };
+        if !bytes.starts_with(header) {
             return Err(format!(
-                "{} wrote no component ({} bytes)",
+                "{} wrote no {output:?} ({} bytes)",
                 self.label,
                 bytes.len()
             ));

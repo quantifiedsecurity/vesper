@@ -131,7 +131,8 @@ function fallbackListings(body, program) {
   }`;
 }
 
-export async function buildTour(root, out, wasm) {
+// The lessons of tour.md: subject, title, page file and Markdown body.
+export async function readLessons(root) {
   const source = (await readFile(resolve(root, 'tour.md'), 'utf8')).replaceAll('\r\n', '\n');
   const lessons = [];
   for (const group of source.split(/^# /m).slice(1)) {
@@ -142,6 +143,11 @@ export async function buildTour(root, out, wasm) {
       lessons.push({ subject: subject.trim(), title, file, body: lines.join('\n').trim() });
     }
   }
+  return lessons;
+}
+
+export async function buildTour(root, out, wasm) {
+  const lessons = await readLessons(root);
   if (new Set(lessons.map(step => step.file)).size !== lessons.length) throw new Error('Duplicate tour URL');
   if (lessons.some(step => Object.hasOwn(movedLessons, step.file))) throw new Error('Active lesson marked as moved');
   const dir = resolve(out, 'tour');
