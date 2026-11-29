@@ -45,14 +45,16 @@ fn vesper_ebpf(
 
 /// The `ebpf` swap's input for `vesper build --target bpf`, which the Vesper
 /// driver compiles, verifies and writes itself (#1895): the source parsed
-/// and checked as `ebpf_backend::compile_source` does. `None` when the swap
-/// is off, the source has errors or the world does not encode (the Rust
-/// step builds it and reports them). `VESPER_HYBRID_DRIVER_EBPF=0` keeps
-/// the build on the Rust step.
-pub(crate) fn ebpf_build_input(input: &str, source: &str, entry: &str) -> Option<Vec<u8>> {
-    vesper::codegen_swap::installed().ebpf?;
-    if env_off("VESPER_HYBRID_DRIVER_EBPF") {
-        return None;
+/// and checked as `ebpf_backend::compile_source` does. Returns diagnostics
+/// for the Vesper driver to render, or `Ok(None)` if the swap is off or
+/// the world cannot be encoded.
+pub(crate) fn ebpf_build_input(
+    input: &str,
+    source: &str,
+    entry: &str,
+) -> Result<Option<Vec<u8>>, Vec<vesper::ast::Diagnostic>> {
+    if vesper::codegen_swap::installed().ebpf.is_none() || env_off("VESPER_HYBRID_DRIVER_EBPF") {
+        return Ok(None);
     }
     let options = vesper::ebpf_backend::Options {
         entry: entry.to_owned(),
@@ -61,15 +63,16 @@ pub(crate) fn ebpf_build_input(input: &str, source: &str, entry: &str) -> Option
             .map_or_else(|| input.to_owned(), |f| f.to_string_lossy().into_owned()),
         policy: Default::default(),
     };
-    let (source, parsed) = vesper::forge_frontend::parse_compiler_source(source, false).ok()?;
+    let (source, parsed) =
+        vesper::forge_frontend::parse_compiler_source(source, false).map_err(|d| vec![d])?;
     if !parsed.diagnostics.is_empty() {
-        return None;
+        return Err(parsed.diagnostics);
     }
     let checked = vesper::check::check(&parsed.module);
     if !checked.diagnostics.is_empty() {
-        return None;
+        return Err(checked.diagnostics);
     }
-    ebpf_words::input(&checked.world, Some(&source), &options)
+    Ok(ebpf_words::input(&checked.world, Some(&source), &options))
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).

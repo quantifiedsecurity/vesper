@@ -22,7 +22,7 @@ const DIAG_CHUNK_RAW: u8 = 1;
 const DIAG_CHUNK_MANIFEST: u8 = 2;
 const DIAG_CHUNK_UNLOCATED: u8 = 3;
 
-fn push_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn push_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
 }

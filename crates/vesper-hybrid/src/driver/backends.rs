@@ -6,7 +6,11 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
+use super::front::push_len_bytes;
 use super::*;
+
+/// `EbpfInput` left the count and length-prefixed diagnostic fields in text.
+const EBPF_SOURCE_DIAGNOSTICS: i64 = 2;
 
 impl Session {
     pub(super) fn backends_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
@@ -113,13 +117,22 @@ impl Session {
                 // object itself from the `ebpf` swap's input; 0 leaves the
                 // build to `EbpfBuild`.
                 match crate::vesper_hybrid::ebpf_build_input(o.input(), &self.original, o.entry()) {
-                    Some(input) => {
+                    Ok(Some(input)) => {
                         self.text = input;
                         self.ebpf_input = true;
                         crate::vesper_hybrid::DRIVER_EBPF_INPUTS.fetch_add(1, Relaxed);
                         Ok(1)
                     }
-                    None => Ok(0),
+                    Ok(None) => Ok(0),
+                    Err(diagnostics) => {
+                        let mut text = (diagnostics.len() as u64).to_le_bytes().to_vec();
+                        for d in diagnostics {
+                            push_len_bytes(&mut text, d.code.as_bytes());
+                            push_len_bytes(&mut text, d.message.as_bytes());
+                        }
+                        self.text = text;
+                        Ok(EBPF_SOURCE_DIAGNOSTICS)
+                    }
                 }
             }
             _ => Err(format!(

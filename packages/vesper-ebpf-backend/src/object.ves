@@ -17,7 +17,7 @@ use @vesper/check-data::util::{push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/ebpf::insn::{RawInsn};
 use @vesper/ebpf::program::{MapKind, ProgramType, map_validate};
-use @vesper/ebpf::verifier::{Outcome, new_pools, verify_program};
+use @vesper/ebpf::verifier::{new_pools, verify_program};
 use self::asm::{MapRow, LineRow, slot_at};
 use self::backend::{G};
 use self::extra::{Extra};
@@ -75,6 +75,8 @@ const D_MAP: u64 = 2;
 const D_VERIFY: u64 = 3;
 const D_LINE: u64 = 4;
 const D_NAME: u64 = 5;
+const VERIFY_REJECTED: u64 = 1;
+const VERIFY_NO_INSN: u64 = 18446744073709551615;
 
 // ------------------------------------------------------------------ bytes
 
@@ -323,8 +325,9 @@ fn seq64(in seq: ChunkSeq[u64], i: u64) -> u64 {
 // ----------------------------------------------------------------- verify
 
 // `vesper_ebpf::verify` (src/port.rs): the map checks, then the verifier.
-// The outcome words on acceptance, or None on any rejection.
-fn verify(in prog: Prog) -> Option[ChunkSeq[u64]] {
+// The outcome words on acceptance, or None on rejection. A model
+// rejection carries its Display text in the build's error output.
+fn verify(in prog: Prog, inout diagnostic: ChunkSeq[u8]) -> Option[ChunkSeq[u64]] {
     let mut maps: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..prog.map_name_start.len() {
@@ -373,7 +376,21 @@ fn verify(in prog: Prog) -> Option[ChunkSeq[u64]] {
         true,
         inout pools
     );
-    if seq64(in outcome.words, 0) != 0 {
+    let status = seq64(in outcome.words, 0);
+    if status == VERIFY_REJECTED {
+        diagnostic.extend(in "eBPF verifier model rejected the program: ".as_bytes());
+        let insn = seq64(in outcome.words, 1);
+        if insn != VERIFY_NO_INSN {
+            diagnostic.extend(in "insn ".as_bytes());
+            push_decimal(inout diagnostic, insn);
+            diagnostic.extend(in ": ".as_bytes());
+        }
+        diagnostic.extend(in "[".as_bytes());
+        diagnostic.extend(in outcome.rule.as_slice());
+        diagnostic.extend(in "] ".as_bytes());
+        diagnostic.extend(in outcome.msg.as_slice());
+    }
+    if status != 0 {
         return Option::None;
     }
     Option::Some(outcome.words)
@@ -1436,7 +1453,7 @@ pub fn build_object(
     if prog.bind_effect_start.len() > prog.map_name_start.len() {
         return D_MAP;
     }
-    let words = match verify(in prog) {
+    let words = match verify(in prog, inout tail) {
         Option::Some(outcome) => outcome,
         Option::None => return D_VERIFY,
     };

@@ -165,7 +165,16 @@ pub fn input(w: &World, source: Option<&str>, options: &Options) -> Option<Vec<u
         return None;
     }
     let ir = vesper::ir::lower_world(w);
-    let (mut bytes, _) = ir_words::program_input(w, &ir)?;
+    if !ir_words::encodable_untyped(w, &ir) {
+        return None;
+    }
+    // The backend reads the lowered IR types. The original expression
+    // types can contain wide literals that are irrelevant to the entry.
+    let mut tables = ir_words::Tables::of(&ir);
+    tables.label_names();
+    let program = tables.section();
+    let world = tables.enc.world_untyped(w);
+    let mut bytes = tables.enc.finish(&world, &program);
     bytes.extend(ebpf_section(w, source, options));
     Some(bytes)
 }
