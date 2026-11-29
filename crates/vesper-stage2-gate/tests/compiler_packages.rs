@@ -414,3 +414,50 @@ fn stage2_fixed_point_lists_every_package() {
         "every directory under packages/ must be in COMPILER_PACKAGES, STAGE2_CRANELIFT_PACKAGES, STAGE2_HOST_PACKAGES, STAGE2_PACKAGE_GAPS or STAGE2_PACKAGES_COVERED_ELSEWHERE (crates/vesper-stage2-gate/tests/support/packages.rs)"
     );
 }
+
+/// @vesper/cli's replacement for @vesper/driver-engines' engines module
+/// (#2919), which its Stage 2 build reads instead of that module (#2990).
+const CLI_ENGINES_OVERRIDE: &str =
+    "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
+/// The module it replaces.
+const DRIVER_ENGINES_MODULE: &str = "packages/vesper-driver-engines/src/engines.ves";
+/// Where a public function's signature starts.
+const PUB_FN: &str = "pub fn ";
+
+/// The public function signatures of a Vesper module, each from `pub fn`
+/// to its body's `{`, with whitespace removed and the `_` that marks an
+/// unused parameter dropped, so a refusing body and a working one compare
+/// equal.
+fn pub_signatures(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .match_indices(PUB_FN)
+        .filter_map(|(at, _)| {
+            let sig = &text[at..at + text[at..].find('{')?];
+            let flat: String = sig.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(flat.replace("(_", "(").replace(" _", " ").replace(' ', ""))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The override declares every public function of the module it replaces,
+/// with the same parameters, result and row, so @vesper/driver-engines'
+/// lib.ves (`pub use self::engines::{..}`) and its callers build against
+/// either one.
+#[test]
+fn cli_engines_override_matches_the_engines_module() {
+    let read = |rel: &str| {
+        std::fs::read_to_string(repo().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    };
+    let ours = pub_signatures(&read(CLI_ENGINES_OVERRIDE));
+    let theirs = pub_signatures(&read(DRIVER_ENGINES_MODULE));
+    assert!(
+        !theirs.is_empty(),
+        "{DRIVER_ENGINES_MODULE} has no public functions"
+    );
+    assert_eq!(
+        ours, theirs,
+        "{CLI_ENGINES_OVERRIDE} must declare {DRIVER_ENGINES_MODULE}'s public functions"
+    );
+}
