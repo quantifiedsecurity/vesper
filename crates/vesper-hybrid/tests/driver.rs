@@ -880,7 +880,7 @@ fn wasm_build_matches_the_rust_pass() {
     for dir in ["bootstrap/corpus", "examples", "tests/fixtures"] {
         ves_files(&root.join(dir), &mut files);
     }
-    let files: Vec<PathBuf> = files
+    let mut files: Vec<PathBuf> = files
         .into_iter()
         .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("fn main")))
         .step_by(stride)
@@ -888,13 +888,22 @@ fn wasm_build_matches_the_rust_pass() {
     let scratch = std::env::temp_dir().join(format!("vesper-hybrid-wasm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
+    for (name, source) in [
+        ("missing-entry.ves", "fn other() -> i64 { 42 }"),
+        ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
+        ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
+    ] {
+        let path = scratch.join(name);
+        std::fs::write(&path, source).unwrap();
+        files.push(path);
+    }
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
     for (i, input) in files.iter().enumerate() {
         let relative = input
             .strip_prefix(&root)
-            .unwrap()
+            .unwrap_or(input)
             .to_string_lossy()
             .replace('\\', "/");
         for no_opt in [false, true] {

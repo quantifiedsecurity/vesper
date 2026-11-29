@@ -12,6 +12,9 @@ use super::*;
 /// `EbpfInput` left the count and length-prefixed diagnostic fields in text.
 const EBPF_SOURCE_DIAGNOSTICS: i64 = 2;
 
+/// `WasmInput` found no function with the requested name.
+const WASM_MISSING_ENTRY: i64 = 2;
+
 impl Session {
     pub(super) fn backends_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
         let o = &self.o;
@@ -76,13 +79,14 @@ impl Session {
                     ..Default::default()
                 };
                 match crate::vesper_hybrid::wasm_build_input(world, o.entry(), &options) {
-                    Some(input) => {
+                    crate::vesper_hybrid::WasmBuildInput::Ready(input) => {
                         self.text = input;
                         self.wasm_input = true;
                         crate::vesper_hybrid::DRIVER_WASM_INPUTS.fetch_add(1, Relaxed);
                         Ok(1)
                     }
-                    None => Ok(0),
+                    crate::vesper_hybrid::WasmBuildInput::MissingEntry => Ok(WASM_MISSING_ENTRY),
+                    crate::vesper_hybrid::WasmBuildInput::Declined => Ok(0),
                 }
             }
             Step::VerifiedInput => {

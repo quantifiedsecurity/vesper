@@ -170,9 +170,14 @@ fn wrap_component(
     Some(bytes)
 }
 
-/// The flip-gate rows of this file's swaps (`swaps::on`).
+pub(crate) enum WasmBuildInput {
+    Declined,
+    MissingEntry,
+    Ready(Vec<u8>),
+}
+
 /// The `wasm` swap's input for `vesper build --target wasm32-wasip2`, which
-/// the Vesper driver compiles and wraps itself (#1895): `None` when the
+/// the Vesper driver compiles and wraps itself (#1895): declined when the
 /// swap is off or the world does not encode (the Rust step builds it).
 /// `VESPER_HYBRID_DRIVER_WASM=0` keeps the build on the Rust step (the
 /// differential's baseline).
@@ -180,18 +185,22 @@ pub(crate) fn wasm_build_input(
     w: &vesper::check::World,
     entry: &str,
     o: &vesper::wasm_backend::WasmOptions,
-) -> Option<Vec<u8>> {
-    vesper::codegen_swap::installed().wasm?;
-    if super::env_off("VESPER_HYBRID_DRIVER_WASM") {
-        return None;
+) -> WasmBuildInput {
+    if vesper::codegen_swap::installed().wasm.is_none()
+        || super::env_off("VESPER_HYBRID_DRIVER_WASM")
+    {
+        return WasmBuildInput::Declined;
     }
+    // Rust diagnoses an unknown entry before lowering or optimizing.
     if !w.functions.contains_key(entry) {
-        return None;
+        return WasmBuildInput::MissingEntry;
     }
-    let program = wasm_words::backend_program(w, o)?;
-    wasm_words::wasm_input(w, &program, entry, o)
+    wasm_words::backend_program(w, o)
+        .and_then(|program| wasm_words::wasm_input(w, &program, entry, o))
+        .map_or(WasmBuildInput::Declined, WasmBuildInput::Ready)
 }
 
+/// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
     open("wasm", "0 diffs; no flip-gate configuration"),
     pass("component", "wit-component", "#1334"),
