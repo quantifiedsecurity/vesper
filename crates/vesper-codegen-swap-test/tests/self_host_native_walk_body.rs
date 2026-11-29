@@ -5720,7 +5720,8 @@ const MIN_WIDE_READS_EMITTED: u64 = 16;
 /// folds away (`bag_wrap`, whose read of `b` is left dead), and lent
 /// beside a slice `in` argument (`bag_add_on`). An `inout` slice's
 /// element stores (`put_first`'s `set`, `put_at`'s and `put_both`'s
-/// `try_set`) through its view.
+/// `try_set`) through its view, and its other sequence operations
+/// (`peek`'s `len`, `set` and `get`).
 const INOUT_LENDS: &str = "
 copy struct Cursor {
     at: u64,
@@ -5759,6 +5760,12 @@ fn put_both(inout w: Slice[u8], v: u8) -> u64 {
     let b = if w.try_set(9, v) { 2 } else { 0 };
     wrapping_add(a, b)
 }
+fn peek(inout xs: Slice[u64]) -> u64 eff [Fail[RuntimeError]] {
+    let n = xs.len();
+    xs.set(0, n);
+    let f = xs.get(0);
+    wrapping_add(f, xs.len())
+}
 fn fill_on(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     put_first(inout xs, v);
 }
@@ -5782,6 +5789,8 @@ fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
     bytes.push(2);
     let put = put_both(inout bytes.as_slice_mut(), 7);
     v.push(put);
+    let pk = peek(inout v.as_slice_mut());
+    v.push(pk);
     sum_on(inout v.as_slice_mut())
 }
 struct Bag {
@@ -5836,9 +5845,9 @@ fn vesper_inout_lends_match() {
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // bump, bump_twice, outer_bump, local_bump, put_first, fill_on,
-        // sum_on, put_at, put_both, bag_count, bag_wrap, bag_add and
+        // sum_on, put_at, put_both, peek, bag_count, bag_wrap, bag_add and
         // bag_add_on, at least once in each build.
-        let min_emitted = if cross() { 13 } else { 26 };
+        let min_emitted = if cross() { 14 } else { 28 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
