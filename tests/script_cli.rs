@@ -65,6 +65,38 @@ fn assert_code(output: Output, code: i32) {
 }
 
 #[test]
+fn hosted_caller_object_gives_each_function_its_own_section() {
+    use object::{Object, ObjectSection};
+    use vesper::{check, native, parser};
+
+    let parsed = parser::parse(
+        "fn step(n: i64) -> i64 {
+            if n <= 1 { 1 } else { wrapping_add(n, step(wrapping_sub(n, 1))) }
+        }
+        fn main() -> i64 { step(9) }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let bytes = native::script_caller_object(
+        &checked.world,
+        "main",
+        Some("x86_64-unknown-linux-gnu"),
+        &Default::default(),
+    )
+    .unwrap();
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    let text_sections = object
+        .sections()
+        .filter(|section| section.name().is_ok_and(|name| name.starts_with(".text.")))
+        .count();
+    assert!(
+        text_sections >= 2,
+        "found {text_sections} function sections"
+    );
+}
+
+#[test]
 fn aot_reuses_the_caller_object_across_leaf_implementation_changes() {
     let scratch = Scratch::new();
     let leaf = scratch.0.join("leaf");

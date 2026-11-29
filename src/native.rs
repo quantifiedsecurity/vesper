@@ -2647,8 +2647,9 @@ pub fn script_caller_object(
         return windows::emit_with(isa, "vesper", |m| compile_caller(m, world, entry, imports))
             .map(|(bytes, _)| bytes);
     }
-    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
+    let mut builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
+    builder.per_function_section(true);
     let mut module = ObjectModule::new(builder);
     compile_caller(&mut module, world, entry, imports)?;
     module.finish().emit().map_err(|e| e.to_string())
