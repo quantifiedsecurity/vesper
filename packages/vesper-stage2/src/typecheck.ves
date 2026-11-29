@@ -20,6 +20,7 @@ use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
 use self::facts::{loop_breaks, loop_never_breaks, loop_plain_breaks};
+use self::tables::{int_fits, int_kind};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCalls, TraitInfo, boxed_object, boxed_trait, bound_stub,
     conf_fn, is_object, select_conf, stub_of, stub_trait, trait_calls_new, trait_index,
@@ -1649,6 +1650,14 @@ fn tuple_has_int_lit(in tc: Tc, in a: Ast, eid: u64) -> bool {
             if ex.kind == X_BLOCK {
                 return ex.b != NONE64 && tuple_has_int_lit(in tc, in a, ex.b);
             }
+            if ex.kind == X_IF && ex.c != NONE64 {
+                // A nested `if` of literal tuples joins as one
+                // (`(a, 1)` / `(b, 1)` beside a typed `(c, h)`).
+                let then_lit = tuple_has_int_lit(in tc, in a, ex.b);
+                let else_lit = tuple_has_int_lit(in tc, in a, ex.c);
+                return (then_lit && (else_lit || diverges_expr(in tc, in a, ex.c)))
+                    || (else_lit && diverges_expr(in tc, in a, ex.b));
+            }
             if ex.kind != X_TUPLE {
                 return false;
             }
@@ -1758,6 +1767,41 @@ fn lit_join(inout tc: Tc, in a: Ast, eid: u64, ty: u32, other: u32) -> u32 {
         } else {
             lit_join(inout tc, in a, ex.b, ty, other)
         };
+    }
+    if ex.kind == X_IF && ex.c != NONE64 {
+        // An element stays a literal only where both branches leave one
+        // (a diverging branch leaves the other's).
+        if diverges_expr(in tc, in a, ex.c) {
+            return lit_join(inout tc, in a, ex.b, ty, other);
+        }
+        if diverges_expr(in tc, in a, ex.b) {
+            return lit_join(inout tc, in a, ex.c, ty, other);
+        }
+        let then_ty = lit_join(inout tc, in a, ex.b, ty, other);
+        let else_ty = lit_join(inout tc, in a, ex.c, ty, other);
+        if then_ty == else_ty {
+            return then_ty;
+        }
+        if tc.types.kind(ty) != TyKind::Tuple
+            || tc.types.kind(then_ty) != TyKind::Tuple
+            || tc.types.kind(else_ty) != TyKind::Tuple
+            || tc.types.arity(then_ty) != tc.types.arity(ty)
+            || tc.types.arity(else_ty) != tc.types.arity(ty)
+        {
+            return ty;
+        }
+        let mut elems = ChunkSeq::new[u32]();
+        for i in 0..tc.types.arity(ty) {
+            let t = tc.types.arg(then_ty, i);
+            elems.push(
+                if t == tc.types.arg(else_ty, i) {
+                    t
+                } else {
+                    tc.types.arg(ty, i)
+                }
+            );
+        }
+        return tc.types.tuple(in elems);
     }
     if ex.kind != X_TUPLE
         || tc.types.kind(ty) != TyKind::Tuple
@@ -1904,8 +1948,50 @@ fn conversion_operand_type(inout tc: Tc, in a: Ast, name: u32, argument: u64) ->
     if is_op(in tc, name, in "widen_f64") && is_int_lit_expr(in tc, in a, argument) {
         return tc.types.named0(tc.world.k.i32_);
     }
+    // `conversion_call`: a widening takes an unsuffixed literal at its
+    // target kind when the literal fits (`widen_u128(1)` is a `u128` 1).
+    if tc.names.has_prefix(name, in "widen_".as_bytes()) {
+        let target = conv_target_type(inout tc, name);
+        if target != NONE32 && literal_fits(in tc, in a, argument, target) {
+            return target;
+        }
+    }
     bits_operand_type(inout tc, name)
 }
+
+// Whether `eid` is an integer literal (or a negated one) that fits the
+// integer kind `ty` (`IntegerKind::fits`).
+fn literal_fits(in tc: Tc, in a: Ast, eid: u64, ty: u32) -> bool {
+    let (lit, negative) = match a.exs.try_get(eid) {
+        Option::Some(ex) => {
+            if ex.kind == X_UNARY && is_op(in tc, n32(ex.a), in "-") {
+                match a.exs.try_get(ex.b) {
+                    Option::Some(inner) => (inner, true),
+                    Option::None => return false,
+                }
+            } else {
+                (ex, false)
+            }
+        },
+        Option::None => return false,
+    };
+    if lit.kind != X_LITERAL || (lit.a != Lit::Int && lit.a != Lit::WideInt) {
+        return false;
+    }
+    let named = tc.types.kind(ty) == TyKind::Named && tc.types.arity(ty) == 0;
+    if named && tc.types.name(ty) == tc.world.k.u128_ {
+        return !negative || (lit.b == 0 && lit.c == 0);
+    }
+    if named && tc.types.name(ty) == tc.world.k.i128_ {
+        // The high word stays below the sign bit (`-2^127` aside).
+        return lit.c < I128_SIGN_WORD;
+    }
+    let (bits, signed) = int_kind(in tc.types, in tc.world, ty);
+    bits != 0 && int_fits(lit.b, lit.c, negative, bits, signed)
+}
+
+// The high word of 2^127, where an `i128`'s magnitude stops fitting.
+const I128_SIGN_WORD: u64 = 0x8000000000000000;
 
 fn is_float_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
@@ -2382,6 +2468,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             lt
         };
         let rt = check_owned_expr(inout tc, in a, e.c, rhs_exp);
+        if tc.names.has_prefix(op, in "[]".as_bytes()) {
+            // The written element's literal takes the element kind
+            // (`r.hash[i] = 255` writes a `u8`); a literal index keeps its
+            // own type.
+            write_literals(inout tc, in a, e.c, rhs_exp);
+        }
         if is_int_ty(in tc, rhs_exp) && is_int_ty(in tc, rt) && rt != rhs_exp {
             tc.lit_mismatch = true;
         }
@@ -2498,7 +2590,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             } else if then_lit && !is_int_lit_expr(in tc, in a, e.c) && is_int_ty(in tc, et) {
                 et
             } else if then_tuple_lit {
-                lit_join(inout tc, in a, e.b, tt, et)
+                // A diverging `else` leaves the literals to the context
+                // (`(DECL_USE, Missing)` against a written `(u64, u8)`).
+                let other = if et == tc.never_ty { expected } else { et };
+                lit_join(inout tc, in a, e.b, tt, other)
             } else {
                 tt
             };
@@ -3160,8 +3255,54 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     } else {
         expected
     };
-    record_span(inout tc, e.s0, e.s1, ty);
+    // An element write `a[i] = v` shares its span with the `(i, v)` tuple
+    // the arrays lowering builds; Rust's table keeps the tuple's type there.
+    if !writes_over_its_tuple(in a, e) {
+        record_span(inout tc, e.s0, e.s1, ty);
+    }
     ty
+}
+
+// The `(index, value)` tuple of an element write against `goal`: the value
+// takes the element kind, the index keeps the type it was checked at.
+fn write_literals(inout tc: Tc, in a: Ast, tuple: u64, goal: u32) {
+    let t = match a.exs.try_get(tuple) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    if t.kind != X_TUPLE
+        || t.n != WRITE_TUPLE_ARITY
+        || tc.types.kind(goal) != TyKind::Tuple
+        || tc.types.arity(goal) != WRITE_TUPLE_ARITY
+    {
+        return;
+    }
+    let index_ty = match a.exs.try_get(u64_at(in a.xs, t.a)) {
+        Option::Some(ix) => span_ty(in tc, ix.s0, ix.s1),
+        Option::None => return,
+    };
+    if index_ty == NONE32 {
+        return;
+    }
+    tc.scratch1.clear();
+    tc.scratch1.push(index_ty);
+    tc.scratch1.push(tc.types.arg(goal, 1));
+    let target = tc.types.tuple(in tc.scratch1);
+    constrain_literals(inout tc, in a, tuple, target);
+}
+
+// An element write's value: the `(index, value)` pair.
+const WRITE_TUPLE_ARITY: u64 = 2;
+
+// Whether `e` is an assignment whose value spans the whole assignment.
+fn writes_over_its_tuple(in a: Ast, e: Ex) -> bool {
+    if e.kind != X_ASSIGN {
+        return false;
+    }
+    match a.exs.try_get(e.c) {
+        Option::Some(v) => v.kind == X_TUPLE && v.s0 == e.s0 && v.s1 == e.s1,
+        Option::None => false,
+    }
 }
 
 fn span_lt(in a: SpanRow, in b: SpanRow) -> bool {
