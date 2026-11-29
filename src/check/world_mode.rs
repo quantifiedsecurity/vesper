@@ -37,8 +37,8 @@ struct Entry {
 }
 
 /// The memo. It belongs to one [`World`]: a clone starts empty, and the memo
-/// never makes two worlds unequal. A world whose `adts` change after its
-/// first `mode` query must call [`World::clear_mode_cache`].
+/// never makes two worlds unequal. A world's `adts` must not change after
+/// its first `mode` query.
 #[derive(Default)]
 pub struct ModeCache {
     entries: RwLock<HashMap<String, Row>>,
@@ -59,12 +59,6 @@ impl ModeCache {
         if !row.iter().any(|(a, _)| *a == key.1) {
             row.push((key.1, Entry { mode, reached }));
         }
-    }
-    pub(super) fn clear(&self) {
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
     }
     pub(super) fn len(&self) -> usize {
         self.entries
