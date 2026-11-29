@@ -46,11 +46,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use vesper_pact::SolverConfig;
 use vesper_pact_binding::{
-    ArgDto, AssocDto, BINDING_SCHEMA, BindingsDto, BridgeError, BridgeOutcome, Certificate,
-    CoherentSession, ConformanceDto, DefKind, DefPath, DefRefDto, EnvDto, ErrorKind, GoalDto,
-    ImplDto, ModeDto, ModelDto, PackageIdentity, ParamDto, ParamKindDto, ProjectionDto,
-    QueryBindingDto, Revision, Selection, SessionBuilder, SourcePackage, SourceWorld, TraitDto,
-    TypeDto,
+    ArgDto, AssocDto, BindingsDto, BridgeError, BridgeOutcome, Certificate, CoherentSession,
+    ConformanceDto, DefKind, DefPath, DefRefDto, EnvDto, ErrorKind, GoalDto, ImplDto, ModeDto,
+    ModelDto, PackageIdentity, ParamDto, ParamKindDto, ProjectionDto, QueryBindingDto, Revision,
+    Selection, SessionBuilder, SourcePackage, SourceWorld, TraitDto, TypeDto,
 };
 
 /// Package identity used by [`check::check`], which has no package context.
@@ -3642,9 +3641,4 @@ pub fn revalidate(session: &CoherentSession, certificate: &Certificate) -> Resul
             };
             Diagnostic::new(code, e.to_string(), 0..0)
         })
-}
-
-/// Schema version of the binding DTOs this frontend emits.
-pub const fn binding_schema() -> vesper_pact_binding::BindingSchema {
-    BINDING_SCHEMA
 }
