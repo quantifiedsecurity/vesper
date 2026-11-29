@@ -222,6 +222,10 @@ const F_EFFECTFUL: u64 = 2;
 const F_ACTION: u64 = 4;
 const F_TOKEN: u64 = 8;
 const F_NEVER: u64 = 16;
+// An element view's `try_get` (§13): the element stays its sequence's, and
+// the match binds it `in` (or `inout` for `try_get_mut`).
+const F_VIEW_IN: u64 = 32;
+const F_VIEW_INOUT: u64 = 64;
 
 pub copy struct Inst {
     dest: u32,
@@ -1432,6 +1436,10 @@ pub struct Flow {
     scrutinees: ChunkSeq[u32],
     // The function values `func` calls indirectly (`callees`, #1242), sorted.
     callees: ChunkSeq[u32],
+    // The element view `try_get` values whose match binds `in`, and those
+    // that bind `inout` (`element_views`), sorted.
+    views_in: ChunkSeq[u32],
+    views_inout: ChunkSeq[u32],
     origins: Origins,
     // local consume witnesses: id -> span, cleared per block
     has_witness: ChunkSeq[u8],
@@ -1452,6 +1460,8 @@ pub fn flow_new() -> Flow {
         reservable: ChunkSeq::new[u32](),
         scrutinees: ChunkSeq::new[u32](),
         callees: ChunkSeq::new[u32](),
+        views_in: ChunkSeq::new[u32](),
+        views_inout: ChunkSeq::new[u32](),
         origins: origins_new(),
         has_witness: ChunkSeq::new[u8](),
         witness_s0: ChunkSeq::new[u64](),
@@ -2258,12 +2268,6 @@ impl Flow {
         let mut loan_pass: u8 = 255;
         let mut loan_from: u64 = 0;
         let mut loan_count: u64 = 0;
-        // Element view matches (`match s.try_get(i)`, #1221) are not
-        // ported: the encoder (`program_encodable` in
-        // tests/common/check_words.rs) refuses every world with element
-        // views, and the hybrid build runs `rust_validate` for it, so no
-        // `try_get` payload reaches this checker. Test:
-        // `element_views_stay_on_rust` in tests/hybrid_ir_check.rs.
         if inst.op == OP_READ {
             let root = n32(program.op(operand_start));
             let read_pass = wrapping_u8(program.op(inc(operand_start)));
@@ -2333,11 +2337,16 @@ impl Flow {
             } else {
                 types.infer
             };
-            // A borrowed scrutinee binds borrows of its payloads.
+            // An element view's match binds its element as the view lends
+            // it; a borrowed scrutinee binds borrows of its payloads.
             let borrowed = self.scrutinee(value)
                 && val_index < 9223372036854775808
                 && !state.val_at(val_index).owned;
-            let pass = if borrowed {
+            let pass = if sorted_contains(in self.views_in, value) {
+                TyPass::In
+            } else if sorted_contains(in self.views_inout, value) {
+                TyPass::Inout
+            } else if borrowed {
                 TyPass::In
             } else {
                 self.consume(inout state, inout types, in names, in world, value, s0, s1);
@@ -2465,6 +2474,11 @@ impl Flow {
                 }
             }
         } else if inst.op == OP_SEQ || inst.op == OP_CALL {
+            // An element view's `try_get` names an element its sequence
+            // keeps owning.
+            if inst.op == OP_SEQ && (inst.flags & (F_VIEW_IN | F_VIEW_INOUT)) != 0 {
+                owned = false;
+            }
             self.activate(
                 in state,
                 inout types,
@@ -2941,6 +2955,20 @@ impl Flow {
                     inout self.scrutinees,
                     n32(program.op(add(inc(w(block.term_start)), n)))
                 );
+            }
+        }
+        // `views_in` and `views_inout`: the element view `try_get` values.
+        self.views_in.clear();
+        self.views_inout.clear();
+        for bi in 0..w(func.block_count) {
+            let block = program.block(add(w(func.block_start), bi));
+            for ii in 0..w(block.inst_count) {
+                let inst = program.inst(add(w(block.inst_start), ii));
+                if inst.op == OP_SEQ && (inst.flags & F_VIEW_IN) != 0 {
+                    let added = set_insert(inout self.views_in, inst.dest);
+                } else if inst.op == OP_SEQ && (inst.flags & F_VIEW_INOUT) != 0 {
+                    let added = set_insert(inout self.views_inout, inst.dest);
+                }
             }
         }
         // `callees`: the function values `func` calls. Calling a borrowed slot
