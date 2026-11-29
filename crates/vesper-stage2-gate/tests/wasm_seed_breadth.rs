@@ -560,14 +560,17 @@ fn fip_and_ir_check_packages_build_and_run() {
 /// The dependency the override test builds against: `host::value` answers
 /// [`DEP_ANSWER`] from the package's own source.
 const OVERRIDE_DEP: &str = "@vesper-test/override-dep";
+/// The package only the override's `Loom.toml` depends on.
+const OVERRIDE_EXTRA: &str = "@vesper-test/override-extra";
 /// What the dependency's own `host` module answers.
 const DEP_ANSWER: u64 = 1;
 /// What the root package's replacement `host` module answers.
 const OVERRIDE_ANSWER: u64 = 42;
 
 /// A root package's `stage2-override/<package>/<module>.ves` replaces that
-/// dependency's top-level module in a Stage 2 build, and the package's
-/// other modules still load from its own sources (the Rust-free vesper
+/// dependency's top-level module in a Stage 2 build, a `Loom.toml` beside
+/// it adds the dependencies it uses, and the package's other modules still
+/// load from its own sources (the Rust-free vesper
 /// swaps the hybrid driver's host module this way, #2922).
 #[test]
 fn root_package_overrides_a_dependency_module() {
@@ -609,7 +612,29 @@ fn root_package_overrides_a_dependency_module() {
         std::fs::create_dir_all(&over).unwrap();
         std::fs::write(
             over.join("host.ves"),
-            format!("pub fn value() -> u64 {{ {OVERRIDE_ANSWER} }}\n"),
+            format!("use {OVERRIDE_EXTRA}::forty_two;\npub fn value() -> u64 {{ forty_two() }}\n"),
+        )
+        .unwrap();
+        // The override's own dependency, which the package itself lacks.
+        let extra = dir.join("extra");
+        std::fs::create_dir_all(extra.join("src")).unwrap();
+        std::fs::write(
+            extra.join("Loom.toml"),
+            format!(
+                "[package]\nname = \"{OVERRIDE_EXTRA}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            extra.join("src/lib.ves"),
+            format!("pub fn forty_two() -> u64 {{ {OVERRIDE_ANSWER} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            over.join("Loom.toml"),
+            format!(
+                "[dependencies]\n\"{OVERRIDE_EXTRA}\" = {{ version = \"^0.1\", path = \"../../../../extra\" }}\n"
+            ),
         )
         .unwrap();
         let built = build_dir(&dir).unwrap_or_else(|e| panic!("stage A with override: {e}"));

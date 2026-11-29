@@ -695,7 +695,7 @@ pub enum NativeOutcome {
         effect: String,
     },
     /// The run used up its fuel ([`NativeCoverage::set_fuel`]) or its
-    /// stack budget ([`NativeCoverage::set_stack_budget`]) and was stopped;
+    /// stack budget ([`DEFAULT_STACK_BUDGET`]) and was stopped;
     /// its result and coverage past that point are meaningless.
     Exhausted {
         /// The stack budget, not the fuel, ran out.
@@ -709,7 +709,8 @@ const SINK: &str = "__vesper_fuzz_result";
 const CASE_SITE: u32 = 0x4000_0000;
 /// Site-label bit of the zigzag records.
 const ZIGZAG_SITE: u32 = 0x8000_0000;
-/// Site-label bit and edge offset of a shadow target ([`NativeCoverage::feed_shadow`]).
+/// Site-label bit and edge offset of a shadow target (the second target of
+/// a differential run, [`NativeCoverage::feed_events`] with `shadow`).
 const SHADOW_SITE: u32 = 0x2000_0000;
 
 /// The most hits of one edge slot a feed reports: Crucible's top hit-count
@@ -935,12 +936,6 @@ impl NativeCoverage {
     pub fn set_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
     }
-    /// Bytes of stack below the caller's frame a run may use
-    /// ([`DEFAULT_STACK_BUDGET`]). The caller must have at least this much
-    /// stack left (plus the frame of one instrumented function).
-    pub fn set_stack_budget(&mut self, bytes: u64) {
-        self.stack_budget = bytes;
-    }
     /// The target's result in the last run that returned, as a machine
     /// value ([`Self::run`]'s encoding), when its type is a supported
     /// scalar.
@@ -1036,16 +1031,9 @@ impl NativeCoverage {
         self.feed_labelled(&mut ProbeSink(probe), 0, 0);
     }
 
-    /// [`Self::feed`] for a second target in the same campaign (the shadow
-    /// of a differential run): its edges are offset past the edge map and
-    /// its site labels carry a separate bit, so the two targets' features
-    /// stay distinct.
-    pub fn feed_shadow(&self, probe: &mut Probe) {
-        self.feed_labelled(&mut ProbeSink(probe), EDGE_SLOTS as u32, SHADOW_SITE);
-    }
-
-    /// What [`Self::feed`] (or, with `shadow`, [`Self::feed_shadow`]) would
-    /// report, in order, for a probe in another process (`vesper fuzz`
+    /// What [`Self::feed`] (or, with `shadow`, the same feed for a second
+    /// target whose edges are offset past the edge map and whose site labels
+    /// carry a separate bit) would report, in order, for a probe in another process (`vesper fuzz`
     /// asks the compiler, #2670).
     pub fn feed_events(&self, shadow: bool) -> Vec<FeedEvent> {
         let mut events = FeedLog(Vec::new());

@@ -63,8 +63,6 @@ pub const RUNTIME_LIBRARIES: [&str; 4] = [
 pub enum WindowsNativeError {
     /// A Windows triple this backend does not support (AArch64, GNU, ...).
     UnsupportedTarget(String),
-    /// The target triple did not parse.
-    InvalidTarget(String),
     /// Code generation failed before any unwind information was needed.
     Codegen(String),
     /// A function had machine code but no usable x64 unwind information.
@@ -88,7 +86,6 @@ impl fmt::Display for WindowsNativeError {
                 f,
                 "unsupported Windows target '{t}': native Windows executables support only {MSVC_TARGET}"
             ),
-            Self::InvalidTarget(e) => write!(f, "invalid target: {e}"),
             Self::Codegen(e) => write!(f, "{e}"),
             Self::Unwind { function, reason } => {
                 write!(
@@ -154,15 +151,6 @@ pub fn check_target(triple: &target_lexicon::Triple) -> Result<(), WindowsNative
     } else {
         Err(WindowsNativeError::UnsupportedTarget(triple.to_string()))
     }
-}
-
-/// Parse and check a Windows target string.
-pub fn parse_target(target: &str) -> Result<target_lexicon::Triple, WindowsNativeError> {
-    let triple: target_lexicon::Triple = target
-        .parse()
-        .map_err(|e| WindowsNativeError::InvalidTarget(format!("{e}")))?;
-    check_target(&triple)?;
-    Ok(triple)
 }
 
 /// One defined function's code range and unwind information.
@@ -986,11 +974,12 @@ mod tests {
         }
         assert!(!is_windows_target(Some("x86_64-unknown-linux-gnu")));
         assert!(!is_windows_target(Some("not a triple")));
+        let triple = |t: &str| t.parse::<target_lexicon::Triple>().unwrap();
         assert!(matches!(
-            parse_target("x86_64-pc-windows-gnu"),
+            check_target(&triple("x86_64-pc-windows-gnu")),
             Err(WindowsNativeError::UnsupportedTarget(_))
         ));
-        assert!(parse_target(MSVC_TARGET).is_ok());
+        assert!(check_target(&triple(MSVC_TARGET)).is_ok());
     }
 
     #[test]

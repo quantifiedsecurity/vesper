@@ -790,7 +790,7 @@ pub mod host {
 
     /// The package graph `LoadPackage` read, as the Vesper driver
     /// assembled it (`assembled_words` of
-    /// packages/vesper-driver-passes/src/assemble.ves, #1986):
+    /// packages/vesper-driver-front/src/assemble.ves, #1986):
     /// `LoadPackage`'s result for it.
     ///
     /// # Safety

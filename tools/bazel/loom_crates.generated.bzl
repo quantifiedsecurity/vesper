@@ -264,7 +264,10 @@ LOOM_CRATES = {
         struct(
             name = "hybrid_driver_package",
             directory = "modules/driver",
-            deps = ["//packages/vesper-driver-passes:package"],
+            deps = [
+                "//packages/vesper-driver-front:package",
+                "//packages/vesper-driver-passes:package",
+            ],
         ),
         struct(
             name = "hybrid_ebpf_backend_package",

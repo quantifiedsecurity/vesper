@@ -2960,6 +2960,10 @@ pub const BODY_PARAM_CSTR: u64 = 4;
 // A pointer to a struct already in its C layout, lent in place; its word
 // is the struct's bytes.
 pub const BODY_PARAM_POINTER: u64 = 5;
+// A scalar lent through a pointer (`ParameterType::Pointer` of a scalar,
+// `foreign_pointee`): a word of scratch holding the place's value, copied
+// back after the call; its word is the scalar's.
+pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
@@ -3051,6 +3055,59 @@ fn body_symbol_plain(in symbol: Slice[u8]) -> bool {
         && !symbol.eq(in "free".as_bytes())
         && !symbol.eq(in "exit".as_bytes())
 }
+
+// Whether `words` (a direct call's, the OS error word not yet pushed or
+// pushed) have the word signature the sequence runtime imports `symbol`
+// with (`runtime_import`): its parameters and result all 64-bit words.
+// False for a symbol the runtime does not import or a `@vesper-std/cpu`
+// one.
+fn body_runtime_words(in symbol: Slice[u8], in words: ChunkSeq[u64]) -> bool {
+    let params = if symbol.eq(in "write".as_bytes())
+        || symbol.eq(in "memcpy".as_bytes())
+        || symbol.eq(in "memmove".as_bytes())
+        || symbol.eq(in "memset".as_bytes())
+    {
+        RUNTIME_WIDE_PARAMS
+    } else if symbol.eq(in "calloc".as_bytes()) || symbol.eq(in "realloc".as_bytes()) {
+        RUNTIME_PAIR_PARAMS
+    } else if symbol.eq(in "malloc".as_bytes())
+        || symbol.eq(in "free".as_bytes())
+        || symbol.eq(in "exit".as_bytes())
+    {
+        1
+    } else {
+        return false;
+    };
+    let returns = !symbol.eq(in "free".as_bytes()) && !symbol.eq(in "exit".as_bytes());
+    let mut key: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !body_signature(in words.as_slice(), inout key) {
+        return false;
+    }
+    let expected = if returns {
+        add(params, 2)
+    } else {
+        add(params, 1)
+    };
+    if key.len() != expected {
+        return false;
+    }
+    for k in 0..key.len() {
+        let want = if k == params {
+            BODY_SIGNATURE_RESULT
+        } else {
+            BITS_64
+        };
+        if key.try_get(k).unwrap_or(0) != want {
+            return false;
+        }
+    }
+    true
+}
+
+// `runtime_import`'s parameter counts: `write` and the `mem*` functions
+// take three words, `calloc` and `realloc` two.
+const RUNTIME_WIDE_PARAMS: u64 = 3;
+const RUNTIME_PAIR_PARAMS: u64 = 2;
 
 // A scalar code's body word: its bits, and BODY_SIGNED when signed.
 fn body_scalar(code: u8) -> u64 {
@@ -3210,6 +3267,10 @@ pub fn body_call(
             // A struct already in its C layout is lent in place.
             words.push(BODY_PARAM_POINTER);
             words.push(identical_struct(in state, lib, p.type_name));
+        } else if p.tag == P_POINTER && !p.nullable && !p.elem_is_struct {
+            // A scalar lent through a word of scratch (#2909).
+            words.push(BODY_PARAM_SCALAR_POINTER);
+            words.push(body_scalar(p.elem_scalar));
         } else {
             plain = false;
         }
@@ -3233,7 +3294,14 @@ pub fn body_call(
     } else {
         words.push(os_error);
     }
-    if !func.indirect && !body_symbol_plain(in state.text[state.start(link).. state.end(link)]) {
+    // A symbol the runtime also imports is plain when the call's C
+    // signature is the runtime's word signature (#2909): the walk then
+    // calls the one declaration directly, whichever declares it first.
+    if !func.indirect
+        && !body_symbol_plain(in state.text[state.start(link).. state.end(link)])
+        && !(plain
+            && body_runtime_words(in state.text[state.start(link).. state.end(link)], in words))
+    {
         plain = false;
     }
     if !plain {
@@ -3241,6 +3309,67 @@ pub fn body_call(
         words.push(BODY_CALL_OTHER);
     }
     link
+}
+
+// The C signature of a direct call's `body_call` words, as the carriers
+// it declares its symbol with (`foreign_import` compares signatures,
+// #2909): each parameter's, then `BODY_SIGNATURE_RESULT` and the
+// result's. A 64-bit scalar, a handle, a C string and a struct pointer
+// are all one 64-bit word (every native target has 64-bit pointers), a
+// slice is two, and a `bool` is a `u8`; a narrower scalar keeps its
+// signedness, which picks its extension. False for words that are no
+// direct call's.
+pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
+    if words.try_get(0).unwrap_or(BODY_CALL_OTHER) != BODY_CALL_DIRECT {
+        return false;
+    }
+    let np = words.try_get(1).unwrap_or(0);
+    let mut k: u64 = 2;
+    for _ in 0..np {
+        let form = words.try_get(k).unwrap_or(NONE64);
+        let word = words.try_get(add(k, 1)).unwrap_or(0);
+        k = add(k, 2);
+        if form == BODY_PARAM_SCALAR {
+            key.push(body_carrier(word));
+        } else if form == BODY_PARAM_BOOL {
+            key.push(BITS_8);
+        } else if form == BODY_PARAM_SLICE {
+            key.push(BITS_64);
+            key.push(BITS_64);
+        } else if form == BODY_PARAM_HANDLE
+            || form == BODY_PARAM_CSTR
+            || form == BODY_PARAM_POINTER
+            || form == BODY_PARAM_SCALAR_POINTER
+        {
+            key.push(BITS_64);
+        } else {
+            return false;
+        }
+    }
+    key.push(BODY_SIGNATURE_RESULT);
+    let result = words.try_get(k).unwrap_or(NONE64);
+    let word = words.try_get(add(k, 1)).unwrap_or(0);
+    if result == BODY_RESULT_SCALAR {
+        key.push(body_carrier(word));
+    } else if result == BODY_RESULT_OPTION_HANDLE {
+        key.push(BITS_64);
+    } else if result != BODY_RESULT_UNIT {
+        return false;
+    }
+    true
+}
+
+// `body_signature`'s mark between the parameters' carriers and the
+// result's.
+const BODY_SIGNATURE_RESULT: u64 = 18446744073709551615;
+
+// A scalar word's carrier: a 64-bit one is the word, signed or not.
+fn body_carrier(word: u64) -> u64 {
+    if (word & BODY_BITS_MASK) == BITS_64 {
+        BITS_64
+    } else {
+        word
+    }
 }
 
 // The scalar carrier of an enum of library `lib`.

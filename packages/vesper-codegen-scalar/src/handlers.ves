@@ -19,7 +19,7 @@ use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
 use super::{Gen};
-use super::body::{Header, LANE_PRODUCT, NO_LOCAL, grow_set};
+use super::body::{Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, grow_set};
 use super::splits::{splits_new};
 
 // The first word of the facts: "HANDLERS" in ASCII (`HANDLER_FACTS`).
@@ -57,6 +57,11 @@ const PAIR_WORDS: u64 = 2;
 // The clause count, pattern count and operation of a slice 1 handler.
 const SLICE_OPS: u64 = 1;
 const RAISE_PATTERNS: u64 = 2;
+// The `raise` clause's pattern record holds a (kind, name) pair per
+// pattern: the error's at 0, the continuation's at 2.
+const RAISE_ERR_NAME: u64 = 1;
+const RAISE_CONT_KIND: u64 = 2;
+const RAISE_CONT_NAME: u64 = 3;
 
 pub copy struct HandlerRow {
     effect: u32,
@@ -697,14 +702,17 @@ impl Gen {
         let homed = self.body_homed(f);
         for k in 0..h.lname.len() {
             let t = n32(u64_at(in h.lty, k));
-            let lane = self.body_lane(t);
-            // A product local only as the `raise` clause's bound error,
-            // which holds its storage's address.
-            let bound = u64_at(in h.lname, k) == self.bound_error;
-            if lane == 0 || (lane == LANE_PRODUCT && !bound) {
+            let name = u64_at(in h.lname, k);
+            // The `raise` clause's bound continuation is its control tag, a
+            // word (#2829).
+            let cont = name != NO_LOCAL && name == self.bound_cont;
+            let lane = if cont { LANE_I64 } else { self.body_lane(t) };
+            // A product local holds its storage's address, as at the top
+            // level (the `raise` clause's bound error, a struct the handled
+            // body binds, #2829).
+            if lane == 0 {
                 return false;
             }
-            let name = u64_at(in h.lname, k);
             o.push(name);
             o.push(lane);
             // A local a handler of this graph names, or one lent to a
@@ -717,7 +725,8 @@ impl Gen {
             } else {
                 0
             };
-            o.push(self.body_kind(t) | regs);
+            let kind = if cont { 0 } else { self.body_kind(t) };
+            o.push(kind | regs);
         }
         o.push(h.vty.len());
         for k in 0..h.vty.len() {
@@ -780,9 +789,12 @@ impl Gen {
             return false;
         }
         let err_kind = u64_at(in self.handlers.pats, op.pat_a);
-        let err_name = u64_at(in self.handlers.pats, inc(op.pat_a));
-        let cont_kind = u64_at(in self.handlers.pats, add(op.pat_a, 2));
-        if (err_kind != PATTERN_WILD && err_kind != PATTERN_BIND) || cont_kind != PATTERN_WILD {
+        let err_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_ERR_NAME));
+        let cont_kind = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_CONT_KIND));
+        let cont_name = u64_at(in self.handlers.pats, add(op.pat_a, RAISE_CONT_NAME));
+        if (err_kind != PATTERN_WILD && err_kind != PATTERN_BIND)
+            || (cont_kind != PATTERN_WILD && cont_kind != PATTERN_BIND)
+        {
             return false;
         }
         // No state, and nothing moved into the handler.
@@ -848,10 +860,13 @@ impl Gen {
         // The `raise` clause first, which each raise of the body emits, with
         // the handlers outside this one.
         extra.push(err_name);
-        let outer_error = self.bound_error;
-        self.bound_error = err_name;
+        // A bound continuation (`raise(e, k)`): its name, which each raise
+        // binds to the continuation's control tag (`perform_values`).
+        extra.push(cont_name);
+        let outer_cont = self.bound_cont;
+        self.bound_cont = cont_name;
         let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
-        self.bound_error = outer_error;
+        self.bound_cont = outer_cont;
         if !ok {
             return false;
         }

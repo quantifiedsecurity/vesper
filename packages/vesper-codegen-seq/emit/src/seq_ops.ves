@@ -140,6 +140,46 @@ pub fn emit_empty_header(call: u64, inout b: Builder, inout m: Module) eff [Ffi[
     call_result_value(call, ins_symbol_value(inout b, ty_i64(), gv));
 }
 
+// `SeqOp::SubSlice` of the view `(h, start, len)` from `lo` to `hi`
+// (`seq_op`): an interval fault reports (`vesper_seq_fault`) and gives an
+// empty view; else the view of `hi - lo` elements from `start + lo`.
+// Also the scalar body emitter's (#2653).
+pub fn sub_slice(
+    inout b: Builder,
+    inout m: Module,
+    h: Value,
+    start: Value,
+    len: Value,
+    lo: Value,
+    hi: Value,
+) -> Value eff [Ffi[Cranelift]] {
+    let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+    let inside = ins_icmp(inout b, cc_ule(), hi, len);
+    let valid = ins_band(inout b, ordered, inside);
+    let good = create_block(inout b);
+    let bad = create_block(inout b);
+    let done = create_block(inout b);
+    ins_brif0(inout b, valid, good, bad);
+    switch_to_block(inout b, bad);
+    let code = ins_iconst(inout b, ty_i64(), SEQ_FAULT_INTERVAL);
+    let cargs = vals1(code);
+    let _ = runtime_call(inout b, inout m, in SEQ_FAULT_NAME, in cargs.as_slice());
+    ins_jump0(inout b, done);
+    switch_to_block(inout b, good);
+    ins_jump0(inout b, done);
+    switch_to_block(inout b, done);
+    let z = zero(inout b);
+    let at = ins_iadd(inout b, start, lo);
+    let at = ins_select(inout b, valid, at, z);
+    let n = ins_isub(inout b, hi, lo);
+    let n = ins_select(inout b, valid, n, z);
+    seq_slice_value(inout b, in m, h, at, n)
+}
+
+// The sequence runtime's fault report, and an interval fault's code.
+const SEQ_FAULT_NAME: Str = "vesper_seq_fault";
+const SEQ_FAULT_INTERVAL: i64 = 1;
+
 pub fn emit_seq_op(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
     let sub = call_arg(call, 0);
     if sub == SEQ_WITH_CAPACITY {
@@ -642,27 +682,7 @@ pub fn emit_seq_op(call: u64, inout b: Builder, inout m: Module) eff [Ffi[Cranel
         let c1 = call_arg(call, 7);
         let c2 = call_arg(call, 8);
         let (h, start, len) = seq_view_cached(inout b, receiver, is_seq, inv, c0, c1, c2);
-        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
-        let inside = ins_icmp(inout b, cc_ule(), hi, len);
-        let valid = ins_band(inout b, ordered, inside);
-        let good = create_block(inout b);
-        let bad = create_block(inout b);
-        let done = create_block(inout b);
-        ins_brif0(inout b, valid, good, bad);
-        switch_to_block(inout b, bad);
-        let code = ins_iconst(inout b, ty_i64(), 1);
-        let cargs = vals1(code);
-        let _ = runtime_call(inout b, inout m, in "vesper_seq_fault", in cargs.as_slice());
-        ins_jump0(inout b, done);
-        switch_to_block(inout b, good);
-        ins_jump0(inout b, done);
-        switch_to_block(inout b, done);
-        let z = zero(inout b);
-        let at = ins_iadd(inout b, start, lo);
-        let at = ins_select(inout b, valid, at, z);
-        let n = ins_isub(inout b, hi, lo);
-        let n = ins_select(inout b, valid, n, z);
-        call_result_value(call, seq_slice_value(inout b, in m, h, at, n));
+        call_result_value(call, sub_slice(inout b, inout m, h, start, len, lo, hi));
     } else if sub == SEQ_HOIST_HEADER {
         let is_slice = call_arg(call, 1) != 0;
         let inv = call_arg(call, 2) != 0;

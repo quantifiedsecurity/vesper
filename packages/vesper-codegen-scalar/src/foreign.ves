@@ -15,8 +15,10 @@
 // `expr` copies an aggregate; a slice is its view's data and length. A
 // nullable handle result is an `Option` of its struct in fresh storage,
 // and an `errno` import's scalar result the pair `(value, code)` of the
-// OS error code read after the call. Pointers, wire structs, enums,
-// variadic tails and validated results stay on the walk.
+// OS error code read after the call. A struct already in its C layout
+// is lent in place, and a 64-bit integer local lent `inout` through a word
+// of scratch copied back after the call (#2909). Other pointers, wire
+// structs, enums, variadic tails and validated results stay on the walk.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::types::{TyKind, default_type};
@@ -26,7 +28,7 @@ use @vesper/check-data::input::{Reader};
 use @vesper/place-ir::{InstRow};
 use @vesper/place-ir::codes::{Op};
 use super::{Gen};
-use super::body::{Header, LANE_PRODUCT};
+use super::body::{Header, LANE_I64, LANE_PRODUCT};
 
 // The section's first word, "FOREIGNS" in ASCII (`FOREIGN_FACTS`).
 pub const FOREIGN_FACTS: u64 = 6002813733352656710;
@@ -86,6 +88,10 @@ pub const PARAM_CSTR: u64 = 4;
 // A pointer to a struct already in its C layout (`identical_struct`),
 // lent in place: its word is the struct's bytes.
 pub const PARAM_POINTER: u64 = 5;
+// A scalar lent through a C pointer (`foreign_pointee` of a scalar): a
+// zeroed word of scratch, copied back after the call; its word is the
+// scalar's.
+pub const PARAM_SCALAR_POINTER: u64 = 6;
 const RESULT_UNIT: u64 = 0;
 const RESULT_SCALAR: u64 = 1;
 // A nullable handle (`ValueType::Handle { nullable: true }`): an
@@ -122,6 +128,9 @@ pub const SOURCE_HANDLE_FIELD: u64 = 8;
 // or the local's own storage (`inout`, `address`).
 pub const SOURCE_STRUCT_IN: u64 = 9;
 pub const SOURCE_STRUCT_INOUT: u64 = 10;
+// An integer local lent `inout` to a C pointer (its local and lane): its
+// address (`Codegen::address`), restored after the call.
+pub const SOURCE_SCALAR_INOUT: u64 = 11;
 
 // A call's argument words: pass, value, place root (+1, 0 for none),
 // place path (place-ir `Op::Call`).
@@ -281,6 +290,31 @@ impl Gen {
                 );
                 extra.push(l);
                 extra.push(size);
+            } else if form == PARAM_SCALAR_POINTER {
+                // An integer local lent `inout` (#2909): its address
+                // (`Codegen::address`), whose word is copied to the C
+                // scratch word and back, then the local restored.
+                if pass != PASS_INOUT
+                    || root == 0
+                    || self.program.path(self.program.op(add(at, ARG_PATH))).n != 0
+                {
+                    return false;
+                }
+                let l = self.body_local(in h, wrapping_sub(root, 1));
+                if l == NONE64 {
+                    return false;
+                }
+                let ty = self.body_local_type(in h, l);
+                let scalar = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
+                if self.body_lane(ty) != LANE_I64
+                    || !self.body_word_integer(ty)
+                    || (scalar & SCALAR_BITS) != widen_u64(WORD_BITS)
+                {
+                    return false;
+                }
+                extra.push(SOURCE_SCALAR_INOUT);
+                extra.push(l);
+                extra.push(LANE_I64);
             } else if form == PARAM_SLICE || form == PARAM_CSTR {
                 // A C string is copied from a byte slice's view.
                 if !self.body_foreign_slice(in h, at, pass, root, inout ops, inout extra) {

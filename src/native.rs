@@ -4364,6 +4364,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             });
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
+                // A scalar handed on `sink` (#2962), such as a linear
+                // foreign handle, is passed as an `in` one is (`expr`);
+                // the parameter check below keeps it to scalar types.
+                (Pass::Sink, Pass::Sink) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
                 _ => return None,
@@ -4446,6 +4450,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                     || in_aggregate(p)
                     || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
                     || (p.pass == Pass::Inout && lent_type(&p.ty))
+                    // A `ChunkSeq` local lent `inout` (#2962) is lent as a
+                    // scalar local is: its handle word's address.
+                    || (p.pass == Pass::Inout && handle_type(&p.ty))
             })
         {
             return None;
