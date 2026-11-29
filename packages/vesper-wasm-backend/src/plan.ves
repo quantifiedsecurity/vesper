@@ -23,7 +23,10 @@ use self::host::{
     HOST_CLOCK, HOST_STDOUT, HOST_TRACE, HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3,
     HOST_HYBRID_COMMANDS
 };
-use self::err::{WErr, werr, werr_syms};
+use self::err::{
+    WErr, E_OPEN_ENTRY_ROW, E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT,
+    E_FOREIGN_ENTRY_EFFECT, werr, werr_syms
+};
 use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_new, pattern_end};
 
 const NONE32: u32 = 4294967295;
@@ -1012,7 +1015,7 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
     }
     let sig = ctx.facts.sig(wrapping_sub(sig_ref, 1));
     if sig.tail != NONE32 {
-        Fail::raise(werr(K_ENTRY, 0, 31));
+        Fail::raise(werr(K_ENTRY, 0, E_OPEN_ENTRY_ROW));
     }
     for i in 0..sig.eff_count {
         let effect = ctx.facts.eff(add(sig.eff_start, i));
@@ -1056,24 +1059,30 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
         if effect.name == ctx.syms.clock || effect.name == ctx.syms.stdout {
             let reference = ctx.facts.decl_of(effect.name);
             if reference == 0 || effect.arg_count != 0 || effect.label != NONE32 {
-                Fail::raise(werr(K_ENTRY, 0, 33));
+                Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
             }
             let decl = ctx.facts.decl(wrapping_sub(reference, 1));
             if !decl.linear || decl.gen_count != 0 || decl.op_count != 1 {
-                Fail::raise(werr(K_ENTRY, 0, 33));
+                Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
             }
             let op = ctx.facts.op(decl.op_start);
             let signature = ctx.facts.sig(op.sig);
             let result = ctx.default_ty(signature.result);
             if signature.gen_count != 0 || signature.eff_count != 0 {
-                Fail::raise(werr(K_ENTRY, 0, 33));
+                Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
             }
             let code = if effect.name == ctx.syms.clock {
                 if !ctx.names.spells(op.name, in "now_ns".as_bytes())
                     || signature.pn != 0
                     || ctx.types.name(result) != ctx.known.u64_
                 {
-                    Fail::raise(werr(K_ENTRY, 0, 33));
+                    Fail::raise(werr_syms(
+                        K_ENTRY,
+                        0,
+                        E_INVALID_HOST_CAPABILITY,
+                        entry,
+                        effect.name
+                    ));
                 }
                 HOST_CLOCK
             } else {
@@ -1085,7 +1094,13 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
                     || ctx.types.name(param.ty) != ctx.known.string
                     || !unit
                 {
-                    Fail::raise(werr(K_ENTRY, 0, 33));
+                    Fail::raise(werr_syms(
+                        K_ENTRY,
+                        0,
+                        E_INVALID_HOST_CAPABILITY,
+                        entry,
+                        effect.name
+                    ));
                 }
                 HOST_STDOUT
             };
@@ -1100,7 +1115,15 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
             }
             continue;
         }
-        Fail::raise(werr(K_ENTRY, 0, 33));
+        if effect.name == ctx.syms.trace {
+            Fail::raise(werr_syms(K_ENTRY, 0, E_INVALID_HOST_CAPABILITY, entry, effect.name));
+        }
+        let site = if ctx.names.has_prefix(effect.name, in "Ffi$".as_bytes()) {
+            E_FOREIGN_ENTRY_EFFECT
+        } else {
+            E_UNHANDLED_ENTRY_EFFECT
+        };
+        Fail::raise(werr_syms(K_ENTRY, 0, site, entry, effect.name));
     }
 }
 
