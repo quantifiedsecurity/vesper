@@ -299,6 +299,10 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             ("fn f() -> u64 { region r(cap = 4096) { 1 } }", Expect::Seed),
+            (
+                "fn f(x: u64) -> u64 { f64::from_bits(x).to_bits() }",
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",

@@ -728,6 +728,26 @@ fn main() -> (u8, u8, u8, u8) { (pick(1.5), pick(0.0), pick(-0.0), pick(2.0)) }"
 }
 
 #[test]
+fn inherent_bit_methods_preserve_ieee_words() {
+    agree_with(
+        "fn convert(x: f32) -> u32 { x.to_bits() }
+         fn from_bits_f64(x: u64) -> f64 { 1.0 }
+         fn main() -> (u32, u64, u32, u64, u64) {
+             (
+                 convert(f32::from_bits(0x7fa00001)),
+                 f64::from_bits(0x7ff0000000000001).to_bits(),
+                 (1.0f32 + 0.5f32).to_bits(),
+                 f64::from_bits(0x8000000000000000).to_bits(),
+                 from_bits_f64(0).to_bits()
+             )
+         }",
+        "(2141192193, 9218868437227405313, 1069547520, 9223372036854775808, 4607182418800017408)",
+    );
+    rejects("fn f(x: f32) { x.to_bits(1); }", "E0207");
+    rejects("fn f(x: u64) -> f32 { f32::from_bits(x) }", "E0200");
+}
+
+#[test]
 fn nested_tuples_take_float_kinds_from_the_context() {
     agree_with(
         "fn main() -> ((u32, u32), u32) { let t: ((f32, f32), f32) = ((0.1, 0.2), 0.3); let ((a, b), c) = t; ((to_bits_f32(a), to_bits_f32(b)), to_bits_f32(c)) }",

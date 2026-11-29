@@ -3679,6 +3679,13 @@ impl<'a> Parser<'a> {
                 }
                 K::Lower if self.surface && self.nth(1) == K::Bang => self.surface_macro_call(),
                 _ if self.at_tagged_literal() => self.tagged_literal(),
+                K::Lower
+                    if self.nth(1) == K::ColonColon
+                        && self.text(2) == "from_bits"
+                        && vesper_core::numeric::float::is_float_name(self.text(0)) =>
+                {
+                    ExprKind::Name(self.qualified_path())
+                }
                 _ if self.at_path_root() => {
                     // `self::m::f`, `super::m::T { .. }`, `@scope/name::m::E::V`.
                     let name = self.qualified_path();

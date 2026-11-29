@@ -106,6 +106,18 @@ impl FloatKind {
             Self::F64 => 64,
         }
     }
+    pub fn to_bits_intrinsic(self) -> &'static str {
+        match self {
+            Self::F32 => "to_bits_f32",
+            Self::F64 => "to_bits_f64",
+        }
+    }
+    pub fn from_bits_intrinsic(self) -> &'static str {
+        match self {
+            Self::F32 => "from_bits_f32",
+            Self::F64 => "from_bits_f64",
+        }
+    }
     /// Significand precision in bits, including the implicit bit.
     pub fn precision(self) -> u32 {
         match self {
@@ -418,7 +430,10 @@ pub fn bits_intrinsic(name: &str) -> Option<(bool, FloatKind)> {
     }
     Some((
         false,
-        FloatKind::from_name(name.strip_prefix("from_bits_")?)?,
+        FloatKind::from_name(
+            name.strip_prefix("from_bits_")
+                .or_else(|| name.strip_suffix("::from_bits"))?,
+        )?,
     ))
 }
 
