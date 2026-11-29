@@ -1,108 +1,48 @@
-//! Rust exit gap wave 1 lane 9 (#1506): slices, `Str`/`String` bytes and
-//! `ChunkSeq` in `@vesper/wasm-backend`, run under Wasmtime against the
-//! evaluator. The Rust backend (src/wasm_backend) refuses these programs.
-#[path = "common/check_harness.rs"]
-mod check_harness;
-#[path = "common/check_words.rs"]
-mod check_words;
-#[path = "common/corpus_shard.rs"]
-mod corpus_shard;
-#[path = "common/ir_words.rs"]
-mod ir_words;
-#[path = "common/wasm_words.rs"]
-mod wasm_words;
+//! Rust exit gap wave 1 lane 9 (#1506): slices, `Str`/`String` bytes,
+//! `ChunkSeq`, narrow and wide integers, constant tables and compiler
+//! packages in `@vesper/wasm-backend`, built by stage A (today's
+//! `@vesper/stage2`, built by the committed seed) and run under Wasmtime.
+//! Moved from the root package (#2904), where the Rust front end fed the
+//! backend and the Rust evaluator was the oracle: each answer below is the
+//! evaluator's, recorded at the move.
+mod support;
 
-use check_harness::*;
-use std::sync::OnceLock;
-use vesper::check::World;
-use vesper::wasm_backend::{EffectLowering, WasmOptions};
-use wasm_words::*;
+use support::programs::{answer, build, manifest};
+use support::{Ctx, with_large_stack};
 
-fn backend() -> &'static Entry {
-    static BACKEND: OnceLock<Entry> = OnceLock::new();
-    BACKEND.get_or_init(|| {
-        Package::load("packages/vesper-wasm-backend").entry("wasm_backend_compile", true)
-    })
-}
-
-fn configs() -> [WasmOptions; 2] {
-    let mk = |optimize| WasmOptions {
-        optimize,
-        effects: EffectLowering::Portable,
-        ..WasmOptions::default()
-    };
-    [mk(true), mk(false)]
-}
-
-/// `main` on the evaluator: its value's display, or "trap".
-fn evaluate(world: &World) -> String {
-    let mut r = vesper::runtime::Runtime::new(world);
-    r.fuel = 10_000_000;
-    match r.run("main", vec![]) {
-        Ok(v) => v.to_string(),
-        Err(_) => "trap".into(),
+/// Builds each program with stage A and checks `main`'s answer, except
+/// for the known Stage 2 gaps `(program, issue)`, which must still answer
+/// differently (refused, or a wrong answer) until their issue is fixed.
+fn check_answers(label: &str, programs: &[&str], answers: &[&str], gaps: &[(usize, u32)]) {
+    assert_eq!(
+        programs.len(),
+        answers.len(),
+        "{label}: one answer per program"
+    );
+    let mut failures = vec![];
+    for (i, (src, want)) in programs.iter().zip(answers).enumerate() {
+        let stem = format!("{label}-{i}");
+        let got = match build(&stem, &manifest(&stem, &[], &[]), src) {
+            Ok(component) => answer(&component, &Ctx::default()),
+            Err(e) => format!("refused: {e}"),
+        };
+        match gaps.iter().find(|(gap, _)| *gap == i) {
+            Some((_, issue)) if got == *want => failures.push(format!(
+                "{label} #{i} now answers like the evaluator: remove it from the gaps (#{issue})"
+            )),
+            Some(_) => {}
+            None if got != *want => {
+                failures.push(format!("{label} #{i}: wasm {got}, evaluator {want}\n{src}"))
+            }
+            None => {}
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// Run a nullary command `main` under Wasmtime: its scalar result's text
-/// (`3`, `true`, `()`), or "trap".
-fn run_main(component: &[u8]) -> String {
-    use wasmtime::component::{Component, Linker, Val};
-    let mut c = wasmtime::Config::new();
-    c.wasm_component_model(true);
-    c.consume_fuel(true);
-    let engine = wasmtime::Engine::new(&c).expect("engine");
-    let component = match Component::new(&engine, component) {
-        Ok(c) => c,
-        Err(e) => return format!("load: {e}"),
-    };
-    let linker = Linker::<()>::new(&engine);
-    let mut store = wasmtime::Store::new(&engine, ());
-    store.set_fuel(100_000_000).unwrap();
-    let instance = match linker.instantiate(&mut store, &component) {
-        Ok(i) => i,
-        Err(e) => return format!("instantiate: {e}"),
-    };
-    let iface = instance
-        .get_export_index(&mut store, None, vesper::wasm_backend::ENTRY_INTERFACE)
-        .expect("entry interface");
-    let main = instance
-        .get_export_index(&mut store, Some(&iface), "main")
-        .expect("main export");
-    let func = instance.get_func(&mut store, main).expect("main func");
-    let mut results = vec![Val::Bool(false); func.ty(&store).results().len()];
-    match func.call(&mut store, &[], &mut results) {
-        Ok(()) => match results.first() {
-            None => "()".into(),
-            Some(Val::S64(x)) => x.to_string(),
-            Some(Val::U64(x)) => x.to_string(),
-            Some(Val::U8(x)) => x.to_string(),
-            Some(Val::U32(x)) => x.to_string(),
-            Some(Val::Bool(x)) => x.to_string(),
-            Some(v) => format!("{v:?}"),
-        },
-        Err(_) => "trap".into(),
-    }
-}
-
-/// The port's module for `src` under `o`, or its refusal.
-fn port(src: &str, o: &WasmOptions) -> Result<(Vec<u8>, World), String> {
-    let p = vesper::parser::parse(src);
-    assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
-    let c = vesper::check::check(&p.module);
-    assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
-    let program = backend_program(&c.world, o).ok_or("optimize failed")?;
-    let input = wasm_input(&c.world, &program, "main", o).ok_or("not encodable")?;
-    match outcome(&backend().words(&input)) {
-        Outcome::Module { core, wit, .. } => Ok((wrap(core, &wit, o.world), c.world)),
-        o => Err(format!("{o:?}")),
-    }
-}
-
-/// Programs whose `main` runs the same under Wasmtime as on the evaluator.
-/// Each uses an operation Rust refuses (`Op::Seq` or an integer
-/// conversion). Indexing that can fail needs a `Fail` handler in `main`,
-/// which part 2 of #1289 ports, so these use the total forms.
+/// Programs that each use an operation the Rust wasm backend refused
+/// (`Op::Seq` or an integer conversion). Indexing that can fail needs a
+/// `Fail` handler in `main`, so these use the total forms.
 const SEED_PROGRAMS: &[&str] = &[
     // ChunkSeq push in a loop, a slice parameter, try_get.
     r#"fn sum(in s: Slice[u64]) -> u64 { let mut t: u64 = 0; for i in 0..s.len() { match s.try_get(i) { Option::Some(x) => { t = wrapping_add(t, x); }, Option::None => {} } } t }
@@ -193,34 +133,43 @@ fn main() -> u64 {
   if ok { d } else { 0 }
 }"#,
 ];
+/// The evaluator's answers to [`SEED_PROGRAMS`].
+const SEED_ANSWERS: &[&str] = &[
+    "328450",
+    "40003",
+    "1030910",
+    "3333933333",
+    "312",
+    "10",
+    "650777868607293011",
+    "7001215",
+    "56225",
+    "34201",
+    "570",
+    "129",
+    "6",
+    "trap",
+    "2",
+    "5",
+    "789",
+    "847805072790551",
+];
+/// Programs of [`SEED_PROGRAMS`] Stage 2 does not build or run like the
+/// evaluator yet: `String ==` (#2912) and `Atomic` operations (#2913).
+const SEED_GAPS: &[(usize, u32)] = &[(5, 2912), (12, 2913), (15, 2913)];
 
 #[test]
 fn sequences_and_strings_run_like_the_evaluator() {
-    let o = &configs()[0];
-    let shard = corpus_shard::Shard::from_environment();
-    for (i, src) in shard.keep(SEED_PROGRAMS.iter().enumerate()) {
-        let p = vesper::parser::parse(src);
-        let c = vesper::check::check(&p.module);
-        assert!(c.diagnostics.is_empty(), "#{i}: {:?}", c.diagnostics);
-        assert!(
-            matches!(
-                vesper::wasm_backend::compile(&c.world, "main", o),
-                Err(vesper::wasm_backend::WasmError::Unsupported {
-                    construct: vesper::wasm_backend::Unsupported::Operation,
-                    ..
-                })
-            ),
-            "#{i}: Rust now lowers this; compare byte for byte instead"
-        );
-        let (component, world) = port(src, o).unwrap_or_else(|e| panic!("#{i}: {e}\n{src}"));
-        let (got, expected) = (run_main(&component), evaluate(&world));
-        assert_eq!(got, expected, "#{i}: wasm vs evaluator\n{src}");
-    }
+    with_large_stack(|| check_answers("seq", SEED_PROGRAMS, SEED_ANSWERS, SEED_GAPS));
 }
+
+/// The evaluator's answer to `STR_LITERALS`.
+const STR_LITERALS_ANSWER: &str = "4369";
 
 #[test]
 fn str_literals_return_packed_views() {
-    let source = r#"
+    with_large_stack(|| {
+        let source = r#"
 fn word(flag: bool) -> Str {
     if flag { "open" } else { "é" }
 }
@@ -235,42 +184,39 @@ fn main() -> u64 {
                  wrapping_add(wrapping_mul(unicode.len(), 100), byte))
 }
 "#;
-    for options in configs() {
-        let (component, world) = port(source, &options).expect("compile Str literals");
-        assert_eq!(evaluate(&world), "4369");
-        assert_eq!(run_main(&component), "4369");
-    }
+        check_answers("str-literals", &[source], &[STR_LITERALS_ANSWER], &[]);
+    });
 }
+
+/// How the backend refuses a reachable mutable index view (`Invalid`, a
+/// WErr of kind 3 at lower.ves site 211).
+const VIEW_REFUSAL: &str = "WErr failed at site=211";
 
 #[test]
 fn mutable_element_views_are_refused_only_when_reached() {
-    if !corpus_shard::Shard::from_environment().contains(8) {
-        return;
-    }
-    let prefix = r#"fn set(inout x: u64) { x = 3; }
+    with_large_stack(|| {
+        let prefix = r#"fn set(inout x: u64) { x = 3; }
 fn by_index(inout s: ChunkSeq[u64]) eff [Fail[RuntimeError]] { set(inout s[0]); }
 "#;
-    for o in configs() {
         let unused = format!("{prefix}fn main() -> u64 {{ 7 }}");
-        let (component, _) = port(&unused, &o).expect("unused mutable views are encodable");
-        assert_eq!(run_main(&component), "7");
-
+        check_answers("views-unused", &[&unused], &["7"], &[]);
         let source = format!(
             "{prefix}fn main() -> u64 {{ let mut s = ChunkSeq::new[u64](); s.push(1); handle Fail[RuntimeError] in {{ by_index(inout s); }} with {{ return v => v, raise(e, k) => (), }}; s.len() }}"
         );
-        let Err(error) = port(&source, &o) else {
-            panic!("port accepted a reachable mutable index view: by_index");
-        };
-        assert!(error.contains("Invalid"), "{error}");
-    }
+        let error = build(
+            "views-reached",
+            &manifest("views-reached", &[], &[]),
+            &source,
+        )
+        .expect_err("stage A built a reachable mutable index view: by_index");
+        assert!(error.contains(VIEW_REFUSAL), "{error}");
+    });
 }
 
 #[test]
 fn try_get_mut_runs_like_the_evaluator() {
-    if !corpus_shard::Shard::from_environment().contains(9) {
-        return;
-    }
-    let source = r#"
+    with_large_stack(|| {
+        let source = r#"
 struct Pair { a: u64, b: u64 }
 fn set(inout x: u64) { x = 3; }
 fn main() -> u64 {
@@ -306,21 +252,13 @@ fn main() -> u64 {
     )
 }
 "#;
-    for o in configs() {
-        let (component, world) = port(source, &o).expect("compile try_get_mut");
-        let expected = evaluate(&world);
-        assert_ne!(expected, "trap");
-        assert_eq!(run_main(&component), expected);
-    }
+        check_answers("try-get-mut", &[source], &["39237"], &[]);
+    });
 }
 
-#[test]
-fn narrow_integers_run_like_the_evaluator() {
-    if !corpus_shard::Shard::from_environment().contains(10) {
-        return;
-    }
-    let programs: &[&str] = &[
-        r#"fn main() -> u64 {
+/// Narrow integers: wrapping, bit, rotate and checked arithmetic.
+const NARROW_PROGRAMS: &[&str] = &[
+    r#"fn main() -> u64 {
     let a: i8 = -100;
     let b: i8 = 30;
     let c: i8 = wrapping_add(a, b);
@@ -347,7 +285,7 @@ fn narrow_integers_run_like_the_evaluator() {
     acc = wrapping_add(wrapping_mul(acc, 31), wrapping_u64(widen_i64(n)));
     acc
 }"#,
-        r#"fn div_i32(x: i32, y: i32) -> i32 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / y }
+    r#"fn div_i32(x: i32, y: i32) -> i32 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / y }
 fn rem_i32(x: i32, y: i32) -> i32 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x % y }
 fn neg_i8(x: i8) -> i8 eff [Fail[ArithOverflow]] { -x }
 fn main() -> u64 {
@@ -367,24 +305,18 @@ fn main() -> u64 {
                  wrapping_add(wrapping_mul(wrapping_u64(widen_i64(r)), 100),
                               wrapping_add(wrapping_u64(ov), cmp)))
 }"#,
-    ];
-    for (idx, source) in programs.iter().enumerate() {
-        for (k, o) in configs().iter().enumerate() {
-            let (component, world) = port(source, o).unwrap_or_else(|e| panic!("[{idx}/{k}] {e}"));
-            let expected = evaluate(&world);
-            assert_ne!(expected, "trap", "[{idx}/{k}]");
-            assert_eq!(run_main(&component), expected, "[{idx}/{k}]");
-        }
-    }
-}
+];
+/// The evaluator's answers to [`NARROW_PROGRAMS`].
+const NARROW_ANSWERS: &[&str] = &["18446687213157802633", "18446744073709522294"];
 
 #[test]
-fn i128_runs_like_the_evaluator() {
-    if !corpus_shard::Shard::from_environment().contains(11) {
-        return;
-    }
-    let programs: &[&str] = &[
-        r#"fn main() -> u64 {
+fn narrow_integers_run_like_the_evaluator() {
+    with_large_stack(|| check_answers("narrow", NARROW_PROGRAMS, NARROW_ANSWERS, &[]));
+}
+
+/// `i128` arithmetic, shifts, rotations, comparisons and checked division.
+const I128_PROGRAMS: &[&str] = &[
+    r#"fn main() -> u64 {
     let a: i128 = -170141183460469231731687303715884105728;
     let b: i128 = 123456789012345678901234567890;
     let c: i128 = -98765432109876543210;
@@ -417,7 +349,7 @@ fn i128_runs_like_the_evaluator() {
     h = wrapping_add(wrapping_mul(h, 31), wrapping_u64(bit));
     wrapping_add(wrapping_mul(h, 31), cmp)
 }"#,
-        r#"fn div_i(x: i128, y: i128) -> i128 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / y }
+    r#"fn div_i(x: i128, y: i128) -> i128 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / y }
 fn rem_i(x: i128, y: i128) -> i128 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x % y }
 fn go() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let x: i128 = -100000000000000000000000007;
@@ -452,19 +384,17 @@ fn main() -> u64 {
     } with { return v => v, raise(e, k) => 333, };
     wrapping_add(ok, ov_min)
 }"#,
-    ];
-    for (idx, source) in programs.iter().enumerate() {
-        for (k, o) in configs().iter().enumerate() {
-            let (component, world) = port(source, o).unwrap_or_else(|e| panic!("[{idx}/{k}] {e}"));
-            let expected = evaluate(&world);
-            assert_ne!(expected, "trap", "[{idx}/{k}]");
-            assert_eq!(run_main(&component), expected, "[{idx}/{k}]");
-        }
-    }
+];
+/// The evaluator's answers to [`I128_PROGRAMS`].
+const I128_ANSWERS: &[&str] = &["12336353539322195767", "15991552546403869238"];
+
+#[test]
+fn i128_runs_like_the_evaluator() {
+    with_large_stack(|| check_answers("i128", I128_PROGRAMS, I128_ANSWERS, &[]));
 }
 
-/// `u128` as the port lowers it (a 16-byte block, #1508), against the
-/// evaluator. Rust refuses every one (`IntegerWidth`).
+/// `u128` as the backend lowers it (a 16-byte block, #1508). The Rust wasm
+/// backend refused every one (`IntegerWidth`).
 const WIDE_PROGRAMS: &[&str] = &[
     // `<<` below, at and past 64 bits, including 0.
     r#"fn hi(x: u128) -> u64 eff [Fail[ArithOverflow]] { wrapping_u64(x / 18446744073709551616) }
@@ -505,90 +435,59 @@ fn go() -> u64 eff [Fail[ArithOverflow]] { let big = widen_u128(1844674407370955
   wrapping_add(class(widen_u128(5)), wrapping_mul(f(big, big), 13)))) }
 fn main() -> u64 { handle Fail[ArithOverflow] in { go() } with { return v => v, raise(e, k) => 999, } }"#,
 ];
+/// The evaluator's answers to [`WIDE_PROGRAMS`].
+const WIDE_ANSWERS: &[&str] = &[
+    "15068197682734752280",
+    "11529475076970965514",
+    "10523351450992179872",
+];
 
 #[test]
 fn u128_runs_like_the_evaluator() {
-    let o = &configs()[0];
-    for (i, src) in WIDE_PROGRAMS.iter().enumerate() {
-        let p = vesper::parser::parse(src);
-        let c = vesper::check::check(&p.module);
-        assert!(c.diagnostics.is_empty(), "#{i}: {:?}", c.diagnostics);
-        assert!(
-            vesper::wasm_backend::compile(&c.world, "main", o).is_err(),
-            "#{i}: Rust now lowers this; compare byte for byte instead"
-        );
-        let (component, world) = port(src, o).unwrap_or_else(|e| panic!("#{i}: {e}\n{src}"));
-        let (got, expected) = (run_main(&component), evaluate(&world));
-        assert_eq!(got, expected, "#{i}: wasm vs evaluator\n{src}");
-    }
+    with_large_stack(|| check_answers("u128", WIDE_PROGRAMS, WIDE_ANSWERS, &[]));
 }
 
-/// The programs of `WASM_SEED_PROBE` (a file, or a directory of `.ves`
-/// files): the port's answer and the run against the evaluator.
-#[test]
-#[ignore]
-fn probe() {
-    let path = std::path::PathBuf::from(std::env::var("WASM_SEED_PROBE").expect("WASM_SEED_PROBE"));
-    let mut files = vec![];
-    if path.is_dir() {
-        for e in std::fs::read_dir(&path).unwrap() {
-            let p = e.unwrap().path();
-            if p.extension().is_some_and(|x| x == "ves") {
-                files.push(p);
-            }
-        }
-        files.sort();
-    } else {
-        files.push(path);
-    }
-    for file in files {
-        let src = std::fs::read_to_string(&file).unwrap();
-        for (k, o) in configs().iter().enumerate() {
-            match port(&src, o) {
-                Ok((component, world)) => eprintln!(
-                    "{} [{k}]: wasm {} evaluator {}",
-                    file.display(),
-                    run_main(&component),
-                    evaluate(&world)
-                ),
-                Err(e) => eprintln!("{} [{k}]: refused {e}", file.display()),
-            }
-        }
-    }
-}
-
-/// A compiler package built to wasm (lane 9 acceptance): a program over
-/// `@vesper/place-ir` (the place-IR reader and writer, and `@vesper/check-data`
-/// under it) compiles through the port, handlers and bit operators included,
-/// and runs like the evaluator. Rust refuses it (bit operators).
-#[test]
-fn place_ir_package_builds_and_runs() {
-    // One package: shard 0 runs it.
-    if !corpus_shard::Shard::from_environment().contains(0) {
-        return;
-    }
-    compare_package(
-        "place-ir",
-        "use @vesper/place-ir::{ place_ir_round_trip };\n\
-         fn main() -> u64 {\n\
-         \x20   let s = \"\";\n\
-         \x20   let words = place_ir_round_trip(in s.as_bytes());\n\
-         \x20   words.len()\n\
-         }\n",
+/// Builds `source` over the compiler package `@vesper/<name>` and checks
+/// `main`'s answer.
+fn check_package(name: &str, source: &str, want: &str) {
+    let stem = format!("{name}-main");
+    let component = build(&stem, &manifest(&stem, &[], &[name]), source)
+        .unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
+    assert_eq!(
+        answer(&component, &Ctx::default()),
+        want,
+        "{name}: wasm vs evaluator"
     );
 }
 
-/// Compile the compiler's dynamic-dispatch checker and run its trait and
-/// function-object lowering on real source. Hash every output word so the
-/// comparison covers its diagnostics and the complete lowered AST.
+/// A compiler package built to wasm (lane 9 acceptance): a program over
+/// `@vesper/place-ir` (the place-IR reader and writer, and
+/// `@vesper/check-data` under it), handlers and bit operators included.
+#[test]
+fn place_ir_package_builds_and_runs() {
+    with_large_stack(|| {
+        check_package(
+            "place-ir",
+            "use @vesper/place-ir::{ place_ir_round_trip };\n\
+             fn main() -> u64 {\n\
+             \x20   let s = \"\";\n\
+             \x20   let words = place_ir_round_trip(in s.as_bytes());\n\
+             \x20   words.len()\n\
+             }\n",
+            "75",
+        )
+    });
+}
+
+/// The compiler's dynamic-dispatch checker, run on real source: every
+/// output word is hashed, so the answer covers its diagnostics and the
+/// whole lowered AST.
 #[test]
 fn dyn_checker_package_builds_and_runs() {
-    if !corpus_shard::Shard::from_environment().contains(4) {
-        return;
-    }
-    compare_package(
-        "check-dyn",
-        r#"use @vesper/check-dyn::{ check_dyn };
+    with_large_stack(|| {
+        check_package(
+            "check-dyn",
+            r#"use @vesper/check-dyn::{ check_dyn };
 fn main() -> u64 {
     let words = check_dyn(in "trait T { fn f(in self) -> i64; } fn g(in x: dyn T) -> i64 { x.f() }", 1000000, 1);
     let mut digest: u64 = 1;
@@ -600,58 +499,15 @@ fn main() -> u64 {
     }
     digest
 }"#,
-    );
-}
-
-fn compare_package(name: &str, source: &str) {
-    let dep = std::fs::canonicalize(format!("packages/vesper-{name}")).expect("package");
-    let dir = std::env::temp_dir().join(format!("wasm-seed-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("src")).expect("source dir");
-    std::fs::write(
-        dir.join("Loom.toml"),
-        format!(
-            "[package]\nname = \"@wasm-seed/{name}-main\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n\
-             [dependencies]\n\"@vesper/{name}\" = {{ version = \"^0.1\", path = {:?} }}\n",
-            dep.display().to_string()
-        ),
-    )
-    .expect("Loom.toml");
-    std::fs::write(dir.join("src/main.ves"), source).expect("main.ves");
-    let assembled = vesper::packages::load(&dir).expect("load");
-    assert!(
-        assembled.ok(),
-        "{:?} {:?}",
-        assembled.diagnostics,
-        assembled.manifest_errors
-    );
-    let c = vesper::check::check(&assembled.module);
-    assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
-    let expected = evaluate(&c.world);
-    assert_ne!(expected, "trap", "{name} evaluator");
-    for (k, o) in configs().iter().enumerate() {
-        assert!(
-            vesper::wasm_backend::compile(&c.world, "main", o).is_err(),
-            "[{k}] Rust now lowers {name}; compare byte for byte instead"
-        );
-        let program = backend_program(&c.world, o).expect("optimize");
-        let input = wasm_input(&c.world, &program, "main", o).expect("encodable");
-        match outcome(&backend().words(&input)) {
-            Outcome::Module { core, wit, .. } => {
-                let component = wrap(core, &wit, o.world);
-                assert_eq!(run_main(&component), expected, "[{k}] wasm vs evaluator");
-            }
-            other => panic!("[{k}] port {other:?}"),
-        }
-    }
-    std::fs::remove_dir_all(&dir).expect("remove package dir");
+            "11880861783313577379",
+        )
+    });
 }
 
 #[test]
 fn const_tables_run_like_the_evaluator() {
-    if !corpus_shard::Shard::from_environment().contains(2) {
-        return;
-    }
-    let source = r#"
+    with_large_stack(|| {
+        let source = r#"
 const NONE32: u32 = 4294967295;
 struct Row { tag: u8, active: bool, id: u32, val: u64 }
 enum Kind { Empty, One(u64) }
@@ -672,33 +528,30 @@ fn main() -> u64 {
     )
 }
 "#;
-    for (k, o) in configs().iter().enumerate() {
-        let (component, world) = port(source, o).unwrap_or_else(|e| panic!("[{k}] {e}"));
-        let expected = evaluate(&world);
-        assert_ne!(expected, "trap", "[{k}]");
-        assert_eq!(run_main(&component), expected, "[{k}]");
-    }
+        check_answers("const-tables", &[source], &["4294967486"], &[]);
+    });
 }
 
 #[test]
 fn fip_and_ir_check_packages_build_and_run() {
-    if !corpus_shard::Shard::from_environment().contains(3) {
-        return;
-    }
-    compare_package(
-        "check-fip",
-        "use @vesper/check-fip::{ check_fip };\n\
-         fn main() -> u64 {\n\
-         \x20   let r = check_fip(in \"\");\n\
-         \x20   r.len()\n\
-         }\n",
-    );
-    compare_package(
-        "ir-check",
-        "use @vesper/ir-check::{ check_ir_words };\n\
-         fn main() -> u64 {\n\
-         \x20   let r = check_ir_words(in \"\");\n\
-         \x20   r.len()\n\
-         }\n",
-    );
+    with_large_stack(|| {
+        check_package(
+            "check-fip",
+            "use @vesper/check-fip::{ check_fip };\n\
+             fn main() -> u64 {\n\
+             \x20   let r = check_fip(in \"\");\n\
+             \x20   r.len()\n\
+             }\n",
+            "1",
+        );
+        check_package(
+            "ir-check",
+            "use @vesper/ir-check::{ check_ir_words };\n\
+             fn main() -> u64 {\n\
+             \x20   let r = check_ir_words(in \"\");\n\
+             \x20   r.len()\n\
+             }\n",
+            "1",
+        );
+    });
 }

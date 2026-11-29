@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod packages;
+pub mod programs;
 
 use std::path::{Path, PathBuf};
 
