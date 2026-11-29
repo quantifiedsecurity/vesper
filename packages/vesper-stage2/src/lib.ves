@@ -87,6 +87,13 @@ pub fn sugar_policy_exports_valid(
 }
 
 const OUTPUT_WRITE_FAILED: u64 = 4;
+// The output's heap limit in 64 KiB pages unless `VESPER_STAGE2_HEAP_PAGES`
+// names another. More than 65,536 pages (4 GiB) asks the backend for a
+// wide (64-bit) heap, which the frozen vwasm runner cannot load.
+const DEFAULT_HEAP_PAGES: u64 = 65535;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
 
 /// Load, assemble, and collect declarations of a Loom package from `root_dir`
 /// via `@vesper-std/fs`, returning `(module_count, fn_count, adt_count, diagnostic_bytes)`.
@@ -700,7 +707,37 @@ pub fn stage2_compile_dir(
     in out_wasm: Str,
     in entry_name: Str
 ) -> (u64, u64) eff [Ffi[StdFs]] {
-    stage2_compile_dir_impl(in root_dir, in out_wasm, in entry_name, false, false)
+    stage2_compile_dir_impl(
+        in root_dir,
+        in out_wasm,
+        in entry_name,
+        false,
+        false,
+        DEFAULT_HEAP_PAGES
+    )
+}
+
+// A decimal page count, or `DEFAULT_HEAP_PAGES` when it is empty or not
+// all digits.
+fn heap_pages_of(in text: Slice[u8]) -> u64 {
+    if text.len() == 0 {
+        return DEFAULT_HEAP_PAGES;
+    }
+    let mut pages: u64 = 0;
+    for i in 0..text.len() {
+        let digit = match text.try_get(i) {
+            Option::Some(byte_val) => byte_val,
+            Option::None => 0,
+        };
+        if digit < ASCII_ZERO || digit > ASCII_NINE {
+            return DEFAULT_HEAP_PAGES;
+        }
+        pages = wrapping_add(
+            wrapping_mul(pages, DECIMAL_BASE),
+            wrapping_sub(widen_u64(digit), widen_u64(ASCII_ZERO))
+        );
+    }
+    pages
 }
 
 /// Stage 2's front end for `entry_name` in the package at `root_dir`, up to
@@ -870,7 +907,8 @@ fn stage2_compile_dir_impl(
     in out_wasm: Str,
     in entry_name: Str,
     want_syms: bool,
-    want_core: bool
+    want_core: bool,
+    heap_pages: u64
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let mut stage_log = ChunkSeq::new[u8]();
     stage_log.reserve(4096);
@@ -894,7 +932,7 @@ fn stage2_compile_dir_impl(
         Option::Some(low) => low,
         Option::None => return fault,
     };
-    let mut facts = empty_facts(entry_sym, 65535, 65536, 50000000);
+    let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
     facts.calls = call_rows;
     facts.pairs = call_pairs;
     mark_mut_element_views(inout low);
@@ -1207,6 +1245,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(v) => v.as_bytes().len() > 0,
         Option::None => false,
     };
+    let heap_pages = match var(in "VESPER_STAGE2_HEAP_PAGES") {
+        Option::Some(v) => heap_pages_of(in v.as_bytes()),
+        Option::None => DEFAULT_HEAP_PAGES,
+    };
     let (code, val) = if n >= 4 {
         match arg(3) {
             Option::Some(s) =>
@@ -1215,7 +1257,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     in out_wasm.as_str(),
                     in s.as_str(),
                     want_syms,
-                    want_core
+                    want_core,
+                    heap_pages
                 ),
             Option::None =>
                 stage2_compile_dir_impl(
@@ -1223,7 +1266,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     in out_wasm.as_str(),
                     in "main",
                     want_syms,
-                    want_core
+                    want_core,
+                    heap_pages
                 ),
         }
     } else {
@@ -1232,7 +1276,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             in out_wasm.as_str(),
             in "main",
             want_syms,
-            want_core
+            want_core,
+            heap_pages
         )
     };
     if code == 0 {

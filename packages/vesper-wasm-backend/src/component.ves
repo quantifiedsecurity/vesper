@@ -7,16 +7,18 @@
 
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, w};
-use self::enc::{Code, ValTy, code_new, function_bytes, vt};
+use self::enc::{ABI_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
 use self::err::{WErr, werr};
 use self::lower::{L, body_each, body_n, get32};
-use self::host::{CLOCK_INTERFACE, STDOUT_INTERFACE, active, wit_imports};
+use self::host::{CLOCK_INTERFACE, Host, STDOUT_INTERFACE, abi_wide, active, wit_imports};
 use self::trace_host::{TRACE_INTERFACE};
 use self::plan::{Shape, prefixed_key};
 
 const NONE32: u32 = 4294967295;
 const K_UNSUPPORTED: u8 = 0;
 const K_ENTRY: u8 = 1;
+// An entry that passes values in memory on a wide heap.
+const E_WIDE_ENTRY: u64 = 26;
 const K_INVALID: u8 = 3;
 const U_EXPORT_TYPE: u8 = 12;
 
@@ -62,6 +64,7 @@ const OP_I64_GE_U: u8 = 90;
 const OP_I32_ADD: u8 = 106;
 const OP_I64_ADD: u8 = 124;
 const OP_I64_AND: u8 = 131;
+const OP_I64_GT_U: u8 = 86;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 const OP_I64_REINTERPRET_F64: u8 = 189;
@@ -1037,6 +1040,12 @@ fn export_realloc(inout lowerer: L) {
     let mut result_tys = ChunkSeq::new[ValTy]();
     result_tys.push(vt(VT_I32));
     let func = lowerer.builder.declare(in param_tys, in result_tys);
+    if abi_wide(in lowerer.host) {
+        let body = window_realloc(in lowerer.host);
+        lowerer.builder.define(func, in body_n(1, in body));
+        lowerer.builder.export_func(in "cabi_realloc".as_bytes(), func);
+        return;
+    }
     let mut code = code_new();
     code.get(3);
     code.op(OP_I64_EXTEND_I32_U);
@@ -1062,6 +1071,50 @@ fn export_realloc(inout lowerer: L) {
     lowerer.builder.export_func(in "cabi_realloc".as_bytes(), func);
 }
 
+// A wide heap's `cabi_realloc`: the host's lists go to the top of the
+// canonical ABI window in memory 1 (`host::abi_call` copies them over to
+// the heap's mirror), 8-byte aligned; trap when the window is full.
+fn window_realloc(in host: Host) -> Code {
+    let mut code = code_for(false);
+    code.global_get(host.abi_top);
+    code.set(4);
+    code.get(4);
+    code.get(3);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.i64_const(REALLOC_ALIGN_MASK);
+    code.op(OP_I64_ADD);
+    code.i64_const(-REALLOC_ALIGN_BYTES);
+    code.op(OP_I64_AND);
+    code.op(OP_I64_ADD);
+    code.global_set(host.abi_top);
+    code.global_get(host.abi_top);
+    code.u64_const(host.abi_end);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    code.op(OP_UNREACHABLE);
+    code.op(OP_END);
+    code.get(0);
+    code.open(OP_IF);
+    code.get(4);
+    code.op(OP_I32_WRAP_I64);
+    code.get(0);
+    code.get(1);
+    code.get(3);
+    code.get(1);
+    code.get(3);
+    code.op(OP_I32_LT_U);
+    code.op(OP_SELECT);
+    code.memory_copy_between(ABI_MEMORY, ABI_MEMORY);
+    code.op(OP_END);
+    code.get(4);
+    code.op(OP_I32_WRAP_I64);
+    code.op(OP_END);
+    code
+}
+
+const REALLOC_ALIGN_BYTES: i64 = 8;
+const REALLOC_ALIGN_MASK: i64 = 7;
+
 fn host_frame(
     inout lowerer: L,
     inout code: Code,
@@ -1077,7 +1130,7 @@ fn host_frame(
     code.i64_const(SLOT_BYTES);
     code.call(lowerer.alloc);
     code.tee(frame);
-    code.op(OP_I32_WRAP_I64);
+    code.addr();
     code.i64_const(wrapping_i64(slot));
     code.mem(OP_I64_STORE, ALIGN_I64, 0);
     code.get(frame);
@@ -1143,6 +1196,13 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
     if !unit {
         flat = flat_count(inout lowerer, result);
     }
+    // A wide heap's entry passes scalars only: values in memory would
+    // cross the canonical ABI through memory 1, which only host calls
+    // mirror (`host::abi_call`).
+    let wide = lowerer.heap_wide();
+    if wide && (scalars.len() != sig.pn || !(flat == 0 || shape.kind == SH_SCALAR)) {
+        Fail::raise(werr(K_ENTRY, 0, E_WIDE_ENTRY));
+    }
     let mut core_result = ChunkSeq::new[u8]();
     if flat == 0 {} else if shape.kind == SH_SCALAR {
         core_result.push(core_scalar(shape.scalar));
@@ -1165,7 +1225,7 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
     // Wrapper: canonical parameters -> uniform values -> entry -> result.
     let nparams = core_params.len();
     let mut locals = ChunkSeq::new[ValTy]();
-    let mut code = code_new();
+    let mut code = code_for(wide);
     let stdout = lowerer.ctx.syms.stdout;
     let stdout_slot = lowerer.host.stdout_slot;
     host_frame(inout lowerer, inout code, inout locals, nparams, stdout, stdout_slot);

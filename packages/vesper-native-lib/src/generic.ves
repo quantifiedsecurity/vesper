@@ -13,13 +13,11 @@
 // value or a `dyn` argument is planned here too, but the plain gate
 // (`frame_plan`) keeps it from the body hook.
 
-use @vesper/check-data::util::{
-    add, inc, n32, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at, w
-};
+use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{Types, Vars, display, vars_new};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
-use @vesper/place-ir::{Op, Program, Tag, put_names, put_types, read_program};
+use @vesper/place-ir::{Op, Program, Tag, put_names, put_types, read_program_sized};
 use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
     IVars, Syms, cmp_names, discover_roots, program_facts, syms_new
@@ -31,6 +29,7 @@ use @vesper/codegen-scalar::refusals::{WHY_ENUM_FACTS, WHY_INSTANCE, WHY_NO_GRAP
 use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED, result_home_words_of};
 use @vesper/check-layout::{layouts_new};
 use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
+use super::{OK};
 
 // The instance inputs carry no foreign-call facts (codegen-scalar's
 // `NO_FOREIGN`).
@@ -40,10 +39,8 @@ const NO_FOREIGN_FACTS: Str = "";
 // planning allocated (Stage 2's heap frees nothing by itself, and
 // hybrid_parse's instances outgrew the 4 GiB memory).
 const INSTANCE_WORDS_RESERVE: u64 = 1048576;
-// The hole `main_plans` reserves for the plans it keeps: this many bytes
-// per byte of the walk's program, and the room left beyond the copies.
-const MAIN_HOLE_INPUT_FACTOR: u64 = 2;
-const MAIN_HOLE_SLACK_BYTES: u64 = 16777216;
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
 // The bytes of one input word.
 const WORD_BYTES: u64 = 8;
 // A body plan entry's function and word count, before its words.
@@ -92,6 +89,143 @@ pub struct InstancePlans {
     // On the optimize path, a planned instance's plan words in `words`
     // are followed by its result homes entry (`status, n, n indexes`).
     pub why: ChunkSeq[u64],
+    // `INSTANCE_FACTS`: native-lib's answer with the facts file
+    // (`facts_answer`); empty otherwise.
+    pub facts: ChunkSeq[u8],
+}
+
+// What `instance_plans` does: everything; only the optimize path's
+// planner input, as a facts file (`facts_answer`), for a run of its own; or
+// everything but that planning, whose answer is given as a main file
+// (`main_file`, #2931).
+pub const INSTANCE_ALL: u64 = 0;
+pub const INSTANCE_FACTS: u64 = 1;
+pub const INSTANCE_GIVEN: u64 = 2;
+// A facts or main file's first word: whether the optimize path plans the
+// whole program (the rest of the file follows) or not (the file ends).
+const MAIN_NONE: u64 = 0;
+const MAIN_PLANNED: u64 = 1;
+
+// The facts file: `MAIN_PLANNED`, the program functions' count and their
+// `plannable` flags (one byte each), the foreign-call facts' length and
+// bytes, then the planner input (`main_input`: the walk's `prefix`, then
+// the facts words `o`); or `MAIN_NONE` alone. Built once, as native-lib's
+// answer (`OK`, its length, then the file): the planner input of a
+// compiler-sized program is hundreds of MiB (#2931).
+fn facts_answer(
+    in can: Slice[u8],
+    in foreign: Slice[u8],
+    in prefix: Slice[u8],
+    in o: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
+    let file_len = add(
+        add(add(can.len(), foreign.len()), add(prefix.len(), wrapping_mul(o.len(), WORD_BYTES))),
+        wrapping_mul(FACTS_HEADER_WORDS, WORD_BYTES)
+    );
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](add(
+        file_len,
+        wrapping_mul(ANSWER_HEADER_WORDS, WORD_BYTES)
+    ));
+    put_word(inout out, OK);
+    put_word(inout out, file_len);
+    put_word(inout out, MAIN_PLANNED);
+    put_word(inout out, can.len());
+    out.extend(in can);
+    put_word(inout out, foreign.len());
+    out.extend(in foreign);
+    out.extend(in prefix);
+    put_words_raw(inout out, in o);
+    out
+}
+
+// An answer's words before its bytes: the status and their length.
+const ANSWER_HEADER_WORDS: u64 = 2;
+
+// A facts file's words besides its bytes: the flag and two lengths.
+const FACTS_HEADER_WORDS: u64 = 3;
+
+fn put_word(inout out: ChunkSeq[u8], word: u64) {
+    let at = out.len();
+    out.resize(add(at, WORD_BYTES), 0);
+    let ok = out.try_write_u64_le(at, word);
+}
+
+// The main file for facts file `facts`: `MAIN_PLANNED` and `main_plans`'
+// two answers, each as its length and words; or `MAIN_NONE` alone. Empty
+// for a malformed facts file.
+pub fn main_file(in facts: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let flag = word_of(in facts, 0);
+    if flag != MAIN_PLANNED {
+        put_word(inout out, MAIN_NONE);
+        return out;
+    }
+    let n = word_of(in facts, WORD_BYTES);
+    let can_start = wrapping_mul(2, WORD_BYTES);
+    let can_end = add(can_start, n);
+    let foreign_len = word_of(in facts, can_end);
+    let foreign_start = add(can_end, WORD_BYTES);
+    let foreign_end = add(foreign_start, foreign_len);
+    if can_end < can_start || foreign_end < foreign_start || foreign_end > facts.len() {
+        return out;
+    }
+    let (main, why) = main_from_input(
+        in facts[foreign_end..facts.len()],
+        in facts[can_start..can_end],
+        in facts[foreign_start..foreign_end]
+    );
+    out.reserve(wrapping_mul(add(add(main.len(), why.len()), MAIN_FILE_HEADER_WORDS), WORD_BYTES));
+    put_word(inout out, MAIN_PLANNED);
+    put_words(inout out, in main);
+    put_words(inout out, in why);
+    out
+}
+
+// A main file's words besides its two answers: the flag and their lengths.
+const MAIN_FILE_HEADER_WORDS: u64 = 3;
+
+fn put_words(inout out: ChunkSeq[u8], in words: ChunkSeq[u64]) {
+    put_word(inout out, words.len());
+    let at = out.len();
+    out.resize(add(at, wrapping_mul(words.len(), WORD_BYTES)), 0);
+    for i in 0..words.len() {
+        let ok = out.try_write_u64_le(add(at, wrapping_mul(i, WORD_BYTES)), u64_of(in words, i));
+    }
+}
+
+// The little-endian word at byte `pos`, or 0 past the end.
+fn word_of(in bytes: Slice[u8], pos: u64) -> u64 {
+    match bytes.try_read_u64_le(pos) {
+        Option::Some(word) => word,
+        Option::None => 0,
+    }
+}
+
+// `main_plans`' answers from main file `main` (`main_file`); `ok` false
+// when the file does not hold them.
+fn main_of(in main: Slice[u8]) -> (bool, ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut plans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut why: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if word_of(in main, 0) != MAIN_PLANNED {
+        return (false, plans, why);
+    }
+    let n = word_of(in main, WORD_BYTES);
+    let plans_at = wrapping_mul(2, WORD_BYTES);
+    let why_n_at = add(plans_at, wrapping_mul(n, WORD_BYTES));
+    let m = word_of(in main, why_n_at);
+    let why_at = add(why_n_at, WORD_BYTES);
+    if add(why_at, wrapping_mul(m, WORD_BYTES)) > main.len() {
+        return (false, plans, why);
+    }
+    plans.reserve(n);
+    for i in 0..n {
+        plans.push(word_of(in main, add(plans_at, wrapping_mul(i, WORD_BYTES))));
+    }
+    why.reserve(m);
+    for i in 0..m {
+        why.push(word_of(in main, add(why_at, wrapping_mul(i, WORD_BYTES))));
+    }
+    (true, plans, why)
 }
 
 // The generic instances' plans over the walk's calls input `walk`, whose
@@ -103,7 +237,9 @@ pub fn instance_plans(
     in foreign: Slice[u8],
     count: u64,
     optimize: bool,
-    executable: bool
+    executable: bool,
+    mode: u64,
+    in main_given: Slice[u8]
 ) -> InstancePlans {
     let mut out = InstancePlans {
         main: ChunkSeq::new[u64](),
@@ -112,13 +248,14 @@ pub fn instance_plans(
         at: ChunkSeq::new[u64](),
         generic: ChunkSeq::new[u64](),
         why: ChunkSeq::new[u64](),
+        facts: ChunkSeq::new[u8](),
     };
     out.at.resize(count, NO_INSTANCE_PLAN);
     out.generic.resize(count, 0);
     out.why.resize(count, why_of(WHY_INSTANCE, 0));
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in walk);
-    let p = read_program(inout r, in walk, in c);
+    let p = read_program_sized(inout r, in walk, in c);
     let program_end = r.pos;
     let calls = read_calls(inout r, in walk, in c);
     let k = syms_new(inout c.names);
@@ -171,7 +308,21 @@ pub fn instance_plans(
     }
     let mut ls = layouts_new();
     let abis = instance_abis(inout ls, inout c, in calls, k, in found, in roots, optimize);
-    if optimize {
+    if optimize && mode == INSTANCE_FACTS {
+        let (o, can) = main_facts(inout c, in p, in calls, k, in abis);
+        out.facts = facts_answer(in can.as_slice(), in foreign, in walk[0..program_end], in o);
+        return out;
+    }
+    if mode == INSTANCE_FACTS {
+        return out;
+    }
+    if optimize && mode == INSTANCE_GIVEN {
+        let (ok, main, main_why) = main_of(in main_given);
+        if ok {
+            out.main = main;
+            out.main_why = main_why;
+        }
+    } else if optimize {
         let (main, main_why) = main_plans(
             inout c,
             in p,
@@ -587,11 +738,49 @@ fn main_plans(
     in prefix: Slice[u8],
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let (input, can) = main_input(inout c, in p, in calls, k, in abis, in prefix);
+    main_from_input(in input.as_slice(), in can.as_slice(), in foreign)
+}
+
+// The planner input of `main_plans` (the walk's context and program
+// `prefix`, then the small-enum facts of the whole program) and, per
+// program function, whether the facts can describe its graph
+// (`plannable`, 1 or 0).
+fn main_input(
+    inout c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    k: Syms,
+    in abis: Abis,
+    in prefix: Slice[u8]
+) -> (ChunkSeq[u8], ChunkSeq[u8]) {
+    let (o, can) = main_facts(inout c, in p, in calls, k, in abis);
+    let base = prefix.len();
+    let mut input: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](add(
+        base,
+        wrapping_mul(o.len(), WORD_BYTES)
+    ));
+    input.extend(in prefix);
+    put_words_raw(inout input, in o);
+    (input, can)
+}
+
+// The small-enum facts words of the whole program and the program
+// functions' `plannable` flags, for `main_input`.
+fn main_facts(
+    inout c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    k: Syms,
+    in abis: Abis
+) -> (ChunkSeq[u64], ChunkSeq[u8]) {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut can: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](p.fn_count());
     for fi in 0..p.fn_count() {
         rows.push(fi);
         keys.push(p.function(fi).name);
+        can.push(if plannable(in calls, in p, fi) { 1 } else { 0 });
     }
     // The facts name functions by their text, so they follow the walk's
     // own context and program as they are.
@@ -608,28 +797,32 @@ fn main_plans(
         rows.len(),
         in vars_new()
     );
-    // Everything from here to the copy of the plans is scratch (about 2 GiB
-    // for hybrid_parse): the plans are copied into a hole reserved before
-    // it, and the heap is reset past the hole.
-    let size = add(wrapping_mul(prefix.len(), MAIN_HOLE_INPUT_FACTOR), MAIN_HOLE_SLACK_BYTES);
-    let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let hole_end = if stage2_heap_mark() != 0 {
-        hole.reserve(size);
-        stage2_heap_mark()
-    } else {
-        0
-    };
-    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    input.extend(in prefix);
-    let base = input.len();
-    input.resize(add(base, wrapping_mul(o.len(), WORD_BYTES)), 0);
-    for i in 0..o.len() {
-        let ok = input.try_write_u64_le(add(base, wrapping_mul(i, WORD_BYTES)), u64_of(in o, i));
+    (o, can)
+}
+
+// Appends `words` to `out`, little-endian, written into place.
+fn put_words_raw(inout out: ChunkSeq[u8], in words: ChunkSeq[u64]) {
+    let at = out.len();
+    out.resize(add(at, wrapping_mul(words.len(), WORD_BYTES)), 0);
+    for i in 0..words.len() {
+        let ok = out.try_write_u64_le(add(at, wrapping_mul(i, WORD_BYTES)), u64_of(in words, i));
     }
-    // Past the input: the planner's scratch, freed once the plans are in
-    // the hole.
+}
+
+// `main_plans` from its planner input `input` and the program functions'
+// `plannable` flags `can` (`main_input`).
+pub fn main_from_input(
+    in input: Slice[u8],
+    in can: Slice[u8],
+    in foreign: Slice[u8]
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let fn_count = can.len();
+    // Everything from here to the copy of the plans is scratch (about 2 GiB
+    // for hybrid_parse): the plans are copied to the heap's top, the heap is
+    // reset here, and they are copied back down (no hole reserved for them,
+    // which took twice the input, #2931).
     let planned_from = stage2_heap_mark();
-    let (plans, whys) = codegen_scalar_body_plan_bytes_why(in input.as_slice(), in foreign);
+    let (plans, whys) = codegen_scalar_body_plan_bytes_why(in input, in foreign);
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut why = whys;
     let mut j: u64 = 0;
@@ -642,7 +835,7 @@ fn main_plans(
         let start = add(j, PLAN_HEADER_WORDS);
         // A handler's nested calls (`NESTED_CALLS_ENTRY`) name no graph
         // of `p`; they pass through for `call_words_of`.
-        if function >= NESTED_CALLS_ENTRY || plannable(in calls, in p, function) {
+        if function >= NESTED_CALLS_ENTRY || can_plan(in can, function) {
             for x in j..add(start, n) {
                 out.push(u64_of(in plans, x));
             }
@@ -651,65 +844,58 @@ fn main_plans(
         }
         j = add(start, n);
     }
-    let bytes = wrapping_mul(add(out.len(), why.len()), WORD_BYTES);
-    if hole_end == 0 || add(bytes, MAIN_HOLE_SLACK_BYTES) > size {
-        push_homes(inout out, in input, p.fn_count());
-        return (out, why);
-    }
-    // The plans go into the hole first, and the planner's scratch is freed
-    // before `result_home_words`, whose own scratch is about as large
-    // (aegis, ebpf, fmt and highlight ran out of memory with both); the
-    // input stays.
-    let outside = stage2_heap_swap(wrapping_sub(hole_end, size));
-    let mut kept_plans: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](out.len());
-    kept_plans.extend(in out.as_slice());
-    let mut kept_why: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](why.len());
-    kept_why.extend(in why.as_slice());
-    let kept_end = stage2_heap_mark();
-    let _ = stage2_heap_swap(outside);
-    if kept_end > hole_end {
-        // The copies ran past the hole: keep the scratch.
-        push_homes(inout out, in input, p.fn_count());
-        return (out, why);
-    }
-    stage2_heap_reset(planned_from);
-    let homes = planned_homes(in kept_plans, in input, p.fn_count());
-    let words = add(add(kept_plans.len(), PLAN_HEADER_WORDS), homes.len());
-    if add(add(kept_end, wrapping_mul(words, WORD_BYTES)), MAIN_HOLE_SLACK_BYTES) > hole_end {
-        kept_plans.push(HOMES_ENTRY);
-        kept_plans.push(homes.len());
-        kept_plans.extend(in homes.as_slice());
-        return (kept_plans, kept_why);
-    }
-    let outside = stage2_heap_swap(kept_end);
-    let mut kept_out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](words);
-    kept_out.extend(in kept_plans.as_slice());
-    kept_out.push(HOMES_ENTRY);
-    kept_out.push(homes.len());
-    kept_out.extend(in homes.as_slice());
-    let out_end = stage2_heap_mark();
-    let _ = stage2_heap_swap(outside);
-    if out_end > hole_end {
-        // The copy ran past the hole: keep the scratch.
-        return (kept_out, kept_why);
-    }
-    stage2_heap_reset(hole_end);
-    (kept_out, kept_why)
+    // The planner's scratch is freed before `result_home_words`, whose own
+    // scratch is about as large (aegis, ebpf, fmt and highlight ran out of
+    // memory with both); the input stays.
+    let (kept_plans, kept_why) = keep_two(in out, in why, planned_from);
+    let homes_from = stage2_heap_mark();
+    let homes = planned_homes(in kept_plans, in input, fn_count);
+    let mut with_homes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](add(
+        add(kept_plans.len(), PLAN_HEADER_WORDS),
+        homes.len()
+    ));
+    with_homes.extend(in kept_plans.as_slice());
+    with_homes.push(HOMES_ENTRY);
+    with_homes.push(homes.len());
+    with_homes.extend(in homes.as_slice());
+    keep_two(in with_homes, in kept_why, homes_from)
 }
 
-// Appends the result homes of `input`'s graphs to plan words `out`, as
-// their `HOMES_ENTRY` entry.
-fn push_homes(inout out: ChunkSeq[u64], in input: ChunkSeq[u8], count: u64) {
-    let homes = planned_homes(in out, in input, count);
-    out.push(HOMES_ENTRY);
-    out.push(homes.len());
-    out.extend(in homes.as_slice());
+// `a` and `b` kept below `from` and everything above it freed: copied to
+// the heap's top, then, once the copies are known to fit between `from`
+// and the top, back down to `from`. Copies that do not fit stay where
+// they are; outside Stage 2's heap nothing is freed.
+fn keep_two(in a: ChunkSeq[u64], in b: ChunkSeq[u64], from: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let top = stage2_heap_mark();
+    let high_a = dup_u64s(in a);
+    let high_b = dup_u64s(in b);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return (high_a, high_b);
+    }
+    stage2_heap_reset(from);
+    (dup_u64s(in high_a), dup_u64s(in high_b))
+}
+
+fn dup_u64s(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::with_capacity[u64](seq.len());
+    out.extend(in seq.as_slice());
+    out
+}
+
+// Whether `can` (`main_input`) flags program function `function` as one
+// the small-enum facts can plan.
+fn can_plan(in can: Slice[u8], function: u64) -> bool {
+    match can.try_get(function) {
+        Option::Some(flag) => flag != 0,
+        Option::None => false,
+    }
 }
 
 // The result homes of the graphs that `plans` (body plan entries) has a
 // plan for, out of `count` program graphs: `plan` is not run on the graphs
 // the plain gate keeps from the hook (#2893).
-fn planned_homes(in plans: ChunkSeq[u64], in input: ChunkSeq[u8], count: u64) -> ChunkSeq[u64] {
+fn planned_homes(in plans: ChunkSeq[u64], in input: Slice[u8], count: u64) -> ChunkSeq[u64] {
     let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
     want.resize(count, 0);
     let mut j: u64 = 0;
@@ -723,7 +909,7 @@ fn planned_homes(in plans: ChunkSeq[u64], in input: ChunkSeq[u8], count: u64) ->
         }
         j = add(add(j, PLAN_HEADER_WORDS), u64_of(in plans, inc(j)));
     }
-    result_home_words_of(in input.as_slice(), in want.as_slice(), true)
+    result_home_words_of(in input, in want.as_slice(), true)
 }
 
 // `put_program_section`'s pool and path tables.

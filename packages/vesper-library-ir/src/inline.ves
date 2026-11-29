@@ -13,7 +13,9 @@
 // projections, call types, operation payloads, handled expressions) come
 // from it when an inlined instruction is read back.
 
-use @vesper/check-data::util::{add, fold, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, fold, inc, le_word_at, n32, push_decimal, stage2_heap_mark, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute, substitute_row, vars_new};
 use @vesper/check-data::world::{Bounds, World, bounds_new};
@@ -1304,8 +1306,8 @@ struct Rd {
 }
 
 impl Rd {
-    fn next(inout self, in words: ChunkSeq[u64]) -> u64 {
-        let x = u64_at(in words, self.at);
+    fn next(inout self, in words: Slice[u8]) -> u64 {
+        let x = le_word_at(in words, wrapping_mul(self.at, WORD_BYTES));
         self.at = inc(self.at);
         x
     }
@@ -1316,7 +1318,7 @@ impl Rd {
 }
 
 // The output's name table, as symbols.
-fn read_names(inout rd: Rd, in words: ChunkSeq[u64], inout names: Names) -> ChunkSeq[u32] {
+fn read_names(inout rd: Rd, in words: Slice[u8], inout names: Names) -> ChunkSeq[u32] {
     let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let count = rd.next(in words);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1353,7 +1355,7 @@ impl Back {
 // A path of names from the output (n, names), as a new path row; the
 // empty path stays path 0, as the program section keeps it (ir_words,
 // which `scalar_enums` reads as "no projection").
-fn read_path(inout p: Program, inout rd: Rd, in words: ChunkSeq[u64], in back: Back) -> u64 {
+fn read_path(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Back) -> u64 {
     let n = rd.next(in words);
     if n == 0 && p.path_count() != 0 && p.path(EMPTY_PATH).n == 0 {
         return EMPTY_PATH;
@@ -1383,7 +1385,7 @@ fn put_literal(inout p: Program, in e: Enc, o: u64) {
 
 // An output pattern (kind, parts, span) as a place-ir pattern (kind, span,
 // parts).
-fn read_pattern(inout p: Program, inout rd: Rd, in words: ChunkSeq[u64], in back: Back, in e: Enc) {
+fn read_pattern(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Back, in e: Enc) {
     let kind = rd.next(in words);
     let at = p.ops.len();
     let mut pk: u8 = Pat::Literal;
@@ -1427,7 +1429,7 @@ fn read_pattern(inout p: Program, inout rd: Rd, in words: ChunkSeq[u64], in back
 
 // Output arguments (n, (value, pass, has place, root, path)) as place-ir
 // arguments (n, (pass, value, root + 1, path)).
-fn read_args(inout p: Program, inout rd: Rd, in words: ChunkSeq[u64], in back: Back) {
+fn read_args(inout p: Program, inout rd: Rd, in words: Slice[u8], in back: Back) {
     let n = rd.next(in words);
     p.put(n, Tag::Raw);
     for k in 0..n {
@@ -1446,7 +1448,7 @@ fn read_args(inout p: Program, inout rd: Rd, in words: ChunkSeq[u64], in back: B
     }
 }
 
-fn read_values(inout p: Program, inout rd: Rd, in words: ChunkSeq[u64]) {
+fn read_values(inout p: Program, inout rd: Rd, in words: Slice[u8]) {
     let n = rd.next(in words);
     p.put(n, Tag::Raw);
     for k in 0..n {
@@ -1468,7 +1470,7 @@ fn read_instruction(
     inout p: Program,
     inout names: Names,
     inout rd: Rd,
-    in words: ChunkSeq[u64],
+    in words: Slice[u8],
     in back: Back,
     in e: Enc
 ) {
@@ -1622,7 +1624,7 @@ fn read_instruction(
 fn read_terminator(
     inout p: Program,
     inout rd: Rd,
-    in words: ChunkSeq[u64],
+    in words: Slice[u8],
     in back: Back,
     in e: Enc
 ) -> u8 {
@@ -1713,7 +1715,7 @@ fn read_function(
     inout p: Program,
     inout names: Names,
     inout rd: Rd,
-    in words: ChunkSeq[u64],
+    in words: Slice[u8],
     in back: Back,
     in e: Enc,
     fi: u64
@@ -1800,11 +1802,288 @@ pub fn inline_program(
     let mut e = enc_new();
     let bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
     let words = inline_for_program_words(in bytes.as_slice());
+    let word_bytes = words_as_bytes(in words);
+    inline_apply(inout p, inout names, in e, in word_bytes.as_slice())
+}
+
+// `inline_program`'s first step alone: the inliner's input for `p`, as
+// @vesper/ir-inline `inline_for_program_words` reads it. A host that runs
+// the inliner in a process of its own (#2931) writes these bytes, and
+// `inline_program_from_words` applies the inliner's words.
+pub fn inline_input_bytes(
+    inout p: Program,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    in calls: Calls
+) -> ChunkSeq[u8] {
+    let mut e = enc_new();
+    encode(inout e, inout names, inout t, in wd, in p, in calls)
+}
+
+// `inline_program` with the inliner's answer `words` for `p`'s
+// `inline_input_bytes` given: the encoder runs again (for its tables, as
+// the first run made them), and the words are applied.
+pub fn inline_program_from_words(
+    inout p: Program,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    in calls: Calls,
+    in words: ChunkSeq[u64]
+) -> bool {
+    let mut e = enc_new();
+    let _bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
+    let word_bytes = words_as_bytes(in words);
+    inline_apply(inout p, inout names, in e, in word_bytes.as_slice())
+}
+
+// The inliner's words as little-endian bytes, which `inline_apply` reads
+// (a compiler-sized program's words come from a file as bytes, #2931).
+fn words_as_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.resize(wrapping_mul(words.len(), WORD_BYTES), 0);
+    for i in 0..words.len() {
+        let _ok = out.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in words, i));
+    }
+    out
+}
+
+// The encoder's tables that `inline_apply` reads, after encoding the
+// program as `inline_input` does (which interns into `names` and `t`).
+pub struct ApplyTables {
+    e: Enc,
+}
+
+pub fn apply_tables(
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    in p: Program,
+    in calls: Calls
+) -> ApplyTables {
+    let mut e = enc_new();
+    let _bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
+    ApplyTables { e: e }
+}
+
+// A copy with only what `inline_apply` reads (`type_ids`, `opq_inst`,
+// `opq_lit`), each one bulk copy.
+pub fn apply_tables_kept(in a: ApplyTables) -> ApplyTables {
+    let mut e = enc_new();
+    e.type_ids = dup_u32(in a.e.type_ids);
+    e.opq_inst = dup_u64(in a.e.opq_inst);
+    e.opq_lit = dup_u64(in a.e.opq_lit);
+    ApplyTables { e: e }
+}
+
+// The instructions the tables' opaque values take as templates
+// (`opq_inst`), with their operands, one row per opaque value. A
+// compaction re-reads the program, which numbers its instructions afresh
+// and keeps only those in function bodies, so the templates are copied out
+// before it and put back after (`templates_into`).
+pub struct Templates {
+    insts: ChunkSeq[InstRow],
+    ops: ChunkSeq[u64],
+    tags: ChunkSeq[u8],
+}
+
+pub fn templates_of(in p: Program, in t: ApplyTables) -> Templates {
+    let n = t.e.opq_inst.len();
+    let mut out = Templates {
+        insts: ChunkSeq::with_capacity[InstRow](n),
+        ops: ChunkSeq::new[u64](),
+        tags: ChunkSeq::new[u8](),
+    };
+    for o in 0..n {
+        let i = u64_at(in t.e.opq_inst, o);
+        let x = if i == NONE64 {
+            no_template()
+        } else {
+            p.inst(i)
+        };
+        let a = out.ops.len();
+        for k in x.a..add(x.a, x.n) {
+            out.ops.push(p.op(k));
+            out.tags.push(p.tag(k));
+        }
+        out.insts.push(InstRow {
+            dest: x.dest,
+            ty: x.ty,
+            s0: x.s0,
+            s1: x.s1,
+            has_token: x.has_token,
+            tin: x.tin,
+            tout: x.tout,
+            fallible: x.fallible,
+            op: x.op,
+            a: a,
+            n: x.n
+        });
+    }
+    out
+}
+
+// The templates `tpl` appended to `p`, past its function bodies, and
+// `t`'s opaque values pointed at them.
+pub fn templates_into(inout p: Program, inout t: ApplyTables, in tpl: Templates) {
+    for o in 0..tpl.insts.len() {
+        if u64_at(in t.e.opq_inst, o) == NONE64 {
+            continue;
+        }
+        let x = match tpl.insts.try_get(o) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let a = p.ops.len();
+        for k in x.a..add(x.a, x.n) {
+            p.put(u64_at(in tpl.ops, k), u8_at(in tpl.tags, k));
+        }
+        set64(inout t.e.opq_inst, o, p.insts.len());
+        p.insts.push(InstRow {
+            dest: x.dest,
+            ty: x.ty,
+            s0: x.s0,
+            s1: x.s1,
+            has_token: x.has_token,
+            tin: x.tin,
+            tout: x.tout,
+            fallible: x.fallible,
+            op: x.op,
+            a: a,
+            n: x.n
+        });
+    }
+}
+
+// The row of an opaque value with no template yet.
+fn no_template() -> InstRow {
+    InstRow {
+        dest: 0,
+        ty: 0,
+        s0: 0,
+        s1: 0,
+        has_token: 0,
+        tin: 0,
+        tout: 0,
+        fallible: 0,
+        op: Op::Unit,
+        a: 0,
+        n: 0
+    }
+}
+
+fn dup_u32(in seq: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut out = ChunkSeq::with_capacity[u32](seq.len());
+    out.extend(in seq.as_slice());
+    out
+}
+
+fn dup_u64(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::with_capacity[u64](seq.len());
+    out.extend(in seq.as_slice());
+    out
+}
+
+// `inline_apply` in steps, for a program whose applied functions outgrow
+// Stage 2's heap in one go (#2931): `apply_start` reads the report and the
+// name table, `apply_some` applies functions until the heap passes a
+// limit, and between steps the caller may compact the program.
+pub struct ApplyAt {
+    state: u64,
+    // the output's name table as symbols, the next word and function
+    syms: ChunkSeq[u32],
+    at: u64,
+    next_fn: u64,
+    fn_count: u64,
+}
+
+// `ApplyAt::state`: more functions to apply, all applied, or the output
+// does not list the program's functions in order.
+pub enum ApplyState: _ {
+    Running = 0,
+    Done = 1,
+    Mismatch = 2,
+}
+
+pub fn apply_start(in p: Program, inout names: Names, in words: Slice[u8]) -> ApplyAt {
     let mut rd = Rd { at: 0 };
     let report_len = rd.next(in words);
     // The report follows its length word.
-    let sites = u64_at(in words, inc(REPORT_SITES));
-    let constants = u64_at(in words, inc(REPORT_CONSTANTS));
+    let sites = le_word_at(in words, wrapping_mul(inc(REPORT_SITES), WORD_BYTES));
+    let constants = le_word_at(in words, wrapping_mul(inc(REPORT_CONSTANTS), WORD_BYTES));
+    if sites == 0 && constants == 0 {
+        return ApplyAt {
+            state: ApplyState::Done,
+            syms: ChunkSeq::new[u32](),
+            at: 0,
+            next_fn: 0,
+            fn_count: 0,
+        };
+    }
+    rd.skip(report_len);
+    let syms = read_names(inout rd, in words, inout names);
+    let nf = rd.next(in words);
+    let state = if nf != p.fn_count() {
+        ApplyState::Mismatch
+    } else if nf == 0 {
+        ApplyState::Done
+    } else {
+        ApplyState::Running
+    };
+    ApplyAt { state: state, syms: syms, at: rd.at, next_fn: 0, fn_count: nf }
+}
+
+// Functions from `a.next_fn` on, until the heap passes `limit` (0: no
+// limit) after one.
+pub fn apply_some(
+    inout p: Program,
+    inout names: Names,
+    in t: ApplyTables,
+    in words: Slice[u8],
+    in a: ApplyAt,
+    limit: u64
+) -> ApplyAt {
+    let back = Back { syms: dup_u32(in a.syms) };
+    let mut rd = Rd { at: a.at };
+    let mut fi = a.next_fn;
+    let mut state = ApplyState::Running;
+    loop {
+        if fi >= a.fn_count {
+            state = ApplyState::Done;
+            break;
+        }
+        let name = back.sym(rd.next(in words));
+        if name != p.function(fi).name {
+            state = ApplyState::Mismatch;
+            break;
+        }
+        read_function(inout p, inout names, inout rd, in words, in back, in t.e, fi);
+        fi = inc(fi);
+        if limit != 0 && stage2_heap_mark() >= limit {
+            break;
+        }
+    }
+    ApplyAt { state: state, syms: back.syms, at: rd.at, next_fn: fi, fn_count: a.fn_count }
+}
+
+pub fn apply_at_kept(in a: ApplyAt) -> ApplyAt {
+    ApplyAt {
+        state: a.state,
+        syms: dup_u32(in a.syms),
+        at: a.at,
+        next_fn: a.next_fn,
+        fn_count: a.fn_count,
+    }
+}
+
+// The inliner's report and functions in `words` applied to `p`.
+fn inline_apply(inout p: Program, inout names: Names, in e: Enc, in words: Slice[u8]) -> bool {
+    let mut rd = Rd { at: 0 };
+    let report_len = rd.next(in words);
+    // The report follows its length word.
+    let sites = le_word_at(in words, wrapping_mul(inc(REPORT_SITES), WORD_BYTES));
+    let constants = le_word_at(in words, wrapping_mul(inc(REPORT_CONSTANTS), WORD_BYTES));
     if sites == 0 && constants == 0 {
         return true;
     }

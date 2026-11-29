@@ -26,6 +26,8 @@ const SCRATCH_SUFFIX: &str = "stage2";
 const PRECOMPILED_BUILDER: &str = "--precompiled-builder";
 const STAGE2_BUILD: &str = "--stage2-build";
 const STAGE2_BUILD_PRECOMPILED: &str = "--stage2-build-precompiled";
+// Stage 2's heap size for the program it builds (packages/vesper-stage2).
+const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
 const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
 
 #[derive(Default)]
@@ -117,11 +119,21 @@ fn stage2_precompile(args: &[std::ffi::OsString]) -> Result<(), String> {
 fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), String> {
     use std::path::Component;
 
-    let [wasmtime, compiler, package, output, sources] = args else {
-        return Err(
-            "Stage 2 build needs Wasmtime, a compiler, a package, an output and a source list"
-                .into(),
-        );
+    // An optional last argument sets the built program's heap pages
+    // (`VESPER_STAGE2_HEAP_PAGES`; above 65536 a 64-bit heap, #3008).
+    let (wasmtime, compiler, package, output, sources, heap_pages) = match args {
+        [wasmtime, compiler, package, output, sources] => {
+            (wasmtime, compiler, package, output, sources, None)
+        }
+        [wasmtime, compiler, package, output, sources, pages] => {
+            (wasmtime, compiler, package, output, sources, Some(pages))
+        }
+        _ => {
+            return Err(
+                "Stage 2 build needs Wasmtime, a compiler, a package, an output and a source list"
+                    .into(),
+            );
+        }
     };
     let output = Path::new(output);
     let parent = output.parent().ok_or("Stage 2 output needs a directory")?;
@@ -162,6 +174,15 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
         command.args(["run", "-C", "cache=n"]);
         if precompiled {
             command.arg("--allow-precompiled");
+        }
+        if let Some(pages) = heap_pages {
+            let pages = pages
+                .to_str()
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or("Stage 2 heap pages must be a decimal number")?;
+            command
+                .arg("--env")
+                .arg(format!("{HEAP_PAGES_ENV}={pages}"));
         }
         let status = command
             .arg("--dir")

@@ -2,7 +2,7 @@
 // order, and UTF-8.
 
 use @vesper/check-data::util::{inc};
-use self::enc::{code_new};
+use self::enc::{Code, code_for};
 use self::lower::{L, body_n, i64s};
 
 // Consts do not cross modules. See src/lower.ves.
@@ -23,7 +23,18 @@ const OP_I64_AND: u8 = 131;
 const OP_I64_OR: u8 = 132;
 const OP_I64_SHL: u8 = 134;
 const OP_I64_SHR_U: u8 = 136;
-const OP_I32_WRAP_I64: u8 = 167;
+const OP_DROP: u8 = 26;
+const OP_I32_EQZ: u8 = 69;
+const OP_I32_OR: u8 = 114;
+const OP_I64_EQZ: u8 = 80;
+const OP_I64_SUB: u8 = 125;
+// A buffer is an 8-byte header (length, capacity) then its elements, and
+// `__alloc` rounds every size up to a multiple of 8.
+const HEADER_BYTES: i64 = 8;
+// HEADER_BYTES plus 7, and the mask, that round a buffer's element bytes
+// up to what `__alloc` gives it.
+const HEADER_ROUND_UP: i64 = 15;
+const ALIGN_MASK: i64 = -8;
 const NONE32: u32 = 4294967295;
 // `Ordering as i32`: what `$bytes_cmp` returns.
 const ORDER_LESS: i64 = -1;
@@ -33,8 +44,10 @@ const LOW32: u64 = 4294967295;
 
 impl L {
     // `$seq_reserve(p, need, stride) -> p`: buffer `p` when its capacity
-    // holds `need` elements, else a copy with capacity
-    // `max(need, 2 * cap, 4)`.
+    // holds `need` elements, else one with capacity `max(need, 2 * cap, 4)`:
+    // `p` itself, grown in place, when it is a heap buffer (capacity not 0)
+    // that ends at the heap's top, so a growing buffer that nothing was
+    // allocated after takes no copy; otherwise a copy.
     pub fn seq_reserve(inout self) -> u32 {
         if self.h_seq_reserve != NONE32 {
             return self.h_seq_reserve;
@@ -48,9 +61,10 @@ impl L {
         let len: u32 = 4;
         let new_cap: u32 = 5;
         let new_buf: u32 = 6;
-        let mut code = code_new();
+        let old_size: u32 = 7;
+        let mut code = code_for(self.heap_wide());
         code.get(p);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(0);
         code.tee(len);
         code.i64_const(32);
@@ -85,27 +99,62 @@ impl L {
         code.i64_const(4);
         code.set(new_cap);
         code.op(OP_END);
+        // old_size: the bytes `__alloc` gave `p`.
+        code.get(cap);
+        code.get(stride);
+        code.op(OP_I64_MUL);
+        rounded_block(inout code);
+        code.set(old_size);
+        code.get(cap);
+        code.op(OP_I64_EQZ);
+        code.get(p);
+        code.get(old_size);
+        code.op(OP_I64_ADD);
+        code.global_get(self.heap);
+        code.op(OP_I64_NE);
+        code.op(OP_I32_OR);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
         code.get(new_cap);
         code.get(stride);
         code.op(OP_I64_MUL);
-        code.i64_const(8);
+        rounded_block(inout code);
+        code.get(old_size);
+        code.op(OP_I64_SUB);
+        code.call(self.alloc);
+        code.op(OP_DROP);
+        code.get(p);
+        code.addr();
+        code.get(len);
+        code.get(new_cap);
+        code.i64_const(32);
+        code.op(OP_I64_SHL);
+        code.op(OP_I64_OR);
+        code.store(0);
+        code.get(p);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+        code.get(new_cap);
+        code.get(stride);
+        code.op(OP_I64_MUL);
+        code.i64_const(HEADER_BYTES);
         code.op(OP_I64_ADD);
         code.call(self.alloc);
         code.tee(new_buf);
         code.i64_const(8);
         code.op(OP_I64_ADD);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.get(p);
         code.i64_const(8);
         code.op(OP_I64_ADD);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.get(len);
         code.get(stride);
         code.op(OP_I64_MUL);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.memory_copy();
         code.get(new_buf);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.get(len);
         code.get(new_cap);
         code.i64_const(32);
@@ -114,7 +163,7 @@ impl L {
         code.store(0);
         code.get(new_buf);
         code.op(OP_END);
-        self.builder.define(func, in body_n(4, in code));
+        self.builder.define(func, in body_n(5, in code));
         func
     }
 
@@ -126,7 +175,7 @@ impl L {
         let func = self.builder.declare(in i64s(4), in i64s(1));
         self.h_bytes_eq = func;
         let i: u32 = 4;
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         code.get(1);
         code.get(3);
         code.op(OP_I64_NE);
@@ -145,12 +194,12 @@ impl L {
         code.get(0);
         code.get(i);
         code.op(OP_I64_ADD);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.mem(OP_I64_LOAD8_U, 0, 0);
         code.get(2);
         code.get(i);
         code.op(OP_I64_ADD);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.mem(OP_I64_LOAD8_U, 0, 0);
         code.op(OP_I64_NE);
         code.open(OP_IF);
@@ -184,7 +233,7 @@ impl L {
         let i: u32 = 4;
         let x: u32 = 5;
         let y: u32 = 6;
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         code.open(OP_LOOP);
         // `a` ends: equal when `b` ends too, else less.
         code.get(i);
@@ -212,13 +261,13 @@ impl L {
         code.get(a);
         code.get(i);
         code.op(OP_I64_ADD);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.mem(OP_I64_LOAD8_U, 0, 0);
         code.set(x);
         code.get(b);
         code.get(i);
         code.op(OP_I64_ADD);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.mem(OP_I64_LOAD8_U, 0, 0);
         code.set(y);
         code.get(x);
@@ -258,14 +307,14 @@ impl L {
         self.h_utf8 = func;
         let scalar: u32 = 0;
         let at: u32 = 1;
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         // One byte below 0x80.
         code.get(scalar);
         code.i64_const(128);
         code.op(OP_I64_LT_U);
         code.open(OP_IF);
         code.get(at);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.get(scalar);
         code.mem(OP_I64_STORE8, 0, 0);
         code.i64_const(1);
@@ -293,7 +342,7 @@ impl L {
             code.op(OP_I64_LT_U);
             code.open(OP_IF);
             code.get(at);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.get(scalar);
             code.u64_const(wrapping_mul(6, wrapping_sub(width, 1)));
             code.op(OP_I64_SHR_U);
@@ -302,7 +351,7 @@ impl L {
             code.mem(OP_I64_STORE8, 0, 0);
             for byte_index in 1..width {
                 code.get(at);
-                code.op(OP_I32_WRAP_I64);
+                code.addr();
                 code.get(scalar);
                 code.u64_const(wrapping_mul(6, wrapping_sub(width, inc(byte_index))));
                 code.op(OP_I64_SHR_U);
@@ -321,4 +370,13 @@ impl L {
         self.builder.define(func, in body_n(0, in code));
         func
     }
+}
+
+// Element bytes on the stack to the bytes `__alloc` gives a buffer of them:
+// the header added, rounded up to an 8-byte multiple.
+fn rounded_block(inout code: Code) {
+    code.i64_const(HEADER_ROUND_UP);
+    code.op(OP_I64_ADD);
+    code.i64_const(ALIGN_MASK);
+    code.op(OP_I64_AND);
 }
