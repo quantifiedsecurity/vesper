@@ -371,7 +371,7 @@ fn desugarings_and_limits_parse_the_same() {
         // Expressions.
         "fn f() { -1; - -1; -x; !x; ~x; -1.5; - 0; a = b = c; a += 1; a.b.c?.d(); S { x, y: 1 }; if S {} {}; (1,); (); (1, 2); ((1)) }",
         "fn f() { 1 + 2 * 3 - 4 / 5 % 6 << 7 >> 8 & 9 ^ 10 | 11 == 12 != 13 < 14 <= 15 > 16 >= 17 && 18 || 19 }",
-        "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[c](t) }",
+        "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[@c](t) }",
         "fn f[e: eff](xs: (i64, i64), e: i64) -> i64 { xs[e] } fn g[e: eff](xs: (i64, i64)) -> i64 { xs[e] } fn h[r: eff]() { x[r](1) }",
         "fn f() { |x: i64, y| x + y; || 1; |x| @copy -> i64 eff [] x; |a| @ a; |in a, inout b| eff [e] a }",
         "fn f() { handle E state s = 0 in { op() } with { return x => x, op(a, k) => k(a), } handle l: E[i64] in {} with { return _ => 0 } }",

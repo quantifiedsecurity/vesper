@@ -2516,10 +2516,11 @@ impl<'a> Parser<'a> {
                             tail: Some(label),
                         }));
                     }
-                } else if self.at(K::Int) {
+                } else if self.at(K::Int) || self.explicit_value_arg() {
                     // A decimal lane count, as in `Vec[u8, 16]` (§14.3). No
                     // identifier can spell an all-digit type name.
                     self.builder.start_node(TYPE);
+                    self.eat(K::At);
                     let digits = self.bump();
                     self.builder.finish_node();
                     args.push(Type::Named(digits, vec![]));
@@ -2555,6 +2556,12 @@ impl<'a> Parser<'a> {
     fn primitive(&self) -> bool {
         vesper_core::numeric::is_scalar_name(&self.source[self.span()])
             && !matches!(&self.source[self.span()], "Unit" | "Never")
+    }
+    /// A sigilled value atom, distinct from a qualified package type.
+    fn explicit_value_arg(&self) -> bool {
+        self.at(K::At)
+            && matches!(self.nth(1), K::Int | K::Lower | K::Upper)
+            && matches!(self.nth(2), K::Comma | K::RBracket)
     }
     fn effects(&mut self) -> Effects {
         if !self.eat(K::Eff) {
@@ -3674,31 +3681,11 @@ impl<'a> Parser<'a> {
                         && self.tokens[self.pos - 1].kind == K::Upper
                         && self.bracket_member_ahead();
                     let named_row = self.nth(1) == K::Lower && self.nth(2) == K::Colon;
-                    let tiled_col_arg = match &e.kind {
-                        ExprKind::Field(_, m) => {
-                            matches!(m.as_str(), "load_tile_vec" | "col_get" | "col_set")
-                        }
-                        ExprKind::Name(n) => matches!(
-                            n.as_str(),
-                            "TiledSeq::load_tile_vec" | "TiledSeq::col_get" | "TiledSeq::col_set"
-                        ),
-                        _ => false,
-                    } && self.nth(1) == K::Lower
-                        && self.nth(2) == K::RBracket
-                        && self.nth(3) == K::LParen;
-                    let scoped_row = {
-                        let i = self.index(1);
-                        let text = &self.source[self.tokens[i].span.clone()];
-                        self.row_names.contains(text)
-                            && !matches!(&e.kind,ExprKind::Name(n) if self.bound_values.contains(n))
-                    };
                     // `Tensor::reshape[[M, N]](x)`: no index expression starts with `[`.
                     let generic = typed_member
                         || (self.nth(1) == K::Eff
                             && matches!(self.nth(2), K::Lower | K::LBracket))
                         || named_row
-                        || tiled_col_arg
-                        || scoped_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
                         || (self.at_mode(1) && self.nth(2) == K::Fn)

@@ -93,12 +93,12 @@ fn main() -> u64 {
     let mut s: TiledSeq[Row] = TiledSeq::with_capacity[Row](4);
     s.push(Row { x: 3, k: 1, p: Pair { a: 2, b: 3 }, f: 1.5 });
     s.push(Row { x: 9, k: 4, p: Pair { a: 5, b: 6 }, f: 2.5 });
-    s.col_set[x](1, 70000);
-    s.col_set[p](0, Pair { a: 7, b: 8 });
+    s.col_set[@x](1, 70000);
+    s.col_set[@p](0, Pair { a: 7, b: 8 });
     let r = s.get(1);
     s.set(0, r);
-    let same: u64 = if s.col_get[x](0) == r.x { 1 } else { 0 };
-    wrapping_add(wrapping_add(s.col_get[p](0).a, s.col_get[k](1)), wrapping_add(same, wrapping_add(s.len(), s.tile_count())))
+    let same: u64 = if s.col_get[@x](0) == r.x { 1 } else { 0 };
+    wrapping_add(wrapping_add(s.col_get[@p](0).a, s.col_get[@k](1)), wrapping_add(same, wrapping_add(s.len(), s.tile_count())))
 }
 ";
 
