@@ -84,3 +84,54 @@ fn evidence_checker_rejects_stale_tokens_and_wrong_phi() {
             .any(|d| d.code == "E0411")
     );
 }
+
+#[test]
+fn evidence_checker_accepts_reordered_edges_and_counts_duplicates() {
+    let w = checked("fn main() -> i64 { let mut x = 0; if true { x = 1; } else { x = 2; }; x }");
+    let mut program = ir::lower_world(&w);
+    let function = program.functions.get_mut("main").unwrap();
+    let join = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.incoming_tokens.len() > 1)
+        .unwrap();
+    join.incoming_tokens.reverse();
+    let predecessor = join.incoming_tokens[0].0;
+    assert!(ir_check::evidence(&program).is_empty());
+
+    let function = program.functions.get_mut("main").unwrap();
+    function.blocks[predecessor].outgoing_token ^= 1;
+    let errors = ir_check::evidence(&program);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, "block returns stale state evidence");
+
+    let function = program.functions.get_mut("main").unwrap();
+    let (source, target) = function
+        .blocks
+        .iter_mut()
+        .enumerate()
+        .find_map(|(source, block)| match &mut block.terminator {
+            ir::Terminator::Branch { yes, no, .. } => {
+                *no = *yes;
+                Some((source, *yes))
+            }
+            _ => None,
+        })
+        .unwrap();
+    ir::thread_tokens(&mut program);
+    assert!(ir_check::evidence(&program).is_empty());
+
+    let function = program.functions.get_mut("main").unwrap();
+    let incoming = &mut function.blocks[target].incoming_tokens;
+    let edge = incoming
+        .iter()
+        .position(|&(from, _)| from == source)
+        .unwrap();
+    incoming.remove(edge);
+    let errors = ir_check::evidence(&program);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].message,
+        "state-token phi does not match predecessor evidence"
+    );
+}
