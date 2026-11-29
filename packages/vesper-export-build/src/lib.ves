@@ -155,6 +155,7 @@ const EXTERN_WORD: Str = "extern";
 const TYPE_WORD: Str = "type";
 const LINK_NAME_WORD: Str = "link_name";
 const HASH: Str = "#";
+const AT_TOKEN: Str = "@";
 const OPEN_BRACKET_TOKEN: Str = "[";
 const EQUALS_TOKEN: Str = "=";
 const SPACE: u8 = 32;
@@ -759,7 +760,8 @@ fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
 
 // A `.vsys` descriptor's library name and the C symbols its direct calls
 // import, once each in descriptor order (Rust `linked_symbols`): a
-// `#[link_name = ".."]` names the symbol of the `fn` after it, and a
+// `@link_name("..")` (or the older `#[link_name = ".."]`) names the symbol
+// of the `fn` after it, and a
 // `callback` type's call imports none. A token scan that skips comments.
 struct Descriptor {
     name: ChunkSeq[u8],
@@ -885,6 +887,11 @@ const ATTR_NAME_AT: u64 = 2;
 const ATTR_EQUALS_AT: u64 = 3;
 const ATTR_LITERAL_AT: u64 = 4;
 const ATTR_TOKENS: u64 = 5;
+// The canonical spelling `@ link_name ( "<symbol>" )`.
+const CALL_ATTR_NAME_AT: u64 = 1;
+const CALL_ATTR_OPEN_AT: u64 = 2;
+const CALL_ATTR_LITERAL_AT: u64 = 3;
+const CALL_ATTR_TOKENS: u64 = 5;
 const FN_NAME_AT: u64 = 1;
 // `callback <Name>` and `<linear|affine> extern type <Name>`.
 const CALLBACK_NAME_AT: u64 = 1;
@@ -937,12 +944,25 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             i = add(i, HEADER_TOKENS);
             continue;
         }
-        if same_bytes(in t, HASH)
+        let bracketed = same_bytes(in t, HASH)
             && same_bytes(in token(in ts, add(i, ATTR_OPEN_AT)), OPEN_BRACKET_TOKEN)
             && same_bytes(in token(in ts, add(i, ATTR_NAME_AT)), LINK_NAME_WORD)
-            && same_bytes(in token(in ts, add(i, ATTR_EQUALS_AT)), EQUALS_TOKEN)
-        {
-            let lit = token(in ts, add(i, ATTR_LITERAL_AT));
+            && same_bytes(in token(in ts, add(i, ATTR_EQUALS_AT)), EQUALS_TOKEN);
+        let called = same_bytes(in t, AT_TOKEN)
+            && same_bytes(in token(in ts, add(i, CALL_ATTR_NAME_AT)), LINK_NAME_WORD)
+            && same_bytes(in token(in ts, add(i, CALL_ATTR_OPEN_AT)), OPEN_PAREN);
+        if bracketed || called {
+            let lit = token(
+                in ts,
+                add(
+                    i,
+                    if called {
+                        CALL_ATTR_LITERAL_AT
+                    } else {
+                        ATTR_LITERAL_AT
+                    }
+                )
+            );
             if lit.len() < add(QUOTE_BYTES, QUOTE_BYTES) {
                 return Option::None;
             }
@@ -950,7 +970,14 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             let inner = sub_bytes(in lit, QUOTE_BYTES, wrapping_sub(lit.len(), QUOTE_BYTES));
             pending.extend(in inner.as_slice());
             has_pending = true;
-            i = add(i, ATTR_TOKENS);
+            i = add(
+                i,
+                if called {
+                    CALL_ATTR_TOKENS
+                } else {
+                    ATTR_TOKENS
+                }
+            );
             continue;
         }
         // `callback <Name>(..)`: a copy handle; `<linear|affine> extern
