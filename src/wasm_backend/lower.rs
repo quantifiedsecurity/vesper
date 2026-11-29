@@ -1363,7 +1363,7 @@ impl<'a> Lowerer<'a> {
         }
         let idx = self
             .b
-            .declare(&format!("$eq<{key}>"), &[ValType::I64; 2], &[ValType::I64]);
+            .declare(&format!("$eq<{key}>"), &[ValType::I64; 2], &[ValType::I32]);
         self.eq.insert(key, idx);
         self.eq_pending.push((idx, ty));
         Ok(idx)
@@ -1372,13 +1372,12 @@ impl<'a> Lowerer<'a> {
     fn eq_body(&mut self, ty: &Type) -> Result<Function, WasmError> {
         let mut code: Vec<I<'static>> = vec![];
         let (a, b, tag) = (0, 1, 2);
-        // Field i of both operands is equal (leaves an i64 0/1).
+        // Field i of both operands is equal (leaves an i32 0/1).
         let field = |l: &mut Self,
                      code: &mut Vec<I<'static>>,
                      off: u64,
                      t: &Type|
          -> Result<(), WasmError> {
-            let f = l.eq_fn(t)?;
             code.extend([
                 I::LocalGet(a),
                 I::I32WrapI64,
@@ -1386,8 +1385,12 @@ impl<'a> Lowerer<'a> {
                 I::LocalGet(b),
                 I::I32WrapI64,
                 I::I64Load(mem(off)),
-                I::Call(f),
             ]);
+            let test = match layout::shape(l.world, t)? {
+                Shape::Scalar(scalar) if scalar != Scalar::F64 => I::I64Eq,
+                _ => I::Call(l.eq_fn(t)?),
+            };
+            code.push(test);
             Ok(())
         };
         match layout::shape(self.world, ty)? {
@@ -1397,23 +1400,20 @@ impl<'a> Lowerer<'a> {
                 I::LocalGet(b),
                 I::F64ReinterpretI64,
                 I::F64Eq,
-                I::I64ExtendI32U,
             ]),
-            Shape::Scalar(_) => {
-                code.extend([I::LocalGet(a), I::LocalGet(b), I::I64Eq, I::I64ExtendI32U])
-            }
+            Shape::Scalar(_) => code.extend([I::LocalGet(a), I::LocalGet(b), I::I64Eq]),
             Shape::Tuple(ts) => {
-                code.push(I::I64Const(1));
+                code.push(I::I32Const(1));
                 for (i, t) in ts.iter().enumerate() {
                     field(self, &mut code, layout::SLOT_BYTES * i as u64, t)?;
-                    code.push(I::I64And);
+                    code.push(I::I32And);
                 }
             }
             Shape::Struct { fields, .. } => {
-                code.push(I::I64Const(1));
+                code.push(I::I32Const(1));
                 for (i, (_, t)) in fields.iter().enumerate() {
                     field(self, &mut code, layout::SLOT_BYTES * i as u64, t)?;
-                    code.push(I::I64And);
+                    code.push(I::I32And);
                 }
             }
             Shape::Enum { variants, .. } => {
@@ -1427,7 +1427,7 @@ impl<'a> Lowerer<'a> {
                     I::I64Load(mem(0)),
                     I::I64Ne,
                     I::If(BlockType::Empty),
-                    I::I64Const(0),
+                    I::I32Const(0),
                     I::Return,
                     I::End,
                 ]);
@@ -1437,11 +1437,11 @@ impl<'a> Lowerer<'a> {
                         I::I64Const(vi as i64),
                         I::I64Eq,
                         I::If(BlockType::Empty),
-                        I::I64Const(1),
+                        I::I32Const(1),
                     ]);
                     for (fi, (_, t)) in v.fields.iter().enumerate() {
                         field(self, &mut code, layout::variant_offset(true, fi), t)?;
-                        code.push(I::I64And);
+                        code.push(I::I32And);
                     }
                     code.extend([I::Return, I::End]);
                 }
@@ -1481,16 +1481,15 @@ impl<'a> Lowerer<'a> {
         name: &'static str,
         params: usize,
         locals: u32,
+        result: ValType,
         body: impl FnOnce(&Self) -> Vec<I<'static>>,
     ) -> u32 {
         if let Some(i) = self.helpers.get(name) {
             return *i;
         }
-        let idx = self.b.declare(
-            &format!("${name}"),
-            &vec![ValType::I64; params],
-            &[ValType::I64],
-        );
+        let idx = self
+            .b
+            .declare(&format!("${name}"), &vec![ValType::I64; params], &[result]);
         self.helpers.insert(name, idx);
         let code = body(self);
         let mut f = Function::new([(locals, ValType::I64)]);
@@ -1503,7 +1502,7 @@ impl<'a> Lowerer<'a> {
 
     /// `$str_eq(a, b)`: byte equality of two strings (0 or 1).
     pub(crate) fn str_eq(&mut self) -> u32 {
-        self.helper("str_eq", 2, 2, |_| {
+        self.helper("str_eq", 2, 2, ValType::I32, |_| {
             let (a, b, n, i) = (0, 1, 2, 3);
             let byte = |p: u32| {
                 [
@@ -1511,7 +1510,7 @@ impl<'a> Lowerer<'a> {
                     I::LocalGet(i),
                     I::I64Add,
                     I::I32WrapI64,
-                    I::I64Load8U(MemArg {
+                    I::I32Load8U(MemArg {
                         offset: layout::STR_HEADER_BYTES,
                         align: 0,
                         memory_index: 0,
@@ -1523,7 +1522,7 @@ impl<'a> Lowerer<'a> {
                 I::LocalGet(b),
                 I::I64Eq,
                 I::If(BlockType::Empty),
-                I::I64Const(1),
+                I::I32Const(1),
                 I::Return,
                 I::End,
                 I::LocalGet(a),
@@ -1535,7 +1534,7 @@ impl<'a> Lowerer<'a> {
                 I::I64Load(mem(0)),
                 I::I64Ne,
                 I::If(BlockType::Empty),
-                I::I64Const(0),
+                I::I32Const(0),
                 I::Return,
                 I::End,
                 I::Loop(BlockType::Empty),
@@ -1543,16 +1542,16 @@ impl<'a> Lowerer<'a> {
                 I::LocalGet(n),
                 I::I64GeU,
                 I::If(BlockType::Empty),
-                I::I64Const(1),
+                I::I32Const(1),
                 I::Return,
                 I::End,
             ];
             c.extend(byte(a));
             c.extend(byte(b));
             c.extend([
-                I::I64Ne,
+                I::I32Ne,
                 I::If(BlockType::Empty),
-                I::I64Const(0),
+                I::I32Const(0),
                 I::Return,
                 I::End,
                 I::LocalGet(i),
@@ -1572,7 +1571,7 @@ impl<'a> Lowerer<'a> {
     /// `fmod`, Rust `%` on `f64`) on the bit patterns, following musl's
     /// integer algorithm, so it agrees with the evaluator bit for bit.
     pub(crate) fn fmod(&mut self) -> u32 {
-        self.helper("fmod", 2, 6, |_| {
+        self.helper("fmod", 2, 6, ValType::I64, |_| {
             let (x, y, ex, ey, sx, i, sh, ox) = (0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32);
             const ABS: i64 = i64::MAX;
             const INF: i64 = 0x7ff0_0000_0000_0000;
@@ -3060,8 +3059,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                     (Literal::String(text), _) => {
                         let at = self.l.string_literal(text);
                         let eq = self.l.str_eq();
-                        self.code
-                            .extend([I::I64Const(at as i64), I::Call(eq), I::I32WrapI64]);
+                        self.code.extend([I::I64Const(at as i64), I::Call(eq)]);
                     }
                     _ => {
                         let c = self.constant_bits(l, ty)?;
@@ -3385,9 +3383,9 @@ impl<'l, 'a> Emit<'l, 'a> {
                         self.code
                             .extend([I::LocalGet(x), I::LocalGet(y), I::Call(eq)]);
                         if op == "!=" {
-                            self.code.extend([I::I64Eqz, I::I64ExtendI32U]);
+                            self.push(I::I32Eqz);
                         }
-                        self.push(I::LocalSet(d));
+                        self.code.extend([I::I64ExtendI32U, I::LocalSet(d)]);
                         d
                     }
                     _ => {

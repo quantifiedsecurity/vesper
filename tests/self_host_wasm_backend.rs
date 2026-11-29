@@ -779,10 +779,13 @@ fn saturating_casts_run_like_the_evaluator() {
 fn byte_strings_run_like_the_evaluator() {
     port_runs_like_evaluator(&[r#"
         fn len(in bytes: Slice[u8]) -> u64 { bytes.len() }
+        fn matches(in a: Slice[u8], in b: Slice[u8]) -> bool { a.eq(in b) }
         fn main() -> i64 {
             let bytes = b"A\xFF\0";
             let byte = match bytes.try_get(1) { Some(x) => x, None => 0u8 };
-            if byte == 255 && len(bytes) == 3 && len(b"") == 0 { 1 } else { 0 }
+            if byte == 255 && len(bytes) == 3 && len(b"") == 0
+                && matches(in bytes, in b"A\xFF\0") && !matches(in bytes, in b"A\xFE\0")
+            { 1 } else { 0 }
         }
     "#]);
 }
