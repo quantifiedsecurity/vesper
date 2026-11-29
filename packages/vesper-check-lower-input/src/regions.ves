@@ -1,0 +1,626 @@
+// The lane 9 world section of @vesper/check-regions-seqs' world task
+// (`world_input` of tests/self_host_check_regions_seqs.rs), written from the
+// collected world's sources (@vesper/check-collect) into the context core
+// typing ends with, as fip.ves writes the fip task section: names are its
+// symbols and types its type ids.
+//
+// The section is the function signatures in name order (name, span,
+// result, then per parameter its name, pass, type and span), each ADT's
+// span in `World` order, then each field's temperature (0 none, 1 hot,
+// 2 cold) in `World::fields` order. The context's world is the one
+// check-world wrote for core typing (`world_section` of
+// @vesper/check-world: the collected ADTs in name order, with the
+// hand-built `Box[T]`); every ADT, variant and field of it is matched to
+// its collected declaration by name and count, and a world that does not
+// line up is declined rather than guessed at.
+//
+// A mutant (`REGIONS_*`) rewrites the world as the Rust differential's
+// `world_mutant` does (slices moved into signatures and fields; tile
+// widths and field temperatures), so the checker's diagnostics can be
+// compared on worlds that are not clean.
+
+use @vesper/ast::{
+    AdtNode, Ast, FieldNode, ParamNode, VariantNode, list_at, list_len, none, type_at
+};
+use @vesper/check-collect::{
+    Collected, Entry, Srcs, entry_at, key_text, name_is, shift_of, sorted_keys, word32
+};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-data::world::{Adt, Field, World};
+use @vesper-std/arena::{idx_from_raw};
+use self::section::{fn_node, impl_node, name, name_str, param_node, ty};
+
+// The mutants of the Rust differential (`world_mutant` of
+// tests/self_host_check_regions_seqs.rs): the world as written; `Slice[T]`
+// moved into parameters, results and fields (E1520); and two rotations of
+// tile widths and field temperatures over the ADTs (E1501-E1503).
+pub fn regions_as_written() -> u64 {
+    0
+}
+
+pub fn regions_slices() -> u64 {
+    1
+}
+
+pub fn regions_tiles() -> u64 {
+    2
+}
+
+pub fn regions_tiles_shifted() -> u64 {
+    3
+}
+
+// The number of mutants, the world as written included.
+pub fn regions_mutant_count() -> u64 {
+    4
+}
+
+// A signature's words (`read_sigs`): name, start, stop, result, the
+// parameter count, then `PARAM_WIDTH` words per parameter (name, pass,
+// type, start, stop).
+const SIG_RESULT: u64 = 3;
+const SIG_PARAM_COUNT: u64 = 4;
+const SIG_PARAMS: u64 = 5;
+const PARAM_WIDTH: u64 = 5;
+const PARAM_PASS: u64 = 1;
+const PARAM_TYPE: u64 = 2;
+
+// The pass word of `sink` (`pass_word`: 0 In, 1 Inout, 2 Sink).
+const PASS_SINK: u64 = 2;
+
+// @vesper/ast type kind `Infer`.
+const T_INFER: u8 = 5;
+const SELF_NAME: Str = "self";
+
+// Type names the slices mutant spells.
+const SLICE_NAME: Str = "Slice";
+const CHUNK_SEQ_NAME: Str = "ChunkSeq";
+const BYTE_NAME: Str = "u8";
+
+// The slices mutant's rotation over the functions (`j % 4`): the first
+// parameter becomes `Slice[T]`, a `sink` `Slice[T]`, or (rule 3)
+// `Slice[Slice[T]]`; otherwise (and for a function with no parameter) the
+// result becomes `(Slice[u8], R)`.
+const FN_RULES: u64 = 4;
+const FN_SLICE: u64 = 0;
+const FN_SINK_SLICE: u64 = 1;
+const FN_NESTED_SLICE: u64 = 3;
+// Every third ADT's first field becomes `ChunkSeq[Slice[T]]`.
+const ADT_SLICE_STRIDE: u64 = 3;
+
+// The tile mutants' rotation over the ADTs (`(k + m) % 5`): the tile
+// width of each rule (`TILE_UNTILED` none), and the temperature rules of
+// rules 3 (the first field hot, the rest unannotated) and 4 (every field
+// cold); the other rules rotate over none, hot and cold (`(x + k) % 3`).
+const TILE_RULES: u64 = 5;
+const TILE_RULE_8: u64 = 0;
+const TILE_RULE_12: u64 = 1;
+const TILE_RULE_16: u64 = 2;
+const TILE_UNTILED: u64 = 3;
+const TILE_RULE_8_WIDTH: u64 = 8;
+const TILE_RULE_12_WIDTH: u64 = 12;
+const TILE_RULE_16_WIDTH: u64 = 16;
+const TILE_RULE_64_WIDTH: u64 = 64;
+const TEMP_FIRST_HOT_RULE: u64 = 3;
+const TEMP_ALL_COLD_RULE: u64 = 4;
+// The other rules' rotation `(x + k) % 3` indexes [none, hot, cold].
+const TEMP_RULES: u64 = 3;
+const ROTATED_NONE: u64 = 0;
+const ROTATED_HOT: u64 = 1;
+
+// Field temperatures (@vesper/ast's and the section's numbering).
+const TEMP_NONE: u8 = 0;
+const TEMP_HOT: u8 = 1;
+const TEMP_COLD: u8 = 2;
+
+// The largest tile width the context's `tile` word (width + 1, 32 bits)
+// holds.
+const MAX_TILE_WIDTH: u64 = 4294967294;
+
+// World table sources (`Entry.src` of check-collect; 5 the hand-built
+// `Box[T]` of check-world).
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_WIDTH: u8 = 4;
+const SRC_BOX: u8 = 5;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+// Why a section is not written (`RegionsSection.mismatch`).
+pub fn regions_lined_up() -> u64 {
+    0
+}
+
+// The context's ADTs, variants or fields do not match the collected
+// declarations by name and count.
+pub fn regions_adt_mismatch() -> u64 {
+    1
+}
+
+// A tile width the context's `tile` word does not hold.
+pub fn regions_wide_tile() -> u64 {
+    2
+}
+
+// ---------------------------------------------------------------- nodes
+
+fn adt_node(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: none(),
+            variants: none(),
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn variant_node(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: none(), named: false }
+    )
+}
+
+fn field_node(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 0, temperature: TEMP_NONE }
+    )
+}
+
+// ---------------------------------------------------------------- functions
+
+// One parameter: name, pass, type and span. An `impl` method's `self`
+// without a type has the block's type (`World::collect`).
+fn param(
+    inout ctx: Ctx,
+    in a: Ast,
+    p: ParamNode,
+    self_ty: u32,
+    shift: u32,
+    inout out: ChunkSeq[u64]
+) {
+    out.push(name(inout ctx, in a, p.name));
+    out.push(widen_u64(p.pass));
+    let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
+    if self_ty != none() && infer && name_is(in a, p.name, SELF_NAME) {
+        out.push(widen_u64(ty(inout ctx, in a, self_ty)));
+    } else {
+        out.push(widen_u64(ty(inout ctx, in a, p.ty)));
+    }
+    out.push(widen_u64(wrapping_add(p.start, shift)));
+    out.push(widen_u64(wrapping_add(p.end, shift)));
+}
+
+// One signature as `read_sigs` reads it.
+fn sig_words(
+    inout ctx: Ctx,
+    in a: Ast,
+    x: Entry,
+    in key: String,
+    shift: u32,
+    inout out: ChunkSeq[u64]
+) {
+    let n = fn_node(in a, x.node);
+    out.push(widen_u64(name_str(inout ctx, in key.as_str())));
+    out.push(widen_u64(wrapping_add(n.start, shift)));
+    out.push(widen_u64(wrapping_add(n.end, shift)));
+    out.push(widen_u64(ty(inout ctx, in a, n.result)));
+    let self_ty = if x.imp != none() {
+        impl_node(in a, x.imp).ty
+    } else {
+        none()
+    };
+    let k = list_len(in a, n.params);
+    out.push(k);
+    for i in 0..k {
+        param(
+            inout ctx,
+            in a,
+            param_node(in a, list_at(in a, n.params, i)),
+            self_ty,
+            shift,
+            inout out
+        );
+    }
+}
+
+fn sig_entry(inout ctx: Ctx, in s: Srcs, x: Entry, in key: String, inout out: ChunkSeq[u64]) {
+    let sh = shift_of(in s, x.src);
+    if x.src == SRC_BASE {
+        sig_words(inout ctx, in s.base, x, in key, sh, inout out);
+    } else if x.src == SRC_MODULE {
+        sig_words(inout ctx, in s.module, x, in key, sh, inout out);
+    } else if x.src == SRC_STRINGS {
+        sig_words(inout ctx, in s.strings, x, in key, sh, inout out);
+    } else if x.src == SRC_WIDTH {
+        sig_words(inout ctx, in s.width, x, in key, sh, inout out);
+    } else if x.src == SRC_ATOMICS {
+        sig_words(inout ctx, in s.atomics, x, in key, sh, inout out);
+    } else if x.src == SRC_FLOATS {
+        sig_words(inout ctx, in s.floats, x, in key, sh, inout out);
+    } else if x.src == SRC_SECRET {
+        sig_words(inout ctx, in s.secret, x, in key, sh, inout out);
+    } else if x.src == SRC_REGION {
+        sig_words(inout ctx, in s.region, x, in key, sh, inout out);
+    } else {
+        sig_words(inout ctx, in s.option, x, in key, sh, inout out);
+    }
+}
+
+// ---------------------------------------------------------------- ADTs
+
+// The ADT facts of the section: spans per world ADT, temperatures per
+// world field, and why the world does not line up (`regions_lined_up`
+// when it does).
+struct AdtFacts {
+    starts: ChunkSeq[u64],
+    stops: ChunkSeq[u64],
+    temps: ChunkSeq[u8],
+    // World fields given a temperature.
+    placed: u64,
+    mismatch: u64
+}
+
+fn note(inout facts: AdtFacts, reason: u64) {
+    if facts.mismatch == regions_lined_up() {
+        facts.mismatch = reason;
+    }
+}
+
+fn place_temp(inout facts: AdtFacts, field: u64, temp: u8) {
+    if facts.temps.try_set(field, temp) {
+        facts.placed = wrapping_add(facts.placed, 1);
+    } else {
+        note(inout facts, regions_adt_mismatch());
+    }
+}
+
+// The span and field temperatures of world ADT `adt` from its declaration
+// `x` in `a`, checking the declaration's variants and fields against the
+// world's by name and count, and its tile width against the `tile` word.
+fn adt_facts(
+    inout facts: AdtFacts,
+    inout ctx: Ctx,
+    in world: World,
+    adt: Adt,
+    in a: Ast,
+    x: Entry,
+    shift: u32
+) {
+    let n = adt_node(in a, x.node);
+    facts.starts.push(widen_u64(wrapping_add(n.start, shift)));
+    facts.stops.push(widen_u64(wrapping_add(n.end, shift)));
+    if n.tiled {
+        let width = widen_u64(n.tile_width);
+        if width > MAX_TILE_WIDTH {
+            note(inout facts, regions_wide_tile());
+        } else if w(adt.tile) != wrapping_add(width, 1) {
+            note(inout facts, regions_adt_mismatch());
+        }
+    } else if adt.tile != 0 {
+        note(inout facts, regions_adt_mismatch());
+    }
+    let vn = list_len(in a, n.variants);
+    if vn != w(adt.vn) {
+        note(inout facts, regions_adt_mismatch());
+        return;
+    }
+    for i in 0..vn {
+        let v = variant_node(in a, list_at(in a, n.variants, i));
+        let wv = world.variant(add(w(adt.va), i));
+        if name(inout ctx, in a, v.name) != w(wv.name) {
+            note(inout facts, regions_adt_mismatch());
+        }
+        let fc = list_len(in a, v.fields);
+        if fc != w(wv.fc) {
+            note(inout facts, regions_adt_mismatch());
+            return;
+        }
+        for j in 0..fc {
+            let f = field_node(in a, list_at(in a, v.fields, j));
+            let field = add(w(wv.fa), j);
+            if name(inout ctx, in a, f.name) != w(world.field(field).name) {
+                note(inout facts, regions_adt_mismatch());
+            }
+            place_temp(inout facts, field, f.temperature);
+        }
+    }
+}
+
+// The hand-built `Box[T]`: span 0..0 and unannotated fields.
+fn box_facts(inout facts: AdtFacts, in world: World, adt: Adt) {
+    facts.starts.push(0);
+    facts.stops.push(0);
+    if adt.tile != 0 {
+        note(inout facts, regions_adt_mismatch());
+    }
+    for i in 0..w(adt.vn) {
+        let wv = world.variant(add(w(adt.va), i));
+        for j in 0..w(wv.fc) {
+            place_temp(inout facts, add(w(wv.fa), j), TEMP_NONE);
+        }
+    }
+}
+
+fn adt_entry(
+    inout facts: AdtFacts,
+    inout ctx: Ctx,
+    in world: World,
+    adt: Adt,
+    in s: Srcs,
+    x: Entry
+) {
+    let sh = shift_of(in s, x.src);
+    if x.src == SRC_BOX {
+        box_facts(inout facts, in world, adt);
+    } else if x.src == SRC_BASE {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.base, x, sh);
+    } else if x.src == SRC_MODULE {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.module, x, sh);
+    } else if x.src == SRC_STRINGS {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.strings, x, sh);
+    } else if x.src == SRC_WIDTH {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.width, x, sh);
+    } else if x.src == SRC_ATOMICS {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.atomics, x, sh);
+    } else if x.src == SRC_FLOATS {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.floats, x, sh);
+    } else if x.src == SRC_SECRET {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.secret, x, sh);
+    } else if x.src == SRC_REGION {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.region, x, sh);
+    } else {
+        adt_facts(inout facts, inout ctx, in world, adt, in s.option, x, sh);
+    }
+}
+
+fn adt_facts_of(inout ctx: Ctx, in col: Collected) -> AdtFacts {
+    let world = ctx.world.deep_clone_in_heap();
+    let mut facts = AdtFacts {
+        starts: ChunkSeq::new[u64](),
+        stops: ChunkSeq::new[u64](),
+        temps: ChunkSeq::with_capacity[u8](world.fields.len()),
+        placed: 0,
+        mismatch: regions_lined_up()
+    };
+    for i in 0..world.fields.len() {
+        facts.temps.push(TEMP_NONE);
+    }
+    let adts = sorted_keys(in col.c.adts);
+    if adts.len() != world.adts.len() {
+        note(inout facts, regions_adt_mismatch());
+        return facts;
+    }
+    for i in 0..adts.len() {
+        let id = word32(in adts, i);
+        let key = key_text(in col.c.adts, id);
+        let adt = world.adt(n32(i));
+        if name_str(inout ctx, in key.as_str()) != adt.name {
+            note(inout facts, regions_adt_mismatch());
+            return facts;
+        }
+        adt_entry(inout facts, inout ctx, in world, adt, in col.s, entry_at(in col.c.adts, id));
+    }
+    if facts.placed != world.fields.len() {
+        note(inout facts, regions_adt_mismatch());
+    }
+    facts
+}
+
+// ---------------------------------------------------------------- mutants
+
+fn slice_of(inout ctx: Ctx, t: u32) -> u32 {
+    let s = name_str(inout ctx, SLICE_NAME);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(t);
+    ctx.types.named(s, in args)
+}
+
+fn chunk_seq_of(inout ctx: Ctx, t: u32) -> u32 {
+    let s = name_str(inout ctx, CHUNK_SEQ_NAME);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(t);
+    ctx.types.named(s, in args)
+}
+
+// `(Slice[u8], result)`.
+fn slice_result(inout ctx: Ctx, result: u32) -> u32 {
+    let byte = name_str(inout ctx, BYTE_NAME);
+    let byte_ty = ctx.types.named0(byte);
+    let mut items = ChunkSeq::new[u32]();
+    items.push(slice_of(inout ctx, byte_ty));
+    items.push(result);
+    ctx.types.tuple(in items)
+}
+
+fn word_or(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn set_word(inout s: ChunkSeq[u64], i: u64, v: u64) {
+    let ok = s.try_set(i, v);
+}
+
+// The slices mutant over the signature words `sigs` (`read_sigs`' layout
+// after the count): each function's first parameter or result by its
+// rotation.
+fn slice_signatures(inout ctx: Ctx, inout sigs: ChunkSeq[u64], count: u64) {
+    let mut at: u64 = 0;
+    for j in 0..count {
+        let k = word_or(in sigs, add(at, SIG_PARAM_COUNT));
+        let first = add(at, SIG_PARAMS);
+        let first_type = add(first, PARAM_TYPE);
+        let rule = j % FN_RULES;
+        if k != 0 && rule == FN_SLICE {
+            let t = slice_of(inout ctx, n32(word_or(in sigs, first_type)));
+            set_word(inout sigs, first_type, w(t));
+        } else if k != 0 && rule == FN_SINK_SLICE {
+            let t = slice_of(inout ctx, n32(word_or(in sigs, first_type)));
+            set_word(inout sigs, first_type, w(t));
+            set_word(inout sigs, add(first, PARAM_PASS), PASS_SINK);
+        } else if k != 0 && rule == FN_NESTED_SLICE {
+            let inner = slice_of(inout ctx, n32(word_or(in sigs, first_type)));
+            let t = slice_of(inout ctx, inner);
+            set_word(inout sigs, first_type, w(t));
+        } else {
+            let t = slice_result(inout ctx, n32(word_or(in sigs, add(at, SIG_RESULT))));
+            set_word(inout sigs, add(at, SIG_RESULT), w(t));
+        }
+        at = add(first, wrapping_mul(k, PARAM_WIDTH));
+    }
+}
+
+// The slices mutant over the world's fields: every third ADT's first
+// field (over all its variants) becomes `ChunkSeq[Slice[T]]`.
+fn slice_fields(inout ctx: Ctx, inout world: World) {
+    for k in 0..world.adts.len() {
+        if k % ADT_SLICE_STRIDE != 0 {
+            continue;
+        }
+        let adt = world.adt(n32(k));
+        let mut done = false;
+        for i in 0..w(adt.vn) {
+            let v = world.variant(add(w(adt.va), i));
+            if done || v.fc == 0 {
+                continue;
+            }
+            let f = world.field(w(v.fa));
+            let inner = slice_of(inout ctx, f.ty);
+            let t = chunk_seq_of(inout ctx, inner);
+            let ok = world
+                .fields
+                .try_set(w(v.fa), Field { name: f.name, ty: t, modality: f.modality });
+            done = true;
+        }
+    }
+}
+
+fn tile_word(rule: u64) -> u32 {
+    if rule == TILE_RULE_8 {
+        n32(wrapping_add(TILE_RULE_8_WIDTH, 1))
+    } else if rule == TILE_RULE_12 {
+        n32(wrapping_add(TILE_RULE_12_WIDTH, 1))
+    } else if rule == TILE_RULE_16 {
+        n32(wrapping_add(TILE_RULE_16_WIDTH, 1))
+    } else if rule == TILE_UNTILED {
+        0
+    } else {
+        n32(wrapping_add(TILE_RULE_64_WIDTH, 1))
+    }
+}
+
+fn rotated_temp(x: u64, k: u64) -> u8 {
+    let r = add(x, k) % TEMP_RULES;
+    if r == ROTATED_NONE {
+        TEMP_NONE
+    } else if r == ROTATED_HOT {
+        TEMP_HOT
+    } else {
+        TEMP_COLD
+    }
+}
+
+// A tile mutant: ADT `k`'s tile width and its fields' temperatures by
+// rule `(k + m) % 5`.
+fn tile_world(inout world: World, inout temps: ChunkSeq[u8], m: u64) {
+    for k0 in 0..world.adts.len() {
+        let adt = world.adt(n32(k0));
+        let k = add(k0, m);
+        let rule = k % TILE_RULES;
+        let ok = world.adts.try_set(
+            k0,
+            Adt {
+                name: adt.name,
+                mode: adt.mode,
+                ga: adt.ga,
+                gn: adt.gn,
+                va: adt.va,
+                vn: adt.vn,
+                is_enum: adt.is_enum,
+                tile: tile_word(rule),
+                span_zero: adt.span_zero
+            }
+        );
+        let mut x: u64 = 0;
+        for i in 0..w(adt.vn) {
+            let v = world.variant(add(w(adt.va), i));
+            for j in 0..w(v.fc) {
+                let temp = if rule == TEMP_FIRST_HOT_RULE {
+                    if x == 0 { TEMP_HOT } else { TEMP_NONE }
+                } else if rule == TEMP_ALL_COLD_RULE {
+                    TEMP_COLD
+                } else {
+                    rotated_temp(x, k)
+                };
+                let set = temps.try_set(add(w(v.fa), j), temp);
+                x = wrapping_add(x, 1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the section
+
+// The world (as the mutant rewrites it) and the lane 9 world section after
+// it; `mismatch` says why neither is written (`regions_lined_up` when
+// they are).
+pub struct RegionsSection {
+    world: World,
+    words: ChunkSeq[u64],
+    mismatch: u64
+}
+
+pub fn regions_section(inout ctx: Ctx, in col: Collected, mutant: u64) -> RegionsSection {
+    let mut facts = adt_facts_of(inout ctx, in col);
+    let mut world = ctx.world.deep_clone_in_heap();
+    if facts.mismatch != regions_lined_up() {
+        return RegionsSection {
+            world: world,
+            words: ChunkSeq::new[u64](),
+            mismatch: facts.mismatch
+        };
+    }
+    let functions = sorted_keys(in col.c.functions);
+    let mut sigs = ChunkSeq::new[u64]();
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        let key = key_text(in col.c.functions, id);
+        sig_entry(inout ctx, in col.s, entry_at(in col.c.functions, id), in key, inout sigs);
+    }
+    if mutant == regions_slices() {
+        slice_signatures(inout ctx, inout sigs, functions.len());
+        slice_fields(inout ctx, inout world);
+    } else if mutant == regions_tiles() || mutant == regions_tiles_shifted() {
+        tile_world(inout world, inout facts.temps, mutant);
+    }
+    let mut out = ChunkSeq::new[u64]();
+    out.push(functions.len());
+    out.extend(in sigs.as_slice());
+    for i in 0..world.adts.len() {
+        out.push(word_or(in facts.starts, i));
+        out.push(word_or(in facts.stops, i));
+    }
+    for i in 0..facts.temps.len() {
+        let t = match facts.temps.try_get(i) {
+            Option::Some(t) => t,
+            Option::None => TEMP_NONE,
+        };
+        out.push(widen_u64(t));
+    }
+    RegionsSection { world: world, words: out, mismatch: regions_lined_up() }
+}

@@ -22,6 +22,10 @@
 //   program.
 // - fip.ves: @vesper/check-fip's task section, for `fip_input_words` and
 //   `fip_from_source`, which runs the fip checks over it in-process.
+// - regions.ves: @vesper/check-regions-seqs' lane 9 world section, for
+//   `regions_input_words` and `regions_from_source`, which runs the world
+//   task (`seq::check_world`, `tiled::check_world_adts`) over it
+//   in-process.
 //
 // `ir_check_from_source` goes on in-process: @vesper/place-ir-lower lowers
 // the stream, ircheck.ves writes the IR check's program section from the
@@ -31,7 +35,9 @@
 // tests/self_host_check_lower_input.rs holds the lowered program and the
 // IR check's diagnostics to Rust's (`lower_check_words`), and
 // tests/self_host_check_fip_input.rs the fip checks' diagnostics to
-// `fip::check_world`'s (`fip_from_source` and its mutants).
+// `fip::check_world`'s (`fip_from_source` and its mutants), and
+// tests/self_host_check_regions_input.rs the world task's diagnostics to
+// Rust's (`regions_from_source` and its mutants).
 
 use @vesper/check-collect::{Collected, checked_collected, region_active};
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
@@ -41,6 +47,7 @@ use @vesper/check-data::input::{Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind};
 use @vesper/check-data::util::{copy_seq};
 use @vesper/check-fip::{check_fip_bytes};
+use @vesper/check-regions-seqs::{regions_seqs_world_bytes};
 use @vesper/check-world::{typing_input_words};
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{put_names, put_program, put_types};
@@ -48,6 +55,10 @@ use @vesper/place-ir-lower::ast::{read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks};
+use self::regions::{
+    regions_adt_mismatch, regions_as_written, regions_lined_up, regions_mutant_count,
+    regions_section, regions_wide_tile
+};
 use self::rows::{read_rows, set_world_rows};
 use self::section::{Facts, add_fact, facts_new, lowering_section};
 
@@ -85,6 +96,13 @@ const DECLINED_OPEN_ROW_CALL: u64 = 10;
 // which @vesper/ir-check does not check yet (Rust's census encoder refuses
 // it too: `program_encodable` of tests/common/check_words.rs).
 const DECLINED_ELEMENT_VIEW: u64 = 11;
+// The regions world task only: the context's ADTs, variants or fields do
+// not line up with the collected declarations by name and count
+// (regions.ves), so their spans and field temperatures are not known.
+const DECLINED_ADT_TABLE: u64 = 12;
+// The regions world task only: a `tiled(N)` width the context's 32-bit
+// `tile` word (N + 1) does not hold.
+const DECLINED_WIDE_TILE: u64 = 13;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -306,6 +324,91 @@ pub fn fip_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
     for m in 0..fip_mutant_count() {
         let input = fip_stream(inout t, m);
         let answer = fip_check(in input);
+        out.push(answer.len());
+        out.extend(in answer.as_slice());
+    }
+    out
+}
+
+// @vesper/check-regions-seqs' world task input from a typed world
+// (`world_input` of tests/self_host_check_regions_seqs.rs over the checked
+// world, as mutant `mutant` rewrites it): `PRODUCED`, the context core
+// typing ends with (its world as the mutant rewrites it), then the lane 9
+// world section (regions.ves), or a decline code. The task reads no
+// bodies, so a world core typing checked cleanly needs no body count.
+fn regions_stream(inout t: Typed, mutant: u64) -> ChunkSeq[u64] {
+    let section = regions_section(inout t.ck.ctx, in t.w, mutant);
+    if section.mismatch == regions_adt_mismatch() {
+        return status(DECLINED_ADT_TABLE);
+    }
+    if section.mismatch == regions_wide_tile() {
+        return status(DECLINED_WIDE_TILE);
+    }
+    if section.mismatch != regions_lined_up() {
+        return status(DECLINED_ADT_TABLE);
+    }
+    if has_wide_literal(in t.ck.ctx.types) {
+        return status(DECLINED_WIDE_LITERAL);
+    }
+    let mut out = status(PRODUCED);
+    put_names(inout out, in t.ck.ctx.names);
+    put_types(inout out, in t.ck.ctx.types);
+    put_world(in section.world, inout out);
+    out.extend(in section.words.as_slice());
+    out
+}
+
+// @vesper/check-regions-seqs' world task input of `source` after
+// `PRODUCED`, or a decline code (the typed world's: `DECLINED_WORLD`,
+// `DECLINED_COLLECT`, `DECLINED_REGION`, `DECLINED_TYPING`,
+// `DECLINED_ROWS`; then `DECLINED_ADT_TABLE`, `DECLINED_WIDE_TILE` or
+// `DECLINED_WIDE_LITERAL`).
+pub fn regions_input_words(in source: Str) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed(in source, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    regions_stream(inout t, regions_as_written())
+}
+
+// Runs the world task (`seq::check_world` then `tiled::check_world_adts`)
+// over a regions input stream: `PRODUCED` then the diagnostics as
+// `regions_seqs_world` packs them, or the stream's decline code.
+fn regions_check(in input: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let first = word_at(in input, 0);
+    if first != PRODUCED {
+        return status(first);
+    }
+    let buf = le_bytes(in input, 1);
+    let diags = regions_seqs_world_bytes(in buf.as_slice());
+    let mut out = status(PRODUCED);
+    out.extend(in diags.as_slice());
+    out
+}
+
+// The world task's diagnostics of `source`'s checked world from the source
+// alone: `PRODUCED` then the diagnostics, or a decline code
+// (`regions_input_words`' codes).
+pub fn regions_from_source(in source: Str) -> ChunkSeq[u64] {
+    regions_check(in regions_input_words(in source))
+}
+
+// `regions_from_source` of the world as written and of the differential's
+// mutants of it (regions.ves; `world_mutant` of
+// tests/self_host_check_regions_seqs.rs), on one typed world: `PRODUCED`,
+// then per mutant its answer's word count and the answer; or the typed
+// world's decline code.
+pub fn regions_mutants_from_source(in source: Str) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed(in source, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    let mut out = status(PRODUCED);
+    for m in 0..regions_mutant_count() {
+        let input = regions_stream(inout t, m);
+        let answer = regions_check(in input);
         out.push(answer.len());
         out.extend(in answer.as_slice());
     }
