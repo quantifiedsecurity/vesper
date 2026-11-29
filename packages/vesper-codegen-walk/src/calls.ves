@@ -314,6 +314,53 @@ fn scalar_local(
     false
 }
 
+// Whether `root` (a place root: a name + 1, or 0) names a local.
+fn is_local(in locals: Locals, root: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    let sym = n32(wrapping_sub(root, 1));
+    for j in 0..locals.names.len() {
+        if u32_at(in locals.names, j) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` is a `Slice[T]` view.
+fn slice_type(in t: Types, b: Builtins, ty: u32) -> bool {
+    let node = t.node(ty);
+    node.kind == TyKind::Named && node.n == 1 && node.name == b.slice
+}
+
+// Whether a parameter of type `ty` borrowed `inout` is lent the address
+// of the caller's place (#2829): a slice view, or a struct or enum with
+// no function in it and not a `ChunkSeq`.
+fn lent_type(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    k: Syms,
+    b: Builtins,
+    ty: u32
+) -> bool {
+    if slice_type(in t, b, ty) {
+        return true;
+    }
+    let node = t.node(ty);
+    if node.kind == TyKind::Fn
+        || (node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq)
+        || contains_function(inout t, in wd, ty)
+    {
+        return false;
+    }
+    let mut err = Errs { text: ChunkSeq::new[u8]() };
+    let l = layout_facts(inout ls, inout t, inout names, in wd, ty, inout err);
+    l.ok && l.aggregate
+}
+
 // `plain_call` of the call at instruction operands `a`: the callee's word,
 // or NO_CALLEE.
 fn plain_call(
@@ -390,7 +437,17 @@ fn plain_call(
                 in locals,
                 p.op(add(at, ARG_ROOT))
             );
-        if !whole_local {
+        // A struct or slice parameter borrowed `inout` (#2829) is lent the
+        // address of the caller's place: a local, or a struct field of one;
+        // a slice only as a whole local.
+        let param_ty = d.param(add(w(info.param_start), j)).ty;
+        let whole_path = p.path(p.op(add(at, ARG_PATH))).n == 0;
+        let lent_place = pass == PASS_INOUT
+            && param == PASS_INOUT
+            && is_local(in locals, p.op(add(at, ARG_ROOT)))
+            && (whole_path || !slice_type(in t, b, param_ty))
+            && lent_type(inout ls, inout t, inout names, in wd, k, b, param_ty);
+        if !whole_local && !lent_place {
             return NO_CALLEE;
         }
     }
@@ -430,6 +487,8 @@ fn plain_call(
             && !in_aggregate(inout ls, inout t, inout names, in wd, k, b, param)
             && !(widen_u64(param.pass) == PASS_IN
                 && (handle_type(inout t, k, param.ty) || view_type(in t, b, param.ty)))
+            && !(widen_u64(param.pass) == PASS_INOUT
+                && lent_type(inout ls, inout t, inout names, in wd, k, b, param.ty))
         {
             return NO_CALLEE;
         }

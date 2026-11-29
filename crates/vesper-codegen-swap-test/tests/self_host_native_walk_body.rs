@@ -5158,3 +5158,92 @@ fn vesper_hoisted_reads_match() {
 /// both settings, both comparisons of a JIT-running host: the three
 /// readers.
 const MIN_HOISTED_READS_EMITTED: u64 = 12;
+
+/// `inout` struct and slice places lent on to a direct call (#2829): a
+/// struct parameter (`bump_twice`), a struct field of one (`outer_bump`),
+/// a struct local (`local_bump`) and a slice parameter (`fill_on`,
+/// `sum_on`), each passed the address of its place (`Codegen::address`).
+const INOUT_LENDS: &str = "
+copy struct Cursor {
+    at: u64,
+    hits: u64
+}
+copy struct Outer {
+    id: u64,
+    cur: Cursor
+}
+fn bump(inout c: Cursor, by: u64) {
+    c.at = wrapping_add(c.at, by);
+    c.hits = wrapping_add(c.hits, 1);
+}
+fn bump_twice(inout c: Cursor) {
+    bump(inout c, 1);
+    bump(inout c, 2);
+}
+fn outer_bump(inout o: Outer) {
+    let by = o.id;
+    bump(inout o.cur, by);
+}
+fn local_bump(n: u64) -> u64 {
+    let mut c = Cursor { at: n, hits: 0 };
+    bump(inout c, 3);
+    bump_twice(inout c);
+    wrapping_add(c.at, c.hits)
+}
+fn put_first(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
+    xs.set(0, v);
+}
+fn fill_on(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
+    put_first(inout xs, v);
+}
+fn total_of(inout xs: Slice[u64]) -> u64 eff [Fail[RuntimeError]] {
+    let mut s: u64 = 0;
+    for i in 0..xs.len() {
+        s = wrapping_add(s, xs.get(i));
+    }
+    s
+}
+fn sum_on(inout xs: Slice[u64]) -> u64 eff [Fail[RuntimeError]] {
+    total_of(inout xs)
+}
+fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut v = ChunkSeq::new[u64]();
+    v.push(5);
+    v.push(n);
+    fill_on(inout v.as_slice_mut(), 9);
+    sum_on(inout v.as_slice_mut())
+}
+fn main() -> u64 {
+    let mut o = Outer { id: 7, cur: Cursor { at: 1, hits: 0 } };
+    outer_bump(inout o);
+    let s = handle Fail[RuntimeError] in { lent(6) } with { return v => v, raise(e, k) => 4141, };
+    wrapping_add(wrapping_add(local_bump(4), s), wrapping_add(o.cur.at, o.cur.hits))
+}
+";
+
+#[test]
+fn vesper_inout_lends_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_LENDS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("inout_lends", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "inout_lends: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // bump, bump_twice, outer_bump, local_bump, fill_on and sum_on, at
+        // least once in each build.
+        let min_emitted = if cross() { 6 } else { 12 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
