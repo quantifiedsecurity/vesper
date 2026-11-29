@@ -4325,6 +4325,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                     || in_aggregate(p)
                     || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
                     || (p.pass == Pass::Inout && lent_type(&p.ty))
+                    // A `ChunkSeq` local lent `inout` (#2962) is lent as a
+                    // scalar local is: its handle word's address.
+                    || (p.pass == Pass::Inout && handle_type(&p.ty))
             })
         {
             return None;
