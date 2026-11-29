@@ -28,7 +28,7 @@ pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
         K::Pipe => 12,
         K::Caret => 14,
         K::Amp => 16,
-        K::Shl | K::Shr => 18,
+        K::Shl | K::Shr | K::WrapShl | K::WrapShr => 18,
         K::Plus | K::Minus | K::WrapAdd | K::WrapSub => 20,
         K::Star | K::Slash | K::Percent | K::WrapMul => 22,
         _ => return None,
@@ -63,7 +63,16 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
     // has a PlusEq token). It is the leading glyph that chooses the tier.
     let base = match next.kind {
         K::EqEq | K::Ne => K::EqEq,
-        K::Lt | K::Le | K::Shl | K::ShlEq | K::Gt | K::Ge | K::Shr | K::ShrEq => K::Lt,
+        K::Lt
+        | K::Le
+        | K::Shl
+        | K::ShlEq
+        | K::Gt
+        | K::Ge
+        | K::Shr
+        | K::ShrEq
+        | K::WrapShl
+        | K::WrapShr => K::Lt,
         K::Pipe | K::PipeEq | K::Or => K::Pipe,
         K::Caret | K::CaretEq => K::Caret,
         K::Amp | K::AmpEq | K::And => K::Amp,

@@ -78,7 +78,9 @@ impl Checker<'_> {
             }
             return t;
         };
-        if !amount.is_some_and(|(lo, hi)| lo >= 0 && hi < i128::from(kind.bits())) {
+        if crate::numeric::is_shift(op)
+            && !amount.is_some_and(|(lo, hi)| lo >= 0 && hi < i128::from(kind.bits()))
+        {
             self.overflow_failure(env, span);
         }
         t

@@ -187,6 +187,10 @@ pub enum TokenKind {
     WrapSub,
     #[token("*%")]
     WrapMul,
+    #[token("<<%")]
+    WrapShl,
+    #[token(">>%")]
+    WrapShr,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

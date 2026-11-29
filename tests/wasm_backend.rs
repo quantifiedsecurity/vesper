@@ -308,6 +308,8 @@ fn checked_arithmetic_matches_the_evaluator() {
         "let a: i64 = 9223372036854775807; wrapping_add(a, 1)",
         "let a: i64 = -9223372036854775808; wrapping_sub(a, 1)",
         "let a: i64 = 4611686018427387904; wrapping_mul(a, 4)",
+        "let a: i64 = -8; let n: u8 = 65; a >>% n",
+        "let a: u8 = 129; let n: i64 = -7; if a <<% n == 2 { 1 } else { 0 }",
         "let x: u8 = 200; let y: u8 = 100; let z = x + y; 0",
         "let x: u8 = 200; let y: u8 = 100; if wrapping_add(x, y) == 44 { 1 } else { 0 }",
         "let x: u8 = 3; let y: u8 = 4; let z = x - y; 0",
