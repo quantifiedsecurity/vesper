@@ -14,7 +14,10 @@
 //! The cases are every single-file `.ves` source under the corpus roots
 //! (outside a package), as `check`, `check --json`, `emit --emit cst` and
 //! `emit --emit interface` (with and without `--package`),
-//! and each one with a syntax error appended. The reference compiler is
+//! and each one with a syntax error appended. Beside them run the
+//! option and usage cases of `lint`, `forge`, `doc` and `test` ([`OPTION_CASES`],
+//! @vesper/cli-engine-commands, #2921), whose engines the Rust-free `vesper`
+//! still refuses ([`ENGINE_REFUSED`], a decline too). The reference compiler is
 //! [`REFERENCE_ENV`]; without it the test says so and passes, unless it
 //! runs under Bazel.
 mod support;
@@ -32,6 +35,37 @@ const CLI_PACKAGE: &str = "packages/vesper-cli";
 /// What the Rust-free `vesper` says for a command it does not have yet
 /// (`NOT_YET` of packages/vesper-cli/src/main.ves).
 const NOT_YET: &str = "not yet in the Rust-free vesper";
+/// What the Rust-free `vesper` says for a command engine that is still the
+/// Rust compiler's (@vesper/driver-engines' refusals).
+const ENGINE_REFUSED: &str = "is not available in";
+/// The option, validation and usage cases of the commands whose engines are
+/// still Rust's (@vesper/cli-engine-commands, #2921): none reaches an
+/// engine, so each must answer as the shipped compiler does.
+const OPTION_CASES: &[&[&str]] = &[
+    &["lint", "--help"],
+    &["lint", "-h"],
+    &["lint", "--bogus"],
+    &["lint", "a.ves", "b.ves"],
+    &["lint", "--config"],
+    &["forge", "--help"],
+    &["forge"],
+    &["forge", "--bogus"],
+    &["forge", "expand"],
+    &["forge", "check", "x.ves", "--policy"],
+    &["doc", "--help"],
+    &["doc", "--json", "--bogus"],
+    &["doc", "--bogus"],
+    &["doc", "store-olean"],
+    &["test", "--help"],
+    &["test", "--bogus"],
+    &["test", "--bogus", "--json"],
+    &["test", "--doc", "--mutate"],
+    &["test", "--engines"],
+    &["test", "--engines", "x"],
+    &["test", "x.ves", "--engines", "all", "--mutate"],
+    &["test", "--fuel"],
+    &["test", "--fuel", "abc"],
+];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
 /// Sources past this size are left out (the front end's display profile
@@ -43,7 +77,7 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// The progress meter: at least this many cases must be answered (not
 /// declined), all of them as the shipped compiler answers. Raise it as the
 /// front end grows.
-const MIN_ANSWERED: usize = 3440;
+const MIN_ANSWERED: usize = 3463;
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
@@ -167,37 +201,42 @@ fn cli_front_answers_as_the_shipped_compiler() {
 
         let (mut answered, mut declined, mut differ) = (0usize, 0usize, Vec::new());
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for source in &sources {
-            for args in commands(source) {
-                let mut argv = vec!["vesper".to_string()];
-                argv.extend(args.iter().cloned());
-                let ours = cli
-                    .prepared
-                    .answer(&argv, &repo)
-                    .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
-                let key = args
-                    .iter()
-                    .filter(|a| a.starts_with('-') || !a.contains(".ves"))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let row = by_command.entry(key).or_default();
-                if ours.code == 1 && String::from_utf8_lossy(&ours.stderr).contains(NOT_YET) {
-                    declined += 1;
-                    row.1 += 1;
-                    continue;
-                }
-                answered += 1;
-                row.0 += 1;
-                let theirs = reference(&exe, &args, &repo);
-                if ours != theirs {
-                    differ.push(format!(
-                        "vesper {}\n=== ours\n{}=== shipped\n{}",
-                        args.join(" "),
-                        show(&ours),
-                        show(&theirs)
-                    ));
-                }
+        let mut cases: Vec<Vec<String>> = sources.iter().flat_map(|s| commands(s)).collect();
+        cases.extend(
+            OPTION_CASES
+                .iter()
+                .map(|c| c.iter().map(|a| a.to_string()).collect()),
+        );
+        for args in cases {
+            let mut argv = vec!["vesper".to_string()];
+            argv.extend(args.iter().cloned());
+            let ours = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            let key = args
+                .iter()
+                .filter(|a| a.starts_with('-') || !a.contains(".ves"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let row = by_command.entry(key).or_default();
+            let stderr = String::from_utf8_lossy(&ours.stderr);
+            if ours.code == 1 && (stderr.contains(NOT_YET) || stderr.contains(ENGINE_REFUSED)) {
+                declined += 1;
+                row.1 += 1;
+                continue;
+            }
+            answered += 1;
+            row.0 += 1;
+            let theirs = reference(&exe, &args, &repo);
+            if ours != theirs {
+                differ.push(format!(
+                    "vesper {}\n=== ours\n{}=== shipped\n{}",
+                    args.join(" "),
+                    show(&ours),
+                    show(&theirs)
+                ));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
