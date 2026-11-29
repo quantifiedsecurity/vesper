@@ -4213,6 +4213,16 @@ impl<M: Module> Codegen<'_, '_, M> {
         // argument is a whole local, passed by its address (a scratch word
         // for a register; a `fail_only` callee's loans keep home slots,
         // #2614) and loaded back after the call.
+        // A struct or slice parameter borrowed `inout` (#2829) is lent the
+        // address of the caller's place: a local, or a struct field of one
+        // (`Codegen::address`); a slice only as a whole local.
+        let lent_type = |t: &Type| {
+            crate::seq::is_slice_type(t)
+                || (!crate::seq::is_seq_type(t)
+                    && !matches!(t, Type::Function { .. })
+                    && !contains_function(self.world, t)
+                    && Layout::of(self.world, t).is_ok_and(|l| l.aggregate()))
+        };
         for (a, p) in args.iter().zip(&source.params) {
             let whole_local = a.place.as_ref().is_some_and(|place| {
                 place.path.is_empty()
@@ -4221,9 +4231,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                             .is_ok_and(|l| !l.aggregate())
                     })
             });
+            let lent_place = a.place.as_ref().is_some_and(|place| {
+                locals.contains_key(&place.root)
+                    && (place.path.is_empty() || !crate::seq::is_slice_type(&p.ty))
+            });
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
+                (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
                 _ => return None,
             }
         }
@@ -4293,6 +4308,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 scalar_type(&p.ty)
                     || in_aggregate(p)
                     || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
+                    || (p.pass == Pass::Inout && lent_type(&p.ty))
             })
         {
             return None;

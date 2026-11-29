@@ -490,6 +490,10 @@ const MAX_PATTERN_DEPTH: u64 = 512;
 // `INST_INOUT_CALL`'s argument tags.
 pub const ARG_IN: u64 = 0;
 pub const ARG_INOUT: u64 = 1;
+// A struct or slice place lent `inout` (#2829): the local, the size of a
+// slice header copied for it (0 for a struct), and its path's field
+// offsets, whose address the callee takes.
+pub const ARG_PLACE: u64 = 2;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -2963,6 +2967,7 @@ impl Gen {
                         if pass == PASS_INOUT
                             && !self.body_foreign_lends(widen_u64(i.dest))
                             && !self.body_seq_lends(widen_u64(i.dest))
+                            && !self.body_call_lends(widen_u64(i.dest))
                         {
                             return false;
                         }
@@ -3014,7 +3019,12 @@ impl Gen {
                 // #2751).
                 let place = res_lane == LANE_PRODUCT && self.array_field_place(i);
                 let field_pass = self.program.op(add(i.a, 2));
-                let lent_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_IN;
+                // A struct field lent `inout` to a direct call is its address
+                // too (#2829).
+                let lent_field = res_lane == LANE_PRODUCT
+                    && !place
+                    && (field_pass == PASS_IN
+                        || (field_pass == PASS_INOUT && self.body_call_lends(widen_u64(i.dest))));
                 // A struct field read by value is copied out of its place
                 // (#2811, fnptrs `pick`).
                 let copied_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_SINK;
@@ -3254,6 +3264,9 @@ impl Gen {
                         // A `fail_only` callee also takes a failure record,
                         // whose failure is raised again (#2614).
                         let fails = kind == INST_FAIL_CALL;
+                        if kind == INST_WORDS_CALL || self.body_lane(i.ty) == LANE_PRODUCT {
+                            return false;
+                        }
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
@@ -3719,6 +3732,28 @@ impl Gen {
 
     // Whether value `v` is the receiver a string operation borrows
     // `inout` (`reserve`, #2653): the local's storage itself.
+    // Whether value `v` is an argument a direct call of a program function
+    // borrows `inout` (#2829): a struct or slice place, lent its address.
+    fn body_call_lends(in self, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    if self.program.op(at) == PASS_INOUT && self.program.op(inc(at)) == v {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn body_seq_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
@@ -4760,15 +4795,47 @@ impl Gen {
             } else if pass == PASS_INOUT {
                 let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
                 let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
-                if root == 0 || path.n != 0 {
+                if root == 0 {
                     return false;
                 }
                 let l = self.body_local(in h, wrapping_sub(root, 1));
                 if l == NONE64 {
                     return false;
                 }
-                let lane = self.body_lane(self.body_local_type(in h, l));
-                if lane == 0 || lane == LANE_PRODUCT {
+                let local_ty = self.body_local_type(in h, l);
+                let lane = self.body_lane(local_ty);
+                if lane == LANE_PRODUCT {
+                    // A struct or slice place lent its address (#2829):
+                    // `Codegen::address` of the place again.
+                    let path_id = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+                    let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    for s in 0..path.n {
+                        fields.push(widen_u64(self.program.path_name(path_id, s)));
+                    }
+                    let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if path.n != 0
+                        && self.body_field_offsets(local_ty, in fields, inout offs) == NONE32
+                    {
+                        return false;
+                    }
+                    // A slice view passes a fresh copy of its header
+                    // (`call_function_into`'s `expr` of the local).
+                    let copied = if self.body_is_slice(local_ty) {
+                        self.body_product_size(local_ty)
+                    } else {
+                        0
+                    };
+                    if self.body_is_slice(local_ty) && (path.n != 0 || copied % WORD_BYTES != 0) {
+                        return false;
+                    }
+                    extra.push(ARG_PLACE);
+                    extra.push(l);
+                    extra.push(copied);
+                    extra.push(offs.len());
+                    extra.extend(in offs.as_slice());
+                    continue;
+                }
+                if path.n != 0 || lane == 0 {
                     return false;
                 }
                 extra.push(ARG_INOUT);
