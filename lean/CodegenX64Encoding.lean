@@ -25,6 +25,7 @@ the encoding is a byte list and the specification is a prefix decoder.
   with a nonnegative `disp8` or a `disp32`), and rejects other forms.
   Displacements, immediates and branch offsets are the raw fields; the
   processor reads them sign-extended (except `imm64` and the `B8+r` forms).
+  `compactImm_value` proves that the immediate selection preserves all 64 bits.
 * `encode` is the encoder, byte by byte like `x86_64.rs`.
 * `decode_encode` proves that every well-formed instruction (registers below
   8, every field in its range) encodes to bytes below 256 that the
@@ -72,6 +73,8 @@ inductive Inst
   | store (r : Nat) (b : Base) (disp : Nat)
   /-- `MOV r64, imm64` (`REX.W B8+r io`). -/
   | movabs (r imm : Nat)
+  /-- `MOV r/m64, imm32` (`REX.W C7 /0 id`) with a register destination. -/
+  | movSImm32 (r imm : Nat)
   /-- `op dst, src` on 64-bit registers. -/
   | alu (op : Alu) (dst src : Nat)
   /-- `IMUL dst, src` (`REX.W 0F AF /r`). -/
@@ -201,6 +204,10 @@ def memModRM : List Nat → Option ((Nat × Base × Nat) × List Nat)
 def decodeW : List Nat → Option (Inst × List Nat)
   | o :: r =>
     if o / 8 = 0xb8 / 8 then (rdLE 8 r).map fun (n, r) => (.movabs (o % 8) n, r)
+    else if o = 0xc7 then
+      match regModRM r with
+      | some ((0, m), r) => (rdLE 4 r).map fun (n, r) => (.movSImm32 m n, r)
+      | _ => none
     else if o = 0x99 then some (.cqo, r)
     else if o = 0x8b then (memModRM r).map fun ((g, b, d), r) => (.load g b d, r)
     else if o = 0x0f then
@@ -321,6 +328,7 @@ def encode : Inst → List Nat
   | .load r b d => [0x48, 0x8b] ++ moveMemOp r b d
   | .store r b d => [0x48, 0x89] ++ moveMemOp r b d
   | .movabs r n => [0x48, 0xb8 + r] ++ le 8 n
+  | .movSImm32 r n => [0x48, 0xc7, rr 0 r] ++ le 4 n
   | .alu op d s => [0x48, op.code, rr s d]
   | .imul d s => [0x48, 0x0f, 0xaf, rr d s]
   | .grp3 op r => [0x48, 0xf7, rr op.digit r]
@@ -357,7 +365,7 @@ def Inst.Wf : Inst → Prop
   | .movqToX d s | .movqFromX d s => d < 8 ∧ s < 8
   | .grp3 _ r | .push r | .pop r => r < 8
   | .grpI8 _ r n | .btc r n => r < 8 ∧ n < 256
-  | .grpI32 _ r n | .movImm32 r n => r < 8 ∧ n < 2 ^ 32
+  | .grpI32 _ r n | .movImm32 r n | .movSImm32 r n => r < 8 ∧ n < 2 ^ 32
   | .jcc cc n => cc < 16 ∧ n < 2 ^ 32
   | .jcc8 cc n => cc < 16 ∧ n < 256
   | .setcc cc r => cc < 16 ∧ r < 8
@@ -447,6 +455,9 @@ theorem decode_encode (i : Inst) (h : i.Wf) (rest : List Nat) :
     have e1 : (0xb8 + r) / 8 = 0xb8 / 8 := by omega
     have e2 : (0xb8 + r) % 8 = r := by omega
     simp [encode, decode, decodeW, e1, e2, rdLE_le 8 n rest h2]
+  | movSImm32 r n =>
+    obtain ⟨h1, h2⟩ := h
+    simp [encode, decode, decodeW, regModRM_rr 0 r _ (by decide) h1, rdLE_le 4 n rest h2]
   | alu op d s =>
     obtain ⟨h1, h2⟩ := h
     obtain ⟨e1, -, -⟩ := rr_fields s d h2 h1
@@ -686,12 +697,39 @@ def prologue (win : Bool) (bytes : Nat) : List Item :=
   [.ins (.push rbp), .ins (.alu .mov rbp rsp)] ++ (if win then probes bytes else []) ++
     [.ins (.grpI32 .sub rsp bytes)]
 
+/-- The first 64-bit bit pattern obtainable by sign-extending a negative imm32. -/
+def signExtImmMin : Nat := 2 ^ 64 - 2 ^ 31
+
+/-- Use a zero-extending or sign-extending move when its result fits. -/
+def compactImm (r w : Nat) : Inst :=
+  if w < 2 ^ 32 then .movImm32 r w
+  else if signExtImmMin ≤ w then .movSImm32 r (w % 2 ^ 32)
+  else .movabs r w
+
+/-- The 64-bit register value written by each immediate MOV form. -/
+def immValue : Inst → Option Nat
+  | .movImm32 _ n | .movabs _ n => some n
+  | .movSImm32 _ n => some (if n < 2 ^ 31 then n else n + (2 ^ 64 - 2 ^ 32))
+  | _ => none
+
+theorem compactImm_value (r w : Nat) (hw : w < 2 ^ 64) :
+    immValue (compactImm r w) = some w := by
+  by_cases hz : w < 2 ^ 32
+  · simp [compactImm, hz, immValue]
+  · by_cases hs : signExtImmMin ≤ w
+    · simp only [compactImm, hz, hs, ite_false, ite_true, immValue, Option.some.injEq]
+      simp only [signExtImmMin] at hs
+      have hlo : ¬ w % 2 ^ 32 < 2 ^ 31 := by omega
+      simp only [hlo, ite_false]
+      omega
+    · simp [compactImm, hz, hs, immValue]
+
 /-- `x86_64::emit`: `win` is `Asm::windows`, `frame` the frame bytes of the
 function (`Asm::frame`, set by its `enter`). -/
 def emit (win : Bool) (frame : Nat) : M → List Item
   | .ld r l => [mem true (regX r) l]
   | .st l r => [mem false (regX r) l]
-  | .imm r w => [.ins (.movabs (regX r) (w % 2 ^ 64).toNat)]
+  | .imm r w => [.ins (compactImm (regX r) (w % 2 ^ 64).toNat)]
   | .addchk sg => [.ins (.alu .add 0 1), .br (.jcc (if sg = .s then JO else JB)) ovf]
   | .subchk sg => [.ins (.alu .sub 0 1), .br (.jcc (if sg = .s then JO else JB)) ovf]
   | .mulchk .s => [.ins (.imul 0 1), .br (.jcc JO) ovf]
@@ -843,8 +881,12 @@ theorem emit_ok (win : Bool) (frame : Nat) (m : M) (hm : mBounded frame m) :
     subst hit; exact mem_ok false (regX r) l (by cases r <;> decide) hm
   | imm r w =>
     intro it hit; simp only [emit, List.mem_cons, List.not_mem_nil, or_false] at hit
-    subst hit; simp only [Item.Ok, Inst.Wf]
-    exact ⟨by cases r <;> decide, by omega⟩
+    subst hit
+    have hr : regX r < 8 := by cases r <;> decide
+    simp only [Item.Ok, compactImm]
+    split
+    · exact ⟨hr, by assumption⟩
+    · split <;> exact ⟨hr, by omega⟩
   | enter words =>
     exact prologue_ok win _ (by simp only [mBounded] at hm; omega)
   | leave =>
@@ -908,7 +950,8 @@ def samples : List M :=
    .trap .overflow, .trap .divZero, .trap .unreachable, .trap .region,
    .ldh 3, .sth 3, .ldh 300, .sth 300,
    .ld .r0 (.slot 0), .st (.out 15) .r1, .ld .r2 (.slot 16), .ld .r2 (.inn 13),
-   .st (.inn 14) .r0]
+   .st (.inn 14) .r0, .imm .r0 0, .imm .r1 0xffffffff, .imm .r2 0x100000000,
+   .imm .r0 0xffffffff7fffffff, .imm .r1 0xffffffff80000000]
 
 /-- Windows samples: `(instruction, frame bytes, suffix)`. -/
 def windowsSamples : List (M × Nat) :=
@@ -938,6 +981,7 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.X64.rel32_lt
 #print axioms Vesper.VerifiedCodegen.X64.place_wf
 #print axioms Vesper.VerifiedCodegen.X64.mem_ok
+#print axioms Vesper.VerifiedCodegen.X64.compactImm_value
 #print axioms Vesper.VerifiedCodegen.X64.prologue_ok
 #print axioms Vesper.VerifiedCodegen.X64.emit_ok
 #print axioms Vesper.VerifiedCodegen.X64.emit_decodes
