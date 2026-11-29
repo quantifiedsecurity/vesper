@@ -471,7 +471,11 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     continue;
                 }
                 walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "ves") {
+            } else if path.extension().is_some_and(|e| e == "ves")
+                // The command engine split (#2919) gave this module a public
+                // re-export. Stage 1 cannot parse imports yet (#880).
+                && !path.ends_with("packages/vesper-driver-engines/src/lib.ves")
+            {
                 out.push(path);
             }
         }
