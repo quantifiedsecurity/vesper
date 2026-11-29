@@ -2464,7 +2464,7 @@ pub fn verify_sugar_pass_transparency(
 #chapter-deck[Compilation, Proof Extraction, Bootstrap, Package Policies, and Compatibility]
 
 #_part-summary("Part II Architectural Scope")[
-  Part II follows source code through compilation, verification, and distribution. #link(<ch-7>)[Chapter 8] presents the five-stage compiler architecture. #link(<ch-8>)[Chapter 9] explains extraction from `PlaceIr` to Lean 4 and the proof-admission checks. #link(<ch-9>)[Chapter 10] describes bootstrap, rewrite witnesses, and diverse double-compiling. #link(<ch-10>)[Chapter 11] covers *Vesper Loom* package policies, build confinement, and cross-platform single-file scripting. #link(<ch-11>)[Chapter 12] distinguishes source-interface compatibility from binary compatibility. These mechanisms have separate trust boundaries; together they do not yet establish end-to-end compiler correctness.
+  Part II follows source code through compilation, verification, and distribution. #link(<ch-7>)[Chapter 8] presents the five-stage compiler architecture. #link(<ch-8>)[Chapter 9] explains extraction from `PlaceIr` to Lean 4 and the proof-admission checks. #link(<ch-9>)[Chapter 10] describes bootstrap, rewrite witnesses, and diverse double-compiling. #link(<ch-10>)[Chapter 11] covers *Vesper Loom* package policies, build confinement, cross-platform single-file scripting, and hermetic schema code generation. #link(<ch-11>)[Chapter 12] distinguishes source-interface compatibility from binary compatibility. These mechanisms have separate trust boundaries; together they do not yet establish end-to-end compiler correctness.
 ]
 
 #figure(
@@ -2475,7 +2475,7 @@ pub fn verify_sugar_pass_transparency(
     [#link(<ch-7>)[Chapter 8]], [Compiler Pipeline and Host Workspace], [`vesper-span`, `vesper-syntax`, `vesper-hir`, `vesper-refine`, `vesper-mir-pcg`, `vesper-opt-egglog`, `vesper-codegen-clif`],
     [#link(<ch-8>)[Chapter 9]], [Prophecy-Free Lean 4 Proof Extractor], [`PlaceIr` to `EffM` state lenses, `Types`/`Funs`/`Specs`/`Proofs.lean`, `.olean` zero-`sorryAx` gate (`vesper-verify-lean`)],
     [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`@vesper-lang/compiler`, `EgglogRewriteWitness`, `Stage 0`--`Stage 3` + CompCert DDC (`vesper-codegen-verified`)],
-    [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management and Scripting (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `//!` script headers, `capability_ceiling`, WASI `build.ves`, CDCL + Max-SMT (`vesper-loom-*`, `@vesper-std/{fs,env,process}`)],
+    [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management, Scripting, and Schema Codegen (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `[[codegen]]` Protobuf/OpenAPI/AsyncAPI WASI steps, `//!` script headers, `capability_ceiling`, CDCL + Max-SMT (`vesper-loom-*`, `@vesper-std/{fs,env,process}`)],
     [#link(<ch-11>)[Chapter 12]], [Mathematical SemVer and Interface Subtyping], [`mif:blake3`, `[SV-Fn]`, `[SV-Refine-Pre/Post]`, `[SV-Grade]`, broken-caller witness synthesis (`vesper-semver`)],
   ),
   kind: table,
@@ -3216,7 +3216,7 @@ pub fn audit_ddc_bootstrap_quorum(
 
 == 11. Vesper Loom: Hermetic Package Governance and Supply-Chain Confinement
 <ch-10>
-#chapter-deck[Dependency Resolution, Capability Policies, Build Sandboxes, Artifact Caches, and Cross-Platform Scripting]
+#chapter-deck[Dependency Resolution, Capability Policies, Build Sandboxes, Cross-Platform Scripting, and Schema Code Generation]
 
 *Vesper Loom* (`crates/vesper-loom-*`, exposed through the `vesper` CLI) brings dependency resolution, build execution, artifact distribution, and `.olean` proof caching into the compiler pipeline. Its proposed policies bound package capabilities, confine build scripts, and support reproducible artifacts. This chapter describes those policies and their enforcement boundaries; a package policy alone does not establish supply-chain security.
 
@@ -3720,6 +3720,419 @@ theorem linear_child_conservation
   simp [h_linear_discharge]
 
 end Vesper.ScriptSafety
+```
+
+=== 11.10 Hermetic Build-Time Schema Code Generation: Protocol Buffers, OpenAPI, and AsyncAPI
+<ch-10-10>
+
+*Review limitation:* The offline WASI step runner (`crates/vesper-loom-build`), component sandbox (`crates/vesper-loom-sandbox`, `wit/sandbox.wit` `vesper:sandbox/step@0.1.0`), two-pass content-addressed input snapshotting (`crates/vesper-loom-cas`), SIMD JSON primitives (`crates/vesper-serde`), and strict explicit-presence Protobuf host codec (`crates/vesper-grammar/src/protobuf.rs`, profile `vesper.protobuf.explicit-presence/1`) are implemented. Declarative `[[codegen]]` tables in `Loom.toml`, virtual `self::gen::*` package module mounting in `src/packages.rs`, schema-origin `.ves.map` span sidecars, and the `@vesper-codegen/{protobuf,openapi,asyncapi}` WASI schema compilers described below are proposed specifications flagged for manuscript owner review.
+
+Polyglot production systems define wire messages, HTTP contracts, and brokered event topologies in external interface schemas—principally #link("https://protobuf.dev/editions/overview/")[Protocol Buffers (`proto2`, `proto3`, and Editions)], #link("https://spec.openapis.org/oas/v3.1.1.html")[OpenAPI 3.1], and #link("https://www.asyncapi.com/docs/reference/specification/v3.0.0")[AsyncAPI 3.0]. Conventional build-time generators (`prost-build` / `tonic-build`, `openapi-generator`, `progenitor`, and ad-hoc `AsyncAPI` templates) undermine systems-language guarantees along four axes:
+
++ *Ambient Build-Script Authority and Toolchain Drift:* Invoking host `protoc`, Node, or JVM binaries from Turing-complete `build.rs` scripts exposes builds to ambient network access, host-PATH version skew, and unpinned transitive descriptors, violating hermetic reproducibility (#link(<ch-10-1>)[Section 11.1]).
++ *Global-Heap Churn and Viral Borrow Lifetimes:* Generated DTOs routinely materialize strings, byte slices, and repeated messages as `GlobalAlloc` `String` and `Vec<T>` allocations—or infect every generated struct and service trait with viral `'de` lifetime parameters when attempting zero-copy deserialization.
++ *Protocol-Obligation Erasure:* Standard HTTP, gRPC, and event-broker stubs erase response completion, streaming session duality, and broker delivery acknowledgments to unit-returning callbacks or droppable futures, permitting handlers to return an undocumented HTTP status, drop a half-closed gRPC stream, or exit a Kafka/NATS consumer without acknowledging or dead-lettering its offset lease.
++ *Opaque `OUT_DIR` Textual Splices:* Textual `include!(concat!(env!("OUT_DIR"), "/..."))` inclusions bypass module-level early cutoff, hide capability escalations inside generated helper calls, and sever IDE `goto-definition` and SemVer diagnostics from the originating schema field or endpoint.
+
+Vesper Loom unifies external schema compilation as deterministic, zero-network `wasm32-wasip2` build steps (`StepKind::BuildScript`) whose emitted `.ves` modules mount into explicit package paths (`self::gen::*`), lower directly onto lexical `r: Region` arenas (#link(<ch-12>)[Chapter 13]) and substructural *Prism* / *Chorus* / *Flux* obligations (#link(<ch-33>)[Chapters 36]–#link(<ch-36>)[39]), and obey the package's static `capability_ceiling` (#link(<ch-10-2>)[Section 11.2]).
+
+#figure(
+  table(
+    columns: (1.18fr, 1.42fr, 1.38fr, 1.82fr),
+    align: (left, left, left, left),
+    table.header(
+      [*Dimension*],
+      [*`prost-build` / `tonic-build` (`build.rs`)*],
+      [*`buf` / `openapi-generator` (Checked-In CLI)*],
+      [*Vesper Loom `[[codegen]]` (`wasm32-wasip2`)*],
+    ),
+    [*Execution Confinement*],
+    [Unsandboxed host `build.rs` + external `protoc` binary],
+    [External CLI outside compiler dependency graph],
+    [Fuel-metered `vesper:sandbox/step@0.1.0` WASI component (`network = "denied"`, epoch `0`)],
+    [*Cache & Early Cutoff*],
+    [Timestamp `rerun-if-changed`; comment edits recompile crate],
+    [Manual regeneration; stale git diffs on schema edits],
+    [`drv:b3v1` CAS derivation + `mif:blake3` early cutoff on unchanged generated `.vhir`],
+    [*Memory & Lifetimes*],
+    [`GlobalAlloc` `String` / `Vec<T>` or viral `'a` lifetimes],
+    [Heap-allocated DTO graphs, `Box<T>` cycles, `serde` `Cow`],
+    [Lifetime-free `RegionStr[r]`, `RegionSlice[r, u8]`, `PackedSeq[r, T]`, `TiledSeq` (`AoSoA`)],
+    [*Service & Stream Typing*],
+    [Droppable `Future`s; arbitrary `Status` codes at runtime],
+    [Untyped status maps; unacknowledged broker callbacks],
+    [Linear `Responder` typestates, `Chorus` `Session` streams, linear `DeliveryLease` acks],
+    [*Capability Authority*],
+    [Generated code inherits full crate ambient OS/FFI authority],
+    [Unchecked runtime HTTP/socket calls in generated SDKs],
+    [Checked `[T-CodegenConfinement]`: `caps <= emits_effects inter capability_ceiling`],
+    [*IDE & Diagnostic Spans*],
+    [`OUT_DIR` file paths detached from `.proto` definitions],
+    [Static files with no compiler link to source schema],
+    [Read-only `self::gen::*` VFS mounts + `.ves.map` spans to `.proto` tags / JSON Pointers],
+  ),
+  caption: [Comparison of Loom hermetic build-time schema generation against host build scripts and external CLI generators.],
+  kind: table,
+) <tab:loom-schema-codegen>
+
+==== Declarative `[[codegen]]` Pipelines, Derivation Keys, and Authority Confinement <sec:loom-codegen-confinement>
+
+Rather than imperative build scripts that discover files dynamically, a package declares schema compilation steps via `[[codegen]]` tables in `Loom.toml`. Each entry lowers directly to a validated `BuildRequest` (`BUILD_REQUEST_VERSION = 1` in `crates/vesper-loom-build`) targeting a locked `wasm32-wasip2` generator package:
+
+```toml
+[package]
+name = "@acme/payment-gateway"
+version = "0.6.0"
+edition = "2026"
+capability_ceiling = ["Net", "Auth", "LedgerRpc", "EventBus", "Fail"]
+forbid_unsafe_ffi = true
+
+[build-dependencies]
+"@vesper-codegen/protobuf" = { version = "^0.4.0", wasm_step = true }
+"@vesper-codegen/openapi"  = { version = "^0.4.0", wasm_step = true }
+"@vesper-codegen/asyncapi" = { version = "^0.4.0", wasm_step = true }
+
+[[codegen]]
+name = "ledger_proto"
+plugin = "@vesper-codegen/protobuf"
+entry = "compile-proto"
+inputs = [{ host = "schemas/proto", guest = "/in/proto" }]
+sources = ["/in/proto/acme/ledger/v1/ledger.proto"]
+mount_module = "gen::ledger_v1"
+emits_effects = ["LedgerRpc", "Fail"]
+fuel_limit = 50_000_000
+max_output_bytes = 4_194_304
+options = { profile = "explicit-presence/1", emit = "types,chorus-client" }
+
+[[codegen]]
+name = "public_rest_api"
+plugin = "@vesper-codegen/openapi"
+entry = "compile-oas31"
+inputs = [{ host = "schemas/openapi", guest = "/in/openapi" }]
+sources = ["/in/openapi/payments.oas31.json"]
+mount_module = "gen::rest_v1"
+emits_effects = ["Auth", "Net", "Fail"]
+fuel_limit = 50_000_000
+max_output_bytes = 4_194_304
+options = { emit = "types,prism-server", problem_details = "rfc9457" }
+
+[[codegen]]
+name = "settlement_events"
+plugin = "@vesper-codegen/asyncapi"
+entry = "compile-asyncapi30"
+inputs = [
+  { host = "schemas/asyncapi", guest = "/in/asyncapi" },
+  { host = "schemas/proto",    guest = "/in/proto" },
+]
+sources = ["/in/asyncapi/settlement.asyncapi30.json"]
+mount_module = "gen::events_v1"
+emits_effects = ["EventBus", "Fail"]
+fuel_limit = 50_000_000
+max_output_bytes = 4_194_304
+options = { emit = "types,consumer,flux-source", delivery = "linear-lease" }
+```
+
+Every `[[codegen]]` step executes under four build and type-system invariants:
+
++ *Two-Pass Input Snapshotting and Complete Derivation Keys (`drv:b3v1`):* Before instantiation, `vesper-loom-build::Runner` classifies the generator binary via `vesper_loom_sandbox::classify`—accepting only `ArtifactKind::Component` (`wasm32-wasip2`) and rejecting `Preview1Module` or native ELF inputs—and snapshots each declared `host` directory twice into `vesper-loom-cas` (`Domain::Source`), aborting if concurrent filesystem edits cause the two Merkle trees to diverge. The derivation key binds the exact component `Artifact` digest, canonical invocation JSON, every `mount:<guest>` `Source` tree digest, `Determinism` (`wall_clock_ns = 0`, `monotonic_ns = 0`, `random_seed = 0`), all `ResourceLimits` and `TransportLimits` fields, `network = "denied"`, and `user.<key>` options. Neither package version strings nor `.vhir` interface digests ever substitute for exact schema or plugin bytes.
++ *Dual-Firewall Early Cutoff (`drv:b3v1` + `mif:blake3`):* On a `drv:b3v1` cache hit, Loom re-verifies the stored `ResultManifest` (`vesper-loom-build/result/v1`) and materializes `/out` via OS reflinks without starting Wasmtime. When a developer edits a prose `description` or comment inside `.proto` or `payments.oas31.json`, `mount:/in/...` changes and the WASI generator reruns in milliseconds; however, if the emitted `.ves` declarations yield an unchanged `FileSignatureMif` / `mif:blake3` interface fingerprint (#link(<ch-10-2>)[Section 11.2], #link(<ch-17-3>)[Section 18.3]), downstream crates and sibling modules experience *zero* recompilation.
++ *Explicit Virtual Module Mounting (`self::gen::*`) and `[T-CodegenConfinement]`:* Each `[[codegen]]` step writes canonical UTF-8 `.ves` source files (plus optional `.ves.map` provenance sidecars) into its isolated `/out` directory, which `src/packages.rs` mounts read-only at `self::<mount_module>`—forbidding path collisions with hand-written `src/**/*.ves` modules, nested `//!` script headers, `unsafe ffi` blocks, or `.vsys` declarations. Generated declarations are parsed and type-checked as ordinary Vesper items subject to an explicit per-step authority bound:
+
+#_infer(
+  "[T-CodegenConfinement]",
+  $G = upright("codegen_step")(P, m) quad M_(upright("gen")) = upright("parse_cst")(upright("out_tree")(G)) quad upright("no_ffi_or_vsys")(M_(upright("gen"))) \ forall d in upright("decls")(M_(upright("gen"))), quad Delta ; Sigma ; Phi tack.r d : upright("ok") \ upright("caps")(d) subset.eq upright("emits_effects")(G) inter upright("capability_ceiling")(P)$,
+  $P tack.r upright("mount")(m, M_(upright("gen"))) : upright("ConfinedGenModule")(upright("emits_effects")(G))$,
+)
+
+  Setting `emits_effects = []` for a pure wire-types step guarantees by `[T-CodegenConfinement]` that even a compromised schema plugin cannot smuggle `Net`, `Storage`, or `Ffi` calls into a privileged service binary; only `Fail[CodecError]` or caller-supplied lexical `r: Region` capabilities appear in generated codec signatures.
++ *Provenance Sidecars (`.ves.map`), Lens Navigation, and Lint Partitioning:* Alongside `/out/mod.ves`, schema compilers emit compact span tables mapping generated item and field byte ranges back to `(input_mount_path, schema_line_col, schema_pointer)`—for example, `acme.ledger.v1.AuthorizeReq.amount_cents` (`field = 3`) or `#/paths/~1v1~1authorizations/post`. *Vesper Lens* (#link(<ch-17-4>)[Section 18.4]) surfaces the generated preview in a read-only virtual document and routes `textDocument/definition` straight to the `.proto`, OpenAPI, or AsyncAPI source line. Meanwhile, `vesper lint` (#link(<ch-18-6>)[Section 19.6]) marks generated items `source_owned: false` (`excluded_generated_bodies`) so cosmetic style lints never fire on machine-generated identifiers while modal kinding (`[K-Adt]`), PCG linear exhaustion, and capability checks remain mandatory.
+
+==== Canonical Schema-to-Vesper Type, Region, and Protocol Lowering <sec:loom-schema-lowering>
+
+All three official schema compilers target a shared Vesper representation philosophy: *borrow immutable wire slices into a lexical `r: Region` arena without `'de` lifetimes, validate structural and numeric invariants during decoding before domain code runs, and reify protocol completion or broker acknowledgment as `Mode::Linear` obligations*. #link(<tab:schema-type-mapping>)[Table 11.2] summarizes the cross-schema lowering rules.
+
+#figure(
+  table(
+    columns: (1.12fr, 1.38fr, 1.42fr, 1.88fr),
+    align: (left, left, left, left),
+    table.header(
+      [*Schema Construct*],
+      [*Protocol Buffers (`proto2`/`3`/Editions)*],
+      [*OpenAPI 3.1 (JSON Schema 2020-12)*],
+      [*AsyncAPI 3.0 & Target Vesper Representation*],
+    ),
+    [*Strings & Bytes*],
+    [`string`, `bytes`],
+    [`type: "string"`, `format: "byte"|"binary"`],
+    [`RegionStr[r]` (zero-copy UTF-8 slice or arena-unescaped), `RegionSlice[r, u8]` (`0` `GlobalAlloc`)],
+    [*Integers & Bounds*],
+    [`uint32/64`, `sint32/64`, `fixed32/64`, `int32/64`],
+    [`type: "integer"`, `minimum`, `maximum`],
+    [Exact-width scalars (`u32`, `u64`, `i32`, `i64`); schema bounds lower to `T is MIN..=MAX` or `{ v: T | phi }`],
+    [*Presence & `null`*],
+    [`explicit-presence/1` vs. Editions implicit scalars],
+    [`required` vs. omitted vs. `type: ["T", "null"]`],
+    [`T` (required), `Option[T]` (optional), `PatchField[T]` (`Absent | Null | Value(T)` for HTTP `PATCH`)],
+    [*Sums & Unions*],
+    [`oneof`, closed `enum` vs. open `enum`],
+    [Discriminated `oneOf`, `anyOf`, `enum`],
+    [`copy enum` (closed) or `open enum` (`UnknownWire(i32)` under `[SV-Enum-Open]` for wire evolution)],
+    [*Collections & Cycles*],
+    [`repeated T` (packed scalar / LEN), `map<K,V>`],
+    [`type: "array"`, `maxItems`, `additionalProperties`],
+    [`PackedSeq[r, T]` / `RegionSeq[r, T]`, `FlatMap[r, K, V]`, `TiledSeq[T]` (`@vesper.tiled`); SCC cycles use `RegionBox[r, T]`],
+    [*Unknown Data*],
+    [Strict reject vs. `UnparsedFields[r]`],
+    [`unevaluatedProperties: false` vs. `RawJsonView[r]`],
+    [Profile-governed: rejected in canonical signing profiles; preserved as `RegionSlice[r, u8]` in proxy profiles],
+    [*Operations & Transport*],
+    [`service` unary & streaming gRPC / Connect RPCs],
+    [`paths` operations, parameters, `securitySchemes`, status map],
+    [`Prism` `@route` traits + linear `<Op>Responder` (`HeadersPending -> ResponseSent`); `Chorus` `Session` streams; `AsyncAPI` `DeliveryLease` + `Flux` `ZSet` adapters],
+  ),
+  caption: [Canonical lowering of Protocol Buffers, OpenAPI 3.1, and AsyncAPI 3.0 constructs into Vesper types, lexical regions, and substructural protocol obligations.],
+  kind: table,
+) <tab:schema-type-mapping>
+
+Each schema family resolves format-specific semantic hazards during lowering:
+
++ *Protocol Buffers and gRPC / Connect (`@vesper-codegen/protobuf`):* Standard Protobuf lacks a universal canonical encoding (#link("https://protobuf.dev/programming-guides/encoding/")[Protobuf Encoding Specification]). `@vesper-codegen/protobuf` therefore requires an explicit `profile` option:
+  - *`explicit-presence/1` (Canonical Signing & Ledger Profile):* Targets `@vesper-parse/grammar`'s strict non-malleable codec (`crates/vesper-grammar/src/protobuf.rs`, #link(<ch-30-3>)[Section 33.3]). Field numbers must lie in $1 .. 2^(29) - 1$ excluding reserved `19000..=19999`; wire tags appear in strictly ascending order; every singular field lowers to `Option[T]` with explicit presence (distinguishing absent `Option::None` from `Option::Some(0)` or `Option::Some("")`); repeated numeric scalars require a single non-empty packed segment; unknown fields and duplicate singular tags fail immediately; and framed decoders return `(Msg[r], UnconsumedTail)` so `[T-Let]` prevents trailing-byte request smuggling.
+  - *`editions-wire/1` (Interoperable Rolling-Upgrade Profile):* Supports `proto3` and #link("https://protobuf.dev/reference/protobuf/edition-2024-spec/")[Protobuf Edition 2023/2024] feature resolution (`features.field_presence`, `features.enum_type`, `features.repeated_field_encoding`). Open enums lower to `open enum Status { Active = 1, ..., UnknownWire(i32) }` (`[SV-Enum-Open]`, #link(<ch-11-2>)[Section 12.2]), out-of-order wire tags sort into deterministic field slots during arena decoding, and unrecognized tags are captured in an explicit `unknown_fields: UnparsedFields[r]` slice when `unknown_policy = "preserve"` so read-modify-write intermediaries never silently strip newer peer fields.
+  - *Cycle Breaking, `AoSoA` Projection, and Streaming RPCs:* The generator runs Tarjan's strongly connected components (SCC) algorithm over the `FileDescriptorSet` message graph, rejecting infinite unboxed value recursion and inserting `RegionBox[r, Child[r]]` indirections along minimal feedback edges while checking deterministic `HARD_DEPTH` (`64`) nesting budgets. Annotating a high-volume telemetry message with `option (vesper.layout) = "tiled(16)"` emits a `tiled(16) struct` (#link(<ch-12-5>)[Section 13.5]) alongside a vectorized batch decoder (`@vesper-obs/beacon` OTLP ingestion, #link(<ch-31-3>)[Section 34.3]). For `service` blocks, unary RPCs emit colorless traits over *Prism* `GrpcResponder[Resp, HeadersPending]`, while client-, server-, and bidirectional-streaming RPCs emit *Chorus* `Mode::Linear` `Session` protocols (`Send[Req, Recv[Resp, End]]`, #link(<ch-34-2>)[Section 37.2]) that statically prevent dropping an open stream without sending trailers.
+
++ *OpenAPI 3.1 and HTTP Service Contracts (`@vesper-codegen/openapi`):* Built atop `@vesper-wire/json`'s two-stage safe SIMD JSON cursor (#link(<ch-29-3>)[Section 32.3]) and *Vesper Prism* (#link(<ch-33>)[Chapter 36]):
+  - *JSON Schema 2020-12 Algebra and Early Refinement Checks:* Object schemas compile short property keys ($lt.eq 7$ ASCII bytes) into 1-cycle SWAR 64-bit mask-and-compare tables and precompute `JsonSizeBound` encoding ceilings. Discriminated `oneOf` unions lower to tagged `enum` variants without double-buffering; `allOf` compositions flatten into single structs after checking property-type compatibility; and `type: ["string", "null"]` inside `PATCH` bodies lowers to three-state `PatchField[RegionStr[r]]` (`Omitted | ClearNull | Set(RegionStr[r])`). Numeric, length, and cardinality constraints (`minimum`, `maximum`, `minLength`, `maxLength`, `maxItems`) lower directly to Vesper range refinements (`u32 is 1..=MAX_PAGE_LIMIT`) and bounded arena sequence constructors checked at Stage 2 cursor extraction—rejecting out-of-contract payloads with #link("https://www.rfc-editor.org/info/rfc9457/")[RFC 9457 `application/problem+json`] diagnostics before business logic runs.
+  - *Security Capabilities and Exhaustive Status Typestates:* OpenAPI `securitySchemes` (`Bearer`, OAuth 2.0 scopes, mutual TLS) map to unforgeable lexical capability effects (`eff [Auth]` or scoped grant tokens like `PaymentsWriteGrant`, #link(<ch-33-3>)[Section 36.3]) rather than runtime string headers. Each operation (`operationId: createAuthorization`) generates a dedicated `linear struct CreateAuthorizationResponder[HeadersPending]` whose consuming methods mirror *solely* the HTTP status codes and media types declared in `responses` (for example, `.created_201(in body)`, `.conflict_409(in problem)`, `.unprocessable_422(in problem)`). Returning an undeclared HTTP status code or forgetting to answer an error branch is a compile-time error.
+
++ *AsyncAPI 3.0 Event Channels and Linear Delivery Leases (`@vesper-codegen/asyncapi`):* #link("https://www.asyncapi.com/docs/reference/specification/v3.0.0")[AsyncAPI 3.0] separates reusable `channels` (topic address parameters and Kafka, NATS JetStream, AMQP, MQTT, or WebSocket protocol `bindings`) from directional `operations` (`action: "send"` vs. `action: "receive"`), and permits `messages` whose `schemaFormat` references JSON Schema, Avro, or Protobuf descriptors mounted in sibling `/in/*` directories:
+  - *`Mode::Linear` Broker Delivery Leases:* In `receive` operations over durable brokers, the generated consumer trait passes `(in env: EventEnvelope[r, Payload[r]], sink lease: DeliveryLease[TopicTag])`. Because `DeliveryLease` has kind `mod linear`, `[T-Let]` (#link(<ch-4-2>)[Section 4.2]) statically forbids a consumer from returning—or propagating `?` across an unguarded fallible call—without explicitly discharging the message via `(sink lease).ack()`, `(sink lease).nack_retry(backoff_ms)`, or `(sink lease).dead_letter(reason)`. Additionally, because `DbTxn` and `DeliveryLease` are both `Mode::Linear`, *Pulse*'s `[T-Let]` cancel-safety law (#link(<ch-33-2>)[Section 36.2]) blocks asynchronous `Cancel::check()?` preemption mid-settlement between database commit and broker acknowledgment.
+  - *Request-Reply Correlation and `Flux` Z-Set Sources:* Operations declaring an AsyncAPI 3.0 `reply` block compile into correlated *Chorus* two-party `Session` endpoints, while partitioned log channels (`bindings.kafka.key`) optionally emit *Vesper Flux* (#link(<ch-36-2>)[Section 39.2]) `ZSet` ingestion adapters paired with linear `FrontierTicket` watermark progression.
+
+==== End-to-End Showcase: Multi-Schema Payment Gateway (`Protobuf` + `OpenAPI 3.1` + `AsyncAPI 3.0`) <sec:loom-codegen-showcase>
+
+Consider the `@acme/payment-gateway` service declared in the `Loom.toml` manifest above: it accepts external HTTP `POST /v1/authorizations` requests defined in OpenAPI 3.1, calls an internal ledger quorum over canonical Protobuf (`explicit-presence/1`), and consumes asynchronous settlement events defined in AsyncAPI 3.0 while referencing the shared Protobuf `MoneyWire` message:
+
+```text
+// 1. schemas/proto/acme/ledger/v1/ledger.proto (mounted read-only at /in/proto)
+edition = "2023";
+package acme.ledger.v1;
+
+message AuthorizeLedgerReq {
+  string idempotency_key = 1;
+  uint64 account_id      = 2;
+  int64  amount_cents    = 3;
+}
+
+message AuthorizeLedgerResp {
+  uint64 ledger_seq = 1;
+  bool   approved   = 2;
+}
+
+// 2. schemas/openapi/payments.oas31.json (excerpt, mounted at /in/openapi)
+// POST /v1/authorizations -> operationId: createAuthorization
+// security: [{ bearerOrdersWrite: [] }]
+// body: { idempotency_key: str(1..64), account_id: u64, amount_cents: 1..10_000_000 }
+// responses: 201 -> AuthReceiptJson, 409 -> ProblemDetails, 422 -> ProblemDetails
+
+// 3. schemas/asyncapi/settlement.asyncapi30.json (excerpt, mounted at /in/asyncapi)
+// channel: payments.settlement.v1 (bindings.kafka: key = account_id)
+// operation onSettlementCaptured: action = "receive", delivery = "linear-lease"
+```
+
+During `vesper build`, the three sandboxed WASI steps populate `/out` and mount `self::gen::{ledger_v1, rest_v1, events_v1}` with zero `GlobalAlloc` types and explicit named bounds:
+
+#_compact-listing[
+```vesper
+// Read-only virtual mounts: self::gen::{ledger_v1, rest_v1, events_v1}
+// Provenance sidecars (*.ves.map) map items back to .proto tags / JSON Pointers.
+
+pub const MIN_AUTH_CENTS: i64        = 1;
+pub const MAX_AUTH_CENTS: i64        = 10_000_000;
+pub const MAX_IDEMPOTENCY_LEN: usize = 64;
+pub const HTTP_CREATED: u16          = 201;
+pub const HTTP_CONFLICT: u16         = 409;
+
+// @vesper-codegen/protobuf (explicit-presence/1, effects = ["LedgerRpc", "Fail"]):
+pub copy struct AuthorizeLedgerReq[r: Region] {
+    pub idempotency_key: Option[RegionStr[r]], // field 1 (explicit presence)
+    pub account_id: Option[u64],               // field 2
+    pub amount_cents: Option[i64],             // field 3
+}
+
+pub copy struct AuthorizeLedgerResp {
+    pub ledger_seq: Option[u64],
+    pub approved: Option[bool],
+}
+
+// @vesper-codegen/openapi (SWAR SIMD JSON + RFC 9457 + linear Responder):
+pub copy struct CreateAuthBody[r: Region] {
+    pub idempotency_key: RegionStr[r],
+    pub account_id: u64,
+    pub amount_cents: i64 is MIN_AUTH_CENTS..=MAX_AUTH_CENTS,
+}
+
+pub copy struct AuthReceiptJson {
+    pub ledger_seq: u64,
+}
+
+// Typestate responder permits ONLY declared OpenAPI status codes (201, 409, 422):
+pub linear struct CreateAuthorizationResponder {
+    inner: Responder[HeadersPending],
+}
+
+impl CreateAuthorizationResponder {
+    pub fn created_201(sink self, in body: AuthReceiptJson) -> ResponseSent eff [Net] {
+        let CreateAuthorizationResponder { inner } = self;
+        (sink inner).json_status(HTTP_CREATED, in body)
+    }
+
+    pub fn conflict_409(
+        sink self,
+        in problem: ProblemDetails,
+    ) -> ResponseSent eff [Net] {
+        let CreateAuthorizationResponder { inner } = self;
+        (sink inner).problem_status(HTTP_CONFLICT, in problem)
+    }
+}
+
+// @vesper-codegen/asyncapi (Kafka channel binding + Mode::Linear DeliveryLease):
+pub copy struct SettlementCapturedEvent[r: Region] {
+    pub ledger_seq: u64,
+    pub account_id: u64,
+    pub trace_id: RegionStr[r],
+}
+
+pub linear struct SettlementDeliveryLease {
+    partition: u32,
+    offset: u64,
+}
+
+impl SettlementDeliveryLease {
+    pub fn ack(sink self) -> Unit eff [EventBus] {
+        let SettlementDeliveryLease { partition, offset } = self;
+        EventBus::commit_offset(partition, offset)
+    }
+
+    pub fn dead_letter(sink self, in reason: Str) -> Unit eff [EventBus] {
+        let SettlementDeliveryLease { partition, offset } = self;
+        EventBus::route_dlq(partition, offset, in reason)
+    }
+}
+```
+]
+
+Hand-written application code in `src/gateway.ves` implements the generated OpenAPI and AsyncAPI contracts against the generated Protobuf client with `Alloc` completely absent from `eff [...]`:
+
+#_compact-listing[
+```vesper
+// src/gateway.ves — Zero-global-heap implementation over generated schema modules
+use self::gen::rest_v1::{
+    AuthReceiptJson, CreateAuthBody, CreateAuthorizationResponder,
+};
+use self::gen::ledger_v1::{AuthorizeLedgerReq, AuthorizeLedgerResp, LedgerClient};
+use self::gen::events_v1::{SettlementCapturedEvent, SettlementDeliveryLease};
+
+pub fn handle_create_authorization[P: IsaProfile, r: Region](
+    in arena: RegionCap[r],
+    in body: CreateAuthBody[r],
+    sink res: CreateAuthorizationResponder,
+) -> ResponseSent eff [r: Region, Isa[P], Auth, LedgerRpc, Net, Fail[GatewayError]] {
+    let _grant = Auth::require_orders_write()?;
+
+    // Zero-copy slice transfer from OpenAPI arena view into canonical Protobuf request:
+    let rpc_req = AuthorizeLedgerReq {
+        idempotency_key: Option::Some(body.idempotency_key),
+        account_id: Option::Some(body.account_id),
+        amount_cents: Option::Some(body.amount_cents),
+    };
+
+    let rpc_resp: AuthorizeLedgerResp = LedgerClient::authorize(in arena, in rpc_req)?;
+    match (rpc_resp.approved, rpc_resp.ledger_seq) {
+        (Option::Some(true), Option::Some(seq)) => {
+            (sink res).created_201(in AuthReceiptJson { ledger_seq: seq })
+        }
+        _ => {
+            let prob = ProblemDetails::conflict("ledger rejected hold");
+            (sink res).conflict_409(in prob)
+        }
+    }
+}
+
+pub fn on_settlement_captured[r: Region](
+    in _arena: RegionCap[r],
+    in evt: SettlementCapturedEvent[r],
+    sink lease: SettlementDeliveryLease,
+) -> Unit eff [EventBus] {
+    // [T-Let] enforces exact-once discharge of `lease` on every control-flow branch:
+    if evt.ledger_seq == 0 {
+        (sink lease).dead_letter(in "invalid zero ledger sequence")
+    } else {
+        (sink lease).ack()
+    }
+}
+```
+]
+
+==== Schema Evolution Gates (`vesper semver`), Projection Lenses (`vesper migrate`), and Formal Invariants <sec:loom-codegen-evolution>
+
+Evolving external wire schemas safely requires checking *two orthogonal compatibility relations* that single-layer tools conflate: *wire-level protocol compatibility* (can old and new peers decode each other's bytes?) and *source-level Vesper interface subtyping* (`I_new <=_pub I_old` in #link(<ch-11>)[Chapter 12]—do downstream Vesper crates still compile and preserve modal/effect invariants?):
+
++ *Dual Wire-and-Source SemVer Gate (`vesper semver --schema-baseline`):* Changing a Protobuf field number from `2` to `5` leaves the generated Vesper struct field names and `.vhir` `mif:blake3` fingerprint identical—silently corrupting wire traffic if checked by source SemVer alone. Conversely, adding an optional field to a closed literal-constructible Vesper struct is wire-compatible in Protobuf/JSON but breaks downstream Vesper pattern matches or struct literals unless the generated record carries `@non_exhaustive` builder/rest-pattern projections (#link(<ch-2-surface-revision>)[Section 2.3]). Loom's proposed release gate runs both checks in tandem:
+  - *Descriptor Wire Audit:* Rejects reused field numbers or names absent from `reserved` sets, changed Protobuf wire types (`varint` vs. `fixed64`), removed OpenAPI `required` responses, tightened input refinements ($phi_(upright("old")) arrow.double.not phi_(upright("new"))$), and narrowed AsyncAPI broker bindings.
+  - *Generated `.vhir` Subtyping Audit (`vesper semver`):* Verifies that additive schema changes map to Minor-compatible Vesper interface evolutions—for example, adding a new variant `Refunded = 4` to an `open enum` under `editions-wire/1` satisfies `[SV-Enum-Open]` (#link(<ch-11-2>)[Section 12.2]) because `copy subset.eq.sq copy`, whereas switching an AsyncAPI channel from best-effort (`copy` receipt) to `delivery = "linear-lease"` (`mod linear`) is flagged as a `Major` upgrade because callers can no longer implicitly discard the delivery handle.
++ *Multi-Version Coexistence and Generated Projection Lenses (`vesper migrate`):* When a service supports concurrent schema majors—such as `acme.ledger.v1` and `acme.ledger.v2`, or date-pinned OpenAPI revisions—mounting each revision at a distinct virtual module (`gen::ledger_v1` and `gen::ledger_v2`) avoids symbol collisions while `@vesper-codegen/*` optionally emits total `Upcast[V1, V2]` and fallible `TryDowncast[V2, V1]` projection implementations compatible with *Vesper Crucible*'s differential equivalence fuzzer (`vesper migrate`, #link(<ch-21-3>)[Section 22.3]).
++ *Illustrative Lean 4 Confinement and Tag-Reservation Model:* The standalone Lean 4 development sketch below captures the two structural invariants enforced by Loom's schema pipeline: (1) splicing any generated module whose per-item effects satisfy `[T-CodegenConfinement]` never amplifies a package's declared `capability_ceiling`; and (2) allocating new schema field numbers strictly outside historical `active ∪ reserved` tag sets preserves wire-tag disjointness across arbitrarily many schema revisions:
+
+```lean
+-- illustrative/SchemaCodegenSafety.lean
+namespace Vesper.SchemaCodegenSafety
+
+abbrev EffectId := Nat
+abbrev TagNum   := Nat
+
+structure CodegenStepSpec where
+  emitsEffects : List EffectId
+  declEffects  : List (List EffectId)
+
+def Subset (xs ys : List Nat) : Prop :=
+  ∀ x, x ∈ xs → x ∈ ys
+
+/-- [T-CodegenConfinement] soundness: if every generated declaration's effect row
+    lies within `step.emitsEffects ∩ pkgCeiling`, mounting the generated module into
+    package `P` preserves `P`'s capability ceiling without authority amplification. -/
+theorem codegen_authority_non_amplification
+    (pkgCeiling : List EffectId)
+    (handWrittenEffects : List EffectId)
+    (step : CodegenStepSpec)
+    (h_hand : Subset handWrittenEffects pkgCeiling)
+    (h_gen  : ∀ effs, effs ∈ step.declEffects →
+                Subset effs step.emitsEffects ∧ Subset effs pkgCeiling) :
+    ∀ eff, (eff ∈ handWrittenEffects ∨ ∃ effs, effs ∈ step.declEffects ∧ eff ∈ effs) →
+      eff ∈ pkgCeiling := by
+  intro eff h_origin
+  cases h_origin with
+  | inl h_src => exact h_hand eff h_src
+  | inr h_step =>
+    rcases h_step with ⟨effs, h_mem, h_in_effs⟩
+    exact (h_gen effs h_mem).2 eff h_in_effs
+
+structure DescriptorHistory where
+  activeTags   : List TagNum
+  reservedTags : List TagNum
+
+/-- Schema wire-evolution invariant: any newly allocated field tag rejected when it
+    collides with `activeTags` or `reservedTags` stays disjoint from retired tags. -/
+theorem reserved_tag_wire_disjointness
+    (hist : DescriptorHistory)
+    (newTag : TagNum)
+    (h_fresh : newTag ∉ hist.activeTags ∧ newTag ∉ hist.reservedTags) :
+    ∀ retired, retired ∈ hist.reservedTags → newTag ≠ retired := by
+  intro retired h_ret h_eq
+  subst h_eq
+  exact h_fresh.2 h_ret
+
+end Vesper.SchemaCodegenSafety
 ```
 
 == 12. Mathematical SemVer Variance and Interface Subtyping
@@ -9261,7 +9674,7 @@ impl GpaAcceptanceTracker {
 <ch-29>
 #chapter-deck[Region Codecs, SIMD JSON, Integer Compression, and Relative-Pointer Archives]
 
-*Vesper Wire and Json* (`@vesper-wire/serde`, `@vesper-wire/json`, and `@vesper-wire/archive`, with implementation code in `crates/vesper-serde`) describe region-scoped codecs, SIMD JSON parsing, `StreamVByte` compression, and `RelPtr32` archives. The intended `@derive(JsonSliceDecode)` and `Json::parse_simd` paths feed *Prism* (#link(<ch-33>)[Chapter 36]) through lexical `r: Region` arenas. Avoiding global heap allocation and reaching multi-GB/s throughput are goals that require validation for each codec and workload.
+*Vesper Wire and Json* (`@vesper-wire/serde`, `@vesper-wire/json`, and `@vesper-wire/archive`, with implementation code in `crates/vesper-serde`) describe region-scoped codecs, SIMD JSON parsing, `StreamVByte` compression, and `RelPtr32` archives. The intended `@derive(JsonSliceDecode)` and `Json::parse_simd` paths—alongside build-time OpenAPI and AsyncAPI schema compilers (#link(<ch-10-10>)[Section 11.10])—feed *Prism* (#link(<ch-33>)[Chapter 36]) through lexical `r: Region` arenas. Avoiding global heap allocation and reaching multi-GB/s throughput are goals that require validation for each codec and workload.
 
 === 32.1 Zero-Copy Serialization, SIMD Parsing, and Archive Guarantees
 <ch-29-1>
@@ -9506,7 +9919,7 @@ impl JsonSizeBound {
 <ch-30>
 #chapter-deck[Canonical Encodings, Secret Parsing, Arrow IPC Views, and Stream Tails]
 
-*Vesper Grammar* (`@vesper-parse/grammar`, with implementation code in `crates/vesper-grammar`) describes binary formats, protocol framing, codecs, and an LL($k$)/PEG grammar compiler. The proposal covers Protocol Buffers, Cap'n Proto, and Apache Arrow IPC. Research influences include *Vest* (_Verified, Secure, High-Performance Parsing and Serialization for Rust_, Cai et al., USENIX Security 2025) and *EverParse / ASN1\** (_Provably Correct Non-Malleable Parsing for ASN.1 DER_, Ni et al., ACM CCS 2025). Intended contracts include canonical encodings (`@wire_grammar(canonical = true)`), secret parsing (`@secret_grammar`), Domain-1 views, and linear `UnconsumedTail` leases. Each contract needs evidence for its supported format and fragment.
+*Vesper Grammar* (`@vesper-parse/grammar`, with implementation code in `crates/vesper-grammar`) describes binary formats, protocol framing, codecs, and an LL($k$)/PEG grammar compiler. The proposal covers Protocol Buffers (paired with hermetic `.proto` build-time code generation in #link(<ch-10-10>)[Section 11.10]), Cap'n Proto, and Apache Arrow IPC. Research influences include *Vest* (_Verified, Secure, High-Performance Parsing and Serialization for Rust_, Cai et al., USENIX Security 2025) and *EverParse / ASN1\** (_Provably Correct Non-Malleable Parsing for ASN.1 DER_, Ni et al., ACM CCS 2025). Intended contracts include canonical encodings (`@wire_grammar(canonical = true)`), secret parsing (`@secret_grammar`), Domain-1 views, and linear `UnconsumedTail` leases. Each contract needs evidence for its supported format and fragment.
 
 === 33.1 Canonical Non-Malleability, Secret Parsing, and Arrow IPC Guarantees
 <ch-30-1>
@@ -10233,7 +10646,7 @@ impl XdpUmemAccounting {
 <ch-33>
 #chapter-deck[Response Typestates, Disconnect Cleanup, Middleware, and Request Routing]
 
-*Vesper Prism* (`@vesper-web/prism`, with implementation code in `crates/vesper-prism`) describes HTTP/1.1, HTTP/2, HTTP/3, and WebSocket services. Its proposed architecture combines linear response typestates (`Responder[HeadersPending]`), disconnect cancellation rules, lexical-handler middleware, request-local arenas, and SIMD routing/JSON ingress. This chapter follows those contracts through a request lifecycle; their composition does not yet establish complete protocol correctness.
+*Vesper Prism* (`@vesper-web/prism`, with implementation code in `crates/vesper-prism`) describes HTTP/1.1, HTTP/2, HTTP/3, and WebSocket services. Its proposed architecture combines linear response typestates (`Responder[HeadersPending]`), disconnect cancellation rules, lexical-handler middleware, request-local arenas, and SIMD routing/JSON ingress. This chapter follows hand-authored and OpenAPI-generated (#link(<ch-10-10>)[Section 11.10]) contracts through a request lifecycle; their composition does not yet establish complete protocol correctness.
 
 === 36.1 HTTP/2/3 Typestate Completion, Middleware, and Routing Guarantees
 <ch-33-1>
