@@ -308,3 +308,23 @@ fn main() -> u64 {
         "E0401",
     );
 }
+
+#[test]
+fn folded_integer_constants_match_values() {
+    differential(
+        "folded_pattern",
+        "const OPCODE: u8 = (1 << 4) | (2 + 1);
+const SIGNED: i16 = (16 * 3) - 6;
+fn main() -> u64 {
+    match (19u8, 42i16) {
+        (OPCODE, SIGNED) => 42,
+        _ => 0,
+    }
+}",
+        42,
+    );
+    rejects(
+        "const BAD: u8 = (255 + 1) - 255; fn main() -> u64 { match 1u8 { BAD => 1, _ => 0 } }",
+        "E0401",
+    );
+}

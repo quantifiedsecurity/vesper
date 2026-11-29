@@ -1801,7 +1801,12 @@ impl<'a> Parser<'a> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let value = match fold_member(&value, name, &known) {
+            let earlier_member = |n: &str| {
+                let member = n.strip_prefix(name)?.strip_prefix("::")?;
+                u64::try_from(*known.get(member)?).ok()
+            };
+            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
+            {
                 Some(n) => Expr {
                     kind: ExprKind::Literal(Literal::Int(i128::from(n))),
                     span: value.span.clone(),
@@ -4652,22 +4657,18 @@ pub(crate) fn contextual_item_names(
     names
 }
 
-/// The value of a value enum member's initializer built from non-negative
-/// integer literals, the enum's earlier non-negative members `Name::M`
-/// (`known`) and the operators `+ - * / % & | ^ << >>`, when every step
-/// stays within `0..=u64::MAX`. Range checks against the representation
-/// stay with the checker, which sees the folded literal.
-fn fold_member(
+/// A nonnegative integer expression whose operands and intermediate results
+/// fit the specified bound, with shifts within the specified width.
+fn fold_nonnegative_integer(
     e: &Expr,
-    name: &str,
-    known: &std::collections::BTreeMap<String, i128>,
+    maximum: u64,
+    width: u32,
+    name_value: &impl Fn(&str) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_member(e, name, known);
-    match &e.kind {
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => known
-            .get(n.strip_prefix(name)?.strip_prefix("::")?)
-            .and_then(|v| u64::try_from(*v).ok()),
+        ExprKind::Name(n) => name_value(n),
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4683,13 +4684,14 @@ fn fold_member(
                 "&" => Some(a & b),
                 "|" => Some(a | b),
                 "^" => Some(a ^ b),
-                "<<" if b < 64 && (a << b) >> b == a => Some(a << b),
-                ">>" if b < 64 => Some(a >> b),
+                "<<" if b < u64::from(width) && (a << b) >> b == a => Some(a << b),
+                ">>" if b < u64::from(width) => Some(a >> b),
                 _ => None,
             }
         }
         _ => None,
-    }
+    }?;
+    (value <= maximum).then_some(value)
 }
 
 /// The integer a constant initializer spells: a literal or a negated one.
@@ -4716,13 +4718,21 @@ fn int_value(e: &Expr) -> Option<i128> {
     }
 }
 
-/// The literal value of a module constant's function, when its initializer
-/// is an integer (possibly negated) or `bool` literal: such a constant may
-/// be a match pattern. A literal past `i128::MAX` is kept as `WideInt`.
+/// The literal value of a module constant's function, for use in patterns.
+/// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
+    }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
+        && !kind.wide()
+        && let Some(n) =
+            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
+                None
+            })
+    {
+        return Some(Literal::Int(i128::from(n)));
     }
     match &body.kind {
         ExprKind::Block {
