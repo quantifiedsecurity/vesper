@@ -464,6 +464,9 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     || path.ends_with("packages/vesper-driver-passes")
                     // Its front (#2922), split out of it.
                     || path.ends_with("packages/vesper-driver-front")
+                    // A Stage 2 build's replacement modules (#2922), which only
+                    // compile inside the package they replace a module of.
+                    || path.ends_with("stage2-override")
                 {
                     continue;
                 }

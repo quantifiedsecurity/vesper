@@ -9,7 +9,7 @@
 // The linker runs through @vesper-std/process. Every other command, and
 // arguments that are not UTF-8, go back to the host's CLI (`main_code`
 // returns `delegate()`).
-use @vesper/driver-front::host::{HostSession, dh_close};
+use @vesper/driver-front::host::{HostSession, dh_close, dh_commands_answered};
 use @vesper/driver-front::{
     FrontEnd, Opened, delegate, drive_front, error, error_word, io_error_text, is_failure,
     open_compile, pass, pass_failed, pass_with, print, stderr_stream, stdout_stream, step,
@@ -32,7 +32,9 @@ use @vesper/wit-component::{wit_component_command};
 // `vesper build --target bpf` in Vesper (#1895).
 use @vesper/ebpf-backend::{ebpf_backend_build};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
-use @vesper/driver-commands::{measure_tee};
+// SH5 lane 13 (#1336): the layers of the commands off the compile path.
+use @vesper/driver-commands::{measure_tee, run as run_command};
+use @vesper/driver::{Args};
 // Target triples (#1896).
 use @vesper/driver::triple::{is_windows as triple_is_windows};
 // `build --lib` of a package in Vesper (#1893).
@@ -45,6 +47,27 @@ use self::verified::{starts_with, verified_build};
 use @vesper/driver-front::world::{
     world_of, function, is_none, param_count, has_effects, main_result
 };
+
+// A command off the compile path, in its Vesper layer (SH5 lane 13,
+// #1336), which hands back (`delegate()`) the commands it does not port
+// yet; the hybrid counts the ones it answers (`VESPER_HYBRID_STATS=1`).
+fn commands(
+    in args: Args
+) -> i64 eff [
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Ffi[Blake3],
+    Ffi[HybridDriver],
+    Ffi[HybridCommands],
+    Ffi[EbpfSys]
+] {
+    let code = run_command(in args);
+    if code != delegate() {
+        dh_commands_answered();
+    }
+    code
+}
 
 // The hybrid's `main` for the compile commands: the process exit code, or
 // `delegate()`.
@@ -60,6 +83,7 @@ pub fn main_code()
         Ffi[EbpfSys]
     ] {
     match open_compile() {
+        Opened::OpenedCommand(args) => commands(in args),
         Opened::OpenedDone(code) => code,
         Opened::OpenedSession(s0, o) => {
             let mut s = s0;
