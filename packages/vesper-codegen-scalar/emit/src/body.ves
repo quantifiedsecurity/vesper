@@ -323,6 +323,7 @@ const INST_SPLIT_READ: u64 = 39;
 const INST_SPLIT_COPY: u64 = 42;
 const INST_SPLIT_LOAD: u64 = 43;
 const INST_SPLIT_SET: u64 = 45;
+const INST_SPLIT_OP: u64 = 46;
 const LANE_SPLIT: u64 = 7;
 const NO_STATEMENT: u64 = 18446744073709551615;
 
@@ -447,6 +448,7 @@ const PNODE_LOCAL: u64 = 1;
 const PNODE_INT: u64 = 2;
 const PNODE_FIELDS: u64 = 3;
 const PNODE_TAG: u64 = 4;
+const PNODE_SPLIT: u64 = 5;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 pub const WUN_BNOT: u64 = 1;
@@ -1310,6 +1312,10 @@ impl Body {
             self.def_local(inout b, local, v);
             return true;
         }
+        if node == PNODE_SPLIT {
+            self.load_leaves(inout b, inout w, v);
+            return true;
+        }
         if node != PNODE_FIELDS {
             return false;
         }
@@ -1425,6 +1431,17 @@ impl Body {
     // Split local word `leaf`'s variable.
     fn leaf(in self, leaf: u64) -> Var {
         Var { id: at32(in self.leaves, leaf) }
+    }
+
+    // `split_write`'s loads: each live word the plan lists next (leaf,
+    // offset, lane) loaded from `from` into its variable.
+    fn load_leaves(inout self, inout b: Builder, inout w: Words, from: Value) eff [Ffi[Cranelift]] {
+        for _ in 0..w.next() {
+            let leaf = self.leaf(w.next());
+            let off = wrapping_i32(w.next());
+            let word = ins_load(inout b, lane_type(w.next()), mem_trusted(), from, off);
+            def_var(inout b, leaf, word);
+        }
     }
 
     fn use_local(inout self, inout b: Builder, l: u64) -> Value eff [Ffi[Cranelift]] {
@@ -4555,18 +4572,32 @@ impl Body {
                 self.copy_words(inout b, read, copy, size);
                 copy
             };
-            for _ in 0..w.next() {
-                let leaf = self.leaf(w.next());
-                let off = wrapping_i32(w.next());
-                let word = ins_load(inout b, lane_type(w.next()), mem_trusted(), from, off);
-                def_var(inout b, leaf, word);
-            }
+            self.load_leaves(inout b, inout w, from);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             if stated == NO_STATEMENT {
                 zero
             } else {
                 body_coerce(inout b, zero, stated, self.optimize)
             }
+        } else if kind == INST_SPLIT_OP {
+            // A compound assignment of a split word: the operand read back,
+            // the word's old value combined with it, coerced to the place's
+            // type and again by `split_write`, the word defined.
+            let leaf = self.leaf(w.next());
+            let wop = w.next();
+            let t = temp(inout b, x);
+            let rhs = body_operand(inout b, t, w.next(), self.optimize);
+            let store = w.next();
+            let old = use_var(inout b, leaf);
+            let raw = emit_write_op(inout b, wop, old, rhs);
+            if is_invalid(raw) {
+                return false;
+            }
+            let updated = body_coerce(inout b, raw, store, self.optimize);
+            let word = body_coerce(inout b, updated, store, self.optimize);
+            def_var(inout b, leaf, word);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            body_coerce(inout b, zero, w.next(), self.optimize)
         } else if kind == INST_SPLIT_SET {
             // `split_write` of a scalar field: the temporary read back,
             // coerced to the word's type, the word defined.
