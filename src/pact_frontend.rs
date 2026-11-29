@@ -89,6 +89,11 @@ pub struct Dependency {
 pub struct FrontendOptions {
     pub solver: Option<SolverConfig>,
     pub dependencies: Vec<Dependency>,
+    /// The caller reads only [`FrontendChecked::checked`] (as
+    /// [`check_module`] does), so an installed Pact session swap
+    /// ([`install_pact_session`]) may answer: its session leaves
+    /// [`FrontendChecked::bindings`], `session` and `evidence` empty.
+    pub checked_only: bool,
 }
 
 /// One trait call resolved by consumed evidence.
@@ -124,7 +129,11 @@ pub fn check_module(module: &Module) -> Checked {
     {
         return check::check_core(module, None).0;
     }
-    check_package(module, &default_identity()).checked
+    let options = FrontendOptions {
+        checked_only: true,
+        ..FrontendOptions::default()
+    };
+    check_package_with(module, &default_identity(), &options).checked
 }
 
 pub fn default_identity() -> PackageIdentity {
@@ -244,6 +253,7 @@ fn check_lowered_package(
     let base = base_module(module);
     let (base_world, _) = World::collect(&base);
     let (fe, session, revision) = if options.dependencies.is_empty()
+        && options.checked_only
         && let Some(table) = PACT_SESSION.get()
         && let Some(open_res) = (table.open)(
             module,
