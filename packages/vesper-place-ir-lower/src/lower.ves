@@ -1046,6 +1046,62 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     control(inout l, ex)
 }
 
+// `a.set(i, v)` on an array (a tuple of one repeated type): the element
+// write `a[i] = v`, as Rust's arrays lowering rewrites it.
+const ARRAY_SET_ARGS: u64 = 2;
+const ARRAY_SET_VALUE_ARG: u64 = 1;
+const ARRAY_SET_METHOD: Str = "set";
+const ARRAY_WRITE_OP: Str = "[]=";
+
+fn is_array_set(in l: L, ex: Ex, callee: Ex) -> bool {
+    if ex.n != ARRAY_SET_ARGS
+        || !l.ctx.names.spells(n32(callee.b), in ARRAY_SET_METHOD.as_bytes())
+    {
+        return false;
+    }
+    let base = l.ast.ex(callee.a);
+    let ty = span_type(in l, base.s0, base.s1);
+    if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Tuple || l.ctx.types.arity(ty) == 0 {
+        return false;
+    }
+    let first = l.ctx.types.arg(ty, 0);
+    for i in 1..l.ctx.types.arity(ty) {
+        if l.ctx.types.arg(ty, i) != first {
+            return false;
+        }
+    }
+    true
+}
+
+fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
+    let index = expr(inout l, l.ast.x(inc(ex.b)));
+    let value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(ARRAY_SET_VALUE_ARG, 2)))));
+    let pair_start = l.operands.len();
+    put(inout l, ARRAY_SET_ARGS, Tag::Raw);
+    put(inout l, w(index), Tag::Value);
+    put(inout l, w(value), Tag::Value);
+    let pair = emit(inout l, Op::Tuple, pair_start, callee.s0, callee.s1);
+    let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place(in l, callee.a, inout syms);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if root != NONE32 {
+        name_bytes(in l, root, inout text);
+        for i in 0..syms.len() {
+            text.push(46);
+            name_bytes(in l, u32_at(in syms, i), inout text);
+        }
+    }
+    let display = intern_bytes(inout l, in text);
+    let mut op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    op_text.extend(in ARRAY_WRITE_OP.as_bytes());
+    let op = intern_bytes(inout l, in op_text);
+    let ops_start = l.operands.len();
+    put(inout l, w(display), Tag::Name);
+    put(inout l, w(op), Tag::Name);
+    put(inout l, w(pair), Tag::Value);
+    emit(inout l, Op::Write, ops_start, ex.s0, ex.s1)
+}
+
 // A binary operand: string comparisons borrow their operands (§13).
 fn operand(inout l: L, op: u32, id: u64) -> u32 {
     let comparison = op == l.eq_sym
@@ -1389,6 +1445,9 @@ fn call(inout l: L, ex: Ex) -> u32 {
             path_text(in l, eff, method, inout eff_text);
             name = intern_bytes(inout l, in eff_text);
         }
+    }
+    if name == NONE32 && callee.kind == X_FIELD && is_array_set(in l, ex, callee) {
+        return array_set(inout l, ex, callee);
     }
     if name == NONE32 {
         return indirect(inout l, ex, callee);

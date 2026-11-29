@@ -458,6 +458,10 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     // The preludes package exports with `pub fn`; its
                     // preludes/ files stay in the corpus.
                     || path.ends_with("packages/vesper-preludes/src")
+                    // The hybrid driver (#2919), skipped as part of
+                    // crates/vesper-hybrid/modules above before it moved:
+                    // `pub fn` exports, `fmt` sugar and linear effects.
+                    || path.ends_with("packages/vesper-driver-passes")
                 {
                     continue;
                 }
