@@ -34,6 +34,7 @@ checks that with a query. See docs/maintenance/porting-a-crate.md.
 """
 
 load("//crates/vesper-port-harness:stage2_objects.bzl", "STAGE2_OBJECTS")
+load("//tools/loom:inputs.bzl", "LOOM_SOURCE_DIRS")
 
 # The object targets the configured platform, never the build machine's
 # CPU features (remote executors may have more than the test machine).
@@ -56,18 +57,15 @@ VesperPackageInfo = provider(
 )
 
 def _vesper_package_impl(ctx):
-    own = [ctx.file.manifest] + ctx.files.srcs + ctx.files.vsys + ctx.files.objects
+    own = [ctx.file.manifest] + ctx.files.srcs + ctx.files.data + ctx.files.vsys + ctx.files.objects
     prefixes = [
-        ctx.file.manifest.dirname + d
-        for d in ("/src/", "/src-wasip2/", "/src-linux/", "/src-macos/", "/src-windows/")
+        ctx.file.manifest.dirname + "/" + directory + "/"
+        for directory in LOOM_SOURCE_DIRS
     ]
     for f in ctx.files.srcs:
         if not any([f.path.startswith(p) for p in prefixes]):
             fail("%s is outside the package source directories" % f.path)
-    for f in ctx.files.vsys:
-        if f.dirname != ctx.file.manifest.dirname:
-            fail("%s is not next to %s" % (f.path, ctx.file.manifest.path))
-    for f in ctx.files.objects:
+    for f in ctx.files.vsys + ctx.files.objects + ctx.files.data:
         if not f.path.startswith(ctx.file.manifest.dirname + "/"):
             fail("%s is not under %s" % (f.path, ctx.file.manifest.dirname))
     files = depset(own, transitive = [d[VesperPackageInfo].files for d in ctx.attr.deps])
@@ -86,9 +84,10 @@ vesper_package = rule(
         ),
         "manifest": attr.label(allow_single_file = ["Loom.toml"], mandatory = True),
         "srcs": attr.label_list(allow_files = [".ves"], doc = "Every file under src/ (use a glob)."),
+        "data": attr.label_list(allow_files = True, doc = "Package-relative files read by include_str."),
         "vsys": attr.label_list(
             allow_files = [".vsys"],
-            doc = "The `.vsys` libraries the manifest's `[package] vsys` field names (next to it).",
+            doc = "The `.vsys` libraries the manifest's `[package] vsys` field names.",
         ),
         "objects": attr.label_list(
             allow_files = True,

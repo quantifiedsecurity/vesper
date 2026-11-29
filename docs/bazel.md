@@ -67,6 +67,29 @@ aspect maintenance bazel sync-build-files
 which writes the crate's one-line `BUILD.bazel`. Bazel stops with the same
 instruction if a member has none, and CI checks it too.
 
+### Adding or changing a Loom package
+
+Edit `Loom.toml` for local package dependencies, `.vsys` libraries and native
+objects. After adding, moving or editing a manifest, run the regeneration
+command. The check form reports stale generated files.
+
+```sh
+aspect maintenance bazel sync-loom-files
+aspect maintenance bazel sync-loom-files -- --check
+```
+
+Commit the generated `BUILD.bazel` and `BUCK` files and the generated Bazel
+indexes. The generator covers `packages/` and the Loom sources of Rust ports
+and hybrid modules. Both engines expose `//packages/<directory>:package` with
+its source files, platform variants, declared native inputs and transitive
+package inputs. The Bazel port and Stage 2 rules use these inputs for compilation.
+Buck2 can query and build the package input targets directly.
+
+```sh
+bazel build //packages/vesper-std/fs:package
+buck2 build //packages/vesper-std/fs:package
+```
+
 ### When a crate needs more than the default
 
 Edit the crate's `BUILD.bazel` (see existing ones for examples):
