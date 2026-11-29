@@ -1664,6 +1664,84 @@ fn tuple_has_int_lit(in tc: Tc, in a: Ast, eid: u64) -> bool {
     }
 }
 
+// The tuple expression a branch ends in (through block tails), or NONE64.
+fn tail_tuple(in a: Ast, eid: u64) -> u64 {
+    match a.exs.try_get(eid) {
+        Option::Some(ex) => {
+            if ex.kind == X_BLOCK {
+                if ex.b == NONE64 {
+                    NONE64
+                } else {
+                    tail_tuple(in a, ex.b)
+                }
+            } else if ex.kind == X_TUPLE {
+                eid
+            } else {
+                NONE64
+            }
+        },
+        Option::None => NONE64,
+    }
+}
+
+// Rust's `join_types` over a match's tuple arms (`bodies`, of types `tys`):
+// an integer literal element of arm `lead`'s type `res` takes the kind of
+// the first arm whose element there is not a literal (ebpf's
+// `op_src`: `(K, 0, i)` and `(X, s, 0)` join as `(_, u8, i32)`).
+fn join_tuple_arms(
+    inout tc: Tc,
+    in a: Ast,
+    in bodies: ChunkSeq[u64],
+    in tys: ChunkSeq[u32],
+    lead: u64,
+    res: u32
+) -> u32 {
+    if tc.types.kind(res) != TyKind::Tuple {
+        return res;
+    }
+    let n = tc.types.arity(res);
+    let lead_ex = match a.exs.try_get(tail_tuple(in a, u64_at(in bodies, lead))) {
+        Option::Some(ex) => ex,
+        Option::None => return res,
+    };
+    if lead_ex.n != n {
+        return res;
+    }
+    let mut elems = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for j in 0..n {
+        let mut el = tc.types.arg(res, j);
+        if is_int_lit_expr(in tc, in a, u64_at(in a.xs, wrapping_add(lead_ex.a, j))) {
+            for k in 0..bodies.len() {
+                let tk = u32_at(in tys, k);
+                if tc.types.kind(tk) != TyKind::Tuple || tc.types.arity(tk) != n {
+                    continue;
+                }
+                let arm = match a.exs.try_get(tail_tuple(in a, u64_at(in bodies, k))) {
+                    Option::Some(ex) => ex,
+                    Option::None => continue,
+                };
+                if arm.n != n {
+                    continue;
+                }
+                let ek = tc.types.arg(tk, j);
+                if !is_int_lit_expr(in tc, in a, u64_at(in a.xs, wrapping_add(arm.a, j)))
+                    && is_int_ty(in tc, ek)
+                {
+                    el = ek;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        elems.push(el);
+    }
+    if changed {
+        tc.types.tuple(in elems)
+    } else {
+        res
+    }
+}
 // Rust's `join_types` of a branch `eid` (type `ty`) with `other`: each
 // integer literal of `eid` (through tuples) loses to `other`'s integer kind.
 fn lit_join(inout tc: Tc, in a: Ast, eid: u64, ty: u32, other: u32) -> u32 {
@@ -2438,6 +2516,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         let mut res = tc.never_ty;
         // Whether `res` is a literal arm's, which a typed arm overrides.
         let mut res_lit = false;
+        // Each arm's body and type, and the arm `res` came from.
+        let mut bodies = ChunkSeq::new[u64]();
+        let mut tys = ChunkSeq::new[u32]();
+        let mut res_arm: u64 = NONE64;
         for i in 0..e.n {
             let pt = u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(i, 2)));
             let body = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
@@ -2449,15 +2531,22 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 res
             };
             let bt = check_owned_expr(inout tc, in a, body, exp_b);
+            bodies.push(body);
+            tys.push(bt);
             let body_lit = is_int_lit_expr(in tc, in a, body);
             if res == tc.never_ty || (tc.types.kind(res) == TyKind::Infer && bt != tc.never_ty) {
                 res = bt;
                 res_lit = body_lit;
+                res_arm = i;
             } else if res_lit && !body_lit && is_int_ty(in tc, bt) {
                 res = bt;
                 res_lit = false;
+                res_arm = i;
             }
             pop_scope(inout tc);
+        }
+        if res_arm != NONE64 {
+            res = join_tuple_arms(inout tc, in a, in bodies, in tys, res_arm, res);
         }
         if tc.types.kind(res) == TyKind::Infer {
             res = expected;
