@@ -2,7 +2,7 @@
 // The plan, layout and lowering produce a core Wasm module and WIT.
 
 use self::enc::{Code, code_new};
-use self::err::{WErr, werr, werr_syms};
+use self::err::{WErr, E_MISSING_ENTRY, E_GENERIC_ENTRY, E_INOUT_ENTRY, werr, werr_syms};
 use @vesper/check-data::util::{push_decimal, w};
 use self::module::{Builder, builder_new};
 use self::ir::{Facts, read_facts, ir_new};
@@ -95,7 +95,13 @@ fn compile_with_facts_core(
     let ir = ir_new(program);
     let mut context = cx_new(ctx, facts, ir);
     if context.fn_sig(context.facts.entry) == 0 {
-        Fail::raise(werr_syms(K_ENTRY, 0, 2, context.facts.entry, context.facts.entry));
+        Fail::raise(werr_syms(
+            K_ENTRY,
+            0,
+            E_MISSING_ENTRY,
+            context.facts.entry,
+            context.facts.entry
+        ));
     }
     let lowering_plan = plan(inout context);
     let mut lowerer = lowerer_new(context, lowering_plan, max_instructions);
@@ -270,22 +276,41 @@ pub fn wasm_backend_compile_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // `wasm_backend_compile_bytes` without the word packing (the Vesper
-// driver's `vesper build --target wasm32-wasip2`, #1895): true with the
-// core module and the WIT in `core` and `wit`, false on an error or a
-// construct not ported yet.
+// driver's `vesper build --target wasm32-wasip2`, #1895).
+pub enum WasmModuleResult {
+    WasmModule,
+    WasmMissingEntry,
+    WasmGenericEntry,
+    WasmInoutEntry,
+    WasmDeclined,
+}
+
+// Leaves the core module and WIT on success. Entry errors are returned
+// separately so the driver can report them without running the Rust pass.
 pub fn wasm_backend_module(
     in input: Slice[u8],
     inout core: ChunkSeq[u8],
     inout wit: ChunkSeq[u8]
-) -> bool {
+) -> WasmModuleResult {
     handle Fail[WErr] in {
         let (core_bytes, wit_bytes, functions, handlers) = compile(in input);
         core = core_bytes;
         wit = wit_bytes;
-        true
+        WasmModuleResult::WasmModule
     } with {
         return value => value,
-        raise(e, resume) => false,
+        raise(e, resume) => {
+            if e.kind == K_ENTRY {
+                match e.site {
+                    E_MISSING_ENTRY => WasmModuleResult::WasmMissingEntry,
+                    E_GENERIC_ENTRY => WasmModuleResult::WasmGenericEntry,
+                    E_INOUT_ENTRY => WasmModuleResult::WasmInoutEntry,
+                    _ => WasmModuleResult::WasmDeclined,
+                }
+            } else {
+                WasmModuleResult::WasmDeclined
+            }
+        },
     }
 }
 

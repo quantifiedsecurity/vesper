@@ -30,7 +30,7 @@ use @vesper-std/process::{
 };
 use @vesper-std/fs::{IoError, write_path, replace_path, remove_file};
 // `vesper build --target wasm32-wasip2` in Vesper (#1895).
-use @vesper/wasm-backend::{wasm_backend_module};
+use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
 use @vesper/wit-component::{wit_component_command};
 // `vesper build --target bpf` in Vesper (#1895).
 use @vesper/ebpf-backend::{ebpf_backend_build, ebpf_object_diagnostic};
@@ -496,6 +496,17 @@ fn link_object(
 // encode, a backend error or construct not ported yet, a WIT the wrapper
 // declines and a failed write all go to the Rust pass, so its messages and
 // its fallbacks stay Rust's.
+const WASM_MISSING_ENTRY: i64 = 2;
+
+fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
+    let entry = value(in o, slot_entry());
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "wasm32-wasip2: entry: unknown entry function '".as_bytes());
+    message.extend(in entry.as_slice());
+    message.extend(in "'".as_bytes());
+    error(in message.as_slice())
+}
+
 fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let r = step(inout s, step_wasm_input());
     if is_failure(r) {
@@ -504,14 +515,27 @@ fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
     if r == 0 {
         return pass(inout s, step_wasm_build());
     }
+    if r == WASM_MISSING_ENTRY {
+        return wasm_missing_entry(in o);
+    }
     let input = text(in s);
     let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !wasm_backend_module(in input.as_slice(), inout core, inout wit) {
-        // The swap would decline it too: the Rust pass skips it.
-        let mut declined: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        declined.push(1);
-        return pass_with(inout s, step_wasm_build(), in declined.as_slice());
+    match wasm_backend_module(in input.as_slice(), inout core, inout wit) {
+        WasmModuleResult::WasmModule => (),
+        WasmModuleResult::WasmMissingEntry => return wasm_missing_entry(in o),
+        WasmModuleResult::WasmGenericEntry => {
+            return error(in "wasm32-wasip2: entry: the entry must not be generic".as_bytes());
+        },
+        WasmModuleResult::WasmInoutEntry => {
+            return error(in "wasm32-wasip2: entry: entry parameters cannot be inout".as_bytes());
+        },
+        WasmModuleResult::WasmDeclined => {
+            // The swap would decline it too: the Rust pass skips it.
+            let mut declined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            declined.push(1);
+            return pass_with(inout s, step_wasm_build(), in declined.as_slice());
+        },
     }
     let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if wit_component_command(in wit.as_slice(), in core.as_slice(), inout component, !o.optimize)
