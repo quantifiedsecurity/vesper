@@ -70,6 +70,7 @@ fn parser<'a>(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Parser<'a>
         uses: vec![],
         public_items: vec![],
         type_aliases: vec![],
+        symbolic_array_lengths: false,
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],

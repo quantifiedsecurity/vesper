@@ -294,6 +294,9 @@ pub struct Module {
     /// Transparent type definitions, resolved before collecting checked types.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_aliases: Vec<TypeAlias>,
+    /// Pending constant array lengths in source type annotations.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub symbolic_array_lengths: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sugar_origins: Vec<SugarEffectRegion>,
     /// Frontend-only lexical `use model M;` declarations.

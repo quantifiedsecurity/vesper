@@ -456,6 +456,55 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resolves_named_array_type_lengths() {
+    with_large_stack(|| {
+        let dir = fresh("symbolic-array-lengths");
+        let compiler = stage_a(&dir);
+        let source = r#"
+use self::dimensions::WIDTH;
+enum Size: u64 { Rows = 1 }
+fn read(in values: [[u64; WIDTH]; Size::Rows]) -> u64 {
+    let (row,) = values;
+    let (a, b) = row;
+    a +% b
+}
+fn main() -> u64 {
+    let row: [u64; self::dimensions::WIDTH] = [20, 22];
+    read((row,))
+}"#;
+        let package = dir.join("wrap");
+        write_probe(&package, &manifest("symbolic-array-lengths"), source);
+        std::fs::write(
+            package.join("src/dimensions.ves"),
+            "pub const WIDTH: u64 = 1 + 1;",
+        )
+        .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (label, source) in [
+            (
+                "unknown-length",
+                "fn main() -> u64 { let a: [u64; MISSING] = []; 42 }",
+            ),
+            (
+                "noninteger-length",
+                "const BAD: bool = true; fn main() -> u64 { let a: [u64; BAD] = []; 42 }",
+            ),
+            (
+                "nested-length-limit",
+                "const LONG: u64 = 40000; fn main() -> u64 { let a: [[u8; LONG]; 2] = []; 42 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0221"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");

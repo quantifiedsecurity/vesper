@@ -7,10 +7,9 @@
 //! packages/vesper-ast/src/words.ves rebuilds the `@vesper/ast` arenas.
 //!
 //! The rows follow `@vesper/ast` (packages/vesper-ast/src/lib.ves). Nodes
-//! are written in preorder, as the lowering writes them. Two things the
-//! parser never builds also cross: `Type::IntLiteral` is type kind 6 with
-//! its value as a literal (`a`), and `Module::sugar_origins` is dropped
-//! (no Vesper pass reads it).
+//! are written in preorder, as the lowering writes them. Type kind 6
+//! carries the literal value of a `Type::IntLiteral` in `a`.
+//! Vesper passes derive symbolic array resolution from the type nodes.
 //!
 //! The tests include it now, and the hybrid's checker swaps will include
 //! it too (as `crates/vesper-hybrid/src/hybrid.rs` includes
@@ -704,6 +703,7 @@ impl<'m> Writer<'m> {
         let Module {
             items,
             type_aliases,
+            symbolic_array_lengths: _,
             sugar_origins: _,
             model_uses,
             trait_bounds,

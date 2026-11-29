@@ -8,15 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/optimize.rs"]
 mod optimize_binding;
 
-// The AST optimizer swap's input encoder and answer readers (#1249),
-// shared with the root package's tests/self_host_optimize*.rs.
-#[path = "../../../../tests/common/ast_words.rs"]
-mod ast_words;
+// The AST optimizer swap's answer readers (#1249).
 #[path = "../../../../tests/common/optimize_words.rs"]
 mod optimize_words;
 
 use super::parse::parse_words;
-use super::{Registry, Swap, must, on, pass};
+use super::{Registry, Swap, ast_words, must, on, pass};
 
 /// Expressions the Vesper optimizer proposed for, and proposals it checked.
 static OPTIMIZE_PROPOSE_CALLS: AtomicU64 = AtomicU64::new(0);

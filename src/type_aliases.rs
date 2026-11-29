@@ -2,8 +2,13 @@
 //! checking, so backends see the same types as if the alias body were written
 //! at the use site.
 
-use crate::ast::{Diagnostic, Effects, Function, Generic, Item, Module, Span, Type, TypeAlias};
+use crate::ast::{
+    Diagnostic, Effects, Function, Generic, Item, Literal, Module, Span, Type, TypeAlias,
+};
 use crate::check::{World, nominal_type_arity};
+use crate::parser::{
+    ARRAY_LENGTH_MARKER, CONST_PREFIX, MAX_ARRAY_LENGTH, const_literal, type_leaves,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEPTH: usize = 256;
@@ -16,6 +21,7 @@ type Bindings<'a> = BTreeMap<&'a str, Option<&'a Type>>;
 
 struct Expander<'a> {
     aliases: BTreeMap<&'a str, &'a TypeAlias>,
+    lengths: BTreeMap<&'a str, usize>,
     world: &'a World,
     active: BTreeSet<&'a str>,
     remaining: usize,
@@ -115,6 +121,12 @@ impl Expander<'_> {
             });
         }
         match ty {
+            Type::Named(name, args)
+                if name == ARRAY_LENGTH_MARKER
+                    && let [element, _] = args.as_slice() =>
+            {
+                next(element)
+            }
             Type::Named(name, args) => {
                 // These source shapes use type nodes for labels, trait
                 // references or dimensions as well as ordinary types.
@@ -206,6 +218,35 @@ impl Expander<'_> {
             self.charge(span)?;
         }
         match ty {
+            Type::Named(name, args)
+                if name == ARRAY_LENGTH_MARKER
+                    && let [element, length] = args.as_slice() =>
+            {
+                let n = match length {
+                    Type::Named(name, args) if args.is_empty() => {
+                        self.lengths.get(name.as_str()).copied()
+                    }
+                    Type::IntLiteral(value) => usize::try_from(*value).ok(),
+                    _ => None,
+                };
+                let element = self.resolve(element, bound, span, depth + 1)?;
+                let Some(n) = n.filter(|n| {
+                    *n <= MAX_ARRAY_LENGTH
+                        && type_leaves(&element).saturating_mul(*n) <= MAX_ARRAY_LENGTH
+                }) else {
+                    return Err(Diagnostic::new(
+                        ERROR,
+                        format!(
+                            "array length '{length}' must be a compile-time integer within the {MAX_ARRAY_LENGTH}-element limit"
+                        ),
+                        span.clone(),
+                    ));
+                };
+                for _ in 0..n {
+                    self.copy_argument(&element, span, depth + 1)?;
+                }
+                Ok(Type::Tuple(vec![element; n]))
+            }
             Type::Named(name, args) => {
                 if let Some(argument) = bound.get(name.as_str()) {
                     if let Some(argument) = argument
@@ -430,9 +471,30 @@ pub(crate) fn expand(module: &Module) -> Result<Module, Diagnostic> {
             ));
         }
     }
-    let (world, _) = World::collect(module);
+    let lengths = if module.symbolic_array_lengths {
+        module
+            .items
+            .iter()
+            .filter_map(|item| {
+                let Item::Function(f) = item else { return None };
+                let name = f.name.strip_prefix(CONST_PREFIX)?;
+                let Literal::Int(n) = const_literal(f)? else {
+                    return None;
+                };
+                Some((name, usize::try_from(n).ok()?))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let world = if aliases.is_empty() {
+        World::default()
+    } else {
+        World::collect(module).0
+    };
     let mut expander = Expander {
         aliases,
+        lengths,
         world: &world,
         active: BTreeSet::new(),
         remaining: MAX_EXPANDED_NODES,
@@ -444,6 +506,7 @@ pub(crate) fn expand(module: &Module) -> Result<Module, Diagnostic> {
     }
     let mut expanded = module.clone();
     expanded.type_aliases.clear();
+    expanded.symbolic_array_lengths = false;
     for item in &mut expanded.items {
         expander.item(item)?;
     }

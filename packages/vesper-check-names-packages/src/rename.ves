@@ -9,12 +9,16 @@
 use @vesper/ast::{
     Ast, Lit, AdtNode, ArgNode, AssocBindNode, AssocDeclNode, ClauseNode, ConfNode, EffectDeclNode,
     EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode, ParamNode, PatNode,
-    StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode, VariantNode, WhereNode, expr_at,
-    list_at, list_len, none as ast_none, pat_at, type_at
+    ListRef, LIT_INT, StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode, VariantNode,
+    WhereNode, expr_at, list_at, list_len, lit_at, none as ast_none, pat_at, type_at,
+    TYPE_INT_LITERAL, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, FUNCTION_PARAM_WORDS,
+    FUNCTION_PARAM_TYPE
 };
+use @vesper/ast::lower::{type_leaves};
+use @vesper/check-data::names::{ARRAY_LENGTH_MARKER};
 use @vesper-std/arena::{idx_from_raw};
 use self::state::{
-    St, at32, at64, at8, const_flags, emit, err, hi, inc, intern_str, kind_has, kind_type,
+    St, at32, at64, at8, const_flags, const_of, emit, err, hi, inc, intern_str, kind_has, kind_type,
     kind_value, lo, n32, none, pair, push_sym, sym_byte, sym_len, sym_path_split, sym_slice,
     sym_starts, w
 };
@@ -335,13 +339,114 @@ fn store(inout loader: St, inout ast: Ast, old: u32, new_g: u32, old_g: u32) -> 
 
 // ---------------------------------------------------------------- types
 
+const ARRAY_TYPE_LIMIT: u64 = 65536;
+const ARRAY_LENGTH_ERROR: u32 = 221;
+
+fn symbolic_length(inout loader: St, source: u32, start: u32, end: u32) -> Option[u64] {
+    let resolved = if sym_path_split(in loader, source) < sym_len(in loader, source) {
+        let local = const_of(inout loader, source);
+        if loader.names.contains_key(local) {
+            resolve(inout loader, local, start, end, kind_value())
+        } else {
+            type_name(inout loader, source, start, end)
+        }
+    } else {
+        let local = resolve(inout loader, source, start, end, kind_value());
+        if local == none() {
+            let name = const_of(inout loader, source);
+            resolve(inout loader, name, start, end, kind_value())
+        } else {
+            local
+        }
+    };
+    match loader.lit_row.get(resolved) {
+        Option::Some(row) => {
+            let index = w(row);
+            if at8(in loader.lit_kind, index) == LIT_INT
+                && at8(in loader.lit_neg, index) == 0
+                && at64(in loader.lit_hi, index) == 0
+            {
+                Option::Some(at64(in loader.lit_bits, index))
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn resolve_array_type(
+    inout loader: St,
+    inout ast: Ast,
+    ty_id: u32,
+    node: TypeNode,
+    start: u32,
+    end: u32
+) {
+    let element = list_at(in ast, node.b, 0);
+    let length_ref = type_at(in ast, list_at(in ast, node.b, 1));
+    let source = if length_ref.kind == TYPE_INT_LITERAL {
+        none()
+    } else {
+        tr(inout loader, in ast, length_ref.a)
+    };
+    ty(inout loader, inout ast, element, start, end);
+    let exceeded = wrapping_add(ARRAY_TYPE_LIMIT, 1);
+    let length = if source == none() {
+        let literal = lit_at(in ast, length_ref.a);
+        if literal.kind == LIT_INT && !literal.neg && literal.hi == 0 {
+            literal.bits
+        } else {
+            exceeded
+        }
+    } else {
+        symbolic_length(inout loader, source, start, end).unwrap_or(exceeded)
+    };
+    let elements = checked_mul_u64(type_leaves(in ast, element), length);
+    if length > ARRAY_TYPE_LIMIT || elements.unwrap_or(exceeded) > ARRAY_TYPE_LIMIT {
+        err(inout loader, ARRAY_LENGTH_ERROR, start, end);
+        let mut message = String::new();
+        message.push_str(in "array length");
+        if source != none() {
+            message.push_str(in " '");
+            push_sym(in loader, source, inout message);
+            message.push_str(in "'");
+        }
+        message.push_str(in " must be a compile-time integer within the 65536-element limit");
+        loader.err_msg.push_str(in message);
+        emit(inout loader, file(in loader));
+        return;
+    }
+    if length > loader.array_words_remaining {
+        err(inout loader, ARRAY_LENGTH_ERROR, start, end);
+        loader.err_msg.push_str(in "symbolic arrays exceed the per-module expansion limit");
+        emit(inout loader, file(in loader));
+        return;
+    }
+    loader.array_words_remaining = wrapping_sub(loader.array_words_remaining, length);
+    let first = n32(ast.pool.len());
+    for i in 0..length {
+        ast.pool.push(element);
+    }
+    let list = ast.lists.alloc(ListRef { first: first, len: n32(length) }).raw();
+    let updated = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
+    ast.types.set(idx_from_raw[TypeNode](ty_id), updated);
+}
+
 fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
     if ty_id == ast_none() {
         return;
     }
     let mut node = type_at(in ast, ty_id);
-    if node.kind == 1 {
+    if node.kind == TYPE_NAMED {
         let name = tr(inout loader, in ast, node.a);
+        if list_len(in ast, node.b) == 2
+            && sym_len(in loader, name) == ARRAY_LENGTH_MARKER.len()
+            && sym_starts(in loader, name, in ARRAY_LENGTH_MARKER)
+        {
+            resolve_array_type(inout loader, inout ast, ty_id, node, start, end);
+            return;
+        }
         if list_len(in ast, node.b) == 0
             && has(in loader.types, name)
             && definition(in loader, start, end) == none()
@@ -357,25 +462,21 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
             let child = list_at(in ast, node.b, i);
             ty(inout loader, inout ast, child, start, end);
         }
-    } else if node.kind == 2 {
+    } else if node.kind == TYPE_TUPLE {
         for i in 0..list_len(in ast, node.a) {
             let child = list_at(in ast, node.a, i);
             ty(inout loader, inout ast, child, start, end);
         }
-    } else if node.kind == 3 {
+    } else if node.kind == TYPE_FUNCTION {
         let param_words = list_len(in ast, node.a);
-        let mut i: u64 = 0;
-        loop {
-            if inc(i) >= wrapping_add(param_words, 1) {
-                break;
-            }
-            let child = list_at(in ast, node.a, inc(i));
+        for i in 0..(param_words / FUNCTION_PARAM_WORDS) {
+            let offset = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            let child = list_at(in ast, node.a, offset);
             ty(inout loader, inout ast, child, start, end);
-            i = wrapping_add(i, 2);
         }
         ty(inout loader, inout ast, node.b, start, end);
         effects(inout loader, inout ast, node.c, start, end);
-    } else if node.kind == 4 {
+    } else if node.kind == TYPE_ROW {
         effects(inout loader, inout ast, node.a, start, end);
     }
 }

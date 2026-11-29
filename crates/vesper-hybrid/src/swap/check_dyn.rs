@@ -9,10 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../../port/check_dyn.rs"]
 mod check_dyn_binding;
 
-// The module as the `ast` section of the `parse_words` stream (#1910).
-#[path = "../../../../tests/common/ast_words.rs"]
-mod ast_words;
-
 // The lowered module's `ast` section, read back with the parse swap's
 // reader (`dyn_words` reads it through `super::parse_words`).
 use super::parse::parse_words;
@@ -21,7 +17,7 @@ use super::parse::parse_words;
 #[path = "../../../../tests/common/dyn_words.rs"]
 mod dyn_words;
 
-use super::{Registry, Swap, must, on, pass, stats};
+use super::{Registry, Swap, ast_words, must, on, pass, stats};
 
 /// Modules the Vesper dyn module lowered, per pass.
 static DYN_FN_CALLS: AtomicU64 = AtomicU64::new(0);
