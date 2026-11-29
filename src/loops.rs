@@ -43,11 +43,6 @@ pub const BOX_REFUSAL: &str = "Box values in this function with loop, for, break
 pub const WASM_REFUSAL: &str = "loop, for, break and return are not lowered to Wasm yet; \
     write the iteration as a tail-recursive function";
 
-/// The marker a loop-header block starts with, and the non-local return
-/// from a handled body (see [`crate::ir::Op::Loop`] and
-/// [`crate::ir::Op::Exit`]).
-pub const LOOP_MARKER: &str = "loop";
-
 /// Whether a parsed module uses this feature's syntax (`loop`, `for`,
 /// `break`, `return`, or `let mut`). The self-hosted Stage 1 front end in
 /// `packages/vesper-compiler` does not parse it yet, so its differential
