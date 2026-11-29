@@ -668,20 +668,6 @@ pub fn compile(world: &World, entry: &str, options: &Options) -> Result<Artifact
     compile_prepared(world, &program, &sites, entry, options)
 }
 
-/// [`compile`] of an optimized program (the timing half of the Vesper
-/// port's end-to-end flip gate).
-#[doc(hidden)]
-pub fn compile_timing_for_test(
-    world: &World,
-    program: &crate::ir::Program,
-    entry: &str,
-    options: &Options,
-) -> Result<Artifact, VerifiedError> {
-    let mut mono = mono::monomorphize(world, program, entry, max_instances(options))?;
-    let sites = evidence::rewrite(world, &mut mono, &[entry.to_owned()], None)?;
-    compile_prepared(world, &mono, &sites, entry, options)
-}
-
 fn compile_prepared(
     world: &World,
     program: &crate::ir::Program,

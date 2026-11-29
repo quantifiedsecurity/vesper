@@ -991,7 +991,6 @@ pub struct CheckedAuthorityBundle {
     registry: DefinitionRegistry,
     graph: AuthorityGraph,
     checked_hash: [u8; 32],
-    bindings_identity: [u8; 32],
     identity: [u8; 32],
     unsupported: BTreeSet<DefId>,
 }
@@ -1004,9 +1003,6 @@ impl CheckedAuthorityBundle {
     }
     pub fn checked_source_hash(&self) -> [u8; 32] {
         self.checked_hash
-    }
-    pub fn bindings_identity(&self) -> [u8; 32] {
-        self.bindings_identity
     }
     pub fn identity(&self) -> [u8; 32] {
         self.identity
@@ -1490,7 +1486,6 @@ fn derive_inner(
         registry: bindings.registry.clone(),
         graph,
         checked_hash,
-        bindings_identity: bindings.identity,
         identity,
         unsupported,
     })

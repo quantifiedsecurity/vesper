@@ -307,11 +307,6 @@ impl World {
     pub fn mode_reference(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
         world_mode::reference(self, ty, bounds)
     }
-    /// Forgets the memoized modes. Call it after changing `adts` of a world
-    /// that has answered a `mode` query.
-    pub fn clear_mode_cache(&self) {
-        self.mode_cache.clear();
-    }
     /// How many ADT expansions the mode memo holds.
     #[doc(hidden)]
     pub fn mode_cache_len(&self) -> usize {
