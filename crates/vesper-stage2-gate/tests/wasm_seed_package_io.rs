@@ -1092,31 +1092,10 @@ const ARGUMENTS_READ: usize = 4;
 /// The variables it asks for that the context does not set.
 const MISSING_VARS_READ: usize = 3;
 
-/// How stage A refuses a `.vsys` operation no library calls (#2914).
-const RAW_OS_REFUSAL: &str = "WErr failed at site=244";
-
 #[test]
 fn arguments_and_environment_come_from_wasi() {
     with_large_stack(|| {
-        // Stage 2 refuses the raw `vstd_env_os` call (#2914): run the
-        // library's `os()` in its place until it builds.
-        let raw = build(
-            "arguments",
-            &manifest("arguments", ENV, &[]),
-            ARGUMENTS_MAIN,
-        );
-        match raw {
-            Err(e) if e.contains(RAW_OS_REFUSAL) => {}
-            Err(e) => panic!("stage A on arguments: {e}"),
-            Ok(_) => panic!(
-                "stage A builds the raw `vstd_env_os` call: run ARGUMENTS_MAIN itself (#2914)"
-            ),
-        }
-        let src = format!(
-            "use @vesper-std/env::{{os}};\n{}",
-            ARGUMENTS_MAIN.replace("StdEnv::vstd_env_os()", "os()")
-        );
-        let component = build_std("arguments-os", ENV, &src);
+        let component = build_std("arguments", ENV, ARGUMENTS_MAIN);
         let ctx = Ctx {
             args: vec!["seed", "build", "src/lib.ves"],
             env: vec![("PATH", "/bin"), ("HOME", "/home/v"), ("LANG", "C")],
