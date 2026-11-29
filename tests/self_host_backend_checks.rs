@@ -265,6 +265,99 @@ fn verifier_fixture_reports_match_rust() {
     report(&failures, runs);
 }
 
+/// A DetFloat function whose cold regions are outlined (`name::cold#N`, the
+/// program of tests/native_cold_outline.rs): listing the parent in
+/// `det_float.functions` selects its cold parts too, which Rust audits and
+/// allows as callees.
+const OUTLINED_DETFLOAT: &str = "fn det_cold_helper(x: f64, y: f64) -> f64 eff [DetFloat] {
+    let mut acc = x;
+    let mut f = 0.0;
+    for i in 0..6 {
+        f = f + 0.25;
+        acc = (acc + f) * (y + 1.0);
+    }
+    acc
+}
+
+fn det_entry(x: f64) -> f64 eff [DetFloat] {
+    if x < 1.0 {
+        x * 0.5 + 1.0
+    } else {
+        let a = det_cold_helper(x, x + 1.0);
+        let b = det_cold_helper(a, x + 2.0);
+        a + b
+    }
+}
+
+fn rt_cold(x: u64) -> u64 eff [Realtime] {
+    let a = wrapping_mul(x, 31);
+    let b = wrapping_add(a, 17);
+    let c = wrapping_mul(b, x);
+    let d = wrapping_add(c, 101);
+    let e = wrapping_mul(d, 7);
+    let f = wrapping_sub(e, a);
+    let g = wrapping_mul(f, b);
+    let h = wrapping_add(g, c);
+    let i = wrapping_mul(h, 13);
+    let j = wrapping_add(i, d);
+    let k = wrapping_mul(j, e);
+    wrapping_add(k, f)
+}
+
+fn rt_entry(x: u64) -> u64 eff [Realtime] {
+    if x < 10 {
+        wrapping_add(x, 1)
+    } else {
+        let a = rt_cold(x);
+        let b = rt_cold(a);
+        wrapping_add(a, b)
+    }
+}
+
+fn main() -> u64 {
+    let d = det_entry(0.5) + det_entry(2.5);
+    let r = wrapping_add(rt_entry(3), rt_entry(30));
+    if d > 1.0 { r } else { wrapping_add(r, 1) }
+}";
+
+#[test]
+fn outlined_detfloat_parts_match_rust() {
+    let world = checked(OUTLINED_DETFLOAT).unwrap();
+    let verifiers: BTreeSet<NativeVerifier> = [NativeVerifier::DetFloat].into_iter().collect();
+    let mut failures = vec![];
+    let mut runs = 0;
+    for target in TARGETS {
+        let functions = emit(&world, "main", target, true).unwrap();
+        assert!(
+            functions
+                .iter()
+                .any(|f| f.key.starts_with("det_entry::cold#")),
+            "{target}: expected det_entry's cold region to be outlined"
+        );
+        for (name, p) in [
+            (
+                "listed",
+                policy(r#""det_float":{"functions":["det_entry"]}"#),
+            ),
+            ("all", policy("")),
+        ] {
+            let run = Run {
+                label: format!("outlined detfloat {target} {name}"),
+                world: &world,
+                functions: &functions,
+                target,
+                file: "outlined.ves",
+                source: OUTLINED_DETFLOAT,
+            };
+            runs += 1;
+            if let Err(e) = run.compare(&Mode::Emitted(&verifiers, &p), JIT_OPT) {
+                failures.push(e);
+            }
+        }
+    }
+    report(&failures, runs);
+}
+
 fn capability_files() -> Vec<std::path::PathBuf> {
     let mut out = vec![];
     for d in [
