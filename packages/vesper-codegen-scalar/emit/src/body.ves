@@ -185,6 +185,9 @@ const SEQ_AS_SLICE: u64 = 33;
 // A `ChunkSeq`'s `try_set` and checked `set` (#2750).
 const SEQ_TRY_SET: u64 = 34;
 const SEQ_SET: u64 = 35;
+// A slice's `try_set` and checked `set` (#2829), through its view.
+const SEQ_SLICE_TRY_SET: u64 = 58;
+const SEQ_SLICE_SET: u64 = 59;
 // `try_set`'s private slot for a store past the end (`discard_slot`).
 const DISCARD_BYTES: u32 = 16;
 // A `ChunkSeq`'s `push` (#2750).
@@ -2670,16 +2673,21 @@ impl Body {
             self.ensure_runtime(inout b, inout m);
             return str_reserve(inout b, inout m, x, y);
         }
-        if form == SEQ_TRY_SET {
-            return self.seq_try_set(inout b, inout m, inout w, x, y, z);
+        if form == SEQ_TRY_SET || form == SEQ_SLICE_TRY_SET {
+            let slice = form == SEQ_SLICE_TRY_SET;
+            return self.seq_try_set(inout b, inout m, inout w, x, y, z, slice);
         }
-        if form == SEQ_SET {
+        if form == SEQ_SET || form == SEQ_SLICE_SET {
             let stride = w.next();
             let kind = w.next();
             let index = w.next();
             let size = w.next();
             let tag = w.next();
-            let (handle, start, len) = self.chunk_view(inout b, x);
+            let (handle, start, len) = if form == SEQ_SLICE_SET {
+                self.seq_view(inout b, x)
+            } else {
+                self.chunk_view(inout b, x)
+            };
             let valid = ins_icmp(inout b, cc_ult(), y, len);
             if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
                 return Value { id: invalid() };
@@ -3099,7 +3107,8 @@ impl Body {
         }
     }
 
-    // A sequence's `try_set` of element `y` to `z`: on the optimize path
+    // A sequence's `try_set` of element `y` to `z` (a slice's through its
+    // view when `slice`): on the optimize path
     // a store with no branch, past the end into the function's discard
     // slot (#1151); else a store behind the bounds test. Its value is the
     // test, widened.
@@ -3110,11 +3119,16 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        z: Value
+        z: Value,
+        slice: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let stride = w.next();
         let kind = w.next();
-        let (handle, start, len) = self.chunk_view(inout b, x);
+        let (handle, start, len) = if slice {
+            self.seq_view(inout b, x)
+        } else {
+            self.chunk_view(inout b, x)
+        };
         let valid = ins_icmp(inout b, cc_ult(), y, len);
         if self.optimize {
             if self.discard == invalid() {

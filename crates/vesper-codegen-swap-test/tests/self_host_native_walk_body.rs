@@ -5718,7 +5718,9 @@ const MIN_WIDE_READS_EMITTED: u64 = 16;
 /// `sum_on`), each passed the address of its place (`Codegen::address`).
 /// A struct with a sequence field lent through a wrapper the inliner
 /// folds away (`bag_wrap`, whose read of `b` is left dead), and lent
-/// beside a slice `in` argument (`bag_add_on`).
+/// beside a slice `in` argument (`bag_add_on`). An `inout` slice's
+/// element stores (`put_first`'s `set`, `put_at`'s and `put_both`'s
+/// `try_set`) through its view.
 const INOUT_LENDS: &str = "
 copy struct Cursor {
     at: u64,
@@ -5749,6 +5751,14 @@ fn local_bump(n: u64) -> u64 {
 fn put_first(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     xs.set(0, v);
 }
+fn put_at(inout w: Slice[u8], i: u64, v: u8) -> bool {
+    w.try_set(i, v)
+}
+fn put_both(inout w: Slice[u8], v: u8) -> u64 {
+    let a = if put_at(inout w, 0, v) { 1 } else { 0 };
+    let b = if w.try_set(9, v) { 2 } else { 0 };
+    wrapping_add(a, b)
+}
 fn fill_on(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     put_first(inout xs, v);
 }
@@ -5767,6 +5777,11 @@ fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
     v.push(5);
     v.push(n);
     fill_on(inout v.as_slice_mut(), 9);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(1);
+    bytes.push(2);
+    let put = put_both(inout bytes.as_slice_mut(), 7);
+    v.push(put);
     sum_on(inout v.as_slice_mut())
 }
 struct Bag {
@@ -5820,10 +5835,10 @@ fn vesper_inout_lends_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // bump, bump_twice, outer_bump, local_bump, fill_on, sum_on,
-        // bag_count, bag_wrap, bag_add and bag_add_on, at least once in
-        // each build.
-        let min_emitted = if cross() { 10 } else { 20 };
+        // bump, bump_twice, outer_bump, local_bump, put_first, fill_on,
+        // sum_on, put_at, put_both, bag_count, bag_wrap, bag_add and
+        // bag_add_on, at least once in each build.
+        let min_emitted = if cross() { 13 } else { 26 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
