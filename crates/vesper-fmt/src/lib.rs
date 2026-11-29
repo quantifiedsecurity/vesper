@@ -153,11 +153,15 @@ struct Piece<'a> {
     blank: bool,
     /// No whitespace separates this token from the previous one.
     glued: bool,
+    same_line: bool,
     /// Grammar-sensitive boundary from the unexpanded surface CST.
     sugar_gap: Option<Gap>,
     /// The token's CST parent is an expression or pattern node, where a `{`
     /// right after a type name opens a struct literal or pattern.
     expr: bool,
+    pattern: bool,
+    in_type: bool,
+    in_item: bool,
     /// The `{` of a tagged sugar call (`sum{ .. }`, `zip{ .. }`), from the
     /// surface CST.
     tagged: bool,
@@ -171,12 +175,20 @@ fn pieces<'a>(source: &'a str, tokens: &[Token]) -> Vec<Piece<'a>> {
             text: &source[t.span.clone()],
             blank: false,
             glued: false,
+            same_line: false,
             sugar_gap: None,
             expr: false,
+            pattern: false,
+            in_type: false,
+            in_item: false,
             tagged: false,
         })
         .collect()
 }
+fn opaque_word(text: &str) -> bool {
+    matches!(text, "quote" | "quasiquote" | "syntax_quote")
+}
+
 fn guarded_lex(
     source: &str,
     limits: Limits,
@@ -225,15 +237,19 @@ fn guarded_lex(
     // whether the chain continues (`{..} + x`, `}.f()`, `} else`) or a new
     // item or statement starts (`} fn g()`, `} let x`).
     let mut after_block = false;
-    for token in &tokens {
-        if token.kind.trivia() || token.kind == K::Eof {
-            continue;
+    let mut significant = tokens.iter().filter(|t| !t.kind.trivia()).peekable();
+    while let Some(token) = significant.next() {
+        if token.kind == K::Eof {
+            break;
         }
         if !allow_macros && token.kind == K::Bang && matches!(previous, Some(K::Lower | K::Upper)) {
             return Err(Error::OpaqueMacro);
         }
         let text = &source[token.span.clone()];
-        if !allow_macros && matches!(text, "quote" | "quasiquote" | "syntax_quote") {
+        if !allow_macros
+            && text == "macro"
+            && significant.peek().is_some_and(|t| t.kind == K::Lower)
+        {
             return Err(Error::OpaqueMacro);
         }
         // Count chains at every delimiter level, collapsing a nested group
@@ -436,6 +452,7 @@ fn once(
     let mut atoms = Vec::new();
     let mut blank = false;
     let mut glued = false;
+    let mut same_line = false;
     let mut expected = tokens.iter().filter(|t| t.kind != K::Eof);
     for element in syntax.descendants_with_tokens() {
         if let Some(token) = element.into_token() {
@@ -452,18 +469,23 @@ fn once(
             if kind == K::Whitespace {
                 blank |= source[start..end].matches('\n').nth(1).is_some();
                 glued = false;
+                same_line &= !source[start..end].contains(['\r', '\n']);
             } else {
+                let parent = token.parent().map(|n| n.kind());
                 atoms.push(Piece {
                     kind,
                     text: &source[start..end],
                     blank: std::mem::take(&mut blank),
                     glued: std::mem::replace(&mut glued, true),
+                    same_line,
                     sugar_gap: None,
-                    expr: token
-                        .parent()
-                        .is_some_and(|n| matches!(n.kind(), parser::EXPR | parser::PATTERN)),
+                    expr: matches!(parent, Some(parser::EXPR | parser::PATTERN)),
+                    pattern: parent == Some(parser::PATTERN),
+                    in_type: parent == Some(parser::TYPE),
+                    in_item: parent == Some(parser::ITEM),
                     tagged: false,
                 });
+                same_line = !source[start..end].contains(['\r', '\n']);
             }
         }
     }
@@ -491,7 +513,7 @@ fn once(
         &mut pos,
         None,
         false,
-        false,
+        Fill::None,
         false,
         0,
         0,
@@ -655,14 +677,14 @@ impl Line {
                     &breaks[child_breaks..index],
                     None,
                 )?;
-                segments.push(nest_continuation(document, lead, rhs)?);
+                segments.push(layout_continuation(document, lead, rhs, weakest)?);
             }
             lead = Some(self.docs[offset]);
             operand = offset + 1;
             child_breaks = index + 1;
         }
         let rhs = self.layout(document, operand, end, &breaks[child_breaks..], None)?;
-        segments.push(nest_continuation(document, lead, rhs)?);
+        segments.push(layout_continuation(document, lead, rhs, weakest)?);
         segments.extend(trail);
         let concat = document.push(Doc::Concat(segments))?;
         document.push(Doc::Group(concat))
@@ -752,14 +774,19 @@ impl Chain {
     }
 }
 
-fn nest_continuation(
+fn layout_continuation(
     document: &mut Document<'_>,
     lead: Option<DocId>,
     content: DocId,
+    level: u8,
 ) -> Result<DocId, Error> {
     if let Some(lead) = lead {
         let continuation = document.push(Doc::Concat(vec![lead, content]))?;
-        document.push(Doc::Nest(4, continuation))
+        if level == OR_PATTERN_PRECEDENCE {
+            document.push(Doc::Group(continuation))
+        } else {
+            document.push(Doc::Nest(4, continuation))
+        }
     } else {
         Ok(content)
     }
@@ -787,6 +814,8 @@ fn is_binary_operator(kind: K) -> bool {
 /// ranks it. It is not in `infix_precedence`, since a `|` may also open a
 /// closure.
 const PIPE_PRECEDENCE: u8 = 6;
+const ARM_BODY_PRECEDENCE: u8 = 1;
+const OR_PATTERN_PRECEDENCE: u8 = 13;
 fn infix_precedence(kind: K) -> Option<u8> {
     Some(match kind {
         K::Or => 2,
@@ -1095,6 +1124,10 @@ fn overflow_argument(atoms: &[Piece<'_>], open: usize) -> Option<usize> {
         }
     } else {
         // A path: `Row`, `ast::Node`, `wrap`, `Option::Some`.
+        if first.kind == K::Sink && atoms.get(i + 1).is_some_and(|a| a.kind == K::Upper) {
+            width = first.text.len() + 1;
+            i += 1;
+        }
         let mut name = true;
         loop {
             let atom = atoms.get(i)?;
@@ -1271,6 +1304,57 @@ fn tagged_layout(atoms: &[Piece<'_>], open: usize) -> Tagged {
         Tagged::List
     }
 }
+fn has_outer_comma(atoms: &[Piece<'_>]) -> bool {
+    let mut depth = 0;
+    for atom in atoms {
+        match atom.kind {
+            K::Comma if depth == 0 => return true,
+            K::LParen | K::LBracket | K::LBrace => depth += 1,
+            K::RParen | K::RBracket | K::RBrace => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    None,
+    Imports,
+    Scalars,
+}
+
+fn scalar_list(atoms: &[Piece<'_>], end: K) -> bool {
+    const MAX_PACKED_SCALAR_BYTES: usize = 20;
+    let mut atoms = atoms.iter().peekable();
+    loop {
+        let Some(mut atom) = atoms.next() else {
+            return false;
+        };
+        let negative = atom.kind == K::Minus;
+        if negative {
+            let Some(number) = atoms.next() else {
+                return false;
+            };
+            atom = number;
+        }
+        let scalar = matches!(atom.kind, K::Int | K::Float)
+            || !negative
+                && matches!(
+                    atom.kind,
+                    K::Lower | K::Upper | K::True | K::False | K::String
+                );
+        if !scalar || atom.text.len() + usize::from(negative) > MAX_PACKED_SCALAR_BYTES {
+            return false;
+        }
+        match atoms.next().map(|a| a.kind) {
+            Some(K::Comma) if atoms.peek().is_some_and(|a| a.kind == end) => return true,
+            Some(K::Comma) => {}
+            kind => return kind == Some(end),
+        }
+    }
+}
+
 // One flag per enclosing layout, mirrored by the Vesper port's `sequence`.
 #[allow(clippy::too_many_arguments)]
 fn sequence<'a>(
@@ -1278,7 +1362,7 @@ fn sequence<'a>(
     pos: &mut usize,
     end: Option<K>,
     block: bool,
-    fill: bool,
+    fill: Fill,
     hug: bool,
     // The least column a line inside this sequence can start at: every
     // delimiter or block it is nested in adds 4 once it breaks, and a line
@@ -1299,6 +1383,8 @@ fn sequence<'a>(
     let mut line = Line::default();
     let mut previous: Option<Piece<'a>> = None;
     let mut previous_block = false;
+    let mut attribute_args = false;
+    let mut after_attribute = false;
     let mut previous_unary = false;
     let mut previous_ends_operand = false;
     // Inside a package name `@scope/name` (`use` and trait paths), whose
@@ -1308,10 +1394,8 @@ fn sequence<'a>(
     // up to its `{`: the parser admits no struct literal there, so a type
     // name before `{` ends the head (`for i in 0..N {`).
     let mut head = false;
-    // A `use` group fills its lines like rustfmt: each separator and the name
-    // after it break on their own, so names pack to the width. These are the
-    // separators' places in `output`; a comment or trailing comma keeps the
-    // plain one-name-per-line layout.
+    // Imports and scalar literals can pack multiple items on a line. Keep
+    // each separator's place in output so it can break with its next item.
     let mut separators = Vec::new();
     let mut commented = false;
     // The previous atom was a non-empty parameter list before `->`.
@@ -1333,6 +1417,9 @@ fn sequence<'a>(
     let inline = list && column != indent;
     while *pos < atoms.len() && Some(atoms[*pos].kind) != end {
         let current = atoms[*pos];
+        let trailing_comment = current.kind == K::Comment
+            && current.same_line
+            && previous.is_some_and(|p| matches!(p.kind, K::Semi | K::Comma));
         // An `if` used as a value (`let x = if ..`, an argument, a match arm,
         // a block's last expression), as rustfmt decides.
         let starts_short_if = short_if.is_none()
@@ -1359,7 +1446,7 @@ fn sequence<'a>(
         // too, spaced inside its braces.
         let is_record =
             is_block && current.expr && !head && previous.is_some_and(|p| p.kind == K::Upper);
-        let tagged = if is_block {
+        let tagged = if is_block && !is_record {
             tagged_layout(atoms, *pos)
         } else {
             Tagged::No
@@ -1385,8 +1472,19 @@ fn sequence<'a>(
             });
         let spacing = if previous.is_none() {
             Gap::None
+        } else if trailing_comment {
+            Gap::Space
+        } else if after_attribute {
+            Gap::Hard
         } else if let Some(gap) = current.sugar_gap {
             gap
+        } else if previous.is_some_and(|p| {
+            p.kind == K::Tilde && current.kind == K::Gt && current.glued
+                || current.in_type
+                    && current.kind == K::LParen
+                    && matches!(p.kind, K::Copy | K::Affine | K::Linear)
+        }) {
+            Gap::None
         } else if hug && previous_hugged {
             // The clause after a hugged block follows its `}`, and a `:` or
             // `,` stays glued to it.
@@ -1406,15 +1504,34 @@ fn sequence<'a>(
         // A return type follows its parameter list on the same line, as in
         // rustfmt: the list breaks first (`) -> T {`).
         let spacing = match spacing {
-            Gap::Return if previous_params => Gap::Soft,
+            Gap::Return if previous_params || current.in_type => Gap::Soft,
+            Gap::Soft
+                if current.expr
+                    && !is_block
+                    && current.sugar_gap.is_none()
+                    && !matches!(current.kind, K::Comment | K::BlockComment)
+                    && previous.is_some_and(|p| p.kind == K::FatArrow && p.expr) =>
+            {
+                Gap::Operator(ARM_BODY_PRECEDENCE)
+            }
             spacing => spacing,
         };
         // A `|` that follows no operand opens a closure's parameters, and the
         // next `|` closes them: only a bitwise `|` breaks like an operator.
         // The parameters hug their pipes, as in `|x: T| e`.
         let spacing = if current.kind == K::Pipe && current.sugar_gap.is_none() {
+            let or_pattern = atoms[*pos + 1..]
+                .iter()
+                .find(|a| !a.kind.trivia())
+                .is_some_and(|a| a.pattern);
             let operator = matches!(spacing, Gap::Operator(_));
-            if closure_params {
+            if or_pattern {
+                if matches!(spacing, Gap::Hard) {
+                    spacing
+                } else {
+                    Gap::Operator(OR_PATTERN_PRECEDENCE)
+                }
+            } else if closure_params {
                 closure_params = false;
                 closure_open = false;
                 // A line comment keeps its line break, and the two pipes of
@@ -1506,10 +1623,21 @@ fn sequence<'a>(
         if let Some(close) = short_if_close {
             short_if = Some((close, line.docs.len(), line.breaks.len()));
         }
+        let attribute = current.in_item
+            && previous.is_some_and(|p| p.kind == K::At)
+            && matches!(current.text, "test" | "test_case" | "fip");
         *pos += 1;
+        let inner_start = *pos;
         let mut params = false;
         let mut grouped = false;
         let node = if matches!(current.kind, K::LParen | K::LBracket | K::LBrace) {
+            let tuple = current.kind == K::LParen
+                && previous.is_none_or(|p| {
+                    (current.in_type || current.expr)
+                        && !ends_operand(p.kind)
+                        && !matches!(p.kind, K::Bang | K::Fn)
+                        && !(current.in_type && matches!(p.kind, K::Copy | K::Affine | K::Linear))
+                });
             let close = match current.kind {
                 K::LParen => K::RParen,
                 K::LBracket => K::RBracket,
@@ -1518,14 +1646,25 @@ fn sequence<'a>(
             let empty = atoms.get(*pos).is_some_and(|a| a.kind == close);
             let start = document.push(Doc::Text(current.text))?;
             let fill =
-                current.kind == K::LBrace && previous.is_some_and(|p| p.kind == K::ColonColon);
+                if current.kind == K::LBrace && previous.is_some_and(|p| p.kind == K::ColonColon) {
+                    Fill::Imports
+                } else if current.expr
+                    && (tuple
+                        || current.kind == K::LBracket
+                            && previous.is_none_or(|p| !ends_operand(p.kind)))
+                    && scalar_list(&atoms[*pos..], close)
+                {
+                    Fill::Scalars
+                } else {
+                    Fill::None
+                };
             // A call's one argument, or a closure after its others, stays on
             // the call's line when its first line fits there, as in rustfmt
             // (`push(Row {`, `fold(xs, 0, |a, x| {`), and breaks inside
             // instead: the column the arguments would start at.
             let call = current.kind == K::LParen
                 && current.expr
-                && previous.is_some_and(|p| matches!(p.kind, K::Lower | K::Upper));
+                && previous.is_some_and(|p| matches!(p.kind, K::Lower | K::Upper | K::RBracket));
             // A parenthesized operand (`a && (b || c)`) hugs its parentheses
             // like rustfmt: its operators break inside them, nested one level.
             let grouping = current.kind == K::LParen
@@ -1581,14 +1720,16 @@ fn sequence<'a>(
                 document,
             )?;
             let last_is_line_comment = *pos > 0 && atoms[*pos - 1].kind == K::Comment;
-            // The formatter never adds or removes tokens, so a source trailing
-            // comma is kept and selects the vertical layout.
+            // Keep the required comma in a singleton tuple without making
+            // the tuple vertical.
             let trailing_comma = !is_block
-                && atoms[..*pos]
+                && atoms[inner_start..*pos]
                     .iter()
-                    .rev()
-                    .find(|a| !matches!(a.kind, K::Comment | K::BlockComment))
-                    .is_some_and(|a| a.kind == K::Comma);
+                    .rposition(|a| !matches!(a.kind, K::Comment | K::BlockComment))
+                    .is_some_and(|i| {
+                        atoms[inner_start + i].kind == K::Comma
+                            && (!tuple || has_outer_comma(&atoms[inner_start..inner_start + i]))
+                    });
             let closing = atoms
                 .get(*pos)
                 .filter(|a| a.kind == close)
@@ -1597,7 +1738,12 @@ fn sequence<'a>(
             let finish = document.push(Doc::Text(closing.text))?;
             params = current.kind == K::LParen
                 && !empty
-                && atoms.get(*pos).is_some_and(|a| a.kind == K::Arrow);
+                && !current.in_type
+                && !current.expr
+                && !attribute_args
+                && atoms.get(*pos).is_some_and(|a| {
+                    matches!(a.kind, K::Arrow | K::Eff) || a.kind == K::Lower && a.text == "where"
+                });
             if empty {
                 document.push(Doc::Concat(vec![start, finish]))?
             } else if overflow.is_some() || grouping {
@@ -1684,6 +1830,10 @@ fn sequence<'a>(
             }
         }
         previous_block = is_block;
+        after_attribute = attribute_args && current.kind == K::LParen
+            || attribute
+                && (current.text == "fip" || atoms.get(*pos).is_none_or(|a| a.kind != K::LParen));
+        attribute_args = attribute && !after_attribute;
         previous_params = params;
         previous_hugged = hugged;
         // A prefix `-`/`!` binds to its operand with no space.
@@ -1707,17 +1857,17 @@ fn sequence<'a>(
         }
         previous = Some(Piece {
             kind,
-            text: current.text,
             blank: false,
-            glued: current.glued,
             sugar_gap: None,
-            expr: current.expr,
             tagged: false,
+            ..current
         });
     }
     chain.finish(&mut line, indent, document)?;
     line.flush(document, &mut output)?;
-    if fill && !commented && previous.is_some_and(|p| p.kind != K::Comma) {
+    if fill == Fill::Scalars
+        || fill == Fill::Imports && !commented && previous.is_some_and(|p| p.kind != K::Comma)
+    {
         let mut filled = Vec::new();
         let mut from = 0;
         for (i, &at) in separators.iter().enumerate() {

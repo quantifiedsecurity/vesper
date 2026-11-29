@@ -24,6 +24,12 @@ fn formatted(source: &str) -> String {
 }
 
 #[test]
+fn quote_spelled_control_flow_operands_are_identifiers_in_test_blocks() {
+    let out = formatted("test { fn f(quote:bool)->u64 {if quote {1}else{0}} }");
+    assert!(out.contains("if quote { 1 } else { 0 }"), "{out}");
+}
+
+#[test]
 fn declarations_preserve_holes_repetitions_and_operator_symbols() {
     let source = r#"pub sugar defer:stmt{rule(defer $cleanup:block $..rest:scope)=>{{$..rest;$cleanup;}}}
 @lean_notation

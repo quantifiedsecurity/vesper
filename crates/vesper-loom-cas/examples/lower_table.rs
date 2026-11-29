@@ -93,16 +93,36 @@ pub fn class_runs() -> Vec<(u32, u32, u64)> {
 }
 
 fn array(name: &str, items: &[u64]) -> String {
-    // `vesper fmt`'s layout: one line when it fits in 100 columns, else one
-    // element per line.
+    // `vesper fmt` packs scalar lists into rows when the whole list breaks.
+    const WIDTH: usize = 100;
+    const INDENT: &str = "    ";
     let items: Vec<String> = items.iter().map(u64::to_string).collect();
     let head = format!("const {name}: [u64; {}] = [", items.len());
     let line = format!("{head}{}];\n", items.join(", "));
-    if line.len() <= 101 {
-        line
-    } else {
-        format!("{head}\n    {}\n];\n", items.join(",\n    "))
+    if line.trim_end().len() <= WIDTH {
+        return line;
     }
+    let mut output = head;
+    let mut column = WIDTH;
+    for (i, item) in items.iter().enumerate() {
+        let comma = i + 1 < items.len();
+        let width = item.len() + usize::from(comma);
+        if column + 1 + width > WIDTH {
+            output.push('\n');
+            output.push_str(INDENT);
+            column = INDENT.len();
+        } else {
+            output.push(' ');
+            column += 1;
+        }
+        output.push_str(item);
+        if comma {
+            output.push(',');
+        }
+        column += width;
+    }
+    output.push_str("\n];\n");
+    output
 }
 
 const LOOKUP: &str = r#"
