@@ -1397,7 +1397,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(text.as_bytes());
-        let at = self.b.data(&bytes);
+        let at = self.b.packed_data(&bytes);
         self.strings.insert(text.to_owned(), at);
         at
     }
