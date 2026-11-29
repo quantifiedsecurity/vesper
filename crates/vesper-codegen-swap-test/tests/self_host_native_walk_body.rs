@@ -4556,7 +4556,8 @@ const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls or from
 /// an `if` or `match` that joins several (a block parameter, #2909), freed
-/// when bound again and at each return, left empty when moved out; and
+/// when bound again, at each return and at each failure that leaves the
+/// function (#2909), left empty when moved out; and
 /// temporary sequences, freed after the call that borrows them or where
 /// they are discarded.
 const SEQ_DROPS: &str = "
@@ -4629,13 +4630,37 @@ fn matched(n: u64) -> u64 {
     s = if n > 2 { fresh(n) } else { fresh(wrapping_add(n, 9)) };
     wrapping_add(first, s.len())
 }
+fn too_long(n: u64) -> u64 eff [Fail[u64]] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 3));
+    if n > 5 {
+        Fail::raise(s.len());
+    }
+    wrapping_add(s.len(), t.len())
+}
+fn relayed(n: u64) -> u64 eff [Fail[u64]] {
+    let s = fresh(n);
+    let k = too_long(n);
+    wrapping_add(k, s.len())
+}
+fn picked(n: u64) -> u64 eff [Fail[RuntimeError]] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 1));
+    wrapping_add(s[n], t[0])
+}
 fn main() -> i64 {
     let h = handed(4);
     let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
         ^ temp_len(2) ^ temp_pair(5) ^ discarded(6) ^ chosen(2) ^ chosen(8) ^ matched(0)
         ^ matched(1) ^ matched(6);
+    let raised = handle Fail[u64] in {
+        too_long(2) ^ too_long(9) ^ relayed(1) ^ relayed(7)
+    } with {
+        return value => value,
+        raise(error, resume) => wrapping_mul(error, 100),
+    };
     handle Fail[RuntimeError] in {
-        wrapping_i64(total ^ first_of(11))
+        wrapping_i64(total ^ raised ^ first_of(11) ^ picked(0) ^ picked(1) ^ picked(5))
     } with {
         return value => value,
         raise(error, resume) => 4242,
@@ -4674,7 +4699,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 28;
+const MIN_SEQ_DROPS_EMITTED: u64 = 44;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
