@@ -545,6 +545,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the commands that run in Vesper end to end (`vesper fmt`, `vesper graph` and `vesper proof-audit`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
     ),
     (
+        "vesper-cli-engine-commands",
+        "the commands whose option parsing is Vesper but whose engines are still Rust's (`vesper lint`, `forge`, `doc`, `test`, #2921), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and inside the Rust-free `vesper` (vesper-cli) over its @vesper/driver-engines override",
+    ),
+    (
         "vesper-driver-engines",
         "the command engines still in Rust (#1996), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 refuses each engine)",
     ),
