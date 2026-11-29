@@ -215,6 +215,11 @@ const SEQ_AS_SLICE: u64 = 33;
 // coerces to, then for `set` the raise of `IndexOutOfBounds`.
 const SEQ_TRY_SET: u64 = 34;
 const SEQ_SET: u64 = 35;
+// A slice's `try_set` and checked `set` (#2829): as `SEQ_TRY_SET` and
+// `SEQ_SET`, through the view's handle, start and length
+// (`seq_view`).
+const SEQ_SLICE_TRY_SET: u64 = 58;
+const SEQ_SLICE_SET: u64 = 59;
 // A `ChunkSeq`'s `push` (`seq_reserve_then` with the grown handle
 // written back to the receiver's local): the element's stride and kind,
 // then the receiver's local.
@@ -3796,14 +3801,27 @@ impl Gen {
             extra.push(SEQ_AS_SLICE);
             return true;
         }
-        if chunk && n == 3 && (label == ops_s.seq_try_set || label == ops_s.seq_set) {
+        let slice_store = slice && (label == ops_s.seq_try_set || label == ops_s.seq_slice_set);
+        if n == 3
+            && (slice_store || (chunk && (label == ops_s.seq_try_set || label == ops_s.seq_set)))
+        {
             let (stride, lane) = self.body_elem(receiver);
             if stride == 0 || lane != LANE_I64 {
                 return false;
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let try_set = label == ops_s.seq_try_set;
-            extra.push(if try_set { SEQ_TRY_SET } else { SEQ_SET });
+            extra.push(
+                if slice && try_set {
+                    SEQ_SLICE_TRY_SET
+                } else if slice {
+                    SEQ_SLICE_SET
+                } else if try_set {
+                    SEQ_TRY_SET
+                } else {
+                    SEQ_SET
+                }
+            );
             extra.push(stride);
             extra.push(self.body_kind(elem));
             if try_set {
@@ -4072,15 +4090,21 @@ impl Gen {
     }
 
     // Whether value `v` is the receiver a string operation borrows
-    // `inout` (`reserve`, #2653): the local's storage itself.
+    // `inout` (`reserve`, #2653) or a slice's element store borrows
+    // (`try_set`, `set`, #2829): the local's storage itself.
     fn body_seq_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Seq
-                    || self.program.pool_row(self.program.op(i.a)).label != self.ops.seq_str_reserve
+                if i.op != Op::Seq {
+                    continue;
+                }
+                let label = self.program.pool_row(self.program.op(i.a)).label;
+                if label != self.ops.seq_str_reserve
+                    && label != self.ops.seq_try_set
+                    && label != self.ops.seq_slice_set
                 {
                     continue;
                 }
