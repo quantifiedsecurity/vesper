@@ -2,7 +2,7 @@
 // graph reads once at entry, and the sequence fields of its `in` struct
 // parameters, as the request words `NativeCodegen::entry_views` makes.
 
-use @vesper/bounds-hoist::hoists::{HOIST_NONE, VIEW_STEPS_SHIFT};
+use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, VIEW_STEPS_MASK, VIEW_STEPS_SHIFT};
 use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::types::{default_type};
@@ -25,6 +25,8 @@ const HEADER_RESULT_WORDS: u64 = 2;
 // The words of each bound pair and of each value (id, type).
 const BOUND_PAIR_WORDS: u64 = 2;
 const VALUE_WORDS: u64 = 2;
+// The words of each header local (name, type).
+const LOCAL_WORDS: u64 = 2;
 // The words of the program header before its parameters: their count.
 const HEADER_PARAM_COUNT_WORDS: u64 = 1;
 // An absent index (`position`), field offset or parameter type.
@@ -41,7 +43,9 @@ const VIEWS_WHY_AT: u64 = 1;
 // as the request words that `NativeCodegen::entry_views` makes: the view
 // count, then per view its parameter word (the index, with the field count
 // above `VIEW_STEPS_SHIFT`), read count, the reads' value indexes and its
-// fields' byte offsets. `HOIST_NONE`, or why a header hoist is not such a
+// fields' byte offsets; a receiver a loop's preheader reads (#3132) is
+// its flags with its root's index among the graph's locals, then the same
+// words and its preheader block. `HOIST_NONE`, or why a header hoist is not such a
 // view (a bounds-hoist `HOIST_*` reason or `VIEW_UNMAPPED`).
 pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64]) -> u64 {
     let rows = entry_views(in p, inout c.types, in c.names, fi);
@@ -58,7 +62,8 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64
             break;
         }
         let word = at64(in rows, k);
-        let steps = word >> VIEW_STEPS_SHIFT;
+        let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
+        let word_at = out.len();
         out.push(word);
         let nr = at64(in rows, wrapping_add(k, 1));
         out.push(nr);
@@ -71,17 +76,25 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64
             out.push(index);
             k = wrapping_add(k, 1);
         }
-        // A sequence field of a struct parameter: each field's offset, from
-        // the parameter's type down (`Layout::field`).
-        let mut ty = param_type(in p, fi, word & VIEW_PARAM_MASK);
-        for _ in 0..steps {
-            let n = at64(in rows, k);
-            k = wrapping_add(k, 1);
-            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            for _ in 0..n {
-                name.push(wrapping_u8(at64(in rows, k)));
-                k = wrapping_add(k, 1);
+        // A preheader view's root (#3132), named: its index among the
+        // graph's locals, and its type for the fields below.
+        let mut ty = NONE32;
+        if (word & PREHEADER_VIEW) != 0 {
+            let root = row_name(in rows, inout k);
+            let sym = c.names.lookup(in root.as_slice());
+            let (local, local_ty) = local_of(in p, fi, sym);
+            if local == NONE64 {
+                return VIEW_UNMAPPED;
             }
+            let ok = out.try_set(word_at, word | local);
+            ty = local_ty;
+        } else {
+            ty = param_type(in p, fi, word & VIEW_PARAM_MASK);
+        }
+        // A sequence field of a struct parameter or local: each field's
+        // offset, from the root's type down (`Layout::field`).
+        for _ in 0..steps {
+            let name = row_name(in rows, inout k);
             if ty == NONE32 {
                 return VIEW_UNMAPPED;
             }
@@ -92,6 +105,11 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64
             }
             out.push(off);
             ty = next;
+        }
+        // A preheader view's block.
+        if (word & PREHEADER_VIEW) != 0 {
+            out.push(at64(in rows, k));
+            k = wrapping_add(k, 1);
         }
         nviews = wrapping_add(nviews, 1);
     }
@@ -162,6 +180,49 @@ fn value_ids(in p: Program, fi: u64) -> ChunkSeq[u64] {
         i = wrapping_add(i, VALUE_WORDS);
     }
     ids
+}
+
+// The index and type of local `sym` among graph `fi`'s header locals, in
+// its order (the walk's `FunctionIr::locals`, which the plan lists in the
+// same order), or NONE64 and NONE32.
+fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
+    let f = p.function(fi);
+    let mut i = f.ha;
+    let np = p.op(i);
+    i = wrapping_add(i, HEADER_PARAM_COUNT_WORDS);
+    for _ in 0..np {
+        let nproj = p.op(wrapping_add(i, HEADER_PARAM_PATH_COUNT_AT));
+        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+    }
+    i = wrapping_add(i, HEADER_RESULT_WORDS);
+    let nb = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nb, BOUND_PAIR_WORDS));
+    let nn = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), nn);
+    let nv = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nv, VALUE_WORDS));
+    let nl = p.op(i);
+    i = wrapping_add(i, 1);
+    for k in 0..nl {
+        if p.op(i) == widen_u64(sym) {
+            return (k, wrapping_u32(p.op(wrapping_add(i, 1))));
+        }
+        i = wrapping_add(i, LOCAL_WORDS);
+    }
+    (NONE64, NONE32)
+}
+
+// A name in a view row at `k`, its byte count then its bytes; `k` moves
+// past it.
+fn row_name(in rows: ChunkSeq[u64], inout k: u64) -> ChunkSeq[u8] {
+    let n = at64(in rows, k);
+    k = wrapping_add(k, 1);
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..n {
+        name.push(wrapping_u8(at64(in rows, k)));
+        k = wrapping_add(k, 1);
+    }
+    name
 }
 
 // The index of `x` in `ids`, or NONE64.
