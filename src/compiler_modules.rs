@@ -7,8 +7,6 @@ pub use vesper_syntax::{lexer, parser, test_attrs};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod anvil_hash;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod anvil_jit;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod anvil_sim;
 pub mod arrays;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,8 +41,6 @@ pub mod forge_frontend;
 pub mod integer_widths;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod interface;
-#[cfg(target_os = "linux")]
-pub mod io_session;
 pub mod ir;
 pub mod ir_check;
 pub mod ir_inline;
