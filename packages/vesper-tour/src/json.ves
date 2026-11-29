@@ -1,0 +1,259 @@
+// The tour's request and response JSON (src/browser_tour.rs `Request` and
+// `Response`, through serde_json).
+//
+// A request is the object `{"source": string, "mode": string,
+// "test_case": string | null}`; `test_case` may be left out and other keys
+// are ignored, as serde's derive does. A response is
+// `{"ok":bool,"output":string}` with `"diagnostics":[...]` after them when
+// there are any, written the way `serde_json::to_vec` writes it.
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_field, doc_new, doc_parse, string_decode};
+use @vesper/serde::index::{tok};
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const TAB: u8 = 9;
+// The first byte that serde_json writes without an escape.
+const FIRST_PLAIN: u8 = 32;
+const LOWER_B: u8 = 98;
+const LOWER_F: u8 = 102;
+const LOWER_N: u8 = 110;
+const LOWER_R: u8 = 114;
+const LOWER_T: u8 = 116;
+const LOWER_U: u8 = 117;
+const DIGIT_ZERO: u8 = 48;
+const LOWER_A: u8 = 97;
+const DECIMAL: u64 = 10;
+const HEX_BASE: u8 = 16;
+// The first digit value written as a letter.
+const HEX_LETTERS_FROM: u8 = 10;
+
+// JSON limits for one request: the whole request may be one string, and
+// it has three fields.
+const JSON_MAX_DEPTH: u64 = 64;
+const JSON_MAX_TOKENS: u64 = 4096;
+// The validator's work and its token tape and stage 1 index, as
+// `vesper lsp` allows for a request body.
+const JSON_MAX_WORK: u64 = 33554432;
+const JSON_MAX_INDEX_BYTES: u64 = 4194304;
+// The root object is the first token of the tape.
+const ROOT: u64 = 0;
+
+// One decoded request; `ok` false when it is not a valid request.
+pub struct Request {
+    ok: bool,
+    source: ChunkSeq[u8],
+    mode: ChunkSeq[u8],
+    has_test_case: bool,
+    test_case: ChunkSeq[u8]
+}
+
+fn invalid() -> Request {
+    Request {
+        ok: false,
+        source: ChunkSeq::new[u8](),
+        mode: ChunkSeq::new[u8](),
+        has_test_case: false,
+        test_case: ChunkSeq::new[u8]()
+    }
+}
+
+fn some_index(i: u64) -> Option[u64] {
+    Option::Some(i)
+}
+
+fn no_index() -> Option[u64] {
+    Option::None
+}
+
+fn parsed(inout doc: Doc, in input: Slice[u8], limits: Limits) -> bool {
+    handle Fail[Error] in {
+        doc_parse(inout doc, in input, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+// The value token of `key` in the root object, `None` when it is absent or
+// the lookup fails.
+fn field(in doc: Doc, in input: Slice[u8], in key: Str, max_work: u64) -> (bool, Option[u64]) {
+    handle Fail[Error] in {
+        (true, doc_field(in doc, in input, ROOT, in key.as_bytes(), max_work))
+    } with {
+        return v => v,
+        raise(_e, _k) => (false, no_index()),
+    }
+}
+
+// The decoded text of the string token `index`, appended to `out`.
+fn decoded(in doc: Doc, in input: Slice[u8], index: u64, inout out: ChunkSeq[u8]) {
+    let string_token = tok(in doc.tokens, index);
+    let at = out.len();
+    out.resize(wrapping_add(at, string_token.decoded_len), 0);
+    let written = string_decode(
+        in input[wrapping_add(string_token.start, 1)..wrapping_sub(string_token.end, 1)],
+        inout out[at..out.len()]
+    );
+    out.truncate(wrapping_add(at, written));
+}
+
+fn is_string(in doc: Doc, index: u64) -> bool {
+    let t = tok(in doc.tokens, index);
+    match t.kind {
+        Kind::String => true,
+        _ => false,
+    }
+}
+
+fn is_null(in doc: Doc, index: u64) -> bool {
+    let t = tok(in doc.tokens, index);
+    match t.kind {
+        Kind::Null => true,
+        _ => false,
+    }
+}
+
+// `serde_json::from_slice::<Request>`.
+pub fn read_request(in input: Slice[u8]) -> Request {
+    let max_work = JSON_MAX_WORK;
+    let limits = Limits {
+        max_input_bytes: input.len(),
+        max_depth: JSON_MAX_DEPTH,
+        max_tokens: JSON_MAX_TOKENS,
+        max_string_bytes: input.len(),
+        max_total_string_bytes: input.len(),
+        max_work: max_work,
+        max_index_bytes: JSON_MAX_INDEX_BYTES
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return invalid();
+    }
+    let root = tok(in doc.tokens, ROOT);
+    match root.kind {
+        Kind::Object => {},
+        _ => {
+            return invalid();
+        },
+    }
+    let (source_ok, source_at) = field(in doc, in input, in "source", max_work);
+    let (mode_ok, mode_at) = field(in doc, in input, in "mode", max_work);
+    let (case_ok, case_at) = field(in doc, in input, in "test_case", max_work);
+    if !source_ok || !mode_ok || !case_ok {
+        return invalid();
+    }
+    let mut request = invalid();
+    match source_at {
+        Option::Some(i) => {
+            if !is_string(in doc, i) {
+                return invalid();
+            }
+            decoded(in doc, in input, i, inout request.source);
+        },
+        Option::None => {
+            return invalid();
+        },
+    }
+    match mode_at {
+        Option::Some(i) => {
+            if !is_string(in doc, i) {
+                return invalid();
+            }
+            decoded(in doc, in input, i, inout request.mode);
+        },
+        Option::None => {
+            return invalid();
+        },
+    }
+    match case_at {
+        Option::Some(i) => {
+            if is_string(in doc, i) {
+                request.has_test_case = true;
+                decoded(in doc, in input, i, inout request.test_case);
+            } else if !is_null(in doc, i) {
+                return invalid();
+            }
+        },
+        Option::None => {},
+    }
+    request.ok = true;
+    request
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < HEX_LETTERS_FROM {
+        wrapping_add(DIGIT_ZERO, d)
+    } else {
+        wrapping_add(LOWER_A, wrapping_sub(d, HEX_LETTERS_FROM))
+    }
+}
+
+// `text` as a JSON string, with serde_json's escapes: `\"`, `\\`, the
+// short control escapes and `\u00XX` for the other control bytes.
+pub fn put_string(inout out: ChunkSeq[u8], in text: Slice[u8]) {
+    out.push(QUOTE);
+    for i in 0..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b == QUOTE || b == BACKSLASH {
+            out.push(BACKSLASH);
+            out.push(b);
+        } else if b >= FIRST_PLAIN {
+            out.push(b);
+        } else {
+            out.push(BACKSLASH);
+            if b == NEWLINE {
+                out.push(LOWER_N);
+            } else if b == RETURN {
+                out.push(LOWER_R);
+            } else if b == TAB {
+                out.push(LOWER_T);
+            } else if b == BACKSPACE {
+                out.push(LOWER_B);
+            } else if b == FORM_FEED {
+                out.push(LOWER_F);
+            } else {
+                out.push(LOWER_U);
+                out.push(DIGIT_ZERO);
+                out.push(DIGIT_ZERO);
+                out.push(hex_digit(b / HEX_BASE));
+                out.push(hex_digit(b % HEX_BASE));
+            }
+        }
+    }
+    out.push(QUOTE);
+}
+
+// `n` in decimal.
+pub fn put_decimal(inout out: ChunkSeq[u8], n: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut v = n;
+    loop {
+        digits.push(wrapping_add(DIGIT_ZERO, wrapping_u8(v % DECIMAL)));
+        v = v / DECIMAL;
+        if v == 0 {
+            break;
+        }
+    }
+    let count = digits.len();
+    for i in 0..count {
+        out.push(digits.try_get(wrapping_sub(wrapping_sub(count, 1), i)).unwrap_or(DIGIT_ZERO));
+    }
+}
+
+// The response without diagnostics: `{"ok":..,"output":".."}`.
+pub fn response(ok: bool, in output: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    if ok {
+        out.extend(in "{\"ok\":true,\"output\":".as_bytes());
+    } else {
+        out.extend(in "{\"ok\":false,\"output\":".as_bytes());
+    }
+    put_string(inout out, in output);
+    out.extend(in "}".as_bytes());
+    out
+}

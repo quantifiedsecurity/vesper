@@ -396,7 +396,7 @@ struct Case {
 }
 
 /// Whether the driver's `run` entry checks accept `main`
-/// (`run_entry_*` in modules/driver/src/lib.ves).
+/// (`run_entry_*` in packages/vesper-driver-passes/src/lib.ves).
 fn runnable(world: &World) -> bool {
     world.functions.get("main").is_some_and(|f| {
         f.params.is_empty() && f.effects.instances.is_empty() && f.effects.tail.is_none()

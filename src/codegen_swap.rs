@@ -1373,7 +1373,8 @@ pub mod body {
     /// A callee word's flag for a callee that writes its struct or enum
     /// result through a result pointer (#2654): the call passes fresh
     /// storage (or the caller's own result pointer) before the arguments,
-    /// and the call's value is that storage.
+    /// and the call's value is that storage. With [`FAIL_CALL`] (#2873) the
+    /// failure record still follows the arguments.
     pub const SRET_CALL: u64 = 1 << 35;
 
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
@@ -1420,9 +1421,15 @@ pub mod body {
     pub fn pointers(args: &[u64]) -> Option<&[u64]> {
         full(args).map(|(_, _, _, pointers, _, _)| pointers)
     }
+    /// Where an entry view's parameter word carries the number of fields
+    /// on the way to a sequence field of a struct parameter (#2873), whose
+    /// byte offsets follow the view's reads; the parameter index is below.
+    pub const VIEW_STEPS_SHIFT: u32 = 32;
+
     /// A [`FUNCTION`] request's entry views (#2653): for each slice
-    /// parameter read once at entry, its index, its read count and the
-    /// reads; `None` when the arguments do not have that layout.
+    /// parameter (or sequence field of a struct parameter, #2873) read
+    /// once at entry, its index, its read count, the reads and its fields'
+    /// offsets; `None` when the arguments do not have that layout.
     pub fn entry_views(args: &[u64]) -> Option<&[u64]> {
         full(args).map(|(_, _, _, _, views, _)| views)
     }
@@ -1458,8 +1465,10 @@ pub mod body {
         let views = usize::try_from(*args.get(views_at)?).ok()?;
         let mut at = views_at + 1;
         for _ in 0..views {
+            // A sequence field's offsets follow its reads (#2873).
+            let steps = usize::try_from(*args.get(at)? >> VIEW_STEPS_SHIFT).ok()?;
             let reads = usize::try_from(*args.get(at + 1)?).ok()?;
-            at += 2 + reads;
+            at += 2 + reads + steps;
         }
         let view_words = args.get(views_at + 1..at)?;
         // The sequence runtime's argument words, or none (#2653).

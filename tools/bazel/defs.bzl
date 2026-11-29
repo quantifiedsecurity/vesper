@@ -101,6 +101,39 @@ def _sanitize(crate_data):
     data["aliases"] = {_fix_label(k): v for k, v in data.get("aliases", {}).items()}
     return data
 
+def _without_dev_only(aliases, crate_data):
+    # Drops the aliases that only rename a dev-dependency (Cargo
+    # [dev-dependencies]) to its own crate name, which change nothing. Aliases
+    # that rename one (`lean-seed = { package = ... }`) stay: the library's
+    # doc tests inherit the library's aliases and need them to tell a seed
+    # from the library itself.
+    shipped = {}
+    for kind in ["deps", "build_deps"]:
+        for d in crate_data.get(kind, []):
+            shipped[d] = True
+        for deps in crate_data.get(kind + "_by_platform", {}).values():
+            for d in deps:
+                shipped[d] = True
+    dev_only = {}
+    for d in crate_data.get("dev_deps", []):
+        if d not in shipped:
+            dev_only[d] = True
+    for deps in crate_data.get("dev_deps_by_platform", {}).values():
+        for d in deps:
+            if d not in shipped:
+                dev_only[d] = True
+    return {
+        k: v
+        for k, v in aliases.items()
+        if k not in dev_only or v != _target_name(k).replace("-", "_")
+    }
+
+def _target_name(label):
+    # "//crates/vesper-nexus" names the target vesper-nexus.
+    if ":" in label:
+        return label.rpartition(":")[2]
+    return label.rpartition("/")[2]
+
 def _features(crate_data):
     by_platform = crate_data.get("crate_features_by_platform", {})
     shared = crate_data.get("crate_features", [])
@@ -290,6 +323,13 @@ def vesper_crate(
         version = version,
     )
 
+    # The library and binaries drop the dev-dependencies that keep their crate
+    # name from `aliases`. It is keyed by label, so such an alias would make a
+    # dev-dependency a dependency of the library: a port-backed
+    # dev-dependency of the root package (vesper-nexus links the simpulse
+    # port) would then need `//:bin/vesper` to build `//:vesper`, a cycle.
+    shipped = dict(common, aliases = _without_dev_only(aliases, crate_data))
+
     def execution_tags(label):
         # `self_host` marks the corpus differentials (test/self_host_*), which
         # BuildBuddy runs apart from "Test all targets" so no check passes its
@@ -357,7 +397,7 @@ def vesper_crate(
             deps = normal + build_deps,
             rustc_env = pkg_env,
             visibility = ["//visibility:public"],
-            **common
+            **shipped
         )
         rust_targets.append(":" + name)
         if lib["test"]:
@@ -399,7 +439,7 @@ def vesper_crate(
             deps = normal + build_deps + lib_dep,
             rustc_env = pkg_env,
             visibility = ["//visibility:public"],
-            **common
+            **shipped
         )
         rust_targets.append(":" + label)
         if b["test"]:

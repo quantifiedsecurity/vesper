@@ -1,0 +1,145 @@
+// @vesper/check-lower-input: the input of Place IR lowering
+// (@vesper/place-ir-lower's `ir_lower_words`) built in Vesper from the
+// source alone (#1179, Stage 2 slice 4f), in place of the Rust encoding of
+// the Rust checked world (`lower_input` of tests/common/ir_lower_words.rs).
+//
+// The chain: @vesper/check-collect collects the world, @vesper/check-world
+// writes the core typing input, @vesper/check-core-typing types every
+// checked function, and this package writes
+//
+// - the context core typing ends with (names and types in symbol and type
+//   id order, @vesper/place-ir's `put_names` and `put_types`), its world
+//   with the expression types and failing operations core typing found
+//   (rows.ves), then
+// - the lowering section over the collected sources (section.ves).
+//
+// - rows.ves: core typing's text rows as the world's span tables.
+// - section.ves: the function, effect, pattern and expression rows.
+// - intrinsics.ves: the intrinsic class word of a call.
+//
+// tests/self_host_check_lower_input.rs lowers the stream with the Vesper
+// lowering and holds the program and its IR check to Rust's.
+
+use @vesper/check-collect::{collected, region_active};
+use @vesper/check-core-typing::exprs::{check_exprs, ck_new};
+use @vesper/check-data::input::{Reader, put_world, read_ctx};
+use @vesper/check-data::types::{Types, TyKind};
+use @vesper/check-data::util::{copy_seq};
+use @vesper/check-world::{typing_input_words};
+use @vesper/place-ir::{put_names, put_types};
+use self::rows::{read_rows, set_world_rows};
+use self::section::{lowering_section};
+
+// The first word of `lower_input_words`: the stream follows `PRODUCED`;
+// any other value names why the module is declined.
+const DECLINED_WORLD: u64 = 0;
+const PRODUCED: u64 = 1;
+// The world's `Region` effect is the built-in one: its signatures are
+// normalized (`$fncap` rows), which the section does not write yet.
+const DECLINED_REGION: u64 = 2;
+// A function body core typing does not check (generated code sharing a
+// span, or an empty span).
+const DECLINED_UNCHECKED: u64 = 3;
+// Core typing skipped a function or reported a diagnostic: not a clean
+// world.
+const DECLINED_TYPING: u64 = 4;
+// A closure or handler: its payload, captured moves and inferred effects
+// are not produced.
+const DECLINED_FOREIGN: u64 = 5;
+// A recorded type no type id spells, or a span past 32 bits.
+const DECLINED_ROWS: u64 = 6;
+// check-collect reported a diagnostic (a world Rust rejects, such as a
+// duplicate function, E0100).
+const DECLINED_COLLECT: u64 = 7;
+// An integer literal type past 64 bits in magnitude: `put_types` writes
+// one word (Rust's `ir_words::encodable` refuses it too).
+const DECLINED_WIDE_LITERAL: u64 = 8;
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+
+fn status(code: u64) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    out.push(code);
+    out
+}
+
+fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Little-endian bytes of `words` from index `from`.
+fn le_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    for i in from..words.len() {
+        let v = word_at(in words, i);
+        for b in 0..WORD_BYTES {
+            out.push(wrapping_u8(
+                wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+            ));
+        }
+    }
+    out
+}
+
+// Whether a type of `types` is an integer literal whose magnitude has a
+// high word (`Types::wide_literal` keeps it in `r` and `r2`).
+fn has_wide_literal(in types: Types) -> bool {
+    for id in 0..types.nodes.len() {
+        let node = types.node(wrapping_u32(id));
+        if node.kind == TyKind::Lit && (node.r != 0 || node.r2 != 0) {
+            return true;
+        }
+    }
+    false
+}
+
+// The lowering input of `source` after `PRODUCED`, or a decline code.
+pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
+    let typing = typing_input_words(in source);
+    if word_at(in typing, 0) != PRODUCED {
+        return status(DECLINED_WORLD);
+    }
+    let w = collected(in source);
+    if w.c.diags.len() != 0 {
+        return status(DECLINED_COLLECT);
+    }
+    if region_active(in w.c, in w.s) {
+        return status(DECLINED_REGION);
+    }
+    let buf = le_bytes(in typing, 1);
+    let bytes = buf.as_slice();
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let mut ck = ck_new(sink ctx);
+    check_exprs(inout reader, in bytes, inout ck);
+    let text = copy_seq(in ck.out);
+    let rows = read_rows(in ck.ctx, in text);
+    if rows.skipped != 0 || rows.diagnostics != 0 {
+        return status(DECLINED_TYPING);
+    }
+    if rows.unknown != 0 || rows.wide != 0 {
+        return status(DECLINED_ROWS);
+    }
+    set_world_rows(inout ck.ctx, in rows);
+    let section = lowering_section(inout ck.ctx, in w);
+    if section.foreign {
+        return status(DECLINED_FOREIGN);
+    }
+    if section.bodies != rows.checked {
+        return status(DECLINED_UNCHECKED);
+    }
+    if has_wide_literal(in ck.ctx.types) {
+        return status(DECLINED_WIDE_LITERAL);
+    }
+    let mut out = status(PRODUCED);
+    put_names(inout out, in ck.ctx.names);
+    put_types(inout out, in ck.ctx.types);
+    put_world(in ck.ctx.world, inout out);
+    out.extend(in section.words.as_slice());
+    out
+}
