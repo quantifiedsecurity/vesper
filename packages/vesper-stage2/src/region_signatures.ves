@@ -1,0 +1,358 @@
+// The Region part of src/check.rs declaration and signature validation.
+use @vesper/check-data::diag::{Diags, diags_new};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind, TyMode, Types, vars_new};
+use @vesper/check-data::util::{add, push_decimal, u8_at, w};
+use @vesper/check-data::world::{Known};
+use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, region_display, validate_type};
+use self::collect::{CollectedProgram, FnInfo};
+
+const COLON: u8 = 58;
+
+// Whether validation can report a Region type error anywhere in this type.
+pub fn has_region(in types: Types, known: Known, ty: u32) -> bool {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named
+        && (is_handle_name(known, node.name) || (node.name == known.tiled_seq && node.n == 2))
+    {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            if has_region(in types, known, types.arg(ty, i)) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && has_region(in types, known, node.r)
+}
+
+fn valid_region_type(
+    in types: Types,
+    in names: Names,
+    known: Known,
+    ty: u32,
+    start: u64,
+    stop: u64,
+    inout diags: Diags
+) {
+    let node = types.node(ty);
+    if validate_type(in types, in names, known, ty, start, stop, inout diags) {
+        // The region rules already validate the capability argument itself.
+        if node.name == known.tiled_seq {
+            valid_region_type(
+                in types,
+                in names,
+                known,
+                types.arg(ty, 0),
+                start,
+                stop,
+                inout diags
+            );
+        } else {
+            for i in 1..w(node.n) {
+                valid_region_type(
+                    in types,
+                    in names,
+                    known,
+                    types.arg(ty, i),
+                    start,
+                    stop,
+                    inout diags
+                );
+            }
+        }
+    } else if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            valid_region_type(
+                in types,
+                in names,
+                known,
+                types.arg(ty, i),
+                start,
+                stop,
+                inout diags
+            );
+        }
+        if node.kind == TyKind::Fn {
+            valid_region_type(in types, in names, known, node.r, start, stop, inout diags);
+        }
+    }
+}
+
+pub fn function_region_name(inout names: Names, function: u32, index: u64) -> u32 {
+    let mut key = ChunkSeq::new[u8]();
+    key.extend(in "$fncap:".as_bytes());
+    names.write(function, inout key);
+    key.push(COLON);
+    push_decimal(inout key, index);
+    names.intern(in key.as_slice())
+}
+
+fn check_type(
+    inout program: CollectedProgram,
+    f: FnInfo,
+    ty: u32,
+    start: u32,
+    stop: u32,
+    inout diags: Diags
+) {
+    let known = program.world.k;
+    if !has_region(in program.types, known, ty) {
+        return;
+    }
+    let mut labels = vars_new();
+    let effects = program.types.row(f.effects);
+    for i in 0..w(effects.n) {
+        let effect = program.types.effect_at(add(w(effects.a), i));
+        if effect.label != 0 && effect.name == known.region {
+            let source = wrapping_sub(effect.label, 1);
+            let cap = function_region_name(inout program.names, f.name, i);
+            labels.set(source, cap);
+        }
+    }
+    let normalized = normalize(inout program.types, known, ty, in labels);
+    valid_region_type(
+        in program.types,
+        in program.names,
+        known,
+        normalized,
+        w(start),
+        w(stop),
+        inout diags
+    );
+}
+
+fn check_adt_fields(in program: CollectedProgram, inout diags: Diags) {
+    for i in 0..program.adt_sites.len() {
+        let site = match program.adt_sites.try_get(i) {
+            Option::Some(site) => site,
+            Option::None => continue,
+        };
+        let adt = program.world.adt(site.adt);
+        for j in 0..w(adt.vn) {
+            let variant = program.world.variant(add(w(adt.va), j));
+            for k in 0..w(variant.fc) {
+                let field = program.world.field(add(w(variant.fa), k));
+                valid_region_type(
+                    in program.types,
+                    in program.names,
+                    program.world.k,
+                    field.ty,
+                    w(site.start),
+                    w(site.end),
+                    inout diags
+                );
+            }
+        }
+    }
+}
+
+fn write_range(inout out: ChunkSeq[u8], in diags: Diags, start: u64, stop: u64) {
+    for i in start..stop {
+        out.push(u8_at(in diags.text, i));
+    }
+}
+
+pub fn check_region_signatures(inout program: CollectedProgram, inout out: ChunkSeq[u8]) {
+    if !program.region_active {
+        return;
+    }
+    let mut diags = diags_new();
+    for i in 0..program.region_declarations.len() {
+        match program.region_declarations.try_get(i) {
+            Option::Some(decl) => {
+                let code = diags.open(in "E0797");
+                let message = diags.text.len();
+                diags.text.extend(in "'Region' is the built-in Strata region effect".as_bytes());
+                diags.close(
+                    code,
+                    message,
+                    in "open a lexical region with `region r { ... }`",
+                    w(decl.start),
+                    w(decl.end)
+                );
+            },
+            Option::None => {},
+        }
+    }
+    check_adt_fields(in program, inout diags);
+    for i in 0..program.fns.len() {
+        let f = match program.fns.try_get(i) {
+            Option::Some(row) => row,
+            Option::None => continue,
+        };
+        check_type(inout program, f, f.result, f.start, f.end, inout diags);
+        for i in 0..w(f.pn) {
+            let p = match program.params.try_get(add(w(f.pa), i)) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            check_type(inout program, f, p.ty, p.start, p.end, inout diags);
+        }
+    }
+    for i in 0..diags.len() {
+        let row = diags.row(i);
+        write_range(inout out, in diags, row.code_a, row.msg_a);
+        out.extend(in ": ".as_bytes());
+        write_range(inout out, in diags, row.msg_a, row.msg_b);
+        out.extend(in " (bytes ".as_bytes());
+        push_decimal(inout out, row.start);
+        out.extend(in "..".as_bytes());
+        push_decimal(inout out, row.stop);
+        out.extend(in ")\n".as_bytes());
+        write_range(inout out, in diags, row.help_a, row.end);
+        out.push(10);
+    }
+}
+
+pub copy enum RegionProblem {
+    RegionBoxOwnerMismatch,
+    RegionWatermarkOwnerMismatch,
+    RegionEscapesBlock,
+    RegionPayloadNeedsCopy,
+    RegionTakeNeedsUnique,
+    RegionUnknownOperation,
+    RegionWrongOperationArity(u64, u64),
+    RegionDirectOperation,
+    RegionManualHandler,
+    RegionUnboundReceiver,
+    RegionUnhandledCall,
+    RegionCallArgumentMismatch(u32),
+}
+
+pub copy struct RegionFault {
+    problem: RegionProblem,
+    // Operation name for access, or the source capability name for escape.
+    name: u32,
+    ty: u32,
+    mode: u8,
+    start: u64,
+    stop: u64,
+}
+
+pub fn write_region_fault(
+    in types: Types,
+    in names: Names,
+    known: Known,
+    fault: RegionFault,
+    inout out: ChunkSeq[u8]
+) {
+    match fault.problem {
+        RegionProblem::RegionBoxOwnerMismatch => {
+            out.extend(in "E0792: this box belongs to ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            out.extend(in ", not to the region whose capability performs '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::RegionWatermarkOwnerMismatch => {
+            out.extend(in "E0792: this watermark belongs to ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            out.extend(in ", not to the region performing '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::RegionPayloadNeedsCopy => {
+            out.extend(in "E0793: '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "' needs a copy payload, but ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            if fault.mode == TyMode::Linear {
+                out.extend(in " is Linear".as_bytes());
+            } else {
+                out.extend(in " is Affine".as_bytes());
+            }
+        },
+        RegionProblem::RegionTakeNeedsUnique => {
+            out.extend(in "E0794: 'take' moves out of a unique box, but ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            out.extend(in " is copy and its box may be aliased".as_bytes());
+        },
+        RegionProblem::RegionUnknownOperation => {
+            out.extend(in "E0790: unknown region operation '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::RegionWrongOperationArity(want, got) => {
+            out.extend(in "E0790: region operation '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "' expects ".as_bytes());
+            push_decimal(inout out, want);
+            if want == 1 {
+                out.extend(in " argument, found ".as_bytes());
+            } else {
+                out.extend(in " arguments, found ".as_bytes());
+            }
+            push_decimal(inout out, got);
+        },
+        RegionProblem::RegionDirectOperation =>
+            out.extend(
+                in "E0790: region operations are called through their capability, as in `r.box(value)`"
+                    .as_bytes()
+            ),
+        RegionProblem::RegionManualHandler =>
+            out.extend(in "E0797: the built-in Region effect cannot be handled by hand".as_bytes()),
+        RegionProblem::RegionUnboundReceiver => {
+            out.extend(in "E0201: unknown binding '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::RegionUnhandledCall => {
+            out.extend(in "E0401: unhandled effect 'Region' at '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'; add it to the effect row or install a lexical handler".as_bytes());
+        },
+        RegionProblem::RegionCallArgumentMismatch(expected) => {
+            out.extend(in "E0792: expected ".as_bytes());
+            region_display(in types, in names, known, expected, inout out);
+            out.extend(in ", found ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            out.extend(
+                in ": a region reference belongs to the region that allocated it".as_bytes()
+            );
+        },
+        RegionProblem::RegionEscapesBlock => {
+            out.extend(in "E0791: a reference into region '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "' escapes its block as ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+        },
+    }
+    out.extend(in " (bytes ".as_bytes());
+    push_decimal(inout out, fault.start);
+    out.extend(in "..".as_bytes());
+    push_decimal(inout out, fault.stop);
+    out.extend(in ")\n".as_bytes());
+    match fault.problem {
+        RegionProblem::RegionBoxOwnerMismatch =>
+            out.extend(
+                in "access a box through the capability of the region that allocated it\n"
+                    .as_bytes()
+            ),
+        RegionProblem::RegionWatermarkOwnerMismatch => {},
+        RegionProblem::RegionPayloadNeedsCopy =>
+            out.extend(in "move an affine or linear payload out with take\n".as_bytes()),
+        RegionProblem::RegionTakeNeedsUnique =>
+            out.extend(in "read a copy payload with get\n".as_bytes()),
+        RegionProblem::RegionUnknownOperation => write_operations_help(inout out),
+        RegionProblem::RegionWrongOperationArity(_, _) => write_operations_help(inout out),
+        RegionProblem::RegionDirectOperation => {},
+        RegionProblem::RegionManualHandler =>
+            out.extend(in "open a lexical region with `region r { ... }`\n".as_bytes()),
+        RegionProblem::RegionUnboundReceiver => {},
+        RegionProblem::RegionUnhandledCall => {},
+        RegionProblem::RegionCallArgumentMismatch(_) => {},
+        RegionProblem::RegionEscapesBlock =>
+            out.extend(
+                in "[T-RegionScope] requires r not to occur in the block's result type; copy the payload out with get or take\n"
+                    .as_bytes()
+            ),
+    }
+}
+
+fn write_operations_help(inout out: ChunkSeq[u8]) {
+    out.extend(
+        in "region operations: box, get, set, take, checkpoint, rewind, commit, used\n".as_bytes()
+    );
+}
