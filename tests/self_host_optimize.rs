@@ -12,6 +12,8 @@
 //! counters. The Vesper candidate builder must rebuild each genuine
 //! candidate exactly.
 
+#[path = "common/ast_words.rs"]
+mod ast_words;
 #[path = "common/check_harness.rs"]
 mod check_harness;
 #[path = "common/optimize_words.rs"]
@@ -358,6 +360,45 @@ fn rust_line(c: &Check) -> String {
 fn package() -> &'static Package {
     static PACKAGE: OnceLock<Package> = OnceLock::new();
     PACKAGE.get_or_init(|| Package::load("packages/vesper-optimize"))
+}
+
+#[test]
+fn module_optimization_matches_rust() {
+    let optimizer = package().entry("optimize_module_words", true);
+    let ast_package = Package::load("packages/vesper-ast");
+    let dump = ast_package.entry("ast_words_dump", true);
+    for source in [
+        "fn main() -> i64 { 42 }",
+        "fn main() -> i64 { let x = wrapping_add(40, 2); x }",
+        "fn f(x: i64) -> i64 { if x == 0 { wrapping_mul(6, 7) } else { wrapping_add(x, 0) } }",
+        "fn f(x: i64) -> (i64, i64) { (wrapping_add(x, 0), wrapping_mul(6, 7)) }",
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut module = parsed.module;
+        let checked = vesper::check::check(&module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let input = ast_words::optimize_module_input(
+            &module,
+            &checked.expression_types,
+            type_code,
+            WitnessLimits::default(),
+        );
+        let result = optimizer.words(&input);
+        let changed = optimize::optimize(&mut module, &checked.expression_types);
+        assert_eq!(result.first(), Some(&u64::from(changed)), "{source}");
+        if changed {
+            let [_, _, _, ast @ ..] = result.as_slice() else {
+                panic!("missing module optimizer header: {result:?}");
+            };
+            let ours: Vec<_> = ast.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let expected: Vec<_> = ast_words::module_words(&module)
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            assert_eq!(dump.words(&ours), dump.words(&expected), "{source}");
+        }
+    }
 }
 
 /// The `optimize_verify` entry, optimized, compiled once per test binary.

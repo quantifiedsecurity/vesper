@@ -1,0 +1,288 @@
+// The module walk from src/optimize.rs. The checked expression types and
+// source capacities stay attached to their original spans and nodes.
+use @vesper/ast::{
+    Ast, ArgNode, ClauseNode, FnNode, ImplNode, ItemNode, StmtNode, ExprNode, expr_at, list_at,
+    list_len, none, type_at
+};
+use @vesper-std/arena::{idx_from_raw};
+use self::budget::{Budget};
+use self::input::{Cert, Tree, TypeRow, cap_at};
+use self::search::{O_BARRIER, O_CANDIDATE, builder_new, proposal_new, propose};
+use self::witness::{Ops, Scratch, ops_new, scratch_new, verify};
+
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_IMPL: u8 = 4;
+const STMT_LET: u8 = 1;
+const TYPE_INFER: u8 = 5;
+
+const E_TUPLE: u8 = 3;
+const E_STRUCT: u8 = 4;
+const E_BLOCK: u8 = 5;
+const E_CALL: u8 = 6;
+const E_FIELD: u8 = 7;
+const E_INDEX: u8 = 8;
+const E_TRY: u8 = 9;
+const E_UNARY: u8 = 10;
+const E_BINARY: u8 = 11;
+const E_ASSIGN: u8 = 12;
+const E_IF: u8 = 13;
+const E_MATCH: u8 = 14;
+const E_CLOSURE: u8 = 15;
+const E_HANDLE: u8 = 16;
+const E_LOOP: u8 = 17;
+const E_FOR: u8 = 18;
+const E_RANGE: u8 = 19;
+const E_BREAK: u8 = 20;
+const E_RETURN: u8 = 21;
+
+// An expression's checked type, after numeric defaulting, as an AST type
+// index. The input is sorted by (start, end), like Rust's TypeMap.
+pub copy struct InferredType {
+    start: u32,
+    end: u32,
+    ty: u32
+}
+
+struct Pass {
+    tree: Tree,
+    ops: Ops,
+    types: ChunkSeq[TypeRow],
+    inferred: ChunkSeq[InferredType],
+    limits: Budget,
+    scratch: Scratch,
+    proposed: u64,
+    checked: u64,
+    changed: bool
+}
+
+fn inferred_at(in types: ChunkSeq[InferredType], start: u32, end: u32) -> u32 {
+    let mut lo: u64 = 0;
+    let mut hi = types.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let t = match types.try_get(mid) {
+            Option::Some(t) => t,
+            Option::None => return none(),
+        };
+        if t.start == start && t.end == end {
+            return t.ty;
+        }
+        if t.start < start || (t.start == start && t.end < end) {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    none()
+}
+
+fn visit_statement(inout p: Pass, id: u32) {
+    let index = idx_from_raw[StmtNode](id);
+    if let Option::Some(stmt) = p.tree.ast.stmts.get(index) {
+        let mut stmt = stmt;
+        if stmt.kind == STMT_LET && type_at(in p.tree.ast, stmt.ty).kind == TYPE_INFER {
+            let value = expr_at(in p.tree.ast, stmt.value);
+            let inferred = inferred_at(in p.inferred, value.start, value.end);
+            if inferred != none() && type_at(in p.tree.ast, inferred).kind != TYPE_INFER {
+                stmt.ty = inferred;
+                let installed = p.tree.ast.stmts.set(index, stmt);
+                p.changed = p.changed || installed;
+            }
+        }
+        visit(inout p, stmt.value);
+    }
+}
+
+fn visit_list(inout p: Pass, list: u32, paired: bool) {
+    let len = list_len(in p.tree.ast, list);
+    let count = if paired { len / 2 } else { len };
+    for i in 0..count {
+        let at = if paired {
+            wrapping_add(wrapping_mul(i, 2), 1)
+        } else {
+            i
+        };
+        let expr = list_at(in p.tree.ast, list, at);
+        visit(inout p, expr);
+    }
+}
+
+fn children(inout p: Pass, node: ExprNode) {
+    let a = node.a;
+    let b = node.b;
+    let c = node.c;
+    match node.kind {
+        E_TUPLE => visit_list(inout p, a, false),
+        E_STRUCT => visit_list(inout p, b, true),
+        E_BLOCK => {
+            for i in 0..list_len(in p.tree.ast, a) {
+                let stmt = list_at(in p.tree.ast, a, i);
+                visit_statement(inout p, stmt);
+            }
+            visit(inout p, b);
+        },
+        E_CALL => {
+            visit(inout p, a);
+            for i in 0..list_len(in p.tree.ast, c) {
+                let arg = list_at(in p.tree.ast, c, i);
+                if let Option::Some(arg) = p.tree.ast.args.get(idx_from_raw[ArgNode](arg)) {
+                    visit(inout p, arg.expr);
+                }
+            }
+        },
+        E_FIELD | E_TRY | E_LOOP | E_BREAK | E_RETURN => visit(inout p, a),
+        E_UNARY => visit(inout p, b),
+        E_INDEX | E_RANGE => {
+            visit(inout p, a);
+            visit(inout p, b);
+        },
+        E_BINARY | E_ASSIGN | E_FOR => {
+            visit(inout p, b);
+            visit(inout p, c);
+        },
+        E_IF => {
+            visit(inout p, a);
+            visit(inout p, b);
+            visit(inout p, c);
+        },
+        E_MATCH => {
+            visit(inout p, a);
+            visit_list(inout p, b, true);
+        },
+        E_CLOSURE => visit(inout p, node.e),
+        E_HANDLE => {
+            if b != none() {
+                visit(inout p, c);
+            }
+            visit(inout p, node.d);
+            for i in 0..list_len(in p.tree.ast, node.e) {
+                let clause = list_at(in p.tree.ast, node.e, i);
+                if let Option::Some(clause) = p.tree
+                    .ast
+                    .clauses
+                    .get(idx_from_raw[ClauseNode](clause))
+                {
+                    visit(inout p, clause.body);
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+fn visit(inout p: Pass, id: u32) {
+    if id == none() {
+        return;
+    }
+    let mut budget = p.limits;
+    let mut builder = builder_new(0, in budget);
+    let mut proposal = proposal_new();
+    p.proposed = wrapping_add(p.proposed, 1);
+    let status = propose(
+        inout p.tree,
+        in p.ops,
+        in p.types,
+        id,
+        inout budget,
+        inout builder,
+        inout proposal
+    );
+    if status != 0 {
+        // A refused admitted island does not retry its children.
+        return;
+    }
+    if proposal.outcome == O_BARRIER {
+        let node = expr_at(in p.tree.ast, id);
+        children(inout p, node);
+        return;
+    }
+    if proposal.outcome == O_CANDIDATE {
+        p.checked = wrapping_add(p.checked, 1);
+        let proof = Cert {
+            schema_version: 1,
+            arithmetic_version: 1,
+            terms_cap: builder.terms_cap,
+            proofs_cap: builder.proofs_cap,
+            input: proposal.input,
+            output: proposal.output,
+            conclusion: proposal.conclusion,
+            terms: builder.terms,
+            proofs: builder.proofs
+        };
+        let candidate = proposal.candidate;
+        if verify(
+            inout p.tree,
+            in p.ops,
+            in p.types,
+            id,
+            candidate,
+            in proof,
+            inout budget,
+            inout p.scratch
+        )
+            == 0
+        {
+            let replacement = expr_at(in p.tree.ast, candidate);
+            let primary_cap = cap_at(in p.tree.primary_cap, candidate);
+            let args_cap = cap_at(in p.tree.args_cap, candidate);
+            let installed = p.tree.ast.exprs.set(idx_from_raw[ExprNode](id), replacement);
+            let primary_set = p.tree.primary_cap.try_set(widen_u64(id), primary_cap);
+            let args_set = p.tree.args_cap.try_set(widen_u64(id), args_cap);
+            p.changed = p.changed || installed;
+        }
+    }
+}
+
+fn visit_body(inout p: Pass, id: u32) {
+    if let Option::Some(f) = p.tree.ast.fns.get(idx_from_raw[FnNode](id)) {
+        visit(inout p, f.body);
+    }
+}
+
+// Optimize the function and implementation bodies of a checked module.
+pub fn optimize_module(
+    sink ast: Ast,
+    sink types: ChunkSeq[TypeRow],
+    sink inferred: ChunkSeq[InferredType],
+    sink primary_cap: ChunkSeq[u64],
+    sink args_cap: ChunkSeq[u64],
+    limits: Budget
+) -> (Ast, bool, u64, u64) {
+    let mut tree = Tree {
+        ast: ast,
+        primary_cap: primary_cap,
+        args_cap: args_cap,
+        symbols: ChunkSeq::new[u32]()
+    };
+    let ops = ops_new(inout tree);
+    let mut p = Pass {
+        tree: tree,
+        ops: ops,
+        types: types,
+        inferred: inferred,
+        limits: limits,
+        scratch: scratch_new(),
+        proposed: 0,
+        checked: 0,
+        changed: false
+    };
+    for i in 0..p.tree.ast.m_items.len() {
+        let id = p.tree.ast.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = p.tree.ast.items.get(idx_from_raw[ItemNode](id)) {
+            if item.kind == ITEM_FUNCTION {
+                visit_body(inout p, item.node);
+            } else if item.kind == ITEM_IMPL {
+                if let Option::Some(imp) = p.tree.ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+                    for k in 0..list_len(in p.tree.ast, imp.methods) {
+                        let method = list_at(in p.tree.ast, imp.methods, k);
+                        visit_body(inout p, method);
+                    }
+                }
+            }
+        }
+    }
+    let changed = p.changed;
+    let proposed = p.proposed;
+    let checked = p.checked;
+    (p.tree.ast, changed, proposed, checked)
+}

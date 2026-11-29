@@ -21,6 +21,8 @@ use self::input::{
     read_names_text, read_types, tree_new
 };
 use self::search::{Builder, Proposal, builder_new, proposal_new, propose};
+use self::ast_pass::{InferredType, optimize_module};
+use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words};
 use self::input::{ProofRow, TermRow};
 use self::witness::{
     Bound, Ops, bind_source, bound_new, build_candidate, ops_new, rust_sizes, scratch_new, verify
@@ -168,6 +170,53 @@ fn read_budget(inout reader: Reader, in bytes: Slice[u8]) -> Budget {
         metadata: reader.word(in bytes),
         names: reader.word(in bytes)
     }
+}
+
+// One module: witness limits, checked expression types, inferred type
+// indices by span, source expression capacities, and the AST. The answer
+// is whether it changed, proposal and check counts, then the replacement
+// AST when it changed.
+pub fn optimize_module_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut reader = Reader { pos: 0 };
+    let limits = read_budget(inout reader, in bytes);
+    let mut types: ChunkSeq[TypeRow] = ChunkSeq::new[TypeRow]();
+    read_types(inout reader, in bytes, inout types);
+    let inferred_count = reader.word(in bytes);
+    let mut inferred = ChunkSeq::with_capacity[InferredType](inferred_count);
+    for i in 0..inferred_count {
+        let start = reader.word32(in bytes);
+        let end = reader.word32(in bytes);
+        inferred.push(InferredType { start: start, end: end, ty: reader.word32(in bytes) });
+    }
+    let expression_count = reader.word(in bytes);
+    let mut primary = ChunkSeq::with_capacity[u64](expression_count);
+    let mut args = ChunkSeq::with_capacity[u64](expression_count);
+    for i in 0..expression_count {
+        primary.push(reader.word(in bytes));
+        args.push(reader.word(in bytes));
+    }
+    let mut ast_reader = WordReader { pos: reader.pos };
+    let ast = read_ast_words(inout ast_reader, in bytes);
+    let (ast, changed, proposed, checked) = optimize_module(
+        ast,
+        types,
+        inferred,
+        primary,
+        args,
+        limits
+    );
+    let mut out = ChunkSeq::new[u64]();
+    out.push(if changed { 1 } else { 0 });
+    out.push(proposed);
+    out.push(checked);
+    if changed {
+        put_ast_words(inout out, in ast);
+    }
+    out
+}
+
+pub fn optimize_module_words(in input: Str) -> ChunkSeq[u64] {
+    optimize_module_bytes(in input.as_bytes())
 }
 
 // Task "verify": a count of cases, each self-contained: the limits and
