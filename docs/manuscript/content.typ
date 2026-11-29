@@ -266,7 +266,7 @@ pub fn append_batch(
 <ch-2>
 #chapter-deck[Identifier Classes, Generics, Refinement Sigils, and Grammar Sketch]
 
-Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. The grammar below is an incomplete design sketch, not a complete description of the implemented parser (`crates/vesper-syntax`). In particular, `f[k](x)` can denote either a generic call or an indexed function call under the productions below; no LL(2) guarantee follows from them.
+Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. Section 2.2 is an incomplete grammar sketch. The implementation has separate Rust, self-hosted, bootstrap, and FFI parsers. Its decision for `f[k](x)` can depend on context because `k` may denote an effect row or an index expression. #link(<ch-2-surface-revision>)[Section 2.3] proposes a revised surface with explicit markers at this boundary.
 
 === 2.1 Deterministic Lookahead Design Invariants
 <ch-2-1>
@@ -457,7 +457,7 @@ ClosureExpr    ::= ( '||' | '|' ClosureParams '|' ) ( '@' ModeSpec )?
 ClosureParams  ::= ( 'cap' LowerIdent | Param ) ( ',' ClosureParams )? ;
 GhostExpr      ::= 'ghost' PrimaryExpr ;
 
-AssignExpr     ::= PipeExpr ( ( '=' | '+=' | '-=' | '|=' | '&=' ) Expr )? ;
+AssignExpr     ::= PipeExpr ( ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' ) Expr )? ;
 PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= UnaryExpr ( ( BinOp | DottedBinOp ) UnaryExpr )* ;
 BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
@@ -497,7 +497,14 @@ FieldPatList   ::= ( LowerIdent ( ':' Pat )? ) ( ',' FieldPatList )? ;
 
 UpperIdent     ::= /[A-Z][A-Za-z0-9_]*/ ;
 LowerIdent     ::= /[a-z_][A-Za-z0-9_]*/ ;
+DecDigits      ::= /[0-9][0-9_]*/ ;
+IntLit         ::= DecDigits | /0[xX][0-9a-fA-F_]+/
+                 | /0[bB][01][01_]*/ | /0[oO][0-7][0-7_]*/ ;
+FloatLit       ::= DecDigits ( '.' DecDigits Exponent? | Exponent ) ;
+Exponent       ::= ( 'e' | 'E' ) ( '+' | '-' )? DecDigits ;
 ```
+
+Within a numeric token, `_` is a separator and contributes no digit. Each decimal float component starts with a digit. For example, `1_000.5_00e-0_3` has the same value as `1000.500e-03`. Binary and octal integer literals require a digit immediately after the radix prefix. For example, `0b10_10` and `0o12` both denote ten. Array lengths can use these same integer spellings.
 
 A top-level `test { ... }` block contributes its declarations and imports to
 the enclosing module when tests are enabled. These declarations can use that
@@ -532,6 +539,49 @@ With these rules every slot is chosen from at most two tokens after the head wor
 *Value enums.* `enum Name: T { A = e, B, C = e2, .. }`, where `T` is an integer type (or `bool`, or another scalar a constant may have), groups related constants under one name. Each member `Name::A` is the module constant of type `T` whose value is its initializer; a member without one is the previous member plus one, and the first is `0`. An initializer obeys the rules of constant initializers and may name the enum's earlier members (`All = Name::Read | Name::Write`); one built from integer literals and earlier members by negation and the binary operators `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<` and `>>` is computed by the parser into a literal, so every member written that way is free at run time and is a pattern. A value enum is not a type: `Name::A` has type `T`, so it combines with any `T` in arithmetic, bit operations and comparisons, and a `match` on a `T` scrutinee with member patterns is not exhaustive without `_`, because any `T` may arrive (from the wire, say). The enum's name is not bound as a type, so a signature spells `T` (`fn class(code: u8) -> u8`). An *untyped* value enum `enum Name: _ { .. }` writes `_` for `T`: every member must be computed to an integer literal, and each use `Name::A` is that literal, so it takes its type from where it is used, as a literal does (`Helper::Trace` is an `i32` argument in one module and a `u64` comparison in another); a member that is not a literal is rejected (`E1541`). A value enum takes no type parameters or mode. `pub enum` exports every member; `use self::insn::Class;` (or `use self::insn::Class as C;`) imports them as `Class::M` (`C::M`), `pub use` re-exports them, and a path `self::insn::Class::Alu` names one member without an import. Natively a member is the constant itself: the optimized native path folds the call of a literal constant into its literal (`ir_inline::fold_literal_constants`), so a value enum costs nothing over a literal. Payload-carrying enums are unchanged; a typed closed enum with a fixed representation (a distinct type with checked conversions from `T`) is future work.
 
 *Float kinds.* `f32` and `f64` are IEEE 754 binary32 and binary64 under the contract `vesper.float.ieee754/1`; there are no implicit conversions between them or with integers, and no fast-math rewriting. `+`, `-`, `*`, `/`, `sqrt` and `fma` are correctly rounded (round to nearest, ties to even), `%` is the truncated remainder of C `fmod` (exact), and every float operation is total: overflow, division by zero and invalid operations produce infinities and NaNs, never failures. A float literal is `f32` where its context expects `f32` and `f64` otherwise; an `f32` literal denotes the `f32` nearest to the literal's `f64` value. The generic intrinsics `sqrt`, `abs`, `floor`, `ceil`, `round` (ties away from zero), `trunc`, `min`, `max` (IEEE 754-2019 `minimum`/`maximum`: NaN propagates, `-0 < +0`) and `fma` take operands of one float kind. Conversions are explicit: `widen_f32`/`widen_f64` are accepted only when exact (`f32` to `f64`, integers of at most 16 bits to `f32`, at most 32 bits to `f64`); `nearest_f32`/`nearest_f64` round any integer or float to nearest, ties to even; `narrow_k(x)` of a float truncates toward zero and raises `Fail[ArithOverflow]` on a NaN or an out-of-range value; `saturating_k(x)` truncates, clamps to `k`'s range and maps NaN to zero; `to_bits_f32`/`to_bits_f64` and `from_bits_f32`/`from_bits_f64` reinterpret exactly. The bit pattern of a NaN result is unspecified, except in a program with an `eff [DetFloat]` function, where the result of every arithmetic operation, `sqrt`, `fma`, `min`, `max`, rounding and width conversion is the canonical quiet NaN (`0x7fc00000`, `0x7ff8000000000000`); negation, `abs`, `%` and bit reinterpretation preserve payloads. The transcendental functions `exp_f64`, `ln_f64`, `sin_f64`, `cos_f64` and their `f32` counterparts are ordinary Vesper source functions (ports of fdlibm, the `f32` versions evaluate in `f64` and round once) added to a module that uses them, so every backend computes the same bits on every target without calling libm. They are within 1 ulp of the exact result; `sin` and `cos` use a three-part Cody-Waite reduction that is accurate for `|x| < 2^20 * pi/2` and do not yet implement Payne-Hanek reduction for larger arguments. They carry `DetFloat` and `Realtime` implicitly so that such code may call them. Lean extraction models `f32` as `Float32` and `f64` as `Float` for the basic operations and comparisons, and refuses the intrinsics with a typed diagnostic.
+
+=== 2.3 Proposed Surface Revision
+<ch-2-surface-revision>
+
+The following additions and migrations are design proposals. They describe how the revised syntax would elaborate into existing operations and where it needs new checking or lowering rules. Sections 2.1 and 2.2 describe the earlier surface.
+
+==== Literals and operators
+
+Reserve `b"..."`, `b'c'`, `r"..."` and `r#"..."#` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A character literal `'c'` denotes one Unicode scalar of type `u32`. A byte literal `b'c'` denotes one `u8`, and a byte string denotes a read-only `Slice[u8]` over static storage. Byte literals accept ASCII source characters and byte escapes, so no UTF-8 encoding step changes their length. Invalid scalars, multiple characters in a character literal and out-of-range byte escapes receive lexical diagnostics.
+
+Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape. Raw strings copy their contents verbatim and close at a quote followed by the number of hashes in the opener. An indentation-stripping cooked triple-quoted string uses the closing delimiter's indentation as the exact prefix stripped from nonblank content lines. Opening and closing delimiter lines contribute no text, and a nonblank line missing the prefix is an error.
+
+A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type. The longest token wins for `|=`, `&=`, `^=`, `<<=` and `>>=`. They have assignment precedence, require a mutable integer place and perform one read and one write of the selected place. Evaluate the place and each operand once. A checked shift failure occurs before any store. Use `!` for Boolean negation and `~` for integer complement.
+
+Retain checked arithmetic as the default. Give `+%`, `-%`, `*%`, `<<%` and `>>%` the precedence of their checked counterparts and the semantics of their wrapping intrinsics. `+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
+
+==== Parameter modes, projections and effects
+
+Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters, including intrinsics. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. An `in` parameter expecting `Slice[T]` or `Str` may borrow a `ChunkSeq[T]` or `String` directly. The inserted view lives for the call and obeys the same overlap and escape rules as an explicit view.
+
+Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. A named `region r(cap = 256_000_000)` argument makes the byte capacity explicit. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
+
+`effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. An omitted `return` arm forwards the body's normal result, so it is available when that result and the handler result have the same type. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
+
+==== Control flow, patterns and updates
+
+`while condition { ... }` checks the condition on entry and on every iteration, including after `continue`. `if let`, `while let` and `let pat = value else { ... };` evaluate the scrutinee once per test and expose bindings only on a successful match. A `let-else` failure block must leave the continuation. Every path is subject to the existing rules for dropping affine values and discharging linear obligations.
+
+On `Result[T, E]`, postfix `?` unwraps `Ok`, performs `Fail[E]` if the enclosing effect context admits it, and otherwise returns `Err` from an enclosing function or closure returning `Result[U, E]`. Without either exit, it is a type error. On `Option[T]`, postfix `?` keeps its existing `None` return behavior. `option ?? fallback` evaluates the fallback only on `None`. `option !? error` evaluates the error only on `None`, then uses the same failure dispatch as `Result` propagation. `s[?i]` evaluates the slice and index once and yields `Option` without a bounds effect. A non-copy element is lent under the ordinary element-view rules. A checked-index write updates an in-bounds mutable element and reports success as a Boolean. On an out-of-bounds index the store is skipped and the right operand is not evaluated.
+
+Evaluate pattern constants before constructor resolution, with the same folding and overflow rules used for their declarations. Range endpoints must be compile-time values of an ordered scalar type, with `..` exclusive and `..=` inclusive. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
+
+The shorthand lint rewrites `field: field` only when both spellings name the same local with the same mode and the edit preserves comments. A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
+
+==== Names, generics, macros and FFI
+
+Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles. Module paths use `::` uniformly. After `@`, the first two components name the scope and package. For example, `use @vesper-std::collections::flat_table as ft;` aliases the `flat_table` module of `@vesper-std/collections`.
+
+Type arguments may attach to an upper-case path segment, as in `ChunkSeq[u8]::with_capacity(n)`. In call position, `[` followed by an upper-case type name, a primitive type, `eff` or `@` opens generic arguments. Use `eff r` for a row and `@n` for a value. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. `[T as Trait]::Assoc` is the qualified associated type spelling. Resolve traits and models in their declaring modules, make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly, and limit named model selection to the body of `with model ByX { ... }`.
+
+Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar and recognize `@export(...)` and `@case(...)` as declaration attributes.
+
+In `.vsys`, use `@link_name("...")`, default an omitted function result to `ForeignVal[Unit]` and resolve fixed array lengths through compile-time constants before computing foreign layouts. Evaluate `@cfg(os = "linux", arch = "x86_64")` against the selected compilation target before collecting bindings, so mutually exclusive declarations can share a manifest. Reject duplicate declarations that remain active together. The attribute and default result affect spelling only. Layout validation, confinement and foreign error conversion still apply to the active declarations.
 
 == 3. Core Calculus, Four-Axis Modalities, and Ghost Linearity
 <ch-3>
@@ -4877,8 +4927,8 @@ fn filter_ids_unoptimized(
             kept.push(id);
         }
     }
-    let count = kept.len() as u32;
-    shard.metrics.requests += count as u64;
+    let count = wrapping_u32(kept.len());
+    shard.metrics.requests += widen_u64(count);
     count
 }
 
@@ -4894,8 +4944,8 @@ fn filter_ids_unoptimized(
             kept.push(id);
         }
     }
-    let count = kept.len() as u32;
-    shard.metrics.requests += count as u64;
+    let count = wrapping_u32(kept.len());
+    shard.metrics.requests += widen_u64(count);
     count
 }
 ```
@@ -5292,7 +5342,7 @@ Doc comments (`//!` module docs and `///` item docs) are first-class nodes in Ve
 ///     SimPulse::run_seeded(0x5EED_CAFE, 0, || {
 ///         let mut broker = Broker::mock_with_region(in arena);
 ///         let cfg = broker.config; // Shared copy/in read coexists with disjoint `inout` below!
-///         let batch = RecordBatch::from_slice(in arena, b"vesper-codex");
+///         let batch = RecordBatch::from_slice(in arena, in "vesper-codex".as_bytes());
 ///         let receipt = append_batch(inout broker.{index, metrics}, in cfg, sink batch)?;
 ///         assert_eq(receipt.wal_slot, 1);
 ///         Ok(())

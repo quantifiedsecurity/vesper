@@ -173,6 +173,8 @@ A `loop` can yield its `break` value. A range `a..b` excludes the upper bound an
 
 Integer kinds have distinct widths and signs. Choose an explicit widening, narrowing, saturating, or wrapping operation to say what an out-of-range value means. A fixed array `[T; N]` stores its elements inline. A module constant names a compile-time value. A scalar-valued enum groups constants, while a data-carrying variant selects a shape to match.
 
+Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`.
+
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Bit reinterpretation lets a program inspect a representation directly. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
 <!-- technical-detail -->
@@ -239,6 +241,14 @@ fn decode_scaled(code: u8, step: u64) -> Option[u64] {
     }
 }
 ~~~
+
+## 2.3 Read the proposed surface revision
+
+The syntax proposal adds character, byte, raw and multiline literals and specifies total arithmetic spellings alongside the existing checked operators. It makes mutations and moves visible in arguments and method receivers while allowing shared view conversions at calls. It also proposes core conditional loops, pattern guards, and a way to return `Result::Err` from pure functions with `?`.
+
+<!-- technical-detail -->
+
+The manuscript specifies how these forms interact with ownership and lexical effects. It also covers explicit generic argument starts, compile-time constants and type aliases, module-scoped traits and models, hygienic call sugar, and shared conventions for Vesper and FFI declarations. These changes await implementation and review.
 
 # 3 Ownership, movement, and erased evidence
 

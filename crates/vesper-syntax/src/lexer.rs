@@ -14,9 +14,11 @@ pub enum TokenKind {
     Upper,
     #[regex(r"[a-z_][A-Za-z0-9_]*")]
     Lower,
-    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+")]
+    #[regex(
+        r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*"
+    )]
     Float,
-    #[regex(r"0[xX][0-9a-fA-F_]+|[0-9][0-9_]*")]
+    #[regex(r"0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*")]
     Int,
     #[regex(r#""([^"\\]|\\.)*""#)]
     String,
@@ -198,6 +200,19 @@ impl TokenKind {
         matches!(self, Self::Whitespace | Self::Comment | Self::BlockComment)
     }
 }
+
+/// Decode an integer token with its radix prefix and separators.
+pub(crate) fn integer_magnitude(mut text: String) -> Result<u128, std::num::ParseIntError> {
+    text.retain(|c| c != '_');
+    let (radix, digits) = match text.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &text[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &text[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &text[2..]),
+        _ => (10, text.as_str()),
+    };
+    u128::from_str_radix(digits, radix)
+}
+
 #[derive(Debug, Clone)]
 pub struct Token {
     pub kind: TokenKind,

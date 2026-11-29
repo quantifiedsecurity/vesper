@@ -1892,18 +1892,15 @@ impl<'a> Parser<'a> {
         }
         false
     }
-    /// The length `N` of `[T; N]` or `[x; N]`: a decimal or hex literal.
+    /// The integer literal length `N` of `[T; N]` or `[x; N]`.
     fn array_length(&mut self) -> usize {
         if !self.at(K::Int) {
             self.error("expected an integer literal array length");
             return 0;
         }
-        let text = self.bump().replace('_', "");
-        let n = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            usize::from_str_radix(hex, 16).ok()
-        } else {
-            text.parse().ok()
-        };
+        let n = lexer::integer_magnitude(self.bump())
+            .ok()
+            .and_then(|n| usize::try_from(n).ok());
         match n.filter(|n| *n <= MAX_ARRAY_LENGTH) {
             Some(n) => n,
             None => {
@@ -3260,12 +3257,7 @@ impl<'a> Parser<'a> {
     fn literal(&mut self) -> Option<Literal> {
         match self.kind() {
             K::Int => {
-                let text = self.bump().replace('_', "");
-                let n = if text.starts_with("0x") || text.starts_with("0X") {
-                    u128::from_str_radix(&text[2..], 16)
-                } else {
-                    text.parse()
-                };
+                let n = lexer::integer_magnitude(self.bump());
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -3275,7 +3267,8 @@ impl<'a> Parser<'a> {
                 })
             }
             K::Float => {
-                let s = self.bump();
+                let mut s = self.bump();
+                s.retain(|c| c != '_');
                 Some(Literal::Float(s.parse().unwrap_or(0.0)))
             }
             K::True => {

@@ -1115,6 +1115,10 @@ fn float_literals_match_rust_parse() {
         "0.1",
         "0.2",
         "0.3",
+        "1_000.5",
+        "1.000_000",
+        "1_000.5_00e-0_3",
+        "9_007_199_254_740_993e+0_0",
         "1e308",
         "1e309",
         "2e308",
@@ -1168,6 +1172,13 @@ fn float_literals_match_rust_parse() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn prefixed_integer_literals_match_rust_parse() {
+    let wide = format!("0B1{}", "0".repeat(127));
+    let source = format!("fn f(x: [u8; 0b10]) {{ 0o7_7; 0B10_11; 0O10; [0b1; 0o2]; {wide} }}");
+    assert_eq!(compare(&source), None);
 }
 
 /// Fragments the fuzzer inserts (those of tests/self_host_front_v2.rs plus
