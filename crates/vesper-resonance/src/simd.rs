@@ -117,12 +117,12 @@ impl SvfLanes {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(vesper_port)))]
+#[cfg(all(target_arch = "x86_64", not(feature = "vesper-port")))]
 fn avx_detected() -> bool {
     std::arch::is_x86_feature_detected!("avx")
 }
 
-#[cfg(all(not(target_arch = "x86_64"), not(vesper_port)))]
+#[cfg(all(not(target_arch = "x86_64"), not(feature = "vesper-port")))]
 fn avx_detected() -> bool {
     false
 }
@@ -130,12 +130,12 @@ fn avx_detected() -> bool {
 /// The port picks its vector width from the target its object is built for
 /// (vesper/src/lib.ves, `svf_tick`), and every width gives the same bits, so
 /// the AVX path is available where the Rust build would run it.
-#[cfg(all(target_arch = "x86_64", vesper_port))]
+#[cfg(all(target_arch = "x86_64", feature = "vesper-port"))]
 fn avx_detected() -> bool {
     std::arch::is_x86_feature_detected!("avx")
 }
 
-#[cfg(all(not(target_arch = "x86_64"), vesper_port))]
+#[cfg(all(not(target_arch = "x86_64"), feature = "vesper-port"))]
 fn avx_detected() -> bool {
     false
 }
@@ -143,7 +143,7 @@ fn avx_detected() -> bool {
 /// The tiles as the words the Vesper port reads: every one is `repr(C)`
 /// arrays of 16 `f32` or `u32`, with no padding, so its words are its
 /// fields in declaration order.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 mod port_words {
     use super::{LaneOut, PanLanes};
     use crate::events::RampTile;
@@ -230,7 +230,7 @@ impl LaneOut {
 /// Advance all 16 voices of `t` by one sample of input `v0`, using `path`.
 /// A path that is not available here falls back to the scalar loop (callers
 /// that must know use [`SvfLanes::checked`] first).
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn svf_tick(path: SvfLanes, t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
     match path {
         #[cfg(target_arch = "x86_64")]
@@ -254,7 +254,7 @@ pub fn svf_tick(path: SvfLanes, t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, o
 /// Advance all 16 voices of `t` by one sample of input `v0`, using `path`.
 /// A path that is not available here falls back to the scalar loop (callers
 /// that must know use [`SvfLanes::checked`] first).
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn svf_tick(path: SvfLanes, t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
     let lanes = match path {
         SvfLanes::Sse2 | SvfLanes::Neon if path.is_available() => 4,
@@ -265,13 +265,13 @@ pub fn svf_tick(path: SvfLanes, t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, o
 }
 
 /// The scalar reference.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn tick_scalar(t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
     port_words::tick(1, t, pan, v0, out);
 }
 
 /// The scalar reference.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn tick_scalar(t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut LaneOut) {
     for v in 0..LANES {
         let g = t.g_coeff[v];
@@ -292,7 +292,7 @@ pub fn tick_scalar(t: &mut SvfVoiceTile, pan: &PanLanes, v0: f32, out: &mut Lane
 
 /// Advance all 16 parameter ramps in `t` by one sample using `path`, bit-identical
 /// to [`crate::events::ParamRamp::next_value`] on every lane.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn ramp_tick(path: SvfLanes, t: &mut RampTile) {
     let lanes = match path {
         SvfLanes::Sse2 | SvfLanes::Neon if path.is_available() => 4,
@@ -304,7 +304,7 @@ pub fn ramp_tick(path: SvfLanes, t: &mut RampTile) {
 
 /// Advance all 16 parameter ramps in `t` by one sample using `path`, bit-identical
 /// to [`crate::events::ParamRamp::next_value`] on every lane.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn ramp_tick(path: SvfLanes, t: &mut RampTile) {
     match path {
         #[cfg(target_arch = "x86_64")]
@@ -327,7 +327,7 @@ pub fn ramp_tick_scalar(t: &mut RampTile) {
     t.scalar_next();
 }
 
-#[cfg(all(target_arch = "x86_64", not(vesper_port)))]
+#[cfg(all(target_arch = "x86_64", not(feature = "vesper-port")))]
 mod x86 {
     use super::{LaneOut, PanLanes};
     use crate::events::RampTile;
@@ -505,7 +505,7 @@ mod x86 {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", not(vesper_port)))]
+#[cfg(all(target_arch = "aarch64", not(feature = "vesper-port")))]
 mod arm {
     use super::{LaneOut, PanLanes};
     use crate::events::RampTile;

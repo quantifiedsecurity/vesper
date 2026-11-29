@@ -26,7 +26,7 @@ pub const MAX_WEIGHT_FILE_BYTES: u64 = 64 << 30;
 
 /// The codes the port's `open_weights` returns (vesper/src/lib.ves); any other
 /// code means the file could not be mapped.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 mod open_code {
     pub const MAPPED: u64 = 0;
     pub const EMPTY: u64 = 1;
@@ -50,7 +50,7 @@ impl Mapping {
     /// Maps `path` read-only. The port build opens the file here and lets
     /// the port's `open_weights` stat, check and map it through the `.vsys`
     /// library `WeightFile` (src/port.rs).
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn open(path: &Path) -> Result<Arc<Self>, Error> {
         let file = File::open(path).map_err(|_| Error::Io("open weight file"))?;
         let backing = match crate::port::files::with_file(file) {
@@ -63,7 +63,7 @@ impl Mapping {
         Ok(Arc::new(Self { backing }))
     }
     /// Maps `path` read-only.
-    #[cfg(all(not(vesper_port), not(target_arch = "wasm32")))]
+    #[cfg(all(not(feature = "vesper-port"), not(target_arch = "wasm32")))]
     pub fn open(path: &Path) -> Result<Arc<Self>, Error> {
         let file = File::open(path).map_err(|_| Error::Io("open weight file"))?;
         let len = file

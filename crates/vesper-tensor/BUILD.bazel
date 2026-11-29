@@ -1,11 +1,16 @@
+load("@rules_rs//rs/private:all_crate_deps.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@vesper_cargo//:packages.bzl", "PACKAGES")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_package", "vesper_port_object")
 
 # The port-backed package (seed-copy rule, docs/maintenance/porting-a-crate.md;
 # port wave P1 lane 8, #905): build.rs links the object built here from the
 # Loom package in vesper/ and checks port/binding.rs against the generated
-# binding. The compiler and every other dependent link the Rust seed copy,
-# //crates/vesper-tensor/seed, instead.
+# binding. The flipped modules run the port in the default build, which
+# vesper-fusion, vesper-gpu-compute and vesper-kinetic link; the modules
+# above the 1.5x flip bar run it only under the `vesper-port` feature (:port
+# below). The compiler links the Rust seed copy, //crates/vesper-tensor/seed.
 vesper_package(
     name = "port_package",
     srcs = glob(["vesper/src/**/*.ves"]),
@@ -40,6 +45,65 @@ vesper_crate(
     copy_test_cwd = ["test/lean_kv"],
     extra_test_data = ["//:lean"],
 )
+
+_CRATE_DATA = PACKAGES["crates/vesper-tensor"].crate_data()
+
+# The `vesper-port` build: every ported module forwards to the port, as
+# under `cargo test -p vesper-tensor --features vesper-port`. The object is
+# linked into each test binary.
+rust_library(
+    name = "port",
+    srcs = glob(["src/**/*.rs"]) + ["port/binding.rs"],
+    crate_features = ["vesper-port"],
+    crate_name = "vesper_tensor",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    rustc_flags = ["--cfg=vesper_port"],
+    deps = all_crate_deps(_CRATE_DATA, normal = True, platforms = _CRATE_DATA["platforms"]),
+)
+
+# The tests that read no files at run time (the list of seed/BUILD.bazel),
+# against :port. tests/abba.rs reads fixtures at run time, so its
+# cross-build differentials run with the feature under Cargo
+# (`aspect crate tensor test-port`).
+[
+    rust_test(
+        name = "port_test_" + t,
+        srcs = ["tests/%s.rs" % t] + (["tests/common/mod.rs"] if t in [
+            "batching",
+            "simd_kernels",
+            "tokenizer_sampling",
+        ] else []),
+        compile_data = [
+            ":tensor_vesper",
+            ":test_inputs",
+        ],
+        crate_features = ["vesper-port"],
+        crate_root = "tests/%s.rs" % t,
+        edition = "2021",
+        rustc_env = {
+            "CARGO_PKG_NAME": "vesper-tensor",
+            "CARGO_PKG_VERSION": "0.1.0",
+        },
+        rustc_flags = ["-Clink-arg=$(location :tensor_vesper)"],
+        deps = [":port"],
+    )
+    for t in [
+        "batching",
+        "build_kind",
+        "containers",
+        "execution",
+        "formats_interop",
+        "generation",
+        "inference_ops",
+        "kv",
+        "reference_fixtures",
+        "shapes",
+        "simd_kernels",
+        "steady_state_alloc",
+        "tokenizer_sampling",
+    ]
+]
 
 # The seed package (seed/) builds these same Rust sources without the port.
 exports_files(glob([

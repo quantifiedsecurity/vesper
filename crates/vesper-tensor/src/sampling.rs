@@ -18,42 +18,42 @@
 //! heap allocation.
 // The port-backed build (src/port.rs) replaces some Rust bodies, leaving
 // their helpers unused there.
-#![cfg_attr(vesper_port, allow(dead_code, unused_imports))]
-#[cfg(not(vesper_port))]
+#![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
+#[cfg(not(feature = "vesper-port"))]
 use crate::ops::{argmax, softmax};
 use crate::Error;
 
 /// The xorshift64* output multiplier (Vigna, "An experimental exploration of
 /// Marsaglia's xorshift generators", 2016), as in `run.c`.
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const XORSHIFT64_STAR_MUL: u64 = 0x2545_f491_4f6c_dd1d;
 /// `next_f32` keeps 24 random bits and divides by `2^24`.
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 const F32_UNIT_SCALE: f32 = 16_777_216.0;
 
 /// `run.c`'s xorshift64* generator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rng(pub u64);
 impl Rng {
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     pub fn next_u32(&mut self) -> u32 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         (self.0.wrapping_mul(XORSHIFT64_STAR_MUL) >> 32) as u32
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn next_u32(&mut self) -> u32 {
         let (seed, value) = crate::port::must(crate::port::binding::rng_next_u32(self.0));
         self.0 = seed;
         value
     }
     /// A float in `[0, 1)` with 24 random bits.
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     pub fn next_f32(&mut self) -> f32 {
         (self.next_u32() >> 8) as f32 / F32_UNIT_SCALE
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn next_f32(&mut self) -> f32 {
         let (seed, value) = crate::port::must(crate::port::binding::rng_next_f32(self.0));
         self.0 = seed;
@@ -80,10 +80,10 @@ pub struct Sampler {
     config: SamplerConfig,
     rng: Rng,
     probs: Vec<f32>,
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     candidates: Vec<(f32, u32)>,
     /// The port's top-p candidates, packed as `(!bits(p) << 32) | id`.
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     candidates: Vec<u64>,
 }
 
@@ -107,9 +107,9 @@ impl Sampler {
             config,
             rng: Rng(config.seed),
             probs: vec![0.0; vocab],
-            #[cfg(not(vesper_port))]
+            #[cfg(not(feature = "vesper-port"))]
             candidates: Vec::with_capacity(vocab),
-            #[cfg(vesper_port)]
+            #[cfg(feature = "vesper-port")]
             candidates: vec![0; vocab],
         })
     }
@@ -124,7 +124,7 @@ impl Sampler {
         &self.probs
     }
     /// Draws the next token from `logits` (length `vocab`).
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     pub fn sample(&mut self, logits: &[f32]) -> Result<u32, Error> {
         if logits.len() != self.probs.len() {
             return Err(Error::Shape(
@@ -145,7 +145,7 @@ impl Sampler {
         }
         Ok(sample_top_p(&self.probs, top_p, coin, &mut self.candidates))
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn sample(&mut self, logits: &[f32]) -> Result<u32, Error> {
         if logits.len() != self.probs.len() {
             return Err(Error::Shape(
@@ -175,7 +175,7 @@ impl Sampler {
 }
 
 /// `run.c` `sample_mult`: first index whose CDF exceeds `coin`.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn sample_mult(probs: &[f32], coin: f32) -> u32 {
     let mut cdf = 0.0f32;
     for (i, p) in probs.iter().enumerate() {
@@ -186,7 +186,7 @@ pub fn sample_mult(probs: &[f32], coin: f32) -> u32 {
     }
     (probs.len() - 1) as u32 // rounding: the CDF may end just below 1
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn sample_mult(probs: &[f32], coin: f32) -> u32 {
     crate::port::must(crate::port::binding::sample_mult(
         crate::port::bits(probs),
@@ -195,7 +195,7 @@ pub fn sample_mult(probs: &[f32], coin: f32) -> u32 {
 }
 
 /// `run.c` `sample_topp` with a deterministic tie order. `scratch` is reused.
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn sample_top_p(probs: &[f32], top_p: f32, coin: f32, scratch: &mut Vec<(f32, u32)>) -> u32 {
     let n = probs.len();
     if n == 1 {
@@ -241,7 +241,7 @@ pub fn sample_top_p(probs: &[f32], top_p: f32, coin: f32, scratch: &mut Vec<(f32
     }
     scratch[last].1
 }
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn sample_top_p(probs: &[f32], top_p: f32, coin: f32, scratch: &mut Vec<(f32, u32)>) -> u32 {
     // The port sorts packed candidate words (see `sample_top_p` in
     // vesper/src/sampling.ves). `scratch` keeps the Rust build's type; the

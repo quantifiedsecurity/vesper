@@ -8,12 +8,15 @@ The crate documentation (`src/lib.rs`) describes the modules.
 [#905](https://github.com/robot-head/vesper/issues/905)): the Rust code
 takes bug fixes only. Two packages build it:
 
-- `vesper-tensor-seed` (`seed/`) is the Rust build. The compiler links it,
-  and so does every other dependent until the port reaches performance
-  parity.
-- `vesper-tensor` is the port-backed build: the element and block formats,
-  the quantizers, the row decoder of `Matrix`, sampling and the FP32 kernels
-  forward to the Loom package `@vesper/tensor` in `vesper/` (`src/port.rs`).
+- `vesper-tensor-seed` (`seed/`) is the Rust build. The compiler links it
+  until the Stage 2 retirement.
+- `vesper-tensor` is the port-backed build, which library dependents
+  (`vesper-fusion`, `vesper-gpu-compute`, `vesper-kinetic`) link. Under its
+  `vesper-port` feature the element and block formats, the quantizers, the
+  row decoder of `Matrix`, sampling, the K/V pool, attention, shape plans and
+  the FP32 kernels forward to the Loom package `@vesper/tensor` in `vesper/`
+  (`src/port.rs`). Those ports are above the 1.5x flip bar, so without the
+  feature they run the Rust code.
 
 **Vesper-only modules** (Rust-exit wave SH6 lane 11,
 [#1406](https://github.com/robot-head/vesper/issues/1406)): the GGUF header

@@ -14,7 +14,7 @@ pub struct DimId(usize, u64);
 
 #[derive(Clone, Debug)]
 // The port-backed build reads the flat tables instead (see `Flat`).
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 enum Expr {
     Const(u64),
     Symbol(String),
@@ -28,14 +28,14 @@ pub struct Dimensions {
     max_nodes: usize,
     max_depth: usize,
     max_factors: usize,
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     flat: Flat,
 }
 
 /// The port-backed build's copy of the arena, as `vesper/src/shape.ves`
 /// reads it: three words per node (kind, then the constant, the symbol's
 /// index, or the factor nodes), and each symbol name's index.
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 #[derive(Debug, Default)]
 struct Flat {
     nodes: Vec<u64>,
@@ -145,7 +145,7 @@ impl Dimensions {
             max_nodes,
             max_depth,
             max_factors,
-            #[cfg(vesper_port)]
+            #[cfg(feature = "vesper-port")]
             flat: Flat::default(),
         })
     }
@@ -155,7 +155,7 @@ impl Dimensions {
             return Err(Error::Limit("dimension nodes/depth"));
         }
         let id = DimId(self.nodes.len(), self.owner);
-        #[cfg(vesper_port)]
+        #[cfg(feature = "vesper-port")]
         {
             let flat = &mut self.flat;
             let words = match &expr {
@@ -192,7 +192,7 @@ impl Dimensions {
         self.insert(Expr::Mul(a, b), da.max(db) + 1)
     }
 
-    #[cfg(not(vesper_port))]
+    #[cfg(not(feature = "vesper-port"))]
     pub fn normalize(&self, id: DimId, env: &Environment) -> Result<CanonicalDim, Error> {
         if id.1 != self.owner || id.0 >= self.nodes.len() {
             return Err(Error::InvalidId);
@@ -263,7 +263,7 @@ impl Dimensions {
     /// The port-backed build: `vesper/src/shape.ves` counts each node's
     /// factors instead of listing them, and returns the factors as ranks in
     /// name order, which one ordered pass over the names and `env` gives.
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     pub fn normalize(&self, id: DimId, env: &Environment) -> Result<CanonicalDim, Error> {
         if id.1 != self.owner || id.0 >= self.nodes.len() {
             return Err(Error::InvalidId);
@@ -446,7 +446,7 @@ impl Dimensions {
     }
 }
 
-#[cfg(not(vesper_port))]
+#[cfg(not(feature = "vesper-port"))]
 pub fn gqa_ratio(query_heads: u64, kv_heads: u64) -> Result<u64, Error> {
     if query_heads == 0 || kv_heads == 0 || !query_heads.is_multiple_of(kv_heads) {
         return Err(Error::Shape("invalid GQA ratio"));
@@ -454,7 +454,7 @@ pub fn gqa_ratio(query_heads: u64, kv_heads: u64) -> Result<u64, Error> {
     Ok(query_heads / kv_heads)
 }
 
-#[cfg(vesper_port)]
+#[cfg(feature = "vesper-port")]
 pub fn gqa_ratio(query_heads: u64, kv_heads: u64) -> Result<u64, Error> {
     match crate::port::must(crate::port::binding::shape_gqa_ratio(query_heads, kv_heads)) {
         0 => Err(Error::Shape("invalid GQA ratio")),

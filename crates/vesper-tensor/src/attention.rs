@@ -109,7 +109,7 @@ pub fn paged_gqa_attention_with(
     if mode == AttentionMode::TwoPass && scores.len() < query_heads * tokens {
         return Err(Error::Shape("attention score scratch too small"));
     }
-    #[cfg(vesper_port)]
+    #[cfg(feature = "vesper-port")]
     if kernel == Kernel::Scalar {
         let used = if mode == AttentionMode::TwoPass {
             query_heads * tokens

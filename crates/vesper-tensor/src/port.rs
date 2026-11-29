@@ -4,7 +4,7 @@
 //!
 //! The export ABI has no `f32`, so an `f32` crosses as its bit pattern: a
 //! `u32` scalar, and `&[u32]` for `&[f32]`, lent in place
-//! ([`bits`], [`bits_mut`]). Every forwarding function maps the port's
+//! (`bits`, `bits_mut`). Every forwarding function maps the port's
 //! `Fault` to the [`Error`] the Rust build returns at that call.
 use crate::Error;
 
@@ -41,6 +41,7 @@ pub(crate) mod files {
     }
 
     /// Runs `open_weights` on `file`; returns its code and the mapping.
+    #[cfg(feature = "vesper-port")]
     pub(crate) fn with_file(file: File) -> (u64, Option<memmap2::Mmap>) {
         SLOT.with(|s| *s.borrow_mut() = (Some(file), None));
         let code = super::binding::open_weights();
@@ -89,10 +90,13 @@ pub(crate) mod files {
     }
 }
 
+// Only the modules behind `vesper-port` lend `f32` slices.
+#[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 pub(crate) fn bits(x: &[f32]) -> &[u32] {
     bytemuck::cast_slice(x)
 }
 
+#[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 pub(crate) fn bits_mut(x: &mut [f32]) -> &mut [u32] {
     bytemuck::cast_slice_mut(x)
 }

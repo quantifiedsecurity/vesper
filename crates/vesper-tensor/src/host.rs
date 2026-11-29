@@ -582,7 +582,7 @@ fn matvec(
 
 /// IEEE 754 binary32 and binary16 bit fields (IEEE 754-2019 §3.4), shared by
 /// the binary16, BF16 and microscaling codecs.
-#[cfg_attr(vesper_port, allow(dead_code))]
+#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub(crate) mod ieee {
     /// Binary32 biased-exponent field, in place.
     pub const F32_EXP_MASK: u32 = 0x7f80_0000;

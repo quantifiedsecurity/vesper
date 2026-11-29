@@ -1,13 +1,13 @@
 //! ABBA benchmark of the region hot paths, comparing the Rust seed build
-//! (`vesper-alloc-seed`) with the Vesper port (`vesper-alloc`), port wave P1
-//! lane 6 (#903).
+//! (`vesper-alloc-seed`) with the Vesper port (`vesper-alloc` with the
+//! `vesper-port` feature), port wave P1 lane 6 (#903).
 //!
 //! One binary holds one build, so the arms are two binaries:
 //!
 //! ```sh
 //! cargo build --release -p vesper-alloc-seed --example region_abba
 //! cp target/release/examples/region_abba /tmp/rust_arm
-//! cargo build --release -p vesper-alloc --example region_abba
+//! cargo build --release -p vesper-alloc --features vesper-port --example region_abba
 //! cp target/release/examples/region_abba /tmp/port_arm
 //! /tmp/rust_arm driver /tmp/rust_arm /tmp/port_arm
 //! ```
