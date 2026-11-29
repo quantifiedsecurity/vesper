@@ -1077,26 +1077,26 @@ fn abba_module() {
     if !speed() {
         return;
     }
-    let worlds: Vec<World> = corpus()
+    // The corpus worlds by reference and one input at a time: copies of
+    // every world and input do not fit next to the corpus in 16 GB.
+    let worlds: Vec<&World> = corpus()
         .iter()
         .filter(|c| cfg_input_full(&c.world, true, true).is_some())
-        .map(|c| c.world.clone())
+        .map(|c| &c.world)
         .collect();
     let e = module_entry(true);
-    let inputs: Vec<Vec<u8>> = worlds
-        .iter()
-        .map(|w| cfg_input_full(w, true, true).unwrap())
-        .collect();
     let encode = time(|| {
         for w in &worlds {
             std::hint::black_box(cfg_input_full(w, true, true));
         }
     });
-    let run = time(|| {
-        for input in &inputs {
-            std::hint::black_box(e.text(input));
-        }
-    });
+    let mut run = std::time::Duration::ZERO;
+    for w in &worlds {
+        let input = cfg_input_full(w, true, true).unwrap();
+        run += time(|| {
+            std::hint::black_box(e.text(&input));
+        });
+    }
     let lifting = time(|| {
         for w in &worlds {
             std::hint::black_box(lift(w));

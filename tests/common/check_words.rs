@@ -51,6 +51,9 @@ pub struct Enc {
     /// Whether an interned literal type is past 64 bits (the words carry a
     /// sign and a 64-bit magnitude): such an encoding must be refused.
     pub unfit: bool,
+    /// The index [`Enc::ty`] last answered: runs of one type (an IR
+    /// block's instructions) compare once instead of hashing.
+    last: Option<u64>,
 }
 
 pub fn mode_word(m: Mode) -> u64 {
@@ -100,13 +103,19 @@ impl Enc {
     /// The index of type `t` (its parts are written first). `None` when a
     /// literal does not fit the decoder's sign and 64-bit magnitude.
     pub fn ty(&mut self, t: &Type) -> u64 {
+        if let Some(i) = self.last
+            && self.type_list[i as usize] == *t
+        {
+            return i;
+        }
         let key = type_hash(t);
-        if let Some(i) = self
+        if let Some(&(_, i)) = self
             .types
             .get(&key)
             .and_then(|b| b.iter().find(|(u, _)| u == t))
         {
-            return i.1;
+            self.last = Some(i);
+            return i;
         }
         let mut words = vec![];
         match t {
@@ -154,6 +163,7 @@ impl Enc {
         self.types.entry(key).or_default().push((t.clone(), i));
         self.type_list.push(t.clone());
         self.type_words.extend(words);
+        self.last = Some(i);
         i
     }
 
@@ -210,6 +220,22 @@ impl Enc {
         out
     }
 
+    /// The number of empty table-length words that end `world_lean`: the
+    /// expression-type table and the partial and overflow span tables.
+    const LEAN_EMPTY_TABLES: usize = 3;
+
+    /// The world section with an empty expression-type table: for a reader
+    /// that takes the types of expressions from its own section (the Lean
+    /// extractor's AST) and reads only the span tables of the world.
+    pub fn world_untyped(&mut self, w: &World) -> Vec<u64> {
+        let mut out = self.world_lean(w);
+        out.truncate(out.len() - Self::LEAN_EMPTY_TABLES);
+        out.push(0);
+        Self::spans(&mut out, &w.partial_ops);
+        Self::spans(&mut out, &w.overflow_ops);
+        out
+    }
+
     /// The world section without the expression-type and span tables:
     /// what the layout and the IR check read (lazy sections, SH4 lane 2,
     /// #1276). The IR check's span facts cross as instruction flags.
@@ -223,7 +249,7 @@ impl Enc {
             out.push(self.name(name));
             out.push(d.linear as u64);
         }
-        out.extend([0, 0, 0]);
+        out.extend([0; Self::LEAN_EMPTY_TABLES]);
         out
     }
 
@@ -305,31 +331,38 @@ impl std::hash::Hasher for Fx {
     }
 }
 
-/// A structural hash of `t`: equal types hash equally.
+/// A structural hash of `t`: equal types hash equally. It reads `t` down
+/// to [`HASH_DEPTH`] levels and only the kind of a part below that, so a
+/// deep type costs no more than a shallow one; the interner's buckets
+/// compare the types they hold in full.
 pub fn type_hash(t: &Type) -> u64 {
     use std::hash::{Hash, Hasher};
-    fn row(e: &Effects, h: &mut impl Hasher) {
+    fn row(e: &Effects, h: &mut impl Hasher, depth: u32) {
         e.instances.len().hash(h);
         for i in &e.instances {
             i.label.hash(h);
             i.name.hash(h);
             i.args.len().hash(h);
             for a in &i.args {
-                go(a, h);
+                go(a, h, depth);
             }
         }
         e.tail.hash(h);
     }
-    fn go(t: &Type, h: &mut impl Hasher) {
+    fn go(t: &Type, h: &mut impl Hasher, depth: u32) {
+        if depth == HASH_DEPTH {
+            return std::mem::discriminant(t).hash(h);
+        }
+        let depth = depth + 1;
         match t {
             Type::IntLiteral(n) => (0u8, n).hash(h),
             Type::Named(n, a) => {
                 (1u8, n, a.len()).hash(h);
-                a.iter().for_each(|t| go(t, h));
+                a.iter().for_each(|t| go(t, h, depth));
             }
             Type::Tuple(a) => {
                 (2u8, a.len()).hash(h);
-                a.iter().for_each(|t| go(t, h));
+                a.iter().for_each(|t| go(t, h, depth));
             }
             Type::Function {
                 params,
@@ -340,22 +373,25 @@ pub fn type_hash(t: &Type) -> u64 {
                 (3u8, params.len(), mode_word(*mode)).hash(h);
                 for (p, t) in params {
                     pass_word(*p).hash(h);
-                    go(t, h);
+                    go(t, h, depth);
                 }
-                go(result, h);
-                row(effects, h);
+                go(result, h, depth);
+                row(effects, h, depth);
             }
             Type::Row(e) => {
                 4u8.hash(h);
-                row(e, h);
+                row(e, h, depth);
             }
             Type::Infer => 5u8.hash(h),
         }
     }
     let mut h = Fx::default();
-    go(t, &mut h);
+    go(t, &mut h, 0);
     h.finish()
 }
+
+/// How many levels of a type [`type_hash`] reads.
+const HASH_DEPTH: u32 = 3;
 
 /// Whether the decoder can read every literal of `t` (a sign and a 64-bit
 /// magnitude until 128-bit integers land, SH2 lane 2).
