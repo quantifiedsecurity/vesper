@@ -114,6 +114,13 @@ pub const OP_RESUME: u8 = 227;
 pub const OP_PREFIX_FC: u8 = 252;
 // The `memory.copy` sub-opcode after 0xFC.
 pub const FC_MEMORY_COPY: u64 = 10;
+// The heap's memory, and on a wide heap the canonical ABI's (`module.ves`).
+pub const HEAP_MEMORY: u8 = 0;
+pub const VIEW_LEN_SHIFT: i64 = 32;
+pub const WIDE_VIEW_LEN_SHIFT: i64 = 34;
+pub const VIEW_ADDR_MASK: u64 = 4294967295;
+pub const WIDE_VIEW_ADDR_MASK: u64 = 17179869183;
+pub const ABI_MEMORY: u8 = 1;
 
 // Block types: empty, or one result.
 pub const BT_EMPTY: u8 = 64;
@@ -208,20 +215,64 @@ pub fn append(inout out: ChunkSeq[u8], in bytes: ChunkSeq[u8]) {
     }
 }
 
-// One function body under construction: the instructions' bytes and how
-// many there are.
+// One function body under construction: the instructions' bytes, how
+// many there are, and whether the heap is a 64-bit memory (`wide`), where
+// addresses stay i64.
 pub struct Code {
     bytes: ChunkSeq[u8],
     count: u64,
+    wide: bool,
 }
 
 pub fn code_new() -> Code {
-    Code { bytes: ChunkSeq::new[u8](), count: 0 }
+    code_for(false)
+}
+
+pub fn code_for(wide: bool) -> Code {
+    Code { bytes: ChunkSeq::new[u8](), count: 0, wide: wide }
 }
 
 impl Code {
     pub fn len(in self) -> u64 {
         self.count
+    }
+
+    pub fn is_wide(in self) -> bool {
+        self.wide
+    }
+
+    // Narrows the i64 on the stack to a memory instruction's address or
+    // byte count: `i32.wrap_i64` for a 32-bit heap, nothing for a wide one.
+    pub fn addr(inout self) {
+        if !self.wide {
+            self.op(OP_I32_WRAP_I64);
+        }
+    }
+
+    // A slice view packs its address and length into one i64:
+    // `addr | len << view_shift()`. A wide heap gives the address 34 bits
+    // (16 GiB) and the length 30 (1 GiB).
+    pub fn view_shift(in self) -> i64 {
+        if self.wide {
+            WIDE_VIEW_LEN_SHIFT
+        } else {
+            VIEW_LEN_SHIFT
+        }
+    }
+
+    pub fn view_addr_mask(in self) -> u64 {
+        if self.wide {
+            WIDE_VIEW_ADDR_MASK
+        } else {
+            VIEW_ADDR_MASK
+        }
+    }
+
+    // Widens an address that `addr` narrowed back to an i64 value.
+    pub fn addr_value(inout self) {
+        if !self.wide {
+            self.op(OP_I64_EXTEND_I32_U);
+        }
     }
 
     // An instruction without immediates.
@@ -380,11 +431,26 @@ impl Code {
     }
 
     pub fn memory_copy(inout self) {
+        self.memory_copy_between(HEAP_MEMORY, HEAP_MEMORY);
+    }
+
+    // `memory.copy dst src`: on a wide heap, memory 1 (`ABI_MEMORY`) is the
+    // canonical ABI's 32-bit memory and memory 0 the heap.
+    pub fn memory_copy_between(inout self, dst: u8, src: u8) {
         self.bytes.push(OP_PREFIX_FC);
         uleb(inout self.bytes, FC_MEMORY_COPY);
-        self.bytes.push(0);
-        self.bytes.push(0);
+        self.bytes.push(dst);
+        self.bytes.push(src);
         self.count = wrapping_add(self.count, 1);
+    }
+
+    // A static address as a memory instruction's address operand.
+    pub fn addr_const(inout self, addr: u64) {
+        if self.wide {
+            self.u64_const(addr);
+        } else {
+            self.i32_const(wrapping_i64(addr));
+        }
     }
 
     // Every instruction of `other` after this code's.

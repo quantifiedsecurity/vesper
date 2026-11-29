@@ -21,7 +21,10 @@
 //   after inlining (`decode_report` in tests/common/inline_words.rs).
 // - `inline_dump`: the inlined program as the canonical text `dump` writes.
 
-use @vesper/check-data::util::{add, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, inc32, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at,
+    w
+};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::input::{Reader};
 use @vesper/check-data::types::{TyPass};
@@ -4075,11 +4078,15 @@ fn inline_into(
 
 // `inline`: small, non-recursive direct calls, bottom-up over the call
 // graph, within the budget.
-pub fn inline(inout prog: Prog) -> Report {
+// The program inlined, and the report. Values in and out, not `inout`:
+// Stage 2 passes an `inout` argument in a heap cell, and a cell made after
+// `base` would not survive `keep_live`.
+pub fn inline(sink prog0: Prog, base: u64) -> (Prog, Report) {
+    let mut prog = prog0;
     let fun_count = prog.funs.len();
     let mut report = report_new(fun_count);
     if prog.budget_off() {
-        return report;
+        return (prog, report);
     }
     report.constants = fold_literal_constants(inout prog);
     let mut call_graph = graph_new(fun_count);
@@ -4160,6 +4167,8 @@ pub fn inline(inout prog: Prog) -> Report {
         set_u32(inout callee_why, fun_index, why);
     }
     let mut serial: u64 = 0;
+    let start = stage2_heap_mark();
+    let mut kept = Kept { end: start, need: wrapping_sub(start, base) };
     for k in 0..order.len() {
         if report.added >= prog.program_growth {
             break;
@@ -4174,6 +4183,22 @@ pub fn inline(inout prog: Prog) -> Report {
                 inout serial,
                 inout report
             );
+            if keep_due(base, kept) {
+                let (kp, kr, ko, kc, ks, kk) = keep_live(
+                    in prog,
+                    in report,
+                    in order,
+                    in callee_why,
+                    in sites,
+                    base
+                );
+                prog = kp;
+                report = kr;
+                order = ko;
+                callee_why = kc;
+                sites = ks;
+                kept = kk;
+            }
         } else {
             let func = prog.fun(caller_index);
             for block in 0..w(func.block_count) {
@@ -4190,7 +4215,247 @@ pub fn inline(inout prog: Prog) -> Report {
             }
         }
     }
-    report
+    (prog, report)
+}
+
+// ----- keeping the program in Stage 2's heap (#2931) -----------------------------------
+//
+// Stage 2's self-built heap frees nothing that a function with an `inout`
+// parameter allocates, so `inline_into`'s scratch stays until `inline`
+// ends: on a compiler-sized program that is GiBs. `inline_kept` copies the
+// live state (the program, the report and the loop's tables) to the top of
+// the heap, resets the heap to `base` (taken before the program was read)
+// and copies the state back down, once the heap has grown KEEP_GROWTH_BYTES
+// since the last copy and the copies fit. The copies are exact, so the
+// output is the same with or without them. Outside Stage 2 every mark is
+// NO_HEAP_MARK and nothing is copied.
+
+const NO_HEAP_MARK: u64 = 0;
+const KEEP_GROWTH_BYTES: u64 = 536870912;
+// Stage 2's linear memory: 4 GiB.
+const STAGE2_MEMORY_BYTES: u64 = 4294967296;
+
+// A scalar sequence's copy: one bulk copy.
+fn dup[T: mod copy](in seq: ChunkSeq[T]) -> ChunkSeq[T] {
+    let mut out = ChunkSeq::with_capacity[T](seq.len());
+    out.extend(in seq.as_slice());
+    out
+}
+
+impl MapU {
+    fn kept(in self) -> MapU {
+        MapU {
+            keys: dup[u64](in self.keys),
+            values: dup[u32](in self.values),
+            used: dup[u8](in self.used),
+            mask: self.mask,
+            count: self.count,
+        }
+    }
+}
+
+impl Report {
+    fn kept(in self) -> Report {
+        Report {
+            sites: self.sites,
+            added: self.added,
+            folded: self.folded,
+            constants: self.constants,
+            callees: dup[u64](in self.callees),
+            partial: dup[u64](in self.partial),
+            growth: dup[u64](in self.growth),
+            grown: dup[u8](in self.grown),
+            refused: dup[u64](in self.refused),
+            contents_head: dup[u32](in self.contents_head),
+            contents_callee: dup[u32](in self.contents_callee),
+            contents_units: dup[u64](in self.contents_units),
+            contents_next: dup[u32](in self.contents_next),
+            contents_index: self.contents_index.kept(),
+            into_head: dup[u32](in self.into_head),
+            into_member: dup[u32](in self.into_member),
+            into_next: dup[u32](in self.into_next),
+            into_seen: self.into_seen.kept(),
+        }
+    }
+}
+
+impl Prog {
+    // Every row rebuilt: a row is a heap block that the sequence points to.
+    fn kept(in self) -> Prog {
+        let mut funs = ChunkSeq::with_capacity[Fun](self.funs.len());
+        for i in 0..self.funs.len() {
+            match self.funs.try_get(i) {
+                Option::Some(f) =>
+                    funs.push(Fun {
+                        name: f.name,
+                        flags: f.flags,
+                        result_ty: f.result_ty,
+                        row: f.row,
+                        param_start: f.param_start,
+                        param_count: f.param_count,
+                        bound_start: f.bound_start,
+                        bound_count: f.bound_count,
+                        local_start: f.local_start,
+                        local_count: f.local_count,
+                        value_start: f.value_start,
+                        value_count: f.value_count,
+                        block_start: f.block_start,
+                        block_count: f.block_count,
+                    }),
+                Option::None => {},
+            }
+        }
+        let mut params = ChunkSeq::with_capacity[ParamRow](self.params.len());
+        for i in 0..self.params.len() {
+            match self.params.try_get(i) {
+                Option::Some(r) => params.push(ParamRow { name: r.name, pass: r.pass, ty: r.ty }),
+                Option::None => {},
+            }
+        }
+        let mut block_rows = ChunkSeq::with_capacity[Blk](self.block_rows.len());
+        for i in 0..self.block_rows.len() {
+            match self.block_rows.try_get(i) {
+                Option::Some(b) =>
+                    block_rows.push(Blk {
+                        param_start: b.param_start,
+                        param_count: b.param_count,
+                        inst_start: b.inst_start,
+                        inst_count: b.inst_count,
+                        term: b.term,
+                        term_at: b.term_at,
+                    }),
+                Option::None => {},
+            }
+        }
+        let mut insts = ChunkSeq::with_capacity[Inst](self.insts.len());
+        for i in 0..self.insts.len() {
+            match self.insts.try_get(i) {
+                Option::Some(x) =>
+                    insts.push(Inst {
+                        dest: x.dest,
+                        ty: x.ty,
+                        span_start: x.span_start,
+                        span_end: x.span_end,
+                        flags: x.flags,
+                        opaque: x.opaque,
+                        op: x.op,
+                        ops_at: x.ops_at,
+                    }),
+                Option::None => {},
+            }
+        }
+        let mut instances = ChunkSeq::with_capacity[Instance](self.instances.len());
+        for i in 0..self.instances.len() {
+            match self.instances.try_get(i) {
+                Option::Some(x) =>
+                    instances.push(Instance {
+                        callee: x.callee,
+                        span_start: x.span_start,
+                        span_end: x.span_end,
+                        has_types: x.has_types,
+                        pair_start: x.pair_start,
+                        pair_count: x.pair_count,
+                        row: x.row,
+                    }),
+                Option::None => {},
+            }
+        }
+        Prog {
+            names: self.names.deep_clone_in_heap(),
+            type_facts: dup[u64](in self.type_facts),
+            type_kinds: dup[u8](in self.type_kinds),
+            type_names: dup[u32](in self.type_names),
+            type_arg_starts: dup[u32](in self.type_arg_starts),
+            type_arg_counts: dup[u32](in self.type_arg_counts),
+            type_args: dup[u32](in self.type_args),
+            row_starts: dup[u32](in self.row_starts),
+            row_words: dup[u64](in self.row_words),
+            unit_ty: self.unit_ty,
+            bind_opaque: self.bind_opaque,
+            funs: funs,
+            fun_of: dup[u32](in self.fun_of),
+            params: params,
+            ids: dup[u32](in self.ids),
+            local_names: dup[u32](in self.local_names),
+            local_types: dup[u32](in self.local_types),
+            value_types: dup[u32](in self.value_types),
+            fun_block_ids: dup[u32](in self.fun_block_ids),
+            block_rows: block_rows,
+            insts: insts,
+            ops: dup[u64](in self.ops),
+            patterns: dup[u64](in self.patterns),
+            instances: instances,
+            sub_from: dup[u32](in self.sub_from),
+            sub_to: dup[u32](in self.sub_to),
+            small_callee: self.small_callee,
+            single_site_callee: self.single_site_callee,
+            caller_growth: self.caller_growth,
+            program_growth: self.program_growth,
+            callee_growth: self.callee_growth,
+            caller_handles: self.caller_handles,
+            fail_symbol: self.fail_symbol,
+            capability_names: dup[u32](in self.capability_names),
+            short_names: self.short_names.kept(),
+            input_index: dup[u32](in self.input_index),
+        }
+    }
+}
+
+fn live_kept(
+    in prog: Prog,
+    in report: Report,
+    in order: ChunkSeq[u32],
+    in callee_why: ChunkSeq[u32],
+    in sites: ChunkSeq[u64]
+) -> (Prog, Report, ChunkSeq[u32], ChunkSeq[u32], ChunkSeq[u64]) {
+    (prog.kept(), report.kept(), dup[u32](in order), dup[u32](in callee_why), dup[u64](in sites))
+}
+
+// Where the last copy ended and how many bytes it took.
+copy struct Kept {
+    end: u64,
+    need: u64,
+}
+
+// Whether `keep_live` is due: the heap has grown past the last copy by
+// KEEP_GROWTH_BYTES, and a copy of the live state (at most what was kept
+// plus everything since) fits above the heap's top.
+fn keep_due(base: u64, kept: Kept) -> bool {
+    if base == NO_HEAP_MARK {
+        return false;
+    }
+    let top = stage2_heap_mark();
+    let grown = wrapping_sub(top, kept.end);
+    let bound = add(kept.need, grown);
+    grown >= KEEP_GROWTH_BYTES && wrapping_sub(STAGE2_MEMORY_BYTES, top) >= bound
+}
+
+// The live state copied to the heap's top and, when there is room below
+// that copy, moved down to `base`; and where the copy ends. The state is
+// passed `in` and its copies returned, not `inout`: Stage 2 passes an
+// `inout` argument in a heap cell made at the call, past `base`, which the
+// copy down would overwrite.
+fn keep_live(
+    in prog: Prog,
+    in report: Report,
+    in order: ChunkSeq[u32],
+    in callee_why: ChunkSeq[u32],
+    in sites: ChunkSeq[u64],
+    base: u64
+) -> (Prog, Report, ChunkSeq[u32], ChunkSeq[u32], ChunkSeq[u64], Kept) {
+    let top = stage2_heap_mark();
+    let (hp, hr, ho, hc, hs) = live_kept(in prog, in report, in order, in callee_why, in sites);
+    let after_high = stage2_heap_mark();
+    let need = wrapping_sub(after_high, top);
+    if need > wrapping_sub(top, base) {
+        // No room below `top` for the copy down: go on with the high copy.
+        return (hp, hr, ho, hc, hs, Kept { end: after_high, need: need });
+    }
+    // The copy down writes only below `top`, where the high copy starts.
+    stage2_heap_reset(base);
+    let (lp, lr, lo, lc, ls) = live_kept(in hp, in hr, in ho, in hc, in hs);
+    let after_low = stage2_heap_mark();
+    (lp, lr, lo, lc, ls, Kept { end: after_low, need: need })
 }
 
 // ----- output ---------------------------------------------------------------------------
@@ -4686,8 +4951,7 @@ fn put_program_words(in prog: Prog, inout out: ChunkSeq[u64]) {
     for symbol in 0..name_count {
         text.clear();
         prog.names.write(n32(symbol), inout text);
-        let packed = pack(in text);
-        out.extend(in packed.as_slice());
+        pack_into(in text, inout out);
     }
     out.push(prog.funs.len());
     for fun_index in 0..prog.funs.len() {
@@ -4698,16 +4962,22 @@ fn put_program_words(in prog: Prog, inout out: ChunkSeq[u64]) {
             out.push(w(u32_at(in prog.local_names, add(w(func.local_start), k))));
             out.push(w(u32_at(in prog.local_types, add(w(func.local_start), k))));
         }
-        let mut value_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Written straight to `out` (a count pass first), so `out` stays
+        // the heap's top buffer and grows in place.
+        let mut typed: u64 = 0;
+        for v in 0..w(func.value_count) {
+            if prog.value_ty(func, v) != NONE32 {
+                typed = inc(typed);
+            }
+        }
+        out.push(typed);
         for v in 0..w(func.value_count) {
             let ty = prog.value_ty(func, v);
             if ty != NONE32 {
-                value_words.push(v);
-                value_words.push(w(ty));
+                out.push(v);
+                out.push(w(ty));
             }
         }
-        out.push(value_words.len() / 2);
-        out.extend(in value_words.as_slice());
         out.push(w(func.block_count));
         for block in 0..w(func.block_count) {
             let block_row = prog.block(func, block);
@@ -4729,6 +4999,12 @@ fn put_program_words(in prog: Prog, inout out: ChunkSeq[u64]) {
 // The text packed as words: a byte length, then the bytes eight per word.
 fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    pack_into(in text, inout words);
+    words
+}
+
+// `pack`, appended to `words`.
+fn pack_into(in text: ChunkSeq[u8], inout words: ChunkSeq[u64]) {
     words.push(text.len());
     let mut word: u64 = 0;
     let mut shift: u64 = 0;
@@ -4744,14 +5020,14 @@ fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
     if shift > 0 {
         words.push(word);
     }
-    words
 }
 
 // The hybrid's `inline` hook (crates/vesper-hybrid/modules/ir_inline): the
 // inliner over `inline_input`'s bytes, returning what mode 3 returns.
 pub fn inline_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
-    let mut prog = read_input(in bytes);
-    let report = inline(inout prog);
+    let base = stage2_heap_mark();
+    let prog0 = read_input(in bytes);
+    let (prog, report) = inline(prog0, base);
     let mut report_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_report(in prog, in report, inout report_words);
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -4769,16 +5045,17 @@ const PROGRAM_GROWTH_FACTOR: u64 = 3;
 // `library_program`): the program growth budget is at least
 // PROGRAM_GROWTH_FACTOR times the summed cost of every function.
 pub fn inline_for_program_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
-    let mut prog = read_input(in bytes);
+    let base = stage2_heap_mark();
+    let mut prog0 = read_input(in bytes);
     let mut total: u64 = 0;
-    for fun_index in 0..prog.funs.len() {
-        total = add(total, cost(in prog, Tgt { fun_index: n32(fun_index), instance: NONE32 }));
+    for fun_index in 0..prog0.funs.len() {
+        total = add(total, cost(in prog0, Tgt { fun_index: n32(fun_index), instance: NONE32 }));
     }
     let scaled = wrapping_mul(total, PROGRAM_GROWTH_FACTOR);
-    if scaled > prog.program_growth {
-        prog.program_growth = scaled;
+    if scaled > prog0.program_growth {
+        prog0.program_growth = scaled;
     }
-    let report = inline(inout prog);
+    let (prog, report) = inline(prog0, base);
     let mut report_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_report(in prog, in report, inout report_words);
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -4807,13 +5084,13 @@ pub fn inline_entry(in input: Str) -> ChunkSeq[u64] {
     if mode == MODE_PROGRAM {
         return inline_program_words(in bytes[8..bytes.len()]);
     }
-    let mut prog = read_input(in bytes[8..bytes.len()]);
+    let prog0 = read_input(in bytes[8..bytes.len()]);
     if mode == MODE_INPUT {
         let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_dump(in prog, inout out);
+        put_dump(in prog0, inout out);
         return pack(in out);
     }
-    let report = inline(inout prog);
+    let (prog, report) = inline(prog0, NO_HEAP_MARK);
     if mode == MODE_DUMP {
         let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_dump(in prog, inout out);

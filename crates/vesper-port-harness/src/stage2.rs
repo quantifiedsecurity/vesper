@@ -296,6 +296,28 @@ pub const EXE_BUILDER_ENV: &str = "VESPER_EXE_BUILDER";
 /// (`OBJECT_TRAPPED` of @vesper/exe-builder).
 pub const EXE_OBJECT_TRAPPED: u64 = 4;
 
+/// The object reason of a phase that parked its result in a file beside
+/// the object (`OBJECT_PARKED` of @vesper/exe-builder).
+pub const EXE_OBJECT_PARKED: u64 = 7;
+
+/// The exe builder's phases after `request`, in order (#2931): each is one
+/// run of the builder that reads the files the phases before it parked
+/// beside the object. A package whose whole build outgrows Stage 2's 4 GiB
+/// memory in one run is built this way.
+pub const EXE_PHASES: [&str; 8] = [
+    "walk",
+    "inline-input",
+    "inline",
+    "inline-apply",
+    "hoist",
+    "facts",
+    "main",
+    "object",
+];
+
+/// The files the phases park beside the object (`<object><suffix>`).
+pub const EXE_PHASE_SUFFIXES: [&str; 5] = [".walk", ".inline", ".words", ".facts", ".main"];
+
 /// One executable object the exe builder makes: `vesper build`'s object
 /// for the package's `main`, before the link.
 #[derive(Debug, Clone)]
@@ -319,9 +341,38 @@ pub struct ExeOutcome {
     pub error: String,
 }
 
-/// Run the exe builder on one package. An `Err` is a failure to run it at
-/// all (missing CLI, a trap before native-lib, unreadable status).
+/// Run the exe builder on one package: one run, and when that run traps
+/// in native-lib (Stage 2's memory ran out), the phases after the request
+/// it parked, one run each (`EXE_PHASES`). An `Err` is a failure to run it
+/// at all (missing CLI, a trap before native-lib, unreadable status).
 pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    let whole = run_exe_builder(r, None)?;
+    if whole.object != EXE_OBJECT_TRAPPED {
+        return Ok(whole);
+    }
+    let mut outcome = whole;
+    for phase in EXE_PHASES {
+        outcome = run_exe_builder(r, Some(phase))?;
+        if outcome.object != EXE_OBJECT_PARKED {
+            break;
+        }
+    }
+    for suffix in EXE_PHASE_SUFFIXES {
+        let mut parked = r.object.as_os_str().to_owned();
+        parked.push(suffix);
+        let _ = std::fs::remove_file(parked);
+    }
+    if outcome.object == EXE_OBJECT_PARKED {
+        return Err(format!(
+            "{}: the last phase parked its result",
+            r.object.display()
+        ));
+    }
+    Ok(outcome)
+}
+
+/// One run of the exe builder: the whole build, or one phase.
+fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome, String> {
     std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
     // Regular files only, as for the port builder.
     let copy = crate::copy_package(r.package, &r.scratch.join("input"))?;
@@ -355,6 +406,7 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     for out in &outputs {
         command.arg(guest(out)?);
     }
+    command.args(phase);
     let ran = crate::run(&mut command, r.wasmtime);
     let text = std::fs::read_to_string(&status);
     match (ran, text) {

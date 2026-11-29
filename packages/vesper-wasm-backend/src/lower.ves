@@ -8,12 +8,12 @@
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
-use self::enc::{Code, ValTy, code_new, function_bytes, vt};
+use self::enc::{Code, ValTy, code_for, function_bytes, vt};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
 use self::ir::{FnInfo, pattern_end};
-use self::module::{Builder, builder_new};
+use self::module::{Builder, builder_new, wide_heap};
 use self::atomics::{atomic_op};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
@@ -291,8 +291,8 @@ pub copy struct HFns {
     cn: u64,
 }
 
-fn em_new(inst: Inst, info: FnInfo) -> Em {
-    let mut code = code_new();
+fn em_new(inst: Inst, info: FnInfo, wide: bool) -> Em {
+    let mut code = code_for(wide);
     code.bytes.reserve(256);
     let mut locals = ChunkSeq::new[ValTy]();
     locals.reserve(32);
@@ -500,7 +500,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
     // Imports precede every declared function.
-    let host = host_new(inout builder, in plan.host);
+    let host = host_new(inout builder, in plan.host, wide_heap(ctx.facts.max_pages));
     let heap = builder.global(0);
     builder.set_heap_global(heap);
     let abort = builder.global(0);
@@ -562,7 +562,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         instructions: 0,
         max_instructions: max_instructions,
         heap_movers: ChunkSeq::new[u8](),
-        cur_fn: em_new(plan_inst0(), info0()),
+        cur_fn: em_new(plan_inst0(), info0(), false),
     }
 }
 
@@ -998,7 +998,7 @@ impl L {
     }
 
     pub fn define_init(inout self) {
-        let alloc_body = alloc_code(self.heap);
+        let alloc_body = alloc_code(self.heap, self.heap_wide());
         self.builder.define(self.alloc, in body_n(2, in alloc_body));
     }
 
@@ -1148,13 +1148,13 @@ impl L {
         let caps = wrapping_add(first, 1);
         let env_tmp = wrapping_add(first, 2);
         let saved = wrapping_add(first, 3);
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         code.get(0);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(C_CAPTURES);
         code.set(caps);
         code.get(0);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(C_EVIDENCE);
         code.tee(evidence);
         code.op(OP_I64_EQZ);
@@ -1176,7 +1176,7 @@ impl L {
         code.open(OP_IF);
         for n in 0..nkeys {
             code.get(evidence);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.load(wrapping_mul(8, n));
             code.tee(env_tmp);
             code.i64_const(0);
@@ -1235,7 +1235,7 @@ impl L {
         let delta: u32 = 2;
         let copy: u32 = 3;
         let scratch: u32 = 4;
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         code.get(value);
         code.get(mark);
         code.op(OP_I64_LT_U);
@@ -1246,7 +1246,7 @@ impl L {
         let shape = self.ctx.shape(ty);
         if shape.kind == SH_STR {
             code.get(value);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.load(0);
             if self.seqs {
                 code.u64_const(LOW32);
@@ -1257,16 +1257,16 @@ impl L {
             code.tee(scratch);
             code.call(self.alloc);
             code.tee(copy);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.get(value);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.get(scratch);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.memory_copy();
             if self.seqs {
                 // The copy holds the bytes only: capacity 0.
                 code.get(copy);
-                code.op(OP_I32_WRAP_I64);
+                code.addr();
                 code.get(scratch);
                 code.i64_const(8);
                 code.op(OP_I64_SUB);
@@ -1293,7 +1293,7 @@ impl L {
         } else if shape.kind == SH_ENUM {
             for variant_index in 0..self.ctx.variant_count(shape) {
                 code.get(value);
-                code.op(OP_I32_WRAP_I64);
+                code.addr();
                 code.load(0);
                 code.u64_const(variant_index);
                 code.op(OP_I64_EQ);
@@ -1332,9 +1332,9 @@ impl L {
         code.set(copy);
         if base > 0 {
             code.get(copy);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.get(value);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.load(0);
             code.store(0);
         }
@@ -1342,7 +1342,7 @@ impl L {
             let field_ty = u32_at(in field_tys, i);
             let offset = add(base, wrapping_mul(8, i));
             code.get(value);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.load(offset);
             code.set(field_value);
             let shape = self.ctx.shape(field_ty);
@@ -1355,7 +1355,7 @@ impl L {
                 code.set(field_value);
             }
             code.get(copy);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.get(field_value);
             code.store(offset);
         }
@@ -1425,16 +1425,16 @@ impl L {
     fn eq_field(inout self, inout code: Code, off: u64, t: u32) eff [Fail[WErr]] {
         let f = self.eq_fn(t);
         code.get(0);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(off);
         code.get(1);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(off);
         code.call(f);
     }
 
     fn eq_body(inout self, ty: u32) -> ChunkSeq[u8] eff [Fail[WErr]] {
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         let lhs: u32 = 0;
         let rhs: u32 = 1;
         let tag: u32 = 2;
@@ -1469,11 +1469,11 @@ impl L {
             }
         } else if shape.kind == SH_ENUM {
             code.get(lhs);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.load(0);
             code.tee(tag);
             code.get(rhs);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.load(0);
             code.op(OP_I64_NE);
             code.open(OP_IF);
@@ -1536,7 +1536,7 @@ impl L {
         let b: u32 = 1;
         let n: u32 = 2;
         let i: u32 = 3;
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         code.get(a);
         code.get(b);
         code.op(OP_I64_EQ);
@@ -1545,7 +1545,7 @@ impl L {
         code.op(OP_RETURN);
         code.op(OP_END);
         code.get(a);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(0);
         if self.seqs {
             code.u64_const(LOW32);
@@ -1553,7 +1553,7 @@ impl L {
         }
         code.tee(n);
         code.get(b);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(0);
         if self.seqs {
             code.u64_const(LOW32);
@@ -1576,7 +1576,7 @@ impl L {
             code.get(wrapping_u32(p));
             code.get(i);
             code.op(OP_I64_ADD);
-            code.op(OP_I32_WRAP_I64);
+            code.addr();
             code.mem(OP_I64_LOAD8_U, 0, 8);
         }
         code.op(OP_I64_NE);
@@ -1603,7 +1603,7 @@ impl L {
         }
         let func = self.builder.declare(in i64s(2), in i64s(1));
         self.h_fmod = func;
-        let mut code = code_new();
+        let mut code = code_for(self.heap_wide());
         fmod_code(inout code);
         self.builder.define(func, in body_n(6, in code));
         func
@@ -1614,7 +1614,7 @@ impl L {
     // `Emit::function`.
     pub fn function(inout self, inst: Inst) -> ChunkSeq[u8] eff [Fail[WErr]] {
         let info = self.ctx.ir.info(inst.fn_index);
-        self.cur_fn = em_new(inst, info);
+        self.cur_fn = em_new(inst, info, self.heap_wide());
         let vars = self.plan.vars(inst);
         self.cur_fn.vars = vars.vars();
         let sig_ref = self.ctx.fn_sig(inst.base);
@@ -1793,13 +1793,13 @@ impl L {
 
     pub fn load(inout self, ptr: u32, off: u64) {
         self.cur_fn.code.get(ptr);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.load(off);
     }
 
     pub fn store(inout self, ptr: u32, off: u64, value: u32) {
         self.cur_fn.code.get(ptr);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.get(value);
         self.cur_fn.code.store(off);
     }
@@ -1897,7 +1897,7 @@ impl L {
         let dst = self.alloc_block(wrapping_mul(8, n));
         for i in 0..n {
             self.cur_fn.code.get(dst);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.load(base, wrapping_mul(8, i));
             self.cur_fn.code.store(wrapping_mul(8, i));
         }
@@ -2316,13 +2316,13 @@ impl L {
             self.cur_fn.code.set(val);
         }
         self.cur_fn.code.get(mark);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.get(start);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.global_get(heap);
         self.cur_fn.code.get(start);
         self.cur_fn.code.op(OP_I64_SUB);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.memory_copy();
         self.cur_fn.code.global_get(heap);
         self.cur_fn.code.get(delta);
@@ -2645,7 +2645,7 @@ impl L {
                 let addr = self.string_literal(text);
                 let value = if self.seq_kind(ty) == SK_VIEW {
                     // A Str literal points past the static String header.
-                    add(addr, 8) | wrapping_shl_u64(self.ctx.names.size(text), 32)
+                    self.literal_view(add(addr, 8), self.ctx.names.size(text))
                 } else {
                     addr
                 };
@@ -2944,7 +2944,7 @@ impl L {
             self.cur_fn.code.i64_const(3);
             self.cur_fn.code.op(OP_I64_SHL);
             self.cur_fn.code.op(OP_I64_ADD);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.load(0);
             self.cur_fn.code.set(dest);
         } else if op == Op::Call {
@@ -3426,7 +3426,7 @@ impl L {
             self.cur_fn.code.i64_const(0);
             self.cur_fn.code.op(OP_ELSE);
             self.cur_fn.code.get(old);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.load(wrapping_mul(8, n));
             self.cur_fn.code.op(OP_END);
             self.cur_fn.code.set(scratch);
@@ -4065,7 +4065,7 @@ impl L {
         self.cur_fn.code.set(scratch);
         self.store(frame, F_DISPATCH, scratch);
         self.cur_fn.code.get(frame);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.store(hfns.pending_offset);
         if state_val != NONE64 {
@@ -4074,7 +4074,7 @@ impl L {
         }
         for n in 0..self.env_globals.len() {
             self.cur_fn.code.get(frame);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.global_get(u32_at(in self.env_globals, n));
             self.cur_fn.code.store(add(hfns.env_offset, wrapping_mul(8, n)));
         }
@@ -4147,7 +4147,7 @@ impl L {
         let base = hfns.env_offset;
         for n in 0..self.env_globals.len() {
             self.cur_fn.code.get(frame);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.load(add(base, wrapping_mul(8, n)));
             self.cur_fn.code.global_set(u32_at(in self.env_globals, n));
         }
@@ -4731,7 +4731,8 @@ impl L {
     // with cap 0 (Rust's layout), so the first write copies it. A `Slice[T]`
     // or `Str` view is `addr | len << 32`. A buffer has one owner (a
     // `ChunkSeq` moves), so writes happen in place; a buffer that grows
-    // moves, and its new address is written back to the receiver's place.
+    // moves unless it ends at the heap's top (`$seq_reserve`), and a new
+    // address is written back to the receiver's place.
     // Rust (src/wasm_backend) lowers no `Op::Seq`.
 
     fn seq_code(in self, pool: u64) -> u8 {
@@ -4950,11 +4951,11 @@ impl L {
             self.cur_fn.code.set(n);
         } else if kind == SK_VIEW {
             self.cur_fn.code.get(buf);
-            self.cur_fn.code.u64_const(LOW32);
+            self.cur_fn.code.u64_const(self.cur_fn.code.view_addr_mask());
             self.cur_fn.code.op(OP_I64_AND);
             self.cur_fn.code.set(addr);
             self.cur_fn.code.get(buf);
-            self.cur_fn.code.i64_const(32);
+            self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
             self.cur_fn.code.op(OP_I64_SHR_U);
             self.cur_fn.code.set(n);
         } else {
@@ -4963,12 +4964,13 @@ impl L {
         (addr, n)
     }
 
-    // The view `a | n << 32`.
+    // The view `a | n << view_shift`.
     fn pack(inout self, a: u32, n: u32) -> u32 {
         let view = self.local();
+        self.view_len_guard(n);
         self.cur_fn.code.get(a);
         self.cur_fn.code.get(n);
-        self.cur_fn.code.i64_const(32);
+        self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
         self.cur_fn.code.op(OP_I64_SHL);
         self.cur_fn.code.op(OP_I64_OR);
         self.cur_fn.code.set(view);
@@ -4984,7 +4986,7 @@ impl L {
             self.cur_fn.code.op(OP_I64_SHL);
         }
         self.cur_fn.code.op(OP_I64_ADD);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
     }
 
     fn elem_load(inout self, base: u32, i: u32, stride: u64) -> u32 {
@@ -5123,7 +5125,7 @@ impl L {
     // Add `delta` to the length of buffer `buf` (its capacity has room).
     fn bump_len(inout self, buf: u32, delta: u32) {
         self.cur_fn.code.get(buf);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.load(buf, 0);
         self.cur_fn.code.get(delta);
         self.cur_fn.code.op(OP_I64_ADD);
@@ -5133,7 +5135,7 @@ impl L {
     // Set the length of buffer `buf` to `n`, keeping its capacity.
     fn set_len(inout self, buf: u32, n: u32) {
         self.cur_fn.code.get(buf);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.load(buf, 0);
         self.cur_fn.code.u64_const(HIGH32);
         self.cur_fn.code.op(OP_I64_AND);
@@ -5178,13 +5180,13 @@ impl L {
         self.cur_fn.code.set(grown_addr);
         self.elem_addr(grown_addr, len, stride);
         self.cur_fn.code.get(src);
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.get(n);
         if stride == 8 {
             self.cur_fn.code.i64_const(3);
             self.cur_fn.code.op(OP_I64_SHL);
         }
-        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.addr();
         self.cur_fn.code.memory_copy();
         self.bump_len(grown, n);
     }
@@ -5248,7 +5250,7 @@ impl L {
             self.cur_fn.code.call(self.alloc);
             self.cur_fn.code.set(dest);
             self.cur_fn.code.get(dest);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.get(cap);
             self.cur_fn.code.i64_const(32);
             self.cur_fn.code.op(OP_I64_SHL);
@@ -5325,7 +5327,7 @@ impl L {
             // An element view (`swap(inout s[i], ..)`) writes here.
             let addr = self.local();
             self.elem_addr(base, index, stride);
-            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            self.cur_fn.code.addr_value();
             self.cur_fn.code.set(addr);
             set64(
                 inout self.cur_fn.elems,
@@ -5351,7 +5353,7 @@ impl L {
             self.cur_fn.code.open(OP_IF);
             if view {
                 self.elem_addr(base, index, stride);
-                self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+                self.cur_fn.code.addr_value();
                 self.cur_fn.code.set(addr);
                 set64(
                     inout self.cur_fn.elems,
@@ -5423,7 +5425,7 @@ impl L {
             self.check_interval(lo, hi, n);
             let start = self.local();
             self.elem_addr(base, lo, stride);
-            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            self.cur_fn.code.addr_value();
             self.cur_fn.code.set(start);
             let len = self.local();
             self.cur_fn.code.get(hi);
@@ -5616,7 +5618,7 @@ impl L {
                 // Byte `i` of the value, low first; `big` stores it at the
                 // mirrored offset.
                 self.cur_fn.code.get(addr);
-                self.cur_fn.code.op(OP_I32_WRAP_I64);
+                self.cur_fn.code.addr();
                 self.cur_fn.code.get(val);
                 self.cur_fn.code.u64_const(wrapping_mul(i, 8));
                 self.cur_fn.code.op(OP_I64_SHR_U);
@@ -5649,7 +5651,7 @@ impl L {
         for i in 0..bytes {
             self.cur_fn.code.get(val);
             self.cur_fn.code.get(addr);
-            self.cur_fn.code.op(OP_I32_WRAP_I64);
+            self.cur_fn.code.addr();
             self.cur_fn.code.mem(
                 OP_I64_LOAD8_U,
                 0,
@@ -5688,7 +5690,7 @@ fn inc32(x: u32) -> u32 {
 fn tramp_operands(inout code: Code, ncaps: u64, arity: u64, caps: u32) {
     for k in 0..ncaps {
         code.get(caps);
-        code.op(OP_I32_WRAP_I64);
+        code.addr();
         code.load(wrapping_mul(8, k));
     }
     for k in 0..arity {

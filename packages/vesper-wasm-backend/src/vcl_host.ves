@@ -19,6 +19,7 @@ use @vesper/check-data::types::{TyPass};
 use self::enc::{ValTy, vt};
 use self::err::{WErr, werr};
 use self::lower::{Cell, L};
+use self::host::{abi_call, abi_reset_code, abi_stage};
 use self::module::{Builder};
 use self::vcl::{vcl_count, vcl_row};
 
@@ -27,6 +28,7 @@ const OP_SELECT: u8 = 27;
 const OP_I64_LOAD32_U: u8 = 53;
 const OP_I64_NE: u8 = 82;
 const OP_I64_MUL: u8 = 126;
+const OP_I64_AND: u8 = 131;
 const OP_I64_SHR_U: u8 = 136;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
@@ -71,8 +73,6 @@ const NAME_ARITY_SUFFIX: u8 = 36;
 // snake_case to kebab-case.
 const CHAR_UNDERSCORE: u8 = 95;
 const CHAR_DASH: u8 = 45;
-// A slice view is `addr | len << 32`.
-const SLICE_LEN_SHIFT: i64 = 32;
 // Memory sizes: a byte and a word element, a 32-bit result, a canonical
 // ABI list (pointer and length, each 32 bits, at these offsets, loaded
 // with 2^2 alignment), and an `Option` block {tag, some box}.
@@ -280,6 +280,26 @@ impl L {
     // (src/vcl_host.ves) on the arguments marshalled by the row's shapes,
     // with handed-back slices copied over the caller's buffers and `Option`
     // results built here.
+    // A wide heap's copy of the slice `view` (elements of `size` bytes) in
+    // the canonical ABI window; returns the local holding its address.
+    fn stage_view(inout self, view: u32, size: u64) -> u32 {
+        let src = self.local();
+        let n = self.local();
+        let dst = self.local();
+        self.cur_fn.code.get(view);
+        self.cur_fn.code.u64_const(self.cur_fn.code.view_addr_mask());
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.set(src);
+        self.cur_fn.code.get(view);
+        self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
+        self.cur_fn.code.op(OP_I64_SHR_U);
+        self.cur_fn.code.u64_const(size);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.set(n);
+        abi_stage(inout self.cur_fn.code, in self.host, src, n, dst);
+        dst
+    }
+
     pub fn vcl_call(
         inout self,
         dest_val: u64,
@@ -321,6 +341,12 @@ impl L {
         let ret = byte(in ret_field.as_slice(), 0);
         let mut cells = ChunkSeq::new[Cell]();
         let vals = self.host_args(inc(operands), in passes, in tys, inout cells);
+        // A wide heap hands the host copies in the canonical ABI window.
+        let wide = self.cur_fn.code.is_wide();
+        if wide {
+            abi_reset_code(inout self.cur_fn.code, in self.host);
+        }
+        let mut staged = ChunkSeq::new[u32]();
         // The views of the handed-back slices, in parameter order.
         let mut backs = ChunkSeq::new[u32]();
         let mut back_sizes = ChunkSeq::new[u64]();
@@ -345,6 +371,7 @@ impl L {
                     self.load(handle, 0);
                     self.cur_fn.code.set(handle);
                 }
+                staged.push(NONE32);
                 args.push(handle);
             } else if slice_size(shape) != 0 {
                 // A slice is its packed view `address | length << 32`; an
@@ -361,8 +388,14 @@ impl L {
                     backs.push(view);
                     back_sizes.push(slice_size(shape));
                 }
+                if wide {
+                    staged.push(self.stage_view(view, slice_size(shape)));
+                } else {
+                    staged.push(NONE32);
+                }
                 args.push(view);
             } else {
+                staged.push(NONE32);
                 args.push(v);
             }
         }
@@ -372,11 +405,17 @@ impl L {
                 Option::None => 0,
             };
             let arg = u32_at(in args, k);
-            self.cur_fn.code.get(arg);
+            self.cur_fn.code.get(
+                if wide && slice_size(shape) != 0 {
+                    u32_at(in staged, k)
+                } else {
+                    arg
+                }
+            );
             if slice_size(shape) != 0 {
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
                 self.cur_fn.code.get(arg);
-                self.cur_fn.code.i64_const(SLICE_LEN_SHIFT);
+                self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
                 self.cur_fn.code.op(OP_I64_SHR_U);
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
             } else if shape == SHAPE_WORD32 {
@@ -389,12 +428,17 @@ impl L {
         }
         let import = wrapping_add(self.host.i_vcl, wrapping_u32(row));
         let ret_val = self.local();
-        self.cur_fn.code.call(import);
+        if wide {
+            let saved = self.local();
+            abi_call(inout self.cur_fn.code, in self.host, import, saved);
+        } else {
+            self.cur_fn.code.call(import);
+        }
         if through_memory {
             let offsets = result_offsets(row);
             let mut part: u64 = 0;
             if ret == RET_WORD32 || ret == RET_WORD64 || ret == RET_OPTION {
-                self.cur_fn.code.i32_const(wrapping_i64(self.host.ret_area));
+                self.cur_fn.code.addr_const(self.host.ret_area);
                 if ret == RET_WORD32 {
                     self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, 0);
                 } else {
@@ -410,15 +454,20 @@ impl L {
                 let at = add(self.host.ret_area, u64_at(in offsets, add(part, j)));
                 // memory.copy(view address, list address, list length * size)
                 self.cur_fn.code.get(u32_at(in backs, j));
-                self.cur_fn.code.op(OP_I32_WRAP_I64);
-                self.cur_fn.code.i32_const(wrapping_i64(at));
+                if wide {
+                    self.cur_fn.code.u64_const(self.cur_fn.code.view_addr_mask());
+                    self.cur_fn.code.op(OP_I64_AND);
+                } else {
+                    self.cur_fn.code.op(OP_I32_WRAP_I64);
+                }
+                self.cur_fn.code.addr_const(at);
                 self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_PTR_OFFSET);
-                self.cur_fn.code.op(OP_I32_WRAP_I64);
-                self.cur_fn.code.i32_const(wrapping_i64(at));
+                self.cur_fn.code.addr();
+                self.cur_fn.code.addr_const(at);
                 self.cur_fn.code.mem(OP_I64_LOAD32_U, ALIGN_WORD32, LIST_LEN_OFFSET);
                 self.cur_fn.code.i64_const(wrapping_i64(u64_at(in back_sizes, j)));
                 self.cur_fn.code.op(OP_I64_MUL);
-                self.cur_fn.code.op(OP_I32_WRAP_I64);
+                self.cur_fn.code.addr();
                 self.cur_fn.code.memory_copy();
             }
         } else if ret == RET_WORD32 {
@@ -429,6 +478,9 @@ impl L {
             self.cur_fn.code.set(ret_val);
         } else {
             self.cur_fn.code.set(ret_val);
+        }
+        if wide {
+            abi_reset_code(inout self.cur_fn.code, in self.host);
         }
         self.writeback(in cells);
         if ret == RET_OPTION {

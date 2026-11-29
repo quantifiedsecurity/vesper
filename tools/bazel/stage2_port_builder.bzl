@@ -28,7 +28,7 @@ _READ = [".ves", ".toml", ".vsys"]
 
 Stage2CompilerInfo = provider(fields = {"precompiled": "The Stage 2 compiler precompiled for the execution platform."})
 
-def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False):
+def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0):
     files = [
         f
         for f in package.files.to_list()
@@ -46,6 +46,8 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     args.add(_package_path(package))
     args.add(output)
     args.add(manifest)
+    if heap_pages:
+        args.add(str(heap_pages))
     ctx.actions.run(
         executable = ctx.executable._port_tool,
         tools = [ctx.executable._wasmtime],
@@ -106,7 +108,16 @@ def _stage2_port_builder_impl(ctx):
     core = ctx.actions.declare_file(ctx.label.name + "_core.wasm")
     path = _package_path(package)
     compiler = ctx.attr.compiler[Stage2CompilerInfo].precompiled
-    _stage2_run(ctx, compiler, package, core, "Stage2PortBuilder", "Building %s with Stage 2" % path, precompiled = True)
+    _stage2_run(
+        ctx,
+        compiler,
+        package,
+        core,
+        "Stage2PortBuilder",
+        "Building %s with Stage 2" % path,
+        precompiled = True,
+        heap_pages = ctx.attr.heap_pages,
+    )
     out = ctx.outputs.out
     plug = ctx.actions.args()
     plug.add("plug", core)
@@ -137,6 +148,11 @@ stage2_port_builder = rule(
             allow_files = True,
             mandatory = True,
             doc = "//crates/vesper-cranelift-component:component.",
+        ),
+        "heap_pages": attr.int(
+            default = 0,
+            doc = "Wasm pages for the built component's heap (VESPER_STAGE2_HEAP_PAGES); " +
+                  "more than 65536 gives it a 64-bit heap (#3008). 0 keeps Stage 2's default.",
         ),
         "out": attr.output(mandatory = True, doc = "The composed component (`//:vesper-port-builder.wasm`)."),
         "precompiled": attr.output(doc = "The composed component precompiled for the execution platform."),
