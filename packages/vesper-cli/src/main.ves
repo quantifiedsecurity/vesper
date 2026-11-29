@@ -1,19 +1,23 @@
 // @vesper/cli: the `vesper` command line with no Rust in it (Stage 2
 // retirement slice 4g, #2831). Stage 2 builds this package into a native
 // executable through @vesper/exe-builder, and the host links it against
-// the C library alone (`cc <object> -o vesper -lm`).
+// the C library (`cc <object> -o vesper -lm`) and, since `build` (#2918),
+// the Cranelift shim (vesper-cranelift-sys). For wasm32-wasip2 it is
+// composed with the Cranelift component (`//:vesper-cli.wasm`).
 //
 // It answers what runs in Vesper without the Rust CLI around it: no
 // arguments and `--help` print the help, and `--version` the banner, byte
 // for byte as `vesper` does (@vesper/driver::cli). Every command says it
-// is not here yet and exits with 1. The commands whose engines are already
+// is not here yet and exits with 1, except `build` of a package's native
+// executable (build.ves, #2918). The commands whose engines are already
 // Vesper join as Stage 2 builds them natively: `fmt` (@vesper/fmt, waiting
 // on sequence and string bodies in the native walk), then `run`, `emit ir`,
 // `ebpf check`, the verified build and the `lsp` loop.
-use @vesper/driver::{eq};
+use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper-std/env::{arg_bytes, arg_count, os_name};
 use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
+use self::build::run_build;
 
 // Exit statuses: Rust's for a failed command, and for a panicking `main`
 // (a failed print, as `print!` panics).
@@ -25,6 +29,7 @@ const EXIT_PANIC: u64 = 101;
 const ARG_COMMAND: u64 = 1;
 const NOT_YET: Str = ": not yet in the Rust-free vesper (#2831)\n";
 const ERROR_PREFIX: Str = "vesper: ";
+const BUILD: Str = "build";
 
 fn arg(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     match arg_bytes(i) {
@@ -43,7 +48,17 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     EXIT_FAILED
 }
 
-fn route() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+// The arguments after the program name: the command, then its own.
+fn command_args() -> Args eff [Ffi[StdEnv]] {
+    let mut args = args_new();
+    for i in ARG_COMMAND..arg_count() {
+        let a = arg(i);
+        args_push(inout args, in a.as_slice());
+    }
+    args
+}
+
+fn route() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
     if arg_count() <= ARG_COMMAND {
         write_stdout(in cli_help().as_bytes());
         return EXIT_OK;
@@ -59,10 +74,14 @@ fn route() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         write_stdout(in banner.as_slice());
         return EXIT_OK;
     }
+    if eq(in name, in BUILD) {
+        let args = command_args();
+        return run_build(in args);
+    }
     not_yet(in name)
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift]] {
     handle Fail[IoError] in {
         route()
     } with {
