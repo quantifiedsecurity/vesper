@@ -13,7 +13,7 @@ use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
 use self::ir::{FnInfo, pattern_end};
-use self::module::{Builder, builder_new};
+use self::module::{Builder, builder_new, wide_heap};
 use self::atomics::{atomic_op};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
@@ -500,7 +500,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
     // Imports precede every declared function.
-    let host = host_new(inout builder, in plan.host);
+    let host = host_new(inout builder, in plan.host, wide_heap(ctx.facts.max_pages));
     let heap = builder.global(0);
     builder.set_heap_global(heap);
     let abort = builder.global(0);
@@ -2639,7 +2639,7 @@ impl L {
                 let addr = self.string_literal(text);
                 let value = if self.seq_kind(ty) == SK_VIEW {
                     // A Str literal points past the static String header.
-                    add(addr, 8) | wrapping_shl_u64(self.ctx.names.size(text), 32)
+                    self.literal_view(add(addr, 8), self.ctx.names.size(text))
                 } else {
                     addr
                 };
@@ -4941,11 +4941,11 @@ impl L {
             self.cur_fn.code.set(n);
         } else if kind == SK_VIEW {
             self.cur_fn.code.get(buf);
-            self.cur_fn.code.u64_const(LOW32);
+            self.cur_fn.code.u64_const(self.cur_fn.code.view_addr_mask());
             self.cur_fn.code.op(OP_I64_AND);
             self.cur_fn.code.set(addr);
             self.cur_fn.code.get(buf);
-            self.cur_fn.code.i64_const(32);
+            self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
             self.cur_fn.code.op(OP_I64_SHR_U);
             self.cur_fn.code.set(n);
         } else {
@@ -4954,12 +4954,13 @@ impl L {
         (addr, n)
     }
 
-    // The view `a | n << 32`.
+    // The view `a | n << view_shift`.
     fn pack(inout self, a: u32, n: u32) -> u32 {
         let view = self.local();
+        self.view_len_guard(n);
         self.cur_fn.code.get(a);
         self.cur_fn.code.get(n);
-        self.cur_fn.code.i64_const(32);
+        self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
         self.cur_fn.code.op(OP_I64_SHL);
         self.cur_fn.code.op(OP_I64_OR);
         self.cur_fn.code.set(view);
