@@ -160,6 +160,7 @@ fn qualified_paths_agree_in_the_evaluator_jit_and_executable() {
             (
                 "src/lib.ves",
                 "use self::codec::reader::{u64 as read_u64};
+use @demo::dep::twice as double;
 pub use self::codec::enc::run as encode;
 pub fn main() -> u64 {
     let p = self::codec::shape::Point { x: 1, y: 2 };
@@ -169,7 +170,7 @@ pub fn main() -> u64 {
         self::codec::shape::Tag::Big => 0,
     };
     let a = wrapping_add(self::codec::enc::run(p.x), self::codec::dec::run(q.y));
-    let b = wrapping_add(@demo/dep::base(), @demo/dep::twice(t));
+    let b = wrapping_add(@demo::dep::base(), double(t));
     let c: u64 = read_u64(1);
     wrapping_add(wrapping_add(a, b), wrapping_add(c, encode(1)))
 }

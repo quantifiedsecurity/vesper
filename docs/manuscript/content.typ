@@ -288,9 +288,10 @@ The following are design intentions; the productions and examples do not yet est
 Module         ::= ( UseDecl | Attr* Item | TestBlock )* ;
 TestBlock      ::= 'test' '{' ( UseDecl | Attr* Item )* '}' ;
 UseDecl        ::= Vis? 'use' UseRoot ( '::' LowerIdent )* '::' UseTarget ';' ;
-UseRoot        ::= '@' LowerIdent ( '-' LowerIdent )* '/' LowerIdent  (* dependency *)
+UseRoot        ::= '@' PackagePart ( '::' | '/' ) PackagePart  (* dependency *)
                  | 'self'                              (* this package's root *)
                  | 'super' ( '::' 'super' )* ;         (* an ancestor module *)
+PackagePart    ::= LowerIdent ( '-' LowerIdent )* ;
 UseTarget      ::= UseName | '{' UseName ( ',' UseName )* ','? '}' ;
 UseName        ::= ( UpperIdent | LowerIdent ) ( 'as' ( UpperIdent | LowerIdent ) )? ;
 Attr           ::= '@' LowerIdent ( '(' AttrArgs? ')' )?
@@ -628,7 +629,7 @@ The shorthand lint rewrites `field: field` only when both spellings name the sam
 
 ==== Names, generics, macros and FFI
 
-Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles. Module paths use `::` uniformly. After `@`, the first two components name the scope and package. For example, `use @vesper-std::collections::flat_table as ft;` aliases the `flat_table` module of `@vesper-std/collections`.
+Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles. Allow a module import such as `use @vesper-std::collections::flat_table as ft;` to bind `ft` as an alias for the `flat_table` module of `@vesper-std/collections`.
 
 Type arguments may attach to an upper-case path segment, as in `ChunkSeq[u8]::with_capacity(n)`. In call position, `[` followed by an upper-case type name, a primitive type, `eff` or `@` opens generic arguments. Use `eff r` for a row and `@n` for a value. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. `[T as Trait]::Assoc` is the qualified associated type spelling. Resolve traits and models in their declaring modules, make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly, and limit named model selection to the body of `with model ByX { ... }`.
 
@@ -3266,11 +3267,11 @@ export_lean4_specs = ["src/wal_txn.ves"]
 
 *Path dependencies (implemented).* A `[dependencies]` entry with a `path` names a local package directory, relative to the manifest: `"@demo/geometry" = { version = "^0.1", path = "../geometry" }`. The dependency's `Loom.toml` must declare the same package name and a version that satisfies `version`. The checker assembles the root package and its dependency closure into one compilation unit; a cycle between packages, a package loaded from two directories, or an entry without a `path` (registry dependencies are not implemented yet) is an error. `vesper check`, `run`, `jit`, `build` and `emit` accept a package directory in place of a source file.
 
-*Modules and imports (implemented in `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. A module sees its own top-level declarations and the items it imports. A `UseDecl` names a package (`@scope/name`, which must be a `[dependencies]` entry of the importing package, or `self` for the importing package), then a module path, then one item or a braced list of items, each optionally renamed with `as`:
+*Modules and imports (implemented in `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. A module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, then a module path, then one item or a braced list of items, each optionally renamed with `as`. After `@`, the adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`. Source also accepts `@scope/name`. Both forms use the same package identity. Use `self` for the importing package.
 
 ```vesper
-use @vesper-std/collections::{ChunkSeq, CacheBTree};
-use @demo/geometry::shapes::{Shape, area as shape_area};
+use @vesper-std::collections::{ChunkSeq, CacheBTree};
+use @demo::geometry::shapes::{Shape, area as shape_area};
 use self::util::clamp;
 ```
 
@@ -3278,7 +3279,7 @@ Only `Vis`-marked (`pub`) functions, types, effects, constants and value enums c
 
 *Namespaces.* A function lives in the value namespace, an effect in the type namespace, and a struct or enum in both (its name is a type, a struct's name is also its constructor, and `E::V` starts at the type). An import binds its name only in the namespaces of the item it names, so `use self::reader::u64;` makes `u64(x)` the imported function while `u64` in a type is still the scalar type.
 
-*Qualified paths.* Wherever an item name may appear, in an expression, a struct literal, a type, an effect row or a pattern, a `Path` may start with a `PathRoot`: `self::` (the package root), `super::` (the parent of the current module, repeatable) or `@scope/name::` (a dependency). The longest prefix of the following segments that is a module selects the module, the next segment is the item, and any further segments are an associated function or variant of it, as in `self::codec::shape::Point::new(3)` and `self::codec::shape::Tag::Small(n)`. A path needs no `use`, and it follows the import rules: the item must be `pub` unless the path names the current module (`E0112`), and an unknown module or item is `E0111`. `super` above the package root is `E0111`. A `.vsys` library is not an item: every module of the package names it directly (`Lib::f(..)`, `eff [Ffi[Lib]]`), with no import.
+*Qualified paths.* Wherever an item name may appear, in an expression, a struct literal, a type, an effect row or a pattern, a `Path` may start with a `PathRoot`. Use `self::` for the package root, `super::` for the parent of the current module, or `@scope::name::` for a dependency. Consecutive `super` components each name a parent. The longest prefix of the following segments that is a module selects the module, the next segment is the item, and any further segments are an associated function or variant of it, as in `self::codec::shape::Point::new(3)` and `self::codec::shape::Tag::Small(n)`. A path needs no `use`, and it follows the import rules: the item must be `pub` unless the path names the current module (`E0112`), and an unknown module or item is `E0111`. `super` above the package root is `E0111`. A `.vsys` library is not an item: every module of the package names it directly (`Lib::f(..)`, `eff [Ffi[Lib]]`), with no import.
 
 *Re-exports.* `pub use` binds its names like `use` and also makes them items of the importing module that other modules may import or reach by path; a chain of re-exports resolves to the original item. A library package's exports are the `pub` functions of its root module, so the root module exports a submodule's or a dependency's function by re-exporting it: `pub use self::frontier::{advance, merge as frontier_merge};` exports `vesper_<library>_advance` and `vesper_<library>_frontier_merge`. A re-exported item takes its root name everywhere, so one item has one exported name: re-exporting it twice from the root module is an ambiguity error (`E0113`). Submodule items that are not re-exported stay internal, under the collision-free internal names above.
 

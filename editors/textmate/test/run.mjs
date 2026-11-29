@@ -202,6 +202,12 @@ for (const op of ["??", "!?"]) {
   assert(optionScopes.slice(start, start + op.length)
     .every((stack) => stack.includes("keyword.operator.question.vesper")), op);
 }
+const pathProbe = "@vesper-std::collections::flat_table";
+const pathScopes = scopes(pathProbe);
+const pathStart = pathProbe.lastIndexOf("::");
+assert(pathScopes.slice(0, pathStart)
+  .every((stack) => stack.includes("entity.name.namespace.package.vesper")));
+assert(!pathScopes[pathStart + 2].includes("entity.name.namespace.package.vesper"));
 const castProbe = "value as% u8 :> u64 as? u32 as| u16";
 const castScopes = scopes(castProbe);
 for (const operator of ["as%", ":>", "as?", "as|"]) {
