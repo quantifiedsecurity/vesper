@@ -1,0 +1,224 @@
+// The Rust-free vesper's host (#2922): @vesper/driver-front's host module
+// (packages/vesper-driver-front/src/host.ves) as @vesper/cli's Stage 2
+// build replaces it (`stage2-override`). It has the same items. Each pass
+// it runs in Vesper keeps its state in the session; every other pass fails
+// with `NOT_YET` as its message, so the command exits 1 with
+// `vesper: <NOT_YET>` on stderr. Only Stage 2 builds this file: the Rust
+// loader never reads it.
+use @vesper/driver::{parse, parsed_ok, slot_input};
+use @vesper/driver::cli::{cli_help};
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper/check-diagnostics::{CheckedFields, checked_fields};
+use super::{read_args, value};
+use self::front::{report_of};
+
+// A pass the Rust-free vesper does not run yet.
+const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
+// `dh_print`'s stream for stdout (`stdout_stream` of lib.ves).
+const STREAM_STDOUT: u32 = 1;
+// A pass's answers: done (no count), failed with the session's text.
+const PASS_DONE: i64 = 0;
+const PASS_FAILED: i64 = -1;
+// `dh_front_begin`: the driver parses a standalone source itself.
+const FRONT_IN_DRIVER: u32 = 1;
+// The passes this host answers (`step_*` of lib.ves and `part_*` of
+// check.ves).
+const STEP_LOAD: u32 = 2;
+const STEP_PACKAGE_VSYS: u32 = 7;
+const STEP_CHECK_UNTYPED: u32 = 28;
+const STEP_CHECK_TENSOR: u32 = 29;
+const STEP_CHECK_FRONTEND: u32 = 30;
+const STEP_CHECK_USES: u32 = 31;
+const STEP_CHECK_FINISH: u32 = 32;
+const STEP_CHECK_REPORT: u32 = 33;
+
+// The session: a pass's text, the source the load read, the parse's
+// words and sugar expansion, the check's diagnostics (their count and
+// `push_diag_fields` bytes), and the options the command was run with.
+pub struct HostSession {
+    text: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+    words: ChunkSeq[u64],
+    expansion: ChunkSeq[u64],
+    count: u64,
+    fields: ChunkSeq[u8],
+    file: ChunkSeq[u8],
+    json: bool,
+    include_tests: bool
+}
+
+// An empty session.
+pub fn host_session_new() -> HostSession {
+    HostSession {
+        text: ChunkSeq::new[u8](),
+        source: ChunkSeq::new[u8](),
+        words: ChunkSeq::new[u64](),
+        expansion: ChunkSeq::new[u64](),
+        count: 0,
+        fields: ChunkSeq::new[u8](),
+        file: ChunkSeq::new[u8](),
+        json: false,
+        include_tests: false
+    }
+}
+
+// `text` on stdout (1) or stderr (2); a failed write is dropped, as the
+// Rust CLI's `print!` would end the process anyway.
+pub fn dh_print(stream: u32, in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        if stream == STREAM_STDOUT {
+            write_stdout(in text);
+        } else {
+            write_stderr(in text);
+        }
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    };
+}
+
+// The CLI's help.
+pub fn dh_help() eff [Ffi[StdFs]] {
+    dh_print(STREAM_STDOUT, in cli_help().as_bytes());
+}
+
+// The hybrid's stats only.
+pub fn dh_commands_answered() {}
+
+// Opens the session: the options the driver parsed, read again from the
+// arguments (the record is the hybrid's encoding).
+pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdEnv]] {
+    let args = match read_args() {
+        Option::Some(a) => a,
+        Option::None => return false,
+    };
+    let p = parse(in args);
+    if p.status != parsed_ok() {
+        return false;
+    }
+    let o = p.options;
+    s.file = value(in o, slot_input());
+    s.json = o.json;
+    s.include_tests = o.include_tests;
+    true
+}
+
+pub fn dh_close(inout s: HostSession) {}
+
+// `NOT_YET` as the failed pass's message.
+fn not_yet(inout s: HostSession) -> i64 {
+    s.text.clear();
+    s.text.extend(in NOT_YET.as_bytes());
+    PASS_FAILED
+}
+
+// The check's diagnostics of the session's standalone source, from the
+// Vesper checker (@vesper/check-diagnostics); `NOT_YET` when it declines
+// the source, when the parse was a sugar expansion, or with the test
+// blocks included.
+fn check_frontend(inout s: HostSession) -> i64 {
+    if s.expansion.len() != 0 || s.include_tests {
+        return not_yet(inout s);
+    }
+    let text = match String::from_utf8(in s.source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
+    };
+    match checked_fields(in text.as_str()) {
+        CheckedFields::Fields(count, fields) => {
+            s.count = count;
+            s.fields = fields;
+            PASS_DONE
+        },
+        CheckedFields::Declined(_) => not_yet(inout s),
+    }
+}
+
+// `CheckReport`: the diagnostics' report as the session's text, and their
+// count.
+fn check_report(inout s: HostSession) -> i64 {
+    if s.count == 0 {
+        return PASS_DONE;
+    }
+    let text = match String::from_utf8(in s.source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
+    };
+    let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fields.extend(in s.fields.as_slice());
+    match report_of(in text.as_str(), in s.file.as_slice(), in fields, s.json) {
+        Option::Some(report) => {
+            s.text = report;
+            wrapping_i64(s.count)
+        },
+        Option::None => not_yet(inout s),
+    }
+}
+
+// Pass `which` with its argument: its count or 0, or -1 with its error
+// message as the session's text.
+pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 {
+    if which == STEP_LOAD {
+        s.source.clear();
+        s.source.extend(in arg);
+        return PASS_DONE;
+    }
+    if which == STEP_PACKAGE_VSYS
+        || which == STEP_CHECK_UNTYPED
+        || which == STEP_CHECK_TENSOR
+        || which == STEP_CHECK_USES
+        || which == STEP_CHECK_FINISH
+    {
+        return PASS_DONE;
+    }
+    if which == STEP_CHECK_FRONTEND {
+        return check_frontend(inout s);
+    }
+    if which == STEP_CHECK_REPORT {
+        return check_report(inout s);
+    }
+    not_yet(inout s)
+}
+
+// The session's text.
+pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in s.text.as_slice());
+    out
+}
+
+// The parse the driver ran itself.
+pub fn dh_parsed(inout s: HostSession, in words: Slice[u64]) -> i64 {
+    s.words.clear();
+    s.words.extend(in words);
+    PASS_DONE
+}
+
+// The parse of a sugar expansion the driver ran itself.
+pub fn dh_parsed_sugar(
+    inout s: HostSession,
+    in words: Slice[u64],
+    in expansion: Slice[u64]
+) -> i64 {
+    s.words.clear();
+    s.words.extend(in words);
+    s.expansion.clear();
+    s.expansion.extend(in expansion);
+    PASS_DONE
+}
+
+// A package graph: not yet.
+pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 {
+    not_yet(inout s)
+}
+
+// The driver parses a standalone source itself.
+pub fn dh_front_begin() -> u32 {
+    FRONT_IN_DRIVER
+}
+
+// `text` on stdout as the command's output.
+pub fn dh_write(inout s: HostSession, in text: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    dh_print(STREAM_STDOUT, in text);
+    PASS_DONE
+}
