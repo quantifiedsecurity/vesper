@@ -19,10 +19,8 @@ use super::{Registry, Swap, check_words, env_off, ir_words, on, pass};
 /// Programs the Vesper eBPF backend compiled, and left to Rust.
 static EBPF_CALLS: AtomicU64 = AtomicU64::new(0);
 static EBPF_DECLINED: AtomicU64 = AtomicU64::new(0);
-/// `vesper build --target bpf` runs the Vesper driver encoded for building
-/// in Vesper (#1895), and how many of those fell back to the Rust pass.
+/// `vesper build --target bpf` runs encoded for the Vesper driver (#1895).
 pub(crate) static DRIVER_EBPF_INPUTS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static DRIVER_EBPF_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// The `ebpf` hook of `vesper::codegen_swap` from `modules/ebpf_backend`
 /// (#1290): `@vesper/ebpf-backend` compiles the world from Place IR and
@@ -46,16 +44,13 @@ fn vesper_ebpf(
 /// The `ebpf` swap's input for `vesper build --target bpf`, which the Vesper
 /// driver compiles, verifies and writes itself (#1895): the source parsed
 /// and checked as `ebpf_backend::compile_source` does. Returns diagnostics
-/// for the Vesper driver to render, or `Ok(None)` if the swap is off or
-/// the world cannot be encoded.
+/// for the Vesper driver to render, or `Ok(None)` if the world cannot
+/// be encoded.
 pub(crate) fn ebpf_build_input(
     input: &str,
     source: &str,
     entry: &str,
 ) -> Result<Option<Vec<u8>>, Vec<vesper::ast::Diagnostic>> {
-    if vesper::codegen_swap::installed().ebpf.is_none() || env_off("VESPER_HYBRID_DRIVER_EBPF") {
-        return Ok(None);
-    }
     let options = vesper::ebpf_backend::Options {
         entry: entry.to_owned(),
         file: std::path::Path::new(input)
@@ -85,15 +80,12 @@ pub(super) fn register(r: &mut Registry) {
 }
 
 pub(super) fn report() {
-    let fallbacks = DRIVER_EBPF_FALLBACKS.load(Relaxed);
     let built = if crate::driver::COMPLETED.load(Relaxed) {
-        DRIVER_EBPF_INPUTS.load(Relaxed).saturating_sub(fallbacks)
+        DRIVER_EBPF_INPUTS.load(Relaxed)
     } else {
         0
     };
-    eprintln!(
-        "vesper-hybrid: driver built {built} eBPF objects in Vesper ({fallbacks} fell back to Rust)",
-    );
+    eprintln!("vesper-hybrid: driver built {built} eBPF objects in Vesper",);
     eprintln!(
         "vesper-hybrid: eBPF backend compiled {} programs from Vesper ({} declined)",
         EBPF_CALLS.load(Relaxed),

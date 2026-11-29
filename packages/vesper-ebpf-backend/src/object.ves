@@ -75,7 +75,16 @@ const D_MAP: u64 = 2;
 const D_VERIFY: u64 = 3;
 pub const D_LINE: u64 = 4;
 const VERIFY_REJECTED: u64 = 1;
+const VERIFY_DECODE_ERROR: u64 = 2;
 const VERIFY_NO_INSN: u64 = 18446744073709551615;
+const DECODE_TRUNCATED: u64 = 0;
+const DECODE_BAD_REGISTER: u64 = 1;
+const DECODE_BAD_OPCODE: u64 = 2;
+const DECODE_RESERVED_FIELD: u64 = 3;
+const DECODE_FIELD_MASK: u64 = 3;
+const HEX: Str = "0123456789abcdef";
+const HEX_BASE: u64 = 16;
+const VERIFIER_REJECTION: Str = "eBPF verifier model rejected the program: ";
 const UTF8_CONTINUATION_START: u8 = 128;
 const UTF8_CONTINUATION_END: u8 = 191;
 
@@ -325,6 +334,54 @@ fn seq64(in seq: ChunkSeq[u64], i: u64) -> u64 {
 
 // ----------------------------------------------------------------- verify
 
+fn insn_site(inout diagnostic: ChunkSeq[u8], insn: u64) {
+    diagnostic.extend(in "insn ".as_bytes());
+    push_decimal(inout diagnostic, insn);
+    diagnostic.extend(in ": ".as_bytes());
+}
+
+// The verifier wraps DecodeError::Display in VerifyError::Display.
+fn decode_diagnostic(in words: ChunkSeq[u64], inout diagnostic: ChunkSeq[u8]) {
+    let variant = seq64(in words, 1);
+    let position = seq64(in words, 2);
+    let detail = seq64(in words, 3);
+    diagnostic.extend(in VERIFIER_REJECTION.as_bytes());
+    if variant != DECODE_TRUNCATED {
+        insn_site(inout diagnostic, position);
+    }
+    diagnostic.extend(in "[decode.invalid] ".as_bytes());
+    if variant == DECODE_TRUNCATED {
+        diagnostic.extend(in "program length ".as_bytes());
+        push_decimal(inout diagnostic, position);
+        diagnostic.extend(in " is not a multiple of 8".as_bytes());
+        return;
+    }
+    insn_site(inout diagnostic, position);
+    match variant {
+        DECODE_BAD_REGISTER => {
+            diagnostic.extend(in "invalid register ".as_bytes());
+            push_decimal(inout diagnostic, detail);
+        },
+        DECODE_BAD_OPCODE => {
+            diagnostic.extend(in "invalid opcode 0x".as_bytes());
+            diagnostic.push(u8_of(in HEX.as_bytes(), detail / HEX_BASE));
+            diagnostic.push(u8_of(in HEX.as_bytes(), detail % HEX_BASE));
+        },
+        DECODE_RESERVED_FIELD => {
+            let field = match detail & DECODE_FIELD_MASK {
+                0 => "dst",
+                1 => "src",
+                2 => "off",
+                _ => "imm",
+            };
+            diagnostic.extend(in "reserved field ".as_bytes());
+            diagnostic.extend(in field.as_bytes());
+            diagnostic.extend(in " must be zero".as_bytes());
+        },
+        _ => diagnostic.extend(in "incomplete ld_imm64".as_bytes()),
+    }
+}
+
 // `vesper_ebpf::verify` (src/port.rs): the map checks, then the verifier.
 // The outcome words on acceptance, or None on rejection. A model
 // rejection carries its Display text in the build's error output.
@@ -379,17 +436,17 @@ fn verify(in prog: Prog, inout diagnostic: ChunkSeq[u8]) -> Option[ChunkSeq[u64]
     );
     let status = seq64(in outcome.words, 0);
     if status == VERIFY_REJECTED {
-        diagnostic.extend(in "eBPF verifier model rejected the program: ".as_bytes());
+        diagnostic.extend(in VERIFIER_REJECTION.as_bytes());
         let insn = seq64(in outcome.words, 1);
         if insn != VERIFY_NO_INSN {
-            diagnostic.extend(in "insn ".as_bytes());
-            push_decimal(inout diagnostic, insn);
-            diagnostic.extend(in ": ".as_bytes());
+            insn_site(inout diagnostic, insn);
         }
         diagnostic.extend(in "[".as_bytes());
         diagnostic.extend(in outcome.rule.as_slice());
         diagnostic.extend(in "] ".as_bytes());
         diagnostic.extend(in outcome.msg.as_slice());
+    } else if status == VERIFY_DECODE_ERROR {
+        decode_diagnostic(in outcome.words, inout diagnostic);
     }
     if status != 0 {
         return Option::None;
