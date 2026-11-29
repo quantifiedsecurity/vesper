@@ -28,7 +28,7 @@ use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY, codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why
 };
 use @vesper/codegen-scalar::refusals::{WHY_ENUM_FACTS, WHY_INSTANCE, WHY_NO_GRAPH, why_of};
-use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED, result_home_words};
+use @vesper/codegen-aggregates::homes::{HOMES_UNPLANNED, result_home_words_of};
 use @vesper/check-layout::{layouts_new};
 use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
 
@@ -237,7 +237,10 @@ pub fn instance_plans(
         // The instance's result homes entry, which follows its plan words.
         let mut home: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if optimize {
-            let all = result_home_words(in input.as_slice());
+            let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            want.resize(inc(row), 0);
+            let ok = want.try_set(row, 1);
+            let all = result_home_words_of(in input.as_slice(), in want.as_slice(), true);
             let entry = home_entry(in all, row);
             if entry < all.len() {
                 let n = add(u64_of(in all, inc(entry)), HOME_HEADER_WORDS);
@@ -650,7 +653,7 @@ fn main_plans(
     }
     let bytes = wrapping_mul(add(out.len(), why.len()), WORD_BYTES);
     if hole_end == 0 || add(bytes, MAIN_HOLE_SLACK_BYTES) > size {
-        push_homes(inout out, in input);
+        push_homes(inout out, in input, p.fn_count());
         return (out, why);
     }
     // The plans go into the hole first, and the planner's scratch is freed
@@ -666,11 +669,11 @@ fn main_plans(
     let _ = stage2_heap_swap(outside);
     if kept_end > hole_end {
         // The copies ran past the hole: keep the scratch.
-        push_homes(inout out, in input);
+        push_homes(inout out, in input, p.fn_count());
         return (out, why);
     }
     stage2_heap_reset(planned_from);
-    let homes = result_home_words(in input.as_slice());
+    let homes = planned_homes(in kept_plans, in input, p.fn_count());
     let words = add(add(kept_plans.len(), PLAN_HEADER_WORDS), homes.len());
     if add(add(kept_end, wrapping_mul(words, WORD_BYTES)), MAIN_HOLE_SLACK_BYTES) > hole_end {
         kept_plans.push(HOMES_ENTRY);
@@ -696,11 +699,31 @@ fn main_plans(
 
 // Appends the result homes of `input`'s graphs to plan words `out`, as
 // their `HOMES_ENTRY` entry.
-fn push_homes(inout out: ChunkSeq[u64], in input: ChunkSeq[u8]) {
-    let homes = result_home_words(in input.as_slice());
+fn push_homes(inout out: ChunkSeq[u64], in input: ChunkSeq[u8], count: u64) {
+    let homes = planned_homes(in out, in input, count);
     out.push(HOMES_ENTRY);
     out.push(homes.len());
     out.extend(in homes.as_slice());
+}
+
+// The result homes of the graphs that `plans` (body plan entries) has a
+// plan for, out of `count` program graphs: `plan` is not run on the graphs
+// the plain gate keeps from the hook (#2893).
+fn planned_homes(in plans: ChunkSeq[u64], in input: ChunkSeq[u8], count: u64) -> ChunkSeq[u64] {
+    let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    want.resize(count, 0);
+    let mut j: u64 = 0;
+    loop {
+        if add(j, PLAN_HEADER_WORDS) > plans.len() {
+            break;
+        }
+        let function = u64_of(in plans, j);
+        if function < count {
+            let ok = want.try_set(function, 1);
+        }
+        j = add(add(j, PLAN_HEADER_WORDS), u64_of(in plans, inc(j)));
+    }
+    result_home_words_of(in input.as_slice(), in want.as_slice(), true)
 }
 
 // `put_program_section`'s pool and path tables.

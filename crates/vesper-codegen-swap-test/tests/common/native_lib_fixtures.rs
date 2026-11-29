@@ -158,8 +158,7 @@ pub fn label_len(k: u32) -> u64 { label(k).len() }",
     ),
     // Results built in place (#2843): constructors and calls that
     // `aggregates::plan` builds in the result, through a branch's join,
-    // for a register result (`Pair`) and an `sret` one (`Quad`). (A call
-    // to a callee with a register result has no call word yet.)
+    // for a register result (`Pair`) and an `sret` one (`Quad`).
     (
         "homes",
         "pub copy struct Pair { a: u64, b: u64 }
@@ -172,6 +171,21 @@ pub fn pair(x: u64, n: u64) -> Pair {
 }
 pub fn quad(x: u64, n: u64) -> Quad { quad_of(x, n) }
 pub fn checked(a: u64, b: u64) -> Pair eff [Fail[ArithOverflow]] { Pair { a: a + b, b: b } }",
+    ),
+    // Calls to callees with a register result (#2893): the call's words
+    // stored to the caller's result, through a branch's join and for one
+    // and two words.
+    (
+        "register_calls",
+        "pub copy struct Pair { a: u64, b: u64 }
+pub copy struct One { a: u32 }
+fn pair_of(x: u64, n: u64) -> Pair {
+    if n == 0 { Pair { a: x, b: 1 } } else { pair_of(x ^ n, wrapping_sub(n, 1)) }
+}
+fn one_of(x: u32) -> One { One { a: x | 1 } }
+pub fn pair(x: u64, n: u64) -> Pair { pair_of(x, n) }
+pub fn pick(x: u64, c: bool) -> Pair { if c { pair_of(x, 2) } else { Pair { a: 0, b: x } } }
+pub fn one(x: u32) -> One { one_of(x) }",
     ),
     // v2 libraries: the runtime entry points next to the functions, and
     // the drop glue of a handle type.
