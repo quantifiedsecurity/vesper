@@ -1,0 +1,172 @@
+// The places a closure or handler moves out of its enclosing scope
+// (`world.moves` of src/check.rs, recorded at the closure's or handler's
+// span), for the Place IR lowering input (@vesper/check-lower-input).
+//
+// - A closure's moves are exact: `Checker::closure` takes every captured
+//   name bound outside with `Usage::Own`, which moves the whole binding
+//   when its type is not `copy` (a lent closure borrows and moves
+//   nothing). The names are in text order, as the Rust checker's
+//   `BTreeMap` of bindings lists them.
+// - A handler's are not computed: its state and handled body are checked
+//   in the enclosing scope, so any use of an outer binding may move it.
+//   The handler's entry records the outer bindings a use could move (the
+//   visible owned bindings whose type is not `copy`); the lowering input
+//   declines a handler whose state or body uses one of them (other than as
+//   an explicit `in` or `inout` place argument), and writes no moves for
+//   any other.
+//
+// Each round of the inference loop records afresh (`moves_clear`).
+
+use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-data::types::{TyMode};
+use self::exprs::{Ck, Ex, binding, lookup, mode};
+
+const NONE32: u32 = 4294967295;
+// `Bind.pass` of an owned binding (`Pass::Sink`).
+const PASS_SINK: u8 = 2;
+
+// What a record's names are.
+const MOVES_EXACT: u8 = 0;
+const MOVES_OUTER: u8 = 1;
+
+// One record per closure or handler: its span, kind, and its names at
+// `names[first..first + count]` (symbols).
+pub struct Moves {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    kinds: ChunkSeq[u8],
+    firsts: ChunkSeq[u64],
+    counts: ChunkSeq[u64],
+    names: ChunkSeq[u32]
+}
+
+pub fn moves_new() -> Moves {
+    Moves {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u8](),
+        firsts: ChunkSeq::new[u64](),
+        counts: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[u32]()
+    }
+}
+
+// A new round of the inference loop.
+pub fn moves_clear(inout m: Moves) {
+    m.starts.truncate(0);
+    m.ends.truncate(0);
+    m.kinds.truncate(0);
+    m.firsts.truncate(0);
+    m.counts.truncate(0);
+    m.names.truncate(0);
+}
+
+fn record(inout m: Moves, start: u64, end: u64, kind: u8, in names: ChunkSeq[u32]) {
+    m.starts.push(start);
+    m.ends.push(end);
+    m.kinds.push(kind);
+    m.firsts.push(m.names.len());
+    m.counts.push(names.len());
+    m.names.extend(in names.as_slice());
+}
+
+// `Checker::closure`'s moves: the captured names (`closure_free[b..b+n]`,
+// in text order) bound outside whose type is not `copy`; none for a lent
+// closure.
+pub fn closure_moves(inout ck: Ck, ex: Ex, lent: bool) {
+    let mut names = ChunkSeq::new[u32]();
+    if !lent {
+        for i in 0..w(ex.n) {
+            let name = u32_at(in ck.closure_free, add(w(ex.b), i));
+            let bind_index = lookup(in ck, name);
+            if bind_index != NONE32
+                && mode(inout ck, binding(in ck, bind_index).ty) != TyMode::Copy
+            {
+                names.push(name);
+            }
+        }
+    }
+    record(inout ck.moves, ex.start, ex.end, MOVES_EXACT, in names);
+}
+
+// A handler's entry: the visible owned bindings whose type is not `copy`,
+// which its state or handled body could move.
+pub fn handler_outer(inout ck: Ck, ex: Ex) {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..ck.env.len() {
+        let b = binding(in ck, wrapping_u32(i));
+        if b.pass == PASS_SINK
+            && w(lookup(in ck, b.name)) == i
+            && mode(inout ck, b.ty) != TyMode::Copy
+        {
+            names.push(b.name);
+        }
+    }
+    record(inout ck.moves, ex.start, ex.end, MOVES_OUTER, in names);
+}
+
+// The index of the record of the closure or handler at `start..end`, or
+// the table's length when there is none.
+pub fn moves_find(in m: Moves, start: u64, end: u64) -> u64 {
+    let n = m.starts.len();
+    for k in 0..n {
+        let i = wrapping_sub(wrapping_sub(n, 1), k);
+        let s = match m.starts.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let e = match m.ends.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if s == start && e == end {
+            return i;
+        }
+    }
+    n
+}
+
+// Whether record `i` holds a closure's exact moves.
+pub fn moves_exact(in m: Moves, i: u64) -> bool {
+    match m.kinds.try_get(i) {
+        Option::Some(k) => k == MOVES_EXACT,
+        Option::None => false,
+    }
+}
+
+// The names of record `i`.
+pub fn moves_names(in m: Moves, i: u64) -> ChunkSeq[u32] {
+    let mut out = ChunkSeq::new[u32]();
+    let first = match m.firsts.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let count = match m.counts.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    for j in 0..count {
+        out.push(u32_at(in m.names, add(first, j)));
+    }
+    out
+}
+
+// The number of records.
+pub fn moves_len(in m: Moves) -> u64 {
+    m.starts.len()
+}
+
+// The span of record `i`.
+pub fn moves_start(in m: Moves, i: u64) -> u64 {
+    match m.starts.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn moves_end(in m: Moves, i: u64) -> u64 {
+    match m.ends.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
