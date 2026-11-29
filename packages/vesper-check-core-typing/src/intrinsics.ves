@@ -1,0 +1,360 @@
+// The integer and place intrinsics of `Checker::call`: `wrapping_k`,
+// `rotate_left` and `rotate_right` with their shift amounts, and the
+// place primitives `swap` and `replace`.
+
+use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-data::types::{default_type, TyKind};
+use self::exprs::{
+    Ck, Ex, actual_arg, expect_type, expr, expr_expected, integer_named, named, place_of, record
+};
+use self::ints::{fits, lit_max};
+use self::methods::{is_str};
+use self::relations::{compatible, item, lit_of, mk_lit};
+use self::report::{error, fail};
+
+const NONE32: u32 = 4294967295;
+// Passes (keep equal to exprs.ves).
+const P_IN: u8 = 0;
+const P_INOUT: u8 = 1;
+const P_SINK: u8 = 2;
+// `ExprKind::Index` (keep equal to exprs.ves).
+const E_INDEX: u8 = 40;
+// The operands of `rotate_left(a, n)` and of `swap` and `replace`.
+const ROTATE_OPERANDS: u32 = 2;
+const PLACE_PRIMITIVE_OPERANDS: u32 = 2;
+
+// `Checker::shift_amount`: any integer kind, an unsuffixed literal being a
+// `u32`. The amount of the operator `op` (a `B_*` code), or else of the
+// call whose callee is `callee`.
+pub fn shift_amount(inout ck: Ck, e: u32, op: u32, callee: u32) {
+    let hole = ck.ctx.types.infer;
+    let known = ck.ctx.world.k;
+    let raw = expr_expected(inout ck, e, hole);
+    if ck.skip {
+        return;
+    }
+    let amount_ex = ck.ex(e);
+    let amount = if ck.ctx.types.kind(raw) == TyKind::Lit {
+        if !fits(known, known.u32_, lit_of(ck.ctx.types.node(raw))) {
+            fail(
+                inout ck,
+                "E0209 $t is outside the range of u32",
+                w(raw),
+                0,
+                0,
+                amount_ex.start,
+                amount_ex.end
+            );
+        }
+        let u32_ty = named(inout ck, known.u32_);
+        record(inout ck, e, u32_ty);
+        u32_ty
+    } else {
+        raw
+    };
+    if !integer_named(in ck, amount) && amount != hole {
+        if callee == NONE32 {
+            fail(
+                inout ck,
+                "E0200 '$o' requires an integer amount, found $t",
+                w(op),
+                w(amount),
+                0,
+                amount_ex.start,
+                amount_ex.end
+            );
+        } else {
+            fail(
+                inout ck,
+                "E0200 '$e' requires an integer amount, found $t",
+                w(callee),
+                w(amount),
+                0,
+                amount_ex.start,
+                amount_ex.end
+            );
+        }
+    }
+}
+
+// `Checker::wrapping_call`: two operands of one integer kind, the goal's
+// when it is an integer kind; literal operands settle at the common kind.
+pub fn wrapping_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    if ex.m != 0 {
+        fail(inout ck, "E0207 '$e' does not take type arguments", w(ex.x), 0, 0, ex.start, ex.end);
+    }
+    if ex.n != 2 {
+        fail(
+            inout ck,
+            "E0207 '$e' expects 2 arguments, found $d",
+            w(ex.x),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end
+        );
+    }
+    for i in 0..w(ex.n) {
+        let arg = ck.arg(add(w(ex.a), i));
+        if arg.pass != P_IN || arg.explicit {
+            let arg_ex = ck.ex(arg.expr);
+            fail(
+                inout ck,
+                "E0308 '$e' takes its operands by value",
+                w(ex.x),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
+        }
+    }
+    let goal = if integer_named(in ck, expected) {
+        expected
+    } else {
+        hole
+    };
+    let mut common = goal;
+    let mut actuals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(ex.n) {
+        let arg = ck.arg(add(w(ex.a), i));
+        let common_lit = ck.ctx.types.kind(common) == TyKind::Lit;
+        let arg_goal = if common_lit { hole } else { common };
+        let t = expr_expected(inout ck, arg.expr, arg_goal);
+        if ck.skip {
+            return hole;
+        }
+        if common == hole || common_lit {
+            let both_lit = common_lit && ck.ctx.types.kind(t) == TyKind::Lit;
+            common = if both_lit {
+                let a = lit_of(ck.ctx.types.node(common));
+                let b = lit_of(ck.ctx.types.node(t));
+                mk_lit(inout ck.ctx.types, lit_max(a, b))
+            } else {
+                t
+            };
+        }
+        actuals.push(t);
+    }
+    let settled = default_type(inout ck.ctx.types, common);
+    if !integer_named(in ck, settled) {
+        fail(
+            inout ck,
+            "E0200 '$e' requires integer operands of one kind, found $t",
+            w(ex.x),
+            w(settled),
+            0,
+            ex.start,
+            ex.end
+        );
+        return hole;
+    }
+    for i in 0..w(ex.n) {
+        let arg = ck.arg(add(w(ex.a), i));
+        let arg_ex = ck.ex(arg.expr);
+        let t = u32_at(in actuals, i);
+        expect_type(inout ck, settled, t, arg_ex.start, arg_ex.end);
+        if ck.ctx.types.kind(t) == TyKind::Lit {
+            record(inout ck, arg.expr, settled);
+        }
+    }
+    settled
+}
+
+// `Checker::rotate_call`: `rotate_left(a, n)` and `rotate_right(a, n)` are
+// `a`'s integer kind (a literal `a` defaults); `n` is a shift amount.
+pub fn rotate_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    if ex.m != 0 || ex.n != ROTATE_OPERANDS {
+        fail(
+            inout ck,
+            "E0207 '$e' takes 2 operands and no type arguments",
+            w(ex.x),
+            0,
+            0,
+            ex.start,
+            ex.end
+        );
+    }
+    for i in 0..w(ex.n) {
+        let arg = ck.arg(add(w(ex.a), i));
+        if arg.pass != P_IN || arg.explicit {
+            let arg_ex = ck.ex(arg.expr);
+            fail(
+                inout ck,
+                "E0308 '$e' takes its operands by value",
+                w(ex.x),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
+        }
+    }
+    if ex.n == 0 {
+        return hole;
+    }
+    let first = ck.arg(w(ex.a)).expr;
+    let goal = if integer_named(in ck, expected) {
+        expected
+    } else {
+        hole
+    };
+    let raw = expr_expected(inout ck, first, goal);
+    if ck.skip {
+        return hole;
+    }
+    let ty = default_type(inout ck.ctx.types, raw);
+    if ck.ctx.types.kind(raw) == TyKind::Lit {
+        record(inout ck, first, ty);
+    }
+    if !integer_named(in ck, ty) && ty != hole {
+        let first_ex = ck.ex(first);
+        fail(
+            inout ck,
+            "E0200 '$e' requires an integer operand, found $t",
+            w(ex.x),
+            w(ty),
+            0,
+            first_ex.start,
+            first_ex.end
+        );
+    }
+    if ex.n > 1 {
+        let amount = ck.arg(add(w(ex.a), 1)).expr;
+        shift_amount(inout ck, amount, 0, ex.x);
+    }
+    ty
+}
+
+// Whether `ty` mentions `Slice` anywhere (`seq::mentions_slice`).
+fn mentions_slice(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            if mentions_slice(in ck, item(in ck.ctx.types, add(w(node.a), i))) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && mentions_slice(in ck, node.r)
+}
+
+// Whether one field path is a prefix of the other (`Place::overlaps` for
+// places of one root).
+fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
+    let mut shared = a.len();
+    if b.len() < shared {
+        shared = b.len();
+    }
+    for i in 0..shared {
+        if u32_at(in a, i) != u32_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `Checker::place_primitive_call`: `swap(inout a, inout b)` and
+// `replace(inout a, v)` exchange values of one type between disjoint
+// places. Element places (`swap(inout xs[i], inout xs[j])`) are not ported.
+pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let known = ck.ctx.world.k;
+    if ex.m != 0 {
+        fail(inout ck, "E0207 '$e' takes no type arguments", w(ex.x), 0, 0, ex.start, ex.end);
+    }
+    if ex.n != PLACE_PRIMITIVE_OPERANDS {
+        fail(
+            inout ck,
+            "E0207 '$e' expects 2 arguments, found $d",
+            w(ex.x),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end
+        );
+    }
+    let mut first = hole;
+    let mut first_root = NONE32;
+    let mut first_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(ex.n) {
+        let arg = actual_arg(in ck, ex, i);
+        let arg_ex = ck.ex(arg.expr);
+        if i >= w(PLACE_PRIMITIVE_OPERANDS) {
+            let extra = expr(inout ck, arg.expr);
+        } else if i == 1 && !swap {
+            if arg.explicit && arg.pass != P_SINK {
+                error(
+                    inout ck,
+                    "E0308 replace takes its new value by value",
+                    arg_ex.start,
+                    arg_ex.end
+                );
+            }
+            let t = expr_expected(inout ck, arg.expr, first);
+            expect_type(inout ck, first, t, arg_ex.start, arg_ex.end);
+        } else {
+            if !(arg.explicit && arg.pass == P_INOUT) {
+                fail(
+                    inout ck,
+                    "E0308 $e borrows its places by 'inout'",
+                    w(ex.x),
+                    0,
+                    0,
+                    arg_ex.start,
+                    arg_ex.end
+                );
+            }
+            if arg_ex.kind == E_INDEX {
+                ck.skip = true;
+                return hole;
+            }
+            let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let root = place_of(in ck, arg.expr, inout path);
+            if root == NONE32 {
+                fail(
+                    inout ck,
+                    "E0300 $e requires a place, such as a binding or a field",
+                    w(ex.x),
+                    0,
+                    0,
+                    arg_ex.start,
+                    arg_ex.end
+                );
+                let value = expr(inout ck, arg.expr);
+            } else {
+                let t = expr(inout ck, arg.expr);
+                if ck.skip {
+                    return hole;
+                }
+                if mentions_slice(in ck, t) || is_str(in ck, t) {
+                    error(inout ck, "E1520", arg_ex.start, arg_ex.end);
+                }
+                if i == 0 {
+                    first = t;
+                    first_root = root;
+                    first_path = path;
+                } else {
+                    expect_type(inout ck, first, t, arg_ex.start, arg_ex.end);
+                    let interchangeable = compatible(in ck.ctx.types, known, first, t)
+                        && compatible(in ck.ctx.types, known, t, first);
+                    if first != hole && t != hole && !interchangeable {
+                        error(inout ck, "E0403", arg_ex.start, arg_ex.end);
+                    }
+                    if first_root == root && paths_overlap(in first_path, in path) {
+                        error(inout ck, "E0301", arg_ex.start, arg_ex.end);
+                    }
+                }
+            }
+        }
+        if ck.skip {
+            return hole;
+        }
+    }
+    if swap { ck.ctx.types.unit } else { first }
+}

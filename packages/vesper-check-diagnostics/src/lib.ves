@@ -1,0 +1,1002 @@
+// @vesper/check-diagnostics: the diagnostics of `check::check` from source
+// alone (#1179, Stage 2 slice 4f, the first part of "the driver holds a
+// Vesper checked world"). It runs the Vesper chain
+//
+//   @vesper/check-collect (the world and its E0100/E0797 diagnostics)
+//   -> @vesper/check-world (the core typing input)
+//   -> @vesper/check-core-typing (the expression checker's `D` rows)
+//
+// and adds the E0110 rows of `use` imports outside a package. An input that
+// needs a part of `check::check` the chain does not compute yet is
+// declined with the reason (`REASON_*` below): the elaborating frontends,
+// a function core typing skips, a rewrite `check_core` checks again (`?` on
+// `Option`, `!` on integers, element paths), a world with no error so far
+// (then Rust runs the capability, vector, tiled, region, FIP and Place IR
+// checks, none fed from Vesper data yet), the declaration rules core
+// typing does not write (E0101 for an unknown type or wrong arity, E0313
+// for an `inout` borrow of a `let` without `mut`), and the world checks
+// that run even after an error (atomics and workers, `Str` and `Slice`
+// placement, constants).
+//
+// Each diagnostic carries Rust's message, related labels and help: core
+// typing writes them (report.ves there), check-collect writes its own, and
+// an input with a core typing diagnostic whose message is not ported yet
+// is declined (`REASON_MESSAGE`).
+//
+// `checked_diagnostics` answers as text; `checked_fields` answers in the
+// hybrid's `push_diag_fields` layout, which @vesper/driver renders.
+// tests/self_host_checked_diagnostics.rs compares both with Rust's
+// `check::check(...).diagnostics` (every field, in order).
+
+use @vesper/ast::{Ast, PatNode, StmtNode, UseNode, none};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::{collected, word32};
+use @vesper/check-collect::boxes::{needs_atomics};
+use @vesper/check-collect::prelude::{needs_workers, uses_of};
+use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, check_exprs, ck_new, fn_index};
+use @vesper/check-data::{pack_text};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
+use @vesper/check-world::{typing_input_words};
+use @vesper-std/arena::{idx_from_raw};
+
+const NONE32: u32 = 4294967295;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const WORD_BYTES: u64 = 8;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+const UNDERSCORE: u8 = 95;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+
+// The status word of `typing_input_words`: 1 when it built the stream.
+const STREAM_BUILT: u64 = 1;
+
+// Row tags of core typing's text (`D code start end message`, `L start
+// end label`, `N help`, `S start end`).
+const ROW_DIAGNOSTIC: u8 = 68;
+const ROW_RELATED: u8 = 76;
+const ROW_HELP: u8 = 78;
+const ROW_SKIPPED: u8 = 83;
+
+// The dump lines of check-collect (`diag CODE start..end message | help`).
+const COLLECT_ROW: Str = "diag ";
+const RANGE_DOTS: u64 = 2;
+const HELP_SEPARATOR: Str = " | ";
+// The help check-collect writes for a diagnostic without one.
+const NO_HELP: Str = "-";
+
+// `check::USE_OUTSIDE_PACKAGE` and its message and help in `check::check`.
+const USE_OUTSIDE_PACKAGE: Str = "E0110";
+const USE_MESSAGE: Str = "`use` imports need a package; check the package directory instead of one file";
+const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/*.ves";
+
+// Expression kinds of core typing (`E_*` in exprs.ves).
+const E_NAME: u8 = 5;
+const E_CALL: u8 = 9;
+const E_FIELD: u8 = 10;
+const E_UNARY: u8 = 11;
+const E_ASSIGN: u8 = 16;
+const E_TRY: u8 = 23;
+const E_ARRAY_WRITE: u8 = 25;
+const E_INDEX: u8 = 40;
+
+// `U_NOT` of exprs.ves.
+const U_NOT: u32 = 1;
+
+const OPTION_NAME: Str = "Option";
+
+// `pass_word(Pass::Inout)` of the stream.
+const PASS_INOUT: u8 = 1;
+
+// The method separator of world function names (`Type::method`).
+const METHOD_SEPARATOR: Str = "::";
+const COLON: u8 = 58;
+
+// @vesper/ast statement kind of a `let`.
+const STMT_LET: u8 = 1;
+
+// Why an input is declined: the first that applies.
+const REASON_FRONTEND: Str = "frontend";
+const REASON_SKIPPED: Str = "skipped-function";
+const REASON_OPTION_TRY: Str = "option-try";
+const REASON_INTEGER_NOT: Str = "integer-not";
+const REASON_ELEMENT_PATH: Str = "element-path";
+const REASON_CLEAN: Str = "post-checks";
+const REASON_UNKNOWN_TYPE: Str = "type-validity";
+const REASON_FROZEN: Str = "frozen-binding";
+const REASON_ATOMICS: Str = "atomics";
+const REASON_STR_SLICE: Str = "str-slice";
+const REASON_CONSTANTS: Str = "constants";
+const REASON_MESSAGE: Str = "message";
+
+// The text answer's first line, and its related and help lines.
+const ANSWER_OK: Str = "ok\n";
+const ANSWER_DECLINED: Str = "declined ";
+const LINE_RELATED: Str = "  related ";
+const LINE_HELP: Str = "  help ";
+
+// `push_diag_fields`' help flag.
+const HELP_ABSENT: u64 = 0;
+const HELP_PRESENT: u64 = 1;
+
+// The first byte of `checked_fields_packed`.
+const FIELDS_TAG: u8 = 70;
+const DECLINED_TAG: u8 = 88;
+
+// One diagnostic: its code, message, related labels (`rels[rel_a..rel_a +
+// rel_n]`) and help, every text a range of `Diags::text`.
+copy struct Diag {
+    code_a: u64,
+    code_b: u64,
+    msg_a: u64,
+    msg_b: u64,
+    start: u64,
+    end: u64,
+    rel_a: u64,
+    rel_n: u64,
+    has_help: bool,
+    help_a: u64,
+    help_b: u64
+}
+
+// A related label: its span and its text (`text[a..b]`).
+copy struct Rel {
+    start: u64,
+    end: u64,
+    a: u64,
+    b: u64
+}
+
+struct Diags {
+    text: ChunkSeq[u8],
+    rows: ChunkSeq[Diag],
+    rels: ChunkSeq[Rel],
+    // A core typing row whose message is not ported yet.
+    unported: bool
+}
+
+fn diags_new() -> Diags {
+    Diags {
+        text: ChunkSeq::new[u8](),
+        rows: ChunkSeq::new[Diag](),
+        rels: ChunkSeq::new[Rel](),
+        unported: false
+    }
+}
+
+fn no_diag() -> Diag {
+    Diag {
+        code_a: 0,
+        code_b: 0,
+        msg_a: 0,
+        msg_b: 0,
+        start: 0,
+        end: 0,
+        rel_a: 0,
+        rel_n: 0,
+        has_help: false,
+        help_a: 0,
+        help_b: 0
+    }
+}
+
+fn diag_at(in rows: ChunkSeq[Diag], i: u64) -> Diag {
+    match rows.try_get(i) {
+        Option::Some(d) => d,
+        Option::None => no_diag(),
+    }
+}
+
+fn rel_at(in d: Diags, i: u64) -> Rel {
+    match d.rels.try_get(i) {
+        Option::Some(r) => r,
+        Option::None => Rel { start: 0, end: 0, a: 0, b: 0 },
+    }
+}
+
+// Appends `bytes` to the text; its range.
+fn add_text(inout d: Diags, in bytes: Slice[u8]) -> (u64, u64) {
+    let a = d.text.len();
+    d.text.extend(in bytes);
+    (a, d.text.len())
+}
+
+// A diagnostic with no related labels and no help yet.
+fn new_diag(
+    inout d: Diags,
+    in code: Slice[u8],
+    in message: Slice[u8],
+    start: u64,
+    end: u64
+) -> Diag {
+    let (code_a, code_b) = add_text(inout d, in code);
+    let (msg_a, msg_b) = add_text(inout d, in message);
+    Diag {
+        code_a: code_a,
+        code_b: code_b,
+        msg_a: msg_a,
+        msg_b: msg_b,
+        start: start,
+        end: end,
+        rel_a: d.rels.len(),
+        rel_n: 0,
+        has_help: false,
+        help_a: 0,
+        help_b: 0
+    }
+}
+
+fn same_text(in text: Slice[u8], a: u64, b: u64, c: u64, e: u64) -> bool {
+    if wrapping_sub(b, a) != wrapping_sub(e, c) {
+        return false;
+    }
+    for i in 0..wrapping_sub(b, a) {
+        if byte_at(in text, wrapping_add(a, i)) != byte_at(in text, wrapping_add(c, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// `finish_check`'s key: code, span and message.
+fn same_diag(in text: Slice[u8], x: Diag, y: Diag) -> bool {
+    x.start == y.start
+        && x.end == y.end
+        && same_text(in text, x.code_a, x.code_b, y.code_a, y.code_b)
+        && same_text(in text, x.msg_a, x.msg_b, y.msg_a, y.msg_b)
+}
+
+// `finish_check`: drops a diagnostic whose code, span and message equal
+// an earlier one's.
+fn deduplicated(in d: Diags) -> ChunkSeq[Diag] {
+    let mut kept: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+    let text = d.text.as_slice();
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows, i);
+        let mut seen = false;
+        for j in 0..kept.len() {
+            if same_diag(in text, diag_at(in kept, j), row) {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            kept.push(row);
+        }
+    }
+    kept
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// ----- reading text rows -----------------------------------------------------
+
+fn is_digit(c: u8) -> bool {
+    c >= DIGIT_ZERO && c <= DIGIT_NINE
+}
+
+// The decimal number at `at` and the index past it.
+fn number_at(in s: Slice[u8], at: u64) -> (u64, u64) {
+    let mut value: u64 = 0;
+    let mut i = at;
+    for k in at..s.len() {
+        let c = byte_at(in s, k);
+        if !is_digit(c) {
+            break;
+        }
+        value = wrapping_add(wrapping_mul(value, DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        i = wrapping_add(k, 1);
+    }
+    (value, i)
+}
+
+// The index of the first `stop` byte at or after `at`, or the length.
+fn find_byte(in s: Slice[u8], at: u64, stop: u8) -> u64 {
+    for k in at..s.len() {
+        if byte_at(in s, k) == stop {
+            return k;
+        }
+    }
+    s.len()
+}
+
+fn starts_with_at(in s: Slice[u8], at: u64, in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if wrapping_add(at, p.len()) > s.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_at(in s, wrapping_add(at, i)) != byte_at(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The index of the first `needle` in `s[at..stop]`, or `stop`.
+fn find_text(in s: Slice[u8], at: u64, stop: u64, in needle: Str) -> u64 {
+    for k in at..stop {
+        if starts_with_at(in s, k, needle) && wrapping_add(k, needle.len()) <= stop {
+            return k;
+        }
+    }
+    stop
+}
+
+// Core typing's text: its `D code start end message` rows, with the `L`
+// (related) and `N` (help) rows after each, into `d`; whether it skipped
+// a function.
+fn typing_rows(in text: Slice[u8], inout d: Diags) -> bool {
+    let mut skipped = false;
+    let mut pending = no_diag();
+    let mut open = false;
+    let mut at: u64 = 0;
+    for guard in 0..text.len() {
+        if at >= text.len() {
+            break;
+        }
+        let line_end = find_byte(in text, at, NEWLINE);
+        let tag = byte_at(in text, at);
+        let second = byte_at(in text, wrapping_add(at, 1));
+        let body = wrapping_add(at, 2);
+        if second != SPACE {
+            at = wrapping_add(line_end, 1);
+            continue;
+        }
+        if tag == ROW_SKIPPED {
+            skipped = true;
+        } else if tag == ROW_DIAGNOSTIC {
+            if open {
+                d.rows.push(pending);
+            }
+            let code_end = find_byte(in text, body, SPACE);
+            let (start, past_start) = number_at(in text, wrapping_add(code_end, 1));
+            let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            let message_at = if past_end < line_end {
+                wrapping_add(past_end, 1)
+            } else {
+                d.unported = true;
+                line_end
+            };
+            pending = new_diag(
+                inout d,
+                in text[body..code_end],
+                in text[message_at..line_end],
+                start,
+                end
+            );
+            open = true;
+        } else if tag == ROW_RELATED && open {
+            let (start, past_start) = number_at(in text, body);
+            let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            let label_at = wrapping_add(past_end, 1);
+            let (a, b) = add_text(inout d, in text[label_at..line_end]);
+            d.rels.push(Rel { start: start, end: end, a: a, b: b });
+            pending.rel_n = wrapping_add(pending.rel_n, 1);
+        } else if tag == ROW_HELP && open {
+            let (a, b) = add_text(inout d, in text[body..line_end]);
+            pending.has_help = true;
+            pending.help_a = a;
+            pending.help_b = b;
+        }
+        at = wrapping_add(line_end, 1);
+    }
+    if open {
+        d.rows.push(pending);
+    }
+    skipped
+}
+
+// check-collect's `diag CODE start..end message | help` lines (no help
+// when it is `NO_HELP`).
+fn collect_rows(in text: Slice[u8], inout d: Diags) {
+    let mut at: u64 = 0;
+    for guard in 0..text.len() {
+        if at >= text.len() {
+            break;
+        }
+        let line_end = find_byte(in text, at, NEWLINE);
+        if starts_with_at(in text, at, COLLECT_ROW) {
+            let code_at = wrapping_add(at, COLLECT_ROW.len());
+            let code_end = find_byte(in text, code_at, SPACE);
+            let (start, past_start) = number_at(in text, wrapping_add(code_end, 1));
+            let (end, past_end) = number_at(in text, wrapping_add(past_start, RANGE_DOTS));
+            let message_at = wrapping_add(past_end, 1);
+            let bar = find_text(in text, message_at, line_end, HELP_SEPARATOR);
+            let mut row = new_diag(
+                inout d,
+                in text[code_at..code_end],
+                in text[message_at..bar],
+                start,
+                end
+            );
+            let help_at = wrapping_add(bar, HELP_SEPARATOR.len());
+            let no_help = wrapping_add(help_at, NO_HELP.len()) == line_end
+                && starts_with_at(in text, help_at, NO_HELP);
+            if help_at < line_end && !no_help {
+                let (a, b) = add_text(inout d, in text[help_at..line_end]);
+                row.has_help = true;
+                row.help_a = a;
+                row.help_b = b;
+            }
+            d.rows.push(row);
+        }
+        at = wrapping_add(line_end, 1);
+    }
+}
+
+// ----- what the chain does not compute yet ----------------------------------
+
+// Whether `b[i..i+len]` is an identifier on its own.
+fn word_bounded(in b: Slice[u8], i: u64, len: u64) -> bool {
+    let before = if i == 0 {
+        SPACE
+    } else {
+        byte_at(in b, wrapping_sub(i, 1))
+    };
+    let after = byte_at(in b, wrapping_add(i, len));
+    !ident_byte(before) && !ident_byte(after)
+}
+
+fn ident_byte(c: u8) -> bool {
+    is_digit(c)
+        || c == UNDERSCORE
+        || (c >= UPPER_A && c <= UPPER_Z)
+        || (c >= LOWER_A && c <= LOWER_Z)
+}
+
+// Whether the source spells the identifier `word` (anywhere: a comment
+// declines too).
+fn has_word(in b: Slice[u8], in word: Str) -> bool {
+    let t = word.as_bytes();
+    if b.len() < t.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(b.len(), t.len()), 1) {
+        if starts_with_at(in b, i, word) && word_bounded(in b, i, t.len()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ex_at(in ck: Ck, i: u64) -> Ex {
+    ck.ex(wrapping_u32(i))
+}
+
+fn named_option(inout ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let option = ck.ctx.names.intern(in OPTION_NAME.as_bytes());
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == option
+}
+
+fn named_integer(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && ck.ctx.world.k.is_integer(node.name)
+}
+
+// The rewrite `check_core` checks again after the core checker, if the
+// checked bodies hold one: `?` on `Option` (`try_option`), `!` on an
+// integer (`complement_nots`), a field path through a sequence element
+// (`element_paths`, any field of an index expression).
+fn rewrite_reason(inout ck: Ck) -> Str {
+    for i in 0..ck.exs.len() {
+        let ex = ex_at(in ck, i);
+        if ex.kind == E_TRY {
+            let operand = u32_at(in ck.ex_types, widen_u64(ex.x));
+            if named_option(inout ck, operand) {
+                return REASON_OPTION_TRY;
+            }
+        } else if ex.kind == E_UNARY && ex.y == U_NOT {
+            let operand = u32_at(in ck.ex_types, widen_u64(ex.x));
+            if named_integer(in ck, operand) {
+                return REASON_INTEGER_NOT;
+            }
+        } else if ex.kind == E_FIELD && widen_u64(ex.x) < ck.exs.len() {
+            if ex_at(in ck, widen_u64(ex.x)).kind == E_INDEX {
+                return REASON_ELEMENT_PATH;
+            }
+        }
+    }
+    ""
+}
+
+// The world checks `check_core` runs after an error too, which the chain
+// does not compute: `atomics::check_world` (with the atomics or workers
+// prelude), `seq::check_world` and `strings::check_world` (`Slice` and
+// `Str` placement) and `arrays::check_world` (constants).
+fn world_check_reason(in source: Str, in a: Ast) -> Str {
+    let uses = uses_of(in a);
+    if needs_atomics(in a) || needs_workers(in uses, in a) {
+        return REASON_ATOMICS;
+    }
+    let b = source.as_bytes();
+    if has_word(in b, "Str") || has_word(in b, "Slice") {
+        return REASON_STR_SLICE;
+    }
+    if has_word(in b, "const") {
+        return REASON_CONSTANTS;
+    }
+    ""
+}
+
+// ----- E0101: the declared types `Checker::valid_type` checks ---------------
+
+fn contains32(in s: ChunkSeq[u32], v: u32) -> bool {
+    for i in 0..s.len() {
+        if u32_at(in s, i) == v {
+            return true;
+        }
+    }
+    false
+}
+
+// The generic names of the world's ADTs and of every function and effect
+// operation of the stream.
+fn generic_names(in ck: Ck) -> ChunkSeq[u32] {
+    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.ctx.world.generics.len() {
+        match ck.ctx.world.generics.try_get(i) {
+            Option::Some(g) => out.push(g.name),
+            Option::None => {},
+        }
+    }
+    for i in 0..ck.generics.len() {
+        match ck.generics.try_get(i) {
+            Option::Some(g) => out.push(g.name),
+            Option::None => {},
+        }
+    }
+    out
+}
+
+// Whether a named type of the input (its first `input_types` types) may be
+// one `valid_type` rejects (E0101, which core typing does not write): an
+// unknown name, or an ADT with the wrong number of arguments. Builtin
+// spellings with checks of their own count as valid.
+fn maybe_invalid_type(in ck: Ck, input_types: u64) -> bool {
+    let k = ck.ctx.world.k;
+    let generics = generic_names(in ck);
+    for t in 0..input_types {
+        let node = ck.ctx.types.node(wrapping_u32(t));
+        if node.kind != TyKind::Named {
+            continue;
+        }
+        let name = node.name;
+        let adt = ck.ctx.world.lookup(name);
+        if adt != NONE32 {
+            if widen_u64(ck.ctx.world.adt(adt).gn) != widen_u64(node.n) {
+                return true;
+            }
+            continue;
+        }
+        let builtin = k.is_scalar(name)
+            || name == k.string
+            || name == k.str_
+            || name == k.dyn_
+            || name == k.region_box
+            || name == k.watermark
+            || name == k.chunk_seq
+            || name == k.slice
+            || name == k.tiled_seq
+            || name == k.box_
+            || name == k.vec
+            || name == k.mask
+            || name == k.region;
+        if builtin {
+            continue;
+        }
+        if !contains32(in generics, name) || node.n != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// ----- E0313: `inout` borrows of `let` bindings without `mut` ----------------
+
+// The names a `let` without `mut` binds (every identifier its pattern
+// spells, constructor names too), interned in the checker's names.
+fn frozen_names(inout ck: Ck, in source: Str, in a: Ast) -> ChunkSeq[u32] {
+    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let b = source.as_bytes();
+    for i in 0..a.stmts.len() {
+        let st = match a.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
+        };
+        if st.kind != STMT_LET || st.mutable {
+            continue;
+        }
+        let pat = a.pats.get_or(
+            idx_from_raw[PatNode](st.pat),
+            PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 }
+        );
+        let end = widen_u64(pat.end);
+        let mut at = widen_u64(pat.start);
+        for guard in 0..wrapping_sub(end, at) {
+            if at >= end {
+                break;
+            }
+            if !ident_byte(byte_at(in b, at)) {
+                at = wrapping_add(at, 1);
+                continue;
+            }
+            let from = at;
+            for k in from..end {
+                if !ident_byte(byte_at(in b, k)) {
+                    break;
+                }
+                at = wrapping_add(k, 1);
+            }
+            let sym = ck.ctx.names.intern(in b[from..at]);
+            if !contains32(in out, sym) {
+                out.push(sym);
+            }
+        }
+    }
+    out
+}
+
+// The binding a place expression starts from (`x` of `x.f[i]`), or NONE32.
+fn place_root(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        if widen_u64(at) >= ck.exs.len() {
+            return NONE32;
+        }
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            return ex.x;
+        }
+        if ex.kind != E_FIELD && ex.kind != E_INDEX {
+            return NONE32;
+        }
+        at = ex.x;
+    }
+    NONE32
+}
+
+fn arg_at(in ck: Ck, i: u64) -> Arg {
+    match ck.args.try_get(i) {
+        Option::Some(arg) => arg,
+        Option::None => Arg { pass: 0, explicit: false, expr: NONE32 },
+    }
+}
+
+// Whether parameter `i` of the function `f` (a `fns` index) is `inout`;
+// an unknown function or parameter may be.
+fn param_inout(in ck: Ck, f: u32, i: u64) -> bool {
+    if f == NONE32 {
+        return true;
+    }
+    let sig = ck.fsig(f);
+    if i >= widen_u64(sig.param_count) {
+        return true;
+    }
+    match ck.params.try_get(wrapping_add(widen_u64(sig.param_start), i)) {
+        Option::Some(p) => p.pass == PASS_INOUT,
+        Option::None => true,
+    }
+}
+
+// Whether the symbol `name` is `<type>::method`.
+fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
+    let mut full = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout full);
+    let mut tail = ChunkSeq::new[u8]();
+    tail.extend(in METHOD_SEPARATOR.as_bytes());
+    ck.ctx.names.write(method, inout tail);
+    if tail.len() > full.len() {
+        return false;
+    }
+    let from = wrapping_sub(full.len(), tail.len());
+    let f = full.as_slice();
+    let t = tail.as_slice();
+    for i in 0..t.len() {
+        if byte_at(in f, wrapping_add(from, i)) != byte_at(in t, i) {
+            return false;
+        }
+    }
+    from == 0 || byte_at(in f, wrapping_sub(from, 1)) != COLON
+}
+
+// Whether parameter `i` of some method named `method` is `inout`.
+fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if names_method(inout ck, sig.name, method) && param_inout(in ck, wrapping_u32(f), i) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a call may lend a frozen binding `inout`: as an argument whose
+// parameter is (or may be) `inout`, or as a method's receiver.
+fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
+    let callee = ck.ex(ex.x);
+    let method = callee.kind == E_FIELD;
+    let f = if callee.kind == E_NAME {
+        fn_index(in ck, callee.x)
+    } else {
+        NONE32
+    };
+    if method && contains32(in frozen, place_root(in ck, callee.x)) {
+        if method_param_inout(inout ck, callee.y, 0) {
+            return true;
+        }
+    }
+    for i in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
+        if !contains32(in frozen, place_root(in ck, arg.expr)) {
+            continue;
+        }
+        if arg.pass == PASS_INOUT {
+            return true;
+        }
+        if method {
+            if method_param_inout(inout ck, callee.y, wrapping_add(i, 1)) {
+                return true;
+            }
+        } else if param_inout(in ck, f, i) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a checked body may lend a `let` binding without `mut` `inout`
+// (E0313, which core typing does not write): an assignment or element
+// write to it, or a call that lends it.
+fn borrows_frozen(inout ck: Ck, in frozen: ChunkSeq[u32]) -> bool {
+    if frozen.len() == 0 {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ex_at(in ck, i);
+        if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
+            if contains32(in frozen, place_root(in ck, ex.x)) {
+                return true;
+            }
+        } else if ex.kind == E_CALL && call_borrows_frozen(inout ck, ex, in frozen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn use_node(in a: Ast, i: u32) -> UseNode {
+    a.uses.get_or(
+        idx_from_raw[UseNode](i),
+        UseNode { package: none(), supers: 0, path: 0, names: 0, public: false, start: 0, end: 0 }
+    )
+}
+
+// ----- the entries -----------------------------------------------------------
+
+// The words of a stream after its status word, as bytes.
+fn stream_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    for i in 1..words.len() {
+        let mut word = u64_at(in words, i);
+        for k in 0..WORD_BYTES {
+            out.push(wrapping_u8(word & BYTE_MASK));
+            word = word >> BYTE_BITS;
+        }
+    }
+    out
+}
+
+fn reason_text(in reason: Str) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    out.extend(in reason.as_bytes());
+    out
+}
+
+// `check::check(source).diagnostics` into `d`, or the reason the chain
+// declines the source (empty when it computed them).
+fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    let words = typing_input_words(in source);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return reason_text(in REASON_FRONTEND);
+    }
+    let bytes = stream_bytes(in words);
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let input_types = ctx.types.nodes.len();
+    let mut ck = ck_new(sink ctx);
+    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    // `World::collect`'s diagnostics come first: they seed the checker's.
+    let world = collected(in source);
+    collect_rows(in world.c.diags.as_slice(), inout d);
+    if typing_rows(in ck.out.as_slice(), inout d) {
+        return reason_text(in REASON_SKIPPED);
+    }
+    let rewrite = rewrite_reason(inout ck);
+    if rewrite.len() != 0 {
+        return reason_text(in rewrite);
+    }
+    if d.rows.len() == 0 {
+        return reason_text(in REASON_CLEAN);
+    }
+    if maybe_invalid_type(in ck, input_types) {
+        return reason_text(in REASON_UNKNOWN_TYPE);
+    }
+    let a = lower_source(in source).ast;
+    let frozen = frozen_names(inout ck, in source, in a);
+    if borrows_frozen(inout ck, in frozen) {
+        return reason_text(in REASON_FROZEN);
+    }
+    let unported = world_check_reason(in source, in a);
+    if unported.len() != 0 {
+        return reason_text(in unported);
+    }
+    if d.unported {
+        return reason_text(in REASON_MESSAGE);
+    }
+    let kept = deduplicated(in d);
+    d.rows = kept;
+    // `check::check`: `use` imports resolve only through the package
+    // loader (after `finish_check`, so never dropped as duplicates).
+    for i in 0..a.m_uses.len() {
+        let u = use_node(in a, word32(in a.m_uses, i));
+        let mut row = new_diag(
+            inout d,
+            in USE_OUTSIDE_PACKAGE.as_bytes(),
+            in USE_MESSAGE.as_bytes(),
+            widen_u64(u.start),
+            widen_u64(u.end)
+        );
+        let (help_a, help_b) = add_text(inout d, in USE_HELP.as_bytes());
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+        d.rows.push(row);
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn put_range(inout out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) {
+    out.extend(in text[a..b]);
+}
+
+// `check::check(source).diagnostics` as text: `ok`, then per diagnostic
+// a `code start end message` line, a `  related start end label` line per
+// related label and a `  help text` line when it has help; or
+// `declined <reason>`.
+pub fn checked_diagnostics(in source: Str) -> ChunkSeq[u64] {
+    let mut d = diags_new();
+    let reason = checked(in source, inout d);
+    let mut out = ChunkSeq::new[u8]();
+    if reason.len() != 0 {
+        out.extend(in ANSWER_DECLINED.as_bytes());
+        out.extend(in reason.as_slice());
+        out.push(NEWLINE);
+        return pack_text(in out);
+    }
+    out.extend(in ANSWER_OK.as_bytes());
+    let text = d.text.as_slice();
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows, i);
+        put_range(inout out, in text, row.code_a, row.code_b);
+        out.push(SPACE);
+        push_decimal(inout out, row.start);
+        out.push(SPACE);
+        push_decimal(inout out, row.end);
+        out.push(SPACE);
+        put_range(inout out, in text, row.msg_a, row.msg_b);
+        out.push(NEWLINE);
+        for j in 0..row.rel_n {
+            let rel = rel_at(in d, wrapping_add(row.rel_a, j));
+            out.extend(in LINE_RELATED.as_bytes());
+            push_decimal(inout out, rel.start);
+            out.push(SPACE);
+            push_decimal(inout out, rel.end);
+            out.push(SPACE);
+            put_range(inout out, in text, rel.a, rel.b);
+            out.push(NEWLINE);
+        }
+        if row.has_help {
+            out.extend(in LINE_HELP.as_bytes());
+            put_range(inout out, in text, row.help_a, row.help_b);
+            out.push(NEWLINE);
+        }
+    }
+    pack_text(in out)
+}
+
+// What `checked_fields` answers.
+pub enum CheckedFields {
+    // The diagnostics' count and their bytes as the hybrid's
+    // `push_diag_fields` lays them out after that count (a u64 LE), as
+    // `report_of` of @vesper/driver reads them.
+    Fields(u64, ChunkSeq[u8]),
+    // Why the chain does not compute this source's diagnostics.
+    Declined(ChunkSeq[u8])
+}
+
+fn put_u64_le(inout out: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for k in 0..WORD_BYTES {
+        out.push(wrapping_u8(word & BYTE_MASK));
+        word = word >> BYTE_BITS;
+    }
+}
+
+// `push_len_bytes`: the length as a u64 LE, then the bytes.
+fn put_len_bytes(inout out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) {
+    put_u64_le(inout out, wrapping_sub(b, a));
+    put_range(inout out, in text, a, b);
+}
+
+// `check::check(source).diagnostics` in `push_diag_fields`' layout, for
+// the Rust-free front end to hand to @vesper/driver's renderer.
+pub fn checked_fields(in source: Str) -> CheckedFields {
+    let mut d = diags_new();
+    let reason = checked(in source, inout d);
+    if reason.len() != 0 {
+        return CheckedFields::Declined(reason);
+    }
+    let text = d.text.as_slice();
+    let count = d.rows.len();
+    let mut out = ChunkSeq::new[u8]();
+    put_u64_le(inout out, count);
+    for i in 0..count {
+        let row = diag_at(in d.rows, i);
+        put_len_bytes(inout out, in text, row.code_a, row.code_b);
+        put_len_bytes(inout out, in text, row.msg_a, row.msg_b);
+        put_u64_le(inout out, row.start);
+        put_u64_le(inout out, row.end);
+        put_u64_le(inout out, row.rel_n);
+        for j in 0..row.rel_n {
+            let rel = rel_at(in d, wrapping_add(row.rel_a, j));
+            put_u64_le(inout out, rel.start);
+            put_u64_le(inout out, rel.end);
+            put_len_bytes(inout out, in text, rel.a, rel.b);
+        }
+        if row.has_help {
+            put_u64_le(inout out, HELP_PRESENT);
+            put_len_bytes(inout out, in text, row.help_a, row.help_b);
+        } else {
+            put_u64_le(inout out, HELP_ABSENT);
+        }
+    }
+    CheckedFields::Fields(count, out)
+}
+
+// `checked_fields` for the differential: `pack_text` of a tag byte
+// (`FIELDS_TAG` or `DECLINED_TAG`), then the fields' bytes or the reason.
+pub fn checked_fields_packed(in source: Str) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u8]();
+    match checked_fields(in source) {
+        CheckedFields::Fields(count, bytes) => {
+            out.push(FIELDS_TAG);
+            out.extend(in bytes.as_slice());
+        },
+        CheckedFields::Declined(reason) => {
+            out.push(DECLINED_TAG);
+            out.extend(in reason.as_slice());
+        },
+    }
+    pack_text(in out)
+}

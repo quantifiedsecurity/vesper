@@ -52,11 +52,13 @@ fn typed_constant_pattern_checks_the_scrutinee() {
         .entry("core_typing_exprs", true)
         .text(&exprs_input(&world, &module));
     let start = source.find("Flags::O_CREAT").unwrap();
+    // The row's code and span (its message follows them).
     let want = format!("D E0200 {start} {}", start + "Flags::O_CREAT".len());
     assert_eq!(
         result
             .lines()
             .filter(|l| l.starts_with("D "))
+            .map(|l| l.splitn(5, ' ').take(4).collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>(),
         [want]
     );

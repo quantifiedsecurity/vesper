@@ -804,10 +804,15 @@ pub fn rust_failure_ops(w: &World, (a, b): (usize, usize)) -> BTreeSet<FailureOp
         .collect()
 }
 
+/// A diagnostic's related label (`L start end label`) and help (`N help`)
+/// rows of core typing's text (report.ves).
+pub const RELATED_ROW: &str = "L";
+pub const HELP_ROW: &str = "N";
+
 /// Vesper's text: `F start end` then `T start end type` rows in insertion
 /// order (a later row for a span replaces an earlier one, as
 /// `types.insert` does), `S start end` for a skipped function and `D code
-/// start end` per diagnostic. Returns the sorted text and the checked
+/// start end message` per diagnostic. Returns the sorted text and the checked
 /// functions' spans.
 pub fn vesper_types(text: &str) -> (String, Vec<(usize, usize)>, usize) {
     let mut out = String::new();
@@ -842,9 +847,10 @@ pub fn vesper_types(text: &str) -> (String, Vec<(usize, usize)>, usize) {
             "S" => skipped += 1,
             "D" => out.push_str(&format!("{line}\n")),
             // A checked function's result (`vesper_results`), a handler's
-            // effects (`vesper_handler_effects`) and its failing operations
-            // (`vesper_failure_ops`).
-            "R" | "H" | PARTIAL_ROW | OVERFLOW_ROW => {}
+            // effects (`vesper_handler_effects`), its failing operations
+            // (`vesper_failure_ops`), and a diagnostic's related labels and
+            // help (report.ves).
+            "R" | "H" | PARTIAL_ROW | OVERFLOW_ROW | RELATED_ROW | HELP_ROW => {}
             _ => panic!("unexpected line {line}"),
         }
     }

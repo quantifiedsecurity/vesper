@@ -294,6 +294,13 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::NonZero,
     ),
     (
+        "check-diagnostics",
+        "@vesper/check-diagnostics",
+        "packages/vesper-check-diagnostics",
+        "checked_diagnostics(in \"\").len()",
+        CompilerExecCheck::NonZero,
+    ),
+    (
         "preludes",
         "@vesper/preludes",
         "packages/vesper-preludes",
