@@ -52,10 +52,12 @@ use super::{
 use super::blocks::{layout};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
-    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR,
-    WHY_TRAILER, WHY_VALUE_LANE, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
-    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
-    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
+    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TEMPORARIES,
+    WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS, DROP_SINK_PARAM, DROP_FAILS,
+    DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN,
+    TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK,
+    SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT,
+    SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -4223,14 +4225,14 @@ impl Gen {
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
             if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
-                return false;
+                return self.drop_refused(DROP_ELEMENTS);
             }
             let mut param = false;
             for j in 0..h.params.len() {
                 if u64_at(in h.params, j) == name {
                     param = true;
                     if u64_at(in h.ppass, j) == PASS_SINK {
-                        return false;
+                        return self.drop_refused(DROP_SINK_PARAM);
                     }
                 }
             }
@@ -4242,7 +4244,7 @@ impl Gen {
             return true;
         }
         if h.fails.len() != 0 {
-            return false;
+            return self.drop_refused(DROP_FAILS);
         }
         // value id -> its defining instruction + 1
         let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -4262,34 +4264,34 @@ impl Gen {
                     || i.op == Op::Handle
                     || i.op == Op::Exit
                 {
-                    return false;
+                    return self.drop_refused(DROP_INST);
                 }
                 for k in 0..slots.len() {
                     let name = u64_at(in slots, k);
                     if i.op == Op::Write
                         && widen_u64(self.body_place_root(n32(self.program.op(i.a)))) == name
                     {
-                        return false;
+                        return self.drop_refused(DROP_WRITE);
                     }
                     if i.op == Op::Read
                         && self.program.op(i.a) == name
                         && self.program.path(self.program.op(inc(i.a))).n != 0
                     {
-                        return false;
+                        return self.drop_refused(DROP_READ_PATH);
                     }
                     if i.op == Op::Bind && self.body_binds(inc(i.a), name, 0) {
                         // A plain `let` of an owned value.
                         let value = self.program.op(i.a);
                         let def = at(in defs, value);
                         if self.program.op(inc(i.a)) != Pat::Bind || def == 0 {
-                            return false;
+                            return self.drop_refused(DROP_BIND);
                         }
                         let d = self.program.inst(wrapping_sub(def, 1));
                         if d.op == Op::Read && self.program.op(add(d.a, 2)) != PASS_SINK {
-                            return false;
+                            return self.drop_refused(DROP_BIND);
                         }
                         if self.body_scrutinee(f, value) {
-                            return false;
+                            return self.drop_refused(DROP_BIND);
                         }
                     }
                 }
@@ -4300,12 +4302,12 @@ impl Gen {
                 for a in 0..narms {
                     for k in 0..slots.len() {
                         if self.body_binds(p, u64_at(in slots, k), 0) {
-                            return false;
+                            return self.drop_refused(DROP_ARM_BINDS);
                         }
                     }
                     let end = self.body_pattern_end(p, NONE64, 0);
                     if end == NONE64 {
-                        return false;
+                        return self.drop_refused(DROP_ARM_PATTERN);
                     }
                     // the arm's target block
                     p = inc(end);
@@ -4313,6 +4315,18 @@ impl Gen {
             }
         }
         true
+    }
+
+    // Refuses the drop slots for `detail` (a `DROP_*` reason): false.
+    fn drop_refused(inout self, detail: u64) -> bool {
+        self.why = why_of(WHY_DROP_SLOTS, detail);
+        false
+    }
+
+    // Refuses the temporaries for `detail` (a `TEMP_*` reason): false.
+    fn temp_refused(inout self, detail: u64) -> bool {
+        self.why = why_of(WHY_TEMPORARIES, detail);
+        false
     }
 
     // The temporaries function `fi` drops (`fip::temporary_drops` of its
@@ -4331,18 +4345,21 @@ impl Gen {
             let (bi, ii, v) = self.enums.temporary(fi, k);
             let index = self.body_value(in h, v);
             if index == NONE64 {
-                return false;
+                return self.temp_refused(TEMP_NO_VALUE);
             }
             let t = n32(u64_at(in h.vty, index));
             if !type_needs_drop(inout self.ctx, t) {
                 continue;
             }
-            if ii == AT_ENTRY || !self.body_seq_type(t) {
-                return false;
+            if ii == AT_ENTRY {
+                return self.temp_refused(TEMP_AT_ENTRY);
+            }
+            if !self.body_seq_type(t) {
+                return self.temp_refused(TEMP_NOT_SEQ);
             }
             let seq = default_type(inout self.ctx.types, t);
             if !self.body_register(self.ctx.types.arg(seq, 0)) {
-                return false;
+                return self.temp_refused(TEMP_ELEMENTS);
             }
             let row = self.program.block(add(f.b0, bi));
             if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
@@ -5086,7 +5103,6 @@ impl Gen {
         let mut graph_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !self.body_drop_slots(f, in h, inout slots) {
-            self.why = why_of(WHY_DROP_SLOTS, 0);
             return;
         }
         self.drops = slots;
