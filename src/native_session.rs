@@ -1087,16 +1087,12 @@ fn compile_session_with_linkage<M: Module>(
             }
         }
         let denorm = crate::capability_effects::const_denorm_spans(world);
-        let mut strings = Default::default();
-        let mut tables = Default::default();
         let mut c = Codegen {
             b,
             m,
             world,
             ids: &ids,
             program: &program,
-            strings: &mut strings,
-            tables: &mut tables,
             invariant_headers: Default::default(),
             capabilities,
             next_capability: 0,
