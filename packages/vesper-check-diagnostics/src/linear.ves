@@ -1,0 +1,1312 @@
+// The linear checks of `Checker` that core typing does not write: every
+// owned linear binding is consumed exactly once on every returning path
+// (`exhaust`, E0302), the paths of an `if` or `match` agree on what they
+// consume (`merge`, E0309), and no abortable checkpoint runs while an
+// owned linear binding is live (`check_abort_frame_for`, E0402).
+//
+// `linear_proof` walks a checked function the way `Checker::expr` threads
+// its environment and answers whether it proves none of them can fire. It
+// answers false, and the caller declines, for every construct it does not
+// follow exactly: a linear value bound or consumed in a loop, a closure
+// near a linear value, handler state, a move out of part of a linear
+// value, a pass it cannot resolve, a linear temporary that is borrowed or
+// dropped. Every call to a function with an open row or a non-linear
+// effect, every `?` and every failing operation (core typing's `P` and
+// `O` rows) is an abortable checkpoint.
+
+use @vesper/check-core-typing::exprs::{Ck, Ex, fn_index};
+use @vesper/check-data::types::{TyKind, TyMode, substitute};
+use @vesper/check-data::util::{u32_at, u64_at, u8_at};
+use @vesper/check-data::world::{bounds_new, constructor, mode_of};
+
+const NONE8: u8 = 255;
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+
+// Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
+const E_INT: u8 = 1;
+const E_FLOAT: u8 = 2;
+const E_BOOL: u8 = 3;
+const E_STRING: u8 = 4;
+const E_NAME: u8 = 5;
+const E_TUPLE: u8 = 6;
+const E_STRUCT: u8 = 7;
+const E_BLOCK: u8 = 8;
+const E_CALL: u8 = 9;
+const E_FIELD: u8 = 10;
+const E_UNARY: u8 = 11;
+const E_BINARY: u8 = 12;
+const E_IF: u8 = 13;
+const E_MATCH: u8 = 14;
+const E_RETURN: u8 = 15;
+const E_ASSIGN: u8 = 16;
+const E_FOR: u8 = 17;
+const E_RANGE: u8 = 18;
+const E_LOOP: u8 = 19;
+const E_BREAK: u8 = 20;
+const E_CONTINUE: u8 = 21;
+const E_HANDLE: u8 = 22;
+const E_TRY: u8 = 23;
+const E_CLOSURE: u8 = 24;
+const E_ARRAY_WRITE: u8 = 25;
+const E_INDEX: u8 = 40;
+
+// Pattern kinds (`P_*` of check-core-typing's patterns.ves).
+const PAT_WILD: u8 = 0;
+const PAT_BIND: u8 = 1;
+const PAT_TRUE: u8 = 2;
+const PAT_FALSE: u8 = 3;
+const PAT_LIT: u8 = 4;
+const PAT_TUPLE: u8 = 5;
+const PAT_CTOR: u8 = 6;
+
+// Passes.
+const P_SINK: u8 = 2;
+
+// Whether a binding holds a linear value: no, yes, or not known yet (a
+// pattern binding whose type the walk learns at its first use).
+const LIN_NO: u8 = 0;
+const LIN_YES: u8 = 1;
+const LIN_UNKNOWN: u8 = 2;
+
+const METHOD_SEPARATOR: Str = "::";
+const COLON: u8 = 58;
+
+// Core typing's rows: `P` and `O` failing operations.
+const ROW_PARTIAL: u8 = 80;
+const ROW_OVERFLOW: u8 = 79;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+// A row's tag byte and the space after it.
+const ROW_HEAD: u64 = 2;
+
+// A span record (core typing's `F`, `P` and `O` rows, read by
+// `row_spans`): start, end.
+const SPAN_WIDTH: u64 = 2;
+// log2(SPAN_WIDTH): the record count is the length shifted right by it.
+const SPAN_SHIFT: u64 = 1;
+const SPAN_START: u64 = 0;
+const SPAN_END: u64 = 1;
+
+// The intrinsics `numeric::wrapping_intrinsic` types, which require no
+// effect.
+const WRAPPING_ADD: Str = "wrapping_add";
+const WRAPPING_SUB: Str = "wrapping_sub";
+const WRAPPING_MUL: Str = "wrapping_mul";
+
+// A binding in scope: its name, whether it is linear, whether the
+// function owns it (a `sink` parameter or a binding of an owned value),
+// and whether its value was moved out whole.
+copy struct Bound {
+    name: u32,
+    lin: u8,
+    owned: bool,
+    consumed: bool
+}
+
+struct Proof {
+    binds: ChunkSeq[Bound],
+    ok: bool,
+    // The bindings below this index were bound outside the loop being
+    // walked (NONE64 outside loops).
+    loop_floor: u64,
+    // The operations that may fail (abortable checkpoints), as start, end
+    // pairs.
+    ops: ChunkSeq[u64],
+    // How many argument lists, handler clauses and region or in-loop
+    // handled bodies the walk is inside (no jump out of one is followed).
+    args: u64
+}
+
+pub fn ex_type(in ck: Ck, e: u32) -> u32 {
+    if widen_u64(e) >= ck.ex_types.len() {
+        return NONE32;
+    }
+    u32_at(in ck.ex_types, widen_u64(e))
+}
+
+// `World::mode` with no generic bounds: a generic is linear.
+pub fn mode_free(inout ck: Ck, ty: u32) -> u8 {
+    if ty == NONE32 {
+        return TyMode::Copy;
+    }
+    let bounds = bounds_new();
+    mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in bounds)
+}
+
+// The binding a place expression starts from (`x` of `x.f[i]`), or NONE32.
+pub fn place_root(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        if widen_u64(at) >= ck.exs.len() {
+            return NONE32;
+        }
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            return ex.x;
+        }
+        if ex.kind != E_FIELD && ex.kind != E_INDEX {
+            return NONE32;
+        }
+        at = ex.x;
+    }
+    NONE32
+}
+
+// Whether an expression inside `start..end` names the binding `root`.
+pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_NAME && ex.x == root && ex.start >= start && ex.end <= end {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the symbol `name` is `<type>::method`.
+pub fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
+    let mut full = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout full);
+    let mut tail = ChunkSeq::new[u8]();
+    tail.extend(in METHOD_SEPARATOR.as_bytes());
+    ck.ctx.names.write(method, inout tail);
+    if tail.len() > full.len() {
+        return false;
+    }
+    let from = wrapping_sub(full.len(), tail.len());
+    for i in 0..tail.len() {
+        if u8_at(in full, wrapping_add(from, i)) != u8_at(in tail, i) {
+            return false;
+        }
+    }
+    from == 0 || u8_at(in full, wrapping_sub(from, 1)) != COLON
+}
+
+// Whether `ty` is a builtin text or sequence type, whose methods core
+// typing checks itself.
+pub fn builtin_receiver(inout ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    let k = ck.ctx.world.k;
+    node.kind == TyKind::Named
+        && (node.name == k.string
+            || node.name == k.str_
+            || node.name == k.chunk_seq
+            || node.name == k.slice
+            || node.name == k.tiled_seq)
+}
+
+pub fn marked(in seen: ChunkSeq[u8], e: u32) -> bool {
+    widen_u64(e) < seen.len() && u8_at(in seen, widen_u64(e)) != 0
+}
+
+// Whether the symbol `name` spells `text`.
+fn name_is(inout ck: Ck, name: u32, text: Str) -> bool {
+    let mut spelled = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout spelled);
+    let bytes = text.as_bytes();
+    if spelled.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..spelled.len() {
+        match bytes.try_get(i) {
+            Option::Some(b) => {
+                if u8_at(in spelled, i) != b {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+// Whether `name` is `numeric::wrapping_intrinsic` (`wrapping_add`,
+// `wrapping_sub` or `wrapping_mul`), which takes its operands by value.
+pub fn wrapping_intrinsic(inout ck: Ck, name: u32) -> bool {
+    name_is(inout ck, name, WRAPPING_ADD)
+        || name_is(inout ck, name, WRAPPING_SUB)
+        || name_is(inout ck, name, WRAPPING_MUL)
+}
+
+// Whether a value of `ty` is linear, or LIN_UNKNOWN for no type.
+fn lin_of(inout ck: Ck, ty: u32) -> u8 {
+    if ty == NONE32 {
+        return LIN_UNKNOWN;
+    }
+    if mode_free(inout ck, ty) == TyMode::Linear {
+        LIN_YES
+    } else {
+        LIN_NO
+    }
+}
+
+fn is_never(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == ck.ctx.world.k.never
+}
+
+// Whether `e` has type `Never`: a jump, a block with a statement that
+// does, or an expression the checker typed `Never`.
+fn never_of(in ck: Ck, e: u32) -> bool {
+    let ex = ck.ex(e);
+    if ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE {
+        return true;
+    }
+    if ex.kind == E_BLOCK {
+        for i in 0..widen_u64(ex.n) {
+            match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), i)) {
+                Option::Some(s) => {
+                    if !s.is_let && never_of(in ck, s.value) {
+                        return true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if ex.x != NONE32 {
+            return never_of(in ck, ex.x);
+        }
+    }
+    is_never(in ck, ex_type(in ck, e))
+}
+
+fn bound_at(in st: Proof, i: u64) -> Bound {
+    match st.binds.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => Bound { name: NONE32, lin: LIN_UNKNOWN, owned: true, consumed: false },
+    }
+}
+
+fn set_bound(inout st: Proof, i: u64, b: Bound) {
+    let _ok = st.binds.try_set(i, b);
+}
+
+// The innermost binding named `name`, or NONE64.
+fn find(in st: Proof, name: u32) -> u64 {
+    let len = st.binds.len();
+    for k in 0..len {
+        let i = wrapping_sub(wrapping_sub(len, 1), k);
+        if bound_at(in st, i).name == name {
+            return i;
+        }
+    }
+    NONE64
+}
+
+fn copy_binds(in binds: ChunkSeq[Bound]) -> ChunkSeq[Bound] {
+    let mut out: ChunkSeq[Bound] = ChunkSeq::new[Bound]();
+    for i in 0..binds.len() {
+        match binds.try_get(i) {
+            Option::Some(b) => out.push(b),
+            Option::None => {},
+        }
+    }
+    out
+}
+
+// Whether the binding still owes its consumption.
+fn owes(b: Bound) -> bool {
+    b.owned && b.lin != LIN_NO && !b.consumed
+}
+
+// `exhaust` of the bindings from index `from` on (E0302).
+fn exhaust_from(inout st: Proof, from: u64) {
+    for i in from..st.binds.len() {
+        if owes(bound_at(in st, i)) {
+            st.ok = false;
+        }
+    }
+}
+
+// An abortable checkpoint (E0402): no owned linear binding may be live.
+fn checkpoint(inout st: Proof) {
+    exhaust_from(inout st, 0);
+}
+
+// `merge` of two environments of one shape (E0309 when they disagree on a
+// linear binding), into `st`.
+fn join(inout st: Proof, in left: ChunkSeq[Bound], in right: ChunkSeq[Bound]) {
+    if left.len() != right.len() {
+        st.ok = false;
+        return;
+    }
+    let mut out: ChunkSeq[Bound] = ChunkSeq::new[Bound]();
+    for i in 0..left.len() {
+        let a = match left.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        let b = match right.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        let lin = if a.lin != LIN_UNKNOWN { a.lin } else { b.lin };
+        if lin != LIN_NO && a.consumed != b.consumed {
+            st.ok = false;
+        }
+        out.push(Bound {
+            name: a.name,
+            lin: lin,
+            owned: a.owned,
+            consumed: a.consumed || b.consumed
+        });
+    }
+    st.binds = out;
+}
+
+// How many bindings are consumed (a change shows a move).
+fn consumed_count(in st: Proof) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..st.binds.len() {
+        if bound_at(in st, i).consumed {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n
+}
+
+// The spans of core typing's rows of `kind` (`P` and `O` for failing
+// operations, `F` for checked functions), as start, end pairs.
+pub fn row_spans(in ck: Ck, kind: u8) -> ChunkSeq[u64] {
+    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut line_start = true;
+    let mut at: u64 = 0;
+    let len = ck.out.len();
+    for guard in 0..len {
+        if at >= len {
+            break;
+        }
+        let c = u8_at(in ck.out, at);
+        if line_start && c == kind && u8_at(in ck.out, wrapping_add(at, 1)) == SPACE {
+            at = wrapping_add(at, ROW_HEAD);
+            for part in 0..SPAN_WIDTH {
+                let mut value: u64 = 0;
+                for step in 0..len {
+                    if at >= len {
+                        break;
+                    }
+                    let d = u8_at(in ck.out, at);
+                    if d < DIGIT_ZERO || d > DIGIT_NINE {
+                        break;
+                    }
+                    value = wrapping_add(
+                        wrapping_mul(value, DECIMAL),
+                        wrapping_sub(widen_u64(d), widen_u64(DIGIT_ZERO))
+                    );
+                    at = wrapping_add(at, 1);
+                }
+                out.push(value);
+                at = wrapping_add(at, 1);
+            }
+            line_start = true;
+            continue;
+        }
+        line_start = c == NEWLINE;
+        at = wrapping_add(at, 1);
+    }
+    out
+}
+
+// How many span records `spans` holds.
+pub fn span_count(in spans: ChunkSeq[u64]) -> u64 {
+    spans.len() >> SPAN_SHIFT
+}
+
+// The start of span record `k`.
+pub fn span_start(in spans: ChunkSeq[u64], k: u64) -> u64 {
+    u64_at(in spans, wrapping_add(wrapping_mul(k, SPAN_WIDTH), SPAN_START))
+}
+
+// The end of span record `k`.
+pub fn span_end(in spans: ChunkSeq[u64], k: u64) -> u64 {
+    u64_at(in spans, wrapping_add(wrapping_mul(k, SPAN_WIDTH), SPAN_END))
+}
+
+// Appends the span record `start..end`.
+pub fn push_span(inout spans: ChunkSeq[u64], start: u64, end: u64) {
+    spans.push(start);
+    spans.push(end);
+}
+
+// Whether the operation at `ex` may fail.
+fn failing_op(in st: Proof, ex: Ex) -> bool {
+    for k in 0..span_count(in st.ops) {
+        if span_start(in st.ops, k) == ex.start && span_end(in st.ops, k) == ex.end {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a call around the use `e` of `root` names `root` before it (a
+// loan the move would break, E0301).
+fn earlier_in_call(in ck: Ck, e: u32, root: u32) -> bool {
+    let moved = ck.ex(e);
+    for i in 0..ck.exs.len() {
+        let around = ck.ex(wrapping_u32(i));
+        if around.kind != E_CALL || wrapping_u32(i) == e {
+            continue;
+        }
+        if around.start > moved.start || around.end < moved.end {
+            continue;
+        }
+        if names_inside(in ck, root, around.start, moved.start) {
+            return true;
+        }
+    }
+    false
+}
+
+// A use of the name `e`: a move when `own`, else a borrow.
+fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
+    let ex = ck.ex(e);
+    if ex.y != 0 {
+        return;
+    }
+    let i = find(in st, ex.x);
+    if i == NONE64 {
+        return;
+    }
+    let mut b = bound_at(in st, i);
+    if b.lin == LIN_UNKNOWN {
+        b.lin = lin_of(inout ck, ex_type(in ck, e));
+        if b.lin == LIN_UNKNOWN {
+            st.ok = false;
+            return;
+        }
+        set_bound(inout st, i, b);
+    }
+    if b.lin == LIN_NO {
+        return;
+    }
+    if b.consumed {
+        st.ok = false;
+        return;
+    }
+    if !own {
+        return;
+    }
+    if !b.owned || st.loop_floor != NONE64 || earlier_in_call(in ck, e, ex.x) {
+        st.ok = false;
+        return;
+    }
+    b.consumed = true;
+    set_bound(inout st, i, b);
+}
+
+// A move out of part of the place `e`: never of a linear binding (E0306,
+// or a linear value left partly consumed).
+fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
+    let root = place_root(in ck, e);
+    if root == NONE32 {
+        return;
+    }
+    let i = find(in st, root);
+    if i != NONE64 && bound_at(in st, i).lin != LIN_NO {
+        st.ok = false;
+    }
+}
+
+// The pass of parameter `i` of `fns[f]`, or NONE8.
+fn param_pass_of(in ck: Ck, f: u32, i: u64) -> u8 {
+    let sig = ck.fsig(f);
+    if i >= widen_u64(sig.param_count) {
+        return NONE8;
+    }
+    ck.param(wrapping_add(widen_u64(sig.param_start), i)).pass
+}
+
+// The one method `<receiver type>::method` (a `fns` index), or NONE32.
+fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
+    if receiver == NONE32 || builtin_receiver(inout ck, receiver) {
+        return NONE32;
+    }
+    let node = ck.ctx.types.node(receiver);
+    if node.kind != TyKind::Named {
+        return NONE32;
+    }
+    let mut want = ChunkSeq::new[u8]();
+    ck.ctx.names.write(node.name, inout want);
+    want.extend(in METHOD_SEPARATOR.as_bytes());
+    ck.ctx.names.write(method, inout want);
+    let mut found = NONE32;
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if sig.effect != NONE32 || !names_method(inout ck, sig.name, method) {
+            continue;
+        }
+        let mut full = ChunkSeq::new[u8]();
+        ck.ctx.names.write(sig.name, inout full);
+        if full.len() != want.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..full.len() {
+            if u8_at(in full, k) != u8_at(in want, k) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        if found != NONE32 {
+            return NONE32;
+        }
+        found = wrapping_u32(f);
+    }
+    found
+}
+
+// The effect operation named `name` (`Eff::op`), or NONE32.
+pub fn op_index(in ck: Ck, name: u32) -> u32 {
+    let entry = u32_at(in ck.op_by_name, widen_u64(name));
+    if entry == 0 {
+        NONE32
+    } else {
+        wrapping_sub(entry, 1)
+    }
+}
+
+// Whether an operation of the effect `effect` is an abortable
+// checkpoint: an effect the world declares non-linear (what `effectful`
+// says of a function's row).
+fn abortable_effect(in ck: Ck, effect: u32) -> bool {
+    let decl = ck.ctx.world.effect_index(effect);
+    decl != NONE32 && !ck.ctx.world.effect_row(decl).linear
+}
+
+// Whether calling `fns[f]` runs an abortable checkpoint (`apply`'s
+// `require_effect` and `check_abort_frame`): an open row, or an instance
+// of an effect declared non-linear.
+fn abortable_call(in ck: Ck, f: u32) -> bool {
+    let sig = ck.fsig(f);
+    if sig.row_tail != 0 {
+        return true;
+    }
+    for i in 0..widen_u64(sig.inst_count) {
+        if abortable_effect(in ck, ck.inst(wrapping_add(widen_u64(sig.inst_start), i)).name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
+    for i in 0..widen_u64(ex.n) {
+        walk(inout ck, inout st, u32_at(in ck.kids, wrapping_add(widen_u64(ex.a), i)), true);
+    }
+}
+
+// A call (`Checker::call` and `apply`): the callee, the arguments by their
+// passes in order, then the callee's effects.
+fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let callee = ck.ex(ex.x);
+    // The callee's `fns` index, or a function type's, for the passes.
+    let mut f = NONE32;
+    let mut fn_ty = NONE32;
+    let mut by_value = false;
+    let mut first: u64 = 0;
+    let mut effectful = true;
+    st.args = wrapping_add(st.args, 1);
+    if callee.kind == E_FIELD {
+        let receiver_ty = ex_type(in ck, callee.x);
+        f = method_fn(inout ck, receiver_ty, callee.y);
+        first = 1;
+        let pass = if f == NONE32 {
+            NONE8
+        } else {
+            param_pass_of(in ck, f, 0)
+        };
+        if pass == NONE8 {
+            // A receiver whose pass is not known: a lent place of a binding
+            // that is not linear, or a capability no binding names.
+            let root = place_root(in ck, callee.x);
+            let at = if root == NONE32 {
+                NONE64
+            } else {
+                find(in st, root)
+            };
+            if at != NONE64 && bound_at(in st, at).lin != LIN_NO {
+                st.ok = false;
+                return;
+            }
+            if root == NONE32 && lin_of(inout ck, receiver_ty) != LIN_NO {
+                st.ok = false;
+                return;
+            }
+            walk(inout ck, inout st, callee.x, false);
+        } else {
+            walk(inout ck, inout st, callee.x, pass == P_SINK);
+        }
+        if f != NONE32 {
+            effectful = abortable_call(in ck, f);
+        }
+    } else if callee.kind == E_NAME {
+        let local = if callee.y == 0 {
+            find(in st, callee.x)
+        } else {
+            NONE64
+        };
+        if local != NONE64 {
+            // A value call: a lent function is read, any other is moved.
+            walk(inout ck, inout st, ex.x, bound_at(in st, local).owned);
+            fn_ty = ex_type(in ck, ex.x);
+        } else {
+            f = fn_index(in ck, callee.x);
+            if f != NONE32 {
+                effectful = abortable_call(in ck, f);
+            } else {
+                f = op_index(in ck, callee.x);
+                if f != NONE32 {
+                    effectful = abortable_effect(in ck, ck.fsig(f).effect);
+                } else if constructor(in ck.ctx.world, NONE32, callee.z) != NONE64 {
+                    by_value = true;
+                    effectful = false;
+                } else if wrapping_intrinsic(inout ck, callee.x) {
+                    effectful = false;
+                }
+            }
+        }
+    } else {
+        st.ok = false;
+        return;
+    }
+    for i in 0..widen_u64(ex.n) {
+        let arg = match ck.args.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            Option::Some(a) => a,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        let mut pass = NONE8;
+        if arg.explicit {
+            pass = arg.pass;
+        } else if by_value {
+            pass = P_SINK;
+        } else if f != NONE32 {
+            pass = param_pass_of(in ck, f, wrapping_add(i, first));
+        } else if fn_ty != NONE32 {
+            let node = ck.ctx.types.node(fn_ty);
+            if node.kind == TyKind::Fn && i < widen_u64(node.n) {
+                pass = ck.ctx.types.param_pass(fn_ty, i);
+            }
+        }
+        if pass == NONE8 {
+            if lin_of(inout ck, ex_type(in ck, arg.expr)) != LIN_NO {
+                st.ok = false;
+                return;
+            }
+            walk(inout ck, inout st, arg.expr, false);
+        } else {
+            walk(inout ck, inout st, arg.expr, pass == P_SINK);
+        }
+    }
+    st.args = wrapping_sub(st.args, 1);
+    if effectful {
+        checkpoint(inout st);
+    }
+}
+
+// The type of field `field` of the variant `variant` of `ty`, or NONE32.
+fn ctor_field_type(inout ck: Ck, ty: u32, variant: u32, field: u32) -> u32 {
+    if ty == NONE32 {
+        return NONE32;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return NONE32;
+    }
+    let adt_index = ck.ctx.world.lookup(node.name);
+    if adt_index == NONE32 {
+        return NONE32;
+    }
+    let adt = ck.ctx.world.adt(adt_index);
+    let vars = ck.ctx.world.vars_of(in ck.ctx.types, adt, ty);
+    for vi in 0..widen_u64(adt.vn) {
+        let v = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), vi));
+        if v.name != variant {
+            continue;
+        }
+        let fi = ck.ctx.world.find_field(v, field);
+        if fi == NONE32 {
+            return NONE32;
+        }
+        let field_ty = ck.ctx.world.field(widen_u64(fi)).ty;
+        return substitute(inout ck.ctx.types, field_ty, in vars);
+    }
+    NONE32
+}
+
+// `bind_mode`: binds `pat` to a value of `ty` (NONE32 when not known),
+// which may be linear only when `may_lin`; `owned` for a `Sink` binding.
+fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool, owned: bool) {
+    let p = ck.pats.pat(pat);
+    let lin = if may_lin {
+        lin_of(inout ck, ty)
+    } else {
+        LIN_NO
+    };
+    if p.kind == PAT_WILD {
+        // A wildcard cannot discard a linear value (E0302).
+        if owned && lin != LIN_NO {
+            st.ok = false;
+        }
+    } else if p.kind == PAT_BIND {
+        let x = match ck.pat_extras.try_get(widen_u64(pat)) {
+            Option::Some(x) => x,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        // The type the checker bound the pattern at.
+        let recorded = u32_at(in ck.facts.pat_types, widen_u64(pat));
+        let mut bound_lin = lin;
+        if may_lin && recorded != 0 {
+            bound_lin = lin_of(inout ck, wrapping_sub(recorded, 1));
+        }
+        let old = find(in st, x.name);
+        // Shadowing would discard an unconsumed linear value (E0302).
+        if old != NONE64 && owes(bound_at(in st, old)) {
+            st.ok = false;
+        }
+        if bound_lin != LIN_NO && st.loop_floor != NONE64 {
+            st.ok = false;
+        }
+        st.binds.push(Bound { name: x.name, lin: bound_lin, owned: owned, consumed: false });
+    } else if p.kind == PAT_TUPLE {
+        let node = ck.ctx.types.node(ty);
+        let tuple = ty != NONE32 && node.kind == TyKind::Tuple;
+        for j in 0..widen_u64(p.kid_count) {
+            let kid = ck.pats.kid(wrapping_add(widen_u64(p.kid_start), j));
+            let sub = if tuple {
+                ck.ctx.types.arg(ty, j)
+            } else {
+                NONE32
+            };
+            bind_pattern(inout ck, inout st, kid, sub, lin != LIN_NO, owned);
+        }
+    } else if p.kind == PAT_CTOR {
+        for j in 0..widen_u64(p.kid_count) {
+            let at = wrapping_add(widen_u64(p.kid_start), j);
+            let kid = ck.pats.kid(at);
+            let sub = ctor_field_type(inout ck, ty, p.name, ck.pats.kname(at));
+            bind_pattern(inout ck, inout st, kid, sub, lin != LIN_NO, owned);
+        }
+    } else if p.kind != PAT_TRUE && p.kind != PAT_FALSE && p.kind != PAT_LIT {
+        st.ok = false;
+    }
+}
+
+fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let saved = st.binds.len();
+    let mut dead = false;
+    for i in 0..widen_u64(ex.n) {
+        let s = match ck.stmts.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            Option::Some(s) => s,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        if s.is_let {
+            walk(inout ck, inout st, s.value, true);
+            let mut ty = ex_type(in ck, s.value);
+            if ty == NONE32 {
+                ty = s.ty;
+            }
+            let node = ck.ctx.types.node(ty);
+            // A bound view (`bind_view`) borrows its source.
+            if ty != NONE32 && node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice {
+                if lin_of(inout ck, ty) != LIN_NO {
+                    st.ok = false;
+                }
+            }
+            bind_pattern(inout ck, inout st, s.pat, ty, true, true);
+        } else {
+            walk(inout ck, inout st, s.value, true);
+            let ty = ex_type(in ck, s.value);
+            // An unused linear result must be consumed (E0302).
+            if lin_of(inout ck, ty) != LIN_NO {
+                st.ok = false;
+            }
+            if never_of(in ck, s.value) {
+                dead = true;
+                break;
+            }
+        }
+        if !st.ok {
+            return;
+        }
+    }
+    if !dead && ex.x != NONE32 {
+        walk(inout ck, inout st, ex.x, true);
+    }
+    exhaust_from(inout st, saved);
+    st.binds.truncate(saved);
+}
+
+fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
+    walk(inout ck, inout st, ex.x, true);
+    let start = copy_binds(in st.binds);
+    walk(inout ck, inout st, ex.y, true);
+    let left = copy_binds(in st.binds);
+    st.binds = copy_binds(in start);
+    let then_ty = ex_type(in ck, ex.y);
+    let mut else_never = false;
+    if ex.z != NONE32 {
+        walk(inout ck, inout st, ex.z, true);
+        let else_ty = ex_type(in ck, ex.z);
+        if else_ty == NONE32 {
+            st.ok = false;
+        }
+        else_never = never_of(in ck, ex.z);
+    }
+    if then_ty == NONE32 {
+        st.ok = false;
+    }
+    if never_of(in ck, ex.y) {
+        return;
+    }
+    if else_never {
+        st.binds = left;
+        return;
+    }
+    let right = copy_binds(in st.binds);
+    join(inout st, in left, in right);
+}
+
+fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let scrutinee = ck.ex(ex.x);
+    if scrutinee.kind == E_INDEX {
+        // An element view (`element_view_scrutinee`).
+        st.ok = false;
+        return;
+    }
+    let scrutinee_ty = ex_type(in ck, ex.x);
+    // `borrowed_scrutinee`: a place of a borrowed binding that is not copy.
+    let root = place_root(in ck, ex.x);
+    let at = if root == NONE32 {
+        NONE64
+    } else {
+        find(in st, root)
+    };
+    let borrowed = at != NONE64
+        && !bound_at(in st, at).owned
+        && mode_free(inout ck, scrutinee_ty) != TyMode::Copy;
+    walk(inout ck, inout st, ex.x, !borrowed);
+    let original = copy_binds(in st.binds);
+    let floor = original.len();
+    let mut joined: ChunkSeq[Bound] = ChunkSeq::new[Bound]();
+    let mut have = false;
+    for i in 0..widen_u64(ex.n) {
+        let arm = match ck.arms.try_get(wrapping_add(widen_u64(ex.a), i)) {
+            Option::Some(a) => a,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        st.binds = copy_binds(in original);
+        bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed);
+        walk(inout ck, inout st, arm.body, true);
+        exhaust_from(inout st, floor);
+        st.binds.truncate(floor);
+        let body_ty = ex_type(in ck, arm.body);
+        if body_ty == NONE32 {
+            st.ok = false;
+        }
+        if !st.ok {
+            return;
+        }
+        if never_of(in ck, arm.body) {
+            continue;
+        }
+        if have {
+            let arm_binds = copy_binds(in st.binds);
+            let previous = copy_binds(in joined);
+            join(inout st, in previous, in arm_binds);
+            joined = copy_binds(in st.binds);
+        } else {
+            joined = copy_binds(in st.binds);
+            have = true;
+        }
+    }
+    st.binds = if have { joined } else { original };
+}
+
+// A `loop` or `for` body: nothing bound outside it may be moved inside it
+// (E0312), and no linear binding is followed inside it.
+fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32) {
+    let saved_floor = st.loop_floor;
+    let saved = st.binds.len();
+    if saved_floor == NONE64 {
+        st.loop_floor = saved;
+    }
+    if pat != NONE32 {
+        bind_pattern(inout ck, inout st, pat, NONE32, false, true);
+    }
+    walk(inout ck, inout st, body, true);
+    // An unused linear loop body value must be consumed (E0302).
+    if lin_of(inout ck, ex_type(in ck, body)) != LIN_NO {
+        st.ok = false;
+    }
+    st.binds.truncate(saved);
+    st.loop_floor = saved_floor;
+}
+
+// A closure or handler: followed only when nothing linear is inside it
+// or reaches into it from the bindings in scope.
+fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
+    for i in 0..st.binds.len() {
+        if bound_at(in st, i).lin != LIN_NO {
+            st.ok = false;
+            return;
+        }
+    }
+    for i in 0..ck.exs.len() {
+        let inner = ck.ex(wrapping_u32(i));
+        if inner.start < ex.start || inner.end > ex.end {
+            continue;
+        }
+        let ty = ex_type(in ck, wrapping_u32(i));
+        if ty != NONE32 && lin_of(inout ck, ty) != LIN_NO {
+            st.ok = false;
+            return;
+        }
+    }
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start >= ex.start && p.end <= ex.end && lin_of(inout ck, p.ty) != LIN_NO {
+            st.ok = false;
+            return;
+        }
+    }
+}
+
+// The pass of parameter `i` of the operation `op` of the effect
+// `effect` (a clause's pattern `i`): Sink past its parameters (the state
+// and the continuation), NONE8 for an unknown operation.
+// Also its type (NONE32 for the continuation) and whether it may be
+// linear (a continuation is only for a linear effect).
+fn clause_pass(inout ck: Ck, effect: u32, op: u32, i: u64) -> (u8, u32, bool) {
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if sig.effect != effect || !names_method(inout ck, sig.name, op) {
+            continue;
+        }
+        if i >= widen_u64(sig.param_count) {
+            return (P_SINK, NONE32, !abortable_effect(in ck, effect));
+        }
+        let p = ck.param(wrapping_add(widen_u64(sig.param_start), i));
+        return (p.pass, p.ty, true);
+    }
+    (NONE8, NONE32, true)
+}
+
+// Whether the pattern `pat` binds `name`.
+fn pattern_binds(in ck: Ck, pat: u32, name: u32) -> bool {
+    let p = ck.pats.pat(pat);
+    if p.kind == PAT_BIND {
+        return match ck.pat_extras.try_get(widen_u64(pat)) {
+            Option::Some(x) => x.name == name,
+            Option::None => false,
+        };
+    }
+    if p.kind == PAT_TUPLE || p.kind == PAT_CTOR {
+        for j in 0..widen_u64(p.kid_count) {
+            if pattern_binds(in ck, ck.pats.kid(wrapping_add(widen_u64(p.kid_start), j)), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A clause body (`Checker::handle`): its own environment of the clause's
+// patterns and copies of the copy values it captures, every binding of
+// which it must consume.
+fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
+    let cl = match ck.clauses.try_get(wrapping_add(widen_u64(ex.a), c)) {
+        Option::Some(x) => x,
+        Option::None => {
+            st.ok = false;
+            return;
+        },
+    };
+    let body = ck.ex(cl.body);
+    // A clause may capture only copy values (E0404).
+    for i in 0..st.binds.len() {
+        let b = bound_at(in st, i);
+        let mut own_name = false;
+        for j in 0..widen_u64(cl.pat_count) {
+            let pat = u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), j));
+            if pattern_binds(in ck, pat, b.name) {
+                own_name = true;
+            }
+        }
+        if b.lin != LIN_NO && !own_name && names_inside(in ck, b.name, body.start, body.end) {
+            st.ok = false;
+            return;
+        }
+    }
+    let outer = copy_binds(in st.binds);
+    st.binds = ChunkSeq::new[Bound]();
+    for i in 0..widen_u64(cl.pat_count) {
+        let pat = u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i));
+        if c == 0 {
+            bind_pattern(inout ck, inout st, pat, ex_type(in ck, ex.x), true, true);
+        } else {
+            let (pass, ty, may_lin) = clause_pass(inout ck, ex.y, cl.name, i);
+            if pass == NONE8 {
+                st.ok = false;
+                return;
+            }
+            bind_pattern(inout ck, inout st, pat, ty, may_lin, pass == P_SINK);
+        }
+    }
+    walk(inout ck, inout st, cl.body, true);
+    exhaust_from(inout st, 0);
+    st.binds = outer;
+}
+
+// A `handle` expression without handler state: its body in the enclosing
+// environment, where no jump is followed, then each clause in its own.
+fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
+    if ex.z != NONE32 {
+        // Linear handler state (`state_guards`) is not followed.
+        st.ok = false;
+        return;
+    }
+    let floor = st.loop_floor;
+    let args = st.args;
+    // A `return` may leave a handled body outside a loop (a `break` or
+    // `continue` there finds no loop), but not a region block.
+    if floor != NONE64 || ex.y == ck.ctx.world.k.region {
+        st.args = wrapping_add(st.args, 1);
+    }
+    walk(inout ck, inout st, ex.x, true);
+    // No jump leaves a clause.
+    st.loop_floor = NONE64;
+    st.args = wrapping_add(args, 1);
+    for c in 0..widen_u64(ex.n) {
+        if !st.ok {
+            return;
+        }
+        clause(inout ck, inout st, ex, c);
+    }
+    st.loop_floor = floor;
+    st.args = args;
+}
+
+// Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
+// borrowed one.
+fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
+    if !st.ok {
+        return;
+    }
+    if widen_u64(e) >= ck.exs.len() {
+        st.ok = false;
+        return;
+    }
+    let ex = ck.ex(e);
+    let k = ex.kind;
+    let ty = ex_type(in ck, e);
+    // A linear temporary cannot be borrowed: bind it first (E0302).
+    if !own && k != E_NAME && k != E_FIELD && k != E_INDEX && lin_of(inout ck, ty) != LIN_NO {
+        st.ok = false;
+        return;
+    }
+    if k == E_NAME {
+        use_name(inout ck, inout st, e, own);
+    } else if k == E_FIELD {
+        if own && (ty == NONE32 || mode_free(inout ck, ty) != TyMode::Copy) {
+            part_move(inout ck, inout st, e);
+        }
+        walk(inout ck, inout st, ex.x, false);
+    } else if k == E_INDEX {
+        if own && (ty == NONE32 || mode_free(inout ck, ty) != TyMode::Copy) {
+            part_move(inout ck, inout st, e);
+        }
+        walk(inout ck, inout st, ex.x, false);
+        walk(inout ck, inout st, ex.z, true);
+        if ex.y != 0 {
+            walk(inout ck, inout st, ex.b, true);
+        }
+    } else if k == E_INT || k == E_FLOAT || k == E_BOOL || k == E_STRING {} else if k == E_TUPLE
+        || k == E_STRUCT
+    {
+        walk_kids(inout ck, inout st, ex);
+    } else if k == E_BLOCK {
+        block(inout ck, inout st, ex);
+    } else if k == E_CALL {
+        call(inout ck, inout st, ex);
+    } else if k == E_UNARY {
+        walk(inout ck, inout st, ex.x, true);
+        if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO {
+            st.ok = false;
+        }
+    } else if k == E_BINARY {
+        walk(inout ck, inout st, ex.x, true);
+        let before = consumed_count(in st);
+        walk(inout ck, inout st, ex.z, true);
+        // A short-circuit operand runs on only some paths.
+        if consumed_count(in st) != before {
+            st.ok = false;
+        }
+        if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO
+            || lin_of(inout ck, ex_type(in ck, ex.z)) != LIN_NO
+        {
+            st.ok = false;
+        }
+    } else if k == E_IF {
+        if_expr(inout ck, inout st, ex);
+    } else if k == E_MATCH {
+        match_expr(inout ck, inout st, ex);
+    } else if k == E_RETURN {
+        if st.args != 0 {
+            st.ok = false;
+            return;
+        }
+        if ex.y != 0 {
+            walk(inout ck, inout st, ex.x, true);
+        }
+        exhaust_from(inout st, 0);
+    } else if k == E_BREAK || k == E_CONTINUE {
+        if st.args != 0 || st.loop_floor == NONE64 {
+            st.ok = false;
+            return;
+        }
+        if k == E_BREAK && ex.y != 0 {
+            walk(inout ck, inout st, ex.x, true);
+            if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO {
+                st.ok = false;
+            }
+        }
+    } else if k == E_ASSIGN || k == E_ARRAY_WRITE {
+        walk(inout ck, inout st, ex.z, true);
+        if lin_of(inout ck, ex_type(in ck, ex.x)) != LIN_NO {
+            st.ok = false;
+        }
+        part_move(inout ck, inout st, ex.x);
+        walk(inout ck, inout st, ex.x, false);
+    } else if k == E_RANGE {
+        walk(inout ck, inout st, ex.x, true);
+        walk(inout ck, inout st, ex.z, true);
+    } else if k == E_LOOP {
+        loop_body(inout ck, inout st, ex, ex.x, NONE32);
+    } else if k == E_FOR {
+        if ck.ex(ex.x).kind != E_RANGE {
+            st.ok = false;
+            return;
+        }
+        walk(inout ck, inout st, ex.x, true);
+        loop_body(inout ck, inout st, ex, ex.z, ex.y);
+    } else if k == E_TRY {
+        walk(inout ck, inout st, ex.x, true);
+        checkpoint(inout st);
+    } else if k == E_HANDLE {
+        handle(inout ck, inout st, ex);
+    } else if k == E_CLOSURE {
+        opaque(inout ck, inout st, ex);
+    } else {
+        st.ok = false;
+    }
+    if failing_op(in st, ex) {
+        checkpoint(inout st);
+    }
+}
+
+// Whether the checked function spanning `lo..hi` has an expression or a
+// parameter (its own or a closure's) that is linear, or a handler.
+pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.start < lo || ex.end > hi {
+            continue;
+        }
+        // A handler binds its continuation, linear for a linear effect.
+        if ex.kind == E_HANDLE {
+            return true;
+        }
+        let ty = ex_type(in ck, wrapping_u32(i));
+        if ty != NONE32 && lin_of(inout ck, ty) == LIN_YES {
+            return true;
+        }
+    }
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start >= lo && p.end <= hi {
+            if lin_of(inout ck, p.ty) != LIN_NO {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the checked function spanning `lo..hi` provably consumes every
+// owned linear binding exactly once on every returning path, agrees on
+// them across branches and holds none across an abortable checkpoint.
+pub fn linear_proof(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) -> bool {
+    // The body: the last expression read inside the span.
+    let mut body = NONE32;
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.start >= lo && ex.end <= hi {
+            body = wrapping_u32(i);
+        }
+    }
+    if body == NONE32 {
+        return true;
+    }
+    let root = ck.ex(body);
+    let mut ops = row_spans(in ck, ROW_PARTIAL);
+    let overflow = row_spans(in ck, ROW_OVERFLOW);
+    for i in 0..overflow.len() {
+        ops.push(u64_at(in overflow, i));
+    }
+    let mut st = Proof {
+        binds: ChunkSeq::new[Bound](),
+        ok: true,
+        loop_floor: NONE64,
+        ops: ops,
+        args: 0
+    };
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if !marked(in user, wrapping_u32(i)) || p.start < lo || p.end > root.start {
+            continue;
+        }
+        let lin = lin_of(inout ck, p.ty);
+        st.binds.push(Bound { name: p.name, lin: lin, owned: p.pass == P_SINK, consumed: false });
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.start >= lo && ex.end <= hi && ex.start < root.start {
+            // An expression of the function outside its body.
+            return false;
+        }
+    }
+    walk(inout ck, inout st, body, true);
+    exhaust_from(inout st, 0);
+    st.ok
+}

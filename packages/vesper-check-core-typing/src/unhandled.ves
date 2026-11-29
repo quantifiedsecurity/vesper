@@ -1,0 +1,152 @@
+// Effect requirements core typing does not follow to their diagnostics:
+// where `Checker::require_effect` and its callers may report E0401 (an
+// unhandled effect), E0400 (capability arguments that differ) or E0406
+// (an open row), core typing writes a `U effect` row after the function's
+// `F` row, so a consumer of its diagnostics knows they may be incomplete.
+
+use @vesper/check-data::util::{add, n32, u32_at, u64_at, w};
+use @vesper/check-data::types::{TyKind};
+use self::exprs::{Ck, FnSig, Inst, cap_at, same_inst_args};
+
+const ROW_UNHANDLED: Str = "U ";
+// Expression kinds (keep equal to exprs.ves).
+const E_HANDLE: u8 = 22;
+const E_CLOSURE: u8 = 24;
+const NEWLINE: u8 = 10;
+
+// The failures of `primitive_failure` and `overflow_failure` (keep equal
+// to exprs.ves).
+const FAIL_NAME: Str = "Fail";
+const RUNTIME_ERROR: Str = "RuntimeError";
+const ARITH_OVERFLOW: Str = "ArithOverflow";
+// `Fail[E]` takes one type argument.
+const FAIL_ARGS: u32 = 1;
+
+// A span record of `failure_rows`' rows: start, end.
+const SPAN_WIDTH: u64 = 2;
+// log2(SPAN_WIDTH): the record count is the length shifted right by it.
+const SPAN_SHIFT: u64 = 1;
+const SPAN_START: u64 = 0;
+const SPAN_END: u64 = 1;
+
+fn put_row(inout ck: Ck, name: u32) {
+    ck.out.extend(in ROW_UNHANDLED.as_bytes());
+    ck.ctx.names.write(name, inout ck.out);
+    ck.out.push(NEWLINE);
+}
+
+// Whether the checked function's own row declares `request`: its name
+// and arguments, and its label unless it has none (`resolve_effect`
+// resolves an unlabeled request by any capability of the effect).
+fn declared(in ck: Ck, request: Inst) -> bool {
+    let sig = ck.fsig(ck.current);
+    for i in 0..w(sig.inst_count) {
+        let d = ck.inst(add(w(sig.inst_start), i));
+        let label = request.label == 0 || d.label == request.label;
+        if d.name == request.name && label && same_inst_args(in ck, d, request) {
+            return true;
+        }
+    }
+    false
+}
+
+// A request outside a closure that no capability resolves: Rust's E0401
+// unless the function's row declares it.
+pub fn unhandled(inout ck: Ck, request: Inst) {
+    if !declared(in ck, request) {
+        put_row(inout ck, request.name);
+    }
+}
+
+// A request the capability `cap_at(found)` resolves: Rust's E0400 when
+// their arguments may differ.
+pub fn resolved(inout ck: Ck, request: Inst, found: u64) {
+    if !same_inst_args(in ck, cap_at(in ck, found), request) {
+        put_row(inout ck, request.name);
+    }
+}
+
+// A request inside a closure whose declared row neither has nor infers
+// it (E0401).
+pub fn undeclared(inout ck: Ck, request: Inst) {
+    put_row(inout ck, request.name);
+}
+
+// A closure with a declared row whose body observed effects from outside
+// it: Rust's E0401 when its row does not include them.
+pub fn closure_observed(inout ck: Ck, obs_start: u64) {
+    for i in obs_start..ck.observed.len() {
+        match ck.observed.try_get(i) {
+            Option::Some(o) => put_row(inout ck, o.name),
+            Option::None => {},
+        }
+    }
+}
+
+// A call of a function with an open row: its instances and tail are not
+// followed (E0401, E0406).
+pub fn open_row(inout ck: Ck, sig: FnSig) {
+    put_row(inout ck, sig.name);
+}
+
+// Whether the function's row declares `Fail[error]`.
+fn declares_fail(inout ck: Ck, in error: Str) -> bool {
+    let fail = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
+    let error_sym = ck.ctx.names.intern(in error.as_bytes());
+    let sig = ck.fsig(ck.current);
+    for i in 0..w(sig.inst_count) {
+        let d = ck.inst(add(w(sig.inst_start), i));
+        if d.name != fail || d.arg_count != FAIL_ARGS {
+            continue;
+        }
+        let node = ck.ctx.types.node(u32_at(in ck.inst_args, w(d.arg_start)));
+        if node.kind == TyKind::Named && node.name == error_sym && node.n == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the span `start..end` is inside a closure or the body of a
+// handler, where `failure_effects` requires its failure.
+fn followed(in ck: Ck, start: u64, end: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(n32(i));
+        let around = if ex.kind == E_CLOSURE {
+            ex
+        } else if ex.kind == E_HANDLE {
+            ck.ex(ex.x)
+        } else {
+            continue;
+        };
+        if around.start <= start && end <= around.end {
+            return true;
+        }
+    }
+    false
+}
+
+// The function's failing operations (`rows`, start and end pairs, of `P`
+// rows when `partial`, else of `O` rows): each requires
+// `Fail[RuntimeError]` or `Fail[ArithOverflow]`, which core typing follows
+// only inside a closure or a handler.
+pub fn failure_rows(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) {
+    let error = if partial {
+        RUNTIME_ERROR
+    } else {
+        ARITH_OVERFLOW
+    };
+    if rows.len() == 0 || declares_fail(inout ck, error) {
+        return;
+    }
+    for i in 0..rows.len() >> SPAN_SHIFT {
+        let record = wrapping_mul(i, SPAN_WIDTH);
+        let start = u64_at(in rows, add(record, SPAN_START));
+        let end = u64_at(in rows, add(record, SPAN_END));
+        if !followed(in ck, start, end) {
+            let fail = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
+            put_row(inout ck, fail);
+            return;
+        }
+    }
+}

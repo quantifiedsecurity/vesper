@@ -348,6 +348,110 @@ fn small_sources_match_rust() {
     );
 }
 
+/// Sources where an `ok` once held fewer diagnostics than Rust's, or a
+/// different message: each must match Rust or decline in both entries.
+const REVIEW_SOURCES: &[&str] = &[
+    "fn bad(in x: T) -> u64 { true }",
+    "enum O[T] { S(T) } fn bad(in x: T) -> u64 { true }",
+    "fn bad(in x: Option[T]) -> u64 { true }",
+    "fn bad(in x: u64[bool]) -> u64 { true }",
+    "fn bad(in x: bool[u64]) -> u64 { true }",
+    "fn bad() -> u64 eff [Ghost] { true }",
+    "effect G[T] { fn g() -> u64; } fn bad() -> u64 eff [G] { true }",
+    "fn bad() -> u64 eff [Fail[u64] | e] { true }",
+    "fn bad(a: u64, b: u64) -> bool { a / b }",
+    "fn bad(a: u64, b: u64) -> bool { a + b }",
+    "linear struct L {} fn bad(sink x: L) -> u64 { true }",
+    "struct A { v: u64 } fn bad(in x: A) -> u64 { let y = x; true }",
+    "fn bad(f: fn(u64) -> u64) -> u64 { f() }",
+];
+
+#[test]
+fn review_sources_match_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in REVIEW_SOURCES.iter().enumerate() {
+        tally.compare(&format!("review {i}"), source);
+    }
+    tally.report("review sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Linear bodies (E0302, E0309, E0402 and the moves around them), each
+/// checked with an erroneous function added. These break a linear rule
+/// core typing does not write, so each must decline.
+const LINEAR_REJECTED: &[&str] = &[
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let x = L {}; 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(c: bool) -> u64 { let x = L {}; if c { eat(x); } 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn g() -> u64 eff [Fail[u64]] { Fail::raise(1) } fn f() -> u64 eff [Fail[u64]] { let x = L {}; let n = g(); eat(x); n }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let x = L {}; let x = L {}; eat(x); 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let _ = L {}; 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { L {}; 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() { let x = L {}; loop { eat(x); } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(sink t: L) -> u64 { 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(x: L) { eat(x) }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn peek(x: L) -> u64 { 0 } fn f() -> u64 { peek(L {}) }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => 0, } }",
+    "linear struct L {} impl L { fn done(sink self) { let L {} = self; } } fn f() { let x = L {}; x.done(); x.done(); }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(c: bool) -> u64 { let x = L {}; if c { return 1; } eat(x); 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(c: bool) -> u64 { let x = L {}; match c { true => { eat(x); 1 }, false => 0 } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let x = L {}; let y = x; eat(x); 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn two(sink a: L, b: L) { eat(a) } fn f() { let x = L {}; two(x, x) }",
+    "linear struct L { v: u64 } fn f() -> u64 { let x = L { v: 1 }; x.v }",
+    "linear effect Ask { fn ask() -> i64; } linear struct L {} fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => { let t = L {}; x }, ask(k) => k(1), } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn g() -> u64 eff [Fail[u64]] { Fail::raise(1) } fn f() -> u64 { let x = L {}; handle Fail[u64] in { let n = g(); eat(x); n } with { return v => v, raise(e, k) => 0, } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } linear enum T { A(L), B } fn f(sink t: T) -> u64 { match t { T::A(l) => 0, T::B => 1 } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(sink x: L) -> u64 { let t = (x, 1); let (_, b) = t; b }",
+    "linear effect Ask { fn ask() -> i64; } linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> i64 { let x = L {}; handle Ask in { return 1; } with { return v => v, ask(k) => k(1), } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { region r(64) { let b = r.box(L {}); 0 } }",
+];
+
+/// Linear bodies that keep every rule: each must match Rust or decline.
+const LINEAR_ACCEPTED: &[&str] = &[
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let x = L {}; let n = 1 + 2; eat(x); n }",
+    "linear struct L { v: u64 } fn f(sink x: L) -> u64 { let L { v } = x; v }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn mk() -> L { L {} } fn f() { eat(mk()) }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(c: bool) { let x = L {}; if c { eat(x) } else { eat(x) } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let a = k(1); a }, } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } linear enum T { A(L), B } fn f(sink t: T) -> u64 { match t { T::A(l) => { eat(l); 0 }, T::B => 1 } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(c: bool) -> u64 { let x = L {}; let y = L {}; if c { eat(x); eat(y) } else { eat(y); eat(x) } 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(sink x: L, c: bool) -> u64 { if c { eat(x); return 1; } eat(x); 0 }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f(sink x: L) -> u64 { let t = (x, 1); let (a, b) = t; eat(a); b }",
+    "linear effect Ask { fn ask() -> i64; } linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> i64 { let x = L {}; handle Ask in { eat(x); return 1; } with { return v => v, ask(k) => k(1), } }",
+    "fn g() -> u64 eff [Fail[u64]] { Fail::raise(1) } fn f() -> u64 { handle Fail[u64] in { g() } with { return v => v, raise(e, _) => 0, } }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let x = L {}; let c = |n: u64| n; eat(x); c(1) }",
+    "linear struct L {} fn eat(sink x: L) { let L {} = x; } fn f() -> u64 { let x = L {}; loop { eat(x); break; } 0 }",
+    "fn f() -> u64 { region r(64) { let b = r.box(5); r.get(b) } }",
+];
+
+/// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
+const LINEAR_MIN_MATCHED: usize = 11;
+
+#[test]
+fn linear_sources_match_or_decline() {
+    let mutant = "fn mutant_bool() -> u64 { true }";
+    let mut rejected = Tally::default();
+    for (i, source) in LINEAR_REJECTED.iter().enumerate() {
+        rejected.compare(&format!("rejected {i}"), &format!("{source}\n{mutant}\n"));
+    }
+    rejected.report("linear rule broken");
+    assert_eq!(rejected.unparsed, 0);
+    assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
+    assert_eq!(rejected.matched, 0);
+    let mut accepted = Tally::default();
+    for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
+        accepted.compare(&format!("accepted {i}"), &format!("{source}\n{mutant}\n"));
+    }
+    accepted.report("linear rules kept");
+    assert_eq!(accepted.unparsed, 0);
+    assert!(accepted.differ.is_empty(), "{:#?}", accepted.differ);
+    assert!(
+        accepted.matched >= LINEAR_MIN_MATCHED,
+        "{} match",
+        accepted.matched
+    );
+}
+
 #[test]
 fn diagnostics_match_rust() {
     let _quiet = quiet_panics();
