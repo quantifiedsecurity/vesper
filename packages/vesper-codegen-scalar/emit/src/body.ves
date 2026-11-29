@@ -683,6 +683,19 @@ fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
+// The words a register result of `size` bytes returns in
+// (`Layout::size.div_ceil(8)`, `register_result_words`).
+fn register_words(size: u64) -> u64 {
+    let mut words: u64 = 0;
+    loop {
+        if wrapping_mul(words, widen_u64(WORD_BYTES)) >= size {
+            break;
+        }
+        words = wrapping_add(words, 1);
+    }
+    words
+}
+
 fn var_at(in s: ChunkSeq[u32], i: u64) -> Var {
     Var { id: at32(in s, i) }
 }
@@ -3785,14 +3798,7 @@ impl Body {
                 }
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());
-                // `Layout::size.div_ceil(8)` (`register_result_words`).
-                let mut words: u64 = 0;
-                loop {
-                    if wrapping_mul(words, widen_u64(WORD_BYTES)) >= size {
-                        break;
-                    }
-                    words = wrapping_add(words, 1);
-                }
+                let words = register_words(size);
                 // The call's results, before the storage adds instructions.
                 let mut results: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 for k in 0..words {
@@ -4018,8 +4024,49 @@ impl Body {
             if ti != n {
                 return false;
             }
+            // A struct or enum result (#2962), as `INST_CALL` takes it:
+            // written through storage passed first (`SRET_CALL`), or
+            // returned in registers and stored after the call
+            // (`WORDS_CALL`), to the caller's result pointer when it is the
+            // result's home, else to fresh storage.
+            let size = w.next();
+            let words_call = (word & WORDS_CALL) != 0;
+            let sret_call = (word & SRET_CALL) != 0;
+            if (size != 0) != (words_call || sret_call) || (size != 0 && fails) {
+                return false;
+            }
             let mut result = Value { id: invalid() };
-            if !fails {
+            if sret_call {
+                result = if self.sret != invalid() && has_call(in self.homes, dest) {
+                    Value { id: self.sret }
+                } else {
+                    self.storage(inout b, in m, size)
+                };
+                let mut with_out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                with_out.push(result.id);
+                with_out.extend(in args.as_slice());
+                args = with_out;
+                let fun = import_function(inout b, inout m, callee);
+                let _ = ins_call(inout b, fun, in args.as_slice());
+            } else if words_call {
+                let fun = import_function(inout b, inout m, callee);
+                let _ = ins_call(inout b, fun, in args.as_slice());
+                let words = register_words(size);
+                let mut results: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                for k in 0..words {
+                    results.push(inst_result(inout b, wrapping_u32(k)).id);
+                }
+                result = if self.sret != invalid() && has_call(in self.homes, dest) {
+                    Value { id: self.sret }
+                } else {
+                    self.uninit_storage(inout b, in m, wrapping_mul(words, widen_u64(WORD_BYTES)))
+                };
+                for k in 0..words {
+                    let value = Value { id: at32(in results, k) };
+                    let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+                    ins_store(inout b, PLAIN, value, result, wrapping_i32(offset));
+                }
+            } else if !fails {
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());
                 result = inst_result(inout b, 0);
