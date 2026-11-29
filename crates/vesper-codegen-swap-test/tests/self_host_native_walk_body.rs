@@ -5853,7 +5853,8 @@ fn vesper_inout_lends_match() {
 /// result pointer (`SRET_CALL`), one beside a scalar local lent `inout`,
 /// and a call whose result is the caller's own result (`home_pair`).
 /// A `ChunkSeq` local or parameter lent `inout` (`grow_on`, `grow_local`)
-/// is lent its handle word's address, as a scalar local is.
+/// is lent its handle word's address, as a scalar local is. A scalar
+/// handed on `sink` (`eat_on`) is passed as an `in` one is.
 const INOUT_RESULTS: &str = "
 copy struct Pair {
     a: u64,
@@ -5942,8 +5943,16 @@ fn grow_local(n: u64) -> u64 {
     let a = grow_on(inout xs, inout total, n);
     wrapping_add(wrapping_add(a, total), xs.len())
 }
+fn eat(sink v: u64, k: u64) -> u64 {
+    wrapping_add(wrapping_mul(v, 5), k)
+}
+fn eat_on(n: u64) -> u64 {
+    let v = wrapping_mul(n, 3);
+    let w = eat(sink v, 2);
+    wrapping_add(w, eat(sink n, 1))
+}
 fn main() -> u64 {
-    wrapping_add(wrapping_add(use_all(6), use_all(1)), grow_local(3))
+    wrapping_add(wrapping_add(use_all(6), use_all(1)), wrapping_add(grow_local(3), eat_on(4)))
 }
 ";
 
@@ -5972,10 +5981,11 @@ fn vesper_inout_result_calls_match() {
 }
 
 /// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
-/// 34 without these calls, 6 more once `use_all`, `home_pair` and
-/// `home_quad` plan their result calls, and 3 more once `grow_on` and
-/// `grow_local` lend their `ChunkSeq` locals.
-const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 40;
+/// 48, against 34 with none of these calls planned. `use_all`,
+/// `home_pair` and `home_quad` plan their result calls, `grow_on` and
+/// `grow_local` lend their `ChunkSeq` locals, and `eat_on` hands its
+/// scalars on `sink`.
+const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 48;
 
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
 /// as the checks module's `Checks::fields` pushes, #2653), and on one of

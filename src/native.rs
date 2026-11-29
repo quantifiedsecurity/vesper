@@ -4256,6 +4256,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             });
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
+                // A scalar handed on `sink` (#2962), such as a linear
+                // foreign handle, is passed as an `in` one is (`expr`);
+                // the parameter check below keeps it to scalar types.
+                (Pass::Sink, Pass::Sink) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
                 _ => return None,
