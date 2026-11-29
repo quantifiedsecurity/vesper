@@ -4313,13 +4313,19 @@ impl<M: Module> Codegen<'_, '_, M> {
             });
         // A struct or enum result written through the result pointer
         // (#2654): the caller passes storage that needs no zeroing on the
-        // optimize path (`aggregates::plain_data`).
+        // optimize path when it is plain data (`aggregates::plain_data`),
+        // and zeroed storage when it owns a sequence, string or handle
+        // (#2909, `ZEROED_CALL`).
         // A `fail_only` callee (#2873) takes the storage first and its
         // failure record last.
         let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
-            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
-            && aggregates::plain_data(self.world, &result_type);
+            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
+        let zeroed = if sret_result && !aggregates::plain_data(self.world, &result_type) {
+            crate::codegen_swap::body::ZEROED_CALL
+        } else {
+            0
+        };
         // A struct or enum passed `in` by value (#2841, such as the
         // `Option[T]` that `Option::unwrap_or` hands on to the free
         // `unwrap_or` when the inliner keeps the call): the call passes the
@@ -4369,13 +4375,16 @@ impl<M: Module> Codegen<'_, '_, M> {
         Some(if words_result {
             id | crate::codegen_swap::body::WORDS_CALL
         } else if sret_result && !fails {
-            id | crate::codegen_swap::body::SRET_CALL
+            id | crate::codegen_swap::body::SRET_CALL | zeroed
         } else if sret_result && abi.status {
             id | crate::codegen_swap::body::SRET_CALL
                 | crate::codegen_swap::body::FAIL_CALL
                 | crate::codegen_swap::body::STATUS_CALL
+                | zeroed
         } else if sret_result {
-            id | crate::codegen_swap::body::SRET_CALL | crate::codegen_swap::body::FAIL_CALL
+            id | crate::codegen_swap::body::SRET_CALL
+                | crate::codegen_swap::body::FAIL_CALL
+                | zeroed
         } else if !fails {
             id
         } else if abi.status {
