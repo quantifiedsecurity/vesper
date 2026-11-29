@@ -324,6 +324,7 @@ pub struct Tally {
 /// Every case under every configuration: Rust `compile` against the port.
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
+    check_unused_wide_literal(&f);
     check_handlers(&f);
     check_clock(&f);
     check_stdout(&f);
@@ -456,6 +457,25 @@ fn port_matches_rust() {
         eprintln!("DIFF {d}");
     }
     assert!(t.diffs.is_empty(), "{} differences", t.diffs.len());
+}
+
+fn check_unused_wide_literal(port: &Entry) {
+    let parsed = vesper::parser::parse(
+        "fn unused() -> i64 { let wide = 18446744073709551616; 0 }
+         fn main() -> i64 { 42 }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    for options in configs() {
+        let rust = wasm_backend::compile(world, "main", &options).expect("Rust compiles main");
+        let ours = compile_with(world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles main");
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
 }
 
 fn check_handlers(port: &Entry) {

@@ -912,12 +912,16 @@ pub fn function_fits(f: &FunctionIr) -> bool {
 
 /// Whether [`program_input`] can encode the world and the program.
 pub fn encodable(w: &World, p: &Program) -> bool {
+    encodable_untyped(w, p) && w.types.values().all(literal_fits)
+}
+
+/// Whether the IR and the world without its expression types can be encoded.
+pub fn encodable_untyped(w: &World, p: &Program) -> bool {
     w.adts.values().all(|a| {
         a.variants
             .iter()
             .all(|v| v.fields.iter().all(|f| literal_fits(&f.ty)))
-    }) && w.types.values().all(literal_fits)
-        && p.functions.values().all(function_fits)
+    }) && p.functions.values().all(function_fits)
 }
 
 /// The input of a `@vesper/place-ir` entry: check-data's names, types and
