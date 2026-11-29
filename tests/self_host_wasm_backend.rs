@@ -735,6 +735,15 @@ fn saturating_casts_run_like_the_evaluator() {
          fn main() -> i64 { cast(0.0 / 0.0) }",
         "fn cast(x: f32) -> i16 { x as| i16 }
          fn main() -> i64 { if cast(-32769.0) == -32768 { 1 } else { 0 } }",
+        "fn signed(x: f64) -> i64 { saturating_i64(x) }
+         fn unsigned(x: f64) -> u64 { saturating_u64(x) }
+         fn small(x: f32) -> i16 { saturating_i16(x) }
+         fn main() -> i64 {
+             if signed(-9223372036854775808.0) == -9223372036854775808
+                 && unsigned(-1.0) == 0 && unsigned(18446744073709551616.0) == 18446744073709551615
+                 && small(-32769.0) == -32768 && signed(0.0 / 0.0) == 0
+             { 1 } else { 0 }
+         }",
         "fn lo(x: i128) -> u128 { x as| u128 }
          fn hi(x: u128) -> i128 { x as| i128 }
          fn small(x: i128) -> i8 { x as| i8 }
