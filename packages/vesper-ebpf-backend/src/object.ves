@@ -73,10 +73,11 @@ const MAX_STATES: u64 = 64;
 const D_COMPILE: u64 = 1;
 const D_MAP: u64 = 2;
 const D_VERIFY: u64 = 3;
-const D_LINE: u64 = 4;
-const D_NAME: u64 = 5;
+pub const D_LINE: u64 = 4;
 const VERIFY_REJECTED: u64 = 1;
 const VERIFY_NO_INSN: u64 = 18446744073709551615;
+const UTF8_CONTINUATION_START: u8 = 128;
+const UTF8_CONTINUATION_END: u8 = 191;
 
 // ------------------------------------------------------------------ bytes
 
@@ -630,10 +631,9 @@ fn insert_sorted(inout seq: ChunkSeq[u64], value: u64) {
     let ok = seq.try_set(at, value);
 }
 
-// `c_identifier`: bytes other than ASCII letters, digits and `_` become
-// `_`, and a leading `_` when empty or starting with a digit. False for a
-// name that is not ASCII (Rust maps each character, not each byte).
-fn c_identifier(in name: Slice[u8], inout out: ChunkSeq[u8]) -> bool {
+// `c_identifier`: each non-ASCII scalar becomes one underscore. Names
+// originate in UTF-8 source, so a continuation byte starts no new scalar.
+fn c_identifier(in name: Slice[u8], inout out: ChunkSeq[u8]) {
     let n = name.len();
     let first = u8_of(in name, 0);
     if n == 0 || (first >= 48 && first <= 57) {
@@ -641,25 +641,21 @@ fn c_identifier(in name: Slice[u8], inout out: ChunkSeq[u8]) -> bool {
     }
     for i in 0..n {
         let byte = u8_of(in name, i);
-        if byte >= 128 {
-            return false;
-        }
         let ok = (byte >= 48 && byte <= 57)
             || (byte >= 65 && byte <= 90)
             || (byte >= 97 && byte <= 122)
             || byte == 95;
         if ok {
             out.push(byte);
-        } else {
+        } else if byte < UTF8_CONTINUATION_START || byte > UTF8_CONTINUATION_END {
             out.push(95);
         }
     }
-    true
 }
 
 // `add_func_types`: the FUNC of every subprogram; the (slot, type id)
-// pairs, or false for a name `c_identifier` maps per character.
-fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) -> bool {
+// pairs are appended in slot order.
+fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) {
     let int_ty = btf_int(inout btf, in "int", 4, true);
     let u64_ty = btf_int(inout btf, in "unsigned long long", 8, false);
     let void_ptr = btf_header(inout btf, 0, KIND_PTR, 0, 0);
@@ -696,9 +692,7 @@ fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) -> bool
             }
         }
         let mut id_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !c_identifier(in name.as_slice(), inout id_bytes) {
-            return false;
-        }
+        c_identifier(in name.as_slice(), inout id_bytes);
         let name_off = btf_str(inout btf, in id_bytes.as_slice());
         let (proto, linkage) = if start == 0 {
             (main_proto, FUNC_GLOBAL)
@@ -709,7 +703,6 @@ fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) -> bool
         infos.push(start);
         infos.push(w(id));
     }
-    true
 }
 
 // A `.BTF.ext` subsection: the record size, then (section, count,
@@ -744,19 +737,23 @@ fn object_btf(
     inout btf: ChunkSeq[u8],
     inout ext: ChunkSeq[u8],
     inout offsets: ChunkSeq[u64],
-    inout maps_size: u64
+    inout maps_size: u64,
+    inout diagnostic: ChunkSeq[u8]
 ) -> u64 {
     let mut builder = btf_new();
     maps_size = maps_types(inout builder, in prog, inout offsets);
     let mut infos: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if !func_types(inout builder, in prog, inout infos) {
-        return D_NAME;
-    }
+    func_types(inout builder, in prog, inout infos);
     let mut lines: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..prog.line_slot.len() {
         let line = u32_at(in prog.line_number, i);
         let col = u32_at(in prog.line_col, i);
         if col > LINE_COL_MASK || line >= LINE_LIMIT {
+            diagnostic.extend(in "[elf] ELF write: BTF: line info ".as_bytes());
+            push_decimal(inout diagnostic, w(line));
+            diagnostic.extend(in ":".as_bytes());
+            push_decimal(inout diagnostic, w(col));
+            diagnostic.extend(in " out of range".as_bytes());
             return D_LINE;
         }
         lines.push(wrapping_u32(wrapping_mul(seq64(in prog.line_slot, i), 8)));
@@ -971,7 +968,7 @@ fn add_section(
 }
 
 // `Compiled::object` (`elf::write_object`).
-fn write_object(in prog: Prog, inout out: ChunkSeq[u8]) -> u64 {
+fn write_object(in prog: Prog, inout out: ChunkSeq[u8], inout diagnostic: ChunkSeq[u8]) -> u64 {
     // Program code with the map relocations' immediates cleared.
     let mut insns: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
     for i in 0..prog.insns.len() {
@@ -1042,7 +1039,14 @@ fn write_object(in prog: Prog, inout out: ChunkSeq[u8]) -> u64 {
     let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut maps_size: u64 = 0;
     if rich {
-        let reason = object_btf(in prog, inout btf, inout ext, inout offsets, inout maps_size);
+        let reason = object_btf(
+            in prog,
+            inout btf,
+            inout ext,
+            inout offsets,
+            inout maps_size,
+            inout diagnostic
+        );
         if reason != 0 {
             return reason;
         }
@@ -1457,7 +1461,7 @@ pub fn build_object(
         Option::Some(outcome) => outcome,
         Option::None => return D_VERIFY,
     };
-    let reason = write_object(in prog, inout object);
+    let reason = write_object(in prog, inout object, inout tail);
     if reason != 0 {
         return reason;
     }

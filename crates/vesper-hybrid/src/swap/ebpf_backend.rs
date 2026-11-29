@@ -85,10 +85,14 @@ pub(super) fn register(r: &mut Registry) {
 }
 
 pub(super) fn report() {
+    let fallbacks = DRIVER_EBPF_FALLBACKS.load(Relaxed);
+    let built = if crate::driver::COMPLETED.load(Relaxed) {
+        DRIVER_EBPF_INPUTS.load(Relaxed).saturating_sub(fallbacks)
+    } else {
+        0
+    };
     eprintln!(
-        "vesper-hybrid: driver built {} eBPF objects in Vesper ({} fell back to Rust)",
-        DRIVER_EBPF_INPUTS.load(Relaxed) - DRIVER_EBPF_FALLBACKS.load(Relaxed),
-        DRIVER_EBPF_FALLBACKS.load(Relaxed),
+        "vesper-hybrid: driver built {built} eBPF objects in Vesper ({fallbacks} fell back to Rust)",
     );
     eprintln!(
         "vesper-hybrid: eBPF backend compiled {} programs from Vesper ({} declined)",

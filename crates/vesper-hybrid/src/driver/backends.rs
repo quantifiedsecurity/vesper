@@ -17,9 +17,7 @@ impl Session {
         let o = &self.o;
         match step {
             Step::EbpfBuild => {
-                if self.ebpf_input {
-                    crate::vesper_hybrid::DRIVER_EBPF_FALLBACKS.fetch_add(1, Relaxed);
-                }
+                crate::vesper_hybrid::DRIVER_EBPF_FALLBACKS.fetch_add(1, Relaxed);
                 // Compiler eBPF target (§27): verified BPF ELF object with BTF.
                 let summary = vesper::ebpf_backend::build_command(
                     o.input(),
@@ -119,7 +117,6 @@ impl Session {
                 match crate::vesper_hybrid::ebpf_build_input(o.input(), &self.original, o.entry()) {
                     Ok(Some(input)) => {
                         self.text = input;
-                        self.ebpf_input = true;
                         crate::vesper_hybrid::DRIVER_EBPF_INPUTS.fetch_add(1, Relaxed);
                         Ok(1)
                     }
