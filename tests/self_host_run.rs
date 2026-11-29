@@ -74,6 +74,10 @@ const PROGRAMS: &[(&str, &str)] = &[
         "fn main() -> (u8, i8, u64) { let a: u8 = 250; let b: i8 = -120; let c: u64 = 0; (a +| 10, b *| 2, c -| 1) }",
     ),
     (
+        "saturating casts",
+        "fn clamp(x: f64) -> u8 { x as| u8 } fn main() -> (u8, i16, u8, u8) { let x: i64 = -3; let y: u64 = 65536; (x as| u8, y as| i16, clamp(300.0), clamp(0.0 / 0.0)) }",
+    ),
+    (
         "wrapping shifts",
         "fn main() -> (u8, i64) { let x: u8 = 129; let y: i64 = -8; let n: u32 = 65; (x <<% n, y >>% n) }",
     ),

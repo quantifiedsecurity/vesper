@@ -11,7 +11,7 @@ use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{u32_at};
 use self::enc::{Code, ValTy, code_for, vt};
 use self::err::{WErr, werr};
-use self::lower::{L, body_n};
+use self::lower::{L, body_n, ik_min, ik_max, ik_mask};
 
 // Consts do not cross modules: src/err.ves, src/lower.ves, src/enc.ves.
 const K_UNSUPPORTED: u8 = 0;
@@ -49,6 +49,8 @@ const OP_I64_SHR_U: u8 = 136;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 const LOW32: u64 = 4294967295;
+const HIGH_WORD_U128_MAX: u64 = 18446744073709551615;
+const HIGH_WORD_I128_MAX: u64 = 9223372036854775807;
 const OP_I64_XOR: u8 = 133;
 const SC_I64: u8 = 0;
 const SC_U64: u8 = 1;
@@ -176,6 +178,101 @@ impl L {
         self.set_value(dest_val, block);
     }
 
+    // Emit `(a_lo, a_hi) < (b_lo, b_hi)` as an i32 predicate.
+    fn wide_less(inout self, a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32, signed: bool) {
+        self.cur_fn.code.get(a_hi);
+        self.cur_fn.code.get(b_hi);
+        self.cur_fn.code.op(if signed { OP_I64_LT_S } else { OP_I64_LT_U });
+        self.cur_fn.code.get(a_hi);
+        self.cur_fn.code.get(b_hi);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.get(a_lo);
+        self.cur_fn.code.get(b_lo);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.cur_fn.code.op(OP_I32_AND);
+        self.cur_fn.code.op(OP_I32_OR);
+    }
+
+    fn wide_saturating_cast(
+        inout self,
+        operand: u32,
+        from: u32,
+        to: u32,
+        from_wide: bool,
+        to_wide: bool
+    ) -> u32 eff [Fail[WErr]] {
+        let (lo, hi, signed) = if from_wide {
+            (self.word_of(operand, 0), self.word_of(operand, 1), self.is_i128(from))
+        } else {
+            let scalar = self.scalar_of(from);
+            let signed = sc_signed(scalar);
+            let hi = self.local();
+            if signed {
+                self.cur_fn.code.get(operand);
+                self.cur_fn.code.i64_const(63);
+                self.cur_fn.code.op(OP_I64_SHR_S);
+            } else {
+                self.cur_fn.code.i64_const(0);
+            }
+            self.cur_fn.code.set(hi);
+            (operand, hi, signed)
+        };
+        let scalar = if to_wide { SC_U64 } else { self.scalar_of(to) };
+        let to_signed = if to_wide {
+            self.is_i128(to)
+        } else {
+            sc_signed(scalar)
+        };
+        let out_lo = self.local();
+        let out_hi = self.local();
+        self.cur_fn.code.get(lo);
+        self.cur_fn.code.set(out_lo);
+        self.cur_fn.code.get(hi);
+        self.cur_fn.code.set(out_hi);
+
+        if signed && (!to_signed || !to_wide) {
+            let min_lo = self.const_local(
+                if to_signed {
+                    wrapping_u64(ik_min(scalar))
+                } else {
+                    0
+                }
+            );
+            let min_hi = self.const_local(if to_signed { HIGH_WORD_U128_MAX } else { 0 });
+            self.wide_less(lo, hi, min_lo, min_hi, true);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.get(min_lo);
+            self.cur_fn.code.set(out_lo);
+            self.cur_fn.code.get(min_hi);
+            self.cur_fn.code.set(out_hi);
+            self.cur_fn.code.op(OP_END);
+        }
+        if from_wide && (!to_wide || (!signed && to_signed)) {
+            let max_lo = self.const_local(
+                if to_wide {
+                    HIGH_WORD_U128_MAX
+                } else if to_signed {
+                    wrapping_u64(ik_max(scalar))
+                } else {
+                    ik_mask(scalar)
+                }
+            );
+            let max_hi = self.const_local(if to_wide { HIGH_WORD_I128_MAX } else { 0 });
+            self.wide_less(max_lo, max_hi, lo, hi, signed);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.get(max_lo);
+            self.cur_fn.code.set(out_lo);
+            self.cur_fn.code.get(max_hi);
+            self.cur_fn.code.set(out_hi);
+            self.cur_fn.code.op(OP_END);
+        }
+        if to_wide {
+            self.wide_block(out_lo, out_hi)
+        } else {
+            out_lo
+        }
+    }
+
     // A unary operation with a `u128` operand or result; false when
     // neither is one.
     pub fn wide_unary(
@@ -212,7 +309,10 @@ impl L {
         if !from_wide && !to_wide {
             return false;
         }
-        if self.is_op(op_sym, "~") && from_wide {
+        if self.has_prefix(op_sym, "saturating$") {
+            let result = self.wide_saturating_cast(operand, from, to, from_wide, to_wide);
+            self.set_value(dest_val, result);
+        } else if self.is_op(op_sym, "~") && from_wide {
             let lo = self.local();
             let hi = self.local();
             word(inout self.cur_fn.code, operand, 0);
@@ -602,17 +702,7 @@ impl L {
             let second_lo = self.word_of(second, 0);
             let second_hi = self.word_of(second, 1);
             let ordered = self.local();
-            self.cur_fn.code.get(first_hi);
-            self.cur_fn.code.get(second_hi);
-            self.cur_fn.code.op(if signed { OP_I64_LT_S } else { OP_I64_LT_U });
-            self.cur_fn.code.get(first_hi);
-            self.cur_fn.code.get(second_hi);
-            self.cur_fn.code.op(OP_I64_EQ);
-            self.cur_fn.code.get(first_lo);
-            self.cur_fn.code.get(second_lo);
-            self.cur_fn.code.op(OP_I64_LT_U);
-            self.cur_fn.code.op(OP_I32_AND);
-            self.cur_fn.code.op(OP_I32_OR);
+            self.wide_less(first_lo, first_hi, second_lo, second_hi, signed);
             if neg {
                 self.cur_fn.code.op(OP_I32_EQZ);
             }

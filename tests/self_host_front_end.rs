@@ -272,7 +272,7 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             (
-                "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 }",
+                "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 as| u16 }",
                 Expect::Seed,
             ),
             (

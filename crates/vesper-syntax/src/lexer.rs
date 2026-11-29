@@ -203,6 +203,8 @@ pub enum TokenKind {
     SatSub,
     #[token("*|")]
     SatMul,
+    #[token("as|")]
+    CastSaturating,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
