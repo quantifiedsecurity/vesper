@@ -1,0 +1,332 @@
+// Module-local effect-row aliases (`effect alias Name = eff [..];`):
+// after the lowering walk, every row that names an alias gets the
+// alias's members in its place, in order. Recursive aliases, an alias
+// that is not closed, one that shares a name with an effect, one a
+// handler names, and expansions past the token or depth limits are
+// errors. Split from lower.ves to keep that file under the Stage 2
+// seed's per-file token limit.
+
+use self::{
+    Ast, none, EffectsNode, EffectNode, EffectDeclNode, ExprNode, TypeNode, list_len, list_at,
+    expr_at, type_at
+};
+use self::lower::{
+    L, EffectAlias, HANDLER_EXPR_KIND, inc, n32, w, u32_at, mark, push, list_from,
+    saturating_add_u64
+};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/front::lex::{max_tokens};
+use @vesper/front::diag::{diag_push};
+use @vesper/front::parse::{hard_depth};
+
+const NAMED_TYPE_KIND: u8 = 1;
+const TUPLE_TYPE_KIND: u8 = 2;
+const FN_TYPE_KIND: u8 = 3;
+const ROW_TYPE_KIND: u8 = 4;
+
+// A row's state in the expansion walk.
+const ROW_UNSEEN: u8 = 0;
+const ROW_VISITING: u8 = 1;
+const ROW_COMPLETE: u8 = 2;
+
+copy struct RowSize {
+    nodes: u64,
+    depth: u64
+}
+
+struct EffectAliasExpansion {
+    rows: ChunkSeq[u32],
+    states: ChunkSeq[u8],
+    sizes: ChunkSeq[RowSize],
+    copied: u64
+}
+
+fn alias_error(inout l: L, site: EffectAlias, in message: Str) {
+    diag_push(inout l.p.d, 2, w(site.start), w(site.end), in message.as_bytes());
+}
+
+fn row_at(in a: Ast, row: u32) -> EffectsNode {
+    a.effects.get_or(idx_from_raw[EffectsNode](row), EffectsNode { instances: 0, tail: none() })
+}
+
+fn effect_at(in a: Ast, node: u32) -> EffectNode {
+    a.effect_nodes.get_or(
+        idx_from_raw[EffectNode](node),
+        EffectNode { label: none(), name: none(), args: 0 }
+    )
+}
+
+// Each check and expansion pass is its own function: the Stage 2 seed
+// cannot compile a function whose loop returns early and that has a
+// later loop.
+pub fn expand_effect_aliases(inout l: L) {
+    let mut e = EffectAliasExpansion {
+        rows: ChunkSeq::new[u32](),
+        states: ChunkSeq::new[u8](),
+        sizes: ChunkSeq::new[RowSize](),
+        copied: 0
+    };
+    e.rows.resize(l.ast.names.len(), none());
+    e.states.resize(l.ast.effects.len(), ROW_UNSEEN);
+    e.sizes.resize(l.ast.effects.len(), RowSize { nodes: 0, depth: 0 });
+    let ok = alias_rows(inout l, inout e)
+        && alias_names_free(inout l, in e)
+        && alias_handlers_free(inout l, in e)
+        && expand_alias_rows(inout l, inout e);
+    if ok {
+        expand_module_rows(inout l, inout e);
+    }
+}
+
+// Records each alias's row by name; false after a duplicate name or an
+// open row.
+fn alias_rows(inout l: L, inout e: EffectAliasExpansion) -> bool {
+    for i in 0..l.aliases.len() {
+        let alias = alias_at(in l, i);
+        if u32_at(in e.rows, w(alias.name)) != none() {
+            alias_error(inout l, alias, in "duplicate effect name");
+            return false;
+        }
+        if row_at(in l.ast, alias.row).tail != none() {
+            alias_error(inout l, alias, in "an effect-row alias requires a closed row");
+            return false;
+        }
+        e.rows.try_set(w(alias.name), alias.row);
+    }
+    true
+}
+
+// False after an effect declaration that shares an alias's name.
+fn alias_names_free(inout l: L, in e: EffectAliasExpansion) -> bool {
+    for i in 0..l.ast.effect_decls.len() {
+        let decl = decl_at(in l.ast, i);
+        if alias_row(in e, decl.name) != none() {
+            let site = EffectAlias {
+                name: decl.name,
+                row: none(),
+                start: decl.start,
+                end: decl.end
+            };
+            alias_error(inout l, site, in "duplicate effect name");
+            return false;
+        }
+    }
+    true
+}
+
+// False after a handler that names an alias.
+fn alias_handlers_free(inout l: L, in e: EffectAliasExpansion) -> bool {
+    for i in 0..l.ast.exprs.len() {
+        let expr = expr_at(in l.ast, n32(i));
+        if expr.kind == HANDLER_EXPR_KIND {
+            let effect = effect_at(in l.ast, expr.a);
+            if alias_row(in e, effect.name) != none() {
+                let site = EffectAlias {
+                    name: effect.name,
+                    row: none(),
+                    start: expr.start,
+                    end: expr.end
+                };
+                alias_error(inout l, site, in "an effect-row alias names a row");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Expands each alias's own row; false after an error.
+fn expand_alias_rows(inout l: L, inout e: EffectAliasExpansion) -> bool {
+    for i in 0..l.aliases.len() {
+        let alias = alias_at(in l, i);
+        if !expand_effect_row(inout l, inout e, alias.row, alias, 0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Expands every row of the module, stopping at the first error.
+fn expand_module_rows(inout l: L, inout e: EffectAliasExpansion) {
+    let whole = EffectAlias { name: none(), row: none(), start: 0, end: n32(l.last) };
+    for i in 0..l.ast.effects.len() {
+        if !expand_effect_row(inout l, inout e, n32(i), whole, 0) {
+            return;
+        }
+    }
+}
+
+// The `i`th alias (`i` below `l.aliases.len()`).
+fn alias_at(in l: L, i: u64) -> EffectAlias {
+    match l.aliases.try_get(i) {
+        Option::Some(alias) => alias,
+        Option::None => EffectAlias { name: none(), row: none(), start: 0, end: 0 },
+    }
+}
+
+// The `i`th effect declaration (`i` below `a.effect_decls.len()`).
+fn decl_at(in a: Ast, i: u64) -> EffectDeclNode {
+    match a.effect_decls.at(i) {
+        Option::Some(decl) => decl,
+        Option::None =>
+            EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 },
+    }
+}
+
+fn alias_row(in e: EffectAliasExpansion, name: u32) -> u32 {
+    match e.rows.try_get(w(name)) {
+        Option::Some(row) => row,
+        Option::None => none(),
+    }
+}
+
+fn expand_effect_row(
+    inout l: L,
+    inout e: EffectAliasExpansion,
+    row_id: u32,
+    site: EffectAlias,
+    depth: u64
+) -> bool {
+    let state = match e.states.try_get(w(row_id)) {
+        Option::Some(v) => v,
+        Option::None => ROW_UNSEEN,
+    };
+    if state == ROW_COMPLETE {
+        return true;
+    }
+    if state == ROW_VISITING {
+        alias_error(inout l, site, in "recursive effect-row alias");
+        return false;
+    }
+    if depth >= hard_depth() {
+        alias_error(inout l, site, in "effect-row alias nesting exceeds the parse depth limit");
+        return false;
+    }
+    e.states.try_set(w(row_id), ROW_VISITING);
+    let row = row_at(in l.ast, row_id);
+    let m = mark(in l);
+    let mut size = RowSize { nodes: 0, depth: 0 };
+    let mut changed = false;
+    for i in 0..list_len(in l.ast, row.instances) {
+        let id = list_at(in l.ast, row.instances, i);
+        let effect = effect_at(in l.ast, id);
+        let alias = alias_row(in e, effect.name);
+        if alias != none() {
+            if effect.label != none() || effect.args != 0 {
+                alias_error(
+                    inout l,
+                    site,
+                    in "an effect-row alias takes no label or type arguments"
+                );
+                return false;
+            }
+            if !expand_effect_row(inout l, inout e, alias, site, inc(depth)) {
+                return false;
+            }
+            let cost = alias_size(in e, alias);
+            e.copied = saturating_add_u64(e.copied, cost.nodes);
+            if e.copied > max_tokens() {
+                alias_error(inout l, site, in "effect-row alias expansion exceeds the token limit");
+                return false;
+            }
+            add_alias_size(inout size, cost);
+            let members = row_at(in l.ast, alias).instances;
+            for j in 0..list_len(in l.ast, members) {
+                push(inout l, list_at(in l.ast, members, j));
+            }
+            changed = true;
+        } else {
+            let mut member = RowSize { nodes: 0, depth: 0 };
+            for j in 0..list_len(in l.ast, effect.args) {
+                let ty = list_at(in l.ast, effect.args, j);
+                let (ok, cost) = expand_effect_types(inout l, inout e, ty, site, inc(depth));
+                if !ok {
+                    return false;
+                }
+                add_alias_size(inout member, cost);
+            }
+            add_alias_size(
+                inout size,
+                RowSize { nodes: inc(member.nodes), depth: inc(member.depth) }
+            );
+            push(inout l, id);
+        }
+    }
+    if size.depth > hard_depth() {
+        alias_error(inout l, site, in "effect-row alias nesting exceeds the parse depth limit");
+        return false;
+    }
+    if changed {
+        let instances = list_from(inout l, m);
+        l.ast.effects.set(
+            idx_from_raw[EffectsNode](row_id),
+            EffectsNode { instances: instances, tail: row.tail }
+        );
+    } else {
+        l.stk.truncate(m);
+    }
+    e.sizes.try_set(w(row_id), size);
+    e.states.try_set(w(row_id), ROW_COMPLETE);
+    true
+}
+
+fn alias_size(in e: EffectAliasExpansion, row: u32) -> RowSize {
+    match e.sizes.try_get(w(row)) {
+        Option::Some(v) => v,
+        Option::None => RowSize { nodes: 0, depth: 0 },
+    }
+}
+
+fn add_alias_size(inout total: RowSize, child: RowSize) {
+    total.nodes = saturating_add_u64(total.nodes, child.nodes);
+    if child.depth > total.depth {
+        total.depth = child.depth;
+    }
+}
+
+fn expand_effect_types(
+    inout l: L,
+    inout e: EffectAliasExpansion,
+    id: u32,
+    site: EffectAlias,
+    depth: u64
+) -> (bool, RowSize) {
+    let mut size = RowSize { nodes: 0, depth: 0 };
+    if depth >= hard_depth() {
+        alias_error(inout l, site, in "effect-row alias nesting exceeds the parse depth limit");
+        return (false, size);
+    }
+    let t = type_at(in l.ast, id);
+    if t.kind == FN_TYPE_KIND || t.kind == ROW_TYPE_KIND {
+        let row = if t.kind == FN_TYPE_KIND { t.c } else { t.a };
+        if !expand_effect_row(inout l, inout e, row, site, inc(depth)) {
+            return (false, size);
+        }
+        add_alias_size(inout size, alias_size(in e, row));
+        if t.kind == FN_TYPE_KIND {
+            let (ok, cost) = expand_effect_types(inout l, inout e, t.b, site, inc(depth));
+            if !ok {
+                return (false, size);
+            }
+            add_alias_size(inout size, cost);
+        }
+    }
+    let list = if t.kind == NAMED_TYPE_KIND {
+        t.b
+    } else if t.kind == TUPLE_TYPE_KIND || t.kind == FN_TYPE_KIND {
+        t.a
+    } else {
+        0
+    };
+    for i in 0..list_len(in l.ast, list) {
+        if t.kind != FN_TYPE_KIND || i % 2 == 1 {
+            let param = list_at(in l.ast, list, i);
+            let (ok, cost) = expand_effect_types(inout l, inout e, param, site, inc(depth));
+            if !ok {
+                return (false, size);
+            }
+            add_alias_size(inout size, cost);
+        }
+    }
+    (true, RowSize { nodes: inc(size.nodes), depth: inc(size.depth) })
+}
