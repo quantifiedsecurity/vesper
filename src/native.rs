@@ -2378,14 +2378,15 @@ pub(crate) fn local_symbol(i: usize, key: &str) -> String {
 /// module can land further apart than that, so cranelift-jit aborts on the
 /// call relocation (`compiled_blob.rs`: `diff >> 26` on AArch64,
 /// `i32::try_from` (`PosOverflow`) on x86-64, seen in
-/// `stage2_compiles_compiler_packages`). An arena keeps every function of
-/// the module within its reservation.
+/// `stage2_compiles_compiler_packages` and, on Windows MSVC,
+/// `vesper_rewritten_graphs_stay_on_rust`). An arena keeps every function
+/// of the module within its reservation.
 pub(crate) fn keep_code_near(builder: &mut JITBuilder) {
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows)))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(JIT_ARENA_BYTES) {
         builder.memory_provider(Box::new(arena));
     }
-    #[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows))))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = builder;
 }
 /// The reservation of [`keep_code_near`]: address space only (pages are
@@ -2393,6 +2394,12 @@ pub(crate) fn keep_code_near(builder: &mut JITBuilder) {
 /// byte of it reaches any other.
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows)))]
 const JIT_ARENA_BYTES: usize = 120 << 20;
+/// [`keep_code_near`]'s reservation on Windows, where the `region` crate
+/// commits the whole arena up front (`MEM_RESERVE | MEM_COMMIT`), so each
+/// live module charges all of it against the commit limit: smaller than
+/// elsewhere, and still far more than one JIT-run program's code and data.
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), windows))]
+const JIT_ARENA_BYTES: usize = 64 << 20;
 pub(crate) fn register_jit_runtime_symbols(builder: &mut JITBuilder, trace_host: bool) {
     builder.symbol("fmod", native_float_remainder as *const u8);
     builder.symbol("fmodf", float_math::native_float_remainder_f32 as *const u8);
