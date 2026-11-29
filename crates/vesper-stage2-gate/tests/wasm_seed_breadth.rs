@@ -164,6 +164,19 @@ fn sequences_and_strings_run_like_the_evaluator() {
     with_large_stack(|| check_answers("seq", SEED_PROGRAMS, SEED_ANSWERS, SEED_GAPS));
 }
 
+#[test]
+fn unused_wide_literal_does_not_block_wasm_build() {
+    with_large_stack(|| {
+        check_answers(
+            "unused-wide-literal",
+            &["fn unused() -> i64 { let wide = 18446744073709551616; 0 }
+               fn main() -> u64 { 42 }"],
+            &["42"],
+            &[],
+        );
+    });
+}
+
 /// The evaluator's answer to `STR_LITERALS`.
 const STR_LITERALS_ANSWER: &str = "4369";
 
