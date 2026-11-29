@@ -215,6 +215,10 @@ pub enum TokenKind {
     SuffixedFloat,
     #[regex(r#"b"([^"\\\r\n]|\\[^\r\n])*""#)]
     ByteString,
+    #[token("??")]
+    Coalesce,
+    #[token("!?")]
+    RequireSome,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

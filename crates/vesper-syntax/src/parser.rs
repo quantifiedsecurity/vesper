@@ -3373,6 +3373,8 @@ impl<'a> Parser<'a> {
                 });
                 continue;
             }
+            let option_operator = matches!(self.kind(), K::Coalesce | K::RequireSome);
+            let operator_span = self.span();
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)
             } else {
@@ -3380,12 +3382,16 @@ impl<'a> Parser<'a> {
             };
             let rhs = if right {
                 self.expr()
+            } else if option_operator {
+                self.binary_operand(prec, false)
             } else {
                 self.binary_operand(prec + 1, custom.is_some() && prec == 3)
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
                 ExprKind::Assign(op, Box::new(lhs), Box::new(rhs))
+            } else if option_operator {
+                option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
                 ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
             };
@@ -4050,6 +4056,68 @@ impl<'a> Parser<'a> {
             named,
         }
     }
+}
+
+fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
+    let bind = format!("$option{}", operator.start);
+    let placeholder = operator.start..operator.start;
+    let pattern = |kind| Pattern {
+        kind,
+        span: placeholder.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let some = pattern(PatternKind::Constructor {
+        name: "Option::Some".into(),
+        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.clone())))],
+        named: false,
+    });
+    let none = pattern(PatternKind::Constructor {
+        name: "Option::None".into(),
+        fields: vec![],
+        named: false,
+    });
+    let payload = Expr {
+        kind: ExprKind::Name(bind),
+        span: placeholder.clone(),
+    };
+    if !require {
+        return ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![(some, payload), (none, fallback)],
+        };
+    }
+
+    // Construct the failure result only in the None arm. The ordinary
+    // propagation rules choose the enclosing effect or early return.
+    let result = |name: &str, expr, span| Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                kind: ExprKind::Name(name.into()),
+                span: placeholder.clone(),
+            }),
+            types: vec![],
+            args: vec![Arg {
+                expr,
+                pass: Pass::In,
+                explicit: false,
+            }],
+        },
+        span,
+    };
+    let missing = operator.start..fallback.span.end;
+    let present = operator.end..operator.end;
+    let match_span = value.span.start..operator.end;
+    ExprKind::Try(Box::new(Expr {
+        span: match_span,
+        kind: ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![
+                (some, result("Result::Ok", payload, present)),
+                (none, result("Result::Err", fallback, missing)),
+            ],
+        },
+    }))
 }
 
 fn character_kind(kind: K) -> Option<vesper_core::numeric::IntegerKind> {

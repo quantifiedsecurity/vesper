@@ -307,6 +307,10 @@ fn edge_cases_and_typed_errors() {
                 r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); }"#,
                 Expect::Seed,
             ),
+            (
+                "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
