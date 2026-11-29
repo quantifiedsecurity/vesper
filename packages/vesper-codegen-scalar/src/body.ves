@@ -328,6 +328,9 @@ const CK_SUB: u64 = 2;
 const CK_MUL: u64 = 3;
 const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
+// The sub word of an `IEX_SHL`, `IEX_USHR` or `IEX_SSHR` whose amount is
+// range-checked: the `Fail[ArithOverflow]` raise descriptor follows.
+const SHIFT_CHECKED: u64 = 1;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
@@ -527,6 +530,10 @@ const WBIN_UGE: u64 = 16;
 const WBIN_SHL: u64 = 17;
 const WBIN_USHR: u64 = 18;
 const WBIN_SSHR: u64 = 19;
+const WBIN_UDIV: u64 = 20;
+const WBIN_SDIV: u64 = 21;
+const WBIN_UREM: u64 = 22;
+const WBIN_SREM: u64 = 23;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
@@ -1649,6 +1656,22 @@ impl Gen {
                 WBIN_ISUB
             } else if op == ops_s.wrapping_mul || (op == ops_s.star && !overflow) {
                 WBIN_IMUL
+            } else if (op == ops_s.slash || op == ops_s.percent)
+                && !overflow
+                && !self.ctx.world.is_partial(i.s0, i.s1)
+                && self.wide_divisions == 0
+            {
+                // `Codegen::wide_divide`: a nonzero divisor and no
+                // `MIN / -1` to raise. The walk fuses a repeat of a
+                // division (`fuse_wide_divisions`), so a plan takes one.
+                self.wide_divisions = 1;
+                if op == ops_s.slash {
+                    if unsigned { WBIN_UDIV } else { WBIN_SDIV }
+                } else if unsigned {
+                    WBIN_UREM
+                } else {
+                    WBIN_SREM
+                }
             } else if op == ops_s.eq {
                 WBIN_EQ
             } else if op == ops_s.ne {
@@ -1819,7 +1842,7 @@ impl Gen {
         }
         if op == ops_s.shl || op == ops_s.shr {
             let ik = self.kind_of(d0);
-            if ik == 0 || kind_wide(ik) || self.ctx.world.may_overflow(i.s0, i.s1) {
+            if ik == 0 || kind_wide(ik) {
                 return false;
             }
             let sub_iex = if op == ops_s.shl {
@@ -1829,13 +1852,20 @@ impl Gen {
             } else {
                 IEX_SSHR
             };
+            // `Codegen::shift` raises `Fail[ArithOverflow]` for an amount
+            // the checker could not prove below the kind's width.
+            let checked = self.ctx.world.may_overflow(i.s0, i.s1);
             kind = INST_INT_EXTRA;
             extra.push(sub_iex);
-            extra.push(0);
-            extra.push(0);
+            extra.push(if checked { SHIFT_CHECKED } else { 0 });
+            extra.push(widen_u64(ik));
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
+            if checked {
+                let ops_s = self.ops;
+                return self.body_raise(in h, ops_s.arith_overflow, 0, inout extra);
+            }
             return true;
         }
         if op == ops_s.wrapping_add
@@ -3450,14 +3480,10 @@ impl Gen {
                         }
                         extra.push(read);
                     }
-                    if kind == INST_FAIL_CALL
-                        && !self.body_reraise(in h, in callee_fails, inout extra)
-                    {
-                        return false;
-                    }
-                    // A struct or enum result (#2654): its size, which the
-                    // caller's storage for it takes (0 for a scalar result).
-                    if kind == INST_CALL {
+                    // A struct or enum result (#2654, of a `fail_only`
+                    // callee too, #2873): its size, which the caller's
+                    // storage for it takes (0 for a scalar result).
+                    if kind == INST_CALL || kind == INST_FAIL_CALL {
                         extra.push(
                             if self.body_lane(i.ty) == LANE_PRODUCT {
                                 self.body_product_size(i.ty)
@@ -3465,6 +3491,11 @@ impl Gen {
                                 0
                             }
                         );
+                    }
+                    if kind == INST_FAIL_CALL
+                        && !self.body_reraise(in h, in callee_fails, inout extra)
+                    {
+                        return false;
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
@@ -3516,6 +3547,7 @@ impl Gen {
                 && kind != INST_READ_FIELD
                 && kind != INST_READ_FIELD_COPY
                 && kind != INST_CALL
+                && kind != INST_FAIL_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
@@ -3531,6 +3563,7 @@ impl Gen {
                 && kind != INST_BIND_FIELDS
                 && kind != INST_BIND_FUSED
                 && kind != INST_CALL
+                && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -5377,6 +5410,7 @@ impl Gen {
     ) -> bool {
         let fi = self.fi;
         self.body_fused_reads(in h, fi);
+        self.wide_divisions = 0;
         let l = layout(in self.program, f);
         let first = self.program.block(f.b0).i0;
         // The plan's record of each instruction, by its index in `f`.
