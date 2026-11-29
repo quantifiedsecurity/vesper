@@ -170,6 +170,8 @@ pub enum TokenKind {
     Shr,
     /// Quoted operator delimiter, recognized only by the sugar surface lexer.
     Backtick,
+    #[token("^=")]
+    CaretEq,
 }
 fn block_comment(lex: &mut logos::Lexer<TokenKind>) -> bool {
     let rest = lex.remainder();

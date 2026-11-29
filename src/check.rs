@@ -2430,13 +2430,7 @@ impl Checker<'_> {
                         l.span.clone(),
                     );
                 }
-                if op != "=" && !numeric(&expected) {
-                    self.error(
-                        "E0200",
-                        "compound assignment requires numeric operands",
-                        l.span.clone(),
-                    );
-                }
+                self.check_compound_operands(op, &expected, l.span.clone());
                 if matches!(op.as_str(), "/=" | "%=") && integer(&expected) && !self.nonzero(r, env)
                 {
                     self.primitive_failure(env, e.span.clone());

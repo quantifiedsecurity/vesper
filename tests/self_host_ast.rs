@@ -1175,6 +1175,24 @@ fn float_literals_match_rust_parse() {
 }
 
 #[test]
+fn default_handler_return_matches_rust_parse() {
+    for source in [
+        "fn f() { handle Ask in { 1 } with { ask(k) => k(2), } }",
+        "fn f() { handle Ask state s = 0 in { 1 } with { ask(s, k) => k(2, s), } }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn bitwise_compound_assignments_match_rust_parse() {
+    assert_eq!(
+        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; }"),
+        None
+    );
+}
+
+#[test]
 fn prefixed_integer_literals_match_rust_parse() {
     let wide = format!("0B1{}", "0".repeat(127));
     let source = format!("fn f(x: [u8; 0b10]) {{ 0o7_7; 0B10_11; 0O10; [0b1; 0o2]; {wide} }}");

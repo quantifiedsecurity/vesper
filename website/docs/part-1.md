@@ -175,6 +175,8 @@ Integer kinds have distinct widths and signs. Choose an explicit widening, narro
 
 Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`.
 
+Use `|=`, `&=` or `^=` to update a mutable integer place. A handler can omit its `return` clause to forward its body's normal result. A handler that owns linear state still needs an explicit clause to account for that state.
+
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Bit reinterpretation lets a program inspect a representation directly. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
 <!-- technical-detail -->
@@ -206,7 +208,7 @@ The EBNF excerpt below summarizes core declarations, modalities, sugar slots, ex
                       | 'dyn' Path | ( PrimType | '(' TypeList? ')' | '[' Type ';' IntLit ']' | Path TypeArgs? ) ( 'is' RefinePat )? ( '@' ModeSpec )? ;
     ClauseSugarExpr ::= GhostMod? LowerIdent PhraseHead* SugarGroup ( SameLine HeadWord PhraseHead* SugarGroup )* ;
     HandleExpr      ::= 'handle' ( LowerIdent ':' )? Path TypeArgs? ( 'state' Pat '=' Expr )?
-                        'in' Block 'with' '{' ReturnClause ','? OpClause* '}' ;
+                        'in' Block 'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
     MatchExpr       ::= 'match' HeaderExpr '{' ( Pat ( '|' Pat )* '=>' Expr ','? )* '}' ;
     PostfixOp       ::= '(' ArgList? ')' | '[' TypeArgs ']' '(' ArgList? ')' | '[' IndexSel ']' | '.' LowerIdent | '?' ;
     TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;

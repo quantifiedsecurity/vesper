@@ -440,7 +440,7 @@ HeaderExpr     ::= Expr ;   (* parsed in header mode: stops before '{' and HeadW
 
 HandleExpr     ::= 'handle' ( LowerIdent ':' )? Path TypeArgs?
                    ( 'state' Pat '=' Expr )? 'in' Block
-                   'with' '{' ReturnClause ','? OpClause* '}' ;
+                   'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
 ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
 
@@ -457,7 +457,8 @@ ClosureExpr    ::= ( '||' | '|' ClosureParams '|' ) ( '@' ModeSpec )?
 ClosureParams  ::= ( 'cap' LowerIdent | Param ) ( ',' ClosureParams )? ;
 GhostExpr      ::= 'ghost' PrimaryExpr ;
 
-AssignExpr     ::= PipeExpr ( ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' ) Expr )? ;
+AssignExpr     ::= PipeExpr ( AssignOp Expr )? ;
+AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' ;
 PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= UnaryExpr ( ( BinOp | DottedBinOp ) UnaryExpr )* ;
 BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
@@ -506,6 +507,10 @@ Exponent       ::= ( 'e' | 'E' ) ( '+' | '-' )? DecDigits ;
 
 Within a numeric token, `_` is a separator and contributes no digit. Each decimal float component starts with a digit. For example, `1_000.5_00e-0_3` has the same value as `1000.500e-03`. Binary and octal integer literals require a digit immediately after the radix prefix. For example, `0b10_10` and `0o12` both denote ten. Array lengths can use these same integer spellings.
 
+`|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
+
+An omitted handler `return` clause forwards the body's normal result. With explicit handler state, the implicit pattern matches the result and discards the final state, subject to the ordinary discardability rules. A handler with linear state therefore needs an explicit clause that accounts for that state.
+
 A top-level `test { ... }` block contributes its declarations and imports to
 the enclosing module when tests are enabled. These declarations can use that
 module's private items. Ordinary builds skip the contents of test blocks
@@ -551,7 +556,7 @@ Reserve `b"..."`, `b'c'`, `r"..."` and `r#"..."#` before adjacent-tag recognitio
 
 Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape. Raw strings copy their contents verbatim and close at a quote followed by the number of hashes in the opener. An indentation-stripping cooked triple-quoted string uses the closing delimiter's indentation as the exact prefix stripped from nonblank content lines. Opening and closing delimiter lines contribute no text, and a nonblank line missing the prefix is an error.
 
-A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type. The longest token wins for `|=`, `&=`, `^=`, `<<=` and `>>=`. They have assignment precedence, require a mutable integer place and perform one read and one write of the selected place. Evaluate the place and each operand once. A checked shift failure occurs before any store. Use `!` for Boolean negation and `~` for integer complement.
+A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type. The longest token wins for `<<=` and `>>=`. They have assignment precedence, require a mutable integer place and perform one read and one write of the selected place. Evaluate the place and each operand once. A checked shift failure occurs before any store. Use `!` for Boolean negation and `~` for integer complement.
 
 Retain checked arithmetic as the default. Give `+%`, `-%`, `*%`, `<<%` and `>>%` the precedence of their checked counterparts and the semantics of their wrapping intrinsics. `+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
 
@@ -561,7 +566,7 @@ Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked
 
 Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. A named `region r(cap = 256_000_000)` argument makes the byte capacity explicit. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
 
-`effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. An omitted `return` arm forwards the body's normal result, so it is available when that result and the handler result have the same type. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
+`effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
 ==== Control flow, patterns and updates
 

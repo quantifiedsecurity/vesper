@@ -222,6 +222,25 @@ fn main() -> (i64, i64) { (f(-9223372036854775807, 3), g(-100, 2)) }";
 }
 
 #[test]
+fn bitwise_compound_assignments_use_integer_places() {
+    let source = "copy struct Flags { word: u64 }
+fn set(inout flags: Flags) { flags.word |= 8 & 11; flags.word &= 15; flags.word ^= 6; }
+fn main() -> (u64, u64) {
+    let mut flags = Flags { word: 3 };
+    set(inout flags);
+    let mut words: [u64; 2] = [flags.word, 4];
+    words[1] |= 3;
+    words[1] ^= 1;
+    words[1] &= 5;
+    (flags.word, words[1])
+}";
+    assert!(failing_ops(source).is_empty());
+    agree(source, "(13, 4)");
+    rejects_at("fn f(x: f64) { x |= 1.0; }", "E0200", "x");
+    rejects_at("fn f(x: [f64; 1]) { x[0] ^= 1.0; }", "E0200", "x[0] ^= 1.0");
+}
+
+#[test]
 fn integer_not_is_the_complement_on_every_kind() {
     let kinds = [
         ("u8", 0x5a_u128, 0xa5_u128),

@@ -186,6 +186,27 @@ fn linear_handler() {
     );
 }
 #[test]
+fn handler_return_defaults_to_the_body_result() {
+    let source = "linear effect Ask { fn ask() -> i64; }
+fn main() -> (i64, i64, i64) {
+    let normal = handle Ask in { 42 } with { ask(k) => k(7), };
+    let resumed = handle Ask in { Ask::ask() } with { ask(k) => k(43), };
+    let stateful = handle Ask state s = 7 in { Ask::ask() } with { ask(s, k) => k(44, s), };
+    (normal, resumed, stateful)
+}";
+    assert_eq!(run(source), "(42, 43, 44)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(42, 43, 44)"
+    );
+    rejects(
+        "linear struct State {} effect E {} fn f() -> i64 { handle E state s = State {} in { 1 } with {} }",
+        "E0302",
+    );
+}
+
+#[test]
 fn stateful_handler() {
     assert_eq!(
         run(
