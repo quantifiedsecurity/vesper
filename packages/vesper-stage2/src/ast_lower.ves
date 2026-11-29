@@ -3,7 +3,7 @@
 
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
-    StmtNode, list_at, list_len, none as ast_none, LIT_BYTE_STRING
+    StmtNode, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING
 };
 use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
@@ -20,7 +20,9 @@ use self::collect::{CollectedProgram, ParamInfo, lower_effects, lower_ty, transl
 use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
-use self::traits::{MonoPlan, Rename, TraitInfo, find_rename, inst_vars, thunk_at};
+use self::traits::{
+    MonoPlan, Rename, TraitInfo, find_rename, inst_vars, normalize_associated, thunk_at
+};
 use self::typecheck::{split_last_colon};
 
 const NONE64: u64 = 18446744073709551615;
@@ -264,6 +266,7 @@ struct LowerCtx {
     // calls it rewrites; `inst` is the instance being lowered (0: none),
     // `inst_vars` its type arguments, `inst_off` its span offset.
     mono: MonoPlan,
+    traits: TraitInfo,
     inst: u32,
     inst_vars: Vars,
     inst_off: u64,
@@ -281,12 +284,15 @@ fn span_off(in lc: LowerCtx, mod_idx: u64) -> u64 {
     }
 }
 
-// A type of the body being lowered, with the instance's type arguments.
-fn inst_ty(inout lc: LowerCtx, ty: u32) -> u32 {
-    if lc.inst == 0 {
-        return ty;
-    }
-    substitute(inout lc.types, ty, in lc.inst_vars)
+// Apply the instance arguments, then resolve projections at the source site.
+fn inst_ty(inout lc: LowerCtx, ty: u32, mod_idx: u64, start: u32) -> u32 {
+    let instantiated = if lc.inst == 0 {
+        ty
+    } else {
+        substitute(inout lc.types, ty, in lc.inst_vars)
+    };
+    let span = wrapping_shl_u64(mod_idx, 32) | w(start);
+    normalize_associated(in lc.traits, in lc.names, inout lc.types, instantiated, span)
 }
 
 fn sym(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, sym_id: u32) -> u32 {
@@ -701,7 +707,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                                     ),
                                 Option::None => 0,
                             };
-                            let lty = inst_ty(inout lc, lty);
+                            let lty = inst_ty(inout lc, lty, mod_idx, pat_at(in ast, st.pat).start);
                             match lc.ir.pts.try_get(p0) {
                                 Option::Some(pv) => {
                                     if pv.kind != Pat::Literal && pv.kind != Pat::Constructor {
@@ -760,7 +766,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         ),
                     Option::None => 0,
                 };
-                let ty = inst_ty(inout lc, ty);
+                let ty = inst_ty(inout lc, ty, mod_idx, e.start);
                 targs.push(widen_u64(ty));
             }
             push_xs(inout lc, in targs)
@@ -1039,7 +1045,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     ),
                 Option::None => 0,
             };
-            let ty = inst_ty(inout lc, ty);
+            let ty = inst_ty(inout lc, ty, mod_idx, e.start);
             targs.push(widen_u64(ty));
         }
         let ta = push_xs(inout lc, in targs);
@@ -1200,7 +1206,11 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                     Option::None => 0,
                 }
             };
-            let pty = if pty == 0 { 0 } else { inst_ty(inout lc, pty) };
+            let pty = if pty == 0 {
+                0
+            } else {
+                inst_ty(inout lc, pty, mod_idx, pm.start)
+            };
             lc.ir.pms.push(Pm {
                 name: pname,
                 pass: pm.pass,
@@ -1235,7 +1245,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             },
             Option::None => (lc.types.infer, lc.types.empty_row),
         };
-        let result = inst_ty(inout lc, result);
+        let result = inst_ty(inout lc, result, mod_idx, e.start);
         // Stage 2 has no explicit move list here. With m = 0, use x to
         // retain the surface closure's signature for the Stage 2 checker.
         let signature = lc.ir.xs.len();
@@ -1393,7 +1403,7 @@ fn lower_renamed_call(
                     ),
                 Option::None => 0,
             };
-            let ty = inst_ty(inout lc, ty);
+            let ty = inst_ty(inout lc, ty, mod_idx, e.start);
             targs.push(widen_u64(ty));
         }
         push_xs(inout lc, in targs)
@@ -1518,6 +1528,7 @@ pub fn build_ir_ast_traits(
         tmp: String::new(),
         caches: caches,
         mono: prog_mono,
+        traits: prog_tr,
         inst: 0,
         inst_vars: vars_new(),
         inst_off: 0,
@@ -1768,5 +1779,5 @@ pub fn build_ir_ast_traits(
         }
     }
     expand_copy_pattern_rests(inout lc, in prog_world);
-    (lc.ir, lc.names, lc.types, prog_world, prog_tr)
+    (lc.ir, lc.names, lc.types, prog_world, lc.traits)
 }
