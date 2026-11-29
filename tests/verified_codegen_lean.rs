@@ -300,7 +300,9 @@ fn rust_x64_listing_covers_every_instruction_kind() {
 #[test]
 fn rust_rv64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::rv64_encoding_listing();
-    assert_eq!(listing.lines().count(), 65);
+    assert_eq!(listing.lines().count(), 69);
+    assert!(listing.contains("li r0 18446744073709549568: 80000513\n"));
+    assert!(listing.contains("li r1 2047: 7ff00593\n"));
     // Milestone 8: t0 := 1 << 28; t1 := a1 << 3; t0 += t1; ld a0, 24(t0).
     assert!(listing.contains("ldh 3: 00100293 01c29293 00359313 006282b3 0182b503\n"));
     // add a0,a0,a1; bgeu a0,a1,+8; j ovf (the abort exits sit at offset 0)
@@ -311,7 +313,10 @@ fn rust_rv64_listing_covers_every_instruction_kind() {
 #[test]
 fn rust_a64_listing_covers_every_instruction_kind() {
     let listing = vesper::verified_codegen::a64_encoding_listing();
-    assert_eq!(listing.lines().count(), 67);
+    assert_eq!(listing.lines().count(), 70);
+    assert!(listing.contains("li r0 0: d2800000\n"));
+    assert!(listing.contains("li r1 65535: d29fffe1\n"));
+    assert!(listing.contains("li r2 1311673391471656961: d2800022 f2e24682\n"));
     // Milestone 8: movz x16, #0x1000, lsl #16; add x16, x16, x1, lsl #3;
     // ldr x0, [x16, #24].
     assert!(listing.contains("ldh 3: d2a20010 8b010e10 f9400e00\n"));
