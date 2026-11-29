@@ -1,11 +1,16 @@
+load("@rules_rs//rs/private:all_crate_deps.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@vesper_cargo//:packages.bzl", "PACKAGES")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_package", "vesper_port_object")
 
 # The port-backed package (seed-copy rule, docs/maintenance/porting-a-crate.md;
-# port wave P1 lane 15, #912): build.rs links the object built here from the
-# Loom package in vesper/ and checks port/binding.rs against the generated
-# binding. The compiler links the Rust seed copy, //crates/vesper-semver/seed,
-# instead.
+# port wave P1 lane 15, #912). The port is above the 1.5x flip bar, so the
+# default build (:vesper-semver, which vesper-tools links) is the Rust code,
+# and the Vesper build is the `vesper-port` feature: :port below, with the
+# crate's tests run against it. Under Cargo that feature's build.rs links the
+# port and checks port/binding.rs against the generated binding. The compiler
+# links the Rust seed copy, //crates/vesper-semver/seed.
 vesper_package(
     name = "port_package",
     srcs = glob(["vesper/src/**/*.ves"]),
@@ -51,17 +56,50 @@ vesper_port_object(
 # Pure Rust tests apart from the prebuilt port object: no external tools or
 # host services.
 vesper_crate(
-    build_script_data = [
-        ":semver_vesper",
-        ":semver_vesper_binding",
-    ],
-    build_script_env = {
-        # rules_rust already makes these execpaths absolute.
-        "VESPER_PORT_OBJECT": "$(execpath :semver_vesper)",
-        "VESPER_PORT_GENERATED_BINDING": "$(execpath :semver_vesper_binding)",
-    },
     remote_tests = ["*"],
 )
+
+_CRATE_DATA = PACKAGES["crates/vesper-semver"].crate_data()
+
+_NORMAL = all_crate_deps(_CRATE_DATA, normal = True, platforms = _CRATE_DATA["platforms"])
+
+# The Vesper build: the same sources with cfg(vesper_port), forwarding to the
+# port through the committed binding. The object is linked into each test.
+rust_library(
+    name = "port",
+    srcs = glob(["src/**/*.rs"]) + ["port/binding.rs"],
+    crate_features = ["vesper-port"],
+    crate_name = "vesper_semver",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_flags = ["--cfg=vesper_port"],
+    deps = ["//crates/vesper-port-abi"] + _NORMAL,
+)
+
+# The integration tests against the port, including the differential
+# against the seed (tests/interface_differential.rs) and the ignored ABBA
+# timing (tests/port_bench.rs), which build only with the port.
+[
+    rust_test(
+        name = "port_test_" + t,
+        srcs = ["tests/%s.rs" % t],
+        aliases = _CRATE_DATA["aliases"],
+        compile_data = [":semver_vesper"],
+        crate_features = ["vesper-port"],
+        crate_root = "tests/%s.rs" % t,
+        edition = "2024",
+        rustc_flags = ["-Clink-arg=$(location :semver_vesper)"],
+        deps = [":port"] + _NORMAL + all_crate_deps(_CRATE_DATA, normal_dev = True, platforms = _CRATE_DATA["platforms"]),
+    )
+    for t in [
+        "interface",
+        "interface_differential",
+        "port_bench",
+        "port_memory",
+        "release",
+        "version_differential",
+    ]
+]
 
 # The seed package (seed/) builds these same Rust sources without the port.
 exports_files(glob([
