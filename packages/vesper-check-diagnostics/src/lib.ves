@@ -13,8 +13,12 @@
 // `Option`, `!` on integers, element paths), a world with no error so far
 // (then Rust runs the capability, vector, tiled, region, FIP and Place IR
 // checks, none fed from Vesper data yet), the declaration rules core
-// typing does not write (E0101 for an unknown type or wrong arity, E0313
-// for an `inout` borrow of a `let` without `mut`), and the world checks
+// typing does not write (E0101 for an unknown type, a generic outside its
+// declaration (scopes.ves) or a wrong arity, E0205 bounds, E0313 for an
+// `inout` borrow of a `let` without `mut`), the effect rows and
+// requirements it does not follow (E0400, E0401, E0406: effects.ves and
+// core typing's `U` rows), the ownership checks (E0301 to E0310 and the
+// linear rules: ownership.ves), and the world checks
 // that run even after an error (atomics and workers, `Str` and `Slice`
 // placement, constants).
 //
@@ -28,7 +32,7 @@
 // tests/self_host_checked_diagnostics.rs compares both with Rust's
 // `check::check(...).diagnostics` (every field, in order).
 
-use @vesper/ast::{Ast, PatNode, StmtNode, UseNode, none};
+use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{collected, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
@@ -36,10 +40,14 @@ use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, check_exprs, ck_new, fn_index};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-world::{typing_input_words};
 use @vesper-std/arena::{idx_from_raw};
+use self::effects::{maybe_invalid_rows};
+use self::linear::{op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic};
+use self::ownership::{maybe_ownership_error};
+use self::scopes::{unscoped_generic};
 
 const NONE32: u32 = 4294967295;
 const BYTE_BITS: u64 = 8;
@@ -65,6 +73,7 @@ const ROW_DIAGNOSTIC: u8 = 68;
 const ROW_RELATED: u8 = 76;
 const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
+const ROW_UNHANDLED: u8 = 85;
 
 // The dump lines of check-collect (`diag CODE start..end message | help`).
 const COLLECT_ROW: Str = "diag ";
@@ -111,6 +120,7 @@ const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
 const REASON_MESSAGE: Str = "message";
+const REASON_EFFECTS: Str = "effects";
 
 // The text answer's first line, and its related and help lines.
 const ANSWER_OK: Str = "ok\n";
@@ -155,7 +165,9 @@ struct Diags {
     rows: ChunkSeq[Diag],
     rels: ChunkSeq[Rel],
     // A core typing row whose message is not ported yet.
-    unported: bool
+    unported: bool,
+    // A `U` row: an effect requirement core typing did not follow.
+    unhandled: bool
 }
 
 fn diags_new() -> Diags {
@@ -163,7 +175,8 @@ fn diags_new() -> Diags {
         text: ChunkSeq::new[u8](),
         rows: ChunkSeq::new[Diag](),
         rels: ChunkSeq::new[Rel](),
-        unported: false
+        unported: false,
+        unhandled: false
     }
 }
 
@@ -353,6 +366,8 @@ fn typing_rows(in text: Slice[u8], inout d: Diags) -> bool {
         }
         if tag == ROW_SKIPPED {
             skipped = true;
+        } else if tag == ROW_UNHANDLED {
+            d.unhandled = true;
         } else if tag == ROW_DIAGNOSTIC {
             if open {
                 d.rows.push(pending);
@@ -566,15 +581,27 @@ fn maybe_invalid_type(in ck: Ck, input_types: u64) -> bool {
         let name = node.name;
         let adt = ck.ctx.world.lookup(name);
         if adt != NONE32 {
-            if widen_u64(ck.ctx.world.adt(adt).gn) != widen_u64(node.n) {
+            let decl = ck.ctx.world.adt(adt);
+            if widen_u64(decl.gn) != widen_u64(node.n) {
+                return true;
+            }
+            // `generic_bounds` (E0205) of a bounded or row generic.
+            for j in 0..widen_u64(decl.gn) {
+                let g = ck.ctx.world.generic(wrapping_add(widen_u64(decl.ga), j));
+                if g.row || g.bound < TyMode::Linear {
+                    return true;
+                }
+            }
+            continue;
+        }
+        // Scalars, `String` and `Str` take no arguments.
+        if k.is_scalar(name) || name == k.string || name == k.str_ {
+            if node.n != 0 {
                 return true;
             }
             continue;
         }
-        let builtin = k.is_scalar(name)
-            || name == k.string
-            || name == k.str_
-            || name == k.dyn_
+        let builtin = name == k.dyn_
             || name == k.region_box
             || name == k.watermark
             || name == k.chunk_seq
@@ -718,11 +745,31 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
-    let f = if callee.kind == E_NAME {
+    let mut f = if callee.kind == E_NAME {
         fn_index(in ck, callee.x)
     } else {
         NONE32
     };
+    // A function value's parameters, when the callee has a function type.
+    let mut fn_ty = NONE32;
+    if callee.kind == E_NAME && f == NONE32 {
+        // An effect operation's parameters.
+        f = op_index(in ck, callee.x);
+        if f == NONE32 && wrapping_intrinsic(inout ck, callee.x) {
+            // Its operands are values.
+            return false;
+        }
+        if f == NONE32 {
+            let ty = if widen_u64(ex.x) < ck.ex_types.len() {
+                u32_at(in ck.ex_types, widen_u64(ex.x))
+            } else {
+                NONE32
+            };
+            if ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn {
+                fn_ty = ty;
+            }
+        }
+    }
     if method && contains32(in frozen, place_root(in ck, callee.x)) {
         if method_param_inout(inout ck, callee.y, 0) {
             return true;
@@ -738,6 +785,12 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
         }
         if method {
             if method_param_inout(inout ck, callee.y, wrapping_add(i, 1)) {
+                return true;
+            }
+        } else if fn_ty != NONE32 {
+            if i >= widen_u64(ck.ctx.types.node(fn_ty).n)
+                || ck.ctx.types.param_pass(fn_ty, i) == PASS_INOUT
+            {
                 return true;
             }
         } else if param_inout(in ck, f, i) {
@@ -765,6 +818,32 @@ fn borrows_frozen(inout ck: Ck, in frozen: ChunkSeq[u32]) -> bool {
         }
     }
     false
+}
+
+// For each checker parameter, whether it is a parameter of the source
+// (a parameter node of its AST with the same span).
+fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..a.params.len() {
+        let p = a.params.get_or(
+            idx_from_raw[ParamNode](wrapping_u32(i)),
+            ParamNode { name: none(), pass: 0, projections: 0, ty: none(), start: 0, end: 0 }
+        );
+        push_span(inout spans, widen_u64(p.start), widen_u64(p.end));
+    }
+    let mut out = ChunkSeq::with_capacity[u8](ck.params.len());
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        let mut found: u8 = 0;
+        for k in 0..span_count(in spans) {
+            if span_start(in spans, k) == p.start && span_end(in spans, k) == p.end {
+                found = 1;
+                break;
+            }
+        }
+        out.push(found);
+    }
+    out
 }
 
 fn use_node(in a: Ast, i: u32) -> UseNode {
@@ -825,6 +904,17 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
     let a = lower_source(in source).ast;
+    if unscoped_generic(inout ck, in source, in a) {
+        return reason_text(in REASON_UNKNOWN_TYPE);
+    }
+    if d.unhandled || maybe_invalid_rows(inout ck, input_types) {
+        return reason_text(in REASON_EFFECTS);
+    }
+    let user = source_params(in ck, in a);
+    let ownership = maybe_ownership_error(inout ck, in user);
+    if ownership.len() != 0 {
+        return reason_text(in ownership);
+    }
     let frozen = frozen_names(inout ck, in source, in a);
     if borrows_frozen(inout ck, in frozen) {
         return reason_text(in REASON_FROZEN);

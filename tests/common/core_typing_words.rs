@@ -843,6 +843,10 @@ pub fn rust_failure_ops(w: &World, (a, b): (usize, usize)) -> BTreeSet<FailureOp
 pub const RELATED_ROW: &str = "L";
 pub const HELP_ROW: &str = "N";
 
+/// An effect requirement core typing does not follow to its diagnostics
+/// (`U effect`, unhandled.ves).
+pub const UNHANDLED_ROW: &str = "U";
+
 /// Vesper's text: `F start end` then `T start end type` rows in insertion
 /// order (a later row for a span replaces an earlier one, as
 /// `types.insert` does), `S start end` for a skipped function and `D code
@@ -882,9 +886,10 @@ pub fn vesper_types(text: &str) -> (String, Vec<(usize, usize)>, usize) {
             "D" => out.push_str(&format!("{line}\n")),
             // A checked function's result (`vesper_results`), a handler's
             // effects (`vesper_handler_effects`), its failing operations
-            // (`vesper_failure_ops`), and a diagnostic's related labels and
-            // help (report.ves).
-            "R" | "H" | PARTIAL_ROW | OVERFLOW_ROW | RELATED_ROW | HELP_ROW => {}
+            // (`vesper_failure_ops`), a diagnostic's related labels and
+            // help (report.ves), and an effect requirement left to Rust
+            // (unhandled.ves).
+            "R" | "H" | PARTIAL_ROW | OVERFLOW_ROW | RELATED_ROW | HELP_ROW | UNHANDLED_ROW => {}
             _ => panic!("unexpected line {line}"),
         }
     }

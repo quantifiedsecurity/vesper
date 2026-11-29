@@ -39,6 +39,7 @@ use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
 use self::report::{bound_error, ctor_word, error, fail, literal_range, mismatch};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
+use self::unhandled::{closure_observed, open_row, resolved, undeclared, unhandled};
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
     OpFacts, begin_run, facts_new, finish_run, note_body, note_pattern, op_fails, write_ops
@@ -126,6 +127,8 @@ const NO_MODE: u32 = 0;
 // `latent_capability`'s closure origin `c<start>`.
 const CLOSURE_ORIGIN: u8 = 99;
 const FAIL_NAME: Str = "Fail";
+// The name `Checker::call` gives a called function value.
+const CLOSURE_NAME: Str = "<closure>";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const OPTION_NAME: Str = "Option";
@@ -3380,6 +3383,9 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         row_insts = resolved;
     }
+    if !infer_row {
+        closure_observed(inout ck, frame.obs_start);
+    }
     ck.observed.truncate(frame.obs_start);
     if ck.skip {
         return hole;
@@ -3453,6 +3459,7 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
             return;
         }
         mark_unknown(inout ck);
+        open_row(inout ck, sig);
     }
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
@@ -3501,11 +3508,17 @@ pub fn require_effect(inout ck: Ck, request: Inst) {
     let depth = ck.frames.len();
     let observing = handler_observing(in ck);
     if depth == 0 && !observing {
+        unhandled(inout ck, request);
         return;
     }
     let found = active_cap(inout ck, request);
     if ck.skip {
         return;
+    }
+    if found != NONE64 {
+        resolved(inout ck, request, found);
+    } else if depth == 0 {
+        unhandled(inout ck, request);
     }
     let effect = if found != NONE64 {
         let cap = cap_at(in ck, found);
@@ -3678,6 +3691,7 @@ fn latent_effect(inout ck: Ck, frame: Frame, request: Inst) -> Inst {
         }
     }
     if !frame.infer && !allowed {
+        undeclared(inout ck, request);
         return request;
     }
     let mut origin = ChunkSeq::new[u8]();
@@ -3781,7 +3795,9 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             let resolved = ck.ctx.types.named(result_sym, in args);
             constrain_literals(inout ck, ex.x, resolved);
         }
-    } else if ck.frames.len() != 0 || handler_observing(in ck) {
+    } else {
+        // Outside closures and observing handlers this only records an
+        // unported requirement (`U effect`), as `require_effect` does there.
         require_effect(inout ck, fail);
     }
     if ok != hole {
@@ -4480,7 +4496,7 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         });
     }
     let sig = FnSig {
-        name: 0,
+        name: ck.ctx.names.intern(in CLOSURE_NAME.as_bytes()),
         generic_start: 0,
         generic_count: 0,
         param_start: n32(param_start),

@@ -1,0 +1,180 @@
+// The effect rows `Checker::valid_effects` checks (E0400 unknown effects,
+// argument counts and duplicate labels, E0406 unknown row tails, E0205
+// argument bounds, capability entries), which core typing does not write:
+// whether a declared row of the checked world may hold one of them.
+
+use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, mode};
+use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::util::{u32_at, u8_at};
+use @vesper/check-data::world::{Generic};
+
+const NONE32: u32 = 4294967295;
+
+// `capability_effects::is_capability_effect` (and `Isa`).
+const CONST_TIME_EFFECT: Str = "ConstTime";
+const REALTIME_EFFECT: Str = "Realtime";
+const DET_FLOAT_EFFECT: Str = "DetFloat";
+const CONST_DENORM_EFFECT: Str = "ConstDenorm";
+const ISA_EFFECT: Str = "Isa";
+
+fn generic_at(in ck: Ck, i: u64) -> Generic {
+    match ck.generics.try_get(i) {
+        Option::Some(g) => g,
+        Option::None => Generic { name: NONE32, bound: 0, row: false },
+    }
+}
+
+fn names_text(inout ck: Ck, name: u32, in want: Str) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    let w = want.as_bytes();
+    if text.len() != w.len() {
+        return false;
+    }
+    for i in 0..w.len() {
+        if u8_at(in text, i) != byte_of(in w, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn capability_effect(inout ck: Ck, name: u32) -> bool {
+    names_text(inout ck, name, CONST_TIME_EFFECT)
+        || names_text(inout ck, name, REALTIME_EFFECT)
+        || names_text(inout ck, name, DET_FLOAT_EFFECT)
+        || names_text(inout ck, name, CONST_DENORM_EFFECT)
+        || names_text(inout ck, name, ISA_EFFECT)
+}
+
+// Whether the instance `name[args]` may be invalid: a capability effect
+// with arguments, an `Isa` entry, an unknown effect, a
+// count of arguments other than the effect's generics, or an argument
+// whose mode a bounded (or row) generic may reject.
+fn maybe_invalid_instance(inout ck: Ck, name: u32, in args: ChunkSeq[u32]) -> bool {
+    // `capability_effects::row_entry`: a capability effect takes no
+    // arguments; an `Isa` entry has checks of its own.
+    if names_text(inout ck, name, ISA_EFFECT) {
+        return true;
+    }
+    if capability_effect(inout ck, name) {
+        return args.len() != 0;
+    }
+    let decl = effect_decl(in ck, name);
+    if decl.name == NONE32 {
+        return true;
+    }
+    if widen_u64(decl.generic_count) != args.len() {
+        return true;
+    }
+    for j in 0..args.len() {
+        let g = generic_at(in ck, wrapping_add(widen_u64(decl.generic_start), j));
+        if g.row {
+            return true;
+        }
+        if g.bound < TyMode::Linear && mode(inout ck, u32_at(in args, j)) != TyMode::Copy {
+            return true;
+        }
+    }
+    false
+}
+
+fn inst_at(in ck: Ck, i: u64) -> Inst {
+    ck.inst(i)
+}
+
+// Whether a function's (or closure's or operation's) declared row may be
+// one `valid_effects` rejects.
+fn sig_rows(inout ck: Ck) -> bool {
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if sig.row_tail != 0 {
+            let tail = wrapping_sub(sig.row_tail, 1);
+            let mut known = false;
+            for i in 0..widen_u64(sig.generic_count) {
+                let g = generic_at(in ck, wrapping_add(widen_u64(sig.generic_start), i));
+                if g.row && g.name == tail {
+                    known = true;
+                }
+            }
+            if !known {
+                return true;
+            }
+        }
+        let first = widen_u64(sig.inst_start);
+        let count = widen_u64(sig.inst_count);
+        for i in 0..count {
+            let inst = inst_at(in ck, wrapping_add(first, i));
+            for k in 0..i {
+                let other = inst_at(in ck, wrapping_add(first, k));
+                if inst.label != 0 && inst.label == other.label {
+                    return true;
+                }
+            }
+            let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for j in 0..widen_u64(inst.arg_count) {
+                args.push(u32_at(in ck.inst_args, wrapping_add(widen_u64(inst.arg_start), j)));
+            }
+            if maybe_invalid_instance(inout ck, inst.name, in args) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether some signature declares the row generic `name` (scopes.ves
+// checks that each use is inside its declaration).
+fn row_generic(in ck: Ck, name: u32) -> bool {
+    for i in 0..ck.generics.len() {
+        let g = generic_at(in ck, i);
+        if g.row && g.name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the row of a function or row type of the input (its first
+// `input_types` types) may be one `valid_effects` rejects.
+fn type_rows(inout ck: Ck, input_types: u64) -> bool {
+    for t in 0..input_types {
+        let node = ck.ctx.types.node(wrapping_u32(t));
+        if node.kind != TyKind::Fn && node.kind != TyKind::Row {
+            continue;
+        }
+        let row = ck.ctx.types.row(node.r2);
+        if row.tail != 0 && !row_generic(in ck, wrapping_sub(row.tail, 1)) {
+            return true;
+        }
+        for i in 0..widen_u64(row.n) {
+            let eff = ck.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
+            for k in 0..i {
+                let other = ck.ctx.types.effect_at(wrapping_add(widen_u64(row.a), k));
+                if eff.label != 0 && eff.label == other.label {
+                    return true;
+                }
+            }
+            let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for j in 0..widen_u64(eff.n) {
+                args.push(u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(eff.a), j)));
+            }
+            if maybe_invalid_instance(inout ck, eff.name, in args) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a declared row of the checked world may be invalid.
+pub fn maybe_invalid_rows(inout ck: Ck, input_types: u64) -> bool {
+    sig_rows(inout ck) || type_rows(inout ck, input_types)
+}
+
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
