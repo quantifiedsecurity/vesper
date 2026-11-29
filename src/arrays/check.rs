@@ -1,10 +1,9 @@
 //! Static checking of fixed-size array writes and methods (§5, #1091):
 //! `a[i] op= v`, `a.set(i, v)` and `a.len()` on an array `[T; N]` (see
 //! `crate::arrays`). Reads `a[i]` are the tuple's dynamic index.
-use super::{Checker, Env, Place, Usage, integer, numeric};
+use super::{Checker, Env, Place, Usage, integer};
 use crate::arrays::{ARRAY_OPERATION, element};
 use crate::ast::*;
-use std::sync::Arc;
 
 impl Checker<'_> {
     /// Whether `index` is provably in `0..n` here: a constant or a
@@ -261,13 +260,7 @@ impl Checker<'_> {
             );
         }
         if op != "=" {
-            if !numeric(element_ty) {
-                self.error(
-                    "E0200",
-                    "compound assignment requires numeric operands",
-                    at.clone(),
-                );
-            }
+            self.check_compound_operands(op, element_ty, at.clone());
             if let Some(kind) = crate::numeric::IntegerKind::from_type(element_ty)
                 && crate::numeric::may_overflow(op, kind)
             {
@@ -278,7 +271,7 @@ impl Checker<'_> {
             }
         }
         if let Some(binding) = env.bindings.get_mut(&p.root) {
-            binding.mutation = Arc::new(());
+            binding.mutation = super::mutation_stamp();
             binding.integer = None;
             binding.nonzero = false;
             binding.range = None;

@@ -130,6 +130,7 @@ struct Gen {
     m: ObjectModule,
     strings: Vec<(Vec<u8>, DataId)>,
     defined: Vec<(String, FuncId, ir::Function)>,
+    traps: Vec<(String, u64, ir::TrapCode)>,
 }
 
 impl Gen {
@@ -178,6 +179,14 @@ impl Gen {
         self.m
             .define_function(id, &mut ctx)
             .map_err(|e| FreestandingError::Codegen(format!("runtime {name}: {e:?}")))?;
+        let compiled = ctx.compiled_code().expect("runtime function was compiled");
+        self.traps.extend(
+            compiled
+                .buffer
+                .traps()
+                .iter()
+                .map(|site| (name.to_owned(), u64::from(site.offset), site.code)),
+        );
         self.defined.push((name.to_string(), id, func));
         Ok(())
     }
@@ -225,6 +234,7 @@ pub fn build(spec: &RuntimeSpec) -> Result<Runtime, FreestandingError> {
         m: ObjectModule::new(builder),
         strings: Vec::new(),
         defined: Vec::new(),
+        traps: Vec::new(),
     };
     let s1 = sig(&g.m, 1, 0);
     let s2 = sig(&g.m, 2, 0);
@@ -588,23 +598,10 @@ pub fn build(spec: &RuntimeSpec) -> Result<Runtime, FreestandingError> {
         let n = rename(id);
         format!("u{}:{}", n.namespace, n.index)
     };
-    let mut traps = Vec::new();
-    for (symbol, func) in &functions {
-        let mut ctx = cranelift_codegen::Context::for_function(func.clone());
-        let compiled = ctx
-            .compile(
-                &*spec.isa,
-                &mut cranelift_codegen::control::ControlPlane::default(),
-            )
-            .map_err(|e| FreestandingError::Codegen(format!("runtime {symbol}: {:?}", e.inner)))?;
-        for t in compiled.buffer.traps() {
-            traps.push((symbol.clone(), u64::from(t.offset), t.code));
-        }
-    }
     let object = g.m.finish().emit().map_err(codegen)?;
     let _ = spec.target;
     Ok(Runtime {
-        traps,
+        traps: g.traps,
         object,
         functions,
         main: name(main_id),

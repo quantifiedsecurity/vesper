@@ -15,6 +15,7 @@
 // mismatch.
 
 import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -39,19 +40,23 @@ const KEYWORDS = new Map(
     match: "control", if: "control", else: "control", true: "bool", false: "bool",
   }),
 );
+const CONTEXTUAL_FUNCTION_NAMES = new Set([
+  "copy", "affine", "linear", "with", "state", "eff", "effect", "handle", "sink", "inout",
+]);
 const RULES = [
   ["ws", /[ \t\r\n\x0C]+/y],
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
   ["lower", /[a-z_][A-Za-z0-9_]*/y],
-  ["number", /[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+/y],
-  ["number", /0[xX][0-9a-fA-F_]+|[0-9][0-9_]*/y],
+  ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
+  ["number", /0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*/y],
   ["string", /"(?:[^"\\]|\\[\s\S])*"/y],
 ];
 
 function lex(src) {
   const toks = [];
   let i = 0;
+  let previous = "";
   while (i < src.length) {
     if (src.startsWith("/*", i)) {
       let depth = 1;
@@ -74,13 +79,19 @@ function lex(src) {
     }
     if (!best) {
       toks.push({ kind: "punct", start: i, end: i + 1 });
+      previous = src[i];
       i++;
       continue;
     }
     let kind = best.kind;
     const text = src.slice(i, i + best.len);
-    if (kind === "lower" && KEYWORDS.has(text)) kind = "kw:" + KEYWORDS.get(text);
+    if (kind === "lower" && KEYWORDS.has(text)) {
+      kind = previous === "fn" && CONTEXTUAL_FUNCTION_NAMES.has(text)
+        ? "function-name"
+        : "kw:" + KEYWORDS.get(text);
+    }
     toks.push({ kind, start: i, end: i + best.len });
+    if (kind !== "ws" && kind !== "comment") previous = text;
     i += best.len;
   }
   return toks;
@@ -92,6 +103,7 @@ const want = {
   comment: (s) => s.some((x) => x.startsWith("comment.")),
   string: (s) => s.some((x) => x.startsWith("string.")),
   number: (s) => s.some((x) => x.startsWith("constant.numeric.")),
+  "function-name": (s) => s.some((x) => x === "entity.name.function.vesper"),
   "kw:decl": (s) => s.some((x) => x.startsWith("storage.type")),
   "kw:modal": (s) => s.some((x) => x.startsWith("storage.modifier")),
   "kw:mode": (s) => s.some((x) => x.startsWith("storage.modifier")),
@@ -131,6 +143,17 @@ function scopes(src) {
     base += line.length + 1;
   }
   return out;
+}
+
+const literalProbe = '0b10_10 0O7_7 1_000.5_00e-0_3 "\\u0041\\x41\\u{41}"';
+const probeScopes = scopes(literalProbe);
+for (const text of ["0b10_10", "0O7_7", "1_000.5_00e-0_3"]) {
+  const start = literalProbe.indexOf(text);
+  assert(probeScopes.slice(start, start + text.length).every(want.number), text);
+}
+assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("constant.character.escape.vesper"));
+for (const escape of ["\\x41", "\\u{41}"]) {
+  assert(probeScopes[literalProbe.indexOf(escape)].includes("invalid.illegal.escape.vesper"), escape);
 }
 
 // ---- run ----

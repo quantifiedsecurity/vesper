@@ -26,14 +26,15 @@ fn public_fields_preserve_tiled_temperature() {
 fn compound_bitwise_assignments_are_lossless_single_tokens() {
     use vesper_syntax::lexer::{TokenKind, lex};
 
-    let source = "// λ\nfn f(){x|=y; x&=y; x||y; x&&y; x|y; x=y;}";
+    let source = "// λ\nfn f(){x|=y; x&=y; x^=y; x||y; x&&y; x|y; x=y;}";
     let (tokens, diagnostics) = lex(source);
     assert!(diagnostics.is_empty());
     let operators: Vec<_> = tokens
         .iter()
         .filter_map(|token| {
             let text = &source[token.span.clone()];
-            matches!(text, "|=" | "&=" | "||" | "&&" | "|" | "=").then_some((text, token.kind))
+            matches!(text, "|=" | "&=" | "^=" | "||" | "&&" | "|" | "=")
+                .then_some((text, token.kind))
         })
         .collect();
     assert_eq!(
@@ -41,15 +42,18 @@ fn compound_bitwise_assignments_are_lossless_single_tokens() {
         vec![
             ("|=", TokenKind::PipeEq),
             ("&=", TokenKind::AmpEq),
+            ("^=", TokenKind::CaretEq),
             ("||", TokenKind::Or),
             ("&&", TokenKind::And),
             ("|", TokenKind::Pipe),
             ("=", TokenKind::Eq),
         ]
     );
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let recovered = parser::parse_recovery(source, Limits::default()).unwrap();
     assert_eq!(recovered.syntax().text().to_string(), source);
-    for kind in [TokenKind::PipeEq, TokenKind::AmpEq] {
+    for kind in [TokenKind::PipeEq, TokenKind::AmpEq, TokenKind::CaretEq] {
         assert_eq!(
             recovered
                 .syntax()

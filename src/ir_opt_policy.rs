@@ -148,6 +148,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     let mut rest = ir::Program::default();
     let mut saturated = vec![];
     let mut cached_count = 0usize;
+    let caching = cache_enabled();
     let clock = std::time::Instant::now();
     for (name, f) in std::mem::take(&mut program.functions) {
         let candidates = candidate_blocks(&f);
@@ -158,7 +159,6 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
             rest.functions.insert(name, f);
             continue;
         }
-        let caching = cache_enabled();
         let key = if caching { content_hash(&f) } else { 0 };
         let hit = if caching {
             cache().lock().unwrap().get(&key).cloned()
@@ -215,13 +215,9 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
         // saturate independently. The first part (in name order) with an
         // error other than validation reports it, as the whole pass would.
         let mut parts = split(std::mem::take(&mut group), workers());
-        let results = in_parallel(&mut parts, |p| crate::ir_opt::optimize(world, p).err());
-        for e in results.into_iter().flatten() {
-            // The surrogates are not meant to validate; the real functions
-            // are validated below.
-            if !e.starts_with(VALIDATION_ERROR) {
-                return Err(e);
-            }
+        let results = in_parallel(&mut parts, |p| crate::ir_opt::saturate(p).err());
+        if let Some(error) = results.into_iter().flatten().next() {
+            return Err(error);
         }
         for mut p in parts {
             group.functions.append(&mut p.functions);
@@ -235,23 +231,25 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
                     .expect("optimize keeps functions");
                 aliases.extend(replacements(&s, &reads));
             }
-            apply(&mut out, &aliases);
             let n = aliases.len();
-            stats.eliminated += n;
-            if n == 0 {
-                learned.push((key, Cached::Unchanged));
-            } else {
+            if n != 0 {
+                apply(&mut out, &aliases);
+                stats.eliminated += n;
                 stats.improved += 1;
-                learned.push((key, Cached::Saturated(Box::new(out.clone()), n)));
+            }
+            if caching {
+                let result = if n == 0 {
+                    Cached::Unchanged
+                } else {
+                    Cached::Saturated(Box::new(out.clone()), n)
+                };
+                learned.push((key, result));
             }
             rest.functions.insert(name, out);
         }
     }
-    {
+    if !learned.is_empty() && cache_enabled() {
         let mut c = cache().lock().unwrap();
-        if !cache_enabled() {
-            learned.clear();
-        }
         if c.len() + learned.len() > CACHE_LIMIT {
             c.clear();
         }

@@ -36,6 +36,28 @@ fn checked(source: &str) -> vesper::check::World {
     checked.world
 }
 
+#[test]
+fn object_emission_can_skip_clif_text() {
+    let world = checked("fn main() -> i64 { 42 }");
+    let (expected, clif) = native::object(&world, "main").unwrap();
+    assert!(clif.contains("; main"));
+    let (bytes, clif) = native::object_with_codegen_options(
+        &world,
+        "main",
+        None,
+        true,
+        None,
+        None,
+        CodegenOptions {
+            emit_clif_text: false,
+            ..CodegenOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(clif.is_empty());
+    assert_eq!(bytes, expected);
+}
+
 /// 1-based `(line, column)` of byte `offset` in `source`.
 fn line_col(source: &str, offset: usize) -> (usize, usize) {
     let before = &source[..offset];
@@ -137,6 +159,7 @@ fn source_locations_do_not_change_object_bytes() {
             };
             let off = CodegenOptions {
                 source_locations: false,
+                ..CodegenOptions::default()
             };
             let (bare, bare_clif) = native::object_with_codegen_options(
                 world,

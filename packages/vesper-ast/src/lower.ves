@@ -38,7 +38,7 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diags_new};
 use @vesper/front::parse::{
     hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
-    parse_tokens, sugar_operator_at
+    parse_tokens, sugar_operator_at, integer_word, integer_wide
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -49,12 +49,12 @@ use @vesper/front::kinds::{
     k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq, k_star_eq, k_slash_eq, k_percent_eq,
     k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge,
     k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp, k_caret, k_shl,
-    k_shr
+    k_shr, k_pipe_eq, k_amp_eq, k_caret_eq
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_super, w_const, is_primitive_word
+    w_underscore, w_super, w_const, is_primitive_word, w_while
 };
 
 // Symbols the lowering writes itself.
@@ -570,86 +570,10 @@ fn item_node(inout l: L, kind: u8, node: u32) -> u32 {
 
 // ---------------------------------------------------------------- literals
 
-fn hex_value(c: u8) -> u64 {
-    if c >= 48 && c <= 57 {
-        widen_u64(wrapping_sub(c, 48))
-    } else if c >= 97 && c <= 102 {
-        widen_u64(wrapping_sub(c, 87))
-    } else if c >= 65 && c <= 70 {
-        widen_u64(wrapping_sub(c, 55))
-    } else {
-        16
-    }
-}
-
 // The value of Int token `i` (`_` removed), and whether it is at most
 // `u64::MAX`.
 fn int_value(in l: L, i: u64) -> (bool, u64) {
-    let s = tstart(in l, i);
-    let e = tend(in l, i);
-    let x = u8_at(in l.p.src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && u8_at(in l.p.src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { wrapping_add(s, 2) } else { s };
-    let mut v: u64 = 0;
-    let mut digits: u64 = 0;
-    for j in from..e {
-        let c = u8_at(in l.p.src, j);
-        if c != 95 {
-            let d = hex_value(c);
-            if hex {
-                if v > 1152921504606846975 {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_shl_u64(v, 4), d);
-            } else {
-                if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_mul(v, 10), d);
-            }
-            digits = inc(digits);
-        }
-    }
-    if digits == 0 {
-        return (false, 0);
-    }
-    (true, v)
-}
-
-// The value of Int token `i` (`_` removed) as a 128-bit (high, low) pair,
-// and whether it is at most `u128::MAX`.
-fn int_value_wide(in l: L, i: u64) -> (bool, u64, u64) {
-    let s = tstart(in l, i);
-    let e = tend(in l, i);
-    let x = u8_at(in l.p.src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && u8_at(in l.p.src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { wrapping_add(s, 2) } else { s };
-    let base: u128 = if hex { 16 } else { 10 };
-    let mut v: u128 = 0;
-    let mut digits: u64 = 0;
-    for j in from..e {
-        let c = u8_at(in l.p.src, j);
-        if c != 95 {
-            let d = widen_u128(hex_value(c));
-            v = match checked_mul_u128(v, base) {
-                Option::Some(m) => m,
-                Option::None => {
-                    return (false, 0, 0);
-                }
-            };
-            v = match checked_add_u128(v, d) {
-                Option::Some(a) => a,
-                Option::None => {
-                    return (false, 0, 0);
-                }
-            };
-            digits = inc(digits);
-        }
-    }
-    if digits == 0 {
-        return (false, 0, 0);
-    }
-    (true, wrapping_u64(v >> 64), wrapping_u64(v))
+    integer_word(in l.p.src.as_slice(), tstart(in l, i), tend(in l, i))
 }
 
 // `digits.parse::<u32>()` on the raw text of Int token `i`.
@@ -680,10 +604,13 @@ fn literal(inout l: L) -> u32 {
             return lit(inout l, 1, false, v);
         }
         // `Literal::int`: an Int up to `i128::MAX`, a WideInt above.
-        let (wide, hi, lo) = int_value_wide(in l, i);
-        if !wide {
-            lit(inout l, 1, false, 0)
-        } else if hi >= HI_I128_MIN {
+        let wide = match integer_wide(in l.p.src.as_slice(), tstart(in l, i), tend(in l, i)) {
+            Option::Some(v) => v,
+            Option::None => return lit(inout l, 1, false, 0),
+        };
+        let hi = wrapping_u64(wide >> 64);
+        let lo = wrapping_u64(wide);
+        if hi >= HI_I128_MIN {
             lit_wide(inout l, 5, false, lo, hi)
         } else {
             lit_wide(inout l, 1, false, lo, hi)
@@ -2794,6 +2721,8 @@ fn expr(inout l: L) -> u32 {
         if_expr(inout l)
     } else if k == k_lower() && at_word(in l, 0, w_loop()) && nth(in l, 1) == k_l_brace() {
         loop_expr(inout l)
+    } else if k == k_lower() && at_word(in l, 0, w_while()) {
+        while_expr(inout l)
     } else {
         expr_rest(inout l, k)
     }
@@ -2826,6 +2755,29 @@ fn loop_expr(inout l: L) -> u32 {
     let body = block(inout l);
     let end = l.last;
     mk(inout l, 17, start, end, body, none(), none())
+}
+
+fn while_expr(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    bump(inout l);
+    let keyword_end = l.last;
+    let pat = condition_pattern(inout l);
+    let condition = restricted(inout l);
+    let body = condition_block(inout l, pat);
+    let end = l.last;
+    let exit = mk(inout l, 20, start, keyword_end, none(), none(), none());
+    let guard_start = espan_start(in l, condition);
+    let guard = conditional(
+        inout l,
+        pat,
+        condition,
+        body,
+        exit,
+        (start, keyword_end),
+        guard_start,
+        end
+    );
+    mk(inout l, 17, start, end, guard, none(), none())
 }
 
 fn for_header(in l: L) -> bool {
@@ -2903,8 +2855,10 @@ fn restricted(inout l: L) -> u32 {
 fn if_expr(inout l: L) -> u32 {
     let start = cur_start(in l);
     expect(inout l, k_if());
+    let keyword_end = l.last;
+    let pat = condition_pattern(inout l);
     let condition = restricted(inout l);
-    let then = block(inout l);
+    let then = condition_block(inout l, pat);
     let otherwise = if eat(inout l, k_else()) {
         if at(in l, k_if()) {
             if_expr(inout l)
@@ -2915,7 +2869,56 @@ fn if_expr(inout l: L) -> u32 {
         none()
     };
     let end = l.last;
-    mk(inout l, 13, start, end, condition, then, otherwise)
+    conditional(inout l, pat, condition, then, otherwise, (start, keyword_end), start, end)
+}
+
+fn condition_pattern(inout l: L) -> u32 {
+    if eat(inout l, k_let()) {
+        let pat = pattern(inout l);
+        expect(inout l, k_eq());
+        pat
+    } else {
+        none()
+    }
+}
+
+fn condition_block(inout l: L, pat: u32) -> u32 {
+    let outer = vals_mark(in l);
+    if pat != none() {
+        bind_pattern(inout l, pat);
+    }
+    let body = block(inout l);
+    vals_restore(inout l, outer);
+    body
+}
+
+fn conditional(
+    inout l: L,
+    pat: u32,
+    value: u32,
+    then: u32,
+    otherwise: u32,
+    keyword: (u64, u64),
+    start: u64,
+    end: u64
+) -> u32 {
+    if pat == none() {
+        return mk(inout l, 13, start, end, value, then, otherwise);
+    }
+    let (ks, ke) = keyword;
+    let wild = mkp(inout l, 1, ks, ke, none(), none(), none());
+    let fallback = if otherwise == none() {
+        mk(inout l, 3, ke, ke, 0, none(), none())
+    } else {
+        otherwise
+    };
+    let arms_start = mark(in l);
+    push(inout l, pat);
+    push(inout l, then);
+    push(inout l, wild);
+    push(inout l, fallback);
+    let arms = list_from(inout l, arms_start);
+    mk(inout l, 14, start, end, value, arms, none())
 }
 
 fn match_expr(inout l: L) -> u32 {
@@ -3057,19 +3060,24 @@ fn handle_expr(inout l: L) -> u32 {
     let body = block(inout l);
     expect(inout l, k_with());
     expect(inout l, k_l_brace());
-    expect(inout l, k_return());
-    let pat = pattern(inout l);
-    expect(inout l, k_fat_arrow());
-    let outer = vals_mark(in l);
-    bind_pattern(inout l, pat);
-    let ret_body = expr(inout l);
-    vals_restore(inout l, outer);
-    let pm = mark(in l);
-    push(inout l, pat);
-    let pats = list_from(inout l, pm);
-    let r = l.s.ret;
-    let ret = clause(inout l, r, pats, ret_body);
-    eat(inout l, k_comma());
+    let ret = if eat(inout l, k_return()) {
+        let pat = pattern(inout l);
+        expect(inout l, k_fat_arrow());
+        let outer = vals_mark(in l);
+        bind_pattern(inout l, pat);
+        let ret_body = expr(inout l);
+        vals_restore(inout l, outer);
+        let pm = mark(in l);
+        push(inout l, pat);
+        let pats = list_from(inout l, pm);
+        let r = l.s.ret;
+        let ret = clause(inout l, r, pats, ret_body);
+        eat(inout l, k_comma());
+        ret
+    } else {
+        let binder = l.ast.names.intern(in "$handler_return").id();
+        identity_return(inout l, binder, body, state_pat != none())
+    };
     let cm = mark(in l);
     push(inout l, ret);
     loop {
@@ -3098,6 +3106,28 @@ fn handle_expr(inout l: L) -> u32 {
     mk5(inout l, 16, start, end, eff_node, state_pat, state_expr, body, clauses)
 }
 
+fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool) -> u32 {
+    let be = espan_end(in l, body);
+    let at_start = if be == 0 { 0 } else { wrapping_sub(be, 1) };
+    let bind = mkp(inout l, 2, at_start, be, binder, none(), none());
+    let pat = if stateful {
+        let fields = mark(in l);
+        push(inout l, bind);
+        let state = mkp(inout l, 1, at_start, be, none(), none(), none());
+        push(inout l, state);
+        let items = list_from(inout l, fields);
+        mkp(inout l, 4, at_start, be, items, none(), none())
+    } else {
+        bind
+    };
+    let pm = mark(in l);
+    push(inout l, pat);
+    let pats = list_from(inout l, pm);
+    let ret_body = mk(inout l, 2, at_start, be, binder, none(), none());
+    let r = l.s.ret;
+    clause(inout l, r, pats, ret_body)
+}
+
 // `region r { body }` / `region r(capacity) { body }` as a handler of the
 // built-in `Region` effect.
 fn region(inout l: L) -> u32 {
@@ -3122,15 +3152,7 @@ fn region(inout l: L) -> u32 {
     }
     let body = block(inout l);
     let end = l.last;
-    let be = espan_end(in l, body);
-    let at_start = if be == 0 { 0 } else { wrapping_sub(be, 1) };
-    let bind = mkp(inout l, 2, at_start, be, marker, none(), none());
-    let pm = mark(in l);
-    push(inout l, bind);
-    let pats = list_from(inout l, pm);
-    let ret_body = mk(inout l, 2, at_start, be, marker, none(), none());
-    let r = l.s.ret;
-    let ret = clause(inout l, r, pats, ret_body);
+    let ret = identity_return(inout l, marker, body, false);
     let cm = mark(in l);
     push(inout l, ret);
     let clauses = list_from(inout l, cm);
@@ -3148,6 +3170,9 @@ fn precedence(k: u8) -> (u8, bool) {
         || k == k_star_eq()
         || k == k_slash_eq()
         || k == k_percent_eq()
+        || k == k_pipe_eq()
+        || k == k_amp_eq()
+        || k == k_caret_eq()
     {
         (1, true)
     } else if k == k_or() {

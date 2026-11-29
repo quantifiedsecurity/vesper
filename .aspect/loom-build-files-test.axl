@@ -1,0 +1,95 @@
+"""Exercise regeneration and drift detection in a small Loom workspace."""
+
+load("./lib/process.axl", "check")
+load("./lib/task-fixture.axl", "contains", "equal", "fixture_workspace", "invoke_fixture", "write_fixture")
+
+_SYNC = ["maintenance", "bazel", "sync-loom-files"]
+_CHECK = _SYNC + ["--", "--check"]
+_APP = "packages/app"
+_PORT = "crates/port/vesper"
+_TEST_FILE = _APP + "/Loom.toml"
+_APP_MANIFEST = r'''[package]
+name = '@fixture/app'
+license = "Test \U0001f4a1"
+vsys = [
+    'os-@OS@.vsys', # platform selection
+]
+objects = ['native/impl-@ARCH@.c']
+
+[dependencies."@fixture/port"]
+version = "^1.0"
+path = '../../crates/port/./vesper'
+'''
+
+
+def _test_loom_build_files(ctx: TaskContext) -> int:
+    workspace = fixture_workspace(ctx, "loom-build-files-")
+    root = workspace.root
+    check(ctx, "git", ["init", "--quiet"], root)
+    ctx.std.fs.create_dir_all(root + "/tools/bazel")
+    for path, contents in [
+        (_TEST_FILE, _APP_MANIFEST),
+        (_APP + "/os-linux.vsys", ""),
+        (_APP + "/os-windows.vsys", ""),
+        (_APP + "/unused.vsys", ""),
+        (_APP + "/native/impl-x86_64.c", '#include "support.h"\n'),
+        (_APP + "/native/impl-aarch64.c", ""),
+        (_APP + "/native/support.h", ""),
+        (_PORT + "/Loom.toml", 'package = { name = """@fixture/port""", license = "Démo" }\n'),
+        ("crates/port/BUILD.bazel", "# handwritten Cargo rules\n"),
+    ]:
+        write_fixture(ctx, root + "/" + path, contents)
+
+    bazel = root + "/" + _APP + "/BUILD.bazel"
+    buck = root + "/" + _APP + "/BUCK"
+    contains("stale " + _APP + "/BUILD.bazel", invoke_fixture(ctx, _CHECK, workspace.cwd, expected = 1).stdout)
+    equal(ctx.std.fs.exists(bazel), False)
+    invoke_fixture(ctx, _SYNC, workspace.cwd)
+    bazel_contents = ctx.std.fs.read_to_string(bazel)
+    buck_contents = ctx.std.fs.read_to_string(buck)
+    contains("//crates/port:port_package", bazel_contents)
+    contains("//crates/port/vesper:package", buck_contents)
+    for contents in [bazel_contents, buck_contents]:
+        for source in ["os-linux.vsys", "os-windows.vsys", "native/impl-x86_64.c", "native/impl-aarch64.c", "native/support.h"]:
+            contains(source, contents)
+        equal("unused.vsys" in contents, False)
+    invoke_fixture(ctx, _CHECK, workspace.cwd)
+    equal(ctx.std.fs.read_to_string(bazel), bazel_contents)
+
+    # Changing a manifest marks both projections stale without rewriting them.
+    ctx.std.fs.write(root + "/" + _TEST_FILE, _APP_MANIFEST.partition("[dependencies.")[0])
+    result = invoke_fixture(ctx, _CHECK, workspace.cwd, expected = 1)
+    contains("stale " + _APP + "/BUILD.bazel", result.stdout)
+    contains("stale " + _APP + "/BUCK", result.stdout)
+    equal(ctx.std.fs.read_to_string(buck), buck_contents)
+    invoke_fixture(ctx, _SYNC, workspace.cwd)
+    equal("//crates/port" in ctx.std.fs.read_to_string(buck), False)
+
+    ctx.std.fs.write(root + "/" + _TEST_FILE, _APP_MANIFEST.replace("@fixture/port", "@fixture/mismatched"))
+    contains("resolves to @fixture/port", invoke_fixture(ctx, _SYNC, workspace.cwd, expected = 1).stderr)
+    ctx.std.fs.write(root + "/" + _TEST_FILE, _APP_MANIFEST)
+    ctx.std.fs.write(root + "/" + _PORT + "/Loom.toml", '''[package]
+name = "@fixture/port"
+[dependencies]
+"@fixture/app" = { version = "^1.0", path = "../../../packages/app" }
+''')
+    contains("Loom path dependency cycle", invoke_fixture(ctx, _SYNC, workspace.cwd, expected = 1).stderr)
+
+    ctx.std.fs.remove_file(root + "/" + _TEST_FILE)
+    ctx.std.fs.remove_file(root + "/" + _PORT + "/Loom.toml")
+    invoke_fixture(ctx, _CHECK, workspace.cwd, expected = 1)
+    equal(ctx.std.fs.exists(bazel), True)
+    invoke_fixture(ctx, _SYNC, workspace.cwd)
+    equal(ctx.std.fs.exists(bazel), False)
+    equal(ctx.std.fs.exists(root + "/" + _PORT + "/BUCK"), False)
+    equal(ctx.std.fs.read_to_string(root + "/crates/port/BUILD.bazel"), "# handwritten Cargo rules\n")
+    invoke_fixture(ctx, _CHECK, workspace.cwd)
+    return 0
+
+
+loom_build_files_test = task(
+    kind = "loom-build-files",
+    group = ["ci", "tests"],
+    summary = "Verify Loom graph regeneration and drift detection",
+    implementation = _test_loom_build_files,
+)

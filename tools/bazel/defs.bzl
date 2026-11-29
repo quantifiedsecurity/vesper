@@ -35,13 +35,17 @@ load("@rules_rs//rs/private:all_crate_deps.bzl", _all_crate_deps = "all_crate_de
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_doc_test", "rustfmt_test")
 load("@vesper_cargo//:packages.bzl", "PACKAGES")
 load(":cargo_test.bzl", "cargo_test")
+load(":loom_package.bzl", "loom_crate_packages")
 
 # Files that are never inputs, whichever package glob picks them up.
 _NEVER = [
     "**/target/**",
     "bazel-*/**",
+    "buck-out/**",
+    ".buckconfig",
     ".git/**",
     "**/BUILD.bazel",
+    "**/BUCK",
     "**/*.pyc",
     "**/__pycache__/**",
     # Diagnostic outputs must not become changing compile/test inputs.
@@ -162,6 +166,7 @@ def vesper_crate(
         integration_compile_data = None,
         test_data_by_target = {},
         extra_compile_data = [],
+        extra_files = [],
         extra_integration_compile_data = [],
         extra_test_data = [],
         build_script_data = [],
@@ -212,6 +217,7 @@ def vesper_crate(
         Other Rust tests keep no-remote-exec, including when RBE is enabled.
       extra_compile_data: labels of files outside the package read at compile
         time, e.g. `//crates/vesper-loom-sandbox:files`.
+      extra_files: additional labels exported by the :files target.
       extra_test_data: labels of files outside the package read at run time.
       build_script_data: labels the build script reads.
       build_script_env: extra environment for the build script.
@@ -241,9 +247,10 @@ def vesper_crate(
     version = cargo["version"]
     rel_dir = pkg if pkg else "."
 
+    loom_crate_packages()
     native.filegroup(
         name = "files",
-        srcs = native.glob(["**"], exclude = _NEVER),
+        srcs = native.glob(["**"], exclude = _NEVER) + extra_files,
         visibility = ["//visibility:public"],
     )
 

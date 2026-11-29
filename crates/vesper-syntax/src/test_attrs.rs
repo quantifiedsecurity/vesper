@@ -579,15 +579,7 @@ impl<'a> AttrStream<'a> {
 }
 
 fn parse_int(raw: &str, negative: bool) -> Option<i128> {
-    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
-    let magnitude = if let Some(hex) = cleaned
-        .strip_prefix("0x")
-        .or_else(|| cleaned.strip_prefix("0X"))
-    {
-        i128::from_str_radix(hex, 16).ok()?
-    } else {
-        cleaned.parse::<i128>().ok()?
-    };
+    let magnitude = i128::try_from(lexer::integer_magnitude(raw.to_owned()).ok()?).ok()?;
     Some(if negative { -magnitude } else { magnitude })
 }
 

@@ -186,6 +186,73 @@ fn linear_handler() {
     );
 }
 #[test]
+fn pattern_conditions_bind_only_on_success() {
+    let source = "fn choose(x: Option[u64], fallback: u64) -> u64 {
+    if let Option::Some(fallback) = x { fallback } else { fallback }
+}
+fn main() -> (u64, u64, u64) {
+    let mut next: Option[u64] = Option::Some(0);
+    let mut visits: u64 = 0;
+    while let Option::Some(i) = next {
+        visits = wrapping_add(visits, 1);
+        next = if i < 2 { Option::Some(wrapping_add(i, 1)) } else { Option::None };
+    }
+    let empty: Option[u64] = Option::None;
+    if let Option::Some(i) = empty { visits = i; }
+    (choose(Option::Some(4), 5), choose(empty, 6), visits)
+}";
+    assert_eq!(run(source), "(4, 6, 3)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(4, 6, 3)"
+    );
+}
+
+#[test]
+fn core_while_rechecks_the_full_condition_after_continue() {
+    let source = "fn count(limit: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut count: u64 = 0;
+    while i < limit && count < 3 {
+        i = wrapping_add(i, 1);
+        if i == 2 { continue; }
+        count = wrapping_add(count, 1);
+    }
+    count
+}
+fn main() -> (u64, u64) { (count(0), count(10)) }";
+    assert_eq!(run(source), "(0, 3)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(0, 3)"
+    );
+    rejects("fn f() { while 1 { } }", "E0200");
+}
+
+#[test]
+fn handler_return_defaults_to_the_body_result() {
+    let source = "linear effect Ask { fn ask() -> i64; }
+fn main() -> (i64, i64, i64) {
+    let normal = handle Ask in { 42 } with { ask(k) => k(7), };
+    let resumed = handle Ask in { Ask::ask() } with { ask(k) => k(43), };
+    let stateful = handle Ask state s = 7 in { Ask::ask() } with { ask(s, k) => k(44, s), };
+    (normal, resumed, stateful)
+}";
+    assert_eq!(run(source), "(42, 43, 44)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(42, 43, 44)"
+    );
+    rejects(
+        "linear struct State {} effect E {} fn f() -> i64 { handle E state s = State {} in { 1 } with {} }",
+        "E0302",
+    );
+}
+
+#[test]
 fn stateful_handler() {
     assert_eq!(
         run(

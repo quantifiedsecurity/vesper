@@ -1,7 +1,8 @@
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("//tools/bazel:defs.bzl", "vesper_crate")
-load("//tools/bazel:stage2_port_builder.bzl", "stage2_port_builder")
-load("//tools/bazel:vesper_port.bzl", "vesper_package")
+load("//tools/bazel:loom_legacy_aliases.bzl", "loom_legacy_aliases")
+load("//tools/bazel:loom_package.bzl", "loom_files")
+load("//tools/bazel:stage2_port_builder.bzl", "stage2_bootstrap", "stage2_port_builder")
 load("//tools/bazel/tests:ci_analysis_test.bzl", "compile_inputs_test", "environment_test", "runfiles_test")
 
 exports_files([
@@ -89,7 +90,6 @@ _PORT_FILES = [
     "//crates/vesper-warp-wheel:files",
 ]
 
-
 copy_file(
     name = "vesper_shipped_unix",
     src = _HYBRID,
@@ -122,6 +122,28 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# Existing test corpora opt into these previously separate Bazel packages.
+_SEPARATE_CORPUS_PACKAGES = [
+    "packages/vesper-codegen-numeric",
+    "packages/vesper-cranelift",
+    "packages/vesper-crypto",
+]
+
+_LOOM_PACKAGE_FILES = loom_files(exclude = _SEPARATE_CORPUS_PACKAGES)
+
+_LOOM_FILES = _LOOM_PACKAGE_FILES + ["packages/vesper-std/README.md"]
+
+_LOOM_SOURCES = loom_files(
+    exclude = _SEPARATE_CORPUS_PACKAGES,
+    group = "vesper_sources",
+)
+
+_STD_FLAT_SOURCES = loom_files(
+    "packages/vesper-std",
+    "flat_sources",
+    immediate = True,
+)
+
 # The root package also owns docs/, examples/, lean/, scripts/ and tools/
 # (directories without their own BUILD.bazel), which the CLI and its tests read.
 vesper_crate(
@@ -130,8 +152,6 @@ vesper_crate(
     compile_data = [
         "assets/fonts/**",
         "examples/*.ves",
-        # The checker's preludes (src/strings.rs and the rest embed them).
-        "packages/vesper-preludes/preludes/*.ves",
         "src/**/*.ves",
         "tests/fixtures/source_macros/keep.ves",
         "lean/StylusAndLintSafety.lean",
@@ -153,6 +173,8 @@ vesper_crate(
         "test/lean4lean_normalized_completion42",
         "test/lean4lean_map_tree42",
     ],
+    extra_compile_data = ["//packages/vesper-preludes:assets"],
+    extra_files = _LOOM_PACKAGE_FILES,
     extra_integration_compile_data = [
         "//crates/vesper-doc:files",
         # tests/native_export_v2.rs embeds the port pilot's Vesper sources.
@@ -174,6 +196,12 @@ vesper_crate(
         "//crates/vesper-nexus:files",
         "//crates/vesper-sim-session:files",
     ],
+    # `vesper <tool>` runs `vesper-<tool>` (crates/vesper-tools, self-hosting
+    # SH0 lane 2, #1124); the tests find them on PATH. They are not run-time
+    # data of //:bin/vesper: every `vesper_port_object` runs //:bin/vesper,
+    # so a tool linking a port-backed crate would be a cycle (#2925).
+    # //:vesper_shipped, the compiler scripts and tasks run, carries them.
+    extra_test_path_binaries = _TOOLS,
     integration_compile_data = [
         "src/**/*.rs",
         "tests/fixtures/**",
@@ -183,12 +211,6 @@ vesper_crate(
         "tools/proof-audit/**",
         "lean/**",
     ],
-    # `vesper <tool>` runs `vesper-<tool>` (crates/vesper-tools, self-hosting
-    # SH0 lane 2, #1124); the tests find them on PATH. They are not run-time
-    # data of //:bin/vesper: every `vesper_port_object` runs //:bin/vesper,
-    # so a tool linking a port-backed crate would be a cycle (#2925).
-    # //:vesper_shipped, the compiler scripts and tasks run, carries them.
-    extra_test_path_binaries = _TOOLS,
     remote_tests = ["test/self_host_front_end"],
     test_data_by_target = {
         "test/lean4lean_foundations42": [":proof_packet_data"],
@@ -218,10 +240,8 @@ vesper_crate(
         # leaves behind (~245k output files; analysis never finished).
         "test/self_host_front_v2": glob([
             "examples/**/*.ves",
-            "packages/**/*.ves",
             "src/**/*.ves",
             "tests/**/*.ves",
-            "packages/vesper-front/**",
             "tests/self_host_parse.rs",
             "tests/self_host_front_end.rs",
             # The surface profile's sugar corpus (#1157).
@@ -230,24 +250,19 @@ vesper_crate(
             "tests/forge_cli.rs",
             "tests/fmt_cli.rs",
             "tests/package_paths.rs",
-        ]) + [
+        ]) + _LOOM_SOURCES + loom_files("packages/vesper-front") + [
             "//crates/vesper-cli-tests:files",
             "//crates/vesper-syntax:files",
         ],
         # SH1 lane 14 (#1157) part 4: @vesper/sugar against sugar_expand on
         # the rules of the sugar test suites.
         "test/self_host_sugar": glob([
-            "packages/vesper-ast/**",
-            "packages/vesper-check-data/**",
-            "packages/vesper-front/**",
-            "packages/vesper-std/**",
-            "packages/vesper-sugar/**",
             "src/forge_frontend/sugar.rs",
             "src/packages/sugar.rs",
             "tests/forge_cli.rs",
             "tests/package_paths.rs",
             "tests/self_host_front_v2.rs",
-        ]) + [
+        ]) + loom_files("packages/vesper-ast") + loom_files("packages/vesper-check-data") + loom_files("packages/vesper-front") + loom_files("packages/vesper-std") + loom_files("packages/vesper-sugar") + [
             "//crates/vesper-cli-tests:files",
             "//crates/vesper-syntax:files",
         ],
@@ -255,111 +270,91 @@ vesper_crate(
         # on the same corpus as the front end v2 differential. Anchored globs.
         "test/self_host_ast": glob([
             "examples/**/*.ves",
-            "packages/**/*.ves",
             "src/**/*.ves",
             "tests/**/*.ves",
-            "packages/vesper-ast/**",
-            "packages/vesper-check-data/**",
-            "packages/vesper-front/**",
-            "packages/vesper-std/**",
             "tests/self_host_parse.rs",
             "tests/self_host_front_end.rs",
             "tests/self_host_front_v2.rs",
-        ]) + ["//crates/vesper-syntax:files"],
+        ]) + _LOOM_SOURCES + loom_files("packages/vesper-ast") + loom_files("packages/vesper-check-data") + loom_files("packages/vesper-front") + loom_files("packages/vesper-std") + ["//crates/vesper-syntax:files"],
         # Self-hosting SH2 lane 4 (#1176): @vesper/check-data and the shared
         # differential harness over the corpus the root package can declare
         # (crates/* are their own Bazel packages; Cargo runs the full corpus).
         # Anchored globs.
         "test/self_host_check_data": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH2 lane 14 (#1186): the tensor types checker port,
         # differential over fixtures, checker sources, mutants and corpus.
         "test/self_host_check_tensor_types": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         "test/self_host_check_harness": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH2 lane 13 (#1185): the trait frontend's declaration
         # pass in Vesper over the same corpus. Anchored globs.
         "test/self_host_check_pact": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + ["//crates/vesper-pact:files"],
+        ]) + _LOOM_FILES + ["//crates/vesper-pact:files"],
         # Loops, atomics and the stack bound (SH2 lane 10, #1182).
         "test/self_host_check_loops_atomics": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH2 lane 5 (#1177): @vesper/check-layout and @vesper/ir-check over
         # the same corpus.
         "test/hybrid_layout": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         "test/hybrid_ir_check": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH4 lane 2 (#1276): the encode-once checker inputs over the same
         # corpus.
         "test/self_host_swap_inputs": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH4 lane 12 (#1286): the export ABI's binding generator
         # and directives in Vesper, over every library a port crate links
         # (built with the vesper binary from each crate's own files).
         "test/self_host_codegen_export": glob([
             "examples/**/*.ves",
-            "packages/**",
             "tests/**/*.ves",
-        ]) + _PORT_FILES,
+        ]) + _LOOM_FILES + _PORT_FILES,
         # Bootstrap slice 3d (#2659): Stage 2's calls inputs against Rust's
         # over the same port libraries.
         "test/self_host_stage2_calls_input": glob([
             "examples/**/*.ves",
-            "packages/**",
             "tests/**/*.ves",
-        ]) + _PORT_FILES,
+        ]) + _LOOM_FILES + _PORT_FILES,
         # SH4 lane 14 (#1288): @vesper/codegen-freestanding against the
         # freestanding image builder.
-        "test/self_host_freestanding": glob([
-            "packages/vesper-codegen-freestanding/**",
-        ]),
+        "test/self_host_freestanding": loom_files("packages/vesper-codegen-freestanding"),
         # SH3 lane 11 (#1250): the inliner differential on the same corpus.
         "test/self_host_ir_inline": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH3 lane 1 (#1240): @vesper/place-ir round trips over the same
         # corpus at every native IR pass boundary.
         "test/self_host_place_ir": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH4 lane 7 (#1281): @vesper/codegen-calls against the
         # native backend's declarations over the corpus and the source strings
         # of the feature test files it reads. Anchored globs.
         "test/self_host_codegen_calls": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "tests/arrays.rs",
             "tests/capability_effects.rs",
             "tests/capability_verifiers.rs",
@@ -388,9 +383,8 @@ vesper_crate(
         # the calls test's source strings. Anchored globs.
         "test/self_host_native_walk_frame": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "tests/arrays.rs",
             "tests/capability_effects.rs",
             "tests/capability_verifiers.rs",
@@ -418,9 +412,8 @@ vesper_crate(
         # over the tests/wasm_backend.rs programs and the corpus.
         "test/self_host_wasm_backend": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + ["tests/wasm_backend.rs"],
+        ]) + _LOOM_FILES + ["tests/wasm_backend.rs"],
         # #1508: @vesper/front built by the Rust front end and the Vesper
         # wasm backend against the native JIT, and the backend compiled to
         # wasm against the native port; the C seed runner (//bootstrap)
@@ -428,58 +421,50 @@ vesper_crate(
         # tests/wasm_seed_*.rs runs in crates/vesper-stage2-gate (#2904).
         "test/wasm_seed_rust_differential": glob([
             "examples/**",
-            "packages/**",
-        ]) + ["//bootstrap:files"],
+        ]) + _LOOM_FILES + ["//bootstrap:files"],
         # #2210: @vesper/wit-component against wit-component over the
         # Cranelift imports.
-        "test/wasm_cranelift_wit_component": glob(["packages/**"]),
+        "test/wasm_cranelift_wit_component": _LOOM_FILES,
         # SH5 lane 11 (#1334): @vesper/wit-component against wit-component
         # over the same programs.
         "test/self_host_wit_component": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + ["tests/wasm_backend.rs"],
+        ]) + _LOOM_FILES + ["tests/wasm_backend.rs"],
         # SH4 lane 8 (#1282): the aggregate decisions of native lowering in
         # Vesper against src/native_aggregates.rs over the same corpus.
         "test/self_host_codegen_aggregates": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH4 lane 6 (#1280): @vesper/codegen-scalar's decisions against the
         # native Codegen core over the same corpus.
         "test/self_host_codegen_scalar": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Rust-exit gap wave 1 lane 11 (#1509): @vesper/native-walk's
         # function plans against the native walk over the same corpus.
         "test/self_host_native_walk": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Part 6a (#2094): @vesper/native-walk's block plans against
         # `native::block_plan` over the corpus compiles.
         "test/self_host_native_walk_blocks": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         "test/self_host_place_ir_jit": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Stage 2 retirement (#2053): @vesper/run against `Runtime::run`
         # over the same corpus.
         "test/self_host_run": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "//crates/vesper-alloc:files",
             "//crates/vesper-serde:files",
         ],
@@ -487,22 +472,19 @@ vesper_crate(
         # `ir::lower_world` over the same corpus.
         "test/self_host_ir_lower": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH4 lane 9 (#1283): @vesper/codegen-seq's lowering decisions
         # against Rust's over the same corpus programs.
         "test/self_host_codegen_seq": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH4 lane 13 (#1287): the .vsys type mapping and call
         # plans in Vesper against src/ffi_lowering over every .vsys source the
         # root package can declare (crates/* are their own Bazel packages;
         # Cargo also reads theirs). Anchored globs.
         "test/self_host_ffi_lowering": glob([
-            "packages/**",
             "tests/fixtures/**",
             "tests/borrowed_box_match.rs",
             "tests/dyn_effects.rs",
@@ -513,7 +495,7 @@ vesper_crate(
             "tests/tree_abi.rs",
             "tests/vsys_packages.rs",
             "src/native_export/directives.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # tests/test_runner_cli.rs moved there (#2743).
             "//crates/vesper-cli-tests:files",
         ],
@@ -521,7 +503,6 @@ vesper_crate(
         # src/ffi_lowering's over the FFI suites' sources and fixtures, and
         # the repository's .ves files. Anchored globs.
         "test/self_host_ffi_lowering_rewrite": glob([
-            "packages/**",
             "tests/fixtures/**",
             "tests/borrowed_box_match.rs",
             "tests/dyn_effects.rs",
@@ -532,106 +513,92 @@ vesper_crate(
             "tests/package_submodule_exports.rs",
             "tests/tree_abi.rs",
             "tests/vsys_packages.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # tests/test_runner_cli.rs moved there (#2743).
             "//crates/vesper-cli-tests:files",
         ],
         # SH4 lane 13 part 2 (#1287 / #1714): FFI handle drops in Vesper.
-        "test/self_host_ffi_drops": glob([
-            "packages/**",
-        ]),
+        "test/self_host_ffi_drops": _LOOM_FILES,
         # Self-hosting SH2 lane 9 (#1181): the region, sequence, tiled and
         # vector rules over the same corpus. Anchored globs.
         # The Isa walk differential (#1830) also reads the vector tests'
         # sources.
         "test/self_host_check_regions_seqs": glob([
-            "packages/**",
             "tests/fixtures/**",
             "tests/tiled.rs",
             "tests/vector*.rs",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH3 lane 12 (#1251): bounds hoisting on the same corpus.
         "test/self_host_bounds_hoist": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         "test/self_host_bounds_hoist_pass": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         "test/self_host_bounds_hoist_jit": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # #2362: @vesper/native-clif-opt against the steps of
         # src/native_clif_opt.rs on the optimized CLIF of the corpus mains.
         "test/self_host_native_clif_opt": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # #1829: @vesper/native-vectorize against src/native_vectorize.rs on
         # the optimized CLIF of the corpus mains.
         "test/self_host_native_vectorize": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # #1886: @vesper/verified-codegen against src/verified_codegen on the
         # selection table and the slot IR of the corpus mains.
         "test/self_host_verified_codegen": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # #1829: @vesper/native-cold-outline against src/native_cold_outline.rs;
         # its kernels are the programs of tests/native_cold_outline.rs.
         "test/self_host_native_cold_outline": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + ["tests/native_cold_outline.rs"],
+        ]) + _LOOM_FILES + ["tests/native_cold_outline.rs"],
         # SH4 lane 16 (#1290): @vesper/ebpf-backend against src/ebpf_backend
         # over the eBPF fixtures and the corpus; the package depends on the
         # @vesper/ebpf port in crates/vesper-ebpf/vesper.
         "test/self_host_ebpf_backend": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + ["//crates/vesper-ebpf:files"],
+        ]) + _LOOM_FILES + ["//crates/vesper-ebpf:files"],
         # #2024 slice 2: the checker's declaration collector in Vesper against
         # World::collect over the repository's .ves sources (the crates' are
         # their own Bazel packages, so only `cargo test` sees them).
         "test/self_host_check_collect": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH2 lane 11 (#1183): the dyn passes in Vesper against
         # src/dyn_fn.rs and src/dyn_trait.rs over the dyn suites, mutants and
         # the repository's .ves sources. Anchored globs.
         "test/self_host_check_dyn": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "tests/dyn_trait.rs",
             "tests/dyn_box.rs",
             "tests/dyn_effects.rs",
             "tests/dyn_fn.rs",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH2 lane 6 (#1178): the package assembler over every
         # Loom package of the repository (anchored globs), the crate ports'
         # included: they are most of the value enum users (#1310).
         "test/self_host_check_names_packages": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "//crates/vesper-aegis:files",
             "//crates/vesper-alloc:files",
             "//crates/vesper-aura:files",
@@ -673,56 +640,53 @@ vesper_crate(
         # Self-hosting SH2 lane 7 (#1179): core typing on the same corpus.
         "test/self_host_check_core_typing": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         "test/self_host_check_core_typing_exprs": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # #2024 slice 3: the core typing input built in Vesper, on the same
         # corpus.
         "test/self_host_check_world": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # #1179 slice 4f: the Place IR lowering input built in Vesper, on
         # the same corpus.
         "test/self_host_check_lower_input": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
+        # The fip checker's input built in Vesper, on the same corpus.
+        "test/self_host_check_fip_input": glob([
+            "examples/**",
+            "tests/fixtures/**",
+        ]) + _LOOM_FILES,
         # #1179 slice 4f: check diagnostics from source alone, on the same
         # corpus.
         "test/self_host_checked_diagnostics": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH2 lane 8 (#1180): @vesper/check-effects against capability_effects.
         "test/self_host_check_effects": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH2 lane 12 (#1184): @vesper/check-fip against
         # fip::check_world on the same corpus, its checker cases and mutants.
         "test/self_host_check_fip": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH5 lane 18 (#1341): `vesper proof-audit` built from
         # @vesper/proof-audit and its @vesper-std dependencies, beside Rust's.
-        "test/self_host_proof_audit": glob(["packages/**"]) + ["//crates/vesper-serde:files"],
+        "test/self_host_proof_audit": _LOOM_FILES + ["//crates/vesper-serde:files"],
         # #1341: @vesper/verify (theorem discovery, contract bindings, the
         # formatter model and its Lean witness) against src/verify_commands.rs
         # and vesper_fmt over every Lean and .ves file it is given.
         "test/self_host_verify": glob([
-            "packages/**",
             "lean/**",
             "tools/**/*.lean",
             "tests/fixtures/**/*.lean",
@@ -731,7 +695,7 @@ vesper_crate(
             # come from the small examples and fixtures.
             "examples/**/*.ves",
             "tests/fixtures/**/*.ves",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "//crates/vesper-fmt:files",
             "//crates/vesper-lean-syntax:files",
             "//crates/vesper-serde:files",
@@ -739,9 +703,8 @@ vesper_crate(
         # #1341: `vesper verify SOURCE --format` built from @vesper/verify,
         # beside Rust's; lean/** holds the pinned model it checks.
         "test/self_host_verify_format": glob([
-            "packages/**",
             "lean/**",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "//crates/vesper-fmt:files",
             "//crates/vesper-lean-syntax:files",
             "//crates/vesper-serde:files",
@@ -750,66 +713,58 @@ vesper_crate(
         # lean::extract on the same corpus; it imports @vesper/lean-syntax.
         "test/self_host_lean_extract": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
             # The Vesper programs of the Lean and tiled tests (part 2).
             "tests/lean*.rs",
             "tests/tiled.rs",
-        ]) + ["//crates/vesper-lean-syntax:files"],
+        ]) + _LOOM_FILES + ["//crates/vesper-lean-syntax:files"],
         # Self-hosting SH3 lane 8 (#1247): @vesper/egraph against egg and
         # egglog on the same corpus. Anchored globs.
         "test/self_host_egraph": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH4 lane 10 (#1284): @vesper/codegen-control's session
         # plans and handler keys against the Rust compiler on the same corpus.
         "test/self_host_codegen_control": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH3 lane 9 (#1248): @vesper/ir-opt against ir_opt on
         # the same corpus. Anchored globs.
         "test/self_host_ir_opt": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Rust-exit gap wave 1 lane 12 (#1510): @vesper/ir-opt-policy
         # against ir_opt_policy on the same corpus. Anchored globs.
         "test/self_host_ir_opt_policy": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH3 lane 10 (#1249): the optimizer's certificate
         # checker over every proposal of the same corpus. Anchored globs.
         "test/self_host_optimize": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH5 lane 12 (#1335): @vesper/driver against the CLI.
-        "test/self_host_driver": glob(["packages/**"]),
+        "test/self_host_driver": _LOOM_FILES,
         # Part 2: the search that produces those proposals, ported to
         # @vesper/egraph, over the same corpus.
         "test/self_host_optimize_search": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH5 lane 14 (#1337): @vesper/test-runner against
         # test_discovery on the repository's .ves files, the runner's test
         # suites and mutants. Anchored globs.
         "test/self_host_test_runner": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "src/test_runner.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # The runner's CLI suites moved there (#2743).
             "//crates/vesper-cli-tests:files",
             "//crates/vesper-syntax:files",
@@ -818,19 +773,17 @@ vesper_crate(
         # doctest_extract on the same .ves files and their mutants.
         "test/self_host_doctest_extract": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
-        ]),
+        ]) + _LOOM_FILES,
         # Part 3: the mutation sites of `vesper test --mutate` against
         # test_mutants on the same .ves files and the runner's suites.
         "test/self_host_test_mutants": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "src/test_mutants.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # The runner's CLI suites moved there (#2743).
             "//crates/vesper-cli-tests:files",
         ],
@@ -838,11 +791,10 @@ vesper_crate(
         # anvil_hash::FunctionGraph on the same .ves files and suites.
         "test/self_host_anvil_graph": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "src/anvil_hash.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # The runner's CLI suites moved there (#2743).
             "//crates/vesper-cli-tests:files",
         ],
@@ -850,12 +802,11 @@ vesper_crate(
         # on the same .ves files, their functions and the doctest suites.
         "test/self_host_doctest_guard": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "src/doctest.rs",
             "tests/doctest_cli.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # The CLI half of doctest_cli moved there (#2743).
             "//crates/vesper-cli-tests:files",
         ],
@@ -863,13 +814,12 @@ vesper_crate(
         # doctest_generate::rust_generate on snippets of the same files.
         "test/self_host_doctest_generate": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "src/doctest.rs",
             "src/doctest_extract.rs",
             "tests/doctest_cli.rs",
-        ]) + [
+        ]) + _LOOM_FILES + [
             # The CLI half of doctest_cli moved there (#2743).
             "//crates/vesper-cli-tests:files",
         ],
@@ -878,57 +828,50 @@ vesper_crate(
         # same files.
         "test/self_host_doctest_verdict": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
             "src/doctest.rs",
             "src/doctest_extract.rs",
             "tests/doctest_cli.rs",
-        ]),
+        ]) + _LOOM_FILES,
         # Part 8: the text reports of `vesper test` and `vesper test --doc`
         # against test_report's Rust renderers, over texts of the .ves files.
         "test/self_host_test_report": glob([
             "examples/**/*.ves",
-            "packages/**",
             "src/**/*.ves",
             "tests/**/*.ves",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH4 lane 17 (#1291): @vesper/backend-checks against
         # native_verifiers on the verifier fixtures and the corpus. Anchored
         # globs; @vesper/resonance comes from its crate's package.
         "test/self_host_backend_checks": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + ["//crates/vesper-resonance:files"],
+        ]) + _LOOM_FILES + ["//crates/vesper-resonance:files"],
         # SH4 lane 5 (#1279): the native optimizer policy against
         # ir_opt::optimize on the same corpus. Anchored globs.
         "test/optimizer_budget": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH5 lane 9 (#1332): the policy on the wasm/emit input
         # (ir::lower_world) against ir_opt::optimize. Anchored globs.
         "test/optimizer_build_time": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # SH5 lane 8 (#1331): memoized World::mode against the original on
         # every corpus world. Anchored globs.
         "test/world_mode_speed": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]),
+        ]) + _LOOM_FILES,
         # Self-hosting SH5 lane 15 (#1338): @vesper/doc against the Rust doc
         # renderers; the package reads JSON through @vesper/serde.
         "test/self_host_doc": glob([
             "examples/**",
-            "packages/**",
             "tests/fixtures/**",
-        ]) + [
+        ]) + _LOOM_FILES + [
             "//bootstrap:files",
             "//crates/vesper-serde:port_package",
         ],
@@ -937,12 +880,7 @@ vesper_crate(
         # `vesper lsp` sessions of the examples. Anchored globs.
         "test/self_host_lsp_core": glob([
             "examples/**",
-            "packages/vesper-lsp/**",
-            "packages/vesper-driver-engines/**",
-            "packages/vesper-lsp-server/**",
-            "packages/vesper-memo/**",
-            "packages/vesper-std/**",
-        ]) + [
+        ]) + loom_files("packages/vesper-lsp") + loom_files("packages/vesper-driver-engines") + loom_files("packages/vesper-lsp-server") + loom_files("packages/vesper-memo") + loom_files("packages/vesper-std") + [
             "//crates/vesper-serde:files",
             "//crates/vesper-span:files",
         ],
@@ -953,17 +891,10 @@ vesper_crate(
             "examples/**",
             "tests/fixtures/**",
             "src/lsp/fixtures/**",
-            "packages/vesper-lsp-features/**",
-            "packages/vesper-lsp-format/**",
-            "packages/vesper-lsp-publish/**",
             # The macro preview's Forge programs (part 11c); the CLI ones are
             # in crates/vesper-cli-tests (below).
             "tests/forge_*.rs",
-            "packages/vesper-ast/**",
-            "packages/vesper-check-data/**",
-            "packages/vesper-front/**",
-            "packages/vesper-std/**",
-        ]) + [
+        ]) + loom_files("packages/vesper-lsp-features") + loom_files("packages/vesper-lsp-format") + loom_files("packages/vesper-lsp-publish") + loom_files("packages/vesper-ast") + loom_files("packages/vesper-check-data") + loom_files("packages/vesper-front") + loom_files("packages/vesper-std") + [
             "//crates/vesper-cli-tests:files",
             "//crates/vesper-diagnostics:files",
             "//crates/vesper-fmt:files",
@@ -985,11 +916,8 @@ vesper_crate(
             ":files",
             "//crates/vesper-serde:files",
         ] + glob([
-            "packages/vesper-lsp/**",
-            "packages/vesper-lsp-proof-run/**",
-            "packages/vesper-std/**",
             "tests/fixtures/proof-lens-toolchain/**",
-        ]),
+        ]) + loom_files("packages/vesper-lsp") + loom_files("packages/vesper-lsp-proof-run") + loom_files("packages/vesper-std"),
         "test/bench_pmu_port": [
             ":files",
             "//crates/vesper-bench-pmu:vesper_pkg",
@@ -1018,16 +946,15 @@ vesper_crate(
         # SH3 lane 3 (#1242): collection view callbacks (lent closures).
         "test/closure_modes_collections": [":files"],
         # Milestone 7: the verified backend over the self-hosted front end.
-        "test/verified_codegen_fail_front_end": glob(["packages/**/*.ves"]),
-        "test/verified_codegen_front_end": glob(["packages/**"]) + [
+        "test/verified_codegen_fail_front_end": _LOOM_SOURCES,
+        "test/verified_codegen_front_end": _LOOM_FILES + [
             "docs/parallel-results/verified-codegen-front-end-inventory.txt",
         ],
         "test/self_host_front_end": glob([
-            "packages/**/*.ves",
             "examples/**/*.ves",
             "src/**/*.ves",
             "tests/fixtures/**/*.ves",
-        ]) + [
+        ]) + _LOOM_SOURCES + [
             "//bootstrap:files",
             "//crates/vesper-doc:files",
             "//crates/vesper-grammar:files",
@@ -1037,6 +964,10 @@ vesper_crate(
             "//crates/vesper-sim-session:files",
         ],
     },
+    # The doc differential (#1338) documents every 4th corpus file here;
+    # Cargo (Platforms, Test all targets' Cargo legs) runs them all. Only
+    # tests/self_host_doc.rs reads it.
+    test_env = {"VESPER_DOC_STRIDE": "4"},
     # Sampled self-host differentials (#1376): Test all targets must finish
     # inside BuildBuddy's one-hour limit, and these took 6-14 min each on
     # the full corpus. Bazel checks every n-th corpus world (and fewer fuzz
@@ -1047,6 +978,7 @@ vesper_crate(
         "test/self_host_check_core_typing_exprs": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_world": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_lower_input": {"CHECK_HARNESS_STRIDE": "4"},
+        "test/self_host_check_fip_input": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_checked_diagnostics": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_loops_atomics": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_pact": {"RUST_TEST_THREADS": "1"},
@@ -1057,10 +989,6 @@ vesper_crate(
         # With its own PLACE_IR_STEP of 4: every 16th world.
         "test/self_host_place_ir": {"CHECK_HARNESS_STRIDE": "4"},
     },
-    # The doc differential (#1338) documents every 4th corpus file here;
-    # Cargo (Platforms, Test all targets' Cargo legs) runs them all. Only
-    # tests/self_host_doc.rs reads it.
-    test_env = {"VESPER_DOC_STRIDE": "4"},
     test_env_inherit = {
         "test/self_host_front_end": ["SELF_HOST_TRACE"],
     },
@@ -1435,6 +1363,9 @@ vesper_crate(
         # The lowering input differential (#1179 slice 4f) types and lowers
         # every corpus file.
         "test/self_host_check_lower_input": "long",
+        # The fip input differential types every corpus file and runs the
+        # fip checks on it and three mutants.
+        "test/self_host_check_fip_input": "long",
         # The checked diagnostics differential (#1179 slice 4f) checks every
         # single corpus file and a mutant of each clean one.
         "test/self_host_checked_diagnostics": "long",
@@ -1514,1113 +1445,13 @@ filegroup(
     ]),
 )
 
-# Narrow slices of the root package for members that read them.
-# @vesper-std/sort (#1096) as a path dependency of port packages
-# (packages/ has no BUILD.bazel of its own).
-vesper_package(
-    name = "std_sort_package",
-    srcs = glob(["packages/vesper-std/sort/src/**/*.ves"]),
-    manifest = "packages/vesper-std/sort/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":std_core_package",
-        ":std_sugar_package",
-    ],
-)
+loom_legacy_aliases()
 
-# @vesper-std/core, for the `Option` methods @vesper-std/sort reads with.
-vesper_package(
-    name = "std_core_package",
-    srcs = glob(["packages/vesper-std/core/src/**/*.ves"]),
-    manifest = "packages/vesper-std/core/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# @vesper-std/sugar, the `guard` and `when` sugars, as a path dependency of
-# @vesper-std/sort and any port package that imports them.
-vesper_package(
-    name = "std_sugar_package",
-    srcs = glob(["packages/vesper-std/sugar/src/**/*.ves"]),
-    manifest = "packages/vesper-std/sugar/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# The front end v2 and @vesper-std/hash(-sys) as dependencies of the fmt and
-# highlight ports (self-hosting SH1 lane 11, #1154).
-vesper_package(
-    name = "front_package",
-    srcs = glob(["packages/vesper-front/src/**/*.ves"]),
-    manifest = "packages/vesper-front/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# @vesper/vsys, the `.vsys` parser the driver's package load reads
-# library names with (#2760).
-vesper_package(
-    name = "vsys_package",
-    srcs = glob(["packages/vesper-vsys/src/**/*.ves"]),
-    manifest = "packages/vesper-vsys/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# @vesper-std/cpu (audit gap G4), for vesper-aether's hardware RNG
-# (SH6 lane 14, #1409).
-vesper_package(
-    name = "std_cpu_package",
-    srcs = glob(["packages/vesper-std/cpu/src/**/*.ves"]),
-    manifest = "packages/vesper-std/cpu/Loom.toml",
-    visibility = ["//visibility:public"],
-    vsys = ["packages/vesper-std/cpu/cpu.vsys"],
-)
-
-vesper_package(
-    name = "std_hash_package",
-    srcs = glob(["packages/vesper-std/hash/src/**/*.ves"]),
-    manifest = "packages/vesper-std/hash/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# @vesper-std/bytes, for its `ascii` byte names in the test-runner and
-# proof-audit ports.
-vesper_package(
-    name = "std_bytes_package",
-    srcs = glob(["packages/vesper-std/bytes/src/**/*.ves"]),
-    manifest = "packages/vesper-std/bytes/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# @vesper-std/toml, the TOML reader of @vesper/loom-calculus (Rust exit SH6
-# lane 12, #1407; #965).
-vesper_package(
-    name = "std_toml_package",
-    srcs = glob(["packages/vesper-std/toml/src/**/*.ves"]),
-    manifest = "packages/vesper-std/toml/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# The AST and @vesper-std/arena and intern as dependencies of the lint port
-# (self-hosting SH1 lane 13, #1156) and of the hybrid compiler's parse module
-# (lane 12, #1155).
-vesper_package(
-    name = "std_arena_package",
-    srcs = glob(["packages/vesper-std/arena/src/**/*.ves"]),
-    manifest = "packages/vesper-std/arena/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "std_intern_package",
-    srcs = glob(["packages/vesper-std/intern/src/**/*.ves"]),
-    manifest = "packages/vesper-std/intern/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# Test discovery of `vesper test` as the hybrid compiler's test_runner
-# module (self-hosting SH5 lane 14, #1337).
-vesper_package(
-    name = "test_runner_package",
-    srcs = glob(["packages/vesper-test-runner/src/**/*.ves"]),
-    manifest = "packages/vesper-test-runner/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":front_package",
-        ":std_arena_package",
-        ":std_bytes_package",
-        ":std_hash_package",
-        ":std_intern_package",
-    ],
-)
-
-# @vesper/sugar for the hybrid compiler's sugar expansion swap (SH1 lane
-# 14, #1157).
-vesper_package(
-    name = "sugar_package",
-    srcs = glob(["packages/vesper-sugar/src/**/*.ves"]),
-    manifest = "packages/vesper-sugar/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":front_package",
-        ":std_arena_package",
-        ":std_intern_package",
-    ],
-)
-
-vesper_package(
-    name = "ast_package",
-    srcs = glob(["packages/vesper-ast/src/**/*.ves"]),
-    manifest = "packages/vesper-ast/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":front_package",
-        ":std_arena_package",
-        ":std_intern_package",
-    ],
-)
-
-# The checker data, layout and IR check as dependencies of the hybrid
-# compiler's check_layout and ir_check modules (self-hosting SH2 lane 5,
-# #1177).
-vesper_package(
-    name = "check_data_package",
-    srcs = glob(["packages/vesper-check-data/src/**/*.ves"]),
-    manifest = "packages/vesper-check-data/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-# The checker's declaration collector, which the hybrid driver runs for
-# its checked-world declarations (#2024 slice 2c-2).
-vesper_package(
-    name = "check_collect_package",
-    srcs = glob(["packages/vesper-check-collect/src/**/*.ves"]),
-    manifest = "packages/vesper-check-collect/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":check_data_package",
-        ":preludes_package",
-        ":std_arena_package",
-        ":std_intern_package",
-    ],
-)
-
-# The checker's preludes as text. Its sources `include_str` the files
-# under preludes/, which ride along as `objects` (files under the package).
-vesper_package(
-    name = "preludes_package",
-    srcs = glob(["packages/vesper-preludes/src/**/*.ves"]),
-    manifest = "packages/vesper-preludes/Loom.toml",
-    objects = glob(["packages/vesper-preludes/preludes/*.ves"]),
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "check_layout_package",
-    srcs = glob(["packages/vesper-check-layout/src/**/*.ves"]),
-    manifest = "packages/vesper-check-layout/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-# The trait declaration pass as a dependency of the hybrid compiler's pact
-# module (self-hosting SH2 lane 13, #1185).
-vesper_package(
-    name = "check_pact_package",
-    srcs = glob(["packages/vesper-check-pact/src/**/*.ves"]),
-    manifest = "packages/vesper-check-pact/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        "//crates/vesper-pact:port_package",
-    ],
-)
-
-# The package assembler as a dependency of the hybrid driver's package load
-# (#1986), with @vesper-std/collections.
-vesper_package(
-    name = "std_collections_package",
-    srcs = glob(["packages/vesper-std/collections/src/**/*.ves"]),
-    manifest = "packages/vesper-std/collections/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "check_names_packages_package",
-    srcs = glob(["packages/vesper-check-names-packages/src/**/*.ves"]),
-    manifest = "packages/vesper-check-names-packages/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":check_data_package",
-        ":std_arena_package",
-        ":std_collections_package",
-        ":std_intern_package",
-    ],
-)
-
-# Fip checker as a dependency of the hybrid compiler's fip module
-# (self-hosting SH2 lane 12, #1184).
-vesper_package(
-    name = "check_fip_package",
-    srcs = glob(["packages/vesper-check-fip/src/**/*.ves"]),
-    manifest = "packages/vesper-check-fip/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-    ],
-)
-
-# Capability effect checker as a dependency of the hybrid compiler's effects
-# module (self-hosting SH2 lane 8, #1180).
-vesper_package(
-    name = "check_effects_package",
-    srcs = glob(["packages/vesper-check-effects/src/**/*.ves"]),
-    manifest = "packages/vesper-check-effects/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":std_bytes_package",
-    ],
-)
-
-# Tensor type checker as a dependency of the hybrid compiler's tensor_types
-# module (self-hosting SH2 lane 14, #1186).
-vesper_package(
-    name = "check_tensor_types_package",
-    srcs = glob(["packages/vesper-check-tensor-types/src/**/*.ves"]),
-    manifest = "packages/vesper-check-tensor-types/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":check_data_package",
-        ":std_intern_package",
-    ],
-)
-
-vesper_package(
-    name = "doc_package",
-    srcs = glob(["packages/vesper-doc/src/**/*.ves"]),
-    manifest = "packages/vesper-doc/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = ["//crates/vesper-serde:port_package"],
-)
-
-# The verified code generator (#1886, part 4d-2), for the hybrid's
-# `verified_codegen` swap.
-vesper_package(
-    name = "verified_codegen_package",
-    srcs = glob(["packages/vesper-verified-codegen/src/**/*.ves"]),
-    manifest = "packages/vesper-verified-codegen/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":place_ir_package",
-        ":std_collections_package",
-    ],
-)
-
-# Self-hosting SH5 lane 18 (#1341): Lean extraction, for the hybrid's
-# `lean_extract` swap.
-# @vesper/proof-audit, `vesper proof-audit` in Vesper (SH5 lane 18, #1341),
-# which @vesper/driver-commands runs (#1996).
-vesper_package(
-    name = "proof_audit_package",
-    srcs = glob(["packages/vesper-proof-audit/src/**/*.ves"]),
-    manifest = "packages/vesper-proof-audit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":std_bytes_package",
-        ":std_env_package",
-        ":std_fs_package",
-        ":std_hash_package",
-        ":std_hash_sys_package",
-        ":std_process_package",
-        "//crates/vesper-serde:port_package",
-    ],
-)
-
-# @vesper/verify, `vesper verify SOURCE --format` in Vesper (SH5 lane 18,
-# #1341), which @vesper/driver-commands runs (#1996).
-vesper_package(
-    name = "verify_package",
-    srcs = glob(["packages/vesper-verify/src/**/*.ves"]),
-    manifest = "packages/vesper-verify/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":proof_audit_package",
-        ":std_env_package",
-        ":std_fs_package",
-        ":std_hash_sys_package",
-        ":std_process_package",
-        "//crates/vesper-fmt:port_package",
-        "//crates/vesper-lean-syntax:port_package",
-    ],
-)
-
-vesper_package(
-    name = "lean_extract_package",
-    srcs = glob(["packages/vesper-lean-extract/src/**/*.ves"]),
-    manifest = "packages/vesper-lean-extract/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":place_ir_package",
-        "//crates/vesper-lean-syntax:port_package",
-    ],
-)
-
-vesper_package(
-    name = "check_loops_atomics_package",
-    srcs = glob(["packages/vesper-check-loops-atomics/src/**/*.ves"]),
-    manifest = "packages/vesper-check-loops-atomics/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-# The dyn lowering as a dependency of the hybrid compiler's check_dyn
-# module (front-end wiring slice 4, #1976).
-vesper_package(
-    name = "check_dyn_package",
-    srcs = glob(["packages/vesper-check-dyn/src/**/*.ves"]),
-    manifest = "packages/vesper-check-dyn/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":check_data_package",
-        ":std_arena_package",
-        ":std_intern_package",
-    ],
-)
-
-vesper_package(
-    name = "ir_check_package",
-    srcs = glob(["packages/vesper-ir-check/src/**/*.ves"]),
-    manifest = "packages/vesper-ir-check/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-# Place IR tables for the hybrid compiler's place_ir module (SH3 lane 1,
-# #1240).
-vesper_package(
-    name = "place_ir_package",
-    srcs = glob(["packages/vesper-place-ir/src/**/*.ves"]),
-    manifest = "packages/vesper-place-ir/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-# The `vesper run` evaluator for the hybrid compiler's run module (Stage 2
-# retirement, #2053).
-vesper_package(
-    name = "run_package",
-    srcs = glob(["packages/vesper-run/src/**/*.ves"]),
-    manifest = "packages/vesper-run/Loom.toml",
-    visibility = ["//visibility:public"],
-    # Float display takes @vesper/serde's shortest digits; region blocks
-    # keep @vesper/alloc books and size generic payloads with
-    # @vesper/check-layout.
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":place_ir_package",
-        "//crates/vesper-alloc:port_package",
-        "//crates/vesper-serde:port_package",
-    ],
-)
-
-# The scalar lowering's plan and emission for the hybrid compiler's
-# codegen_scalar module (SH4 lane 6, #1280).
-vesper_package(
-    name = "codegen_scalar_package",
-    srcs = glob(["packages/vesper-codegen-scalar/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-scalar/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":codegen_aggregates_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_scalar_emit_package",
-    srcs = glob(["packages/vesper-codegen-scalar/emit/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-scalar/emit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":codegen_seq_emit_package",
-        "//packages/vesper-cranelift:cranelift_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_seq_emit_package",
-    srcs = glob(["packages/vesper-codegen-seq/emit/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-seq/emit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = ["//packages/vesper-cranelift:cranelift_package"],
-)
-
-vesper_package(
-    name = "codegen_control_emit_package",
-    srcs = glob(["packages/vesper-codegen-control-emit/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-control-emit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = ["//packages/vesper-cranelift:cranelift_package"],
-)
-
-vesper_package(
-    name = "ffi_emit_package",
-    srcs = glob(["packages/vesper-ffi-lowering/emit/src/**/*.ves"]),
-    manifest = "packages/vesper-ffi-lowering/emit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":codegen_base_package",
-        "//packages/vesper-cranelift:cranelift_package",
-    ],
-)
-
-# Bounds hoisting for the hybrid compiler's bounds_hoist module (SH3 lane
-# 12, #1251).
-vesper_package(
-    name = "bounds_hoist_package",
-    srcs = glob(["packages/vesper-bounds-hoist/src/**/*.ves"]),
-    manifest = "packages/vesper-bounds-hoist/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "wasm_backend_package",
-    srcs = glob(["packages/vesper-wasm-backend/src/**/*.ves"]),
-    manifest = "packages/vesper-wasm-backend/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "ebpf_backend_package",
-    srcs = glob(["packages/vesper-ebpf-backend/src/**/*.ves"]),
-    manifest = "packages/vesper-ebpf-backend/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":place_ir_package",
-        "//crates/vesper-ebpf:port_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_freestanding_package",
-    srcs = glob(["packages/vesper-codegen-freestanding/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-freestanding/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "backend_checks_package",
-    srcs = glob(["packages/vesper-backend-checks/src/**/*.ves"]),
-    manifest = "packages/vesper-backend-checks/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        "//crates/vesper-resonance:port_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_calls_package",
-    srcs = glob(["packages/vesper-codegen-calls/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-calls/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_walk_package",
-    srcs = glob(["packages/vesper-codegen-walk/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-walk/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":codegen_calls_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_aggregates_package",
-    srcs = glob(["packages/vesper-codegen-aggregates/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-aggregates/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_aggregates_emit_package",
-    srcs = glob(["packages/vesper-codegen-aggregates/emit/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-aggregates/emit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":check_layout_package",
-        ":codegen_aggregates_package",
-        "//packages/vesper-cranelift:cranelift_package",
-    ],
-)
-
-vesper_package(
-    name = "wit_component_package",
-    srcs = glob(["packages/vesper-wit-component/src/**/*.ves"]),
-    manifest = "packages/vesper-wit-component/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-vesper_package(
-    name = "ir_inline_package",
-    srcs = glob(["packages/vesper-ir-inline/src/**/*.ves"]),
-    manifest = "packages/vesper-ir-inline/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-# The Place IR lowering and the library IR pipeline, for the hybrid
-# driver's `vesper emit --format ir` (#1894).
-vesper_package(
-    name = "place_ir_lower_package",
-    srcs = glob(["packages/vesper-place-ir-lower/src/**/*.ves"]),
-    manifest = "packages/vesper-place-ir-lower/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "library_ir_package",
-    srcs = glob(["packages/vesper-library-ir/src/**/*.ves"]),
-    manifest = "packages/vesper-library-ir/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":bounds_hoist_package",
-        ":check_data_package",
-        ":check_layout_package",
-        ":codegen_calls_package",
-        ":ir_inline_package",
-        ":ir_opt_package",
-        ":ir_opt_policy_package",
-        ":place_ir_package",
-    ],
-)
-
-# The Stage 2 compiler's front end and @vesper/export-build, which plans a
-# package's interface and binding over it, and @vesper/native-lib, which
-# builds the library object: the hybrid driver's `build --lib` (#1893).
-vesper_package(
-    name = "check_core_typing_package",
-    srcs = glob(["packages/vesper-check-core-typing/src/**/*.ves"]),
-    manifest = "packages/vesper-check-core-typing/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":check_data_package"],
-)
-
-vesper_package(
-    name = "ffi_lowering_package",
-    srcs = glob(["packages/vesper-ffi-lowering/src/**/*.ves"]),
-    manifest = "packages/vesper-ffi-lowering/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "stage2_package",
-    srcs = glob(["packages/vesper-stage2/src/**/*.ves"]),
-    manifest = "packages/vesper-stage2/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":check_collect_package",
-        ":check_core_typing_package",
-        ":check_data_package",
-        ":check_names_packages_package",
-        ":ffi_lowering_package",
-        ":place_ir_lower_package",
-        ":place_ir_package",
-        ":preludes_package",
-        ":std_arena_package",
-        ":std_env_package",
-        ":std_fs_package",
-        ":std_intern_package",
-        ":sugar_package",
-        ":vsys_package",
-        ":wasm_backend_package",
-        ":wit_component_package",
-    ],
-)
-
-vesper_package(
-    name = "export_build_package",
-    srcs = glob(["packages/vesper-export-build/src/**/*.ves"]),
-    manifest = "packages/vesper-export-build/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_collect_package",
-        ":check_data_package",
-        ":check_layout_package",
-        ":check_names_packages_package",
-        ":codegen_export_package",
-        ":place_ir_lower_package",
-        ":place_ir_package",
-        ":stage2_package",
-        ":std_fs_package",
-        ":std_intern_package",
-        ":vsys_package",
-    ],
-)
-
-vesper_package(
-    name = "native_clif_opt_package",
-    srcs = glob(["packages/vesper-native-clif-opt/src/**/*.ves"]),
-    manifest = "packages/vesper-native-clif-opt/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":clif_package"],
-)
-
-vesper_package(
-    name = "native_lib_package",
-    srcs = glob(["packages/vesper-native-lib/src/**/*.ves"]),
-    manifest = "packages/vesper-native-lib/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":bounds_hoist_package",
-        ":check_data_package",
-        ":check_layout_package",
-        ":codegen_calls_package",
-        ":codegen_export_glue_package",
-        ":codegen_scalar_emit_package",
-        ":codegen_scalar_package",
-        ":codegen_seq_emit_package",
-        ":codegen_walk_package",
-        ":library_ir_package",
-        ":native_clif_opt_package",
-        ":native_cold_outline_package",
-        ":native_vectorize_package",
-        ":place_ir_package",
-        "//packages/vesper-codegen-numeric:codegen_numeric_package",
-        "//packages/vesper-cranelift:cranelift_package",
-    ],
-)
-
-# The e-graph and the optimizers for the hybrid compiler's ir_opt (SH3
-# lane 9, #1248) and optimize (SH3 lane 10, #1249) modules.
-vesper_package(
-    name = "egraph_package",
-    srcs = glob(["packages/vesper-egraph/src/**/*.ves"]),
-    manifest = "packages/vesper-egraph/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "ir_opt_package",
-    srcs = glob(["packages/vesper-ir-opt/src/**/*.ves"]),
-    manifest = "packages/vesper-ir-opt/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":egraph_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "ir_opt_policy_package",
-    srcs = glob(["packages/vesper-ir-opt-policy/src/**/*.ves"]),
-    manifest = "packages/vesper-ir-opt-policy/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":egraph_package",
-        ":ir_opt_package",
-        ":place_ir_package",
-    ],
-)
-
-vesper_package(
-    name = "clif_package",
-    srcs = glob(["packages/vesper-clif/src/**/*.ves"]),
-    manifest = "packages/vesper-clif/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "native_vectorize_package",
-    srcs = glob(["packages/vesper-native-vectorize/src/**/*.ves"]),
-    manifest = "packages/vesper-native-vectorize/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":clif_package"],
-)
-
-vesper_package(
-    name = "native_cold_outline_package",
-    srcs = glob(["packages/vesper-native-cold-outline/src/**/*.ves"]),
-    manifest = "packages/vesper-native-cold-outline/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":clif_package"],
-)
-
-vesper_package(
-    name = "optimize_package",
-    srcs = glob(["packages/vesper-optimize/src/**/*.ves"]),
-    manifest = "packages/vesper-optimize/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":egraph_package",
-        ":std_arena_package",
-        ":std_intern_package",
-    ],
-)
-
-# The manifest alone, so a port build script can name the package's
-# `[package] objects` (VESPER_PORT_OBJECT_PACKAGES).
-filegroup(
+# The native port harness uses this label to find [package].objects.
+alias(
     name = "std_hash_sys_manifest",
-    srcs = ["packages/vesper-std/hash/sys/Loom.toml"],
+    actual = "//packages/vesper-std/hash/sys:manifest",
     visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "std_hash_sys_package",
-    srcs = glob([
-        "packages/vesper-std/hash/sys/src/**/*.ves",
-        "packages/vesper-std/hash/sys/src-wasip2/**/*.ves",
-    ]),
-    manifest = "packages/vesper-std/hash/sys/Loom.toml",
-    # The BLAKE3 C implementation and the wrappers its `[package] objects`
-    # name; the port harness compiles them into a port's archive.
-    objects = glob(["packages/vesper-std/hash/sys/c/**"]),
-    visibility = ["//visibility:public"],
-    vsys = glob(["packages/vesper-std/hash/sys/blake3-*.vsys"]),
-    deps = [":std_hash_package"],
-)
-
-# @vesper-std/fs, process, env and fmt and @vesper/driver as dependencies of
-# the hybrid compiler's driver module (self-hosting SH5 lane 12, #1335). The
-# I/O packages carry their `.vsys` imports (`[package] vsys`, #1150).
-vesper_package(
-    name = "std_fmt_package",
-    srcs = glob(["packages/vesper-std/fmt/src/**/*.ves"]),
-    manifest = "packages/vesper-std/fmt/Loom.toml",
-    visibility = ["//visibility:public"],
-)
-
-vesper_package(
-    name = "std_fs_package",
-    srcs = glob(["packages/vesper-std/fs/src/**/*.ves", "packages/vesper-std/fs/src-wasip2/**/*.ves"]),
-    manifest = "packages/vesper-std/fs/Loom.toml",
-    visibility = ["//visibility:public"],
-    vsys = glob(["packages/vesper-std/fs/fs-*.vsys"]),
-)
-
-vesper_package(
-    name = "std_process_package",
-    srcs = glob([
-        "packages/vesper-std/process/src/**/*.ves",
-        "packages/vesper-std/process/src-windows/**/*.ves",
-    ]),
-    manifest = "packages/vesper-std/process/Loom.toml",
-    visibility = ["//visibility:public"],
-    vsys = glob(["packages/vesper-std/process/process-*.vsys"]),
-    deps = [":std_fs_package"],
-)
-
-vesper_package(
-    name = "std_env_package",
-    srcs = glob([
-        "packages/vesper-std/env/src/**/*.ves",
-        "packages/vesper-std/env/src-wasip2/**/*.ves",
-        "packages/vesper-std/env/src-windows/**/*.ves",
-    ]),
-    manifest = "packages/vesper-std/env/Loom.toml",
-    visibility = ["//visibility:public"],
-    vsys = glob(["packages/vesper-std/env/env-*.vsys"]),
-    deps = [":std_fs_package"],
-)
-
-vesper_package(
-    name = "driver_package",
-    srcs = glob(["packages/vesper-driver/src/**/*.ves"]),
-    manifest = "packages/vesper-driver/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [":std_fmt_package"],
-)
-
-# @vesper/driver-engines, the command engines `vesper` still runs in Rust,
-# with the `HybridCommands` import (refused on wasm32-wasip2, #1996).
-vesper_package(
-    name = "driver_engines_package",
-    srcs = glob([
-        "packages/vesper-driver-engines/src/**/*.ves",
-        "packages/vesper-driver-engines/src-wasip2/**/*.ves",
-    ]),
-    manifest = "packages/vesper-driver-engines/Loom.toml",
-    visibility = ["//visibility:public"],
-    vsys = glob(["packages/vesper-driver-engines/commands-*.vsys"]),
-)
-
-# @vesper/lsp, the LSP transport, envelope and session gates (#1828), and
-# @vesper/lsp-server, the `vesper lsp` loop over the engine seam of
-# @vesper/driver-engines (#1828 part 15c).
-vesper_package(
-    name = "lsp_package",
-    srcs = glob(["packages/vesper-lsp/src/**/*.ves"]),
-    manifest = "packages/vesper-lsp/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = ["//crates/vesper-serde:port_package"],
-)
-
-vesper_package(
-    name = "lsp_server_package",
-    srcs = glob(["packages/vesper-lsp-server/src/**/*.ves"]),
-    manifest = "packages/vesper-lsp-server/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":driver_engines_package",
-        ":lsp_package",
-        ":std_fs_package",
-        ":std_process_package",
-        "//crates/vesper-serde:port_package",
-    ],
-)
-
-# @vesper/ebpf-check, `vesper ebpf check`'s reader, verifier and report
-# (#1996, slice 4f of #1397).
-vesper_package(
-    name = "ebpf_check_package",
-    srcs = glob(["packages/vesper-ebpf-check/src/**/*.ves"]),
-    manifest = "packages/vesper-ebpf-check/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_loops_atomics_package",
-        "//crates/vesper-ebpf:port_package",
-    ],
-)
-
-# @vesper/ebpf-load, `vesper ebpf check --load`'s kernel load over the
-# C library's `syscall` (declined on wasm32-wasip2, #2833).
-vesper_package(
-    name = "ebpf_load_package",
-    srcs = glob([
-        "packages/vesper-ebpf-load/src/**/*.ves",
-        "packages/vesper-ebpf-load/src-wasip2/**/*.ves",
-        "packages/vesper-ebpf-load/src-windows/**/*.ves",
-    ]),
-    manifest = "packages/vesper-ebpf-load/Loom.toml",
-    visibility = ["//visibility:public"],
-    vsys = glob(["packages/vesper-ebpf-load/bpf-*.vsys"]),
-    deps = [
-        ":ebpf_check_package",
-        ":std_fs_package",
-        "//crates/vesper-ebpf:port_package",
-    ],
-)
-
-# @vesper/cli-commands, the commands that run in Vesper end to end, which
-# both @vesper/driver-commands and the Rust-free `vesper` run (#2906).
-vesper_package(
-    name = "cli_commands_package",
-    srcs = glob(["packages/vesper-cli-commands/src/**/*.ves"]),
-    manifest = "packages/vesper-cli-commands/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":driver_package",
-        ":std_env_package",
-        ":proof_audit_package",
-        ":std_fs_package",
-        "//crates/vesper-fmt:port_package",
-        "//crates/vesper-loom-calculus:port_package",
-    ],
-)
-
-# @vesper/cli-engine-commands, the commands whose option parsing is Vesper
-# but whose engines are still Rust's, which both @vesper/driver-commands and
-# the Rust-free `vesper` run (#2921).
-vesper_package(
-    name = "cli_engine_commands_package",
-    srcs = glob(["packages/vesper-cli-engine-commands/src/**/*.ves"]),
-    manifest = "packages/vesper-cli-engine-commands/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":cli_commands_package",
-        ":driver_engines_package",
-        ":driver_package",
-        ":std_fs_package",
-    ],
-)
-
-# @vesper/driver-commands, the command layers the hybrid's driver hands on
-# (self-hosting SH5 lane 13, #1336).
-vesper_package(
-    name = "driver_commands_package",
-    srcs = glob(["packages/vesper-driver-commands/src/**/*.ves"]),
-    manifest = "packages/vesper-driver-commands/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":cli_commands_package",
-        ":cli_engine_commands_package",
-        ":driver_engines_package",
-        ":driver_package",
-        ":ebpf_check_package",
-        ":ebpf_load_package",
-        ":lsp_server_package",
-        ":proof_audit_package",
-        ":std_env_package",
-        ":std_fs_package",
-        ":std_process_package",
-        ":verify_package",
-    ],
-)
-
-# @vesper/driver-front, the front of the compile commands' pass sequence
-# through the check (#2922): its host functions call the Rust session
-# through `HybridDriver`, and @vesper/cli's Stage 2 build replaces them.
-vesper_package(
-    name = "driver_front_package",
-    srcs = glob(["packages/vesper-driver-front/src/**/*.ves"]),
-    manifest = "packages/vesper-driver-front/Loom.toml",
-    vsys = glob(["packages/vesper-driver-front/driver-*.vsys"]),
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":cli_commands_package",
-        ":check_collect_package",
-        ":check_names_packages_package",
-        ":driver_package",
-        ":front_package",
-        ":std_env_package",
-        ":std_fmt_package",
-        ":std_fs_package",
-        ":std_intern_package",
-        ":std_toml_package",
-        ":sugar_package",
-        ":vsys_package",
-        "//crates/vesper-diagnostics:port_package",
-        "//crates/vesper-hybrid:hybrid_parse_package",
-        "//crates/vesper-loom-calculus:port_package",
-    ],
-)
-
-# @vesper/driver-passes, the pass sequence of the compile commands: the
-# driver of both the hybrid (its host functions call the Rust session
-# through `HybridDriver`) and @vesper/cli (#2919).
-vesper_package(
-    name = "driver_passes_package",
-    srcs = glob(["packages/vesper-driver-passes/src/**/*.ves"]),
-    manifest = "packages/vesper-driver-passes/Loom.toml",
-    vsys = glob(["packages/vesper-driver-passes/driver-*.vsys"]),
-    visibility = ["//visibility:public"],
-    deps = [
-        ":ast_package",
-        ":bounds_hoist_package",
-        ":check_collect_package",
-        ":check_data_package",
-        ":check_layout_package",
-        ":check_loops_atomics_package",
-        ":check_names_packages_package",
-        ":codegen_calls_package",
-        ":driver_commands_package",
-        ":driver_front_package",
-        ":driver_package",
-        ":ebpf_backend_package",
-        ":ebpf_check_package",
-        ":ebpf_load_package",
-        ":egraph_package",
-        ":export_build_package",
-        ":front_package",
-        ":ir_inline_package",
-        ":ir_opt_package",
-        ":ir_opt_policy_package",
-        ":library_ir_package",
-        ":lsp_package",
-        ":lsp_server_package",
-        ":native_lib_package",
-        ":place_ir_lower_package",
-        ":place_ir_package",
-        ":proof_audit_package",
-        ":std_arena_package",
-        ":std_collections_package",
-        ":std_env_package",
-        ":std_fmt_package",
-        ":std_fs_package",
-        ":std_hash_package",
-        ":std_hash_sys_package",
-        ":std_intern_package",
-        ":std_process_package",
-        ":std_toml_package",
-        ":sugar_package",
-        ":verified_codegen_package",
-        ":verify_package",
-        ":vsys_package",
-        ":wasm_backend_package",
-        ":wit_component_package",
-        "//crates/vesper-diagnostics:port_package",
-        "//crates/vesper-ebpf:port_package",
-        "//crates/vesper-fmt:port_package",
-        "//crates/vesper-hybrid:hybrid_parse_package",
-        "//crates/vesper-lean-syntax:port_package",
-        "//crates/vesper-loom-calculus:port_package",
-        "//crates/vesper-serde:port_package",
-    ],
-)
-
-# SH4 lane 12 (#1286): the export ABI binding generators and, over
-# @vesper/cranelift, the v2 glue the hybrid's `export` hook emits.
-vesper_package(
-    name = "codegen_export_package",
-    srcs = glob(["packages/vesper-codegen-export/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-export/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":std_bytes_package",
-    ],
-)
-
-vesper_package(
-    name = "codegen_export_glue_package",
-    srcs = glob(["packages/vesper-codegen-export/glue/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-export/glue/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":check_data_package",
-        ":codegen_export_package",
-        ":std_bytes_package",
-        "//packages/vesper-cranelift:cranelift_package",
-    ],
-)
-
-# The codegen base as a dependency of the hybrid compiler's codegen module
-# (self-hosting SH4 lane 1, #1275); @vesper/cranelift is in its own package.
-vesper_package(
-    name = "codegen_base_package",
-    srcs = glob(["packages/vesper-codegen-base/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-base/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = ["//packages/vesper-cranelift:cranelift_package"],
-)
-
-# The `call` family's emission (self-hosting SH4 lane 7, #1281), for the
-# hybrid compiler's codegen_calls module.
-vesper_package(
-    name = "codegen_calls_emit_package",
-    srcs = glob(["packages/vesper-codegen-calls/emit/src/**/*.ves"]),
-    manifest = "packages/vesper-codegen-calls/emit/Loom.toml",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":codegen_base_package",
-        "//packages/vesper-cranelift:cranelift_package",
-    ],
 )
 
 # The font `vesper shot` embeds (crates/vesper-tools, SH6 lane 3).
@@ -2638,19 +1469,16 @@ filegroup(
 
 filegroup(
     name = "vesper_sources",
-    srcs = glob([
-        "examples/**/*.ves",
-        "packages/**/*.ves",
-    ]),
+    srcs = glob(["examples/**/*.ves"]) + _LOOM_SOURCES,
     visibility = ["//visibility:public"],
 )
 
 filegroup(
     name = "toml_manifests",
-    srcs = glob([
-        "Cargo.toml",
-        "packages/**/*.toml",
-    ]),
+    srcs = ["Cargo.toml"] + loom_files(
+        exclude = _SEPARATE_CORPUS_PACKAGES,
+        group = "toml_files",
+    ),
     visibility = ["//visibility:public"],
 )
 
@@ -2699,27 +1527,29 @@ filegroup(
 # `vesper test` on (#2743): imported_source_tests and test_runner_cli.
 filegroup(
     name = "cli_imported_source_data",
-    srcs = glob([
-        "packages/vesper-ast/Loom.toml",
-        "packages/vesper-ast/src/*.ves",
-        "packages/vesper-check-data/Loom.toml",
-        "packages/vesper-check-data/src/*.ves",
-        "packages/vesper-front/Loom.toml",
-        "packages/vesper-front/src/*.ves",
-        "packages/vesper-std/*/Loom.toml",
-        "packages/vesper-std/*/src/*.ves",
-    ]),
+    srcs = _STD_FLAT_SOURCES + loom_files(
+        "packages/vesper-std",
+        "manifest",
+        immediate = True,
+    ) + [
+        "//packages/vesper-ast:flat_sources",
+        "//packages/vesper-ast:manifest",
+        "//packages/vesper-check-data:flat_sources",
+        "//packages/vesper-check-data:manifest",
+        "//packages/vesper-front:flat_sources",
+        "//packages/vesper-front:manifest",
+    ],
     visibility = ["//crates/vesper-cli-tests:__pkg__"],
 )
 
 filegroup(
     name = "cli_test_runner_data",
-    srcs = glob(["packages/vesper-std/*/src/*.ves"]) + [
-        "packages/vesper-std/core/Loom.toml",
-        "packages/vesper-std/sort/Loom.toml",
-        "packages/vesper-std/sugar/Loom.toml",
-        "packages/vesper-ast/src/text.ves",
-        "packages/vesper-front/src/util.ves",
+    srcs = _STD_FLAT_SOURCES + [
+        "//packages/vesper-ast:src/text.ves",
+        "//packages/vesper-front:src/util.ves",
+        "//packages/vesper-std/core:manifest",
+        "//packages/vesper-std/sort:manifest",
+        "//packages/vesper-std/sugar:manifest",
     ],
     visibility = ["//crates/vesper-cli-tests:__pkg__"],
 )
@@ -2828,26 +1658,24 @@ compile_inputs_test(
     target_under_test = "//:example/native-pulse",
 )
 
-# The Stage 2 port builder (#2666): @vesper/port-builder built by the
-# committed Stage 2 seed's rebuild of today's @vesper/stage2 and composed with
-# the Cranelift component. `--config=stage2-ports` builds every
-# vesper_port_object with it, and the Rust compiler where it declines;
-# crates/vesper-port-harness/tests/stage2_builder.rs counts the identical
-# outputs per port.
+# Build the compiler once. Editing a builder's own sources leaves its
+# Stage 2 compiler and the other builders' inputs untouched.
+stage2_bootstrap(
+    name = "stage2_compiler",
+    package = "//packages/vesper-stage2:package",
+    seed = "//bootstrap/stage2-seed:seed",
+)
+
+# The Stage 2 port builder (#2666), composed with the Cranelift component.
+# `--config=stage2-ports` uses it for vesper_port_object builds and falls back
+# to the Rust compiler where it declines.
 stage2_port_builder(
     name = "port_builder",
     out = "vesper-port-builder.wasm",
+    compiler = ":stage2_compiler",
     cranelift = "//crates/vesper-cranelift-component:component",
-    packages = glob([
-        "packages/**/*.ves",
-        "packages/**/Loom.toml",
-        "packages/**/*.vsys",
-    ]) + [
-        "//packages/vesper-codegen-numeric:files",
-        "//packages/vesper-cranelift:files",
-        "//packages/vesper-crypto:files",
-    ],
-    seed = "//bootstrap/stage2-seed:seed",
+    package = "//packages/vesper-port-builder:package",
+    precompiled = "vesper-port-builder.cwasm",
     visibility = ["//visibility:public"],
 )
 
@@ -2858,18 +1686,9 @@ stage2_port_builder(
 stage2_port_builder(
     name = "exe_builder",
     out = "vesper-exe-builder.wasm",
-    builder_package = "packages/vesper-exe-builder",
+    compiler = ":stage2_compiler",
     cranelift = "//crates/vesper-cranelift-component:component",
-    packages = glob([
-        "packages/**/*.ves",
-        "packages/**/Loom.toml",
-        "packages/**/*.vsys",
-    ]) + [
-        "//packages/vesper-codegen-numeric:files",
-        "//packages/vesper-cranelift:files",
-        "//packages/vesper-crypto:files",
-    ],
-    seed = "//bootstrap/stage2-seed:seed",
+    package = "//packages/vesper-exe-builder:package",
     visibility = ["//visibility:public"],
 )
 
@@ -2880,17 +1699,8 @@ stage2_port_builder(
 stage2_port_builder(
     name = "cli_wasm",
     out = "vesper-cli.wasm",
-    builder_package = "packages/vesper-cli",
+    compiler = ":stage2_compiler",
     cranelift = "//crates/vesper-cranelift-component:component",
-    packages = glob([
-        "packages/**/*.ves",
-        "packages/**/Loom.toml",
-        "packages/**/*.vsys",
-    ]) + [
-        "//packages/vesper-codegen-numeric:files",
-        "//packages/vesper-cranelift:files",
-        "//packages/vesper-crypto:files",
-    ],
-    seed = "//bootstrap/stage2-seed:seed",
+    package = "//packages/vesper-cli:package",
     visibility = ["//visibility:public"],
 )

@@ -243,6 +243,77 @@ pub struct WasmArtifact {
     pub functions: usize,
 }
 
+impl WasmArtifact {
+    /// Write a CLI component atomically, optionally removing debug names.
+    pub fn write_component(
+        mut self,
+        path: &std::path::Path,
+        strip_names: bool,
+    ) -> Result<(), String> {
+        if strip_names {
+            strip_component_names(&mut self.component).map_err(|e| e.to_string())?;
+        }
+        crate::atomic_file::atomic_write(path, &self.component)
+    }
+}
+
+/// Strip the optional top-level component name section. Embedded core
+/// modules and producer metadata retain their original bytes.
+pub fn strip_component_names(bytes: &mut Vec<u8>) -> Result<(), WasmError> {
+    const CUSTOM_SECTION: u8 = 0;
+    const COMPONENT_NAME: &[u8] = b"component-name";
+
+    fn read_leb(bytes: &[u8], at: &mut usize) -> Option<usize> {
+        const LEB_PAYLOAD_BITS: u32 = 7;
+        const LEB_MASK: u8 = (1 << LEB_PAYLOAD_BITS) - 1;
+        let mut value = 0u64;
+        for shift in (0..u32::BITS).step_by(LEB_PAYLOAD_BITS as usize) {
+            let byte = *bytes.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & LEB_MASK) << shift;
+            if byte <= LEB_MASK {
+                return u32::try_from(value).ok().map(|len| len as usize);
+            }
+        }
+        None
+    }
+
+    let malformed = || WasmError::Encode("malformed component section".into());
+    if !bytes.starts_with(&wasm_encoder::Component::HEADER) {
+        return Err(malformed());
+    }
+    let mut read = wasm_encoder::Component::HEADER.len();
+    let mut write = read;
+    while read < bytes.len() {
+        let section = read;
+        let id = bytes[read];
+        read += 1;
+        let len = read_leb(bytes, &mut read).ok_or_else(malformed)?;
+        let end = read
+            .checked_add(len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(malformed)?;
+        let omit = if id == CUSTOM_SECTION {
+            let payload = &bytes[read..end];
+            let mut start = 0;
+            let name_len = read_leb(payload, &mut start).ok_or_else(malformed)?;
+            let name_end = start.checked_add(name_len).ok_or_else(malformed)?;
+            payload.get(start..name_end).ok_or_else(malformed)? == COMPONENT_NAME
+        } else {
+            false
+        };
+        if !omit {
+            if write != section {
+                bytes.copy_within(section..end, write);
+            }
+            write += end - section;
+        }
+        read = end;
+    }
+    bytes.truncate(write);
+    Ok(())
+}
+
 /// Compile `entry` and everything it reaches to a component.
 pub fn compile(
     world: &World,

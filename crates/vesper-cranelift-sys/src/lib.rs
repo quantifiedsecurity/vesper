@@ -146,6 +146,8 @@ pub struct Module {
     error: Option<String>,
     /// Keep the CLIF text of each defined function (`vcl_module_keep_clif`).
     keep_clif: bool,
+    /// Copy definition metadata into the FFI readback buffers.
+    capture_definitions: bool,
     clif: String,
     code_bytes: u64,
     /// The machine code of the last `vcl_compile` and the Windows x64
@@ -254,6 +256,7 @@ impl Module {
             ctx: None,
             error: None,
             keep_clif: false,
+            capture_definitions: true,
             clif: String::new(),
             code_bytes: 0,
             last_code: Vec::new(),
@@ -628,6 +631,10 @@ fn copy_out(src: &[u8], offset: u64, out: *mut u8, len: usize) -> u64 {
 // ---------------------------------------------------------------------------
 // Modules.
 
+/// A module flag for consumers that only finish and emit the object.
+const SKIP_DEFINITION_READBACK: &str = "vesper_definition_readback=false";
+const SPLIT_FUNCTION_SECTIONS: &str = "vesper_function_sections=true";
+
 /// The ISA for `triple` (empty: the host) with Cranelift `flags`.
 fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut fb = settings::builder();
@@ -637,11 +644,9 @@ fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTar
         let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
         cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())?
     };
-    for line in flags
-        .split([';', '\n'])
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-    {
+    for line in flags.split([';', '\n']).map(str::trim).filter(|l| {
+        !l.is_empty() && ![SKIP_DEFINITION_READBACK, SPLIT_FUNCTION_SECTIONS].contains(l)
+    }) {
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| format!("flag '{line}' is not key=value"))?;
@@ -676,10 +681,15 @@ fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
 fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
     let isa = isa_for(triple, flags)?;
     let name = if name.is_empty() { "vesper" } else { name };
-    let builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
+    let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
+    let has_flag = |flag| flags.split([';', '\n']).any(|part| part.trim() == flag);
+    let mut builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
+    builder.per_function_section(!is_windows && has_flag(SPLIT_FUNCTION_SECTIONS));
     born(MODULE);
-    Ok(Module::empty(Backend::Object(ObjectModule::new(builder))))
+    let mut module = Module::empty(Backend::Object(ObjectModule::new(builder)));
+    module.capture_definitions = !has_flag(SKIP_DEFINITION_READBACK);
+    Ok(module)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -970,6 +980,7 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         let f = b.finish()?;
         let keep_clif = m.keep_clif;
         let jit = m.jit;
+        let capture = m.capture_definitions;
         let (module, ctx) = m.parts();
         ctx.func = f;
         if jit {
@@ -977,13 +988,13 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         }
         let clif = keep_clif.then(|| ctx.func.display().to_string());
         let r = module.define_function(id, ctx);
-        let r = finished(module.isa(), ctx, r);
+        let r = finished(module.isa(), ctx, r, capture);
         module.clear_context(ctx);
         if let Some(clif) = &clif {
             m.clif.push_str(clif);
         }
         let done = r?;
-        m.code_bytes += done.code.len() as u64;
+        m.code_bytes += done.code_size;
         m.keep_last(done, clif);
         Ok(0)
     })
@@ -1022,6 +1033,7 @@ unsafe fn take_builder(b: *mut Builder) -> Option<Box<Builder>> {
 /// What [`finished`] keeps of a compiled function.
 #[derive(Default)]
 struct Finished {
+    code_size: u64,
     code: Vec<u8>,
     /// Windows x64 unwind information (empty elsewhere).
     unwind: Vec<u8>,
@@ -1039,12 +1051,20 @@ fn finished(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     ctx: &Context,
     r: Result<(), cranelift_module::ModuleError>,
+    capture: bool,
 ) -> Result<Finished, String> {
     match r {
         Ok(()) => {
             let Some(c) = ctx.compiled_code() else {
                 return Ok(Finished::default());
             };
+            let code_size = c.code_buffer().len() as u64;
+            if !capture {
+                return Ok(Finished {
+                    code_size,
+                    ..Default::default()
+                });
+            }
             let mut unwind = Vec::new();
             if isa.triple().operating_system == target_lexicon::OperatingSystem::Windows
                 && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(info))) =
@@ -1060,6 +1080,7 @@ fn finished(
                 .flat_map(|t| [u64::from(t.offset), u64::from(t.code.as_raw().get())])
                 .collect();
             Ok(Finished {
+                code_size,
                 code: c.code_buffer().to_vec(),
                 unwind,
                 traps,
@@ -2875,7 +2896,7 @@ pub unsafe extern "C" fn vcl_compile(m: *mut Module, b: *mut Builder) -> u64 {
             )
             .map(|_| ())
             .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner));
-        let r = finished(isa, ctx, r);
+        let r = finished(isa, ctx, r, true);
         module.clear_context(ctx);
         let done = r?;
         m.keep_last(done, clif);

@@ -67,6 +67,29 @@ aspect maintenance bazel sync-build-files
 which writes the crate's one-line `BUILD.bazel`. Bazel stops with the same
 instruction if a member has none, and CI checks it too.
 
+### Adding or changing a Loom package
+
+Edit `Loom.toml` for local package dependencies, `.vsys` libraries and native
+objects. After adding, moving or editing a manifest, run the regeneration
+command. The check form reports stale generated files.
+
+```sh
+aspect maintenance bazel sync-loom-files
+aspect maintenance bazel sync-loom-files -- --check
+```
+
+Commit the generated `BUILD.bazel` and `BUCK` files and the generated Bazel
+indexes. The generator covers `packages/` and the Loom sources of Rust ports
+and hybrid modules. Both engines expose `//packages/<directory>:package` with
+its source files, platform variants, declared native inputs and transitive
+package inputs. The Bazel port and Stage 2 rules use these inputs for compilation.
+Buck2 can query and build the package input targets directly.
+
+```sh
+bazel build //packages/vesper-std/fs:package
+buck2 build //packages/vesper-std/fs:package
+```
+
 ### When a crate needs more than the default
 
 Edit the crate's `BUILD.bazel` (see existing ones for examples):
@@ -122,6 +145,74 @@ rules_rs also rejects compiled outputs that embed the absolute build
 directory, so library code must not keep `env!("CARGO_MANIFEST_DIR")` or
 `env!("OUT_DIR")` values at run time.
 
+## Testing in a cloud session
+
+Claude cloud sessions (and other small machines: 4 CPUs, about 15.7 GiB of RAM,
+no swap) build and test with `--config=cloud`. Without it Bazel ignores the
+`resources:memory:*` tags in `BUILD.bazel` and runs as many heavy tests at
+once as there are CPUs, until the kernel kills one, or the Bazel server
+itself.
+
+Once per session, install Bazelisk as `bazel`, fetch the Stage 2 seed and
+seed Bazel's repository cache:
+
+```sh
+mkdir -p ~/bin && curl -fsSL -o ~/bin/bazel \
+  https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+chmod +x ~/bin/bazel && export PATH=~/bin:$PATH
+aspect ci fetch-stage2-seed
+aspect maintenance bazel seed-github-archives
+```
+
+The session's egress proxy refuses GitHub source archives
+(`github.com/<owner>/<repo>/archive/...`). `--config=cloud` fetches them from
+mirror.bazel.build (`tools/bazel/cloud-downloader.cfg`), and
+`seed-github-archives` rebuilds the ones the mirror lacks (aws-lc and the GTK
+stack's X11, ICU, expat, libtiff and libpng) from Git with `git archive`,
+which gives GitHub's exact bytes, and files them in the repository cache. Bazel
+still checks every archive against the hash its module pins. Pass targets
+(`-- //crates/vesper-core/...`) to check only their downloads; the default is
+`//...`, about two minutes on a fresh session.
+
+`--config=cloud` gives local actions 4 CPUs and 11,264 MiB and leaves the rest
+to the Bazel server (about 1.6 GiB), the session itself and the tags'
+underestimates: at 12,288 MiB, two `test/self_host_swap_inputs` shards
+(tagged 6,144 MiB, 6.8 GiB measured) ran together and the kernel killed one. Tests reserve what their
+`resources:memory:*` tag says, or 3,072 MiB untagged, so heavy tests wait
+for each other; one that reserves more than the budget, such as
+`test/self_host_run`, runs alone. Combine it with `--config=ci_opt` for
+anything that runs the corpus differentials, which are about 3.4 times slower
+unoptimized:
+
+```sh
+bazel test --config=cloud //crates/vesper-core/...
+bazel test --config=cloud --config=ci_opt //:test/self_host_front_end
+```
+
+### Which required checks to run locally
+
+Before pushing, run the parts of each required check that the change can
+affect. These local runs add to the required checks; they do not replace
+them, and merging still waits for the checks `AGENTS.md` lists unless a
+maintainer decides otherwise (for example during a BuildBuddy outage). With
+no remote cache, a cold build of the root crate and its tests
+takes a long time on 4 CPUs, so run targets, not `//...`:
+
+| Changed paths | Run locally | Required check it stands in for |
+| --- | --- | --- |
+| any crate `crates/<name>/` | `bazel test --config=cloud //crates/<name>/...` (its tests, Clippy and rustfmt) and the crates that depend on it (`bazel query 'rdeps(//..., //crates/<name>)'`) | Test all targets |
+| root crate `src/`, `tests/<name>.rs` | `bazel test --config=cloud --config=ci_opt //:test/<name>` for the tests touched, plus `//:vesper_unit_test`, `//:clippy`, `//:rustfmt` | Test all targets |
+| `packages/vesper-<area>/` (a ported module) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` (and its `_jit`, `_pass`, ... siblings) | Self-host differentials (`self_host_part2` for `backend_checks`, `check*`, `ir_*`) |
+| codegen or backend packages (`bounds_hoist`, `codegen_*`, `ebpf_backend`, `ffi_*`, `freestanding`, `native_walk*`, `walk_state`, `wasm_backend`) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` | Self-host codegen differentials |
+| `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks (`aspect acceptance --help`) and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts |
+| Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Native and acceptance scripts |
+| Windows-only code (`scripts/windows/`, `cfg(windows)` Rust) | nothing runs Windows here; `cargo check --target x86_64-pc-windows-msvc -p <crate>` type-checks pure-Rust crates when that target's standard library is installed | Windows (x86_64 MSVC) |
+| `Cargo.toml`, `Cargo.lock`, new crates | `aspect maintenance bazel sync-build-files -- --check` and the crates whose dependencies changed | Test all targets |
+
+Every pull request also needs `vesper fmt --check`, `rustfmt +1.100.0
+--edition 2024 --check` and `cargo +1.100.0 clippy -D warnings` on what it
+touches (`AGENTS.md`).
+
 ## CI and BuildBuddy
 
 | Where | What |
@@ -147,6 +238,7 @@ GitHub Actions disk cache otherwise, for example on pull requests from forks.
 | `rbe` | also execute every action on BuildBuddy's Linux executors |
 | `rbe_build` | remote builds and audited tests, other Rust tests local |
 | `ci_tests` | resource-based local test scheduling for the 8 CPU / 28GB workflow; `Self-host codegen differentials` raises its memory budget to 20,480 MiB on its 25GB VM |
+| `cloud` | resource-based local scheduling and mirrored GitHub archives for 4 CPU / 15.7 GiB cloud sessions (see "Testing in a cloud session") |
 | `ci_opt` | optimized Rust builds with debug assertions and overflow checks on, for `Test all targets`, the three `Self-host ...` checks and the executables `Native and acceptance scripts` runs |
 
 The `buildbuddy` config also writes remote RPC diagnostics to

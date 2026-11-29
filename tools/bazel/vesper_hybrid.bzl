@@ -18,9 +18,9 @@ workflow runs the Cargo divergence check.
 """
 
 load("//tools/bazel:defs.bzl", "vesper_crate")
-load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_package", "vesper_port_object")
+load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
 
-def vesper_hybrid(module_deps = {}, divergent = {}, **kwargs):
+def vesper_hybrid(divergent = {}, **kwargs):
     """The hybrid compiler crate in this package.
 
     Every directory of `modules/` with a Loom.toml is a module: library
@@ -28,8 +28,6 @@ def vesper_hybrid(module_deps = {}, divergent = {}, **kwargs):
     `modules/<dir>`, as build.rs's `modules()` derives them (#1897).
 
     Args:
-      module_deps: dict from library name to the `vesper_package` labels of
-        its package's path dependencies.
       divergent: dict from library name to a struct-like dict
         `{"edit_src": <file>, "edits": {old: new}}` for its divergent object.
       **kwargs: passed to `vesper_crate`.
@@ -40,19 +38,10 @@ def vesper_hybrid(module_deps = {}, divergent = {}, **kwargs):
     for manifest in native.glob(["modules/*/Loom.toml"]):
         package = manifest[:-len("/Loom.toml")]
         modules["hybrid_" + package[len("modules/"):]] = package
-    for name in list(module_deps) + list(divergent):
+    for name in divergent:
         if name not in modules:
             fail("%s names no directory of modules/ with a Loom.toml" % name)
-    for library, package in modules.items():
-        vesper_package(
-            name = library + "_package",
-            srcs = native.glob([package + "/src/**/*.ves"]),
-            manifest = package + "/Loom.toml",
-            deps = module_deps.get(library, []),
-            # @vesper/driver-passes (//:driver_passes_package) builds on the
-            # parse module (#2919).
-            visibility = ["//visibility:public"],
-        )
+    for library in modules:
         vesper_port_object(
             name = library + "_vesper",
             library = library,

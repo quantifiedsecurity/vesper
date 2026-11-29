@@ -1115,6 +1115,10 @@ fn float_literals_match_rust_parse() {
         "0.1",
         "0.2",
         "0.3",
+        "1_000.5",
+        "1.000_000",
+        "1_000.5_00e-0_3",
+        "9_007_199_254_740_993e+0_0",
         "1e308",
         "1e309",
         "2e308",
@@ -1168,6 +1172,49 @@ fn float_literals_match_rust_parse() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn pattern_conditions_match_rust_parse() {
+    for source in [
+        "fn f() { if let Some(x) = a { x } else if let Some(y) = b { y } else { 1 } }",
+        "fn f() { if let Some(x) = a { x; } while let Some(x) = next() { use_x(x); } }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn core_while_matches_rust_parse() {
+    assert_eq!(
+        compare("fn f(x: u64, limit: u64) { while x < limit && x != 0 { x -= 1; } }"),
+        None
+    );
+}
+
+#[test]
+fn default_handler_return_matches_rust_parse() {
+    for source in [
+        "fn f() { handle Ask in { 1 } with { ask(k) => k(2), } }",
+        "fn f() { handle Ask state s = 0 in { 1 } with { ask(s, k) => k(2, s), } }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn bitwise_compound_assignments_match_rust_parse() {
+    assert_eq!(
+        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; }"),
+        None
+    );
+}
+
+#[test]
+fn prefixed_integer_literals_match_rust_parse() {
+    let wide = format!("0B1{}", "0".repeat(127));
+    let source = format!("fn f(x: [u8; 0b10]) {{ 0o7_7; 0B10_11; 0O10; [0b1; 0o2]; {wide} }}");
+    assert_eq!(compare(&source), None);
 }
 
 /// Fragments the fuzzer inserts (those of tests/self_host_front_v2.rs plus

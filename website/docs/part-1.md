@@ -173,6 +173,12 @@ A `loop` can yield its `break` value. A range `a..b` excludes the upper bound an
 
 Integer kinds have distinct widths and signs. Choose an explicit widening, narrowing, saturating, or wrapping operation to say what an out-of-range value means. A fixed array `[T; N]` stores its elements inline. A module constant names a compile-time value. A scalar-valued enum groups constants, while a data-carrying variant selects a shape to match.
 
+Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`.
+
+Use `|=`, `&=` or `^=` to update a mutable integer place. A handler can omit its `return` clause to forward its body's normal result. A handler that owns linear state still needs an explicit clause to account for that state.
+
+Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block.
+
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Bit reinterpretation lets a program inspect a representation directly. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
 <!-- technical-detail -->
@@ -204,14 +210,14 @@ The EBNF excerpt below summarizes core declarations, modalities, sugar slots, ex
                       | 'dyn' Path | ( PrimType | '(' TypeList? ')' | '[' Type ';' IntLit ']' | Path TypeArgs? ) ( 'is' RefinePat )? ( '@' ModeSpec )? ;
     ClauseSugarExpr ::= GhostMod? LowerIdent PhraseHead* SugarGroup ( SameLine HeadWord PhraseHead* SugarGroup )* ;
     HandleExpr      ::= 'handle' ( LowerIdent ':' )? Path TypeArgs? ( 'state' Pat '=' Expr )?
-                        'in' Block 'with' '{' ReturnClause ','? OpClause* '}' ;
+                        'in' Block 'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
     MatchExpr       ::= 'match' HeaderExpr '{' ( Pat ( '|' Pat )* '=>' Expr ','? )* '}' ;
     PostfixOp       ::= '(' ArgList? ')' | '[' TypeArgs ']' '(' ArgList? ')' | '[' IndexSel ']' | '.' LowerIdent | '?' ;
     TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;
 
 Contextual keywords (`state`, `linear`, `copy`, `affine`, `with`, `eff`, `effect`, `handle`, `sink`, `inout`, `const`, `loop`, `for`, `break`, `continue`, and `return` outside statement starts) remain valid `LowerIdent` names, whereas `fn`, `let`, `struct`, `enum`, `impl`, `mod`, `in`, `return` at statement start, `match`, `if`, and `else` are reserved. After a closure head, `eff [` always starts an effect row (`{ eff[i] }` or `(eff)[i]` indexes a variable named `eff`); in arguments, `sink` and `inout` pass by mode only before operand-starting tokens (`g(sink x, inout y.a)` vs `g(sink, inout.a, sink(x), sink[i], sink - 1)`, `(sink) | x`, and `sink { (a, b) }`). Open intervals allow `p[..b]`, `p[a..]`, and `p[..]` on place paths `p`.
 
-Core Vesper omits `while` (left to library `sugar`): `loop B` yields the join of `break` values or `Never`, while `for p in a..b` and `a..=b` have type `()` and check the upper bound before incrementing so `for b in 0..=255` over `u8` never overflows even with `continue`. Neither `break` nor `continue` may exit a closure, handled block, or handler clause (`E0213`); `return` leaves the innermost function or closure (skipping handler `return` clauses) and is rejected in handler clauses and `region` blocks (`E0213`). Inside a function or closure returning `Option[U]`, `e?` on `Option[T]` unwraps `Some` or returns `None` (`E0200` elsewhere; `e?` on `Result[T, E]` raises `Fail[E]`). Dropping a live `linear` value at `break`, `continue`, or `return` raises `E0302`, moving an owned value needed by the next loop iteration raises `E0312`, `affine` values drop once on exit, and rebinding or `inout` borrowing a `let` local requires `let mut` (`E0313`). Collection `for p in e` iterates `[T; N]`, `ChunkSeq[T]`, `Slice[T]`, or string-literal arrays `["a", "b"]`, evaluating length and bounds once and freezing the place against writes, `inout` loans, or moves (`E0402`); `copy` elements bind by value, whereas non-`copy` elements of `ChunkSeq` or `Slice` places lend `in` element views requiring a bare name or `_` pattern (`E0213` otherwise). Top-level `match` or-patterns `p1 | p2 => e` require identical bound names and types (`E0214`), forbid nested `Some(1 | 2)` or guards, and are not yet accepted by the self-hosted Stage 1 checker (`packages/vesper-compiler`). Eight import-free rules disambiguate core forms from `sugar` slots:
+`while condition { ... }` checks the Boolean condition before each iteration. `loop B` yields the join of `break` values or `Never`, while `for p in a..b` and `a..=b` have type `()` and check the upper bound before incrementing so `for b in 0..=255` over `u8` never overflows even with `continue`. Neither `break` nor `continue` may exit a closure, handled block, or handler clause (`E0213`); `return` leaves the innermost function or closure (skipping handler `return` clauses) and is rejected in handler clauses and `region` blocks (`E0213`). Inside a function or closure returning `Option[U]`, `e?` on `Option[T]` unwraps `Some` or returns `None` (`E0200` elsewhere; `e?` on `Result[T, E]` raises `Fail[E]`). Dropping a live `linear` value at `break`, `continue`, or `return` raises `E0302`, moving an owned value needed by the next loop iteration raises `E0312`, `affine` values drop once on exit, and rebinding or `inout` borrowing a `let` local requires `let mut` (`E0313`). Collection `for p in e` iterates `[T; N]`, `ChunkSeq[T]`, `Slice[T]`, or string-literal arrays `["a", "b"]`, evaluating length and bounds once and freezing the place against writes, `inout` loans, or moves (`E0402`); `copy` elements bind by value, whereas non-`copy` elements of `ChunkSeq` or `Slice` places lend `in` element views requiring a bare name or `_` pattern (`E0213` otherwise). Top-level `match` or-patterns `p1 | p2 => e` require identical bound names and types (`E0214`), forbid nested `Some(1 | 2)` or guards, and are not yet accepted by the self-hosted Stage 1 checker (`packages/vesper-compiler`). Eight import-free rules disambiguate core forms from `sugar` slots:
 
 | Rule | Disambiguation Principle (Tokens + CST Trivia Only; Never Imports) |
 | --- | --- |
@@ -239,6 +245,14 @@ fn decode_scaled(code: u8, step: u64) -> Option[u64] {
     }
 }
 ~~~
+
+## 2.3 Read the proposed surface revision
+
+The syntax proposal adds character, byte, raw and multiline literals and specifies total arithmetic spellings alongside the existing checked operators. It makes mutations and moves visible in arguments and method receivers while allowing shared view conversions at calls. It also proposes `let-else`, match guards, and a way to return `Result::Err` from pure functions with `?`.
+
+<!-- technical-detail -->
+
+The manuscript specifies how these forms interact with ownership and lexical effects. It also covers explicit generic argument starts, compile-time constants and type aliases, module-scoped traits and models, hygienic call sugar, and shared conventions for Vesper and FFI declarations. These changes await implementation and review.
 
 # 3 Ownership, movement, and erased evidence
 

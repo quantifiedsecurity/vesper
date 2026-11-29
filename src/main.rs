@@ -474,8 +474,7 @@ fn cli() -> Result<(), String> {
             write(None, &bytes)
         };
     }
-    if ast_opt {
-        optimize::optimize(&mut parsed.module, &checked.expression_types);
+    if ast_opt && optimize::optimize(&mut parsed.module, &checked.expression_types) {
         checked = check::check(&parsed.module);
         if !checked.diagnostics.is_empty() {
             return Err(format!(
@@ -540,7 +539,7 @@ fn cli() -> Result<(), String> {
             let artifact = vesper::wasm_backend::compile(&checked.world, &entry, &options)
                 .map_err(|e| e.to_string())?;
             let path = output.unwrap_or_else(|| PathBuf::from("a.wasm"));
-            vesper::atomic_file::atomic_write(&path, &artifact.component)?;
+            artifact.write_component(&path, opt)?;
             println!(
                 "built {} ({} component)",
                 path.display(),
@@ -570,7 +569,7 @@ fn cli() -> Result<(), String> {
                 &checked.world,
                 &entry,
                 target.as_deref(),
-                opt,
+                (opt, NativeArtifact::Executable),
                 &verifiers,
                 verifier_policy.as_deref(),
                 (&input, &source),
@@ -588,7 +587,7 @@ fn cli() -> Result<(), String> {
                 }
                 return Ok(());
             }
-            let status = Command::new(&linker)
+            let status = host_linker(&linker)
                 .arg(&object)
                 .arg("-o")
                 .arg(&path)
@@ -630,7 +629,7 @@ fn cli() -> Result<(), String> {
                     &checked.world,
                     &entry,
                     target.as_deref(),
-                    opt,
+                    (opt, NativeArtifact::Object),
                     &verifiers,
                     verifier_policy.as_deref(),
                     (&input, &source),
@@ -642,7 +641,7 @@ fn cli() -> Result<(), String> {
                     &checked.world,
                     &entry,
                     target.as_deref(),
-                    opt,
+                    (opt, NativeArtifact::Clif),
                     &verifiers,
                     verifier_policy.as_deref(),
                     (&input, &source),
@@ -655,23 +654,32 @@ fn cli() -> Result<(), String> {
     }
     Ok(())
 }
-/// Object bytes and CLIF for `entry`. With no verifier flag this is exactly
-/// `native::object_with_options`; otherwise the integration-B hook runs the
-/// selected Stage-5 verifiers on the emitted functions and any finding fails
-/// the command.
+enum NativeArtifact {
+    Executable,
+    Object,
+    Clif,
+}
+
+/// Object bytes and optional CLIF for `entry`, with native verification
+/// when requested by the command or by capability effects.
 fn native_code(
     world: &vesper::check::World,
     entry: &str,
     target: Option<&str>,
-    opt: bool,
+    (opt, artifact): (bool, NativeArtifact),
     verifiers: &std::collections::BTreeSet<vesper::native_verifiers::NativeVerifier>,
     policy: Option<&std::path::Path>,
     (file, source): (&str, &str),
 ) -> Result<(Vec<u8>, String), String> {
     // Capability effects (`eff [ConstTime]`, ...) imply their verifiers
     // even without a flag (lane 24).
+    let options = native::CodegenOptions {
+        emit_clif_text: matches!(artifact, NativeArtifact::Clif),
+        function_sections: matches!(artifact, NativeArtifact::Executable),
+        ..Default::default()
+    };
     if verifiers.is_empty() && vesper::native_verifiers::capability_verifiers(world).is_empty() {
-        return native::object_with_options(world, entry, target, opt);
+        return native::object_with_codegen_options(world, entry, target, opt, None, None, options);
     }
     let policy = match policy {
         Some(path) => vesper::native_verifiers::NativeVerifierPolicy::parse(
@@ -682,8 +690,8 @@ fn native_code(
             ..Default::default()
         },
     };
-    let (bytes, clif, report) = vesper::native_verifiers::verify_native_with_capabilities(
-        world, entry, target, opt, verifiers, &policy,
+    let (bytes, clif, report) = vesper::native_verifiers::verify_native_with_options(
+        world, entry, target, opt, verifiers, &policy, options,
     )?;
     eprint!(
         "{}",
@@ -703,6 +711,40 @@ fn native_code(
     );
     Ok((bytes, clif))
 }
+/// Link hosted native objects with the system compiler driver. Check the
+/// driver's actual selection, since an installed linker can still be
+/// unsupported by that driver.
+fn host_linker(driver: &str) -> Command {
+    use std::{process::Stdio, sync::OnceLock};
+    const DEFAULT_DRIVER: &str = "cc";
+    const FAST_LINKERS: [&str; 3] = ["mold", "lld", "wild"];
+    static DEFAULT_LINKER: OnceLock<Option<String>> = OnceLock::new();
+
+    let mut cmd = Command::new(driver);
+    if driver == DEFAULT_DRIVER {
+        if cfg!(target_os = "macos") {
+            cmd.arg("-Wl,-dead_strip");
+        } else if cfg!(target_os = "linux") {
+            cmd.arg("-Wl,--gc-sections");
+            if let Some(flag) = DEFAULT_LINKER.get_or_init(|| {
+                FAST_LINKERS.iter().find_map(|name| {
+                    let flag = format!("-fuse-ld={name}");
+                    Command::new(DEFAULT_DRIVER)
+                        .args([flag.as_str(), "-Wl,--version"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|status| status.success())
+                        .then_some(flag)
+                })
+            }) {
+                cmd.arg(flag);
+            }
+        }
+    }
+    cmd
+}
+
 fn write(path: Option<PathBuf>, bytes: &[u8]) -> Result<(), String> {
     if let Some(path) = path {
         fs::write(path, bytes).map_err(|e| e.to_string())

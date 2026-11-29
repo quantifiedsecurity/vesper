@@ -349,20 +349,38 @@ fn append_symbol(
 pub(super) struct ObjectModule {
     inner: CraneliftObject,
     capture: Option<ElfObject>,
+    machine_code: Option<MachineCode>,
 }
 
+pub(super) type MachineCode = HashMap<FuncId, (Vec<u8>, Vec<cranelift_codegen::MachTrap>)>;
+
 impl ObjectModule {
-    pub(super) fn new(isa: OwnedTargetIsa, enabled: bool) -> Result<Self, String> {
-        let builder =
+    pub(super) fn new(
+        isa: OwnedTargetIsa,
+        capture: bool,
+        function_sections: bool,
+    ) -> Result<Self, String> {
+        let mut builder =
             ObjectBuilder::new(isa, MODULE_NAME, cranelift_module::default_libcall_names())
                 .map_err(|error| error.to_string())?;
+        // The opt-in serializer's wire format still describes a single text section.
+        builder.per_function_section(function_sections && !capture);
         Ok(Self {
             inner: CraneliftObject::new(builder),
-            capture: enabled.then(|| ElfObject {
+            machine_code: None,
+            capture: capture.then(|| ElfObject {
                 alignments: [0; Section::ALL.len()],
                 relocations: Vec::new(),
             }),
         })
+    }
+
+    pub(super) fn capture_machine_code(&mut self) {
+        self.machine_code = Some(HashMap::new());
+    }
+
+    pub(super) fn take_machine_code(&mut self) -> MachineCode {
+        self.machine_code.take().unwrap_or_default()
     }
 
     fn record(
@@ -476,11 +494,18 @@ impl Module for ObjectModule {
     ) -> ModuleResult<()> {
         self.inner
             .define_function_with_control_plane(id, context, ctrl_plane)?;
+        let compiled = context.compiled_code().expect("function was compiled");
+        if let Some(code) = &mut self.machine_code {
+            code.insert(
+                id,
+                (
+                    compiled.code_buffer().to_vec(),
+                    compiled.buffer.traps().to_vec(),
+                ),
+            );
+        }
         if self.capture.is_some() {
-            let buffer = &context
-                .compiled_code()
-                .expect("function was compiled")
-                .buffer;
+            let buffer = &compiled.buffer;
             let relocations = buffer
                 .relocs()
                 .iter()
@@ -516,7 +541,7 @@ mod tests {
             .finish(settings::Flags::new(settings::builder()))
             .unwrap();
         let object = |capture| {
-            let mut module = ObjectModule::new(isa.clone(), capture).unwrap();
+            let mut module = ObjectModule::new(isa.clone(), capture, false).unwrap();
             let signature = module.make_signature();
             let entry = module
                 .declare_function("sh7_entry", Linkage::Export, &signature)

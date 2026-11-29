@@ -1,10 +1,8 @@
 """`stage2_port_builder`: the Stage 2-built port builder (#2666).
 
-packages/vesper-port-builder (`vesper build --lib`'s interface, binding and
-object for one port) built by Stage 2, with no Rust compiler, then composed
-with the Cranelift component so the pinned wasmtime CLI runs it alone. With
-`builder_package`, it builds another builder the same way, such as
-packages/vesper-exe-builder (an executable's object, #2752):
+Builds the port builder, executable builder or CLI with a shared Stage 2
+compiler, then composes it with the Cranelift component so the pinned
+Wasmtime CLI can run it:
 
 1. The committed seed (bootstrap/stage2-seed, #2671) builds today's
    @vesper/stage2 (stage A).
@@ -12,70 +10,103 @@ packages/vesper-exe-builder (an executable's object, #2752):
    from the seed's backend; stage B's comes from today's, which frees the
    heap when a function returns a scalar, so stage B builds the port
    builder in about 2.2 GiB where stage A needs about 3.6 GiB.
-3. Stage B builds @vesper/port-builder into a component that imports
-   `vesper:cranelift/vcl`.
+3. Wasmtime precompiles Stage B once. The resulting compiler builds
+   @vesper/port-builder into a component that imports `vesper:cranelift/vcl`.
 4. `wac plug` links //crates/vesper-cranelift-component:component into it.
+   Wasmtime precompiles the composed port builder for the per-port actions.
 
-Stage 2 reads its sources through a WASI preopen, which refuses the absolute
-symlinks Bazel stages inputs as, so the packages are first copied into a
-tree of regular files (`expand_template` writes a copy). The harness and
-vesper_port.bzl run the result (`--config=stage2-ports`).
+The native port tool copies the declared package inputs inside each action's
+sandbox for the WASI preopen. Wasmtime cannot follow Bazel's per-file sandbox
+symlinks out of that preopen. The harness and vesper_port.bzl run the result
+(`--config=stage2-ports`).
 """
 
-_STAGE2_ARGV0 = "stage2"
-_ENTRY = "main"
-_STAGE2_PACKAGE = "packages/vesper-stage2"
-_BUILDER_PACKAGE = "packages/vesper-port-builder"
+load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-# The files Stage 2 reads: sources, manifests and `.vsys` libraries (all
-# text, which `expand_template` copies byte for byte).
+# These are the only file kinds Stage 2 reads while building a component.
 _READ = [".ves", ".toml", ".vsys"]
 
-def _copy_tree(ctx, root):
-    """Each package file as a regular file under `root`, by its repository path."""
-    copies = []
-    for f in ctx.files.packages:
-        if not any([f.basename.endswith(e) for e in _READ]):
-            continue
-        path = f.short_path
-        if not path.startswith("packages/"):
-            fail("%s is not under packages/" % path)
-        copy = ctx.actions.declare_file(root + path)
-        ctx.actions.expand_template(template = f, output = copy, substitutions = {})
-        copies.append(copy)
-    return copies
+Stage2CompilerInfo = provider(fields = {"precompiled": "The Stage 2 compiler precompiled for the execution platform."})
 
-def _stage2_run(ctx, compiler, tree_dir, tree, package, output, mnemonic, message):
-    # The tree is preopened as the guest's working directory, and the
-    # output's directory as /out (Stage 2 writes sidecars beside it).
+def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False):
+    files = [
+        f
+        for f in package.files.to_list()
+        if any([f.basename.endswith(e) for e in _READ])
+    ]
+    manifest = ctx.actions.declare_file(output.basename + ".sources")
+    ctx.actions.write(
+        manifest,
+        "".join(["%s\t%s\n" % (f.path, f.short_path) for f in files]),
+    )
     args = ctx.actions.args()
-    args.add("run")
-    args.add("--dir", tree_dir + "::.")
-    args.add("--dir", output.dirname + "::/out")
-    args.add("--argv0", _STAGE2_ARGV0)
+    args.add("--stage2-build-precompiled" if precompiled else "--stage2-build")
+    args.add(ctx.executable._wasmtime)
     args.add(compiler)
-    args.add(package)
-    args.add("/out/" + output.basename)
-    args.add(_ENTRY)
+    args.add(_package_path(package))
+    args.add(output)
+    args.add(manifest)
     ctx.actions.run(
-        executable = ctx.executable._wasmtime,
+        executable = ctx.executable._port_tool,
+        tools = [ctx.executable._wasmtime],
         arguments = [args],
-        inputs = tree + [compiler],
+        inputs = files + [compiler, manifest],
         outputs = [output],
         mnemonic = mnemonic,
         progress_message = message,
     )
 
-def _stage2_port_builder_impl(ctx):
-    root = ctx.label.name + "_tree/"
-    tree = _copy_tree(ctx, root)
-    tree_dir = ctx.bin_dir.path + "/" + (ctx.label.package + "/" if ctx.label.package else "") + root.rstrip("/")
+def _stage2_precompile(ctx, component, output):
+    args = ctx.actions.args()
+    args.add_all(["--stage2-precompile", ctx.executable._wasmtime, component, output])
+    ctx.actions.run(
+        executable = ctx.executable._port_tool,
+        tools = [ctx.executable._wasmtime],
+        arguments = [args],
+        inputs = [component],
+        outputs = [output],
+        mnemonic = "WasmtimePrecompile",
+        progress_message = "Precompiling %s with Wasmtime" % component.basename,
+    )
+
+def _package_path(package):
+    return package.manifest.short_path.rsplit("/", 1)[0]
+
+def _stage2_bootstrap_impl(ctx):
+    package = ctx.attr.package[VesperPackageInfo]
     stage_a = ctx.actions.declare_file(ctx.label.name + "_stage2.wasm")
-    _stage2_run(ctx, ctx.file.seed, tree_dir, tree, _STAGE2_PACKAGE, stage_a, "Stage2Self", "Building Stage 2 with the seed")
     stage_b = ctx.actions.declare_file(ctx.label.name + "_stage2b.wasm")
-    _stage2_run(ctx, stage_a, tree_dir, tree, _STAGE2_PACKAGE, stage_b, "Stage2SelfB", "Building Stage 2 with itself")
+    precompiled = ctx.actions.declare_file(ctx.label.name + "_stage2b.cwasm")
+    _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed")
+    _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself")
+    _stage2_precompile(ctx, stage_b, precompiled)
+    return [DefaultInfo(files = depset([stage_b])), Stage2CompilerInfo(precompiled = precompiled)]
+
+stage2_bootstrap = rule(
+    implementation = _stage2_bootstrap_impl,
+    doc = "Rebuild Stage 2 with the committed seed, then build it again with that compiler.",
+    attrs = {
+        "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
+        "seed": attr.label(allow_single_file = [".wasm"], mandatory = True),
+        "_port_tool": attr.label(
+            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_wasmtime": attr.label(
+            default = "@wasmtime//:wasmtime",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
+
+def _stage2_port_builder_impl(ctx):
+    package = ctx.attr.package[VesperPackageInfo]
     core = ctx.actions.declare_file(ctx.label.name + "_core.wasm")
-    _stage2_run(ctx, stage_b, tree_dir, tree, ctx.attr.builder_package, core, "Stage2PortBuilder", "Building %s with Stage 2" % ctx.attr.builder_package)
+    path = _package_path(package)
+    compiler = ctx.attr.compiler[Stage2CompilerInfo].precompiled
+    _stage2_run(ctx, compiler, package, core, "Stage2PortBuilder", "Building %s with Stage 2" % path, precompiled = True)
     out = ctx.outputs.out
     plug = ctx.actions.args()
     plug.add("plug", core)
@@ -90,36 +121,32 @@ def _stage2_port_builder_impl(ctx):
         inputs = [core, cranelift[0]],
         outputs = [out],
         mnemonic = "WacPlug",
-        progress_message = "Composing %s with the Cranelift component" % ctx.attr.builder_package,
+        progress_message = "Composing %s with the Cranelift component" % path,
     )
+    if ctx.outputs.precompiled:
+        _stage2_precompile(ctx, out, ctx.outputs.precompiled)
     return [DefaultInfo(files = depset([out]))]
 
 stage2_port_builder = rule(
     implementation = _stage2_port_builder_impl,
     doc = "packages/vesper-port-builder built by Stage 2 and composed with the Cranelift component.",
     attrs = {
-        "builder_package": attr.string(
-            default = _BUILDER_PACKAGE,
-            doc = "The package Stage 2 builds (packages/vesper-exe-builder for `//:vesper-exe-builder.wasm`, #2752).",
-        ),
+        "compiler": attr.label(providers = [Stage2CompilerInfo], mandatory = True),
+        "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "cranelift": attr.label(
             allow_files = True,
             mandatory = True,
             doc = "//crates/vesper-cranelift-component:component.",
         ),
         "out": attr.output(mandatory = True, doc = "The composed component (`//:vesper-port-builder.wasm`)."),
-        "packages": attr.label_list(
-            allow_files = True,
-            mandatory = True,
-            doc = "Every package file Stage 2 and the port builder read (under packages/).",
-        ),
-        "seed": attr.label(
-            allow_single_file = [".wasm"],
-            mandatory = True,
-            doc = "The committed Stage 2 seed.",
-        ),
+        "precompiled": attr.output(doc = "The composed component precompiled for the execution platform."),
         "_wac": attr.label(
             default = "@wac//:wac",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_port_tool": attr.label(
+            default = "//crates/vesper-port-harness:bin/vesper-port-build",
             executable = True,
             cfg = "exec",
         ),
