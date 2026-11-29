@@ -420,7 +420,7 @@ fn cli() -> Result<(), String> {
             };
             return write(output, format!("{syntax:#?}\n").as_bytes());
         }
-        None => vesper::forge_frontend::parse_compiler_input(&original, include_tests).map_err(
+        None => vesper::forge_frontend::parse_compiler_ast(&original, include_tests).map_err(
             |diagnostic| {
                 diagnostics(&input, &original, std::slice::from_ref(&diagnostic), json);
                 format!("{}: {}", diagnostic.code, diagnostic.message)

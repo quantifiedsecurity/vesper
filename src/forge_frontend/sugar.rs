@@ -40,7 +40,26 @@ pub fn parse_compiler_input(
     source: &str,
     include_tests: bool,
 ) -> Result<CompilerInput<'_>, Diagnostic> {
-    let parsed = parse(source, include_tests);
+    finish_compiler_input(source, include_tests, parse(source, include_tests))
+}
+
+/// Parse for a compiler command that consumes the AST and source map.
+pub fn parse_compiler_ast(
+    source: &str,
+    include_tests: bool,
+) -> Result<CompilerInput<'_>, Diagnostic> {
+    finish_compiler_input(
+        source,
+        include_tests,
+        parser::parse_for_compilation(source, include_tests),
+    )
+}
+
+fn finish_compiler_input(
+    source: &str,
+    include_tests: bool,
+    parsed: parser::Parse,
+) -> Result<CompilerInput<'_>, Diagnostic> {
     if parsed.diagnostics.is_empty() {
         return Ok((source.into(), parsed, Vec::new()));
     }

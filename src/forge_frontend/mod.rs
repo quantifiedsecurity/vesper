@@ -6,8 +6,8 @@ pub mod provenance;
 mod sugar;
 pub(crate) use sugar::parse_package_sugar;
 pub use sugar::{
-    CompilerInput, check_compiler_source, original_diagnostic, parse_compiler_input,
-    parse_compiler_source, parse_expanded_sugar,
+    CompilerInput, check_compiler_source, original_diagnostic, parse_compiler_ast,
+    parse_compiler_input, parse_compiler_source, parse_expanded_sugar,
 };
 
 use crate::{

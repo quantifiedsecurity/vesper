@@ -3,7 +3,7 @@ use crate::{
     ast::*,
     lexer::{self, Token, TokenKind as K},
 };
-use rowan::{GreenNode, GreenNodeBuilder, Language, SyntaxKind};
+use rowan::{Checkpoint, GreenNode, GreenNodeBuilder, Language, SyntaxKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VesperLanguage {}
@@ -153,7 +153,15 @@ pub fn parse_surface_cst(
     limits: ParseLimits,
     include_tests: bool,
 ) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(source, limits, include_tests, true, None, false)
+    parse_module_profile(
+        source,
+        limits,
+        include_tests,
+        true,
+        None,
+        false,
+        SyntaxMode::Lossless,
+    )
 }
 
 /// Parse a surface module with a separate resource budget for validating
@@ -325,21 +333,31 @@ fn parse_table() -> &'static ParseTable {
 
 /// [`parse`] by the Rust parser, whatever table is installed.
 pub fn rust_parse(source: &str) -> Parse {
-    parse_module(source, false)
+    parse_module(source, false, SyntaxMode::Lossless)
 }
 
 /// Parse a module with its test-only declarations enabled.
 pub fn parse_for_tests(source: &str) -> Parse {
-    parse_module(source, true)
+    parse_module(source, true, SyntaxMode::Lossless)
 }
 
-fn parse_module(source: &str, include_tests: bool) -> Parse {
-    match parse_module_with_limits(source, ParseLimits::default(), include_tests, None) {
+/// Parse for a consumer that only reads the module and diagnostics. The Rust
+/// parser supplies an empty CST. Installed parsers keep their usual entry point.
+pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
+    if !include_tests && let Some(table) = PARSE_TABLE.get() {
+        return (table.parse)(source);
+    }
+    parse_module(source, include_tests, SyntaxMode::Compilation)
+}
+
+fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse {
+    let limits = ParseLimits::default();
+    match parse_module_profile(source, limits, include_tests, false, None, false, syntax) {
         Ok(parsed) => parsed,
         Err(mut limit) => {
             let retained = lexer::prefix_boundary(source, ParseLimits::default().max_source_bytes);
             limit.retained_bytes = retained;
-            let mut builder = GreenNodeBuilder::new();
+            let mut builder = SyntaxBuilder::new(syntax);
             builder.start_node(MODULE);
             if retained != 0 {
                 builder.token(SyntaxKind(K::Error as u16), &source[..retained]);
@@ -373,19 +391,36 @@ fn parse_module_with_limits(
         macros.is_some(),
         macros,
         false,
+        SyntaxMode::Lossless,
     )
 }
 
 /// A typed sugar hole is detached from its macro declarations. Check its
 /// grammar here; the whole-module surface pass owns macro identity and arity.
 pub(crate) fn parse_sugar_fragment(source: &str) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(source, ParseLimits::default(), false, true, None, false)
+    parse_module_profile(
+        source,
+        ParseLimits::default(),
+        false,
+        true,
+        None,
+        false,
+        SyntaxMode::Lossless,
+    )
 }
 
 /// Preserve nested phrase operands and block bodies for template binding analysis.
 /// This private representation never reaches type checking or execution.
 pub(crate) fn parse_template_scopes(source: &str) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(source, ParseLimits::default(), true, true, None, true)
+    parse_module_profile(
+        source,
+        ParseLimits::default(),
+        true,
+        true,
+        None,
+        true,
+        SyntaxMode::Lossless,
+    )
 }
 
 /// [`parse_template_scopes`], the parse of sugar template scopes, for
@@ -403,6 +438,7 @@ fn parse_module_profile(
     surface: bool,
     macros: Option<crate::macro_source::Limits>,
     template_scopes: bool,
+    syntax: SyntaxMode,
 ) -> Result<Parse, lexer::LexLimit> {
     let lex_limits = lexer::LexLimits {
         max_source_bytes: limits.max_source_bytes,
@@ -428,7 +464,7 @@ fn parse_module_profile(
         lexer::lex_with_limits(source, lex_limits)?
     };
     if limit.is_some() {
-        let mut builder = GreenNodeBuilder::new();
+        let mut builder = SyntaxBuilder::new(syntax);
         builder.start_node(MODULE);
         for token in &tokens {
             if token.kind != K::Eof {
@@ -456,7 +492,7 @@ fn parse_module_profile(
         source,
         tokens,
         pos: 0,
-        builder: GreenNodeBuilder::new(),
+        builder: SyntaxBuilder::new(syntax),
         diagnostics,
         no_struct: false,
         row_names: Default::default(),
@@ -549,6 +585,55 @@ enum BracketType {
     Projection,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyntaxMode {
+    Lossless,
+    Compilation,
+}
+
+struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
+
+impl SyntaxBuilder {
+    fn new(mode: SyntaxMode) -> Self {
+        Self((mode == SyntaxMode::Lossless).then(GreenNodeBuilder::new))
+    }
+
+    fn start_node(&mut self, kind: SyntaxKind) {
+        if let Some(builder) = &mut self.0 {
+            builder.start_node(kind);
+        }
+    }
+
+    fn finish_node(&mut self) {
+        if let Some(builder) = &mut self.0 {
+            builder.finish_node();
+        }
+    }
+
+    fn token(&mut self, kind: SyntaxKind, text: &str) {
+        if let Some(builder) = &mut self.0 {
+            builder.token(kind, text);
+        }
+    }
+
+    fn checkpoint(&self) -> Option<Checkpoint> {
+        self.0.as_ref().map(GreenNodeBuilder::checkpoint)
+    }
+
+    fn start_node_at(&mut self, checkpoint: Option<Checkpoint>, kind: SyntaxKind) {
+        if let (Some(builder), Some(checkpoint)) = (&mut self.0, checkpoint) {
+            builder.start_node_at(checkpoint, kind);
+        }
+    }
+
+    fn finish(self) -> GreenNode {
+        static EMPTY: std::sync::LazyLock<GreenNode> =
+            std::sync::LazyLock::new(|| GreenNode::new(MODULE, std::iter::empty()));
+        self.0
+            .map_or_else(|| EMPTY.clone(), GreenNodeBuilder::finish)
+    }
+}
+
 struct Parser<'a> {
     surface: bool,
     template_scopes: bool,
@@ -557,7 +642,7 @@ struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     pos: usize,
-    builder: GreenNodeBuilder<'static>,
+    builder: SyntaxBuilder,
     diagnostics: Vec<Diagnostic>,
     no_struct: bool,
     row_names: std::collections::BTreeSet<String>,

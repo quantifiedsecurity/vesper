@@ -1256,10 +1256,8 @@ impl Loader<'_> {
                         green: crate::parser::parse("").green,
                         diagnostics: vec![],
                     }
-                } else if include_tests {
-                    crate::parser::parse_for_tests(&text)
                 } else {
-                    crate::parser::parse(&text)
+                    crate::parser::parse_for_compilation(&text, include_tests)
                 };
                 (text, parsed)
             };
