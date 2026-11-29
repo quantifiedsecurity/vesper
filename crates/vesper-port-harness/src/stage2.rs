@@ -291,17 +291,19 @@ pub const EXE_OBJECT_PARKED: u64 = 7;
 /// run of the builder that reads the files the phases before it parked
 /// beside the object. A package whose whole build outgrows Stage 2's 4 GiB
 /// memory in one run is built this way.
-pub const EXE_PHASES: [&str; 6] = [
+pub const EXE_PHASES: [&str; 8] = [
     "walk",
     "inline-input",
     "inline",
     "inline-apply",
     "hoist",
+    "facts",
+    "main",
     "object",
 ];
 
 /// The files the phases park beside the object (`<object><suffix>`).
-pub const EXE_PHASE_SUFFIXES: [&str; 3] = [".walk", ".inline", ".words"];
+pub const EXE_PHASE_SUFFIXES: [&str; 5] = [".walk", ".inline", ".words", ".facts", ".main"];
 
 /// One executable object the exe builder makes: `vesper build`'s object
 /// for the package's `main`, before the link.
