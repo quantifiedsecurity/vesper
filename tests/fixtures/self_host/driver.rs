@@ -462,6 +462,8 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     // crates/vesper-hybrid/modules above before it moved:
                     // `pub fn` exports, `fmt` sugar and linear effects.
                     || path.ends_with("packages/vesper-driver-passes")
+                    // Its front (#2922), split out of it.
+                    || path.ends_with("packages/vesper-driver-front")
                 {
                     continue;
                 }
