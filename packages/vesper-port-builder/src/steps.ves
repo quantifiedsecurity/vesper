@@ -1,0 +1,168 @@
+// @vesper/port-builder::steps: `vesper build --lib`'s three steps, which
+// @vesper/port-builder's `main` and the Rust-free `vesper build --lib`
+// (packages/vesper-cli, hybrid deletion lane E3, #2918) both run.
+//
+// Stage 2's self-built heap frees nothing on its own, and two front ends
+// (the export plan's, then the calls input's) do not fit in one 4 GiB
+// memory, so each step parks what the next one needs at the object's path
+// and the caller frees the step's heap (`stage2_heap_mark` and
+// `stage2_heap_reset`) between them:
+//
+// 1. `export_step` writes the interface JSON and the Rust binding where
+//    asked, and parks @vesper/native-lib's view of the interface.
+// 2. `request_step` reads that back and parks @vesper/native-lib's
+//    request (@vesper/export-build `native_request`).
+// 3. `object_step` reads the request back and writes the object, or
+//    native-lib's error, over it.
+use @vesper/export-build::{DECLINE_NONE, export_files_dir};
+use @vesper/export-build::native_request::{native_request};
+use @vesper/native-lib::{library_object_bytes};
+use @vesper-std/fs::{IoError, read_path, write_path};
+
+// The object was written.
+pub const OBJECT_BUILT: u64 = 0;
+// Stage 2's front end made no calls input for the library; the object
+// path holds why (empty when the parked interface did not read back).
+pub const OBJECT_NO_CALLS: u64 = 1;
+// @vesper/native-lib answered with an error, which the object path holds.
+pub const OBJECT_FAILED: u64 = 2;
+// The export outputs were declined, so the object was not attempted.
+pub const OBJECT_SKIPPED: u64 = 3;
+// @vesper/native-lib trapped (Stage 2's memory ran out): the builder's run
+// fails with this status written.
+pub const OBJECT_TRAPPED: u64 = 4;
+
+// A step's answer when a file could not be read or written (beyond every
+// `DECLINE_*` and `OBJECT_*`).
+pub const EXPORT_IO: u64 = 255;
+
+// The bytes of a request or status word.
+const WORD_BYTES: u64 = 8;
+
+fn put_word(inout out: ChunkSeq[u8], v: u64) {
+    let at = out.len();
+    out.resize(wrapping_add(at, WORD_BYTES), 0);
+    let ok = out.try_write_u64_le(at, v);
+}
+
+fn put_bytes(inout out: ChunkSeq[u8], in b: Slice[u8]) {
+    put_word(inout out, b.len());
+    out.extend(in b);
+}
+
+// The export outputs of the library at `root`: writes the interface to
+// `interface` and the binding to `binding` (each only when `write_interface`
+// or `write_binding`), and parks @vesper/native-lib's view of the
+// interface at `object`. @vesper/export-build's `DECLINE_*`, or `EXPORT_IO`
+// when a file could not be written.
+pub fn export_step(
+    in root: Slice[u8],
+    in library: Slice[u8],
+    in triple: Slice[u8],
+    has_types: bool,
+    in types: Slice[u8],
+    in object: Slice[u8],
+    write_interface: bool,
+    in interface: Slice[u8],
+    write_binding: bool,
+    in binding: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let files = export_files_dir(in root, in library, in triple, has_types, in types);
+    if files.declined != DECLINE_NONE {
+        return widen_u64(files.declined);
+    }
+    handle Fail[IoError] in {
+        if write_interface {
+            write_path(in interface, in files.interface.as_slice());
+        }
+        if write_binding {
+            write_path(in binding, in files.binding.as_slice());
+        }
+        // The parked interface: its length, its bytes, then the instance
+        // wrappers' source.
+        let mut parked: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_bytes(inout parked, in files.native.as_slice());
+        parked.extend(in files.wrappers.as_slice());
+        write_path(in object, in parked.as_slice());
+        widen_u64(DECLINE_NONE)
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+// The interface `export_step` parked at `object` (@vesper/native-lib's
+// view, `ExportFiles.native`), or `None` when it does not read back.
+pub fn parked_interface(in object: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let parked = handle Fail[IoError] in {
+        read_path(in object)
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
+    let start = WORD_BYTES;
+    let end = wrapping_add(start, n);
+    if parked.len() < WORD_BYTES || end < start || end > parked.len() {
+        return Option::None;
+    }
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in parked[start..end]);
+    Option::Some(out)
+}
+
+// Parks the request for the library at `root` (whose interface is parked
+// at `object`) at `object`, as @vesper/export-build's `native_request`
+// makes it or read from the `request` file when `has_request`.
+// `OBJECT_BUILT` when it was parked, else why not, or `EXPORT_IO` when a
+// file could not be read or written.
+pub fn request_step(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    has_request: bool,
+    in request: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let (reason, req) = if has_request {
+            (OBJECT_BUILT, read_path(in request))
+        } else {
+            let parked = read_path(in object);
+            let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
+            let start = WORD_BYTES;
+            let end = wrapping_add(start, n);
+            if end < start || end > parked.len() {
+                (OBJECT_NO_CALLS, ChunkSeq::new[u8]())
+            } else {
+                let (made, req) = native_request(
+                    in root,
+                    in triple,
+                    in parked[start..end],
+                    in parked[end..parked.len()]
+                );
+                (if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }, req)
+            }
+        };
+        write_path(in object, in req.as_slice());
+        reason
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+// The object for the request `request_step` parked at `object`, written
+// over it: `OBJECT_BUILT`, or `OBJECT_FAILED` with native-lib's error
+// written there instead, or `EXPORT_IO`.
+pub fn object_step(in object: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    handle Fail[IoError] in {
+        let req = read_path(in object);
+        // A refused object's path holds native-lib's error instead.
+        let (built, bytes) = library_object_bytes(in req.as_slice());
+        write_path(in object, in bytes.as_slice());
+        if built { OBJECT_BUILT } else { OBJECT_FAILED }
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
