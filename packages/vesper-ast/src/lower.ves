@@ -27,7 +27,7 @@ use self::{
     AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode, UseNameNode, list_len,
     list_at, expr_at, pat_at, type_at, lit_at, type_name
 };
-use self::text::{parse_float, decode_string};
+use self::text::{parse_float, parse_f32, decode_string};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::{P};
@@ -36,7 +36,7 @@ use @vesper/front::lex::{
     trivia_kind
 };
 use @vesper/front::diag::{diags_new};
-use @vesper/front::util::{character_scalar};
+use @vesper/front::util::{character_scalar, integer_suffix_start};
 use @vesper/front::parse::{
     hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
     parse_tokens, sugar_operator_at, integer_word, integer_wide
@@ -52,7 +52,7 @@ use @vesper/front::kinds::{
     k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp, k_caret, k_shl,
     k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
     k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap,
-    k_cast_check, k_cast_saturating, k_character, k_byte
+    k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
@@ -609,14 +609,21 @@ fn literal(inout l: L) -> u32 {
         let end = wrapping_sub(tend(in l, i), 1);
         let scalar = character_scalar(in l.p.src.as_slice(), start, end, is_byte).unwrap_or(0);
         lit(inout l, 1, false, widen_u64(scalar))
-    } else if k == k_int() {
+    } else if k == k_int() || k == k_suffixed_int() {
         let i = bump(inout l);
-        let (ok, v) = int_value(in l, i);
+        let p = tstart(in l, i);
+        let end = tend(in l, i);
+        let digit_end = if k == k_suffixed_int() {
+            integer_suffix_start(in l.p.src.as_slice(), p, end)
+        } else {
+            end
+        };
+        let (ok, v) = integer_word(in l.p.src.as_slice(), p, digit_end);
         if ok {
             return lit(inout l, 1, false, v);
         }
-        // `Literal::int`: an Int up to `i128::MAX`, a WideInt above.
-        let wide = match integer_wide(in l.p.src.as_slice(), tstart(in l, i), tend(in l, i)) {
+        // The largest positive values remain WideInt in the AST.
+        let wide = match integer_wide(in l.p.src.as_slice(), p, digit_end) {
             Option::Some(v) => v,
             Option::None => return lit(inout l, 1, false, 0),
         };
@@ -627,9 +634,23 @@ fn literal(inout l: L) -> u32 {
         } else {
             lit_wide(inout l, 1, false, lo, hi)
         }
-    } else if k == k_float() {
+    } else if k == k_float() || k == k_suffixed_float() {
         let i = bump(inout l);
-        let bits = parse_float(in l.p.src, tstart(in l, i), tend(in l, i));
+        let start = tstart(in l, i);
+        let end = tend(in l, i);
+        let suffix_length: u64 = 3;
+        let digit_end = if k == k_suffixed_float() {
+            wrapping_sub(end, suffix_length)
+        } else {
+            end
+        };
+        let bits = if k == k_suffixed_float()
+            && u8_at(in l.p.src, wrapping_add(digit_end, 1)) == 51
+        {
+            parse_f32(in l.p.src, start, digit_end)
+        } else {
+            parse_float(in l.p.src, start, digit_end)
+        };
         lit(inout l, 2, false, bits)
     } else if k == k_true() {
         bump(inout l);
@@ -3364,10 +3385,22 @@ fn binary(inout l: L, min: u8) -> u32 {
         let start = cur_start(in l);
         let oi = bump(inout l);
         let op = tok_name(inout l, oi);
+        let token = idx(in l, 0);
+        let suffix_operand = kind(in l) == k_suffixed_int();
         let v = binary(inout l, 24);
         let vn = ex(in l, v);
         let end = l.last;
-        if k == k_minus() && vn.kind == 1 && negatable(lit_at(in l.ast, vn.a)) {
+        if k == k_minus()
+            && suffix_operand
+            && vn.kind == 10
+            && w(vn.start) == tstart(in l, token)
+            && w(vn.end) == tend(in l, token)
+        {
+            let operand = ex(in l, vn.b);
+            let n = negate(inout l, operand.a);
+            let numeric = mk(inout l, 1, w(operand.start), w(operand.end), n, none(), none());
+            mk(inout l, 10, start, end, vn.a, numeric, none())
+        } else if k == k_minus() && vn.kind == 1 && negatable(lit_at(in l.ast, vn.a)) {
             let n = negate(inout l, vn.a);
             mk(inout l, 1, start, end, n, none(), none())
         } else {
@@ -3541,6 +3574,28 @@ fn primary(inout l: L) -> u32 {
             } else {
                 l.s.widen_character
             };
+            let operand = mk(inout l, 1, start, start, li, none(), none());
+            return mk(inout l, 10, start, end, op, operand, none());
+        }
+        if token_kind == k_suffixed_int() || token_kind == k_suffixed_float() {
+            let suffix = if token_kind == k_suffixed_int() {
+                integer_suffix_start(in l.p.src.as_slice(), start, end)
+            } else {
+                wrapping_sub(end, 3)
+            };
+            let kind = intern_text(inout l, suffix, end);
+            l.buf.clear();
+            l.buf.push_str(
+                in (
+                    if token_kind == k_suffixed_int() {
+                        "widen_"
+                    } else {
+                        "nearest_"
+                    }
+                )
+            );
+            push_name(inout l, kind);
+            let op = intern_buf(inout l);
             let operand = mk(inout l, 1, start, start, li, none(), none());
             return mk(inout l, 10, start, end, op, operand, none());
         }
@@ -3839,14 +3894,20 @@ fn pattern(inout l: L) -> u32 {
     if li != none() {
         let v = if negative { negate(inout l, li) } else { li };
         let end = l.last;
-        let integer_kind = if token_kind == k_character() {
+        let literal_kind = if token_kind == k_character() {
             l.ast.names.intern(in "u32").id()
         } else if token_kind == k_byte() {
             l.ast.names.intern(in "u8").id()
+        } else if token_kind == k_suffixed_int() {
+            let suffix = integer_suffix_start(in l.p.src.as_slice(), start, end);
+            intern_text(inout l, suffix, end)
+        } else if token_kind == k_suffixed_float() {
+            let float_suffix_length: u64 = 3;
+            intern_text(inout l, wrapping_sub(end, float_suffix_length), end)
         } else {
             none()
         };
-        return mkp(inout l, 3, start, end, v, integer_kind, none());
+        return mkp(inout l, 3, start, end, v, literal_kind, none());
     }
     let k = kind(in l);
     if at_path_root(in l) {

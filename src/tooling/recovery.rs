@@ -1202,6 +1202,7 @@ mod budget_tests {
         assert_eq!(scope.len(), 2);
         let pat = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Bind("name".into()),
             span: 0..0,
         };

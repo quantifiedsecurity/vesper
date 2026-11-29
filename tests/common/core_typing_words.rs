@@ -50,6 +50,7 @@ pub const LIT_BOOL: u64 = 2;
 pub const LIT_WIDE_INT: u64 = 3;
 pub const LIT_TYPED_INT: u64 = 4;
 pub const LIT_STRING: u64 = 5;
+pub const LIT_TYPED_FLOAT: u64 = 6;
 
 const U_CONVERT: u64 = 4;
 
@@ -142,6 +143,16 @@ fn encode_pattern(e: &mut Enc, p: &Pattern, out: &mut Vec<u64>) {
             out.extend([4, s, t]);
             if let Some(kind) = p.integer_kind {
                 out.extend([LIT_TYPED_INT, e.name(kind.name())]);
+                let (negative, magnitude) = match l {
+                    Literal::Int(n) => (*n < 0, n.unsigned_abs()),
+                    Literal::WideInt(n) => (false, *n),
+                    _ => unreachable!("typed integer pattern"),
+                };
+                out.extend(wide_words(negative, magnitude));
+                return;
+            }
+            if let Some(kind) = p.float_kind {
+                out.extend([LIT_TYPED_FLOAT, e.name(kind.name())]);
                 return;
             }
             // The literal's type (`literal_type`), for `bind_mode`. An

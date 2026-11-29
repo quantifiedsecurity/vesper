@@ -1342,6 +1342,7 @@ fn splice(
                 op: Op::Bind {
                     pattern: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(rename.names[&p.name].clone()),
                         span: call.span.clone(),
                     },

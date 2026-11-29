@@ -64,6 +64,28 @@ fn typed_constant_pattern_checks_the_scrutinee() {
     );
 }
 
+#[test]
+fn suffixed_patterns_check_kind_and_range() {
+    let source = "fn f(x: u8) { match x { 256u8 => (), _ => () } }
+                  fn g(x: f32) { match x { 1f64 => (), _ => () } }
+                  fn h(x: f32) { match x { -1.5f32 => (), _ => () } }
+                  fn text(in x: String) { match x { \"word\" => (), _ => () } }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let module = parsed.module;
+    let (world, errors) = World::collect(&module);
+    assert!(errors.is_empty());
+    let result = package()
+        .entry("core_typing_exprs", true)
+        .text(&exprs_input(&world, &module));
+    let codes = result
+        .lines()
+        .filter_map(|line| line.strip_prefix("D "))
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(codes, ["E0209", "E0200"], "{result}");
+}
+
 /// A `break` whose value breaks out of the same loop keeps the inner
 /// break's result: the frame is read again after the value is checked.
 #[test]

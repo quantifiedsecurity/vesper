@@ -1724,6 +1724,7 @@ impl Dec<'_> {
         if depth > 512 {
             return Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span,
             };
@@ -1757,6 +1758,7 @@ impl Dec<'_> {
             kind,
             span,
             integer_kind: None,
+            float_kind: None,
         }
     }
 

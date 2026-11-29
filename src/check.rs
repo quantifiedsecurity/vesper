@@ -4903,6 +4903,25 @@ impl Checker<'_> {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
                 let lt = if let Some(kind) = p.integer_kind {
+                    let out_of_range = match l {
+                        Literal::Int(n) if !kind.fits(*n) => Some(n.to_string()),
+                        Literal::WideInt(n) if kind != crate::numeric::IntegerKind::U128 => {
+                            Some(n.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = out_of_range {
+                        self.error(
+                            "E0209",
+                            format!(
+                                "integer literal {n} is outside the range of {}",
+                                kind.name()
+                            ),
+                            p.span.clone(),
+                        );
+                    }
+                    kind.ty()
+                } else if let Some(kind) = p.float_kind {
                     kind.ty()
                 } else if matches!(l, Literal::Float(_))
                     && crate::numeric::FloatKind::from_type(ty)
@@ -5859,6 +5878,7 @@ fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: u
                     .iter()
                     .map(|_| Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Wild,
                         span: p.span.clone(),
                     })

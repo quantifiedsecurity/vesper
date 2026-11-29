@@ -831,6 +831,7 @@ impl<'a> Parser<'a> {
     fn placeholder_pattern(&self) -> Pattern {
         Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: self.start()..self.start(),
         }
@@ -913,6 +914,8 @@ impl<'a> Parser<'a> {
             | K::String
             | K::Character
             | K::Byte
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::LBrace
@@ -2698,6 +2701,7 @@ impl<'a> Parser<'a> {
         });
         let outer_pat = Pattern {
             integer_kind: None,
+            float_kind: None,
             span: pat.span.clone(),
             kind: PatternKind::Tuple(binders),
         };
@@ -2713,6 +2717,7 @@ impl<'a> Parser<'a> {
                     statements: vec![Statement::Let {
                         pat: Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             span: point.clone(),
                             kind: PatternKind::Bind(name.clone()),
                         },
@@ -2731,6 +2736,7 @@ impl<'a> Parser<'a> {
 
         let wildcard = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: else_keyword.clone(),
         };
@@ -2743,6 +2749,7 @@ impl<'a> Parser<'a> {
                 statements: vec![Statement::Let {
                     pat: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         span: point.clone(),
                         kind: PatternKind::Bind(name.clone()),
                     },
@@ -3000,6 +3007,7 @@ impl<'a> Parser<'a> {
             });
             let wild = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: keyword,
             };
@@ -3184,17 +3192,20 @@ impl<'a> Parser<'a> {
         let at = body.span.end.saturating_sub(1)..body.span.end;
         let value = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Bind(binder.clone()),
             span: at.clone(),
         };
         let pat = if stateful {
             let state = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: at.clone(),
             };
             Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Tuple(vec![value, state]),
                 span: at.clone(),
             }
@@ -3275,9 +3286,26 @@ impl<'a> Parser<'a> {
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
             let start = self.start();
             let op = self.bump();
+            let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
             let v = self.binary(24);
             let kind = if op == "-" {
                 match v.kind {
+                    ExprKind::Unary(conversion, mut literal)
+                        if suffixed_integer.as_ref() == Some(&v.span) =>
+                    {
+                        literal.kind = ExprKind::Literal(match literal.kind {
+                            ExprKind::Literal(Literal::Int(n)) => Literal::Int(-n),
+                            ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
+                                Literal::Int(i128::MIN)
+                            }
+                            ExprKind::Literal(Literal::WideInt(_)) => {
+                                self.error("integer literal exceeds i128 range when negated");
+                                Literal::Int(0)
+                            }
+                            _ => unreachable!("a suffixed integer contains an integer literal"),
+                        });
+                        ExprKind::Unary(conversion, literal)
+                    }
                     // `i128::MIN` has no negation: `- -170..728` stays a
                     // unary minus (and overflows when checked).
                     ExprKind::Literal(Literal::Int(n)) if n != i128::MIN => {
@@ -3546,8 +3574,14 @@ impl<'a> Parser<'a> {
                 let scalar = character_scalar(&text, kind).unwrap_or(0);
                 Some(Literal::Int(i128::from(scalar)))
             }
-            K::Int => {
-                let n = lexer::integer_magnitude(self.bump());
+            token_kind @ (K::Int | K::SuffixedInt) => {
+                let token = self.bump();
+                let digits = if token_kind == K::SuffixedInt {
+                    lexer::integer_suffix(&token).map_or(token.as_str(), |(digits, _)| digits)
+                } else {
+                    token.as_str()
+                };
+                let n = lexer::integer_magnitude(digits.to_owned());
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -3556,10 +3590,19 @@ impl<'a> Parser<'a> {
                     }
                 })
             }
-            K::Float => {
-                let mut s = self.bump();
-                s.retain(|c| c != '_');
-                Some(Literal::Float(s.parse().unwrap_or(0.0)))
+            K::Float | K::SuffixedFloat => {
+                let token = self.bump();
+                let (digits, kind) = lexer::float_suffix(&token)
+                    .map_or((token.as_str(), None), |(digits, kind)| {
+                        (digits, Some(kind))
+                    });
+                let digits = digits.replace('_', "");
+                let value = if kind == Some(vesper_core::numeric::FloatKind::F32) {
+                    f64::from(digits.parse::<f32>().unwrap_or(0.0))
+                } else {
+                    digits.parse::<f64>().unwrap_or(0.0)
+                };
+                Some(Literal::Float(value))
             }
             K::True => {
                 self.bump_token();
@@ -3596,11 +3639,28 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
-        let numeric_kind = character_kind(self.kind());
+        let conversion = character_kind(self.kind())
+            .or_else(|| {
+                if self.at(K::SuffixedInt) {
+                    lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+                } else {
+                    None
+                }
+            })
+            .map(|kind| vesper_core::numeric::Conversion::Widen.name(kind))
+            .or_else(|| {
+                if self.at(K::SuffixedFloat) {
+                    lexer::float_suffix(self.text(0)).map(|(_, kind)| {
+                        vesper_core::numeric::float::FloatConversion::Nearest.name(kind)
+                    })
+                } else {
+                    None
+                }
+            });
         let kind = if let Some(l) = self.literal() {
-            if let Some(kind) = numeric_kind {
+            if let Some(op) = conversion {
                 ExprKind::Unary(
-                    vesper_core::numeric::Conversion::Widen.name(kind),
+                    op,
                     Box::new(Expr {
                         kind: ExprKind::Literal(l),
                         span: start..start,
@@ -3848,7 +3908,18 @@ impl<'a> Parser<'a> {
         self.builder.start_node(PATTERN);
         let start = self.start();
         let negative = self.eat(K::Minus);
-        let integer_kind = character_kind(self.kind());
+        let integer_kind = character_kind(self.kind()).or_else(|| {
+            if self.at(K::SuffixedInt) {
+                lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+            } else {
+                None
+            }
+        });
+        let float_kind = if self.at(K::SuffixedFloat) {
+            lexer::float_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
         let kind = if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
@@ -3923,6 +3994,7 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
         Pattern {
             integer_kind,
+            float_kind,
             kind,
             span: start..self.end(),
         }
@@ -3946,6 +4018,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(field.clone()),
                         span: start..self.end(),
                     }
@@ -4346,6 +4419,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
         statements: vec![Statement::Let {
             pat: Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Bind(ARRAY_SPLAT_BINDING.into()),
                 span: value.span.clone(),
             },

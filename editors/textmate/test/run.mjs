@@ -49,6 +49,8 @@ const RULES = [
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
   ["lower", /[a-z_][A-Za-z0-9_]*/y],
+  ["number", /(?:0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*)(?:[iu](?:128|64|32|16|8|size))/y],
+  ["number", /[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?f(?:32|64)/y],
   ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
   ["number", /0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*/y],
   ["string", /r(#*)"[\s\S]*?"\1/y],
@@ -174,6 +176,12 @@ for (const escape of ["\\x41", "\\u{41}", "\\0"]) {
 }
 assert(probeScopes[literalProbe.indexOf("\\q")].includes("invalid.illegal.escape.vesper"));
 assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("invalid.illegal.escape.vesper"));
+const suffixProbe = "0xff_u8 -128i8 1_000u64 1.0f32 2e-3f64";
+const suffixScopes = scopes(suffixProbe);
+for (const literal of ["0xff_u8", "128i8", "1_000u64", "1.0f32", "2e-3f64"]) {
+  const at = suffixProbe.indexOf(literal);
+  assert(suffixScopes.slice(at, at + literal.length).every(want.number), literal);
+}
 const characterProbe = "'λ' b'\\xFF' '\\u{1F642}' b'\\u{65}'";
 const characterScopes = scopes(characterProbe);
 assert(characterScopes[characterProbe.indexOf("λ")].includes("string.quoted.single.vesper"));

@@ -347,6 +347,7 @@ impl Rewriter<'_> {
                     let name = format!("{HIDDEN_PREFIX}{k}_{suffix}");
                     let pat = Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(name.clone()),
                         span: self.fresh(),
                     };
@@ -373,6 +374,7 @@ impl Rewriter<'_> {
                 let name = seq_name(k);
                 let pat = Pattern {
                     integer_kind: None,
+                    float_kind: None,
                     kind: PatternKind::Bind(name.clone()),
                     span: self.fresh(),
                 };
@@ -388,6 +390,7 @@ impl Rewriter<'_> {
                 let name = seq_name(k);
                 let pat = Pattern {
                     integer_kind: None,
+                    float_kind: None,
                     kind: PatternKind::Bind(name.clone()),
                     span: self.fresh(),
                 };
@@ -419,6 +422,7 @@ impl Rewriter<'_> {
                             kind: p,
                             span,
                             integer_kind: None,
+                            float_kind: None,
                         },
                         item,
                     ));
@@ -478,6 +482,7 @@ impl Rewriter<'_> {
                 } else {
                     let payload = Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(element.clone()),
                         span: self.fresh(),
                     };
@@ -485,6 +490,7 @@ impl Rewriter<'_> {
                 };
                 let some = Pattern {
                     integer_kind: None,
+                    float_kind: None,
                     kind: PatternKind::Constructor {
                         name: "Option::Some".into(),
                         fields: vec![("0".into(), payload)],
@@ -495,6 +501,7 @@ impl Rewriter<'_> {
                 let value = self.name(&element);
                 let none = Pattern {
                     integer_kind: None,
+                    float_kind: None,
                     kind: PatternKind::Wild,
                     span: self.fresh(),
                 };
@@ -538,6 +545,7 @@ impl Rewriter<'_> {
         let body = self.node(inner);
         let index_pat = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Bind(index),
             span: self.fresh(),
         };

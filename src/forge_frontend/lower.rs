@@ -719,6 +719,7 @@ impl<'a> Builder<'a> {
                             let name = name.clone();
                             let pat = Pattern {
                                 integer_kind: None,
+                                float_kind: None,
                                 kind: PatternKind::Bind(name),
                                 span: self.anchor(*binder, depth + 1)?,
                             };
