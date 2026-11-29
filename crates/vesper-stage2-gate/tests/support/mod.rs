@@ -6,6 +6,7 @@
 //! gate starts from.
 #![allow(dead_code)]
 
+pub mod cli;
 pub mod packages;
 pub mod programs;
 
