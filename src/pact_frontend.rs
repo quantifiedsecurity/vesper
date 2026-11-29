@@ -450,11 +450,6 @@ pub struct DeclarationPassTable {
     pub diagnostics: fn(&Module, &World, &PackageIdentity) -> Option<Vec<Diagnostic>>,
 }
 
-/// The Rust declaration pass, the default [`DeclarationPassTable`].
-pub const RUST_DECLARATION_PASS: DeclarationPassTable = DeclarationPassTable {
-    diagnostics: rust_declaration_diagnostics,
-};
-
 static DECLARATION_PASS: std::sync::OnceLock<DeclarationPassTable> = std::sync::OnceLock::new();
 
 /// Runs the declaration pass through `table` for the rest of the process.
