@@ -246,10 +246,12 @@ fn standard_path(library: &str) -> Result<String, String> {
         PathBuf::from(base).join(library)
     } else {
         let exe = std::env::current_exe().map_err(invalid)?;
-        let source_checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join(STD_DIR);
+        let source_checkout = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+        let current_dir = std::env::current_dir().ok();
         exe.ancestors()
+            .chain(source_checkout.as_deref())
+            .chain(current_dir.as_deref().into_iter().flat_map(Path::ancestors))
             .flat_map(|base| [base.join(STD_DIR), base.join("share/vesper/std")])
-            .chain([source_checkout])
             .map(|base| base.join(library))
             .find(|path| path.join("Loom.toml").is_file())
             .ok_or_else(|| {
