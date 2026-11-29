@@ -48,7 +48,7 @@ impl Checker<'_> {
             return Some(self.vector_slice_io(name, intrinsic, types, args, env, span, expected));
         }
         for a in args {
-            if a.pass != Pass::In || a.explicit {
+            if a.pass != Pass::In {
                 self.error(
                     "E0308",
                     format!("'{name}' takes its operands by value"),
@@ -344,7 +344,7 @@ impl Checker<'_> {
         }
         let u64t = Type::named("u64");
         let at = &args[1];
-        if at.pass != Pass::In || at.explicit {
+        if at.pass != Pass::In {
             self.error(
                 "E0308",
                 format!("'{name}' takes its lane offset by value"),
@@ -361,7 +361,7 @@ impl Checker<'_> {
         // expected result.
         let shape = if store {
             let v = &args[2];
-            if v.pass != Pass::In || v.explicit {
+            if v.pass != Pass::In {
                 self.error(
                     "E0308",
                     format!("'{name}' takes its vector by value"),

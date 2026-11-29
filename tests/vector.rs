@@ -57,7 +57,9 @@ const SUM: &str = "fn sum(a: Vec[u32, 4], b: Vec[u32, 4]) -> u32 eff [Isa[Baseli
 fn vector_types_are_copy_and_checked() {
     accepted(SUM);
     // Copy: a vector can be used twice.
-    accepted("fn twice(a: Vec[u8, @16]) -> Vec[u8, @16] eff [Isa[Baseline128]] { Vec::add(a, a) }");
+    accepted(
+        "fn twice(a: Vec[u8, @16]) -> Vec[u8, @16] eff [Isa[Baseline128]] { Vec::add(in a, in a) }",
+    );
     rejected(
         "fn f(a: Vec[u16, 8]) -> u64 { 0 }",
         "E1401",

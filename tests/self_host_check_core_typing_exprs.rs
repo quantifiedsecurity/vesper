@@ -125,6 +125,30 @@ fn floating_bit_method_types_match_rust() {
 }
 
 #[test]
+fn explicit_shared_intrinsic_arguments_match_rust() {
+    let source = "fn add(x: u64) -> u64 { wrapping_add(in x, in 1) }
+                  fn rotate(x: u8) -> u64 { widen_u64(in rotate_left(in x, in 1)) }
+                  fn root(x: f32) -> f32 { sqrt(in x) }
+                  fn vector(x: Vec[u8, 16]) -> Vec[u8, 16] eff [Isa[Baseline128]] {
+                      Vec::add(in x, in x)
+                  }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&checked.world, &parsed.module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (4, 0), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("D ")), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&checked.world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
 fn byte_string_view_types_match_rust() {
     let source = r#"fn f() -> u64 { let bytes = b"A\xFF\0"; bytes.len() +% b"".len() }"#;
     let parsed = vesper::parser::parse(source);
