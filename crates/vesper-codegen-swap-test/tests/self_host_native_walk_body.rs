@@ -2808,8 +2808,9 @@ const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 /// `aggregates::split_locals`): scalar fields read and assigned, struct
 /// fields and whole structs assigned (loaded from a copy), a split local
 /// bound to another (`split_copy`), whole reads passed to a call (fresh
-/// storage), split locals bound by a tuple pattern and a match arm, and
-/// narrow, `bool`, `f32` and `f64` words. A loop keeps each
+/// storage), split locals bound by a tuple pattern and a match arm,
+/// compound assignments of their words, and narrow, `bool`, `f32` and
+/// `f64` words. A loop keeps each
 /// callee a call and makes splitting the cheaper choice.
 const SPLIT_SOURCE: &str = "
 copy struct Pair {
@@ -2923,6 +2924,29 @@ fn mixed(x: u8) -> u64 {
     }
     s
 }
+fn compound(b: Box2, x: u8) -> u64 {
+    let mut t = b;
+    let mut m = make_mix(x);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.k %= 7;
+        t.b.hi %= 5;
+        t.a.hi /= 2;
+        m.tag /= 3;
+        m.w += 1.5;
+        m.w -= 0.25;
+        m.h *= 2.0;
+        i = wrapping_add(i, 1);
+    }
+    if m.w > 2.0 && m.h > 2.0 {
+        wrapping_add(t.k, wrapping_add(t.b.hi, widen_u64(m.tag)))
+    } else {
+        t.a.hi
+    }
+}
 fn maybe_pair(x: u64) -> Option[Pair] {
     let mut i: u64 = 0;
     loop {
@@ -2960,7 +2984,8 @@ fn main() -> i64 {
     let c = whole_writes(x);
     let d = mixed(5);
     let e = destructure(7);
-    wrapping_i64(a ^ b ^ c ^ d ^ e)
+    let f = compound(x, 9);
+    wrapping_i64(a ^ b ^ c ^ d ^ e ^ f)
 }
 ";
 
@@ -3001,9 +3026,9 @@ fn vesper_split_struct_locals_match() {
 /// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`,
 /// `maybe_pair`, `destructure` (whose tuple pattern binds a split local)
 /// and `main` (whose constructors build in their parents) at both
-/// optimizer settings, and `whole_writes` and `mixed` (which split their
-/// locals) optimized.
-const MIN_SPLIT_BODIES: u64 = 36;
+/// optimizer settings, and `whole_writes`, `mixed` and `compound` (which
+/// split their locals) optimized.
+const MIN_SPLIT_BODIES: u64 = 38;
 
 /// Constructors built in a field of a later constructor (#2924,
 /// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
