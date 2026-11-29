@@ -3732,6 +3732,79 @@ fn vesper_bodies_of_the_fnptrs_port_match() {
     });
 }
 
+/// One C symbol imported by operations of different forms with one C
+/// signature (#2909): @vesper-std/env's `dlsym` of a `u64` and of an
+/// `Option` of a callback, both `(i64, ptr) -> ptr` on a 64-bit target.
+/// Each is a direct call of the one declaration, so all come from Vesper.
+/// `probe_narrow` imports the symbol with another signature (an `i32`
+/// result), which the walk calls through the first one's address: its
+/// callers stay on the walk.
+const SHARED_SYMBOL_VSYS: &str = r#"sys library Shared (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "shared", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    callback Step(a: u64) -> ForeignVal[u64];
+    fn shared_find(handle: u64, nocapture in name: CStr) -> ForeignVal[u64];
+    #[link_name = "shared_find"]
+    fn shared_find_step(handle: u64, nocapture in name: CStr) -> ForeignVal[Option[Step]];
+    fn shared_other(x: u64) -> ForeignVal[u64];
+    #[link_name = "shared_other"]
+    fn shared_narrow(x: u64) -> ForeignVal[i32];
+}
+"#;
+
+const SHARED_SYMBOL_SOURCE: &str = "
+fn address(in name: Str) -> u64 eff [Ffi[Shared]] {
+    match Shared::shared_find(0, in name.as_bytes()) {
+        Result::Ok(a) => a,
+        Result::Err(_) => 0,
+    }
+}
+fn step(in name: Str) -> Option[Step] eff [Ffi[Shared]] {
+    match Shared::shared_find_step(0, in name.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => Option::None,
+    }
+}
+fn other(x: u64) -> u64 eff [Ffi[Shared]] {
+    Shared::shared_other(x)
+}
+fn narrow(x: u64) -> i32 eff [Ffi[Shared]] {
+    Shared::shared_narrow(x)
+}
+fn main() -> u64 eff [Ffi[Shared]] {
+    let mut n = address(in \"a\");
+    match step(in \"b\") {
+        Option::Some(_) => n = wrapping_add(n, 1),
+        Option::None => {},
+    }
+    let _k = narrow(n);
+    wrapping_add(n, other(n))
+}
+";
+
+/// `address` and `step` (one signature for `shared_find`) at both
+/// optimizer settings.
+const MIN_SHARED_SYMBOL_BODIES: u64 = 4;
+
+#[test]
+fn vesper_bodies_sharing_a_symbol_match() {
+    big_stack(|| {
+        let (total, emitted) =
+            foreign_bodies(SHARED_SYMBOL_VSYS, SHARED_SYMBOL_SOURCE, "shared_symbol");
+        eprintln!(
+            "shared symbol bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_SHARED_SYMBOL_BODIES,
+            "only {emitted} shared-symbol bodies came from Vesper (expected >= {MIN_SHARED_SYMBOL_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// An entry for `fnptrs.ves` that reaches each of its functions.
 const FNPTRS_MAIN: &str = "
 fn main() -> u64 eff [Ffi[Ops]] {

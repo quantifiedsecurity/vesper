@@ -24,8 +24,8 @@ use @vesper/check-data::util::{inc32, n32, u64_at, w};
 use @vesper/check-data::world::{Adt, EffectRow, Field, Variant, World, set_by_symbol};
 use @vesper/ffi-lowering::{
     BODY_CALL_DIRECT, BODY_CALL_INDIRECT, BODY_CALL_OTHER, S, Sh, Sp, body_apple, body_call,
-    body_os_error, find_ge, find_gh, find_gs, generate, read_library, s_new, slice_count, sort_funs,
-    sorted_enum_names, sorted_handle_names, sorted_struct_rows
+    body_signature, body_os_error, find_ge, find_gh, find_gs, generate, read_library, s_new,
+    slice_count, sort_funs, sorted_enum_names, sorted_handle_names, sorted_struct_rows
 };
 use @vesper/place-ir::{Program};
 use @vesper/place-ir::codes::{Lit, Op};
@@ -1179,6 +1179,38 @@ fn same_row_words(
     true
 }
 
+// Whether rows `x` and `y` are direct calls with one C signature
+// (`body_signature`).
+fn same_row_signature(
+    in words: ChunkSeq[u64],
+    in at: ChunkSeq[u64],
+    in n: ChunkSeq[u64],
+    x: u64,
+    y: u64
+) -> bool {
+    let mut kx: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ky: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let ax = at.try_get(x).unwrap_or(0);
+    let ay = at.try_get(y).unwrap_or(0);
+    let ex = wrapping_add(ax, n.try_get(x).unwrap_or(0));
+    let ey = wrapping_add(ay, n.try_get(y).unwrap_or(0));
+    if ex > words.len() || ey > words.len() {
+        return false;
+    }
+    if !body_signature(in words[ax..ex], inout kx) || !body_signature(in words[ay..ey], inout ky) {
+        return false;
+    }
+    if kx.len() != ky.len() {
+        return false;
+    }
+    for k in 0..kx.len() {
+        if kx.try_get(k).unwrap_or(0) != ky.try_get(k).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
 // Where `::` first starts in name `sym`, or NONE64.
 fn path_sep_at(in names: Names, sym: u32) -> u64 {
     let n = names.size(sym);
@@ -1280,8 +1312,11 @@ pub fn put_foreign_facts(
             words.push(row.try_get(j).unwrap_or(0));
         }
     }
-    // A symbol two operations import with different forms (or one the
-    // walk calls another way) stays on the walk (foreign_facts.rs).
+    // A symbol two operations import with different C signatures (or one
+    // the walk calls another way) stays on the walk (foreign_facts.rs):
+    // the walk calls the later one through the first one's address. Two
+    // forms with one signature (`dlsym` of a `u64` and of an `Option` of a
+    // callback, #2909) are both direct calls.
     let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..row_callee.len() {
         let call = words.try_get(row_at.try_get(k).unwrap_or(0)).unwrap_or(BODY_CALL_OTHER);
@@ -1293,6 +1328,7 @@ pub fn put_foreign_facts(
         for j in 0..row_callee.len() {
             if row_symbol.try_get(j).unwrap_or(NONE32) == symbol
                 && !same_row_words(in words, in row_at, in row_n, j, k)
+                && !same_row_signature(in words, in row_at, in row_n, j, k)
             {
                 alone = false;
             }
