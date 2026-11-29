@@ -1,0 +1,173 @@
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, token_end};
+use @vesper/front::kinds::{
+    k_whitespace, k_comment, k_block_comment, k_fn, k_lower, k_l_paren, k_r_paren, k_arrow, k_eff,
+    k_l_brace, k_r_brace, k_at, k_mod, k_semi, k_slash, k_eof
+};
+
+copy struct FreshToken {
+    kind: u8,
+    start: u64,
+    end: u64,
+}
+
+fn at(in tokens: ChunkSeq[FreshToken], index: u64) -> FreshToken {
+    match tokens.try_get(index) {
+        Option::Some(token) => token,
+        Option::None => FreshToken { kind: k_eof(), start: 0, end: 0 },
+    }
+}
+
+fn contains(in text: Slice[u8], in marker: Slice[u8]) -> bool {
+    if text.len() < marker.len() {
+        return false;
+    }
+    for index in 0..wrapping_add(wrapping_sub(text.len(), marker.len()), 1) {
+        if text[index..wrapping_add(index, marker.len())].eq(in marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn tokenize(in source: Slice[u8]) -> Option[ChunkSeq[FreshToken]] {
+    let mut diagnostics = diags_new();
+    let lexed = lex(in source, inout diagnostics);
+    if lexed.limited || lexed.rejected || diagnostics.code.len() != 0 {
+        return Option::None;
+    }
+    let mut tokens = ChunkSeq::new[FreshToken]();
+    for index in 0..lexed.kind.len() {
+        match (lexed.kind.try_get(index), lexed.start.try_get(index)) {
+            (Option::Some(kind), Option::Some(start)) => {
+                let end = token_end(in lexed, index);
+                if kind == k_comment() || kind == k_block_comment() {
+                    let comment = source[widen_u64(start)..end];
+                    if contains(in comment, in "@test".as_bytes())
+                        || contains(in comment, in "@case".as_bytes())
+                    {
+                        return Option::None;
+                    }
+                } else if kind != k_whitespace() {
+                    tokens.push(FreshToken { kind: kind, start: widen_u64(start), end: end });
+                }
+            },
+            _ => {
+                return Option::None;
+            },
+        }
+    }
+    Option::Some(tokens)
+}
+
+fn plain_bool(in source: Slice[u8], in tokens: ChunkSeq[FreshToken], name_index: u64) -> bool {
+    let result = at(in tokens, wrapping_add(name_index, 4));
+    let next = at(in tokens, wrapping_add(name_index, 5)).kind;
+    at(in tokens, wrapping_add(name_index, 1)).kind == k_l_paren()
+        && at(in tokens, wrapping_add(name_index, 2)).kind == k_r_paren()
+        && at(in tokens, wrapping_add(name_index, 3)).kind == k_arrow()
+        && source[result.start..result.end].eq(in "bool".as_bytes())
+        && (next == k_l_brace() || next == k_eff())
+}
+
+/// Discover the ordinary nullary Boolean tests in a loose source file.
+/// Attribute-driven tests and case expansion require the compiler test harness.
+pub fn entries(in source: Slice[u8]) -> Option[ChunkSeq[String]] {
+    let tokens = match tokenize(in source) {
+        Option::Some(tokens) => tokens,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let mut found = ChunkSeq::new[String]();
+    let mut depth: u64 = 0;
+    let mut test_block = false;
+    for index in 0..tokens.len() {
+        let token = at(in tokens, index);
+        let next = at(in tokens, wrapping_add(index, 1));
+        let after = at(in tokens, wrapping_add(index, 2)).kind;
+        if token.kind == k_at()
+            && after != k_slash()
+            && (source[next.start..next.end].eq(in "test".as_bytes())
+                || source[next.start..next.end].eq(in "case".as_bytes()))
+        {
+            return Option::None;
+        }
+        if depth == 0
+            && next.kind == k_lower()
+            && ((token.kind == k_mod() && (after == k_l_brace() || after == k_semi()))
+                || source[token.start..token.end].eq(in "macro".as_bytes()))
+        {
+            return Option::None;
+        }
+        if depth == 0
+            && next.kind == k_l_brace()
+            && source[token.start..token.end].eq(in "test".as_bytes())
+        {
+            test_block = true;
+        }
+        if token.kind == k_fn()
+            && (depth == 0 || (depth == 1 && test_block))
+            && next.kind == k_lower()
+        {
+            let name = source[next.start..next.end];
+            let prefix = "test_".as_bytes();
+            if name.len() >= prefix.len() && name[0..prefix.len()].eq(in prefix) {
+                if !plain_bool(in source, in tokens, wrapping_add(index, 1)) {
+                    return Option::None;
+                }
+                for previous in found {
+                    if previous.as_bytes().eq(in name) {
+                        return Option::None;
+                    }
+                }
+                match String::from_utf8(in name) {
+                    Option::Some(text) => found.push(text),
+                    Option::None => {
+                        return Option::None;
+                    },
+                }
+            }
+        }
+        if token.kind == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if token.kind == k_r_brace() {
+            if depth == 0 {
+                return Option::None;
+            }
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                test_block = false;
+            }
+        }
+    }
+    if depth == 0 && found.len() != 0 {
+        Option::Some(found)
+    } else {
+        Option::None
+    }
+}
+
+test {
+    fn test_discovers_overlapping_names_without_substring_selection() -> bool {
+        let source = "test { fn test_broker() -> bool { true } fn test_broker_extra() -> bool { false } }";
+        match entries(in source.as_bytes()) {
+            Option::Some(names) => names.len() == 2,
+            Option::None => false,
+        }
+    }
+
+    fn rejects(in source: Str) -> bool {
+        match entries(in source.as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_ineligible_cases_are_rejected_during_discovery() -> bool {
+        let attributed = "@test fn test_broker() -> bool { true }";
+        let rows = "// @case sample: 1\nfn test_broker(value: u64) -> bool { value == 1 }";
+        let invalid = "test { fn test_broker() -> u64 { 1 } }";
+        rejects(in attributed) && rejects(in rows) && rejects(in invalid)
+    }
+}

@@ -1,0 +1,274 @@
+use self::filesystem::{FS_INPUTS};
+use @vesper-std/fs::{
+    IoError, not_found, canonicalize, canonicalize_path, is_dir_path, kind_dir, kind_file,
+    read_path_limit, write_stdout
+};
+use @vesper-std/fs::walk::{list_dir_path, entry_count, entry_join, entry_kind, entry_start};
+use @vesper-std/toml::{Doc, parse};
+
+const MANIFEST_LIMIT: u64 = 1048576;
+const CHANGES_LIMIT: u64 = 8388608;
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const NUL: u8 = 0;
+
+fn path_join(in base: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    out.extend(in base);
+    out.push(SLASH);
+    out.extend(in name);
+    out
+}
+
+fn prefix(in value: Slice[u8], in start: Slice[u8]) -> bool {
+    if value.len() < start.len() {
+        return false;
+    }
+    for index in 0..start.len() {
+        if value.try_get(index) != start.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains(in parent: Slice[u8], in candidate: Slice[u8]) -> bool {
+    prefix(in candidate, in parent)
+        && (candidate.len() == parent.len()
+            || candidate.try_get(parent.len()) == Option::Some(SLASH))
+}
+
+fn touched(in repository: Slice[u8], in directory: Slice[u8], in changes: Slice[u8]) -> bool {
+    if !contains(in repository, in directory) {
+        return true;
+    }
+    if repository.len() == directory.len() {
+        return changes.len() != 0;
+    }
+    let local = directory[wrapping_add(repository.len(), 1)..directory.len()];
+    let mut start: u64 = 0;
+    for index in 0..wrapping_add(changes.len(), 1) {
+        if index != changes.len() && changes.try_get(index) != Option::Some(NUL) {
+            continue;
+        }
+        if contains(in local, in changes[start..index]) {
+            return true;
+        }
+        start = wrapping_add(index, 1);
+    }
+    false
+}
+
+fn dependency(
+    in repository: Slice[u8],
+    in base: Slice[u8],
+    in doc: Doc,
+    row: u32,
+    in changes: Slice[u8],
+    inout seen: ChunkSeq[ChunkSeq[u8]]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let path = match doc.field(row, in "path") {
+        Option::Some(field) => match doc.string_bytes(field) {
+            Option::Some(path) => path,
+            Option::None => {
+                return true;
+            },
+        },
+        // A non-local or unresolved edge cannot prove the project unaffected.
+        Option::None => {
+            return true;
+        },
+    };
+    if path.len() == 0 || path.try_get(0) == Option::Some(SLASH) {
+        return true;
+    }
+    let candidate = path_join(in base, in path.as_slice());
+    let directory = canonicalize_path(in candidate.as_slice());
+    visit(in repository, in directory.as_slice(), in changes, inout seen)
+}
+
+fn manifest_affected(
+    in repository: Slice[u8],
+    in base: Slice[u8],
+    in manifest: Slice[u8],
+    in table: Str,
+    in changes: Slice[u8],
+    inout seen: ChunkSeq[ChunkSeq[u8]]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = read_path_limit(in manifest, wrapping_add(MANIFEST_LIMIT, 1));
+    if bytes.len() > MANIFEST_LIMIT {
+        return true;
+    }
+    let doc = parse(in bytes.as_slice());
+    let root = match doc.root_id() {
+        Option::Some(root) => root,
+        Option::None => {
+            return true;
+        },
+    };
+    if table == "dev-dependencies" {
+        // Executable outputs and filesystem binds can depend on inputs outside this checkout.
+        if doc.field(root, in "test-artifacts").is_some() {
+            return true;
+        }
+        match doc.field(root, in "test-sandbox") {
+            Option::Some(sandbox) => {
+                if doc.field(sandbox, in FS_INPUTS).is_some() {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let rows = match doc.field(root, in table) {
+        Option::Some(id) => match doc.table_fields(id) {
+            Option::Some(rows) => rows,
+            Option::None => {
+                return true;
+            },
+        },
+        Option::None => {
+            return false;
+        },
+    };
+    for entry in rows {
+        if dependency(in repository, in base, in doc, entry.value, in changes, inout seen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn visit(
+    in repository: Slice[u8],
+    in directory: Slice[u8],
+    in changes: Slice[u8],
+    inout seen: ChunkSeq[ChunkSeq[u8]]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if touched(in repository, in directory, in changes) {
+        return true;
+    }
+    for previous in seen {
+        if previous.len() == directory.len() && prefix(in previous.as_slice(), in directory) {
+            return false;
+        }
+    }
+    let mut owned = ChunkSeq::new[u8]();
+    owned.extend(in directory);
+    seen.push(owned);
+    let manifest = path_join(in directory, in "Loom.toml".as_bytes());
+    manifest_affected(
+        in repository,
+        in directory,
+        in manifest.as_slice(),
+        in "dependencies",
+        in changes,
+        inout seen
+    )
+}
+
+fn tests_affected(
+    in repository: Slice[u8],
+    in project: Slice[u8],
+    in changes: Slice[u8],
+    inout seen: ChunkSeq[ChunkSeq[u8]]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let tests = path_join(in project, in "tests".as_bytes());
+    if !is_dir_path(in tests.as_slice()) {
+        return false;
+    }
+    let entries = list_dir_path(in tests.as_slice());
+    for index in 0..entry_count(in entries) {
+        if entries.bytes.try_get(entry_start(in entries, index)) == Option::Some(DOT) {
+            continue;
+        }
+        let child = entry_join(in tests.as_slice(), in entries, index);
+        if entry_kind(in entries, index) == kind_dir() {
+            let manifest = path_join(in child.as_slice(), in "Loom.toml".as_bytes());
+            if manifest_exists(in manifest.as_slice())
+                && visit(in repository, in child.as_slice(), in changes, inout seen)
+            {
+                return true;
+            }
+        } else if entry_kind(in entries, index) == kind_file() {
+            if basename_is(in child.as_slice(), in "Anvil.toml") {
+                if manifest_affected(
+                    in repository,
+                    in project,
+                    in child.as_slice(),
+                    in "dev-dependencies",
+                    in changes,
+                    inout seen
+                ) {
+                    return true;
+                }
+            } else if basename_is(in child.as_slice(), in "Loom.toml")
+                && visit(in repository, in tests.as_slice(), in changes, inout seen)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn basename_is(in path: Slice[u8], in name: Str) -> bool {
+    let text = name.as_bytes();
+    if path.len() <= text.len() {
+        return false;
+    }
+    let start = wrapping_sub(path.len(), text.len());
+    path.try_get(wrapping_sub(start, 1)) == Option::Some(SLASH)
+        && prefix(in path[start..path.len()], in text)
+}
+
+fn manifest_exists(in path: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    handle Fail[IoError] in {
+        let _ = read_path_limit(in path, 1);
+        true
+    } with {
+        return found => found,
+        raise(error, _) => {
+            if error.kind == not_found() {
+                false
+            } else {
+                Fail::raise(error)
+            }
+        },
+    }
+}
+
+pub fn print_affected(in workspace: Str, in project: Str, in changed_file: Str) eff [
+    Ffi[StdFs],
+    Fail[IoError]
+] {
+    let changes = read_path_limit(in changed_file.as_bytes(), wrapping_add(CHANGES_LIMIT, 1));
+    let mut affected = changes.len() > CHANGES_LIMIT;
+    if !affected && changes.len() > 0 {
+        affected = handle Fail[IoError] in {
+            let repository = canonicalize(in workspace);
+            let project_path = canonicalize(in project);
+            let mut seen = ChunkSeq::new[ChunkSeq[u8]]();
+            visit(
+                in repository.as_slice(),
+                in project_path.as_slice(),
+                in changes.as_slice(),
+                inout seen
+            )
+                || tests_affected(
+                    in repository.as_slice(),
+                    in project_path.as_slice(),
+                    in changes.as_slice(),
+                    inout seen
+                )
+        } with {
+            return selected => selected,
+            raise(_, _) => true,
+        };
+    }
+    if affected {
+        write_stdout(in "true\n".as_bytes());
+    } else {
+        write_stdout(in "false\n".as_bytes());
+    }
+}

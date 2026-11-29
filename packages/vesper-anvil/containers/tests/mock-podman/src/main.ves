@@ -1,0 +1,198 @@
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fs::{IoError, append, exists, read_string, write, write_stderr, write_stdout};
+
+use @vesper-std/process::{arg_bytes, command, release, spawn, wait};
+
+const SUCCESS: i64 = 0;
+const UNHEALTHY_SERVICE: i64 = 1;
+const UNKNOWN_COMMAND: i64 = 2;
+const IO_FAILURE: i64 = 3;
+
+fn equal(in actual: Str, in expected: Str) -> bool {
+    actual == expected
+}
+
+fn log_argument(in value: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    append(in "runtime-arguments.log", in value.as_bytes());
+    append(in "runtime-arguments.log", in "\n".as_bytes());
+}
+
+const STALE_ID: Str = "1111111111111111111111111111111111111111111111111111111111111111";
+const ACTIVE_ID: Str = "2222222222222222222222222222222222222222222222222222222222222222";
+const FOREIGN_ID: Str = "3333333333333333333333333333333333333333333333333333333333333333";
+const RECOVERY_OWNER: Str = "vesper-anvil-12345678-1234-1234-1234-123456789abc";
+const CONTAINER_ID: Str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const RUNNER_LABEL: Str = "io.vesper.anvil.runner=";
+const SCOPE_FILTER: Str = "label=io.vesper.anvil.scope=";
+
+fn recovery_row(in id: Str, in token: Str, in scope: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in id.as_bytes());
+    line.extend(in "\t".as_bytes());
+    line.extend(in RECOVERY_OWNER.as_bytes());
+    line.extend(in "\t".as_bytes());
+    line.extend(in RECOVERY_OWNER.as_bytes());
+    line.extend(in "\t".as_bytes());
+    line.extend(in token.as_bytes());
+    line.extend(in "\t".as_bytes());
+    line.extend(in scope);
+    line.extend(in "\n".as_bytes());
+    write_stdout(in line.as_slice());
+}
+
+fn recovery_rows(in filter: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = filter.as_bytes();
+    let prefix = SCOPE_FILTER.as_bytes();
+    if bytes.len() <= prefix.len() {
+        return;
+    }
+    if exists(in "watchdog-case") {
+        if exists(in "watch-owner") && !exists(in "watch-reaped") {
+            let owner = read_string(in "watch-owner");
+            recovery_row(in CONTAINER_ID, in owner.as_str(), in bytes[prefix.len()..bytes.len()]);
+        }
+        return;
+    }
+    let active = read_string(in "recovery-active");
+    recovery_row(in STALE_ID, in "4194304:1", in bytes[prefix.len()..bytes.len()]);
+    recovery_row(in ACTIVE_ID, in active.as_str(), in bytes[prefix.len()..bytes.len()]);
+    recovery_row(in FOREIGN_ID, in "4194304:1", in "foreign".as_bytes());
+}
+
+fn save_watch_owner(in value: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = value.as_bytes();
+    let prefix = RUNNER_LABEL.as_bytes();
+    if bytes.len() <= prefix.len() {
+        return;
+    }
+    for index in 0..prefix.len() {
+        if bytes.try_get(index) != prefix.try_get(index) {
+            return;
+        }
+    }
+    write(in "watch-owner", in bytes[prefix.len()..bytes.len()]);
+}
+
+fn delay_start() eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in "watch-started", in "".as_bytes());
+    let mut delay = command(in "/usr/bin/sleep");
+    arg_bytes(inout delay, in "5".as_bytes());
+    match spawn(sink delay) {
+        Result::Ok(process) => {
+            let mut child = process;
+            let _ = wait(inout child);
+            release(sink child);
+        },
+        Result::Err(_) => {},
+    }
+}
+
+fn dispatch() -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    for index in 1..arg_count() {
+        match arg(index) {
+            Option::Some(value) => {
+                log_argument(in value.as_str());
+                if exists(in "watchdog-case") {
+                    save_watch_owner(in value.as_str());
+                }
+            },
+            Option::None => {
+                return UNKNOWN_COMMAND;
+            },
+        }
+    }
+    let command = match arg(1) {
+        Option::Some(value) => value,
+        Option::None => {
+            return UNKNOWN_COMMAND;
+        },
+    };
+    if equal(in command.as_str(), in "info") {
+        let status = if exists(in "rootful") {
+            "false\n"
+        } else {
+            "true\n"
+        };
+        write_stdout(in status.as_bytes());
+    } else if equal(in command.as_str(), in "ps") {
+        if exists(in "recovery-active") || exists(in "watchdog-case") {
+            match arg(5) {
+                Option::Some(filter) => recovery_rows(in filter.as_str()),
+                Option::None => {
+                    return UNKNOWN_COMMAND;
+                },
+            }
+        }
+    } else if equal(in command.as_str(), in "create") {
+        write_stdout(in CONTAINER_ID.as_bytes());
+        write_stdout(in "\n".as_bytes());
+    } else if equal(in command.as_str(), in "wait") {
+        if exists(in "unhealthy") {
+            return UNHEALTHY_SERVICE;
+        }
+    } else if equal(in command.as_str(), in "container") {
+        write_stdout(in "true healthy\n".as_bytes());
+    } else if equal(in command.as_str(), in "port") {
+        let request = match arg(3) {
+            Option::Some(value) => value,
+            Option::None => {
+                return UNKNOWN_COMMAND;
+            },
+        };
+        if equal(in request.as_str(), in "9092/tcp") {
+            write_stdout(in "127.0.0.1:49152\n".as_bytes());
+        } else if equal(in request.as_str(), in "9094/tcp") {
+            if exists(in "port-denied") {
+                write_stdout(in "0.0.0.0:49154\n".as_bytes());
+            } else {
+                write_stdout(in "127.0.0.1:49154\n".as_bytes());
+            }
+        } else {
+            return UNKNOWN_COMMAND;
+        }
+    } else if equal(in command.as_str(), in "49154") {
+        match arg(2) {
+            Option::Some(expected) => {
+                if !equal(in expected.as_str(), in "READY") || exists(in "probe-denied") {
+                    return UNHEALTHY_SERVICE;
+                }
+            },
+            Option::None => {
+                return UNKNOWN_COMMAND;
+            },
+        }
+    } else if equal(in command.as_str(), in "logs") {
+        write_stdout(in "mock broker boot log\n".as_bytes());
+    } else if equal(in command.as_str(), in "start") {
+        if exists(in "watchdog-case") {
+            delay_start();
+        }
+        if exists(in "start-denied") {
+            write_stderr(in "mock runtime denied container startup\n".as_bytes());
+            return UNHEALTHY_SERVICE;
+        }
+    } else if equal(in command.as_str(), in "rm") {
+        if exists(in "watchdog-case") {
+            match arg(wrapping_sub(arg_count(), 1)) {
+                Option::Some(id) => {
+                    if equal(in id.as_str(), in CONTAINER_ID) {
+                        write(in "watch-reaped", in "".as_bytes());
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    } else {
+        return UNKNOWN_COMMAND;
+    }
+    SUCCESS
+}
+
+fn main() -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        dispatch()
+    } with {
+        return result => result,
+        raise(_, _) => IO_FAILURE,
+    }
+}

@@ -1,0 +1,145 @@
+use @vesper-std/fs::{is_executable_path};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/blackbox::{BlackBoxProc, Limits, add_arg, discard, poll, prepare, start, stop};
+
+const CAPTURE_BYTES: u64 = 1024;
+const POLL_MS: u64 = 10;
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLISECOND: u64 = 1000000;
+
+pub copy enum PodReadinessError {
+    NotPodBundle,
+    InvalidProbeSpec,
+    ProbeLaunchFailed,
+    ProbeFailed,
+    ProbeCleanupFailed,
+    ServiceExited,
+    ServicePollFailed,
+    ClockUnavailable,
+    ReadinessTimedOut,
+}
+
+pub fn monotonic_ms() -> Option[u64] eff [Ffi[AnvilBundle]] {
+    let mut time = MonotonicTime { sec: 0, nsec: 0 };
+    if AnvilBundle::clock_gettime(AnvilBundle::CLOCK_MONOTONIC, inout time) != 0 {
+        return Option::None;
+    }
+    let millis = wrapping_add(
+        wrapping_mul(time.sec, MILLIS_PER_SECOND),
+        time.nsec / NANOS_PER_MILLISECOND
+    );
+    Option::Some(millis)
+}
+
+fn service_running(
+    inout service: BlackBoxProc,
+    wait_ms: u64
+) -> Result[Unit, PodReadinessError] eff [Ffi[StdProcess]] {
+    match poll(inout service, wait_ms) {
+        Result::Ok(Option::None) => Result::Ok(()),
+        Result::Ok(Option::Some(_)) => Result::Err(PodReadinessError::ServiceExited),
+        Result::Err(_) => Result::Err(PodReadinessError::ServicePollFailed),
+    }
+}
+
+fn monitor(
+    inout service: BlackBoxProc,
+    inout probe: BlackBoxProc,
+    started: u64,
+    timeout_ms: u64
+) -> Result[Unit, PodReadinessError] eff [Ffi[AnvilBundle], Ffi[StdProcess]] {
+    loop {
+        match service_running(inout service, 0) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                return Result::Err(error);
+            },
+        }
+        let elapsed = match monotonic_ms() {
+            Option::Some(now) => wrapping_sub(now, started),
+            Option::None => {
+                return Result::Err(PodReadinessError::ClockUnavailable);
+            },
+        };
+        if elapsed >= timeout_ms {
+            return Result::Err(PodReadinessError::ReadinessTimedOut);
+        }
+        match poll(inout probe, 0) {
+            Result::Ok(Option::None) => {},
+            Result::Ok(Option::Some(status)) => {
+                if status.exited && status.code == 0 {
+                    return service_running(inout service, 0);
+                }
+                return Result::Err(PodReadinessError::ProbeFailed);
+            },
+            Result::Err(_) => {
+                return Result::Err(PodReadinessError::ProbeFailed);
+            },
+        }
+        let remaining = wrapping_sub(timeout_ms, elapsed);
+        let wait_ms = if remaining < POLL_MS {
+            remaining
+        } else {
+            POLL_MS
+        };
+        match service_running(inout service, wait_ms) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                return Result::Err(error);
+            },
+        }
+    }
+}
+
+pub fn await_tcp(
+    inout service: BlackBoxProc,
+    in workspace: Str,
+    in executable: Str,
+    port: u16,
+    in banner: Str,
+    timeout_ms: u64
+) -> Result[Unit, PodReadinessError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+    if port == 0 || !is_executable_path(in executable.as_bytes()) {
+        return Result::Err(PodReadinessError::InvalidProbeSpec);
+    }
+    let limits = Limits { timeout_ms: timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut command = match prepare(in executable, in workspace, limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => {
+            return Result::Err(PodReadinessError::InvalidProbeSpec);
+        },
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    put_u64(inout bytes, widen_u64(port));
+    let decimal = match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => {
+            discard(sink command);
+            return Result::Err(PodReadinessError::InvalidProbeSpec);
+        },
+    };
+    if add_arg(inout command, in decimal.as_str()) != Result::Ok(())
+        || add_arg(inout command, in banner) != Result::Ok(())
+    {
+        discard(sink command);
+        return Result::Err(PodReadinessError::InvalidProbeSpec);
+    }
+    let started = match monotonic_ms() {
+        Option::Some(started) => started,
+        Option::None => {
+            discard(sink command);
+            return Result::Err(PodReadinessError::ClockUnavailable);
+        },
+    };
+    let mut probe = match start(sink command) {
+        Result::Ok(probe) => probe,
+        Result::Err(_) => {
+            return Result::Err(PodReadinessError::ProbeLaunchFailed);
+        },
+    };
+    let outcome = monitor(inout service, inout probe, started, timeout_ms);
+    match stop(sink probe) {
+        Result::Ok(_) => outcome,
+        Result::Err(_) => Result::Err(PodReadinessError::ProbeCleanupFailed),
+    }
+}

@@ -130,6 +130,125 @@ pub fn parse(in src: Slice[u8]) -> Doc {
     parse_document(in src)
 }
 
+pub struct TableField {
+    pub name: ChunkSeq[u8],
+    pub value: u32,
+}
+
+// A read-only view of decoded TOML values, addressed by IDs from this
+// document. Container accessors distinguish missing values from wrong types.
+impl Doc {
+    pub fn root_id(in self) -> Option[u32] {
+        if self.ok {
+            Option::Some(self.root)
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn field(in self, parent: u32, in name: Str) -> Option[u32] {
+        let parent_node = node(in self.nodes, parent);
+        if parent_node.kind != K_TABLE && parent_node.kind != K_INLINE {
+            return Option::None;
+        }
+        let bytes = name.as_bytes();
+        let mut entry = parent_node.first;
+        loop {
+            if entry == NONE {
+                return Option::None;
+            }
+            let row = ent(in self.ents, entry);
+            if row.has_key && row.klen == bytes.len() {
+                let mut matches = true;
+                for i in 0..row.klen {
+                    if self.text.try_get(wrapping_add(row.koff, i)) != bytes.try_get(i) {
+                        matches = false;
+                        break;
+                    }
+                }
+                if matches {
+                    return Option::Some(row.child);
+                }
+            }
+            entry = row.next;
+        }
+    }
+
+    pub fn is_table(in self, id: u32) -> bool {
+        let table = node(in self.nodes, id);
+        table.kind == K_TABLE || table.kind == K_INLINE
+    }
+
+    pub fn table_values(in self, id: u32) -> Option[ChunkSeq[u32]] {
+        let table = node(in self.nodes, id);
+        if table.kind != K_TABLE && table.kind != K_INLINE {
+            return Option::None;
+        }
+        Option::Some(self.child_values(table.first))
+    }
+
+    pub fn table_fields(in self, id: u32) -> Option[ChunkSeq[TableField]] {
+        let table = node(in self.nodes, id);
+        if table.kind != K_TABLE && table.kind != K_INLINE {
+            return Option::None;
+        }
+        let mut fields = ChunkSeq::new[TableField]();
+        let mut entry = table.first;
+        loop {
+            if entry == NONE {
+                break;
+            }
+            let row = ent(in self.ents, entry);
+            let mut name = ChunkSeq::new[u8]();
+            name.extend(in self.text[row.koff..wrapping_add(row.koff, row.klen)]);
+            fields.push(TableField { name: name, value: row.child });
+            entry = row.next;
+        }
+        Option::Some(fields)
+    }
+
+    pub fn array_values(in self, id: u32) -> Option[ChunkSeq[u32]] {
+        let array = node(in self.nodes, id);
+        if array.kind != K_ARRAY {
+            return Option::None;
+        }
+        Option::Some(self.child_values(array.first))
+    }
+
+    fn child_values(in self, first: u32) -> ChunkSeq[u32] {
+        let mut values = ChunkSeq::new[u32]();
+        let mut entry = first;
+        loop {
+            if entry == NONE {
+                break;
+            }
+            let row = ent(in self.ents, entry);
+            values.push(row.child);
+            entry = row.next;
+        }
+        values
+    }
+
+    pub fn string_bytes(in self, id: u32) -> Option[ChunkSeq[u8]] {
+        let value = node(in self.nodes, id);
+        if value.kind != K_STRING {
+            return Option::None;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in self.text[value.a..wrapping_add(value.a, value.b)]);
+        Option::Some(bytes)
+    }
+
+    pub fn integer(in self, id: u32) -> Option[i64] {
+        let value = node(in self.nodes, id);
+        if value.kind == K_INTEGER {
+            Option::Some(wrapping_i64(value.a))
+        } else {
+            Option::None
+        }
+    }
+}
+
 // ------------------------------------------------------------- the tree
 
 pub fn byte_at(in s: Slice[u8], i: u64) -> u64 {
@@ -165,17 +284,16 @@ pub fn node(in nodes: ChunkSeq[Node], id: u32) -> Node {
 pub fn ent(in ents: ChunkSeq[Ent], id: u32) -> Ent {
     match ents.try_get(widen_u64(id)) {
         Option::Some(e) => e,
-        Option::None =>
-            Ent {
-                has_key: false,
-                koff: 0,
-                klen: 0,
-                hash: 0,
-                ks: 0,
-                ke: 0,
-                child: NONE,
-                next: NONE
-            },
+        Option::None => Ent {
+            has_key: false,
+            koff: 0,
+            klen: 0,
+            hash: 0,
+            ks: 0,
+            ke: 0,
+            child: NONE,
+            next: NONE
+        },
     }
 }
 

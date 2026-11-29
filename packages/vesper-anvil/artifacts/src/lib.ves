@@ -1,0 +1,141 @@
+use @vesper-test/anvil::artifact::{binding_key};
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, canonicalize, is_executable_path, read_nofollow_limit, same_file};
+use @vesper-std/fs::sys::{os_close, os_file_id, os_open_nofollow, os_read};
+use @vesper-std/hash::blake3::{Digest, blake3_new};
+
+const READ_SIZE: u64 = 65536;
+const IDENTITY_ONLY: u64 = 0;
+
+const SLASH: u8 = 47;
+
+pub struct BinaryArtifact {
+    pub path: String,
+    pub digest: Digest,
+}
+
+pub copy enum ArtifactError {
+    InvalidName,
+    MissingBinding,
+    InvalidExecutable,
+    ReadFailed,
+    ChangedWhileReading,
+}
+
+/// Resolve an explicit build-system binding without searching PATH.
+pub fn artifact_path(in name: Str) -> Result[String, ArtifactError] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let key = match binding_key(in name) {
+        Option::Some(key) => key,
+        Option::None => {
+            return Result::Err(ArtifactError::InvalidName);
+        },
+    };
+    let path = match var(in key.as_str()) {
+        Option::Some(value) => value,
+        Option::None => {
+            return Result::Err(ArtifactError::MissingBinding);
+        },
+    };
+    if path.as_bytes().try_get(0) != Option::Some(SLASH) {
+        return Result::Err(ArtifactError::InvalidExecutable);
+    }
+    handle Fail[IoError] in {
+        let canonical = canonicalize(in path.as_str());
+        if !is_executable_path(in canonical.as_slice()) {
+            Result::Err(ArtifactError::InvalidExecutable)
+        } else {
+            match String::from_utf8(in canonical.as_slice()) {
+                Option::Some(path) => Result::Ok(path),
+                Option::None => Result::Err(ArtifactError::InvalidExecutable),
+            }
+        }
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(ArtifactError::InvalidExecutable),
+    }
+}
+
+fn hash_open_file(
+    fd: i32,
+    in path: Slice[u8]
+) -> Result[Digest, ArtifactError] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut error: u64 = 0;
+    let before = os_file_id(fd, inout error);
+    if error != 0 || !before.regular {
+        return Result::Err(ArtifactError::ReadFailed);
+    }
+    let mut hasher = blake3_new();
+    let mut buffer = ChunkSeq::new[u8]();
+    let mut remaining = before.size;
+    loop {
+        if remaining == 0 {
+            break;
+        }
+        let size = if remaining < READ_SIZE {
+            remaining
+        } else {
+            READ_SIZE
+        };
+        buffer.resize(size, 0);
+        let read = os_read(fd, inout buffer, 0, inout error);
+        if error != 0 {
+            return Result::Err(ArtifactError::ReadFailed);
+        }
+        if read != size {
+            return Result::Err(ArtifactError::ChangedWhileReading);
+        }
+        hasher.update(in buffer.as_slice());
+        remaining = wrapping_sub(remaining, read);
+    }
+    let after = os_file_id(fd, inout error);
+    if error != 0 {
+        return Result::Err(ArtifactError::ReadFailed);
+    }
+    let current = read_nofollow_limit(in path, IDENTITY_ONLY);
+    if !current.id.regular
+        || !is_executable_path(in path)
+        || !same_file(before, after)
+        || !same_file(after, current.id)
+        || before.perm != after.perm
+        || after.perm != current.id.perm
+    {
+        return Result::Err(ArtifactError::ChangedWhileReading);
+    }
+    Result::Ok(hasher.finalize())
+}
+
+/// Hash one absolute executable in bounded memory.
+pub fn digest_executable(in path: Str) -> Result[Digest, ArtifactError] eff [Ffi[StdFs]] {
+    if path.as_bytes().try_get(0) != Option::Some(SLASH) {
+        return Result::Err(ArtifactError::InvalidExecutable);
+    }
+    let mut error: u64 = 0;
+    let fd = os_open_nofollow(in path.as_bytes(), inout error);
+    if fd < 0 {
+        return Result::Err(ArtifactError::ReadFailed);
+    }
+    let digest = handle Fail[IoError] in {
+        hash_open_file(fd, in path.as_bytes())
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(ArtifactError::ChangedWhileReading),
+    };
+    os_close(fd);
+    digest
+}
+
+/// Hash the bound executable's bytes in bounded memory for SuiteIdentity.
+pub fn bin_artifact(
+    in name: Str
+) -> Result[BinaryArtifact, ArtifactError] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let path = match artifact_path(in name) {
+        Result::Ok(path) => path,
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    match digest_executable(in path.as_str()) {
+        Result::Ok(digest) => Result::Ok(BinaryArtifact { path: path, digest: digest }),
+        Result::Err(error) => Result::Err(error),
+    }
+}

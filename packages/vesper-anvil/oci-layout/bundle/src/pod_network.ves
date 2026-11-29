@@ -1,0 +1,81 @@
+use @vesper-std/bytes::views::{ends_with, starts_with};
+use @vesper-std/fs::{IoError, read_nofollow_limit};
+use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
+
+const NS_GET_USERNS: u64 = 0xb701;
+const MAX_UID_MAP_BYTES: u64 = 4096;
+const MAX_INTERFACES_BYTES: u64 = 8192;
+const LF: u8 = 10;
+const SPACE: u8 = 32;
+// Linux prints each uid_map extent as three right-aligned decimal columns.
+const SINGLE_ID_COUNT: Str = "          1\n";
+
+fn belongs_to_current_user_namespace() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+    let mut error: u64 = 0;
+    let net = os_open(in "/proc/self/ns/net".as_bytes(), 0, inout error);
+    if net < 0 {
+        return false;
+    }
+    let owner = AnvilBundle::ioctl(net, NS_GET_USERNS, 0);
+    os_close(net);
+    if owner < 0 {
+        return false;
+    }
+    let expected = os_file_id(owner, inout error);
+    os_close(owner);
+    if error != 0 {
+        return false;
+    }
+    let user = os_open(in "/proc/self/ns/user".as_bytes(), 0, inout error);
+    if user < 0 {
+        return false;
+    }
+    let actual = os_file_id(user, inout error);
+    os_close(user);
+    error == 0 && expected.ino != 0 && expected.dev == actual.dev && expected.ino == actual.ino
+}
+
+fn single_id(in mapping: Slice[u8]) -> bool {
+    let count = SINGLE_ID_COUNT.as_bytes();
+    let size = mapping.len();
+    size > count.len()
+        && size < MAX_UID_MAP_BYTES
+        && mapping.find_byte(LF) == Option::Some(wrapping_sub(size, 1))
+        && ends_with(in mapping, in count)
+}
+
+fn only_loopback(in interfaces: Slice[u8]) -> bool {
+    let size = interfaces.len();
+    if size == 0 || size >= MAX_INTERFACES_BYTES {
+        return false;
+    }
+    let mut headers: u32 = 0;
+    for i in 0..size {
+        let value = interfaces.try_get(i);
+        if headers < 2 {
+            if value == Option::Some(LF) {
+                headers = wrapping_add(headers, 1);
+            }
+        } else if value != Option::Some(SPACE) {
+            let name = "lo:".as_bytes();
+            let end = wrapping_add(i, name.len());
+            return end < size
+                && starts_with(in interfaces[i..size], in name)
+                && interfaces[end..size].find_byte(LF)
+                    == Option::Some(wrapping_sub(wrapping_sub(size, end), 1));
+        }
+    }
+    false
+}
+
+pub fn available() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fail[IoError]] {
+    if AnvilBundle::geteuid() == 0 || !belongs_to_current_user_namespace() {
+        return false;
+    }
+    let mapping = read_nofollow_limit(in "/proc/self/uid_map".as_bytes(), MAX_UID_MAP_BYTES);
+    if !single_id(in mapping.bytes.as_slice()) {
+        return false;
+    }
+    let interfaces = read_nofollow_limit(in "/proc/self/net/dev".as_bytes(), MAX_INTERFACES_BYTES);
+    only_loopback(in interfaces.bytes.as_slice())
+}

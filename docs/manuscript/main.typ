@@ -9,7 +9,7 @@
 #set document(
   title: "Vesper: Language Design and Formal Specification",
   author: "Vesper",
-  description: "An under-review Vesper language and platform design: Parts I–VIII (Chapters 1–43), selected Lean 4 models, and the official brand specification.",
+  description: "An under-review Vesper language and platform design: Parts I–VIII (Chapters 1–44), selected Lean 4 models, and the official brand specification.",
   keywords: ("Vesper", "systems programming", "linear types", "lexical effects", "refinement types", "Lean 4"),
   date: datetime(year: 2026, month: 11, day: 29),
 )
@@ -61,7 +61,7 @@
 #v(10mm)
 #line(length: 100%, stroke: 0.6pt + rule)
 #v(7mm)
-#text(size: 12pt)[Parts I–VIII · Chapters 1–43 · Appendices A and B]
+#text(size: 12pt)[Parts I–VIII · Chapters 1–44 · Appendices A and B]
 #v(1fr)
 #text(size: 10.5pt, fill: muted)[Manuscript edition\ 29 November 2026]
 #v(8mm)

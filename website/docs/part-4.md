@@ -1174,3 +1174,111 @@ Import the explorer, history, linearizability, transaction, or nemesis module fr
 ## 25.6 Reproduce storage failures in Nightmare Mode
 
 The in-memory model separates visible bytes, durable bytes, and directory durability. Inject a failed sync, restart with a warm cache, and evict the poisoned page to observe a false-success retry. The model also supports parked writes, torn sectors, correlated power cuts, and inode and page quotas.
+
+# 26 Plan integration and black-box tests with Anvil
+
+Anvil connects source tests, external consumer suites, and subprocess testing. This chapter describes the native policy helpers and the proposed test-only Loom and container contracts.
+
+## 26.1 Choose a source test tier
+
+The existing runner classifies unit, property, simulation, budget and expected-error tests. The chapter also describes external API suites and black-box integration.
+
+## 26.2 Keep production and test authority separate
+
+Run the suite as a consumer package with its own manifest when it requires additional authority. The planner reads the production ceiling separately and checks it against a supplied published capability set. Loose suites can put test-only capabilities and local development dependencies in `tests/Anvil.toml`. The runner emits a separate consumer manifest for each file.
+
+## 26.3 Compare bounded subprocess output
+
+Give the black-box helper an absolute executable path and an explicit working directory. It applies a deadline and a per-stream capture limit. The golden matcher handles line endings and scratch paths and rejects truncated output. Use `@vesper-test/blackbox::scratch::with_scratch` with an absolute, writable parent. The callback can create fixtures with `write_file` and pass the directory’s `path` to `prepare`. The helper removes the directory after the callback returns or raises an I/O error. Pass the suite’s managed temporary directory as the parent when using a scratch quota.
+
+On Linux and macOS, `start_piped` gives a black-box child writable stdin. Use `write_frame` and `read_frame_timeout` for LSP `Content-Length` frames. Frame reads resume after a timeout, and a partial write closes the input stream. Consume the process lease with `finish` for normal completion or `stop` on failure. Both streams retain the configured capture bound.
+
+In a Unix consumer suite, call `@vesper-test/anvil-artifacts::bin_artifact(in "vesper")` to get the selected compiler’s canonical path and BLAKE3 digest. Pass the path to the black-box helper or use the digest in `SuiteIdentity.binary_artifact`. For a separate invocation, the build system can bind another executable by setting `ANVIL_ARTIFACT_<name>` to its absolute path. Names use lowercase ASCII letters, digits, and underscores. Anvil supplies the compiler binding to its own suites. Use `artifact_path(in "vesper")` when a suite only needs the path. Use a compiled consumer to hash large binaries within normal test limits.
+
+Add other executables to `tests/Anvil.toml` under `[test-artifacts]`. Paths may be absolute or relative to the project root.
+
+```toml
+[test-artifacts]
+formatter = "target/test-tools/formatter"
+```
+
+Build the executable before running Anvil. The runner validates it before starting services and exports its canonical path as `ANVIL_ARTIFACT_formatter`. Use `artifact_path(in "formatter")` or `bin_artifact(in "formatter")` to retrieve it from the suite. The name `vesper` is reserved for the selected compiler.
+
+## 26.4 Plan container resources and CI gates
+
+Pin an image by SHA-256 and set a positive memory limit. Use the planner to compute the aggregate memory budget and distinguish a local unsupported service from a CI failure. The OCI verifier checks the SHA-256 of the original manifest bytes. The Unix `@vesper-test/anvil-oci-layout::verify_blob` API checks a local layout’s `blobs/sha256` entry against the descriptor digest and exact stored byte count. It reads blobs in fixed-size chunks, including compressed layers. Use `verify_image` with a pinned image manifest to check its config and ordered layers. For a multi-platform index, supply the selected image manifest’s digest.
+
+On Linux, `@vesper-test/anvil-oci-bundle::prepare_bundle` takes the source layout, image pin, workspace directory, and absolute Bubblewrap and umoci paths. The Vesper code copies and verifies the selected image in private staging. Rootless umoci applies layers and whiteouts inside Bubblewrap. Use `bundle_path` to locate the output and `release` to remove the workspace. The `execute::run_bundle` API runs one OCI process with its arguments, environment, working directory, and numeric UID and GID. Bubblewrap provides private namespaces, a read-only root filesystem during execution, and a private `/tmp`. The call returns bounded output and completion status. This profile accepts a single UID and GID. Release the bundle after the process returns. The local rootless Podman adapter starts a cached image, waits for its health check, and removes the container and its anonymous volumes after suite completion. The microVM backend remains proposed.
+
+Use `execute::start_bundle` to transfer the bundle to a running process lease. Call `poll_bundle` to drain output into the bounded buffer and check for exit while retaining the lease. A zero wait checks without blocking. Call `finish_bundle` to collect bounded output, or `stop_bundle` to kill a live process group. Both release the workspace. If the launcher rejects the request or cannot start, the error returns the idle bundle for retry or release. A successful start indicates that the launcher spawned. Service readiness requires a separate check.
+
+The Linux namespace launcher accepts `--pod /absolute/path/to/supervisor`. This mode brings up loopback in a fresh network namespace and preserves the supervisor's numeric UID and GID. The supervisor starts with empty Linux capability sets and `NoNewPrivs` enabled.
+
+Inside the supervisor, `execute::start_pod_bundle` starts a verified bundle on that loopback. Anvil checks that the current single-ID user namespace owns the network namespace and that loopback is its only interface. Each bundle retains a separate read-only root filesystem and private PID and mount namespaces.
+
+Call `execute::await_pod_tcp` with the pod lease, absolute path to the Anvil TCP probe, loopback port, optional banner text, and timeout in milliseconds. The wait drains service output into its bounded buffer and reports an early service exit or a probe deadline. Use an empty banner to check the connection alone. The caller retains the service lease and can collect it or stop it after the probe.
+
+Inside the same launcher, `supervisor::run_pod` takes a prepared black-box command and an ordered list of pinned services with distinct loopback ports. It starts each service and checks TCP readiness before invoking the command. It monitors the command and the service processes until completion and stops services in reverse order. Startup failure and command timeout also release acquired service workspaces.
+
+To select this backend in `tests/Anvil.toml`, set `network_policy = "hermetic_netns"` under `[test-sandbox]` and include `"linux_netns"` in every service's `backend_preference` array. Each service needs an OCI digest pin, a positive `memory_limit_mib`, and a `tcp_banner` readiness probe on a named port in `expose_ports`. Port numbers must be distinct across the pod. Suites receive the port as `ANVIL_<service>_<port>_PORT`. The runner creates a fresh pod for each suite.
+
+Anvil uses the first configured service's preference order and selects a backend admitted by every service and the suite's network policy. Services without a preference list select `oci_socket`, which uses host loopback and requires a manifest file. The planner accepts `aether_microvm` for isolated suites. An Aether-only suite currently reports an unavailable runtime, and an isolated suite can fall back to `linux_netns` when listed.
+
+Set `reuse_scope = "per_suite_isolated_topic"` to request a fresh pod for each suite. The native Linux backend provides this scope. Tests create any application-specific topics themselves. Use `per_test_fresh` with `linux_netns` for loose source files containing ordinary nullary `test_*` functions returning `bool`. Anvil stages each function independently, launches a fresh pod, and writes one JUnit case per function. Test attributes, parameterized rows, source macros, consumer packages, mutation runs, and engine comparisons require a different scope. Anvil accepts `aether_snapshot_fork` in plans when services list `aether_microvm`. Snapshot execution requires an Aether runtime.
+
+Set `ANVIL_OCI_LAYOUT` to the absolute path of the local OCI layout. Aspect builds the Linux launchers and the TCP probe. For a direct run, set `ANVIL_POD_RUNNER` to the built `packages/vesper-anvil/runner/pod` executable and set `ANVIL_NETNS` and `ANVIL_TCP_PROBE` to the other helpers. Set `ANVIL_UMOCI` or `ANVIL_BWRAP` for installations outside `/usr/bin`.
+
+The native profile supports `filesystem_read` and `scratch_quota_mib` under `[test-sandbox]`, separately or together. The suite retains access to its pod's private loopback. Declare external dependencies as filesystem inputs when needed. The filesystem profile can also archive failure capsules into `ANVIL_TRACE_DIR`.
+
+The native profile checks the memory plan before launch. Set `ANVIL_CGROUP_ROOT` to an absolute path delegated to the Anvil user on cgroup v2 to enforce each service's `memory_limit_mib` and optional `cpu_millicores`. Enable the memory controller for children of that directory and the CPU controller when a quota is configured. Run Anvil inside the same delegated subtree. The supervisor reads back the limits before starting a workload and joins each service to its cgroup before executing Bubblewrap. A missing delegation blocks a requested CPU quota. An unset cgroup root leaves memory limits as planning inputs.
+
+## 26.5 Read the proof scope
+
+The illustrative Lean listing shows how a production-only capability projection ignores test fields and how a modeled finish transition reaches a reaped state. Correspondence with the compiler, resolver and operating system needs separate proofs.
+
+## 26.6 Run the Vesper packages
+
+Run `vesper test packages/vesper-anvil` for the planner and `vesper test packages/vesper-anvil/blackbox` for the black-box helpers. Build the standalone runner with `vesper build packages/vesper-anvil/runner -o target/vesper-anvil`. Run the resulting binary with a project directory and the path to a Vesper compiler, or put the binary on your PATH and run `vesper anvil PROJECT`.
+
+The runner discovers loose `tests/*.ves` files and consumer packages with `Loom.toml` in `tests/` or `tests/<suite>/`. For loose files, `tests/Anvil.toml` accepts `[test-sandbox].test_capability_ceiling`, `ci_missing_service`, and local `[dev-dependencies]` entries with `version`, project-relative `path`, and optional `effects`. Unsupported sandbox settings are rejected. If required services are unavailable, the runner fails when invoked with `ROLE=CI` or `--require-all-capabilities`.
+
+A backend that has verified its suite inputs and isolation can store a successful `VerdictKey` with `@vesper-test/anvil-cache::store_passed`. Use a cache directory controlled by that backend. `lookup` distinguishes a hit, an absent entry, and a malformed record.
+
+Set `ANVIL_VERDICT_CACHE` to an absolute path for a trusted local cache directory. Reuse applies to Linux suites with `hermetic_netns`, local dependencies, and explicit capability ceilings limited to `Alloc` and `Fail`. The runner checks that the launcher created a separate network namespace, fingerprints the package graph and tool binaries, and records a cache hit as a passing JUnit case. Changed inputs or a malformed record cause a fresh run. Eligible native Linux pod suites include the ordered image manifest digests and pod tools in the key. A hit still launches the pod, verifies the full OCI images, and checks service readiness and private networking before skipping the test command. Host-loopback suites, delegated cgroups, additional artifacts, filesystem mounts, scratch quotas, mutations, and multi-engine runs bypass this cache.
+
+On Linux, set `ANVIL_PODMAN` to the absolute path of the local executable. Configure the service under `[test-containers.<name>]` in `tests/Anvil.toml` with `oci_image`, project-relative `manifest_file`, positive `memory_limit_mib`, and `readiness_probe = { kind = "healthcheck", timeout_ms = 30000 }`. The manifest file must contain the original bytes for the cached image pin. With an optional `container_port`, the runner publishes that TCP port on loopback and provides the assigned port to suites as `ANVIL_<name>_PORT`. Use `expose_ports = [{ name = "plaintext", container_port = 9092 }]` in place of `container_port` to publish named TCP ports. Suites receive those ports as `ANVIL_<service>_<port>_PORT`. Set `cpu_millicores` to a positive integer for a CPU quota. The adapter uses a standard rootless network for published ports, and command deadlines also apply to runtime operations.
+
+Run selected projects in strict CI mode with `aspect ci test-integration -- PROJECT...`. Use `aspect ci tests anvil` on Linux to exercise the runner against a compiled Podman mock. Both commands accept optional `--compiler PATH` and `--junit-dir DIR` flags, in that order before any project arguments. The integration command writes one numbered XML file per project and saves available failure logs beside it. When running `vesper anvil` directly, set `ANVIL_JUNIT` for XML and `ANVIL_CONTAINER_LOG` for container logs.
+
+The `@vesper-test/anvil::verdict` module derives an integration verdict key from suite identity, verified OCI manifests, and the target ISA. The current Podman runner leaves caching disabled because it uses host loopback.
+
+Set `ANVIL_MEMORY_BUDGET_MIB` to a positive decimal integer to cap the 256 MiB harness reserve plus service memory limits and any configured scratch quota. Anvil rejects an over-budget project before invoking Podman. The Aspect integration command defaults to 18 GiB per project and runs selected projects sequentially.
+
+For TCP readiness on Linux, use `readiness_probe = { kind = "tcp_banner", port = "plaintext", timeout_ms = 15000 }` with a named port. If you add `banner = "READY"`, the received bytes must begin with that text. Aspect builds the Vesper TCP probe automatically. For a direct run, build `packages/vesper-anvil/containers/tcp-probe` and set `ANVIL_TCP_PROBE` to its absolute executable path.
+
+Before starting services, Anvil removes stale leases tagged for the same project, Linux boot, and PID namespace. It preserves leases owned by a live runner. Linux Aspect runs also start a watchdog that reaps the runner’s leases after an abrupt exit. For direct runs, build `packages/vesper-anvil/containers/watchdog` and set `ANVIL_WATCHDOG` to its absolute executable path. The next-run scan covers leases left behind if the watchdog is stopped.
+
+Use `vesper anvil --plan PROJECT` or `aspect ci plan-integration -- PROJECT` to read the service count, total MiB, and Bazel memory tag as JSON. Planning validates the service declarations without initializing Podman or running tests.
+
+Add `--since REF` before project arguments to filter a strict integration run using committed paths since the merge base with `REF`. Anvil follows local Loom dependencies, development dependencies in `tests/Anvil.toml`, and explicitly manifested consumer packages. An unreadable or unresolved dependency keeps the project selected. Projects that declare `[test-artifacts]` or `filesystem_read` stay selected when files change because the bindings can depend on inputs outside the checkout. A change to the root `Cargo.lock` alone selects no projects.
+
+With `--junit-dir`, Aspect also saves new or updated `.vchrono` capsules and their replay keys from failed suites. A direct run can set `ANVIL_TRACE_DIR`. Each archive includes a `suite.txt` file with the original suite path.
+
+Before the project arguments, use `--engines all` for the compiler’s differential checks on eligible unit tests, or `--mutate` for its mutation gate. With mutation testing, `--mutate-dependency FILE` accepts an absolute path or one relative to the project. Use `--mutant-offset N` and `--max-mutants N` to select a bounded range. These flags work in both the direct runner and the Aspect integration task.
+
+On Linux, a suite without containers can set `network_policy = "hermetic_netns"` in `[test-sandbox]` to run in a fresh user and network namespace with only loopback enabled. The launcher drops its capabilities before running the compiler. Aspect builds the launcher automatically. For direct runs, build `packages/vesper-anvil/runner/netns` and set `ANVIL_NETNS` to its absolute path. A denied namespace or a container declaration fails the run.
+
+On Linux, set `scratch_quota_mib = 512` in `[test-sandbox]` to limit managed temporary storage for each suite. The launcher mounts a private tmpfs and sets `TMPDIR`, `TMP`, and `TEMP` for the compiler and its children. Project files and explicitly addressed paths retain their usual filesystem access. Anvil stops the suite if Linux denies the mount.
+
+On Linux, add `filesystem_read` to the test sandbox to opt into Bubblewrap:
+
+```toml
+[test-sandbox]
+filesystem_read = ["../shared/test-fixtures"]
+network_policy = "hermetic_netns"
+scratch_quota_mib = 512
+```
+
+An empty list enables the same profile with no extra paths. Anvil mounts the project, compiler, declared artifacts, explicit dependencies, and standard Linux runtime directories read-only. The runner directs temporary files to a private `/tmp`. Add paths for dependencies outside the project when they are needed. With `ANVIL_TRACE_DIR` set, Anvil uses a read-only overlay to mount a fresh writable directory at `target/anvil` inside each suite. The runner archives new failure capsules and their keys, then removes the temporary output. This requires Bubblewrap and kernel support for read-only overlays.
+
+Install Bubblewrap at `/usr/bin/bwrap` or set `ANVIL_BWRAP` to its absolute path. The profile also requires the Linux launcher specified by `ANVIL_NETNS`. Anvil fails if either helper is unavailable or the host denies setup.

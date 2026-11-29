@@ -1,0 +1,274 @@
+use @vesper-std/fs::{
+    FileId, IoError, already_exists, create_dir_all, create_dir_mode, create_staged, kind_dir,
+    kind_file, not_found, process_id, read_nofollow_limit, same_file, symlink_metadata_path,
+    write_stderr
+};
+use @vesper-std/fs::walk::{
+    entry_count, entry_end, entry_join, entry_kind, entry_start, list_dir_path
+};
+use @vesper-std/toml::{put_u64};
+
+const TRACE_SUFFIX: Str = ".vchrono";
+const TRACE_MAGIC: Str = "VCHRONO1";
+const KEY_SUFFIX: Str = ".key";
+const KEY_HEX_BYTES: u64 = 64;
+const KEY_FILE_BYTES: u64 = 65;
+const LINE_FEED: u8 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const HEX_A: u8 = 97;
+const HEX_F: u8 = 102;
+const SLASH: u8 = 47;
+const PRIVATE_DIRECTORY: u32 = 448;
+const PRIVATE_FILE: u32 = 384;
+const ARCHIVE_ATTEMPTS: u64 = 64;
+const MAX_CAPSULE_BYTES: u64 = 8388608;
+const MAX_CAPSULES_PER_SUITE: u64 = 16;
+
+struct PreviousTrace {
+    name: ChunkSeq[u8],
+    identity: FileId,
+}
+
+pub struct Snapshot {
+    prior: ChunkSeq[PreviousTrace],
+}
+
+fn child(in root: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in root);
+    path.push(SLASH);
+    path.extend(in name);
+    path
+}
+
+fn prefix(in bytes: Slice[u8], in expected: Slice[u8]) -> bool {
+    if bytes.len() < expected.len() {
+        return false;
+    }
+    for index in 0..expected.len() {
+        if bytes.try_get(index) != expected.try_get(index) {
+            return false;
+        }
+    }
+    true
+}
+
+fn trace_name(in name: Slice[u8]) -> bool {
+    let suffix = TRACE_SUFFIX.as_bytes();
+    name.len() > suffix.len()
+        && prefix(in name[wrapping_sub(name.len(), suffix.len())..name.len()], in suffix)
+}
+
+fn directory(in path: Slice[u8]) -> Option[bool] eff [Ffi[StdFs], Fail[IoError]] {
+    handle Fail[IoError] in {
+        let entry = symlink_metadata_path(in path);
+        if entry.kind == kind_dir() {
+            Option::Some(true)
+        } else {
+            Option::None
+        }
+    } with {
+        return status => status,
+        raise(error, _) => {
+            if error.kind == not_found() {
+                Option::Some(false)
+            } else {
+                Fail::raise(error)
+            }
+        },
+    }
+}
+
+pub fn replay_scaffold(in staging: Str) -> ChunkSeq[u8] {
+    child(in staging.as_bytes(), in "scaffold".as_bytes())
+}
+
+pub fn replay_directory(in suite: Slice[u8]) -> ChunkSeq[u8] {
+    let target = child(in suite, in "target".as_bytes());
+    child(in target.as_slice(), in "anvil".as_bytes())
+}
+
+fn source_directory(in suite: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let target = child(in suite.as_bytes(), in "target".as_bytes());
+    let traces = replay_directory(in suite.as_bytes());
+    match directory(in target.as_slice()) {
+        Option::Some(true) => match directory(in traces.as_slice()) {
+            Option::Some(true) => Option::Some(traces),
+            _ => Option::None,
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn snapshot(in suite: Str) -> Snapshot eff [Ffi[StdFs], Fail[IoError]] {
+    let mut prior = ChunkSeq::new[PreviousTrace]();
+    match source_directory(in suite) {
+        Option::Some(path) => {
+            let entries = list_dir_path(in path.as_slice());
+            for index in 0..entry_count(in entries) {
+                let from = entry_start(in entries, index);
+                let to = entry_end(in entries, index);
+                if entry_kind(in entries, index) == kind_file()
+                    && trace_name(in entries.bytes[from..to])
+                {
+                    let file = entry_join(in path.as_slice(), in entries, index);
+                    let inspected = read_nofollow_limit(in file.as_slice(), 0);
+                    let mut name = ChunkSeq::new[u8]();
+                    name.extend(in entries.bytes[from..to]);
+                    prior.push(PreviousTrace { name: name, identity: inspected.id });
+                }
+            }
+        },
+        Option::None => {},
+    }
+    Snapshot { prior: prior }
+}
+
+fn changed(in previous: Snapshot, in name: Slice[u8], identity: FileId) -> bool {
+    for trace in previous.prior {
+        if trace.name.len() == name.len() && prefix(in trace.name.as_slice(), in name) {
+            return !same_file(trace.identity, identity);
+        }
+    }
+    true
+}
+
+fn key_file(in capsule: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in capsule);
+    path.extend(in KEY_SUFFIX.as_bytes());
+    path
+}
+
+fn read_key(in file: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let opened = handle Fail[IoError] in {
+        Option::Some(read_nofollow_limit(in file, wrapping_add(KEY_FILE_BYTES, 1)))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    };
+    let key = match opened {
+        Option::Some(key) => key,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    if !key.id.regular
+        || key.bytes.len() != KEY_FILE_BYTES
+        || key.bytes.try_get(KEY_HEX_BYTES) != Option::Some(LINE_FEED)
+    {
+        return Option::None;
+    }
+    for byte in key.bytes[0..KEY_HEX_BYTES] {
+        if (byte < DIGIT_ZERO || byte > DIGIT_NINE) && (byte < HEX_A || byte > HEX_F) {
+            return Option::None;
+        }
+    }
+    Option::Some(key.bytes)
+}
+
+fn allocate(in destination: Str) -> Option[String] eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in destination);
+    for attempt in 0..ARCHIVE_ATTEMPTS {
+        let mut path = child(in destination.as_bytes(), in "suite-".as_bytes());
+        put_u64(inout path, widen_u64(process_id()));
+        path.extend(in "-".as_bytes());
+        put_u64(inout path, attempt);
+        let folder = match String::from_utf8(in path.as_slice()) {
+            Option::Some(folder) => folder,
+            Option::None => {
+                return Option::None;
+            },
+        };
+        let created = handle Fail[IoError] in {
+            create_dir_mode(in folder.as_str(), PRIVATE_DIRECTORY);
+            true
+        } with {
+            return created => created,
+            raise(error, _) => {
+                if error.kind == already_exists() {
+                    false
+                } else {
+                    Fail::raise(error)
+                }
+            },
+        };
+        if created {
+            return Option::Some(folder);
+        }
+    }
+    Option::None
+}
+
+fn archive_dir(
+    inout folder: String,
+    in destination: Str,
+    in suite_name: Slice[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if folder.as_bytes().len() != 0 {
+        return true;
+    }
+    match allocate(in destination) {
+        Option::Some(allocated) => {
+            let name = child(in allocated.as_bytes(), in "suite.txt".as_bytes());
+            create_staged(in name.as_slice(), in suite_name, PRIVATE_FILE);
+            replace(inout folder, allocated);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+pub fn preserve(
+    in suite: Str,
+    in suite_name: Slice[u8],
+    in destination: Str,
+    in previous: Snapshot
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let source = match source_directory(in suite) {
+        Option::Some(path) => path,
+        Option::None => {
+            return;
+        },
+    };
+    let entries = list_dir_path(in source.as_slice());
+    let mut folder = String::new();
+    let mut count: u64 = 0;
+    for index in 0..entry_count(in entries) {
+        let from = entry_start(in entries, index);
+        let to = entry_end(in entries, index);
+        if entry_kind(in entries, index) != kind_file() || !trace_name(in entries.bytes[from..to]) {
+            continue;
+        }
+        let file = entry_join(in source.as_slice(), in entries, index);
+        let bundle = read_nofollow_limit(in file.as_slice(), wrapping_add(MAX_CAPSULE_BYTES, 1));
+        if !bundle.id.regular
+            || bundle.id.size > MAX_CAPSULE_BYTES
+            || bundle.bytes.len() > MAX_CAPSULE_BYTES
+            || !prefix(in bundle.bytes.as_slice(), in TRACE_MAGIC.as_bytes())
+            || !changed(in previous, in entries.bytes[from..to], bundle.id)
+        {
+            continue;
+        }
+        let key_path = key_file(in file.as_slice());
+        let key = match read_key(in key_path.as_slice()) {
+            Option::Some(bytes) => bytes,
+            Option::None => {
+                continue;
+            },
+        };
+        if count >= MAX_CAPSULES_PER_SUITE {
+            write_stderr(in "Anvil trace artifact limit reached\n".as_bytes());
+            return;
+        }
+        if !archive_dir(inout folder, in destination, in suite_name) {
+            return;
+        }
+        let output = child(in folder.as_bytes(), in entries.bytes[from..to]);
+        let output_key = key_file(in output.as_slice());
+        create_staged(in output_key.as_slice(), in key.as_slice(), PRIVATE_FILE);
+        create_staged(in output.as_slice(), in bundle.bytes.as_slice(), PRIVATE_FILE);
+        count = wrapping_add(count, 1);
+    }
+}

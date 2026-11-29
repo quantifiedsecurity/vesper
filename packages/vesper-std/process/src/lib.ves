@@ -130,6 +130,7 @@ pub linear struct ProcCommand {
 // past `limit` bytes.
 pub linear struct ProcChild {
     pid: i32,
+    input_fd: i32,
     out_fd: i32,
     err_fd: i32,
     out: ChunkSeq[u8],
@@ -303,6 +304,17 @@ pub fn stdio(inout c: ProcCommand, stream: u32, mode: u32) eff [Ffi[StdProcess]]
     } else if stream == 2 {
         c.stderr = mode;
     }
+}
+
+const INPUT_SOCKET_MODE: u32 = 3;
+const FD_MASK: u64 = 4294967295;
+const FD_BITS: u32 = 32;
+const INPUT_PUMP_MS: u64 = 10;
+
+/// Connect the child's stdin to a private stream writable by its parent.
+pub fn pipe_input(inout command: ProcCommand) -> bool eff [Ffi[StdProcess]] {
+    command.stdin = INPUT_SOCKET_MODE;
+    true
 }
 
 // Start the child as the leader of a new process group, so `kill_tree`
@@ -733,6 +745,51 @@ fn stream(
     Result::Ok((NO_PIPE_FD, NO_PIPE_FD))
 }
 
+fn input_stream(fa: u64) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
+    let mut fds: u64 = 0;
+    let (status, error) = StdProcess::socketpair(
+        StdProcess::AF_UNIX,
+        StdProcess::SOCK_STREAM | StdProcess::SOCK_CLOEXEC,
+        0,
+        inout fds
+    );
+    if status != 0 {
+        return Result::Err(error);
+    }
+    let read_end = wrapping_i32(fds & FD_MASK);
+    let write_end = wrapping_i32(wrapping_shr_u64(fds, FD_BITS));
+    if StdProcess::SOCK_CLOEXEC == 0 {
+        let (read_status, read_error) = StdProcess::fcntl(
+            read_end,
+            StdProcess::F_SETFD,
+            StdProcess::FD_CLOEXEC
+        );
+        let (write_status, write_error) = StdProcess::fcntl(
+            write_end,
+            StdProcess::F_SETFD,
+            StdProcess::FD_CLOEXEC
+        );
+        if read_status < 0 || write_status < 0 {
+            close_fd(read_end);
+            close_fd(write_end);
+            return Result::Err(
+                if read_status < 0 {
+                    read_error
+                } else {
+                    write_error
+                }
+            );
+        }
+    }
+    let result = StdProcess::posix_spawn_file_actions_adddup2(fa, read_end, 0);
+    if result != 0 {
+        close_fd(read_end);
+        close_fd(write_end);
+        return Result::Err(wrapping_u32(result));
+    }
+    Result::Ok((read_end, write_end))
+}
+
 // Start the command. The command is consumed either way.
 pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     spawn_redirected(c, NO_PIPE_FD, NO_PIPE_FD)
@@ -779,10 +836,15 @@ fn spawn_redirected(
     }
     let _ = StdProcess::posix_spawnattr_setflags(inout attr, flags);
     let mut failed: u32 = if fa == 0 { 12 } else { 0 };
-    let (_, _) = if failed != 0 {
+    let (input_read, input_write) = if failed != 0 {
         (-1, -1)
     } else {
-        match stream(fa, wrapping_i32(stdin_stream()), c.stdin, stdin_fd) {
+        let input = if c.stdin == INPUT_SOCKET_MODE {
+            input_stream(fa)
+        } else {
+            stream(fa, wrapping_i32(stdin_stream()), c.stdin, stdin_fd)
+        };
+        match input {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
@@ -864,18 +926,21 @@ fn spawn_redirected(
     }
     free_actions(fa);
     let _ = StdProcess::posix_spawnattr_destroy(inout attr);
+    close_fd(input_read);
     close_fd(out_wr);
     close_fd(err_wr);
     let group = c.group;
     let limit = c.limit;
     discard(c);
     if failed != 0 {
+        close_fd(input_write);
         close_fd(out_rd);
         close_fd(err_rd);
         return Result::Err(io_errno(failed));
     }
     Result::Ok(ProcChild {
         pid: pid,
+        input_fd: input_write,
         out_fd: out_rd,
         err_fd: err_rd,
         out: ChunkSeq::new[u8](),
@@ -1065,6 +1130,11 @@ fn now_ms() -> u64 eff [Ffi[StdProcess]] {
     wrapping_add(wrapping_mul(ts.sec, 1000), ts.nsec / 1000000)
 }
 
+/// Elapsed milliseconds from the platform monotonic clock, when available.
+pub fn monotonic_millis() -> Option[u64] eff [Ffi[StdProcess]] {
+    Option::Some(now_ms())
+}
+
 // One round of reading the captured streams: wait up to `ms`
 // milliseconds for data on the open read ends (or just sleep that long
 // when none is open), then read what is ready, closing an end at end of
@@ -1121,6 +1191,62 @@ fn pump(inout ch: ProcChild, ms: u64, inout err: u64) -> u32 eff [Ffi[StdProcess
         }
     }
     0
+}
+
+/// Send bytes without blocking on a full input stream or delivering SIGPIPE.
+/// On timeout the returned count identifies the prefix already sent.
+pub fn send_input(
+    inout child: ProcChild,
+    in bytes: Slice[u8],
+    millis: u64
+) -> Result[u64, IoError] eff [Ffi[StdProcess]] {
+    if child.input_fd < 0 || child.pid <= 0 || child.reaped {
+        return Result::Err(io_kind(invalid_input()));
+    }
+    let origin = now_ms();
+    let mut sent: u64 = 0;
+    let mut first = true;
+    loop {
+        if sent == bytes.len() || (!first && wrapping_sub(now_ms(), origin) >= millis) {
+            break;
+        }
+        first = false;
+        let (count, error) = StdProcess::send(
+            child.input_fd,
+            in bytes[sent..bytes.len()],
+            StdProcess::MSG_DONTWAIT_NOSIGNAL
+        );
+        if count > 0 {
+            sent = wrapping_add(sent, wrapping_u64(count));
+        } else if count == 0 {
+            return Result::Err(io_kind(write_zero()));
+        } else if error != StdProcess::EAGAIN && error != StdProcess::EINTR {
+            return Result::Err(io_errno(error));
+        }
+        let elapsed = wrapping_sub(now_ms(), origin);
+        if sent == bytes.len() || elapsed >= millis {
+            break;
+        }
+        if count < 0 && error == StdProcess::EAGAIN {
+            let left = wrapping_sub(millis, elapsed);
+            let interval = if left < INPUT_PUMP_MS {
+                left
+            } else {
+                INPUT_PUMP_MS
+            };
+            let mut failure: u64 = 0;
+            if pump(inout child, interval, inout failure) != 0 {
+                return Result::Err(io_word(failure));
+            }
+        }
+    }
+    Result::Ok(sent)
+}
+
+/// Close the parent's input stream so the child sees EOF.
+pub fn close_input(inout child: ProcChild) eff [Ffi[StdProcess]] {
+    close_fd(child.input_fd);
+    child.input_fd = -1;
 }
 
 // Wait at most `millis` milliseconds for the child to end, collecting
@@ -1189,6 +1315,7 @@ pub fn kill_tree(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[St
     if !ch.reaped {
         let _ = StdProcess::kill(ch.pid, StdProcess::SIGKILL);
     }
+    close_input(inout ch);
     close_fd(ch.out_fd);
     ch.out_fd = -1;
     close_fd(ch.err_fd);
@@ -1241,6 +1368,7 @@ pub fn child_id(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
 pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
     let ProcChild {
         pid,
+        input_fd,
         out_fd,
         err_fd,
         out,
@@ -1251,6 +1379,7 @@ pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
         reaped,
         status,
     } = ch;
+    close_fd(input_fd);
     close_fd(out_fd);
     close_fd(err_fd);
     if pid > 0 {
@@ -1417,8 +1546,10 @@ fn start_pipeline(
         close_fd(current_write);
         match spawned {
             Result::Ok(child) => children.push(child),
-            Result::Err(error) =>
-                break Result::Err(PipelineError::PipelineSpawnFailed(stage, error)),
+            Result::Err(error) => break Result::Err(PipelineError::PipelineSpawnFailed(
+                stage,
+                error
+            )),
         }
     };
     close_fd(next_write);
@@ -1471,8 +1602,9 @@ fn wait_pipeline(
                                     }
                                 }
                             },
-                            Result::Err(error) =>
-                                return Result::Err(PipelineError::PipelineWaitFailed(stage, error)),
+                            Result::Err(error) => return Result::Err(
+                                PipelineError::PipelineWaitFailed(stage, error)
+                            ),
                         }
                     }
                 },
@@ -1542,18 +1674,16 @@ fn pipeline_output(
 ) -> Result[Output, PipelineError] eff [Ffi[StdProcess]] {
     match waited {
         Result::Ok(status) => match children.try_get(0) {
-            Option::Some(child) =>
-                Result::Ok(Output {
-                    status: status,
-                    stdout: stdout(in child),
-                    stderr: stderr(in child),
-                }),
-            Option::None =>
-                Result::Ok(Output {
-                    status: status,
-                    stdout: ChunkSeq::new[u8](),
-                    stderr: ChunkSeq::new[u8](),
-                }),
+            Option::Some(child) => Result::Ok(Output {
+                status: status,
+                stdout: stdout(in child),
+                stderr: stderr(in child),
+            }),
+            Option::None => Result::Ok(Output {
+                status: status,
+                stdout: ChunkSeq::new[u8](),
+                stderr: ChunkSeq::new[u8](),
+            }),
         },
         Result::Err(error) => Result::Err(error),
     }
@@ -1579,12 +1709,11 @@ pub fn output(sink c: ProcCommand) -> Output eff [Ffi[StdProcess], Fail[IoError]
     let err = stderr(in ch);
     release(ch);
     match waited {
-        Result::Ok(s) =>
-            Output {
-                status: s,
-                stdout: out,
-                stderr: err,
-            },
+        Result::Ok(s) => Output {
+            status: s,
+            stdout: out,
+            stderr: err,
+        },
         Result::Err(e) => Fail::raise(e),
     }
 }

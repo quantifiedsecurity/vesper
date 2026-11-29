@@ -1,0 +1,360 @@
+// Anvil policy checks are pure. The caller supplies the published manifest
+// view, authenticated CI mode, runtime availability and isolation evidence.
+
+const SHA256_HEX_LENGTH: u64 = 64;
+const HARNESS_MEMORY_MIB: u32 = 256;
+const MAX_REGISTRY_PORT: u32 = 65535;
+const DECIMAL_RADIX: u32 = 10;
+pub const POD_WORKSPACE_PREFIX: Str = ".anvil-pod-";
+
+enum Ascii: _ {
+    Digit0 = 48,
+    Digit9 = 57,
+    LowerA = 97,
+    LowerF = 102,
+    LowerZ = 122,
+    Dot = 46,
+    Dash = 45,
+    Underscore = 95,
+    Slash = 47,
+    Colon = 58,
+    At = 64,
+}
+
+pub copy enum ConfigError {
+    UnpinnedImage,
+    InvalidRepository,
+    InvalidSha256,
+    ManifestDigestMismatch,
+    ZeroMemoryBudget,
+    MemoryBudgetOverflow,
+    PublishedCapabilityOutsideCeiling(u64),
+}
+
+pub copy enum NetworkPolicy {
+    HostLoopback,
+    IsolatedNetwork
+}
+pub copy enum MissingServicePolicy {
+    ReportUnsupported,
+    FailClosed
+}
+pub copy enum RunEnvironment {
+    Developer,
+    ContinuousIntegration
+}
+pub copy enum ServiceGate {
+    Ready,
+    Unsupported,
+    RequiredServiceUnavailable
+}
+
+// Non-green outcomes are distinct so a caller cannot turn an absent service
+// in CI into a successful suite. CI overrides a local unsupported policy.
+pub fn service_gate(
+    available: bool,
+    environment: RunEnvironment,
+    policy: MissingServicePolicy
+) -> ServiceGate {
+    if available {
+        ServiceGate::Ready
+    } else if environment == RunEnvironment::ContinuousIntegration
+        || policy == MissingServicePolicy::FailClosed
+    {
+        ServiceGate::RequiredServiceUnavailable
+    } else {
+        ServiceGate::Unsupported
+    }
+}
+
+pub copy struct IntegrationPlan {
+    memory_mib: u32,
+    network: NetworkPolicy,
+    hardware_pmu: bool,
+}
+
+pub fn plan(network: NetworkPolicy, hardware_pmu: bool) -> IntegrationPlan {
+    IntegrationPlan { memory_mib: HARNESS_MEMORY_MIB, network: network, hardware_pmu: hardware_pmu }
+}
+
+impl IntegrationPlan {
+    // Permits consideration for caching. A runner still needs a complete
+    // verdict key and proof that the selected isolation was installed.
+    pub fn cache_eligible(in self) -> bool {
+        self.network == NetworkPolicy::IsolatedNetwork && !self.hardware_pmu
+    }
+
+    pub fn network_policy(in self) -> NetworkPolicy {
+        self.network
+    }
+
+    pub fn memory_mib(in self) -> u32 {
+        self.memory_mib
+    }
+
+    // Validate the service before reserving memory. Failed additions leave
+    // the existing plan usable and never wrap or undercount the total.
+    pub fn add_container(
+        inout self,
+        in reference: Str,
+        memory_limit_mib: u32
+    ) -> Result[Unit, ConfigError] {
+        self.add_container_bytes(in reference.as_bytes(), memory_limit_mib)
+    }
+
+    pub fn add_container_bytes(
+        inout self,
+        in reference: Slice[u8],
+        memory_limit_mib: u32
+    ) -> Result[Unit, ConfigError] {
+        if memory_limit_mib == 0 {
+            return Result::Err(ConfigError::ZeroMemoryBudget);
+        }
+        match digest_offset(in reference) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                return Result::Err(error);
+            },
+        }
+        self.reserve_memory(memory_limit_mib)
+    }
+
+    fn reserve_memory(inout self, memory_mib: u32) -> Result[Unit, ConfigError] {
+        match checked_add_u32(self.memory_mib, memory_mib) {
+            Option::Some(total) => {
+                self.memory_mib = total;
+                Result::Ok(())
+            },
+            Option::None => Result::Err(ConfigError::MemoryBudgetOverflow),
+        }
+    }
+}
+
+// Validate a lowercase, untagged repository locator (with optional registry
+// port) followed by @sha256 and exactly 64 lowercase hex digits. The offset
+// points to the digest text. This checks the pin before runtime resolution.
+pub fn image_digest_offset(in reference: Str) -> Result[u64, ConfigError] {
+    digest_offset(in reference.as_bytes())
+}
+
+fn digest_offset(in bytes: Slice[u8]) -> Result[u64, ConfigError] {
+    match bytes.find_byte(Ascii::At) {
+        Option::None => Result::Err(ConfigError::UnpinnedImage),
+        Option::Some(at) => {
+            if !repository(in bytes[0..at]) {
+                return Result::Err(ConfigError::InvalidRepository);
+            }
+            let prefix = "@sha256:".as_bytes();
+            let tail = wrapping_sub(bytes.len(), at);
+            if tail != wrapping_add(prefix.len(), SHA256_HEX_LENGTH) {
+                return Result::Err(ConfigError::InvalidSha256);
+            }
+            let digest = wrapping_add(at, prefix.len());
+            if !same_bytes(in bytes[at..digest], in prefix) {
+                return Result::Err(ConfigError::InvalidSha256);
+            }
+            for byte in bytes[digest..bytes.len()] {
+                if !digit(byte) && (byte < Ascii::LowerA || byte > Ascii::LowerF) {
+                    return Result::Err(ConfigError::InvalidSha256);
+                }
+            }
+            Result::Ok(digest)
+        },
+    }
+}
+
+fn digit(byte: u8) -> bool {
+    byte >= Ascii::Digit0 && byte <= Ascii::Digit9
+}
+
+fn alpha_numeric(byte: u8) -> bool {
+    digit(byte) || (byte >= Ascii::LowerA && byte <= Ascii::LowerZ)
+}
+
+fn repository(in name: Slice[u8]) -> bool {
+    let mut need_component = true;
+    let mut first_component = true;
+    let mut port = false;
+    let mut port_number: u32 = 0;
+    let mut separator = Ascii::Slash;
+    let mut separator_length: u64 = 0;
+    let mut at_component_end = false;
+    for byte in name {
+        if port {
+            if digit(byte) {
+                let value = widen_u32(wrapping_sub(byte, Ascii::Digit0));
+                port_number = wrapping_add(wrapping_mul(port_number, DECIMAL_RADIX), value);
+                if port_number > MAX_REGISTRY_PORT {
+                    return false;
+                }
+                at_component_end = true;
+            } else if byte == Ascii::Slash && at_component_end && port_number != 0 {
+                first_component = false;
+                need_component = true;
+                port = false;
+                at_component_end = false;
+            } else {
+                return false;
+            }
+        } else if alpha_numeric(byte) {
+            need_component = false;
+            separator_length = 0;
+            at_component_end = true;
+        } else if !need_component && byte == Ascii::Colon && first_component && at_component_end {
+            port = true;
+            at_component_end = false;
+        } else if !need_component && byte == Ascii::Slash && at_component_end {
+            first_component = false;
+            need_component = true;
+            at_component_end = false;
+        } else if !need_component
+            && (byte == Ascii::Dot || byte == Ascii::Dash || byte == Ascii::Underscore)
+        {
+            if separator_length != 0
+                && (byte != separator
+                    || byte == Ascii::Dot
+                    || (byte == Ascii::Underscore && separator_length == 2))
+            {
+                return false;
+            }
+            separator = byte;
+            separator_length = wrapping_add(separator_length, 1);
+            at_component_end = false;
+        } else {
+            return false;
+        }
+    }
+    ! port && at_component_end
+}
+
+fn same_bytes(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index: u64 = 0;
+    for byte in left {
+        if right.try_get(index) != Option::Some(byte) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+// The caller fills these from the production ceiling and published lockfile.
+// Test-only capabilities do not enter either collection.
+pub struct CapabilitySet {
+    names: ChunkSeq[ChunkSeq[u8]]
+}
+
+pub fn capability_set() -> CapabilitySet {
+    CapabilitySet { names: ChunkSeq::new[ChunkSeq[u8]]() }
+}
+
+impl CapabilitySet {
+    pub fn add(inout self, in name: Str) {
+        self.add_bytes(in name.as_bytes());
+    }
+
+    pub fn add_bytes(inout self, in name: Slice[u8]) {
+        if self.contains(in name) {
+            return;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in name);
+        self.names.push(bytes);
+    }
+
+    fn contains(in self, in name: Slice[u8]) -> bool {
+        for candidate in self.names {
+            if same_bytes(in candidate.as_slice(), in name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// Reports the first effective capability absent from the production ceiling.
+// Indices follow the input's order of distinct capabilities.
+pub fn verify_capability_isolation(
+    in production: CapabilitySet,
+    in published: CapabilitySet
+) -> Result[Unit, ConfigError] {
+    let mut index: u64 = 0;
+    for cap in published.names {
+        if !production.contains(in cap.as_slice()) {
+            return Result::Err(ConfigError::PublishedCapabilityOutsideCeiling(index));
+        }
+        index = wrapping_add(index, 1);
+    }
+    Result::Ok(())
+}
+
+test {
+    // @case registry_port("localhost:5000/org/image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true)
+    // @case pin("ghcr.io/org/image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true)
+    // @case latest("ghcr.io/org/image:latest", false)
+    // @case tagged_pin("ghcr.io/org/image:latest@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false)
+    // @case invalid_registry_port("localhost:65536/org/image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false)
+    // @case invalid_component("org/foo..bar@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false)
+    // @case short_digest("ghcr.io/org/image@sha256:abcd", false)
+    // @case uppercase_hash("image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF", false)
+    // @case empty_repo("@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false)
+    fn test_pin(in reference: Str, accepted: bool) -> bool {
+        match image_digest_offset(in reference) {
+            Result::Ok(start) => accepted
+                && reference.as_bytes().len() == wrapping_add(start, SHA256_HEX_LENGTH),
+            Result::Err(_) => !accepted,
+        }
+    }
+
+    fn test_memory_limits_preserve_previous_plan() -> bool {
+        let image = "image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut scheduled = plan(NetworkPolicy::IsolatedNetwork, false);
+        scheduled.add_container(in image, 1536) == Result::Ok(())
+            && scheduled.add_container(in image, 0) == Result::Err(ConfigError::ZeroMemoryBudget)
+            && scheduled.add_container(in image, 4294967295)
+                == Result::Err(ConfigError::MemoryBudgetOverflow)
+            && scheduled.memory_mib() == 1792
+            && scheduled.cache_eligible()
+            && !plan(NetworkPolicy::IsolatedNetwork, true).cache_eligible()
+            && !plan(NetworkPolicy::HostLoopback, false).cache_eligible()
+    }
+
+    fn test_ci_requires_service_even_with_local_unsupported_policy() -> bool {
+        service_gate(
+            false,
+            RunEnvironment::ContinuousIntegration,
+            MissingServicePolicy::ReportUnsupported
+        )
+            == ServiceGate::RequiredServiceUnavailable
+            && service_gate(
+                false,
+                RunEnvironment::Developer,
+                MissingServicePolicy::ReportUnsupported
+            )
+                == ServiceGate::Unsupported
+            && service_gate(false, RunEnvironment::Developer, MissingServicePolicy::FailClosed)
+                == ServiceGate::RequiredServiceUnavailable
+            && service_gate(
+                true,
+                RunEnvironment::ContinuousIntegration,
+                MissingServicePolicy::FailClosed
+            )
+                == ServiceGate::Ready
+    }
+
+    fn test_lockfile_checks_exact_capability_names() -> bool {
+        let mut production = capability_set();
+        production.add(in "Ffi[First]");
+        let mut published = capability_set();
+        published.add(in "Ffi[First]");
+        published.add(in "Ffi[First]");
+        let valid = verify_capability_isolation(in production, in published) == Result::Ok(());
+        published.add(in "Ffi[Second]");
+        valid
+            && verify_capability_isolation(in production, in published)
+                == Result::Err(ConfigError::PublishedCapabilityOutsideCeiling(1))
+    }
+}

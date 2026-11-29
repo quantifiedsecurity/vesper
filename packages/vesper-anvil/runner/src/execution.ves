@@ -1,0 +1,208 @@
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fmt::text::{parse_u64_str};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/blackbox::{CommandSpec, add_arg};
+use self::pod::{PodLaunch};
+use self::cache::{VerdictReuse};
+
+const MAX_MUTANT_LIMIT: u64 = 2048;
+const DASH: u8 = 45;
+const STRICT_FLAG: Str = "--require-all-capabilities";
+const ENGINES_FLAG: Str = "--engines";
+const MUTATE_FLAG: Str = "--mutate";
+const DEPENDENCY_FLAG: Str = "--mutate-dependency";
+const OFFSET_FLAG: Str = "--mutant-offset";
+const LIMIT_FLAG: Str = "--max-mutants";
+
+pub struct Execution {
+    pub dependency: String,
+    pub sandbox_helper: String,
+    pub bubblewrap: String,
+    pub project_root: String,
+    pub filesystem_inputs: ChunkSeq[String],
+    pub isolated_network: bool,
+    pub fresh_test: bool,
+    pub scratch_quota_mib: u32,
+    pub pod: Option[PodLaunch],
+    pub verdict: Option[VerdictReuse],
+    engines_all: bool,
+    mutate: bool,
+    offset: Option[u64],
+    limit: Option[u64],
+}
+
+pub fn ordinary_test(in execution: Execution) -> bool {
+    !execution.engines_all && !execution.mutate
+}
+
+pub struct Invocation {
+    pub strict: bool,
+    pub project: String,
+    pub compiler: String,
+    pub execution: Execution,
+}
+
+fn same(in left: Str, in right: Str) -> bool {
+    left == right
+}
+
+fn flag(in value: Str) -> bool {
+    value.as_bytes().try_get(0) == Option::Some(DASH)
+}
+
+fn number(in value: Str) -> Option[u64] {
+    match parse_u64_str(in value) {
+        Result::Ok(value) => Option::Some(value),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn nonempty(in value: Str) -> bool {
+    value.as_bytes().len() > 0
+}
+
+pub fn parse() -> Result[Invocation, String] eff [Ffi[StdEnv]] {
+    let mut execution = Execution {
+        dependency: String::new(),
+        sandbox_helper: String::new(),
+        bubblewrap: String::new(),
+        project_root: String::new(),
+        filesystem_inputs: ChunkSeq::new[String](),
+        isolated_network: false,
+        fresh_test: false,
+        scratch_quota_mib: 0,
+        pod: Option::None,
+        verdict: Option::None,
+        engines_all: false,
+        mutate: false,
+        offset: Option::None,
+        limit: Option::None,
+    };
+    let mut strict = false;
+    let mut engines_seen = false;
+    let mut index: u64 = 1;
+    loop {
+        let value = match arg(index) {
+            Option::Some(value) => value,
+            Option::None => {
+                return Result::Err("Anvil requires a project directory");
+            },
+        };
+        if !flag(in value.as_str()) {
+            if execution.engines_all && execution.mutate {
+                return Result::Err("--engines all cannot be combined with --mutate");
+            }
+            if !execution.mutate
+                && (nonempty(in execution.dependency.as_str())
+                    || execution.offset.is_some()
+                    || execution.limit.is_some())
+            {
+                return Result::Err("Mutation controls require --mutate");
+            }
+            let compiler_index = wrapping_add(index, 1);
+            let compiler = if arg_count() == compiler_index {
+                var(in "VESPER_COMPILER")
+            } else if arg_count() == wrapping_add(compiler_index, 1) {
+                arg(compiler_index)
+            } else {
+                return Result::Err("Anvil accepts one project and an optional compiler path");
+            };
+            return match compiler {
+                Option::Some(compiler) => Result::Ok(Invocation {
+                    strict: strict,
+                    project: value,
+                    compiler: compiler,
+                    execution: execution,
+                }),
+                Option::None => Result::Err("Anvil requires a compiler path"),
+            };
+        }
+        index = wrapping_add(index, 1);
+        if same(in value.as_str(), in STRICT_FLAG) && !strict {
+            strict = true;
+            continue;
+        }
+        if same(in value.as_str(), in MUTATE_FLAG) && !execution.mutate {
+            execution.mutate = true;
+            continue;
+        }
+        let parameter = match arg(index) {
+            Option::Some(text) => text,
+            Option::None => {
+                return Result::Err("Missing Anvil option value");
+            },
+        };
+        index = wrapping_add(index, 1);
+        if same(in value.as_str(), in ENGINES_FLAG) && !engines_seen {
+            if !same(in parameter.as_str(), in "all") && !same(in parameter.as_str(), in "unit") {
+                return Result::Err("--engines requires all or unit");
+            }
+            execution.engines_all = same(in parameter.as_str(), in "all");
+            engines_seen = true;
+        } else if same(in value.as_str(), in DEPENDENCY_FLAG)
+            && !nonempty(in execution.dependency.as_str())
+        {
+            if !nonempty(in parameter.as_str()) || flag(in parameter.as_str()) {
+                return Result::Err("--mutate-dependency requires a source file");
+            }
+            replace(inout execution.dependency, parameter);
+        } else if same(in value.as_str(), in OFFSET_FLAG) && !execution.offset.is_some() {
+            execution.offset = number(in parameter.as_str());
+            if !execution.offset.is_some() {
+                return Result::Err("--mutant-offset requires a nonnegative decimal integer");
+            }
+        } else if same(in value.as_str(), in LIMIT_FLAG) && !execution.limit.is_some() {
+            match number(in parameter.as_str()) {
+                Option::Some(value) => {
+                    if value == 0 || value > MAX_MUTANT_LIMIT {
+                        return Result::Err("--max-mutants must be between 1 and 2048");
+                    }
+                    execution.limit = Option::Some(value);
+                },
+                Option::None => {
+                    return Result::Err("--max-mutants requires a positive decimal integer");
+                },
+            }
+        } else {
+            return Result::Err("Unknown or duplicate Anvil option");
+        }
+    }
+}
+
+fn add_number(
+    inout spec: CommandSpec,
+    in option: Str,
+    value: Option[u64]
+) -> bool eff [Ffi[StdProcess]] {
+    match value {
+        Option::Some(value) => {
+            let mut digits = ChunkSeq::new[u8]();
+            put_u64(inout digits, value);
+            match String::from_utf8(in digits.as_slice()) {
+                Option::Some(text) => add_arg(inout spec, in option) == Result::Ok(())
+                    && add_arg(inout spec, in text.as_str()) == Result::Ok(()),
+                Option::None => false,
+            }
+        },
+        Option::None => true,
+    }
+}
+
+pub fn append_options(
+    inout spec: CommandSpec,
+    in execution: Execution
+) -> bool eff [Ffi[StdProcess]] {
+    if execution.engines_all {
+        return add_arg(inout spec, in ENGINES_FLAG) == Result::Ok(())
+            && add_arg(inout spec, in "all") == Result::Ok(());
+    }
+    if !execution.mutate {
+        return true;
+    }
+    add_arg(inout spec, in MUTATE_FLAG) == Result::Ok(())
+        && (!nonempty(in execution.dependency.as_str())
+            || (add_arg(inout spec, in DEPENDENCY_FLAG) == Result::Ok(())
+                && add_arg(inout spec, in execution.dependency.as_str()) == Result::Ok(())))
+        && add_number(inout spec, in OFFSET_FLAG, execution.offset)
+        && add_number(inout spec, in LIMIT_FLAG, execution.limit)
+}

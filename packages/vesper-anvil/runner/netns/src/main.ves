@@ -1,0 +1,365 @@
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fs::{IoError, canonicalize, write_stderr, write_stdout};
+use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
+use @vesper-std/fmt::{write_u64};
+use @vesper-std/fmt::text::{parse_u64_str};
+use @vesper-std/process::{
+    ProcCommand, arg_bytes, command, env, inherit, release, spawn, stderr_stream, stdio,
+    stdout_stream, wait
+};
+
+const INNER: Str = "--inside";
+const INNER_POD: Str = "--inside-pod";
+const POD: Str = "--pod";
+const SCRATCH: Str = "--scratch";
+const SLASH: u8 = 47;
+const PROFILE_ARG: u64 = 2;
+const QUOTA_ARG: u64 = 3;
+const SCRATCH_ARGS_WITH_COMMAND: u64 = 6;
+// --inside OLD_NET OLD_USER OLD_MOUNT QUOTA MOUNTPOINT PROGRAM [ARG...]
+const OLD_NET_ARG: u64 = 2;
+const OLD_USER_ARG: u64 = 3;
+const OLD_MOUNT_ARG: u64 = 4;
+const INNER_QUOTA_ARG: u64 = 5;
+const MOUNTPOINT_ARG: u64 = 6;
+const PROGRAM_ARG: u64 = 7;
+const INNER_ARGS_WITH_COMMAND: u64 = 8;
+const POD_UID_ARG: u64 = 4;
+const POD_GID_ARG: u64 = 5;
+const POD_PROGRAM_ARG: u64 = 6;
+const OUTER_POD_PROGRAM_ARG: u64 = 2;
+const MAX_QUOTA_MIB: u64 = 4294967295;
+const MOUNT: Str = "/usr/bin/mount";
+const UNSHARE: Str = "/usr/bin/unshare";
+const IP: Str = "/usr/sbin/ip";
+const SETPRIV: Str = "/usr/bin/setpriv";
+const SELF: Str = "/proc/self/exe";
+const NET_NAMESPACE: Str = "/proc/self/ns/net";
+const USER_NAMESPACE: Str = "/proc/self/ns/user";
+const MOUNT_NAMESPACE: Str = "/proc/self/ns/mnt";
+const FAILED_SETUP: i64 = 125;
+const FAILED_COMMAND: i64 = 1;
+
+fn argument(inout command: ProcCommand, in value: Str) eff [Ffi[StdProcess]] {
+    arg_bytes(inout command, in value.as_bytes());
+}
+
+fn pass_args(inout destination: ProcCommand, start: u64) eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    for index in start..arg_count() {
+        match arg(index) {
+            Option::Some(value) => argument(inout destination, in value.as_str()),
+            Option::None => {},
+        }
+    }
+}
+
+// Keep these children in the enclosing Anvil suite process group and route
+// their output through the suite's existing bounded pipes.
+fn run(sink command: ProcCommand) -> i64 eff [Ffi[StdProcess]] {
+    let mut command = command;
+    stdio(inout command, stdout_stream(), inherit());
+    stdio(inout command, stderr_stream(), inherit());
+    match spawn(sink command) {
+        Result::Ok(process) => {
+            let mut child = process;
+            let status = wait(inout child);
+            release(sink child);
+            match status {
+                Result::Ok(status) => if status.exited {
+                    status.code
+                } else {
+                    FAILED_COMMAND
+                },
+                Result::Err(_) => FAILED_COMMAND,
+            }
+        },
+        Result::Err(_) => FAILED_SETUP,
+    }
+}
+
+fn namespace(in path: Str) -> u64 eff [Ffi[StdFs]] {
+    let mut error: u64 = 0;
+    let fd = os_open(in path.as_bytes(), 0, inout error);
+    if fd < 0 {
+        return 0;
+    }
+    let id = os_file_id(fd, inout error);
+    os_close(fd);
+    if error == 0 { id.ino } else { 0 }
+}
+
+fn identity_arg(index: u64) -> u64 eff [Ffi[StdEnv]] {
+    match arg(index) {
+        Option::Some(value) => match parse_u64_str(in value.as_str()) {
+            Result::Ok(identity) => identity,
+            Result::Err(_) => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+fn changed_namespace(before: u64, after: u64) -> bool {
+    before != 0 && after != 0 && before != after
+}
+
+fn enable_loopback() -> bool eff [Ffi[StdProcess]] {
+    let mut ip = command(in IP);
+    argument(inout ip, in "link");
+    argument(inout ip, in "set");
+    argument(inout ip, in "dev");
+    argument(inout ip, in "lo");
+    argument(inout ip, in "up");
+    run(sink ip) == 0
+}
+
+fn mount_scratch(in path: Str, quota: u64) -> bool eff [Ffi[StdProcess]] {
+    if quota == 0 || quota > MAX_QUOTA_MIB || path.as_bytes().try_get(0) != Option::Some(SLASH) {
+        return false;
+    }
+    let mut options = ChunkSeq::new[u8]();
+    options.extend(in "size=".as_bytes());
+    write_u64(inout options, quota);
+    options.extend(in "m,mode=0700,nodev,nosuid".as_bytes());
+    let mut cmd = command(in MOUNT);
+    argument(inout cmd, in "-i");
+    argument(inout cmd, in "-n");
+    argument(inout cmd, in "-t");
+    argument(inout cmd, in "tmpfs");
+    argument(inout cmd, in "-o");
+    arg_bytes(inout cmd, in options.as_slice());
+    argument(inout cmd, in "tmpfs");
+    argument(inout cmd, in path);
+    run(sink cmd) == 0
+}
+
+fn ready(in marker: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in marker.as_bytes());
+        true
+    } with {
+        return written => written,
+        raise(_, _) => false,
+    }
+}
+
+fn drop_capabilities(inout cmd: ProcCommand) eff [Ffi[StdProcess]] {
+    argument(inout cmd, in "--no-new-privs");
+    argument(inout cmd, in "--bounding-set=-all");
+    argument(inout cmd, in "--inh-caps=-all");
+    argument(inout cmd, in "--ambient-caps=-all");
+    argument(inout cmd, in "--");
+}
+
+fn inside() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let before_net = identity_arg(OLD_NET_ARG);
+    let before_mount = identity_arg(OLD_MOUNT_ARG);
+    let isolated = before_net != 0;
+    let has_scratch = before_mount != 0;
+    let scratch = match arg(MOUNTPOINT_ARG) {
+        Option::Some(path) => path,
+        Option::None => {
+            return FAILED_SETUP;
+        },
+    };
+    if arg_count() < INNER_ARGS_WITH_COMMAND
+        || !changed_namespace(identity_arg(OLD_USER_ARG), namespace(in USER_NAMESPACE))
+        || (isolated
+            && (!changed_namespace(before_net, namespace(in NET_NAMESPACE)) || !enable_loopback()))
+        || (has_scratch
+            && (!changed_namespace(before_mount, namespace(in MOUNT_NAMESPACE))
+                || !mount_scratch(in scratch.as_str(), identity_arg(INNER_QUOTA_ARG))))
+        || (!isolated && !has_scratch)
+    {
+        return FAILED_SETUP;
+    }
+    let marker = if !has_scratch {
+        "Anvil Linux network namespace ready\n"
+    } else if isolated {
+        "Anvil Linux network namespace and scratch quota ready\n"
+    } else {
+        "Anvil Linux scratch quota ready\n"
+    };
+    if !ready(in marker) {
+        return FAILED_SETUP;
+    }
+    let mut cmd = command(in SETPRIV);
+    if has_scratch {
+        env(inout cmd, in "TMPDIR", in scratch.as_str());
+        env(inout cmd, in "TMP", in scratch.as_str());
+        env(inout cmd, in "TEMP", in scratch.as_str());
+    }
+    drop_capabilities(inout cmd);
+    pass_args(inout cmd, PROGRAM_ARG);
+    run(sink cmd)
+}
+
+fn number_arg(inout command: ProcCommand, value: u64) eff [Ffi[StdProcess]] {
+    let mut data = ChunkSeq::new[u8]();
+    write_u64(inout data, value);
+    arg_bytes(inout command, in data.as_slice());
+}
+
+fn same(in left: Str, in right: Str) -> bool {
+    left == right
+}
+
+fn argument_is(index: u64, in expected: Str) -> bool eff [Ffi[StdEnv]] {
+    match arg(index) {
+        Option::Some(value) => same(in value.as_str(), in expected),
+        Option::None => false,
+    }
+}
+
+fn absolute_argument(index: u64) -> bool eff [Ffi[StdEnv]] {
+    match arg(index) {
+        Option::Some(value) => value.as_bytes().try_get(0) == Option::Some(SLASH),
+        Option::None => false,
+    }
+}
+
+fn inside_pod() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let uid = widen_u64(AnvilNetns::geteuid());
+    if uid == 0
+        || uid != identity_arg(POD_UID_ARG)
+        || widen_u64(AnvilNetns::getegid()) != identity_arg(POD_GID_ARG)
+        || !absolute_argument(POD_PROGRAM_ARG)
+        || !changed_namespace(identity_arg(OLD_USER_ARG), namespace(in USER_NAMESPACE))
+        || !changed_namespace(identity_arg(OLD_NET_ARG), namespace(in NET_NAMESPACE))
+        || !enable_loopback()
+        || !ready(in "Anvil Linux pod network namespace ready\n")
+    {
+        return FAILED_SETUP;
+    }
+    let mut cmd = command(in SETPRIV);
+    drop_capabilities(inout cmd);
+    pass_args(inout cmd, POD_PROGRAM_ARG);
+    run(sink cmd)
+}
+
+fn isolate_pod()
+    -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let uid = widen_u64(AnvilNetns::geteuid());
+    let gid = widen_u64(AnvilNetns::getegid());
+    let before_user = namespace(in USER_NAMESPACE);
+    let before_net = namespace(in NET_NAMESPACE);
+    if uid == 0
+        || before_user == 0
+        || before_net == 0
+        || !absolute_argument(OUTER_POD_PROGRAM_ARG)
+    {
+        return FAILED_SETUP;
+    }
+    let executable = canonicalize(in SELF);
+    let mut cmd = command(in UNSHARE);
+    argument(inout cmd, in "--map-current-user");
+    argument(inout cmd, in "--keep-caps");
+    argument(inout cmd, in "--net");
+    argument(inout cmd, in "--");
+    arg_bytes(inout cmd, in executable.as_slice());
+    argument(inout cmd, in INNER_POD);
+    number_arg(inout cmd, before_net);
+    number_arg(inout cmd, before_user);
+    number_arg(inout cmd, uid);
+    number_arg(inout cmd, gid);
+    pass_args(inout cmd, OUTER_POD_PROGRAM_ARG);
+    run(sink cmd)
+}
+
+fn isolate() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let has_scratch = argument_is(1, in SCRATCH);
+    let isolated = !has_scratch || argument_is(PROFILE_ARG, in "isolated");
+    let before_user = namespace(in USER_NAMESPACE);
+    let before_net = if isolated {
+        namespace(in NET_NAMESPACE)
+    } else {
+        0
+    };
+    let before_mount = if has_scratch {
+        namespace(in MOUNT_NAMESPACE)
+    } else {
+        0
+    };
+    if AnvilNetns::geteuid() == 0
+        || before_user == 0
+        || (isolated && before_net == 0)
+        || (has_scratch
+            && (before_mount == 0
+                || arg_count() < SCRATCH_ARGS_WITH_COMMAND
+                || (!isolated && !argument_is(PROFILE_ARG, in "host"))))
+    {
+        return FAILED_SETUP;
+    }
+    let executable = canonicalize(in SELF);
+    let mut cmd = command(in UNSHARE);
+    argument(inout cmd, in "--user");
+    argument(inout cmd, in "--map-root-user");
+    if isolated {
+        argument(inout cmd, in "--net");
+    }
+    if has_scratch {
+        argument(inout cmd, in "--mount");
+        argument(inout cmd, in "--propagation");
+        argument(inout cmd, in "private");
+    }
+    argument(inout cmd, in "--");
+    arg_bytes(inout cmd, in executable.as_slice());
+    argument(inout cmd, in INNER);
+    number_arg(inout cmd, before_net);
+    number_arg(inout cmd, before_user);
+    number_arg(inout cmd, before_mount);
+    if has_scratch {
+        pass_args(inout cmd, QUOTA_ARG);
+    } else {
+        argument(inout cmd, in "0");
+        argument(inout cmd, in "");
+        pass_args(inout cmd, 1);
+    }
+    run(sink cmd)
+}
+
+fn inside_mount(in marker: Str) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let program = match arg(2) {
+        Option::Some(program) => program,
+        Option::None => {
+            return FAILED_SETUP;
+        },
+    };
+    if !ready(in marker) {
+        return FAILED_SETUP;
+    }
+    let mut cmd = command(in program.as_str());
+    pass_args(inout cmd, 3);
+    run(sink cmd)
+}
+
+fn main() -> i64 eff [Ffi[AnvilNetns], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let status = if argument_is(1, in "--inside-filesystem") {
+        inside_mount(in "Anvil Linux filesystem sandbox ready\n")
+    } else if argument_is(1, in "--inside-scratch") {
+        inside_mount(in "Anvil Linux scratch quota ready\n")
+    } else if argument_is(1, in INNER) {
+        inside()
+    } else if argument_is(1, in INNER_POD) {
+        inside_pod()
+    } else {
+        handle Fail[IoError] in {
+            if argument_is(1, in POD) {
+                isolate_pod()
+            } else {
+                isolate()
+            }
+        } with {
+            return status => status,
+            raise(_, _) => FAILED_SETUP,
+        }
+    };
+    if status == FAILED_SETUP {
+        handle Fail[IoError] in {
+            write_stderr(in "Anvil could not establish the requested Linux sandbox\n".as_bytes());
+        } with {
+            return _ => (),
+            raise(_, _) => (),
+        };
+    }
+    status
+}

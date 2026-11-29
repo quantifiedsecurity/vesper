@@ -1,0 +1,166 @@
+use @vesper-std/env::{os, os_linux, var};
+use @vesper-std/fs::{IoError, is_executable_path, write_path};
+use @vesper-std/toml::{put_u64};
+use @vesper-test/anvil::oci::{OCI_UNPACK_TIMEOUT_MS};
+use @vesper-test/anvil-containers::config::{CGROUP_ROOT_ENV, Service};
+use @vesper-test/blackbox::{
+    CommandSpec, Completion, Limits, add_arg, discard, prepare, run, set_env
+};
+
+const SLASH: u8 = 47;
+const CONFIG_FILE: Str = "/pod-config.toml";
+const CLEANUP_CAPTURE_BYTES: u64 = 1024;
+pub const POD_READY: Str = "Anvil Linux pod network namespace ready\n";
+
+pub struct PodLaunch {
+    pub launcher: String,
+    pub supervisor: String,
+    pub layout: String,
+    pub bubblewrap: String,
+    pub umoci: String,
+    pub probe: String,
+    pub cgroup_root: String,
+    config: ChunkSeq[u8],
+    pub deadline_ms: u64,
+}
+
+fn configured(in name: Str, in fallback: Str) -> String eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut value = String::new();
+            value.push_str(in fallback);
+            value
+        },
+    }
+}
+
+fn absolute(in value: Str) -> bool {
+    value.as_bytes().try_get(0) == Option::Some(SLASH)
+}
+
+fn executable(in value: Str) -> bool eff [Ffi[StdFs]] {
+    absolute(in value) && is_executable_path(in value.as_bytes())
+}
+
+pub fn read(
+    in source: Slice[u8],
+    in services: ChunkSeq[Service],
+    suite_ms: u64
+) -> Option[PodLaunch] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let launcher = configured(in "ANVIL_NETNS", in "");
+    let supervisor = configured(in "ANVIL_POD_RUNNER", in "");
+    let layout = configured(in "ANVIL_OCI_LAYOUT", in "");
+    let bubblewrap = configured(in "ANVIL_BWRAP", in "/usr/bin/bwrap");
+    let umoci = configured(in "ANVIL_UMOCI", in "/usr/bin/umoci");
+    let probe = configured(in "ANVIL_TCP_PROBE", in "");
+    let cgroup_root = configured(in CGROUP_ROOT_ENV, in "");
+    if os() != os_linux()
+        || !absolute(in layout.as_str())
+        || !executable(in launcher.as_str())
+        || !executable(in supervisor.as_str())
+        || !executable(in bubblewrap.as_str())
+        || !executable(in umoci.as_str())
+        || !executable(in probe.as_str())
+        || (cgroup_root.as_bytes().len() != 0 && !absolute(in cgroup_root.as_str()))
+    {
+        return Option::None;
+    }
+    let mut deadline = suite_ms;
+    for service in services {
+        if service.options.cpu_millicores != 0 && cgroup_root.as_bytes().len() == 0 {
+            return Option::None;
+        }
+        let ready_at = wrapping_add(deadline, service.options.limits.readiness_timeout_ms);
+        let prepared_at = wrapping_add(ready_at, OCI_UNPACK_TIMEOUT_MS);
+        if ready_at < deadline || prepared_at < ready_at {
+            return Option::None;
+        }
+        deadline = prepared_at;
+    }
+    let mut config = ChunkSeq::new[u8]();
+    config.extend(in source);
+    Option::Some(PodLaunch {
+        launcher: launcher,
+        supervisor: supervisor,
+        layout: layout,
+        bubblewrap: bubblewrap,
+        umoci: umoci,
+        probe: probe,
+        cgroup_root: cgroup_root,
+        config: config,
+        deadline_ms: deadline,
+    })
+}
+
+fn add(inout spec: CommandSpec, in value: Str) -> bool eff [Ffi[StdProcess]] {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+fn config_path(in workspace: Str) -> String {
+    let mut config = String::new();
+    config.push_str(in workspace);
+    config.push_str(in CONFIG_FILE);
+    config
+}
+
+pub fn stage(in pod: PodLaunch, in workspace: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let config = config_path(in workspace);
+    write_path(in config.as_bytes(), in pod.config.as_slice())
+}
+
+pub fn configure(
+    inout spec: CommandSpec,
+    in pod: PodLaunch,
+    in workspace: Str,
+    in compiler: Str,
+    suite_ms: u64
+) -> bool eff [Ffi[StdProcess]] {
+    let config = config_path(in workspace);
+    let mut digits = ChunkSeq::new[u8]();
+    put_u64(inout digits, suite_ms);
+    let timeout = match String::from_utf8(in digits.as_slice()) {
+        Option::Some(timeout) => timeout,
+        Option::None => {
+            return false;
+        },
+    };
+    set_env(inout spec, in CGROUP_ROOT_ENV, in pod.cgroup_root.as_str()) == Result::Ok(())
+        && add(inout spec, in "--pod")
+        && add(inout spec, in pod.supervisor.as_str())
+        && add(inout spec, in workspace)
+        && add(inout spec, in pod.layout.as_str())
+        && add(inout spec, in pod.bubblewrap.as_str())
+        && add(inout spec, in pod.umoci.as_str())
+        && add(inout spec, in pod.probe.as_str())
+        && add(inout spec, in config.as_str())
+        && add(inout spec, in timeout.as_str())
+        && add(inout spec, in compiler)
+}
+
+pub fn recover(in pod: PodLaunch, in workspace: Str, in cwd: Str) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits {
+        timeout_ms: OCI_UNPACK_TIMEOUT_MS,
+        capture_bytes_per_stream: CLEANUP_CAPTURE_BYTES
+    };
+    let mut command = match prepare(in pod.supervisor.as_str(), in cwd, limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    if set_env(inout command, in CGROUP_ROOT_ENV, in pod.cgroup_root.as_str()) != Result::Ok(())
+        || !add(inout command, in "--cleanup")
+        || !add(inout command, in workspace)
+    {
+        discard(sink command);
+        return false;
+    }
+    match run(sink command) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) => status.exited && status.code == 0,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}

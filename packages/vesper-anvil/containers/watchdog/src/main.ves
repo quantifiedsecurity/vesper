@@ -1,0 +1,77 @@
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-test/anvil-containers::{Podman, reap_owner, rootless};
+use @vesper-test/anvil-containers::recovery::{Scope, local_scope, owner_exited, read_owner};
+
+const EXPECTED_ARGS: u64 = 5;
+const USAGE_ERROR: i64 = 2;
+const FAILURE: i64 = 1;
+const WATCH_INTERVAL_US: u32 = 250000;
+const REAP_ATTEMPTS: u64 = 6;
+const REAP_INTERVAL_US: u32 = 500000;
+
+fn same(in first: Str, in second: Str) -> bool {
+    first == second
+}
+
+fn watch(
+    in runtime: Podman,
+    in scope: Scope
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilWatchdog]] {
+    let owner = match read_owner(in scope.runner.as_bytes()) {
+        Option::Some(owner) => owner,
+        Option::None => {
+            return USAGE_ERROR;
+        },
+    };
+    loop {
+        if owner_exited(owner) {
+            break;
+        }
+        let _ = AnvilWatchdog::usleep(WATCH_INTERVAL_US);
+    }
+    if !rootless(in runtime) {
+        return FAILURE;
+    }
+    let mut last_ok = false;
+    // A create command may finish just after the runner dies. Recheck after
+    // the first pass. The next-run scan covers containers created later.
+    for attempt in 0..REAP_ATTEMPTS {
+        if attempt != 0 {
+            let _ = AnvilWatchdog::usleep(REAP_INTERVAL_US);
+        }
+        last_ok = reap_owner(in runtime, in scope);
+    }
+    if last_ok { 0 } else { FAILURE }
+}
+
+fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilWatchdog]] {
+    if arg_count() != EXPECTED_ARGS {
+        return USAGE_ERROR;
+    }
+    match (arg(1), arg(2), arg(3), arg(4), var(in "HOME"), var(in "XDG_RUNTIME_DIR")) {
+        (
+            Option::Some(executable),
+            Option::Some(project),
+            Option::Some(expected_scope),
+            Option::Some(token),
+            Option::Some(home),
+            Option::Some(runtime_dir)
+        ) => {
+            let local = local_scope(in project.as_str());
+            if same(in local.tag.as_str(), in "")
+                || !same(in local.tag.as_str(), in expected_scope.as_str())
+            {
+                return USAGE_ERROR;
+            }
+            let scope = Scope { tag: expected_scope, runner: token };
+            let runtime = Podman {
+                executable: executable,
+                work_dir: project,
+                home: home,
+                runtime_dir: runtime_dir
+            };
+            watch(in runtime, in scope)
+        },
+        _ => USAGE_ERROR,
+    }
+}

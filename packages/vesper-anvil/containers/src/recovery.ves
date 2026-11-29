@@ -1,0 +1,212 @@
+use @vesper-std/fs::{IoError, not_found, process_id, read_path_limit};
+use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
+use @vesper-std/fmt::{parse_u64};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/toml::{put_u64};
+
+const STAT_LIMIT: u64 = 4096;
+const BOOT_ID_BYTES: u64 = 36;
+const BOOT_ID_PATH: Str = "/proc/sys/kernel/random/boot_id";
+const PID_NAMESPACE_PATH: Str = "/proc/self/ns/pid";
+const PROC_FIRST_FIELD: u64 = 3;
+const PROC_START_FIELD: u64 = 22;
+const MAX_LINUX_PID: u64 = 4194304;
+const SPACE: u8 = 32;
+const CLOSE_PAREN: u8 = 41;
+const COLON: u8 = 58;
+const ZOMBIE: u8 = 90;
+const DEAD: u8 = 88;
+
+pub struct Scope {
+    pub tag: String,
+    pub runner: String,
+}
+
+enum ProcessState {
+    AnvilProcessLive(u64),
+    AnvilProcessMissing,
+    AnvilProcessUnknown,
+}
+
+pub fn untracked() -> Scope {
+    Scope { tag: String::new(), runner: String::new() }
+}
+
+fn text(in value: Slice[u8]) -> String {
+    match String::from_utf8(in value) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    }
+}
+
+// Field two (comm) can include spaces and parentheses. Linux terminates it
+// with the final closing parenthesis. The following fields are space-separated.
+fn start_ticks(in raw: Slice[u8]) -> Option[u64] {
+    let mut end_of_comm: u64 = 0;
+    for index in 0..raw.len() {
+        if raw.try_get(index) == Option::Some(CLOSE_PAREN) {
+            end_of_comm = index;
+        }
+    }
+    let mut begin = wrapping_add(end_of_comm, 2);
+    let mut field = PROC_FIRST_FIELD;
+    if end_of_comm == 0 || raw.try_get(wrapping_add(end_of_comm, 1)) != Option::Some(SPACE) {
+        return Option::None;
+    }
+    for index in begin..raw.len() {
+        if raw.try_get(index) == Option::Some(SPACE) {
+            if index == begin {
+                return Option::None;
+            }
+            if field == PROC_START_FIELD {
+                return match parse_u64(in raw[begin..index]) {
+                    Result::Ok(ticks) => Option::Some(ticks),
+                    Result::Err(_) => Option::None,
+                };
+            }
+            begin = wrapping_add(index, 1);
+            field = wrapping_add(field, 1);
+        }
+    }
+    Option::None
+}
+
+fn exited(in raw: Slice[u8]) -> bool {
+    let mut close: u64 = 0;
+    for index in 0..raw.len() {
+        if raw.try_get(index) == Option::Some(CLOSE_PAREN) {
+            close = index;
+        }
+    }
+    let state = raw.try_get(wrapping_add(close, 2));
+    close != 0 && (state == Option::Some(ZOMBIE) || state == Option::Some(DEAD))
+}
+
+fn process_state(pid: u64) -> ProcessState eff [Ffi[StdFs]] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in "/proc/".as_bytes());
+    put_u64(inout path, pid);
+    path.extend(in "/stat".as_bytes());
+    handle Fail[IoError] in {
+        let data = read_path_limit(in path.as_slice(), STAT_LIMIT);
+        if exited(in data.as_slice()) {
+            return ProcessState::AnvilProcessMissing;
+        }
+        match start_ticks(in data.as_slice()) {
+            Option::Some(ticks) => ProcessState::AnvilProcessLive(ticks),
+            Option::None => ProcessState::AnvilProcessUnknown,
+        }
+    } with {
+        return state => state,
+        raise(error, _) => if error.kind == not_found() {
+            ProcessState::AnvilProcessMissing
+        } else {
+            ProcessState::AnvilProcessUnknown
+        },
+    }
+}
+
+pub copy struct Owner {
+    pid: u64,
+    ticks: u64,
+}
+
+pub fn read_owner(in token: Slice[u8]) -> Option[Owner] {
+    let split = match token.find_byte(COLON) {
+        Option::Some(offset) => offset,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    match (
+        parse_u64(in token[0..split]),
+        parse_u64(in token[wrapping_add(split, 1)..token.len()])
+    ) {
+        (Result::Ok(pid), Result::Ok(ticks)) => {
+            if pid == 0 || pid > MAX_LINUX_PID {
+                return Option::None;
+            }
+            Option::Some(Owner { pid: pid, ticks: ticks })
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn owner_exited(owner: Owner) -> bool eff [Ffi[StdFs]] {
+    match process_state(owner.pid) {
+        ProcessState::AnvilProcessLive(start) => start != owner.ticks,
+        ProcessState::AnvilProcessMissing => true,
+        ProcessState::AnvilProcessUnknown => false,
+    }
+}
+
+pub fn stale_runner(in token: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match read_owner(in token) {
+        Option::Some(owner) => owner_exited(owner),
+        Option::None => false,
+    }
+}
+
+fn pid_namespace() -> Option[u64] eff [Ffi[StdFs]] {
+    let mut error: u64 = 0;
+    let fd = os_open(in PID_NAMESPACE_PATH.as_bytes(), 0, inout error);
+    if fd < 0 {
+        return Option::None;
+    }
+    let id = os_file_id(fd, inout error);
+    os_close(fd);
+    if error != 0 || id.ino == 0 {
+        Option::None
+    } else {
+        Option::Some(id.ino)
+    }
+}
+
+// Matching scopes require the same canonical project, boot and PID
+// namespace before any process on this host is considered stale.
+pub fn local_scope(in project: Str) -> Scope eff [Ffi[StdFs]] {
+    let pid = widen_u64(process_id());
+    let ticks = match process_state(pid) {
+        ProcessState::AnvilProcessLive(ticks) => ticks,
+        _ => {
+            return untracked();
+        },
+    };
+    let namespace = match pid_namespace() {
+        Option::Some(value) => value,
+        Option::None => {
+            return untracked();
+        },
+    };
+    handle Fail[IoError] in {
+        let boot = read_path_limit(in BOOT_ID_PATH.as_bytes(), wrapping_add(BOOT_ID_BYTES, 1));
+        if boot.len() < BOOT_ID_BYTES {
+            return untracked();
+        }
+        let mut material = ChunkSeq::new[u8]();
+        material.extend(in "vesper-anvil-recovery-v1:".as_bytes());
+        material.extend(in boot[0..BOOT_ID_BYTES]);
+        material.push(COLON);
+        put_u64(inout material, namespace);
+        material.push(COLON);
+        material.extend(in project.as_bytes());
+        let mut label = String::new();
+        digest_hex(blake3(in material.as_slice()), inout label);
+        let mut runner = ChunkSeq::new[u8]();
+        put_u64(inout runner, pid);
+        runner.push(COLON);
+        put_u64(inout runner, ticks);
+        Scope { tag: label, runner: text(in runner.as_slice()) }
+    } with {
+        return value => value,
+        raise(_, _) => untracked(),
+    }
+}
+
+test {
+    fn test_proc_stat_comm_can_contain_parentheses() -> bool {
+        let stat = "1 (name with ) or ( spaces) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 12345 23";
+        start_ticks(in stat.as_bytes()) == Option::Some(12345)
+            && start_ticks(in "1 (truncated) S 4".as_bytes()) == Option::None
+    }
+}

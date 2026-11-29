@@ -1,0 +1,67 @@
+use @vesper/sim-session::sha256::{sha256_digest};
+use self::{ConfigError, image_digest_offset};
+
+pub const OCI_MANIFEST_LIMIT_BYTES: u64 = 1048576;
+pub const OCI_UNPACK_TIMEOUT_MS: u64 = 120000;
+
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u32 = 4;
+const LOW_NIBBLE: u8 = 15;
+
+// Constructed only from an original manifest verified against an immutable pin.
+pub struct ManifestDigest {
+    bytes: ChunkSeq[u8],
+}
+
+pub fn append_manifest_digest(in digest: ManifestDigest, inout output: ChunkSeq[u8]) {
+    output.extend(in digest.bytes.as_slice());
+}
+
+pub fn verify_manifest(in reference: Str, in manifest: Slice[u8]) -> Result[Unit, ConfigError] {
+    match verified_manifest_digest(in reference, in manifest) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+// Verify the original manifest bytes before parsing or reserialization. This
+// also works for an OCI index. A runtime must verify descriptors of any
+// selected child manifests and blobs separately.
+pub fn verified_manifest_digest(
+    in reference: Str,
+    in manifest: Slice[u8]
+) -> Result[ManifestDigest, ConfigError] {
+    let start = match image_digest_offset(in reference) {
+        Result::Ok(offset) => offset,
+        Result::Err(error) => {
+            return Result::Err(error);
+        },
+    };
+    let pin = reference.as_bytes();
+    let hex = HEX_DIGITS.as_bytes();
+    let digest = sha256_digest(in manifest);
+    let mut offset = start;
+    for byte in digest.as_slice() {
+        let high = hex.try_get(widen_u64(wrapping_shr_u8(byte, NIBBLE_BITS)));
+        let low = hex.try_get(widen_u64(byte & LOW_NIBBLE));
+        if pin.try_get(offset) != high || pin.try_get(wrapping_add(offset, 1)) != low {
+            return Result::Err(ConfigError::ManifestDigestMismatch);
+        }
+        offset = wrapping_add(offset, 2);
+    }
+    if offset != pin.len() {
+        return Result::Err(ConfigError::ManifestDigestMismatch);
+    }
+    Result::Ok(ManifestDigest { bytes: digest })
+}
+
+test {
+    fn test_manifest_matches_exact_bytes() -> bool {
+        let reference = "ghcr.io/org/service@sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        verify_manifest(in reference, in "hello".as_bytes()) == Result::Ok(())
+            && verify_manifest(in reference, in "hello\n".as_bytes())
+                == Result::Err(ConfigError::ManifestDigestMismatch)
+            && verify_manifest(in "ghcr.io/org/service:latest", in "hello".as_bytes())
+                == Result::Err(ConfigError::UnpinnedImage)
+    }
+}

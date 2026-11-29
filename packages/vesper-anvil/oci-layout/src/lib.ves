@@ -1,0 +1,397 @@
+use @vesper-test/anvil::{ConfigError, image_digest_offset};
+use @vesper-test/anvil::oci::{ManifestDigest, OCI_MANIFEST_LIMIT_BYTES, verified_manifest_digest};
+use @vesper/lsp-proof-run::json::{
+    ARRAY, NONE, OBJECT, STRING, Doc, failed, field, item, items, kind, parse, put_str_of, root,
+    str_is, u64_value, unique_field
+};
+use @vesper-std/fs::{IoError, kind_dir, same_file, symlink_metadata_path, read_nofollow_limit};
+use @vesper-std/fs::sys::{os_close, os_file_id, os_open_nofollow, os_read};
+use @vesper/sim-session::sha256::{sha256_new};
+
+const SHA256_PREFIX: Str = "sha256:";
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_LENGTH: u64 = 64;
+const NIBBLE_BITS: u32 = 4;
+const LOW_NIBBLE: u8 = 15;
+const READ_SIZE: u64 = 65536;
+const MAX_SHA256_BYTES: u64 = 2305843009213693951;
+const SLASH: u8 = 47;
+const NUL: u8 = 0;
+
+pub copy enum BlobError {
+    InvalidDigest,
+    InvalidSize,
+    InvalidLayout,
+    NotRegular,
+    SizeMismatch,
+    DigestMismatch,
+    ChangedWhileReading,
+    IoFailed,
+}
+
+fn digest_offset(in bytes: Slice[u8]) -> Option[u64] {
+    let prefix = SHA256_PREFIX.as_bytes();
+    let start = prefix.len();
+    if bytes.len() != wrapping_add(start, HEX_LENGTH) {
+        return Option::None;
+    }
+    for i in 0..start {
+        if prefix.try_get(i) != bytes.try_get(i) {
+            return Option::None;
+        }
+    }
+    let valid = HEX_DIGITS.as_bytes();
+    for byte in bytes[start..bytes.len()] {
+        if valid.find_byte(byte) == Option::None {
+            return Option::None;
+        }
+    }
+    Option::Some(start)
+}
+
+fn path_join(in base: Slice[u8], in suffix: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in base);
+    path.push(SLASH);
+    path.extend(in suffix);
+    path
+}
+
+fn directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    symlink_metadata_path(in path).kind == kind_dir()
+}
+
+fn matches_digest(in digest: Slice[u8], in expected: Slice[u8]) -> bool {
+    let hex = HEX_DIGITS.as_bytes();
+    let mut offset: u64 = 0;
+    for byte in digest {
+        let high = hex.try_get(widen_u64(wrapping_shr_u8(byte, NIBBLE_BITS)));
+        let low = hex.try_get(widen_u64(byte & LOW_NIBBLE));
+        if high != expected.try_get(offset) || low != expected.try_get(wrapping_add(offset, 1)) {
+            return false;
+        }
+        offset = wrapping_add(offset, 2);
+    }
+    offset == expected.len()
+}
+
+fn verify_open(
+    fd: i32,
+    in path: Slice[u8],
+    in expected_digest: Slice[u8],
+    expected_size: u64
+) -> Result[Unit, BlobError] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut error: u64 = 0;
+    let before = os_file_id(fd, inout error);
+    if error != 0 {
+        return Result::Err(BlobError::IoFailed);
+    }
+    if !before.regular {
+        return Result::Err(BlobError::NotRegular);
+    }
+    if before.size != expected_size {
+        return Result::Err(BlobError::SizeMismatch);
+    }
+    let mut hash = sha256_new();
+    let mut buffer = ChunkSeq::new[u8]();
+    let mut remaining = expected_size;
+    loop {
+        if remaining == 0 {
+            break;
+        }
+        let size = if remaining < READ_SIZE {
+            remaining
+        } else {
+            READ_SIZE
+        };
+        buffer.resize(size, 0);
+        let read = os_read(fd, inout buffer, 0, inout error);
+        if error != 0 {
+            return Result::Err(BlobError::IoFailed);
+        }
+        if read != size {
+            return Result::Err(BlobError::ChangedWhileReading);
+        }
+        hash.update(in buffer.as_slice());
+        remaining = wrapping_sub(remaining, read);
+    }
+    let after = os_file_id(fd, inout error);
+    if error != 0 {
+        return Result::Err(BlobError::IoFailed);
+    }
+    let on_disk = read_nofollow_limit(in path, 0);
+    if !on_disk.id.regular || !same_file(before, after) || !same_file(after, on_disk.id) {
+        return Result::Err(BlobError::ChangedWhileReading);
+    }
+    let actual = hash.finish();
+    if matches_digest(in actual.as_slice(), in expected_digest) {
+        Result::Ok(())
+    } else {
+        Result::Err(BlobError::DigestMismatch)
+    }
+}
+
+fn verify_file(
+    in path: Slice[u8],
+    in expected_digest: Slice[u8],
+    expected_size: u64
+) -> Result[Unit, BlobError] eff [Ffi[StdFs]] {
+    let mut error: u64 = 0;
+    let fd = os_open_nofollow(in path, inout error);
+    if fd < 0 {
+        return Result::Err(BlobError::IoFailed);
+    }
+    let result = handle Fail[IoError] in {
+        verify_open(fd, in path, in expected_digest, expected_size)
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(BlobError::ChangedWhileReading),
+    };
+    os_close(fd);
+    result
+}
+
+// The caller supplies a validated lowercase SHA-256 hex digest.
+fn blob_path(
+    in layout: Str,
+    in hex: Slice[u8]
+) -> Result[ChunkSeq[u8], BlobError] eff [Ffi[StdFs], Fail[IoError]] {
+    let root = layout.as_bytes();
+    if root.len() == 0 || root.find_byte(NUL).is_some() {
+        return Result::Err(BlobError::InvalidLayout);
+    }
+    let blobs = path_join(in root, in "blobs".as_bytes());
+    let sha = path_join(in blobs.as_slice(), in "sha256".as_bytes());
+    if !directory(in root) || !directory(in blobs.as_slice()) || !directory(in sha.as_slice()) {
+        return Result::Err(BlobError::InvalidLayout);
+    }
+    Result::Ok(path_join(in sha.as_slice(), in hex))
+}
+
+/// Verify one SHA-256 descriptor in a local OCI layout controlled by the caller.
+/// The digest and size refer to the stored bytes, including compression.
+pub fn verify_blob(
+    in layout: Str,
+    in descriptor_digest: Str,
+    size: u64
+) -> Result[Unit, BlobError] eff [Ffi[StdFs]] {
+    let digest = descriptor_digest.as_bytes();
+    let start = match digest_offset(in digest) {
+        Option::Some(start) => start,
+        Option::None => {
+            return Result::Err(BlobError::InvalidDigest);
+        },
+    };
+    if size > MAX_SHA256_BYTES {
+        return Result::Err(BlobError::InvalidSize);
+    }
+    handle Fail[IoError] in {
+        match blob_path(in layout, in digest[start..digest.len()]) {
+            Result::Ok(path) => verify_file(
+                in path.as_slice(),
+                in digest[start..digest.len()],
+                size
+            ),
+            Result::Err(error) => Result::Err(error),
+        }
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(BlobError::IoFailed),
+    }
+}
+
+const IMAGE_SCHEMA: u64 = 2;
+const OCI_MANIFEST: Str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_CONFIG: Str = "application/vnd.oci.image.config.v1+json";
+const OCI_LAYER_TAR: Str = "application/vnd.oci.image.layer.v1.tar";
+const OCI_LAYER_GZIP: Str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const OCI_LAYER_ZSTD: Str = "application/vnd.oci.image.layer.v1.tar+zstd";
+const OCI_NONDISTRIBUTABLE_TAR: Str = "application/vnd.oci.image.layer.nondistributable.v1.tar";
+const OCI_NONDISTRIBUTABLE_GZIP: Str = "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip";
+const OCI_NONDISTRIBUTABLE_ZSTD: Str = "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd";
+
+pub struct Descriptor {
+    pub digest: String,
+    pub size: u64,
+}
+
+pub copy enum LayerCodec {
+    Tar,
+    Gzip,
+    Zstd,
+}
+
+pub struct Layer {
+    pub blob: Descriptor,
+    pub codec: LayerCodec,
+}
+
+pub struct VerifiedImage {
+    pub manifest: ManifestDigest,
+    pub config: Descriptor,
+    pub layers: ChunkSeq[Layer],
+}
+
+pub copy enum ImageError {
+    Pin(ConfigError),
+    Layout(BlobError),
+    ManifestReadFailed,
+    InvalidManifest,
+    UnsupportedManifest,
+    InvalidConfigDescriptor,
+    ConfigBlob(BlobError),
+    InvalidLayerDescriptor(u64),
+    LayerBlob(u64, BlobError),
+}
+
+fn media_matches(in doc: Doc, id: u64, in media: Str) -> bool {
+    str_is(in doc, id, in media.as_bytes())
+}
+
+fn descriptor(in doc: Doc, id: u64) -> Option[Descriptor] {
+    let hash = unique_field(in doc, id, in "digest");
+    if kind(in doc, hash) != STRING {
+        return Option::None;
+    }
+    let mut digest = ChunkSeq::new[u8]();
+    put_str_of(inout digest, in doc, hash);
+    if digest_offset(in digest.as_slice()) == Option::None {
+        return Option::None;
+    }
+    let size = u64_value(in doc, unique_field(in doc, id, in "size"));
+    match (String::from_utf8(in digest.as_slice()), size) {
+        (Option::Some(digest), Option::Some(size)) => Option::Some(Descriptor {
+            digest: digest,
+            size: size
+        }),
+        _ => Option::None,
+    }
+}
+
+fn layer_codec(in doc: Doc, id: u64) -> Option[LayerCodec] {
+    let media = unique_field(in doc, id, in "mediaType");
+    if media_matches(in doc, media, in OCI_LAYER_TAR)
+        || media_matches(in doc, media, in OCI_NONDISTRIBUTABLE_TAR)
+    {
+        Option::Some(LayerCodec::Tar)
+    } else if media_matches(in doc, media, in OCI_LAYER_GZIP)
+        || media_matches(in doc, media, in OCI_NONDISTRIBUTABLE_GZIP)
+    {
+        Option::Some(LayerCodec::Gzip)
+    } else if media_matches(in doc, media, in OCI_LAYER_ZSTD)
+        || media_matches(in doc, media, in OCI_NONDISTRIBUTABLE_ZSTD)
+    {
+        Option::Some(LayerCodec::Zstd)
+    } else {
+        Option::None
+    }
+}
+
+fn read_image(
+    in layout: Str,
+    sink manifest: ManifestDigest,
+    in bytes: Slice[u8]
+) -> Result[VerifiedImage, ImageError] eff [Ffi[StdFs]] {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => {},
+        Option::None => {
+            return Result::Err(ImageError::InvalidManifest);
+        },
+    }
+    let doc = parse(in bytes);
+    let object = root(in doc);
+    if failed(in doc)
+        || kind(in doc, object) != OBJECT
+        || u64_value(in doc, unique_field(in doc, object, in "schemaVersion"))
+            != Option::Some(IMAGE_SCHEMA)
+    {
+        return Result::Err(ImageError::InvalidManifest);
+    }
+    if field(in doc, object, in "manifests") != NONE {
+        return Result::Err(ImageError::UnsupportedManifest);
+    }
+    let media = field(in doc, object, in "mediaType");
+    if media != NONE
+        && !media_matches(in doc, unique_field(in doc, object, in "mediaType"), in OCI_MANIFEST)
+    {
+        return Result::Err(ImageError::UnsupportedManifest);
+    }
+    let config_id = unique_field(in doc, object, in "config");
+    if !media_matches(in doc, unique_field(in doc, config_id, in "mediaType"), in OCI_CONFIG) {
+        return Result::Err(ImageError::InvalidConfigDescriptor);
+    }
+    let config = match descriptor(in doc, config_id) {
+        Option::Some(config) => config,
+        Option::None => {
+            return Result::Err(ImageError::InvalidConfigDescriptor);
+        },
+    };
+    match verify_blob(in layout, in config.digest.as_str(), config.size) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            return Result::Err(ImageError::ConfigBlob(error));
+        },
+    }
+    let layer_ids = unique_field(in doc, object, in "layers");
+    if kind(in doc, layer_ids) != ARRAY {
+        return Result::Err(ImageError::InvalidManifest);
+    }
+    let mut layers = ChunkSeq::new[Layer]();
+    for index in 0..items(in doc, layer_ids) {
+        let layer_id = item(in doc, layer_ids, index);
+        let (blob, codec) = match (descriptor(in doc, layer_id), layer_codec(in doc, layer_id)) {
+            (Option::Some(blob), Option::Some(codec)) => (blob, codec),
+            _ => {
+                return Result::Err(ImageError::InvalidLayerDescriptor(index));
+            },
+        };
+        match verify_blob(in layout, in blob.digest.as_str(), blob.size) {
+            Result::Ok(_) => layers.push(Layer { blob: blob, codec: codec }),
+            Result::Err(error) => {
+                return Result::Err(ImageError::LayerBlob(index, error));
+            },
+        }
+    }
+    Result::Ok(VerifiedImage { manifest: manifest, config: config, layers: layers })
+}
+
+/// Verify a directly pinned OCI image manifest, its config, and its layers.
+/// Layer order follows the original manifest. The caller controls the layout.
+pub fn verify_image(
+    in layout: Str,
+    in reference: Str
+) -> Result[VerifiedImage, ImageError] eff [Ffi[StdFs]] {
+    let start = match image_digest_offset(in reference) {
+        Result::Ok(start) => start,
+        Result::Err(error) => {
+            return Result::Err(ImageError::Pin(error));
+        },
+    };
+    let pin = reference.as_bytes();
+    handle Fail[IoError] in {
+        let path = match blob_path(in layout, in pin[start..pin.len()]) {
+            Result::Ok(path) => path,
+            Result::Err(error) => {
+                return Result::Err(ImageError::Layout(error));
+            },
+        };
+        let opened = read_nofollow_limit(
+            in path.as_slice(),
+            wrapping_add(OCI_MANIFEST_LIMIT_BYTES, 1)
+        );
+        if !opened.id.regular
+            || opened.id.size > OCI_MANIFEST_LIMIT_BYTES
+            || opened.id.size != opened.bytes.len()
+        {
+            return Result::Err(ImageError::ManifestReadFailed);
+        }
+        let bytes = opened.bytes.as_slice();
+        match verified_manifest_digest(in reference, in bytes) {
+            Result::Ok(manifest) => read_image(in layout, sink manifest, in bytes),
+            Result::Err(error) => Result::Err(ImageError::Pin(error)),
+        }
+    } with {
+        return result => result,
+        raise(_, _) => Result::Err(ImageError::ManifestReadFailed),
+    }
+}
