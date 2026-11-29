@@ -220,12 +220,16 @@ impl Enc {
         out
     }
 
+    /// The number of empty table-length words that end `world_lean`: the
+    /// expression-type table and the partial and overflow span tables.
+    const LEAN_EMPTY_TABLES: usize = 3;
+
     /// The world section with an empty expression-type table: for a reader
     /// that takes the types of expressions from its own section (the Lean
     /// extractor's AST) and reads only the span tables of the world.
     pub fn world_untyped(&mut self, w: &World) -> Vec<u64> {
         let mut out = self.world_lean(w);
-        out.truncate(out.len() - 3);
+        out.truncate(out.len() - Self::LEAN_EMPTY_TABLES);
         out.push(0);
         Self::spans(&mut out, &w.partial_ops);
         Self::spans(&mut out, &w.overflow_ops);
@@ -245,7 +249,7 @@ impl Enc {
             out.push(self.name(name));
             out.push(d.linear as u64);
         }
-        out.extend([0, 0, 0]);
+        out.extend([0; Self::LEAN_EMPTY_TABLES]);
         out
     }
 
