@@ -1,0 +1,421 @@
+// The Beacon prelude (`trace_effects::with_prelude`): a module that names
+// `Trace`, `ActiveSpan`, `SpanContext`, `TelemetryAttr` or `Telemetrable`
+// (as a path head) without declaring any of them is checked with the
+// built-in Beacon declarations ahead of its items.
+
+use @vesper/ast::{
+    Ast, AdtNode, ArgNode, ClauseNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode,
+    ImplNode, ItemNode, ParamNode, StmtNode, VariantNode, expr_at, list_at, list_len, none, pat_at,
+    type_at
+};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+// What a module's names ask of the prelude (`Uses`): the Beacon
+// declarations, the `Telemetrable` trait (a trait: the frontend
+// elaborates it).
+const TRACE_BEACON: u8 = 1;
+const TRACE_TELEMETRABLE: u8 = 2;
+
+// Whether a `trace_prelude` mask asks for the `Telemetrable` trait.
+pub fn asks_telemetrable(mask: u8) -> bool {
+    mask & TRACE_TELEMETRABLE != 0
+}
+
+// Item kinds (`ItemNode`).
+const I_ADT: u8 = 1;
+const I_FN: u8 = 2;
+const I_EFFECT: u8 = 3;
+const I_IMPL: u8 = 4;
+
+// Expression kinds (`ExprNode`).
+const X_NAME: u8 = 2;
+const X_TUPLE: u8 = 3;
+const X_STRUCT: u8 = 4;
+const X_BLOCK: u8 = 5;
+const X_CALL: u8 = 6;
+const X_FIELD: u8 = 7;
+const X_INDEX: u8 = 8;
+const X_TRY: u8 = 9;
+const X_UNARY: u8 = 10;
+const X_BINARY: u8 = 11;
+const X_ASSIGN: u8 = 12;
+const X_IF: u8 = 13;
+const X_MATCH: u8 = 14;
+const X_CLOSURE: u8 = 15;
+const X_HANDLE: u8 = 16;
+const X_LOOP: u8 = 17;
+const X_FOR: u8 = 18;
+const X_RANGE: u8 = 19;
+const X_BREAK: u8 = 20;
+const X_RETURN: u8 = 21;
+
+// Pattern kinds (`PatNode`).
+const AP_TUPLE: u8 = 4;
+const AP_CTOR: u8 = 5;
+
+// Type kinds (`TypeNode`).
+const T_NAMED: u8 = 1;
+const T_TUPLE: u8 = 2;
+const T_FN: u8 = 3;
+const T_ROW: u8 = 4;
+
+// Statement kinds (`StmtNode`).
+const ST_LET: u8 = 1;
+
+// A list of (key, node) pairs holds the node second.
+const PAIR: u64 = 2;
+
+// `:`, twice after a path head.
+const COLON: u8 = 58;
+const PATH_SEPARATOR_LEN: u64 = 2;
+
+fn t_item(in a: Ast, i: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
+}
+
+fn t_fn(in a: Ast, i: u32) -> FnNode {
+    a.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn t_adt(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: 0,
+            variants: 0,
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn t_effect_decl(in a: Ast, i: u32) -> EffectDeclNode {
+    a.effect_decls.get_or(
+        idx_from_raw[EffectDeclNode](i),
+        EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 }
+    )
+}
+
+fn t_effect(in a: Ast, i: u32) -> EffectNode {
+    a.effect_nodes
+        .get_or(idx_from_raw[EffectNode](i), EffectNode { label: none(), name: none(), args: 0 })
+}
+
+fn t_impl(in a: Ast, i: u32) -> ImplNode {
+    a.impls.get_or(idx_from_raw[ImplNode](i), ImplNode { ty: none(), generics: 0, methods: 0 })
+}
+
+fn t_variant(in a: Ast, i: u32) -> VariantNode {
+    a.variants.get_or(
+        idx_from_raw[VariantNode](i),
+        VariantNode { name: none(), fields: 0, named: false }
+    )
+}
+
+fn t_field(in a: Ast, i: u32) -> FieldNode {
+    a.fields.get_or(
+        idx_from_raw[FieldNode](i),
+        FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 }
+    )
+}
+
+fn t_param(in a: Ast, i: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](i),
+        ParamNode { name: none(), pass: 0, projections: 0, ty: none(), start: 0, end: 0 }
+    )
+}
+
+fn t_stmt(in a: Ast, i: u32) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](i),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn t_arg(in a: Ast, i: u32) -> ArgNode {
+    a.args.get_or(idx_from_raw[ArgNode](i), ArgNode { pass: 0, explicit: false, expr: none() })
+}
+
+fn t_clause(in a: Ast, i: u32) -> ClauseNode {
+    a.clauses
+        .get_or(idx_from_raw[ClauseNode](i), ClauseNode { name: none(), pats: 0, body: none() })
+}
+
+fn t_is(in a: Ast, sym: u32, in lit: Str) -> bool {
+    sym != none() && a.names.symbol_eq(symbol_from_id(sym), in lit)
+}
+
+// Whether the text of `sym` before its first `::` is `lit`.
+fn named_head(in a: Ast, sym: u32, in lit: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let (s, e) = a.names.span(symbol_from_id(sym));
+    let t = lit.as_bytes();
+    let n = wrapping_sub(e, s);
+    if n < t.len() {
+        return false;
+    }
+    for i in 0..t.len() {
+        if a.names.text_byte(wrapping_add(s, i)) != t.try_get(i) {
+            return false;
+        }
+    }
+    let at = wrapping_add(s, t.len());
+    n == t.len()
+        || (n >= wrapping_add(t.len(), PATH_SEPARATOR_LEN)
+            && a.names.text_byte(at) == Option::Some(COLON)
+            && a.names.text_byte(wrapping_add(at, 1)) == Option::Some(COLON))
+}
+
+// `Uses::name`.
+fn name(in a: Ast, sym: u32, inout m: u8) {
+    if named_head(in a, sym, "Telemetrable") {
+        m = m | TRACE_TELEMETRABLE;
+    } else if named_head(in a, sym, "Trace")
+        || named_head(in a, sym, "ActiveSpan")
+        || named_head(in a, sym, "SpanContext")
+        || named_head(in a, sym, "TelemetryAttr")
+    {
+        m = m | TRACE_BEACON;
+    }
+}
+
+fn types(in a: Ast, list: u32, inout m: u8) {
+    for i in 0..list_len(in a, list) {
+        ty(in a, list_at(in a, list, i), inout m);
+    }
+}
+
+// `Uses::ty`.
+fn ty(in a: Ast, t: u32, inout m: u8) {
+    if t == none() {
+        return;
+    }
+    let n = type_at(in a, t);
+    if n.kind == T_NAMED {
+        name(in a, n.a, inout m);
+        types(in a, n.b, inout m);
+    } else if n.kind == T_TUPLE {
+        types(in a, n.a, inout m);
+    } else if n.kind == T_FN {
+        for i in 0..list_len(in a, n.a) / PAIR {
+            ty(in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)), inout m);
+        }
+        ty(in a, n.b, inout m);
+        effects(in a, n.c, inout m);
+    } else if n.kind == T_ROW {
+        effects(in a, n.a, inout m);
+    }
+}
+
+// `Uses::effects`: the instances' names and arguments.
+fn effects(in a: Ast, e: u32, inout m: u8) {
+    if e == none() {
+        return;
+    }
+    let n = a.effects
+        .get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() });
+    for i in 0..list_len(in a, n.instances) {
+        let x = t_effect(in a, list_at(in a, n.instances, i));
+        name(in a, x.name, inout m);
+        types(in a, x.args, inout m);
+    }
+}
+
+// `Uses::pattern`: constructor names.
+fn pattern(in a: Ast, p: u32, inout m: u8) {
+    if p == none() {
+        return;
+    }
+    let n = pat_at(in a, p);
+    if n.kind == AP_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            pattern(in a, list_at(in a, n.a, i), inout m);
+        }
+    } else if n.kind == AP_CTOR {
+        name(in a, n.a, inout m);
+        for i in 0..list_len(in a, n.b) / PAIR {
+            pattern(in a, list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR), 1)), inout m);
+        }
+    }
+}
+
+fn params(in a: Ast, list: u32, inout m: u8) {
+    for i in 0..list_len(in a, list) {
+        ty(in a, t_param(in a, list_at(in a, list, i)).ty, inout m);
+    }
+}
+
+// `Uses::function`.
+fn function(in a: Ast, f: u32, inout m: u8) {
+    let n = t_fn(in a, f);
+    params(in a, n.params, inout m);
+    ty(in a, n.result, inout m);
+    effects(in a, n.effects, inout m);
+    expr(in a, n.body, inout m);
+}
+
+fn functions(in a: Ast, list: u32, inout m: u8) {
+    for i in 0..list_len(in a, list) {
+        function(in a, list_at(in a, list, i), inout m);
+    }
+}
+
+// `Uses::expr`: each expression `regions::visit_expr` reaches.
+fn expr(in a: Ast, e: u32, inout m: u8) {
+    if e == none() {
+        return;
+    }
+    let x = expr_at(in a, e);
+    let k = x.kind;
+    if k == X_NAME || k == X_STRUCT {
+        name(in a, x.a, inout m);
+    }
+    if k == X_TUPLE {
+        for i in 0..list_len(in a, x.a) {
+            expr(in a, list_at(in a, x.a, i), inout m);
+        }
+    } else if k == X_STRUCT {
+        for i in 0..list_len(in a, x.b) / PAIR {
+            expr(in a, list_at(in a, x.b, wrapping_add(wrapping_mul(i, PAIR), 1)), inout m);
+        }
+    } else if k == X_BLOCK {
+        for i in 0..list_len(in a, x.a) {
+            let s = t_stmt(in a, list_at(in a, x.a, i));
+            if s.kind == ST_LET {
+                pattern(in a, s.pat, inout m);
+                ty(in a, s.ty, inout m);
+            }
+            expr(in a, s.value, inout m);
+        }
+        expr(in a, x.b, inout m);
+    } else if k == X_CALL {
+        types(in a, x.b, inout m);
+        expr(in a, x.a, inout m);
+        for i in 0..list_len(in a, x.c) {
+            expr(in a, t_arg(in a, list_at(in a, x.c, i)).expr, inout m);
+        }
+    } else if k == X_FIELD || k == X_TRY || k == X_LOOP || k == X_BREAK || k == X_RETURN {
+        expr(in a, x.a, inout m);
+    } else if k == X_UNARY {
+        expr(in a, x.b, inout m);
+    } else if k == X_INDEX || k == X_RANGE {
+        expr(in a, x.a, inout m);
+        expr(in a, x.b, inout m);
+    } else if k == X_BINARY || k == X_ASSIGN {
+        expr(in a, x.b, inout m);
+        expr(in a, x.c, inout m);
+    } else if k == X_IF {
+        expr(in a, x.a, inout m);
+        expr(in a, x.b, inout m);
+        expr(in a, x.c, inout m);
+    } else if k == X_MATCH {
+        expr(in a, x.a, inout m);
+        for i in 0..list_len(in a, x.b) / PAIR {
+            pattern(in a, list_at(in a, x.b, wrapping_mul(i, PAIR)), inout m);
+            expr(in a, list_at(in a, x.b, wrapping_add(wrapping_mul(i, PAIR), 1)), inout m);
+        }
+    } else if k == X_FOR {
+        pattern(in a, x.a, inout m);
+        expr(in a, x.b, inout m);
+        expr(in a, x.c, inout m);
+    } else if k == X_CLOSURE {
+        params(in a, x.a, inout m);
+        ty(in a, x.c, inout m);
+        effects(in a, x.d, inout m);
+        expr(in a, x.e, inout m);
+    } else if k == X_HANDLE {
+        let eff = t_effect(in a, x.a);
+        name(in a, eff.name, inout m);
+        types(in a, eff.args, inout m);
+        if x.b != none() {
+            pattern(in a, x.b, inout m);
+            expr(in a, x.c, inout m);
+        }
+        expr(in a, x.d, inout m);
+        for i in 0..list_len(in a, x.e) {
+            let c = t_clause(in a, list_at(in a, x.e, i));
+            for j in 0..list_len(in a, c.pats) {
+                pattern(in a, list_at(in a, c.pats, j), inout m);
+            }
+            expr(in a, c.body, inout m);
+        }
+    }
+}
+
+fn prelude_name(in a: Ast, sym: u32) -> bool {
+    t_is(in a, sym, "Trace")
+        || t_is(in a, sym, "ActiveSpan")
+        || t_is(in a, sym, "SpanContext")
+        || t_is(in a, sym, "TelemetryAttr")
+        || t_is(in a, sym, "Telemetrable")
+}
+
+// What `a` asks of the Beacon prelude (`TRACE_BEACON`,
+// `TRACE_TELEMETRABLE`), or 0 when it declares one of the prelude's names
+// or names none of them. A trait or conformance item is not walked: the
+// frontend elaborates the module anyway (`declined`).
+pub fn trace_prelude(in a: Ast) -> u8 {
+    for i in 0..a.m_items.len() {
+        let it = match a.m_items.try_get(i) {
+            Option::Some(v) => t_item(in a, v),
+            Option::None => ItemNode { kind: 0, node: none() },
+        };
+        let declared = if it.kind == I_ADT {
+            t_adt(in a, it.node).name
+        } else if it.kind == I_EFFECT {
+            t_effect_decl(in a, it.node).name
+        } else {
+            none()
+        };
+        if prelude_name(in a, declared) {
+            return 0;
+        }
+    }
+    let mut m: u8 = 0;
+    for i in 0..a.m_items.len() {
+        let it = match a.m_items.try_get(i) {
+            Option::Some(v) => t_item(in a, v),
+            Option::None => ItemNode { kind: 0, node: none() },
+        };
+        if it.kind == I_ADT {
+            let n = t_adt(in a, it.node);
+            for j in 0..list_len(in a, n.variants) {
+                let v = t_variant(in a, list_at(in a, n.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    ty(in a, t_field(in a, list_at(in a, v.fields, k)).ty, inout m);
+                }
+            }
+        } else if it.kind == I_FN {
+            function(in a, it.node, inout m);
+        } else if it.kind == I_EFFECT {
+            functions(in a, t_effect_decl(in a, it.node).ops, inout m);
+        } else if it.kind == I_IMPL {
+            let b = t_impl(in a, it.node);
+            ty(in a, b.ty, inout m);
+            functions(in a, b.methods, inout m);
+        }
+    }
+    m
+}

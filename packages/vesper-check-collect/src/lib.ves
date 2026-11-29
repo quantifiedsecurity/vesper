@@ -11,7 +11,8 @@
 // transcendentals (floats.ves), strings, atomics and workers, and `Option`
 // methods (prelude.ves), each lowered on its own with its spans shifted to
 // where the checker parses it. With the built-in `Region` effect, the
-// region labels of function signatures print normalized (`Norm`).
+// region labels of function signatures print normalized (`Norm`). The
+// checked world (`checked_collected`) adds the Beacon prelude (trace.ves).
 //
 // tests/self_host_check_collect.rs compares the canonical dump (`dump`)
 // with the same dump of Rust's `World::collect` over the repository's
@@ -26,7 +27,7 @@ use @vesper/ast::{
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::{pack_text};
 use @vesper/preludes::{
-    atomics_source, option_source, regions_source, strings_source, workers_source
+    atomics_source, option_source, regions_source, strings_source, trace_source, workers_source
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
@@ -38,6 +39,7 @@ use self::boxes::{box_dump, needs_atomics, needs_box};
 use self::floats::{float_source};
 use self::regions::{builtin_region, needs_region};
 use self::secret::{secret_source};
+use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
 
 // The builtin declarations every world starts from (`World::collect`'s
@@ -1125,16 +1127,36 @@ pub struct Collected {
 // `World::collect` over `source`: the builtins, the module, then the
 // preludes it brings in.
 pub fn collected(in source: Str) -> Collected {
+    collected_with(in source, false)
+}
+
+// `World::collect` over the module `check::check` collects: with the
+// Beacon prelude (`trace_effects::with_prelude`) when the module asks for
+// it. Its items come first in the module and keep their spans; they are
+// collected as the region prelude's source, which a module that asks for
+// both declines.
+pub fn checked_collected(in source: Str) -> Collected {
+    collected_with(in source, true)
+}
+
+fn collected_with(in source: Str, checked: bool) -> Collected {
     let module = lower_source(in source).ast;
     let uses = uses_of(in module);
     let with_region = needs_region(in module);
+    let beacon = checked && !with_region && trace_prelude(in module) != 0;
     let region = if with_region {
         lower_source(in regions_source()).ast
+    } else if beacon {
+        lower_source(in trace_source()).ast
     } else {
         lower_source(in "").ast
     };
     let defined = defined_methods(in module);
-    let module_last = module_end(in module, false, in defined);
+    let module_last = if beacon {
+        max32(module_end(in module, false, in defined), module_end(in region, false, in defined))
+    } else {
+        module_end(in module, false, in defined)
+    };
     let x_shift = wrapping_add(module_last, 1);
     let xsrc = secret_source(in uses, in module);
     let secret = lower_source(in xsrc.as_str()).ast;
@@ -1227,7 +1249,8 @@ pub fn collect_text(in source: Str) -> ChunkSeq[u64] {
 // world.rs): LEB128 numbers, texts as their length and bytes, in the
 // world's key order. A module the checker elaborates before collecting
 // (traits, builtin traits, function objects, projections, tensor types,
-// trace beacons, untyped enum members) is declined.
+// untyped enum members, the `Telemetrable` trait) is declined; one that
+// asks for the Beacon prelude collects it (`checked_collected`).
 
 fn w_n(inout o: ChunkSeq[u8], v: u64) {
     let mut x = v;
@@ -1861,19 +1884,16 @@ fn head_is(in a: Ast, sym: u32, in lit: Str) -> bool {
 }
 
 // A name that makes the checker elaborate the module before collecting
-// it: the builtin traits (`builtin_traits::wanted`), the trace prelude
-// (`trace_effects::with_prelude`) and the tensor prelude
-// (`tensor_types::active`).
+// it: the builtin traits (`builtin_traits::wanted`) and the tensor prelude
+// (`tensor_types::active`). `builtin_traits::wanted` looks for the trait
+// names only as path heads (`Eq::eq`): a variant, type or binding spelled
+// `Hash` does not inject the builtins (bounds and conformances decline on
+// their own).
 fn gated_name(in a: Ast, sym: u32) -> bool {
-    head_is(in a, sym, "Eq")
-        || head_is(in a, sym, "Ord")
-        || head_is(in a, sym, "Hash")
+    path_head(in a, sym, "Eq")
+        || path_head(in a, sym, "Ord")
+        || path_head(in a, sym, "Hash")
         || head_is(in a, sym, "Ordering")
-        || head_is(in a, sym, "Trace")
-        || head_is(in a, sym, "ActiveSpan")
-        || head_is(in a, sym, "SpanContext")
-        || head_is(in a, sym, "TelemetryAttr")
-        || head_is(in a, sym, "Telemetrable")
         || head_is(in a, sym, "Tensor")
         || head_is(in a, sym, "KvCachePool")
         || head_is(in a, sym, "KvPageLease")
@@ -1896,6 +1916,30 @@ fn gated_name(in a: Ast, sym: u32) -> bool {
         || head_is(in a, sym, "i16be")
         || head_is(in a, sym, "i32be")
         || head_is(in a, sym, "i64be")
+}
+
+// Whether `sym` is a path under `lit` (`lit::rest`), not `lit` itself.
+fn path_head(in a: Ast, sym: u32, in lit: Str) -> bool {
+    head_is(in a, sym, lit) && !name_is(in a, sym, lit)
+}
+
+// Whether a name or decoded string literal value of `a` (both interned in
+// `a.names`) contains one of `builtin_traits::wanted`'s needles: an escape
+// in the source (a Unicode escape for a letter) can spell one the text scan
+// misses.
+fn names_hold_needle(in a: Ast) -> bool {
+    for i in 0..a.names.len() {
+        let t = name_text(in a, wrapping_u32(i));
+        let b = t.as_bytes();
+        if has_text(in b, "Ordering")
+            || has_text(in b, "Eq::")
+            || has_text(in b, "Ord::")
+            || has_text(in b, "Hash::")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
@@ -1966,6 +2010,13 @@ pub fn declined(in source: Str, in a: Ast) -> bool {
             return true;
         }
     }
+    // The Beacon prelude (`trace_effects::with_prelude`): its
+    // `Telemetrable` trait, or with the region prelude (both would be the
+    // region source's, `checked_collected`).
+    let beacon = trace_prelude(in a);
+    if asks_telemetrable(beacon) || (beacon != 0 && needs_region(in a)) {
+        return true;
+    }
     // String literals reach `builtin_traits::wanted`'s needles too, and an
     // escape can spell them in a decoded one.
     let b = source.as_bytes();
@@ -1973,8 +2024,7 @@ pub fn declined(in source: Str, in a: Ast) -> bool {
         || has_text(in b, "Eq::")
         || has_text(in b, "Ord::")
         || has_text(in b, "Hash::")
-        || has_text(in b, "\\u")
-        || has_text(in b, "\\x")
+        || names_hold_needle(in a)
 }
 
 fn head_const(in a: Ast, sym: u32) -> bool {
@@ -2215,7 +2265,7 @@ pub fn decls_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
         return Option::None;
     }
     let mut o = ChunkSeq::new[u8]();
-    let w = collected(in source);
+    let w = checked_collected(in source);
     world_words(in w, inout o);
     Option::Some(o)
 }
@@ -2231,7 +2281,7 @@ pub fn decls_words(in source: Str) -> ChunkSeq[u64] {
         return pack_text(in o);
     }
     o.push(1);
-    let w = collected(in source);
+    let w = checked_collected(in source);
     world_words(in w, inout o);
     pack_text(in o)
 }
