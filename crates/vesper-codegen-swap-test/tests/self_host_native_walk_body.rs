@@ -8455,3 +8455,136 @@ fn vesper_preheader_hoists_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `==` and `!=` of structs and enums kept in memory (#3033,
+/// `emit_equal`): simpulse's `Ev` match bindings compared, tcp's
+/// fieldless `State`, an enum with payloads (each variant's fields
+/// compared after the tags), a struct nesting a struct and a `bool`, and
+/// text, alone or in an enum's payload, which compares by its bytes on the
+/// walk.
+const AGG_EQUAL: &str = "
+copy struct Ev {
+    kind: u64,
+    task: u64,
+    a: u64,
+    b: u64
+}
+impl Eq for Ev {}
+copy enum State {
+    Closed,
+    Listen,
+    Established,
+    FinWait1
+}
+copy enum Shape {
+    Dot,
+    Line(u64),
+    Rect(u64, i64)
+}
+copy struct Pt {
+    x: i64,
+    y: u8
+}
+impl Eq for Pt {}
+copy struct Tagged {
+    p: Pt,
+    w: bool,
+    n: u32
+}
+impl Eq for Tagged {}
+fn ev(k: u64, t: u64) -> Ev {
+    Ev { kind: k, task: t, a: 1, b: 2 }
+}
+fn same_ev(x: Ev, y: Ev) -> bool {
+    x == y
+}
+fn first_mismatch(in xs: ChunkSeq[Ev], in ys: ChunkSeq[Ev]) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= xs.len() {
+            break i;
+        }
+        let actual = match xs.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => ev(0, 0),
+        };
+        let same = match ys.try_get(i) {
+            Option::Some(e) => e == actual,
+            Option::None => false,
+        };
+        if !same {
+            break i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+fn open(s: State) -> bool {
+    !(s == State::Established || s == State::FinWait1) || s != State::Closed
+}
+fn same_shape(x: Shape, y: Shape) -> bool {
+    x == y
+}
+fn differ(x: Tagged, y: Tagged) -> bool {
+    x != y
+}
+fn same_text(in a: Str, in b: Str) -> bool {
+    a == b
+}
+enum Tok {
+    Word(String),
+    Num(u64)
+}
+fn same_tok(sink x: Tok, sink y: Tok) -> bool {
+    x == y
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    xs.push(ev(1, 2));
+    xs.push(ev(3, 4));
+    let mut ys: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    ys.push(ev(1, 2));
+    ys.push(ev(3, 5));
+    let mut n = first_mismatch(in xs, in ys);
+    if same_ev(ev(1, 2), ev(1, 2)) { n = wrapping_add(n, 10); }
+    if open(State::Listen) { n = wrapping_add(n, 100); }
+    if same_shape(Shape::Rect(1, -2), Shape::Rect(1, -2)) { n = wrapping_add(n, 1000); }
+    if same_shape(Shape::Line(1), Shape::Dot) { n = wrapping_add(n, 10000); }
+    let t = Tagged { p: Pt { x: -1, y: 2 }, w: true, n: 3 };
+    let u = Tagged { p: Pt { x: -1, y: 2 }, w: true, n: 4 };
+    if differ(t, u) { n = wrapping_add(n, 100000); }
+    if same_text(in \"ab\", in \"ab\") { n = wrapping_add(n, 1000000); }
+    if same_tok(Tok::Word(\"ab\"), Tok::Word(\"ab\")) { n = wrapping_add(n, 10000000); }
+    n
+}
+";
+
+/// The functions of `AGG_EQUAL` whose `==` or `!=` the body hook must
+/// emit from Vesper.
+const AGG_EQUAL_FUNCTIONS: [&str; 5] =
+    ["same_ev", "first_mismatch", "open", "same_shape", "differ"];
+
+#[test]
+fn vesper_aggregate_equality_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(AGG_EQUAL);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("agg_equal", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "agg_equal: {}; emitted from Vesper: {names:?}",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        for f in AGG_EQUAL_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

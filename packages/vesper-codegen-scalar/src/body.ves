@@ -185,6 +185,22 @@ pub const INST_EXIT_WORDS: u64 = 125;
 // target): the word count, then each field word's offset after the tag
 // (`Codegen::enum_words`).
 pub const INST_EXIT_MEMORY: u64 = 126;
+// `==` or `!=` of two structs or enums kept in memory (#3033,
+// `emit_equal`): `EQ_NEGATED` for `!=` (else 0), the operands' size,
+// then the type's shape (`body_equal_shape`).
+pub const INST_AGG_EQ: u64 = 127;
+pub const EQ_NEGATED: u64 = 1;
+// `body_equal_shape`'s nodes: a scalar compared by `icmp` in a word
+// (`SHAPE_WORD`) or an `i128` (`SHAPE_WIDE`) or by `fcmp` (`SHAPE_F32`,
+// `SHAPE_F64`); a product, its field count and per field its offset and
+// shape; an enum, its variant count and per variant its field count and
+// fields.
+pub const SHAPE_WORD: u64 = 0;
+pub const SHAPE_WIDE: u64 = 1;
+pub const SHAPE_F32: u64 = 2;
+pub const SHAPE_F64: u64 = 3;
+pub const SHAPE_PRODUCT: u64 = 4;
+pub const SHAPE_ENUM: u64 = 5;
 // `INST_SEQ`'s forms: a header word loaded at an offset (`Str::len`,
 // `Slice::len`); the operand itself (`as_str`); a byte view of a string
 // (`as_bytes`); a checked byte (`byte_at`); a checked slice element
@@ -1898,6 +1914,9 @@ impl Gen {
         }
         if l0 != l1 {
             return false;
+        }
+        if l0 == LANE_PRODUCT {
+            return self.body_equal(t0, t1, op, inout kind, inout extra);
         }
         if planned != NONE64 && l0 == LANE_I64 {
             kind = INST_PLANNED;
@@ -3824,6 +3843,7 @@ impl Gen {
                 && kind != INST_PAIR
                 && kind != INST_SPLIT_LOAD
                 && kind != INST_ICONST
+                && kind != INST_AGG_EQ
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
@@ -5562,6 +5582,130 @@ impl Gen {
             }
         }
         uses
+    }
+
+    // `==` or `!=` of operands of types `t0` and `t1` kept in memory
+    // (`ExprKind::Binary` of an aggregate, #3033): each operand copied
+    // (`expr` of a name), then `emit_equal_inline` over the type's layout.
+    // False for any other operator, two types, or a layout holding a
+    // field `emit_equal` does not compare as a scalar or by its fields.
+    fn body_equal(
+        inout self,
+        t0: u32,
+        t1: u32,
+        op: u32,
+        inout kind: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let ops_s = self.ops;
+        if op != ops_s.eq && op != ops_s.ne {
+            return false;
+        }
+        let d0 = default_type(inout self.ctx.types, t0);
+        let d1 = default_type(inout self.ctx.types, t1);
+        // Text compares by its bytes (`str_compare`), not by its words.
+        if d0 != d1 || self.is_text(d0) {
+            return false;
+        }
+        let size = self.body_product_size(d0);
+        if size == 0 || size % WORD_BYTES != 0 {
+            return false;
+        }
+        kind = INST_AGG_EQ;
+        extra.push(if op == ops_s.ne { EQ_NEGATED } else { 0 });
+        extra.push(size);
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d0
+        );
+        let ok = l != NONE32 && self.body_equal_shape(l, inout extra);
+        self.layouts.reset(mark);
+        ok
+    }
+
+    // The shape `emit_equal_inline` walks for layout `l` (`SHAPE_*`).
+    fn body_equal_shape(inout self, l: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind == L_PRODUCT {
+            extra.push(SHAPE_PRODUCT);
+            extra.push(widen_u64(node.n));
+            return self.body_equal_fields(widen_u64(node.a), widen_u64(node.n), inout extra);
+        }
+        if node.kind != L_ENUM {
+            return false;
+        }
+        extra.push(SHAPE_ENUM);
+        extra.push(widen_u64(node.n));
+        for k in 0..widen_u64(node.n) {
+            let v = self.layouts.lvariant(add(widen_u64(node.a), k));
+            extra.push(widen_u64(v.fc));
+            if !self.body_equal_fields(widen_u64(v.fa), widen_u64(v.fc), inout extra) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `emit_equal_fields` of the `n` layout fields from `a`: each one's
+    // offset and shape.
+    fn body_equal_fields(inout self, a: u64, n: u64, inout extra: ChunkSeq[u64]) -> bool {
+        for j in 0..n {
+            let field = self.layouts.lfield(add(a, j));
+            if field.offset < 0 {
+                return false;
+            }
+            extra.push(wrapping_u64(widen_i64(field.offset)));
+            // A text field compares by its bytes (`emit_equal_inline`'s
+            // `str_compare`), not by its header words.
+            let fd = default_type(inout self.ctx.types, field.ty);
+            if self.is_text(fd) {
+                return false;
+            }
+            if self.layouts.aggregate(field.layout) {
+                if !self.body_equal_shape(field.layout, inout extra) {
+                    return false;
+                }
+            } else {
+                let shape = self.body_equal_scalar(field.ty);
+                if shape == NONE64 {
+                    return false;
+                }
+                extra.push(shape);
+            }
+        }
+        true
+    }
+
+    // The shape of scalar field type `t`: an integer, `bool` or `Unit` in
+    // a word or an `i128`, or a float; NONE64 for any other (a string,
+    // which `emit_equal` compares by its bytes, a sequence handle, a
+    // function value).
+    fn body_equal_scalar(inout self, t: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        let k = self.ctx.world.k;
+        if n.kind != TyKind::Named {
+            return NONE64;
+        }
+        if n.name == k.f32_ {
+            SHAPE_F32
+        } else if n.name == k.f64_ {
+            SHAPE_F64
+        } else if k.is_integer(n.name) {
+            if kind_wide(self.kind_of(d)) {
+                SHAPE_WIDE
+            } else {
+                SHAPE_WORD
+            }
+        } else if n.name == k.bool_ || n.name == k.unit {
+            SHAPE_WORD
+        } else {
+            NONE64
+        }
     }
 
     // `seq_elem_desc` of one-word element `elem` of `stride` bytes on
