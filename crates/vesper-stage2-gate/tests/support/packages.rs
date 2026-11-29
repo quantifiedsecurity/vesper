@@ -542,7 +542,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli-commands",
-        "the commands that run in Vesper end to end (`vesper fmt`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
+        "the commands that run in Vesper end to end (`vesper fmt`, `vesper graph` and `vesper proof-audit`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
     ),
     (
         "vesper-driver-engines",
