@@ -7074,6 +7074,116 @@ fn vesper_copy_within_matches() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_COPY_WITHIN_EMITTED: u64 = 8;
 
+/// Fixed-width writes (#2653): warp's `vi_put` (`try_write_u16_be` to
+/// `try_write_u64_be` into a slice lent `inout`, their fit unused) and
+/// `w_u64`, checked little- and big-endian writes raising
+/// `IndexOutOfBounds` when the width does not fit, a total write's fit
+/// used, a `ChunkSeq` receiver and a field receiver.
+const WIDE_WRITE: &str = "
+copy struct Frame {
+    data: ChunkSeq[u8],
+    n: u64,
+}
+
+fn vi_put(value: u64, len: u64, inout out: Slice[u8], at: u64) {
+    if len == 1 {
+        out.try_set(at, wrapping_u8(value));
+    } else if len == 2 {
+        out.try_write_u16_be(at, wrapping_u16(value | 16384));
+    } else if len == 4 {
+        out.try_write_u32_be(at, wrapping_u32(value | 2147483648));
+    } else {
+        out.try_write_u64_be(at, value | 13835058055282163712);
+    }
+}
+
+fn w_u64(inout out: Slice[u8], at: u64, v: u64) -> u64 {
+    let _w = out.try_write_u64_be(at, v);
+    wrapping_add(at, 8)
+}
+
+fn put_le(inout out: Slice[u8], at: u64, v: u32) eff [Fail[RuntimeError]] {
+    out.write_u32_le(at, v);
+    out.write_u16_be(wrapping_add(at, 4), wrapping_u16(v));
+}
+
+fn fits(inout out: Slice[u8], at: u64) -> bool {
+    out.try_write_u64_le(at, 77)
+}
+
+fn stamp(inout f: Frame, v: u64) eff [Fail[RuntimeError]] {
+    f.data.write_u64_be(0, v);
+    let _t = f.data.try_write_u16_le(8, wrapping_u16(v));
+}
+
+fn writes() -> u64 eff [Fail[RuntimeError]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(24, 0);
+    vi_put(5, 1, inout bytes.as_slice_mut(), 0);
+    vi_put(300, 2, inout bytes.as_slice_mut(), 1);
+    vi_put(70000, 4, inout bytes.as_slice_mut(), 3);
+    vi_put(1 << 40, 8, inout bytes.as_slice_mut(), 7);
+    let at = w_u64(inout bytes.as_slice_mut(), 15, 99);
+    put_le(inout bytes.as_slice_mut(), 2, 4096);
+    bytes.write_u16_le(0, 513);
+    let ok = fits(inout bytes.as_slice_mut(), 16);
+    let no = fits(inout bytes.as_slice_mut(), 20);
+    let mut f = Frame { data: bytes, n: 0 };
+    stamp(inout f, 1234567);
+    let mut t: u64 = 0;
+    if ok {
+        t = wrapping_add(t, 1);
+    }
+    if no {
+        t = wrapping_add(t, 2);
+    }
+    put_le(inout f.data.as_slice_mut(), 22, 1);
+    wrapping_add(wrapping_add(t, at), f.data.len())
+}
+
+fn main() -> i64 {
+    let s = handle Fail[RuntimeError] in { writes() } with { return v => v, raise(e, k) => 4141, };
+    wrapping_i64(s)
+}
+";
+
+#[test]
+fn vesper_wide_write_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(WIDE_WRITE);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("wide_write", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "wide_write (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_WIDE_WRITE_EMITTED / 2
+            } else {
+                MIN_WIDE_WRITE_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} wide_write functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `WIDE_WRITE`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_WIDE_WRITE_EMITTED: u64 = 20;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows

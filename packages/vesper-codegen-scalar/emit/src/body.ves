@@ -259,6 +259,9 @@ const SEQ_HOISTED: u64 = 100;
 // `read_u64_le` and kin): its receiver kind, width and byte order, then
 // its `Option` (a total read) or its raise (a checked one).
 const SEQ_WIDE: u64 = 46;
+// A fixed-width integer write (`write_u64_be` and kin): `SEQ_WIDE`'s
+// words, then a checked write's raise; the value is the third operand.
+const SEQ_WIDE_WRITE: u64 = 56;
 // `find_byte` or `find_either` of a byte slice or sequence (#2653): the
 // form, whether the receiver is a `ChunkSeq`, whether `find_either`, then
 // the `Option` words.
@@ -2935,6 +2938,9 @@ impl Body {
         if form == SEQ_WIDE {
             return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
         }
+        if form == SEQ_WIDE_WRITE {
+            return self.seq_wide_write(inout b, inout m, inout w, x, y, z);
+        }
         if form == SEQ_CLEAR {
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let len = self.seq_word(inout b, x, HEADER_LEN);
@@ -3147,6 +3153,54 @@ impl Body {
         }
         let value = wide_load(inout b, addr, bytes, big);
         self.option_close(inout b, inout w, in o, value)
+    }
+
+    // `byte_seq_op`'s fixed-width write (#2653): the view, `seq_fits` of
+    // its width, the byte address, then the store after a raise (checked)
+    // or on a branch with the fit as the result (total).
+    fn seq_wide_write(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let bytes = w.next();
+        let big = w.next() != 0;
+        let total = w.next() != 0;
+        let (handle, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let width = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
+        let below = ins_icmp(inout b, cc_ule(), y, len);
+        let room = ins_isub(inout b, len, y);
+        let fits = ins_icmp(inout b, cc_ule(), width, room);
+        let valid = ins_band(inout b, below, fits);
+        let addr = self.seq_elem_addr(inout b, handle, start, y, STRIDE_BYTE);
+        if !total {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+            wide_store(inout b, addr, value, bytes, big);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        wide_store(inout b, addr, value, bytes, big);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, done, in none.as_slice());
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
     }
 
     // `byte_scan_op`'s `find_byte` and `find_either` (#2653): the scan
@@ -6507,6 +6561,27 @@ fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cran
         ins_store(inout b, PLAIN, word, to, wrapping_i32(at));
         at = wrapping_add(at, widen_u64(WORD_BYTES));
     }
+}
+
+// A fixed-width write's store: `value` narrowed to `bytes` bytes,
+// byte-swapped when big-endian, stored at `addr`.
+fn wide_store(
+    inout b: Builder,
+    addr: Value,
+    value: Value,
+    bytes: u64,
+    big: bool
+) eff [Ffi[Cranelift]] {
+    let mut v = value;
+    if bytes == WIDE_HALF {
+        v = ins_ireduce(inout b, ty_i16(), v);
+    } else if bytes == WIDE_QUARTER {
+        v = ins_ireduce(inout b, ty_i32(), v);
+    }
+    if big {
+        v = ins_bswap(inout b, v);
+    }
+    ins_store(inout b, PLAIN, v, addr, 0);
 }
 
 // A fixed-width read's load: `bytes` bytes at `addr`, byte-swapped when
