@@ -6605,6 +6605,68 @@ fn vesper_pop_clear_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_POP_CLEAR_EMITTED: u64 = 12;
 
+/// `push_str` of a `Str` onto a `String` (#2653): kit's `greet`, a string
+/// built from `String::with_capacity`, a literal and a parameter, and
+/// `push_str` on a `String` lent `inout` that grows past its capacity.
+const PUSH_STR: &str = "
+fn greet(in name: Str) -> String {
+    let mut s = String::with_capacity(8);
+    s.push_str(\"hello, \");
+    s.push_str(name);
+    s
+}
+
+fn shout(inout s: String, in tail: Str) {
+    s.push_str(tail);
+    s.push_str(\"!\");
+}
+
+fn main() -> i64 {
+    let mut g = greet(in \"vesper\");
+    for _ in 0..40 {
+        shout(inout g, in \"abc\");
+    }
+    wrapping_i64(g.len())
+}
+";
+
+#[test]
+fn vesper_push_str_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(PUSH_STR);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("push_str", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "push_str (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_PUSH_STR_EMITTED / 2
+            } else {
+                MIN_PUSH_STR_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} push_str functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `PUSH_STR`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_PUSH_STR_EMITTED: u64 = 8;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
