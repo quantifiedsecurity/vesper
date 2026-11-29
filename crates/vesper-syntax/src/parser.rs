@@ -539,6 +539,13 @@ fn parse_module_profile(
         diagnostics: p.diagnostics,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketType {
+    Shape,
+    Array,
+    Projection,
+}
+
 struct Parser<'a> {
     surface: bool,
     template_scopes: bool,
@@ -1958,30 +1965,36 @@ impl<'a> Parser<'a> {
             mode,
         }
     }
-    /// Whether the `[` at the cursor opens an array type `[T; N]`: a `;`
-    /// at bracket depth one before the matching `]`. A tensor shape
-    /// `[M, N]` has none.
-    fn array_type_ahead(&self) -> bool {
+    /// Distinguish `[T; N]`, `[T as Trait]::Assoc` and a tensor shape.
+    fn bracket_type_ahead(&self) -> BracketType {
+        if !self.at(K::LBracket) {
+            return BracketType::Shape;
+        }
         let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
+        let mut subject = false;
+        let mut after_as = false;
+        for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if k.trivia() {
-                continue;
+            if after_as && k == K::Upper {
+                return BracketType::Projection;
             }
+            after_as =
+                depth == 1 && subject && k == K::Lower && &self.source[token.span.clone()] == "as";
+            subject |= depth == 1;
             match k {
-                K::LBracket | K::LParen | K::LBrace => depth += 1,
-                K::RBracket | K::RParen | K::RBrace => {
+                K::LBracket | K::LParen | K::LBrace | K::Lt => depth += 1,
+                K::RBracket | K::RParen | K::RBrace | K::Gt => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return false;
+                        break;
                     }
                 }
-                K::Semi if depth == 1 => return true,
-                K::Eof => return false,
+                K::Semi if depth == 1 => return BracketType::Array,
+                K::Eof => break,
                 _ => {}
             }
         }
-        false
+        BracketType::Shape
     }
     /// The integer literal length `N` of `[T; N]` or `[x; N]`.
     fn array_length(&mut self) -> usize {
@@ -2004,6 +2017,7 @@ impl<'a> Parser<'a> {
     }
     fn ty_inner(&mut self) -> Type {
         self.builder.start_node(TYPE);
+        let brackets = self.bracket_type_ahead();
         let leading = if self.at_mode(0) && self.nth(1) == K::Fn {
             self.mode()
         } else {
@@ -2029,7 +2043,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RParen);
             Type::Tuple(args)
-        } else if self.at(K::LBracket) && self.array_type_ahead() {
+        } else if brackets == BracketType::Array {
             // A fixed-size array `[T; N]` (§5): the homogeneous `N`-tuple.
             self.bump_token();
             let element = self.ty();
@@ -2043,6 +2057,22 @@ impl<'a> Parser<'a> {
                 n = 0;
             }
             Type::Tuple(vec![element; n])
+        } else if self.at(K::Lt) || brackets == BracketType::Projection {
+            let end = if self.at(K::Lt) { K::Gt } else { K::RBracket };
+            self.bump_token();
+            // `[T as Trait[args]]::Assoc`, with legacy angle brackets.
+            let self_ty = self.ty();
+            if self.at_word(0, "as") {
+                self.bump_token();
+            } else {
+                self.error("expected 'as' in a qualified projection");
+            }
+            let trait_name = self.upper();
+            let trait_args = self.type_args();
+            self.expect(end);
+            self.expect(K::ColonColon);
+            let assoc = self.upper();
+            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.eat(K::LBracket) {
             // A tensor shape `[M, N * K, 128]` (§28.2), encoded as the
             // unspellable `[]` type over its dimensions (see SHAPE_TYPE).
@@ -2056,20 +2086,6 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.eat(K::Lt) {
-            // `<T as Trait[args]>::Assoc`
-            let self_ty = self.ty();
-            if self.at_word(0, "as") {
-                self.bump_token();
-            } else {
-                self.error("expected 'as' in a qualified projection");
-            }
-            let trait_name = self.upper();
-            let trait_args = self.type_args();
-            self.expect(K::Gt);
-            self.expect(K::ColonColon);
-            let assoc = self.upper();
-            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
             self.bump_token();
@@ -2692,17 +2708,20 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 let diagnostics_before = self.diagnostics.len();
+                let scoped_model = self.scoped_model_starts();
                 let e = self.expr();
                 if self.eat(K::Semi) {
                     statements.push(Statement::Expr(e));
-                } else if matches!(
-                    e.kind,
-                    ExprKind::Loop(_)
-                        | ExprKind::For { .. }
-                        | ExprKind::If { .. }
-                        | ExprKind::Match { .. }
-                        | ExprKind::Handle { .. }
-                ) && self.source[..e.span.end.min(self.source.len())].ends_with('}')
+                } else if (scoped_model
+                    || matches!(
+                        e.kind,
+                        ExprKind::Loop(_)
+                            | ExprKind::For { .. }
+                            | ExprKind::If { .. }
+                            | ExprKind::Match { .. }
+                            | ExprKind::Handle { .. }
+                    ))
+                    && self.source[..e.span.end.min(self.source.len())].ends_with('}')
                     && !matches!(self.kind(), K::RBrace | K::Eof)
                 {
                     // A block-like statement ending in `}` needs no `;` before
@@ -2859,6 +2878,7 @@ impl<'a> Parser<'a> {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
             K::Handle if self.handle_starts() => self.handle(),
+            K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
                     && self.nth(1) == K::Lower
@@ -2883,6 +2903,26 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
         e
     }
+    fn scoped_model_starts(&self) -> bool {
+        self.at(K::With) && self.at_word(1, "model")
+    }
+
+    fn scoped_model(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        self.bump_token();
+        let model = self.upper();
+        let body_start = self.start();
+        self.model_uses.push(ModelUse {
+            model,
+            span: start..self.end(),
+            scope: body_start..body_start,
+        });
+        let mut body = self.block();
+        body.span.start = start;
+        body
+    }
+
     /// `loop { body }` (manuscript `LoopExpr`).
     fn loop_expr(&mut self) -> Expr {
         let start = self.start();

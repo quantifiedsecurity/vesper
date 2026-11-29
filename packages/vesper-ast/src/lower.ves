@@ -39,8 +39,9 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diag_push, diags_new};
 use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
 use @vesper/front::parse::{
-    hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
-    parse_tokens, sugar_operator_at, integer_word, integer_wide
+    BracketType, bracket_type_at, hard_depth, head_word, parse_surface_tokens,
+    parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
+    integer_wide
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -2018,6 +2019,7 @@ fn ty(inout l: L) -> u32 {
     } else {
         3
     };
+    let brackets = bracket_type_at(in l.p.t, idx(in l, 0), l.p.ntok);
     let result = if eat(inout l, k_fn()) {
         let md = if eat(inout l, k_at()) {
             let m = mode(inout l);
@@ -2041,7 +2043,7 @@ fn ty(inout l: L) -> u32 {
         expect(inout l, k_r_paren());
         let args = list_from(inout l, m);
         mkt(inout l, 2, args, 0, 0, 0)
-    } else if at(in l, k_l_bracket()) && array_type_ahead(in l) {
+    } else if brackets == BracketType::Array {
         bump(inout l);
         let element = ty(inout l);
         expect(inout l, k_semi());
@@ -2056,6 +2058,23 @@ fn ty(inout l: L) -> u32 {
         }
         let args = list_from(inout l, m);
         mkt(inout l, 2, args, 0, 0, 0)
+    } else if at(in l, k_lt()) || brackets == BracketType::Projection {
+        let end = if at(in l, k_lt()) {
+            k_gt()
+        } else {
+            k_r_bracket()
+        };
+        bump(inout l);
+        let self_ty = ty(inout l);
+        if at_word(in l, 0, w_as()) {
+            bump(inout l);
+        }
+        let trait_name = upper(inout l);
+        let trait_args = type_args(inout l);
+        expect(inout l, end);
+        expect(inout l, k_colon_colon());
+        let assoc = upper(inout l);
+        projection(inout l, self_ty, trait_name, trait_args, assoc)
     } else if eat(inout l, k_l_bracket()) {
         let m = mark(in l);
         loop {
@@ -2073,17 +2092,6 @@ fn ty(inout l: L) -> u32 {
         let dims = list_from(inout l, m);
         let s = l.s.shape;
         named(inout l, s, dims)
-    } else if eat(inout l, k_lt()) {
-        let self_ty = ty(inout l);
-        if at_word(in l, 0, w_as()) {
-            bump(inout l);
-        }
-        let trait_name = upper(inout l);
-        let trait_args = type_args(inout l);
-        expect(inout l, k_gt());
-        expect(inout l, k_colon_colon());
-        let assoc = upper(inout l);
-        projection(inout l, self_ty, trait_name, trait_args, assoc)
     } else if at_word(in l, 0, w_dyn()) && nth(in l, 1) == k_upper() {
         bump(inout l);
         let name = upper(inout l);
@@ -2163,28 +2171,6 @@ fn function_signature(inout l: L, md: u8) -> u32 {
     };
     let effs = effects(inout l);
     mkt(inout l, 3, ps, result, effs, widen_u32(md))
-}
-
-fn array_type_ahead(in l: L) -> bool {
-    let mut depth: u64 = 0;
-    for i in l.pos..l.p.ntok {
-        let k = tk(in l, i);
-        if k == k_l_bracket() || k == k_l_paren() || k == k_l_brace() {
-            depth = inc(depth);
-        } else if k == k_r_bracket() || k == k_r_paren() || k == k_r_brace() {
-            if depth > 0 {
-                depth = wrapping_sub(depth, 1);
-            }
-            if depth == 0 {
-                return false;
-            }
-        } else if k == k_semi() && depth == 1 {
-            return true;
-        } else if k == k_eof() {
-            return false;
-        }
-    }
-    false
 }
 
 // `Parser::array_length`: 0 after an error.
@@ -2786,6 +2772,10 @@ fn use_model(inout l: L, scope_start: u64, scope_end: u64) {
     bump(inout l);
     let model = upper(inout l);
     expect(inout l, k_semi());
+    push_model_use(inout l, model, start, scope_start, scope_end);
+}
+
+fn push_model_use(inout l: L, model: u32, start: u64, scope_start: u64, scope_end: u64) {
     let end = l.last;
     let u = l.ast.model_uses.alloc(ModelUseNode {
         model: model,
@@ -3045,6 +3035,7 @@ fn block(inout l: L) -> u32 {
             let s = let_stmt(inout l, binding, annotation, initializer, mutable);
             push(inout l, s);
         } else {
+            let scoped_model = scoped_model_starts(in l);
             let e = expr(inout l);
             if eat(inout l, k_semi()) {
                 push_stmt(inout l, e);
@@ -3054,7 +3045,7 @@ fn block(inout l: L) -> u32 {
                 let closes = end != 0
                     && end <= l.p.src.len()
                     && u8_at(in l.p.src, wrapping_sub(end, 1)) == 125;
-                if is_block_like(en.kind)
+                if (scoped_model || is_block_like(en.kind))
                     && closes
                     && !at(in l, k_r_brace())
                     && !at(in l, k_eof())
@@ -3190,6 +3181,8 @@ fn expr(inout l: L) -> u32 {
     let k = kind(in l);
     if k == k_handle() && handle_starts(in l) {
         handle_expr(inout l)
+    } else if scoped_model_starts(in l) {
+        scoped_model(inout l)
     } else if k == k_lower()
         && at_word(in l, 0, w_region())
         && nth(in l, 1) == k_lower()
@@ -3207,6 +3200,24 @@ fn expr(inout l: L) -> u32 {
     } else {
         expr_rest(inout l, k)
     }
+}
+
+fn scoped_model_starts(in l: L) -> bool {
+    at(in l, k_with()) && at_word(in l, 1, w_model())
+}
+
+fn scoped_model(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    bump(inout l);
+    bump(inout l);
+    let model = upper(inout l);
+    let body_start = cur_start(in l);
+    push_model_use(inout l, model, start, body_start, body_start);
+    let id = block(inout l);
+    let mut body = ex(in l, id);
+    body.start = n32(start);
+    l.ast.exprs.set(idx_from_raw[ExprNode](id), body);
+    id
 }
 
 fn expr_rest(inout l: L, k: u8) -> u32 {
