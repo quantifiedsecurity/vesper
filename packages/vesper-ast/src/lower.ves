@@ -36,6 +36,7 @@ use @vesper/front::lex::{
     trivia_kind
 };
 use @vesper/front::diag::{diags_new};
+use @vesper/front::util::{character_scalar};
 use @vesper/front::parse::{
     hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
     parse_tokens, sugar_operator_at, integer_word, integer_wide
@@ -51,7 +52,7 @@ use @vesper/front::kinds::{
     k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp, k_caret, k_shl,
     k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
     k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap,
-    k_cast_check, k_cast_saturating
+    k_cast_check, k_cast_saturating, k_character, k_byte
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
@@ -61,6 +62,8 @@ use @vesper/front::words::{
 
 // Symbols the lowering writes itself.
 pub copy struct Syms {
+    widen_character: u32,
+    widen_byte: u32,
     error: u32,
     empty: u32,
     ret: u32,
@@ -599,7 +602,14 @@ fn u32_value(in l: L, i: u64) -> (bool, u64) {
 // `Parser::literal`: a Lit index, or NONE.
 fn literal(inout l: L) -> u32 {
     let k = kind(in l);
-    if k == k_int() {
+    if k == k_character() || k == k_byte() {
+        let i = bump(inout l);
+        let is_byte = k == k_byte();
+        let start = wrapping_add(tstart(in l, i), if is_byte { 2 } else { 1 });
+        let end = wrapping_sub(tend(in l, i), 1);
+        let scalar = character_scalar(in l.p.src.as_slice(), start, end, is_byte).unwrap_or(0);
+        lit(inout l, 1, false, widen_u64(scalar))
+    } else if k == k_int() {
         let i = bump(inout l);
         let (ok, v) = int_value(in l, i);
         if ok {
@@ -710,6 +720,8 @@ fn pass_word_is_mode(in l: L, params: bool) -> bool {
         || n == k_int()
         || n == k_float()
         || n == k_string()
+        || n == k_character()
+        || n == k_byte()
         || n == k_true()
         || n == k_false()
         || n == k_l_brace()
@@ -1569,6 +1581,15 @@ fn int_of(in l: L, e: u32) -> (bool, bool, u64, u64) {
         // `checked_neg`: `i128::MIN` has no negation.
         let min = neg && hi == HI_I128_MIN && bits == 0;
         return (ok && !min, !neg && (bits != 0 || hi != 0), bits, hi);
+    }
+    if x.kind == 10 && (x.a == l.s.widen_byte || x.a == l.s.widen_character) {
+        let (ok, neg, bits, hi) = int_of(in l, x.b);
+        let maximum: u64 = if x.a == l.s.widen_byte {
+            255
+        } else {
+            4294967295
+        };
+        return (ok && !neg && hi == 0 && bits <= maximum, neg, bits, hi);
     }
     if x.kind == 5 && x.a == 0 && x.b != none() {
         return int_of(in l, x.b);
@@ -3510,9 +3531,19 @@ fn args(inout l: L) -> u32 {
 
 fn primary(inout l: L) -> u32 {
     let start = cur_start(in l);
+    let token_kind = kind(in l);
     let li = literal(inout l);
     if li != none() {
         let end = l.last;
+        if token_kind == k_character() || token_kind == k_byte() {
+            let op = if token_kind == k_byte() {
+                l.s.widen_byte
+            } else {
+                l.s.widen_character
+            };
+            let operand = mk(inout l, 1, start, start, li, none(), none());
+            return mk(inout l, 10, start, end, op, operand, none());
+        }
         return mk(inout l, 1, start, end, li, none(), none());
     }
     let k = kind(in l);
@@ -3803,11 +3834,19 @@ fn pattern(inout l: L) -> u32 {
         return mkp(inout l, 1, start, end, none(), none(), none());
     }
     let negative = eat(inout l, k_minus());
+    let token_kind = kind(in l);
     let li = literal(inout l);
     if li != none() {
         let v = if negative { negate(inout l, li) } else { li };
         let end = l.last;
-        return mkp(inout l, 3, start, end, v, none(), none());
+        let integer_kind = if token_kind == k_character() {
+            l.ast.names.intern(in "u32").id()
+        } else if token_kind == k_byte() {
+            l.ast.names.intern(in "u8").id()
+        } else {
+            none()
+        };
+        return mkp(inout l, 3, start, end, v, integer_kind, none());
     }
     let k = kind(in l);
     if at_path_root(in l) {
@@ -3966,6 +4005,8 @@ fn syms_new(inout a: Ast) -> Syms {
         ret: a.names.intern(in "return").id(),
         region: a.names.intern(in "Region").id(),
         region_marker: a.names.intern(in "$region").id(),
+        widen_character: a.names.intern(in "widen_u32").id(),
+        widen_byte: a.names.intern(in "widen_u8").id(),
         dyn_: a.names.intern(in "dyn").id(),
         shape: a.names.intern(in "[]").id(),
         star: a.names.intern(in "*").id(),
@@ -4011,6 +4052,8 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
     let out_const_lits = copy_seq[u32](in raw.const_lits);
     let out_const_untyped = copy_seq[u8](in raw.const_untyped);
     let out_s = Syms {
+        widen_character: raw.s.widen_character,
+        widen_byte: raw.s.widen_byte,
         error: raw.s.error,
         empty: raw.s.empty,
         ret: raw.s.ret,

@@ -225,6 +225,128 @@ fn scan_string(start: i64, i: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] 
     }
 }
 
+fn apostrophe() -> i64 {
+    39
+}
+fn backslash() -> i64 {
+    92
+}
+fn byte_prefix() -> i64 {
+    98
+}
+
+fn character_kind() -> i64 {
+    99
+}
+fn byte_kind() -> i64 {
+    100
+}
+
+fn scan_character_end(start: i64, i: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let current = source_byte(i);
+    if current == apostrophe() {
+        i
+    } else if current == -1 || current == 10 || current == 13 {
+        fail_i(Diag::Lex(start))
+    } else if current == backslash() {
+        let following = source_byte(i + 1);
+        if following == -1 || following == 10 || following == 13 {
+            fail_i(Diag::Lex(start))
+        } else {
+            scan_character_end(start, i + 2)
+        }
+    } else {
+        scan_character_end(start, i + 1)
+    }
+}
+
+// Decode a bounded UTF-8 tail for the single raw-character case.
+fn character_utf8_tail(i: i64, end: i64, value: i64) -> i64 eff [Fail[ArithOverflow]] {
+    if i >= end {
+        value
+    } else {
+        let next = source_byte(i);
+        let continuation_start = 0x80;
+        let continuation_limit = 0xc0;
+        let continuation_mask = 0x3f;
+        let continuation_radix = 64;
+        if next < continuation_start || next >= continuation_limit {
+            -1
+        } else {
+            character_utf8_tail(i + 1, end, value * continuation_radix + (next & continuation_mask))
+        }
+    }
+}
+
+fn raw_character(i: i64, end: i64, byte_literal: bool) -> bool eff [Fail[ArithOverflow]] {
+    if i >= end {
+        return false;
+    }
+    let lead = source_byte(i);
+    let ascii_start = 32;
+    let ascii_limit = 128;
+    if lead < ascii_limit {
+        return i + 1 == end && lead >= ascii_start;
+    }
+    let two_start = 0xc2;
+    let three_start = 0xe0;
+    let four_start = 0xf0;
+    let lead_limit = 0xf5;
+    if byte_literal || lead < two_start || lead >= lead_limit {
+        return false;
+    }
+    let (width, mask, minimum) = if lead < three_start {
+        (2, 0x1f, 0x80)
+    } else if lead < four_start {
+        (3, 0x0f, 0x800)
+    } else {
+        (4, 0x07, 0x10000)
+    };
+    if i + width != end {
+        return false;
+    }
+    let scalar = character_utf8_tail(i + 1, end, lead & mask);
+    let max_unicode = 0x10ffff;
+    let surrogate_start = 0xd800;
+    let surrogate_limit = 0xe000;
+    scalar >= minimum
+        && scalar <= max_unicode
+        && !(scalar >= surrogate_start && scalar < surrogate_limit)
+}
+
+fn character_token(start: i64, bytes: bool) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
+    let i = start + (if bytes { 2 } else { 1 });
+    let end = scan_character_end(start, i);
+    let valid = if source_byte(i) == backslash() {
+        let escape = source_byte(i + 1);
+        let hex_marker = 120;
+        let unicode_marker = 117;
+        let open_brace = 123;
+        let after_escape = handle Fail[Diag] in {
+            if escape == hex_marker {
+                hex_byte_end(start, i + 2, end)
+            } else if !bytes && escape == unicode_marker && source_byte(i + 2) == open_brace {
+                braced_scalar_end(start, i + 3, end, 0, 0)
+            } else if simple_escape(escape) {
+                i + 2
+            } else {
+                -1
+            }
+        } with {
+            return value => value,
+            raise(_d, _k) => -1,
+        };
+        after_escape == end
+    } else {
+        raw_character(i, end, bytes)
+    };
+    if valid {
+        tok(if bytes { byte_kind() } else { character_kind() }, start, end + 1)
+    } else {
+        fail_tok(Diag::Lex(start))
+    }
+}
+
 fn raw_quote(i: i64) -> i64 eff [Fail[ArithOverflow]] {
     if source_byte(i) == 35 {
         raw_quote(i + 1)
@@ -636,6 +758,10 @@ fn lex_at(i: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
         tok(cast_check_kind(), i, i + 3)
     } else if c == 97 && source_byte(i + 1) == 115 && source_byte(i + 2) == 124 {
         tok(cast_saturating_kind(), i, i + 3)
+    } else if c == apostrophe() {
+        character_token(i, false)
+    } else if c == byte_prefix() && source_byte(i + 1) == apostrophe() {
+        character_token(i, true)
     } else if is_lower_start(c) {
         let quote = if c == 114 { raw_quote(i + 1) } else { -1 };
         if quote >= 0 && source_byte(quote) == 34 {

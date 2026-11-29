@@ -105,6 +105,87 @@ pub fn text_escape(in src: Slice[u8], start: u64, end: u64) -> Option[(u32, u64)
     Option::Some((scalar, next))
 }
 
+// Decode exactly one scalar from a quoted character, or one byte when
+// byte_literal is true. The lexer has identified the quote boundaries.
+pub fn character_scalar(
+    in src: Slice[u8],
+    start: u64,
+    end: u64,
+    byte_literal: bool
+) -> Option[u32] {
+    let size = wrapping_sub(end, start);
+    if size == 0 {
+        return Option::None;
+    }
+    let first = byte(in src, start);
+    let backslash: u8 = 92;
+    let unicode_escape: u8 = 117;
+    if first == backslash {
+        if byte_literal && byte(in src, inc(start)) == unicode_escape {
+            return Option::None;
+        }
+        return match text_escape(in src, start, end) {
+            Option::Some((scalar, next)) => if next == end {
+                Option::Some(scalar)
+            } else {
+                Option::None
+            },
+            Option::None => Option::None,
+        };
+    }
+
+    let space: u8 = 32;
+    let ascii_limit: u8 = 128;
+    if first < ascii_limit {
+        return if size == 1 && first >= space {
+            Option::Some(widen_u32(first))
+        } else {
+            Option::None
+        };
+    }
+    if byte_literal {
+        return Option::None;
+    }
+
+    let utf8_two_start: u8 = 0xc2;
+    let utf8_three_start: u8 = 0xe0;
+    let utf8_four_start: u8 = 0xf0;
+    let utf8_lead_limit: u8 = 0xf5;
+    if first < utf8_two_start || first >= utf8_lead_limit {
+        return Option::None;
+    }
+    let (width, prefix_mask, min_scalar): (u64, u8, u64) = if first < utf8_three_start {
+        (2, 0x1f, 0x80)
+    } else if first < utf8_four_start {
+        (3, 0x0f, 0x800)
+    } else {
+        (4, 0x07, 0x10000)
+    };
+    if width != size {
+        return Option::None;
+    }
+    let mut value = widen_u64(first & prefix_mask);
+    let continuation_tag: u8 = 0x80;
+    let continuation_mask: u8 = 0xc0;
+    let continuation_payload: u8 = 0x3f;
+    let continuation_bits: u32 = 6;
+    for at in inc(start)..end {
+        let current = byte(in src, at);
+        if current & continuation_mask != continuation_tag {
+            return Option::None;
+        }
+        value = wrapping_shl_u64(value, continuation_bits)
+            | widen_u64(current & continuation_payload);
+    }
+    if value < min_scalar {
+        return Option::None;
+    }
+    match scalar_escape(value, end) {
+        Option::Some((scalar, _)) => Option::Some(scalar),
+        Option::None => Option::None,
+    }
+}
+
 // Radix selected by the byte immediately after an initial zero.
 pub fn integer_radix(prefix: u8) -> u64 {
     let upper_b: u8 = 66;

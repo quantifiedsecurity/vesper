@@ -911,6 +911,8 @@ impl<'a> Parser<'a> {
             | K::Int
             | K::Float
             | K::String
+            | K::Character
+            | K::Byte
             | K::True
             | K::False
             | K::LBrace
@@ -3539,6 +3541,11 @@ impl<'a> Parser<'a> {
     }
     fn literal(&mut self) -> Option<Literal> {
         match self.kind() {
+            kind @ (K::Character | K::Byte) => {
+                let text = self.bump();
+                let scalar = character_scalar(&text, kind).unwrap_or(0);
+                Some(Literal::Int(i128::from(scalar)))
+            }
             K::Int => {
                 let n = lexer::integer_magnitude(self.bump());
                 Some(match n {
@@ -3589,8 +3596,19 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
+        let numeric_kind = character_kind(self.kind());
         let kind = if let Some(l) = self.literal() {
-            ExprKind::Literal(l)
+            if let Some(kind) = numeric_kind {
+                ExprKind::Unary(
+                    vesper_core::numeric::Conversion::Widen.name(kind),
+                    Box::new(Expr {
+                        kind: ExprKind::Literal(l),
+                        span: start..start,
+                    }),
+                )
+            } else {
+                ExprKind::Literal(l)
+            }
         } else {
             match self.kind() {
                 _ if self.surface && self.at_word(0, "_") => {
@@ -3830,6 +3848,7 @@ impl<'a> Parser<'a> {
         self.builder.start_node(PATTERN);
         let start = self.start();
         let negative = self.eat(K::Minus);
+        let integer_kind = character_kind(self.kind());
         let kind = if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
@@ -3903,7 +3922,7 @@ impl<'a> Parser<'a> {
         };
         self.builder.finish_node();
         Pattern {
-            integer_kind: None,
+            integer_kind,
             kind,
             span: start..self.end(),
         }
@@ -3944,6 +3963,31 @@ impl<'a> Parser<'a> {
             named,
         }
     }
+}
+
+fn character_kind(kind: K) -> Option<vesper_core::numeric::IntegerKind> {
+    use vesper_core::numeric::IntegerKind as Int;
+    match kind {
+        K::Character => Some(Int::U32),
+        K::Byte => Some(Int::U8),
+        _ => None,
+    }
+}
+
+pub(crate) fn character_scalar(token: &str, kind: K) -> Option<u32> {
+    const MAX_ESCAPE_BYTES: usize = 10; // backslash, u, braces and up to six digits
+    let prefix = if kind == K::Byte { "b'" } else { "'" };
+    let contents = token.strip_prefix(prefix)?.strip_suffix('\'')?;
+    if contents.len() > MAX_ESCAPE_BYTES {
+        return None;
+    }
+    if kind == K::Byte && (!contents.is_ascii() || contents.starts_with("\\u")) {
+        return None;
+    }
+    let decoded = cooked_string_value(contents, false)?;
+    let mut scalars = decoded.chars();
+    let scalar = u32::from(scalars.next()?);
+    scalars.next().is_none().then_some(scalar)
 }
 
 /// Decode a complete string token from the Vesper lexer.
@@ -4207,6 +4251,17 @@ fn int_value(e: &Expr) -> Option<i128> {
     match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(*n),
         ExprKind::Unary(op, v) if op == "-" => int_value(v)?.checked_neg(),
+        ExprKind::Unary(op, v)
+            if let Some((vesper_core::numeric::Conversion::Widen, kind)) =
+                vesper_core::numeric::conversion(op)
+                && matches!(
+                    kind,
+                    vesper_core::numeric::IntegerKind::U8 | vesper_core::numeric::IntegerKind::U32
+                ) =>
+        {
+            let scalar = int_value(v)?;
+            kind.fits(scalar).then_some(scalar)
+        }
         ExprKind::Block {
             statements,
             tail: Some(t),
