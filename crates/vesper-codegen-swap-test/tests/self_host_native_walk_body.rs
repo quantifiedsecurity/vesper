@@ -86,6 +86,9 @@ thread_local! {
     static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The names of the functions emitted from Vesper on this thread.
     static EMITTED_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The names of the functions emitted from Vesper on this thread's
+    /// optimize path.
+    static EMITTED_OPTIMIZED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Whether this thread's plans read the pool rows Stage 2 makes
     /// (`ir_words::program_input_made`) instead of the walk's.
     static MADE_POOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -224,6 +227,9 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             EMITTED.fetch_add(1, Ordering::Relaxed);
             EMITTED_HERE.with(|n| n.set(n.get() + 1));
             EMITTED_NAMES.with(|n| n.borrow_mut().push(function.to_string()));
+            if lent.optimize {
+                EMITTED_OPTIMIZED.with(|n| n.borrow_mut().push(function.to_string()));
+            }
             if instance.is_some() {
                 INSTANCES.fetch_add(1, Ordering::Relaxed);
             }
@@ -8356,6 +8362,94 @@ fn vesper_sequence_arguments_match() {
             assert!(
                 names.iter().any(|f| f == caller),
                 "`{caller}` was not emitted from Vesper: {names:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Loop preheader hoists (#3132): `bounds_hoist::header_hoists` reads a
+/// local slice or sequence and its header words once at the end of the
+/// block that enters the loop (`seq_hoist_header`), and the loop's
+/// accesses reuse the words. `scan` is diagnostics `check_name`'s shape,
+/// a byte loop over a local `as_bytes` view; `total` loops over a local
+/// sequence.
+const PREHEADER_HOISTS: &str = "
+fn byte(in t: Slice[u8], i: u64) -> u8 {
+    match t.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+fn scan(in name: Str) -> u64 {
+    let n = name.len();
+    let b = name.as_bytes();
+    let mut s: u64 = 0;
+    for i in 0..n {
+        let x = byte(in b, i);
+        if x < 32 {
+            s = wrapping_add(s, 1);
+        }
+    }
+    s
+}
+fn total(k: u64) -> u64 {
+    let mut v: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.push(k);
+    v.push(wrapping_add(k, 3));
+    let mut s: u64 = 0;
+    for i in 0..v.len() {
+        match v.try_get(i) {
+            Option::Some(x) => { s = wrapping_add(s, x); }
+            Option::None => {}
+        }
+    }
+    s
+}
+struct Pool {
+    items: ChunkSeq[u64],
+    hits: u64,
+}
+fn count_over(in p: Pool, k: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..p.items.len() {
+        match p.items.try_get(i) {
+            Option::Some(x) => {
+                if x > k {
+                    n = wrapping_add(n, 1);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    n
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(scan(\"a\\tb\"), total(4)), count_over(in Pool { items: ChunkSeq::new[u64](), hits: 0 }, 1))
+}
+";
+
+/// The `PREHEADER_HOISTS` functions that must come from Vesper on the
+/// optimize path, whose loops read their headers in a preheader.
+const PREHEADER_HOIST_FUNCTIONS: [&str; 3] = ["scan", "total", "count_over"];
+
+#[test]
+fn vesper_preheader_hoists_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PREHEADER_HOISTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let total = both("preheader_hoists", &checked.world, true);
+        let names = EMITTED_OPTIMIZED.with(|n| n.take());
+        eprintln!("preheader_hoists: {}; emitted {names:?}", total.summary());
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        for function in PREHEADER_HOIST_FUNCTIONS {
+            assert!(
+                names.iter().any(|f| f == function),
+                "`{function}` was not emitted from Vesper: {names:?}"
             );
         }
         assert!(total.is_clean(), "{}", total.summary());

@@ -23,6 +23,16 @@ const READ_VALUE_MASK: u64 = 4294967295;
 // Where an entry view row's parameter word carries its field count
 // (`codegen_swap::body::VIEW_STEPS_SHIFT`, #2873).
 pub const VIEW_STEPS_SHIFT: u64 = 32;
+// The field count's bits above `VIEW_STEPS_SHIFT`
+// (`codegen_swap::body::VIEW_STEPS_MASK`); the flags are above them.
+pub const VIEW_STEPS_MASK: u64 = 65535;
+// `codegen_swap::body::PREHEADER_VIEW` (1 << 62, #3132): a whole local or
+// parameter a loop's preheader reads once, its preheader block after its
+// reads.
+pub const PREHEADER_VIEW: u64 = 4611686018427387904;
+// `codegen_swap::body::PREHEADER_SLICE` (1 << 61): that receiver is a
+// slice.
+pub const PREHEADER_SLICE: u64 = 2305843009213693952;
 // Why `entry_view_rows` refuses a header hoist: none, a loop preheader's
 // hoist, a hoist rooted in a local rather than a parameter, or a whole
 // parameter that is neither a slice nor a sequence.
@@ -660,12 +670,27 @@ pub fn header_hoists_text(in f: Fun, inout o: ChunkSeq[u8]) {
     put_hoists(in f, in h, inout o);
 }
 
+// The words a view row has after its parameter word, read count and
+// reads: a field's offsets, or a preheader view's block (#3132).
+pub fn view_tail_words(word: u64) -> u64 {
+    let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
+    if (word & PREHEADER_VIEW) != 0 {
+        wrapping_add(steps, 1)
+    } else {
+        steps
+    }
+}
+
 // `NativeCodegen::entry_views` of `f` (src/native.rs): each slice or
 // sequence parameter the whole function reads once at entry, and each
 // sequence field of an `in` struct parameter (#2873), as its parameter
 // index (with the field count above `VIEW_STEPS_SHIFT`), its read count,
 // the reads' value ids (sorted, each once) and, for a field, each field
-// name on the way as its byte count and bytes. `HOIST_NONE`, or why a
+// name on the way as its byte count and bytes. A whole slice or sequence,
+// or a sequence field, that a loop's preheader reads (#3132) is
+// `PREHEADER_VIEW` (with `PREHEADER_SLICE` for a slice and the field count
+// above `VIEW_STEPS_SHIFT`), its read count and reads, its root's name and
+// its fields' names, then its preheader block. `HOIST_NONE`, or why a
 // hoist is any other (`HOIST_*`), which the body hook leaves to the walk.
 pub fn entry_view_rows(in f: Fun, inout out: ChunkSeq[u64]) -> u64 {
     let us = users_of(in f);
@@ -676,22 +701,16 @@ pub fn entry_view_rows(in f: Fun, inout out: ChunkSeq[u64]) -> u64 {
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..h.rows.len() {
         let x = row(in h, k);
-        if !x.entry {
-            return HOIST_LOOP;
-        }
         let root = f.root_of(x.place);
-        let mut param = NONE64;
-        for j in 0..f.params.len() {
-            if f.param(j).name == root {
-                param = j;
-                break;
+        reads.clear();
+        for q in 0..h.reads.len() {
+            let r = u64_at(in h.reads, q);
+            if (r >> 32) == k {
+                let new = insert(inout reads, n32(r & READ_VALUE_MASK));
             }
         }
-        if param == NONE64 {
-            return HOIST_LOCAL;
-        }
         // The field names from the root down (a field row is only made
-        // for a sequence field of an `in` parameter).
+        // for a sequence field).
         path.clear();
         let mut at = x.place;
         loop {
@@ -701,32 +720,71 @@ pub fn entry_view_rows(in f: Fun, inout out: ChunkSeq[u64]) -> u64 {
             path.push(f.last(at));
             at = f.parent(at);
         }
-        // A whole parameter is a slice or a sequence (`is_slice_type` or
-        // `is_seq_type`, #2909): a sequence's header is read through its
-        // handle as the walk reads its name.
-        if path.len() == 0 && (f.param(param).flags & (TY_SLICE | TY_SEQ)) == 0 {
-            return HOIST_PARAM_TYPE;
-        }
-        reads.clear();
-        for q in 0..h.reads.len() {
-            let r = u64_at(in h.reads, q);
-            if (r >> 32) == k {
-                let new = insert(inout reads, n32(r & READ_VALUE_MASK));
+        let word = if x.entry {
+            let mut param = NONE64;
+            for j in 0..f.params.len() {
+                if f.param(j).name == root {
+                    param = j;
+                    break;
+                }
             }
-        }
-        out.push(param | (path.len() << VIEW_STEPS_SHIFT));
+            if param == NONE64 {
+                return HOIST_LOCAL;
+            }
+            // A whole parameter is a slice or a sequence (`is_slice_type`
+            // or `is_seq_type`, #2909): a sequence's header is read
+            // through its handle as the walk reads its name.
+            if path.len() == 0 && (f.param(param).flags & (TY_SLICE | TY_SEQ)) == 0 {
+                return HOIST_PARAM_TYPE;
+            }
+            param
+        } else {
+            // `seq_hoist_header` in a loop's preheader (#3132): a whole
+            // slice or sequence, or a sequence field, as the loop's reads
+            // type it.
+            if reads.len() == 0 {
+                return HOIST_LOOP;
+            }
+            let flags = f.flags(u32_at(in reads, 0));
+            if (flags & (TY_SLICE | TY_SEQ)) == 0 || (path.len() != 0 && (flags & TY_SEQ) == 0) {
+                return HOIST_LOOP;
+            }
+            if (flags & TY_SLICE) != 0 {
+                PREHEADER_VIEW | PREHEADER_SLICE
+            } else {
+                PREHEADER_VIEW
+            }
+        };
+        out.push(word | (path.len() << VIEW_STEPS_SHIFT));
         out.push(reads.len());
         for q in 0..reads.len() {
             out.push(w(u32_at(in reads, q)));
         }
+        // A preheader view's root, by name.
+        if !x.entry {
+            push_name_words(in f, root, inout name, inout out);
+        }
         for q in 0..path.len() {
-            name.clear();
-            f.put_name(u32_at(in path, wrapping_sub(wrapping_sub(path.len(), q), 1)), inout name);
-            out.push(name.len());
-            for b in 0..name.len() {
-                out.push(widen_u64(u8_at(in name, b)));
-            }
+            push_name_words(
+                in f,
+                u32_at(in path, wrapping_sub(wrapping_sub(path.len(), q), 1)),
+                inout name,
+                inout out
+            );
+        }
+        if !x.entry {
+            out.push(w(x.pre));
         }
     }
     HOIST_NONE
+}
+
+// Name `s` of `f` as a view row's words: its byte count, then its bytes.
+fn push_name_words(in f: Fun, s: u32, inout name: ChunkSeq[u8], inout out: ChunkSeq[u64]) {
+    name.clear();
+    f.put_name(s, inout name);
+    out.push(name.len());
+    for b in 0..name.len() {
+        out.push(widen_u64(u8_at(in name, b)));
+    }
 }
