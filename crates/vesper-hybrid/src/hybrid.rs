@@ -271,7 +271,7 @@ pub(crate) use world::{driver_world, driver_world_begin};
 
 // The Vesper driver's wasm and eBPF builds (#1895) take those swaps' input
 // words.
-pub(crate) use ebpf_backend::{DRIVER_EBPF_FALLBACKS, DRIVER_EBPF_INPUTS, ebpf_build_input};
+pub(crate) use ebpf_backend::{DRIVER_EBPF_INPUTS, ebpf_build_input};
 pub(crate) use wasm_backend::{
     DRIVER_WASM_FALLBACKS, DRIVER_WASM_INPUTS, WasmBuildInput, wasm_build_input,
 };

@@ -345,10 +345,10 @@ enum Step {
     // name of an interface export) to the Vesper driver's manifest read
     // (#1893), and 15 (`VerifiedBuild`) into the Vesper driver's verified
     // build (#1895), and 5 (`EmitCst`) and 6 (`ReportSyntax`) to the
-    // Vesper driver's own parse and syntax report (#1893); numbers are not
+    // Vesper driver's own parse and syntax report (#1893), and 3
+    // (`EbpfBuild`) to the Vesper eBPF driver (#1895); numbers are not
     // reused.
     Load = 2,
-    EbpfBuild = 3,
     /// A standalone source the Vesper driver declines: one whose sugar
     /// expansion declares Forge `macro`s.
     Parse = 4,
@@ -390,9 +390,8 @@ enum Step {
     WorldBegin = 81,
 }
 
-const STEPS: [Step; 31] = [
+const STEPS: [Step; 30] = [
     Step::Load,
-    Step::EbpfBuild,
     Step::Parse,
     Step::PackageVsys,
     Step::VsysRun,
@@ -545,11 +544,9 @@ impl Session {
             | Step::WindowsLink
             | Step::Run
             | Step::Jit => self.native_step(step, arg),
-            Step::WasmBuild
-            | Step::EbpfBuild
-            | Step::WasmInput
-            | Step::EbpfInput
-            | Step::VerifiedInput => self.backends_step(step, arg),
+            Step::WasmBuild | Step::WasmInput | Step::EbpfInput | Step::VerifiedInput => {
+                self.backends_step(step, arg)
+            }
             Step::LoadBegin | Step::Graph => self.load_step(step, arg),
             Step::WorldDecls | Step::WorldBegin => self.world_step(step, arg),
         }
