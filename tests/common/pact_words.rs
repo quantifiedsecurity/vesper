@@ -944,17 +944,21 @@ struct Tokens {
     mode: Mode,
 }
 
+/// The fragment hash reads the bytes a word at a time (FxHash-style mixing).
+const HASH_WORD: usize = 8;
+const HASH_ROTATE: u32 = 5;
+const HASH_MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+
 impl Tokens {
     fn hash(bytes: &[u8]) -> u64 {
         let mut h = bytes.len() as u64;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap()))
-                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (words, rest) = bytes.as_chunks::<HASH_WORD>();
+        for c in words {
+            h = (h.rotate_left(HASH_ROTATE) ^ u64::from_le_bytes(*c)).wrapping_mul(HASH_MULTIPLIER);
         }
-        let mut last = [0u8; 8];
-        last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
-        (h.rotate_left(5) ^ u64::from_le_bytes(last)).wrapping_mul(0x517c_c1b7_2722_0a95)
+        let mut last = [0u8; HASH_WORD];
+        last[..rest.len()].copy_from_slice(rest);
+        (h.rotate_left(HASH_ROTATE) ^ u64::from_le_bytes(last)).wrapping_mul(HASH_MULTIPLIER)
     }
     fn content(&self, e: u32) -> &[u8] {
         let (_, at, len) = self.entries[e as usize];
