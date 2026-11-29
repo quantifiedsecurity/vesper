@@ -2,6 +2,7 @@
 //! asymmetric fast/slow tails, and loop early-exits into cold helpers, plus
 //! compatibility with Stage-5 capability verifiers.
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use vesper::{
     check, native,
     native_verifiers::{self, NativeVerifier, NativeVerifierPolicy},
@@ -25,6 +26,46 @@ fn clif_function<'a>(clif: &'a str, name: &str) -> &'a str {
     match rest.find("\n; ") {
         Some(end) => &rest[..end],
         None => rest,
+    }
+}
+
+#[test]
+fn hosted_object_definitions_are_identical_with_and_without_workers() {
+    let mut source = String::new();
+    for index in 0..96 {
+        writeln!(
+            source,
+            "fn step{index}(in x: u64) -> u64 {{
+                if x < {index} {{ x }} else {{
+                    let mut sum = x;
+                    for i in 0..12 {{ sum = wrapping_add(sum, wrapping_mul(x, i)); }}
+                    sum
+                }}
+            }}"
+        )
+        .unwrap();
+    }
+    source.push_str("fn main() -> u64 { let mut n: u64 = 1; ");
+    for index in 0..96 {
+        writeln!(source, "n = step{index}(in n);").unwrap();
+    }
+    source.push_str("n }");
+    let world = check_world(&source);
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let (object, clif) =
+            native::object_with_options(&world, "main", Some(target), true).unwrap();
+        let mut functions = 0;
+        let (observed, observed_clif) = native::object_with_observer(
+            &world,
+            "main",
+            Some(target),
+            true,
+            Some(&mut |_| functions += 1),
+        )
+        .unwrap();
+        assert!(functions >= 96, "only {functions} functions emitted");
+        assert_eq!(object, observed, "{target}: object");
+        assert_eq!(clif, observed_clif, "{target}: CLIF");
     }
 }
 

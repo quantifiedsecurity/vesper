@@ -262,6 +262,10 @@ static RELOCATION_ENCODER: OnceLock<Encoder> = OnceLock::new();
 static AARCH64_ENCODER: OnceLock<Encoder> = OnceLock::new();
 static WINDOWS_ENCODER: OnceLock<Encoder> = OnceLock::new();
 
+pub(super) fn has_encoder() -> bool {
+    ENCODER.get().is_some() || RELOCATION_ENCODER.get().is_some() || AARCH64_ENCODER.get().is_some()
+}
+
 /// Install the x86-64 integer encoder. A declined request uses Cranelift.
 pub fn install_integer_encoder(encode: Encoder) -> Result<(), Encoder> {
     ENCODER.set(encode)
