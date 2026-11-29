@@ -11,6 +11,15 @@
 //   modules       count; per module its file, then its renamed AST as the
 //                 `ast` section of `parse_words` (`put_ast_words` of
 //                 @vesper/ast's words.ves)
+//   sugar         count; per expanded sugar region of the modules, in
+//                 order (`Module::sugar_origins`): its expanded span, its
+//                 holes (count, then spans), its places (count, then span
+//                 and pass: 1 in, 2 inout, 3 out, 4 sink), its `emits` row
+//                 (0 for none, else 1 and the `ast` section of a function
+//                 `fn __sugar_row() <row> {}` whose row is renamed where the
+//                 sugar is defined), its call span and its rule span. Spans
+//                 are in the joined sources (a call in its module's
+//                 original text, a rule in its author's).
 //   public        count; per name a text
 //   qualified     count; per renamed item its internal name and its
 //                 display name, two texts
@@ -21,14 +30,126 @@
 // A text is its byte length, then its bytes eight per word, little-endian.
 
 use @vesper/check-names-packages::{
-    assemble_next_bytes, assembly_begin_bytes, assembly_metadata, assembly_parse_errors
+    Assembly, assemble_next_bytes, assembly_begin_bytes, assembly_metadata, assembly_parse_errors,
+    resolve_sugar_effect_row
 };
 use @vesper/ast::words::{put_ast_words};
+use @vesper/ast::lower::{lower_source};
 use @vesper-std/intern::{Interner, symbol_from_id};
 
 // The layout version of `assembled_words`; the Rust reader checks it.
 fn assembled_format() -> u64 {
-    1
+    2
+}
+
+// A stream the Rust reader takes for a graph with parse errors: the Rust
+// loader loads it again.
+const HANDED_BACK: u64 = 1;
+
+// The expanded sugar regions of the graph's modules, in module order,
+// their spans already in the joined sources (modules/driver/src/
+// graph_sugar.ves writes them). Per region a `REGION` row: its author
+// module, its expanded span, its hole and place counts, its `emits` row
+// (a range of `text`), its call span and its rule span; its holes (start,
+// end) and then its places (start, end, pass) follow in `spans`.
+pub struct SugarOrigins {
+    pub rows: ChunkSeq[u64],
+    pub spans: ChunkSeq[u64],
+    pub text: ChunkSeq[u8],
+}
+
+pub const REGION: u64 = 11;
+pub const REGION_START: u64 = 1;
+pub const REGION_END: u64 = 2;
+pub const REGION_HOLES: u64 = 3;
+pub const REGION_PLACES: u64 = 4;
+pub const REGION_EMITS: u64 = 5;
+pub const REGION_EMITS_END: u64 = 6;
+pub const REGION_CALL: u64 = 7;
+pub const REGION_CALL_END: u64 = 8;
+pub const REGION_RULE: u64 = 9;
+pub const REGION_RULE_END: u64 = 10;
+// A hole's words in `spans`, and a place's.
+pub const HOLE: u64 = 2;
+pub const PLACE: u64 = 3;
+
+pub fn no_sugar_origins() -> SugarOrigins {
+    SugarOrigins {
+        rows: ChunkSeq::new[u64](),
+        spans: ChunkSeq::new[u64](),
+        text: ChunkSeq::new[u8]()
+    }
+}
+
+// A region's `emits` tag: none, or a row whose `ast` section follows.
+const NO_ROW: u64 = 0;
+const ROW: u64 = 1;
+
+// The function an `emits` row is parsed in (`emits` of
+// tests/common/sugar_words.rs).
+const ROW_HEAD: Str = "fn __sugar_row() ";
+const ROW_TAIL: Str = " {}";
+
+// Writes the regions of `sugar` (the `sugar` section above); `false` when
+// an `emits` row does not resolve where its sugar is defined.
+fn put_sugar_origins(inout o: ChunkSeq[u64], inout a: Assembly, in sugar: SugarOrigins) -> bool {
+    let n = sugar.rows.len() / REGION;
+    o.push(n);
+    let mut at: u64 = 0;
+    for k in 0..n {
+        let r = wrapping_mul(k, REGION);
+        o.push(row(in sugar.rows, wrapping_add(r, REGION_START)));
+        o.push(row(in sugar.rows, wrapping_add(r, REGION_END)));
+        let holes = row(in sugar.rows, wrapping_add(r, REGION_HOLES));
+        o.push(holes);
+        for _h in 0..holes {
+            o.push(row(in sugar.spans, at));
+            o.push(row(in sugar.spans, wrapping_add(at, 1)));
+            at = wrapping_add(at, HOLE);
+        }
+        let places = row(in sugar.rows, wrapping_add(r, REGION_PLACES));
+        o.push(places);
+        for _p in 0..places {
+            for c in 0..PLACE {
+                o.push(row(in sugar.spans, wrapping_add(at, c)));
+            }
+            at = wrapping_add(at, PLACE);
+        }
+        let es = row(in sugar.rows, wrapping_add(r, REGION_EMITS));
+        let ee = row(in sugar.rows, wrapping_add(r, REGION_EMITS_END));
+        if es == ee {
+            o.push(NO_ROW);
+        } else {
+            let tb = sugar.text.as_slice();
+            let mut wb = ChunkSeq::new[u8]();
+            wb.extend(in ROW_HEAD.as_bytes());
+            wb.extend(in tb[es..ee]);
+            wb.extend(in ROW_TAIL.as_bytes());
+            let wrapped = match String::from_utf8(in wb.as_slice()) {
+                Option::Some(t) => t,
+                Option::None => return false,
+            };
+            let lowered = lower_source(in wrapped.as_str());
+            if lowered.p.d.code.len() != 0 {
+                return false;
+            }
+            let mut ast = lowered.ast;
+            let effects = match ast.fns.at(0) {
+                Option::Some(f) => f.effects,
+                Option::None => return false,
+            };
+            if !resolve_sugar_effect_row(inout a, row(in sugar.rows, r), inout ast, effects) {
+                return false;
+            }
+            o.push(ROW);
+            put_ast_words(inout o, in ast);
+        }
+        o.push(row(in sugar.rows, wrapping_add(r, REGION_CALL)));
+        o.push(row(in sugar.rows, wrapping_add(r, REGION_CALL_END)));
+        o.push(row(in sugar.rows, wrapping_add(r, REGION_RULE)));
+        o.push(row(in sugar.rows, wrapping_add(r, REGION_RULE_END)));
+    }
+    true
 }
 
 // `b`'s length, then its bytes eight per word, little-endian.
@@ -87,9 +208,20 @@ pub fn graph_parse_errors(in graph: Slice[u8]) -> u64 {
 // Assembles the encoded package graph `graph` (the input of
 // `assembly_begin`) into the stream above.
 pub fn assembled_words(in graph: Slice[u8]) -> ChunkSeq[u64] {
+    let a = assembly_begin_bytes(in graph);
+    assembled_words_from(sink a, in graph, in no_sugar_origins())
+}
+
+// `assembled_words` of `graph` begun as `a`, whose modules' expanded
+// sugar regions are `sugar`.
+pub fn assembled_words_from(
+    sink begun: Assembly,
+    in graph: Slice[u8],
+    in sugar: SugarOrigins
+) -> ChunkSeq[u64] {
+    let mut a = begun;
     let mut o = ChunkSeq::new[u64]();
     o.push(assembled_format());
-    let mut a = assembly_begin_bytes(in graph);
     let errors = assembly_parse_errors(in a);
     o.push(errors);
     if errors != 0 {
@@ -110,6 +242,12 @@ pub fn assembled_words(in graph: Slice[u8]) -> ChunkSeq[u64] {
         }
     }
     let _ = o.try_set(at, n);
+    if !put_sugar_origins(inout o, inout a, in sugar) {
+        let mut back = ChunkSeq::new[u64]();
+        back.push(assembled_format());
+        back.push(HANDED_BACK);
+        return back;
+    }
     let meta = assembly_metadata(sink a);
     let np = meta.public_items.len();
     o.push(np);

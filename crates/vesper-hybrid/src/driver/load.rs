@@ -17,6 +17,8 @@
 //! Graph      input length, the assembler's input, n vsys (package,
 //!               display, text, n targets (target, display, text)),
 //!               n objects (package, display, n files (target or 4, path))
+//!               n originals (file, text): the sources of the modules
+//!               whose sugar the driver expanded
 //! ```
 
 use super::*;
