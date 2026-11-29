@@ -974,6 +974,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
         "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
         "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
+        "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); }",
         // Constants: every use becomes a call of `const$NAME`.
         "const A: u8 = 1; const B: [u8; 2] = [A; 2]; fn f() -> u8 { A + B.0 + g(A) } fn g(x: u8) -> u8 { let A = 1; x }",
         "pub const N: u64 = 0x10; impl S { fn f() -> u64 { N } } trait T { fn g(); } model M: T for S { fn g() { N; } }",

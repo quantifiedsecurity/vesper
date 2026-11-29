@@ -592,6 +592,7 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
         "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
         "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
+        "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); }",
         // Qualified paths, `pub use`, `super` and open intervals (#1106).
         "use super::super::m::{a, B as C, state as linear};",
         "pub use self::m::f; pub use @a/b-c::m::T; pub use super::x; pub use x::y; pub use;",

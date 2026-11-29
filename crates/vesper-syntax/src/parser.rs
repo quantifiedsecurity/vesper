@@ -2477,7 +2477,18 @@ impl<'a> Parser<'a> {
         let mut args = vec![];
         if self.eat(K::LBracket) {
             while !self.at(K::RBracket) && !self.at(K::Eof) {
-                if self.at(K::Lower)
+                if self.at(K::Eff) && matches!(self.nth(1), K::Lower | K::LBracket) {
+                    self.bump_token();
+                    let row = if self.at(K::LBracket) {
+                        self.effect_row()
+                    } else {
+                        Effects {
+                            instances: vec![],
+                            tail: Some(self.lower()),
+                        }
+                    };
+                    args.push(Type::Row(row));
+                } else if self.at(K::Lower)
                     && !self.primitive()
                     && !self.at_path_root()
                     && !(self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper)
@@ -3609,6 +3620,26 @@ impl<'a> Parser<'a> {
         self.depth = previous;
         self.record_expr(result)
     }
+    // An upper-case path may supply type arguments before its method name.
+    fn bracket_member_ahead(&self) -> bool {
+        let mut tokens = self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia());
+        let mut depth = 0usize;
+        while let Some(token) = tokens.next() {
+            match token.kind {
+                K::LBracket => depth += 1,
+                K::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return tokens.next().is_some_and(|t| t.kind == K::ColonColon);
+                    }
+                }
+                K::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn postfix_inner(&mut self, pipeline_rhs: bool) -> Expr {
         let checkpoint = self.builder.checkpoint();
         let mut e = self.primary();
@@ -3638,6 +3669,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 K::LBracket => {
+                    let typed_member = matches!(e.kind, ExprKind::Name(_))
+                        && self.pos != 0
+                        && self.tokens[self.pos - 1].kind == K::Upper
+                        && self.bracket_member_ahead();
                     let named_row = self.nth(1) == K::Lower && self.nth(2) == K::Colon;
                     let tiled_col_arg = match &e.kind {
                         ExprKind::Field(_, m) => {
@@ -3658,7 +3693,10 @@ impl<'a> Parser<'a> {
                             && !matches!(&e.kind,ExprKind::Name(n) if self.bound_values.contains(n))
                     };
                     // `Tensor::reshape[[M, N]](x)`: no index expression starts with `[`.
-                    let generic = named_row
+                    let generic = typed_member
+                        || (self.nth(1) == K::Eff
+                            && matches!(self.nth(2), K::Lower | K::LBracket))
+                        || named_row
                         || tiled_col_arg
                         || scoped_row
                         || self.nth(1) == K::Upper
@@ -3679,7 +3717,17 @@ impl<'a> Parser<'a> {
                                     && !matches!(text, "Unit" | "Never"))
                         };
                     if generic {
-                        let types = self.type_args();
+                        let mut types = self.type_args();
+                        if typed_member {
+                            self.expect(K::ColonColon);
+                            let member = self.lower();
+                            if let ExprKind::Name(path) = &mut e.kind {
+                                path.push_str("::");
+                                path.push_str(&member);
+                            }
+                            e.span.end = self.end();
+                            types.extend(self.type_args());
+                        }
                         self.expect(K::LParen);
                         let args = self.args(pipeline_rhs);
                         self.expect(K::RParen);
