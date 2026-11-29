@@ -646,7 +646,9 @@ A handler with a comma-separated head lists the effects it discharges in that sc
 
 Evaluate pattern constants before constructor resolution, with the same folding and overflow rules used for their declarations. Range endpoints must be compile-time values of an ordered scalar type, with `..` exclusive and `..=` inclusive. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
 
-The shorthand lint rewrites `field: field` only when both spellings name the same local with the same mode and the edit preserves comments. A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
+The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
+
+A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
 
 ==== Names, generics, macros and FFI
 

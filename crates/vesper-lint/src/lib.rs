@@ -128,6 +128,9 @@ impl std::error::Error for LintError {}
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingKind {
+    FieldShorthand {
+        field: String,
+    },
     UnusedEffectCapability {
         effect: Effect,
         effect_index: usize,

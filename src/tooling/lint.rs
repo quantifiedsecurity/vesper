@@ -72,6 +72,7 @@ struct SourceFacts {
     checked: check::Checked,
     facts: CheckedProgram,
     tokens: Vec<Token>,
+    shorthand: Vec<Finding>,
 }
 fn trivia(kind: K) -> bool {
     matches!(kind, K::Whitespace | K::Comment | K::BlockComment)
@@ -524,7 +525,7 @@ pub fn checked_facts(source: &str) -> Result<CheckedProgram, String> {
     if !checked.diagnostics.is_empty() {
         return Err(format!("check errors: {:?}", checked.diagnostics));
     }
-    Ok(program_facts(&checked))
+    Ok(program_facts(&checked, &ir::lower(&checked)))
 }
 
 fn checked_source(source: &str) -> Result<SourceFacts, String> {
@@ -538,17 +539,96 @@ fn checked_source(source: &str) -> Result<SourceFacts, String> {
     if !checked.diagnostics.is_empty() {
         return Err(format!("check errors: {:?}", checked.diagnostics));
     }
-    let facts = program_facts(&checked);
+    let program = ir::lower(&checked);
+    let facts = program_facts(&checked, &program);
+    let shorthand = field_shorthand(source, &tokens, &program);
     Ok(SourceFacts {
         checked,
         facts,
         tokens,
+        shorthand,
     })
 }
 
+fn analyze_source(source: &SourceFacts, include_shorthand: bool) -> Result<LintReport, String> {
+    let mut report = vesper_lint::analyze(&source.facts, vesper_lint::Limits::default())
+        .map_err(|error| error.to_string())?;
+    if include_shorthand {
+        report.findings.extend(source.shorthand.iter().cloned());
+    }
+    Ok(report)
+}
+
+fn field_shorthand(source: &str, tokens: &[Token], program: &ir::Program) -> Vec<Finding> {
+    let mut findings = BTreeMap::new();
+    for (name, function) in &program.functions {
+        let instructions = || function.blocks.iter().flat_map(|block| &block.instructions);
+        let reads: BTreeMap<_, _> = instructions()
+            .filter_map(|instruction| {
+                let ir::Op::Read {
+                    root,
+                    path,
+                    projections,
+                    pass: Pass::Sink,
+                } = &instruction.op
+                else {
+                    return None;
+                };
+                (path.is_empty() && projections.is_empty() && function.locals.contains_key(root))
+                    .then_some((instruction.dest, &instruction.span))
+            })
+            .collect();
+        for instruction in instructions() {
+            let ir::Op::Data(_, fields) = &instruction.op else {
+                continue;
+            };
+            for (field, id) in fields {
+                let Some(value_span) = reads.get(id) else {
+                    continue;
+                };
+                let Some(span) = field_shorthand_span(source, tokens, field, value_span) else {
+                    continue;
+                };
+                findings
+                    .entry((span.start, span.end))
+                    .or_insert_with(|| Finding {
+                        code: "L0104".into(),
+                        function: name.clone(),
+                        span,
+                        message: format!("use field shorthand '{field}'"),
+                        detail: FindingKind::FieldShorthand {
+                            field: field.clone(),
+                        },
+                    });
+            }
+        }
+    }
+    findings.into_values().collect()
+}
+
+// Require the three source tokens with only whitespace between them. The
+// checked IR supplies the field initializer and rules out a global function
+// value with the same name.
+fn field_shorthand_span(
+    source: &str,
+    tokens: &[Token],
+    field: &str,
+    value: &ast::Span,
+) -> Option<ast::Span> {
+    let i = tokens.partition_point(|token| token.span.start < value.start);
+    let ident = tokens.get(i)?;
+    if ident.span != *value || source.get(ident.span.clone())? != field {
+        return None;
+    }
+    let mut before = tokens[..i].iter().rev().filter(|t| t.kind != K::Whitespace);
+    let colon = before.next()?;
+    let key = before.next()?;
+    (colon.kind == K::Colon && source.get(key.span.clone())? == field)
+        .then_some(key.span.start..value.end)
+}
+
 /// The facts lint reads from a checked module.
-fn program_facts(checked: &check::Checked) -> CheckedProgram {
-    let program = ir::lower(checked);
+fn program_facts(checked: &check::Checked, program: &ir::Program) -> CheckedProgram {
     let world = &checked.world;
     let mut facts = CheckedProgram {
         functions: BTreeMap::new(),
@@ -871,8 +951,23 @@ pub fn prepare_source_with_policy(
     policy: &Policy,
     provenance: ConfigProvenance,
 ) -> Result<PreparedLint, String> {
-    prepare(source, fix, semver_safe, policy, provenance, None)
+    prepare(source, fix, semver_safe, policy, provenance, FixTarget::All)
 }
+pub(crate) fn prepare_unused_effects_with_policy(
+    source: &str,
+    policy: &Policy,
+    provenance: ConfigProvenance,
+) -> Result<PreparedLint, String> {
+    prepare(
+        source,
+        true,
+        true,
+        policy,
+        provenance,
+        FixTarget::UnusedEffects,
+    )
+}
+
 /// Prepare a range-scoped quick fix from fresh compiler/lint evidence. Client
 /// diagnostics are never accepted. A caret selects a containing finding with an
 /// exclusive end; a nonempty range selects intersecting finding spans. Findings
@@ -899,7 +994,7 @@ pub fn prepare_source_selected_with_policy(
         semver_safe,
         policy,
         provenance,
-        Some(&selected),
+        FixTarget::Range(&selected),
     )
 }
 fn intersects(selected: &ast::Span, finding: &ast::Span) -> bool {
@@ -910,20 +1005,30 @@ fn intersects(selected: &ast::Span, finding: &ast::Span) -> bool {
         selected.start < finding.end && finding.start < selected.end
     }
 }
+enum FixTarget<'a> {
+    All,
+    UnusedEffects,
+    Range(&'a ast::Span),
+}
+
 fn prepare(
     source: &str,
     fix: bool,
     semver_safe: bool,
     policy: &Policy,
     provenance: ConfigProvenance,
-    selected: Option<&ast::Span>,
+    target: FixTarget<'_>,
 ) -> Result<PreparedLint, String> {
     if semver_safe && !fix {
         return Err("--semver-safe requires --fix".into());
     }
+    let selected = match target {
+        FixTarget::Range(span) => Some(span),
+        _ => None,
+    };
+    let include_shorthand = !matches!(target, FixTarget::UnusedEffects);
     let before = checked_source(source)?;
-    let mut analysis = vesper_lint::analyze(&before.facts, vesper_lint::Limits::default())
-        .map_err(|e| e.to_string())?;
+    let mut analysis = analyze_source(&before, include_shorthand)?;
     let suppressed = apply_policy(&mut analysis, policy);
     let mut groups: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for finding in &analysis.findings {
@@ -964,11 +1069,41 @@ fn prepare(
             }),
         }
     }
-    let diagnostics = analysis.findings.iter().cloned().map(|finding| {
-        let can_fix=matches!(&finding.detail,FindingKind::UnusedEffectCapability{effect_index,..} if fixable.contains(&(finding.function.clone(),*effect_index)));
-        let severity=policy.severity_for(&finding.detail);
-        ReportedFinding{finding,fixable:can_fix,severity}
-    }).collect();
+    let has_effect_edits = !edits.is_empty();
+    if fix {
+        for finding in &analysis.findings {
+            if let FindingKind::FieldShorthand { field } = &finding.detail
+                && selected.is_none_or(|range| intersects(range, &finding.span))
+            {
+                edits.push(SourceEdit {
+                    span: finding.span.clone(),
+                    expected: source[finding.span.clone()].into(),
+                    replacement: field.clone(),
+                });
+            }
+        }
+    }
+    let is_fixable = |finding: &Finding| match &finding.detail {
+        FindingKind::FieldShorthand { .. } => true,
+        FindingKind::UnusedEffectCapability { effect_index, .. } => {
+            fixable.contains(&(finding.function.clone(), *effect_index))
+        }
+        _ => false,
+    };
+    let diagnostics = analysis
+        .findings
+        .iter()
+        .cloned()
+        .map(|finding| {
+            let can_fix = is_fixable(&finding);
+            let severity = policy.severity_for(&finding.detail);
+            ReportedFinding {
+                finding,
+                fixable: can_fix,
+                severity,
+            }
+        })
+        .collect();
     let mut report = SourceReport {
         schema_version: 1,
         status: "checked",
@@ -994,7 +1129,7 @@ fn prepare(
             candidate: None,
         });
     }
-    if !edits.is_empty() && !analysis.skipped.is_empty() {
+    if has_effect_edits && !analysis.skipped.is_empty() {
         return Err(format!(
             "autofix refused: conservative unsupported evidence: {:?}",
             analysis.skipped
@@ -1003,27 +1138,16 @@ fn prepare(
     let candidate =
         vesper_lint::apply_edits(source, &edits, MAX_BYTES).map_err(|e| e.to_string())?;
     let after = checked_source(&candidate)?;
-    let mut after_report = vesper_lint::analyze(&after.facts, vesper_lint::Limits::default())
-        .map_err(|e| e.to_string())?;
+    let mut after_report = analyze_source(&after, include_shorthand)?;
     let after_suppressed = apply_policy(&mut after_report, policy);
-    if let Some(range) = selected {
-        validate_selected_delta(&analysis, &after_report, range)?;
-    } else {
-        validate_lint_delta(&analysis, &after_report)?;
-    }
+    validate_fix_delta(&analysis, &after_report, |finding| {
+        is_fixable(finding) && selected.is_none_or(|range| intersects(range, &finding.span))
+    })?;
     if semver_safe {
         let compatibility = compatible_interfaces(&before.checked.world, &after.checked.world)?;
         report.semver = Some(compatibility);
     }
     if !edits.is_empty() {
-        if selected.is_none()
-            && after_report
-                .findings
-                .iter()
-                .any(|f| matches!(f.detail, FindingKind::UnusedEffectCapability { .. }))
-        {
-            return Err("autofix did not remove all offered unused effects".into());
-        }
         report.changed = candidate != source;
         report.applied_edits = edits.len();
     }
@@ -1112,19 +1236,22 @@ fn same_finding(left: &Finding, right: &Finding) -> bool {
             (a, b) => a == b,
         }
 }
-fn validate_selected_delta(
+fn validate_fix_delta(
     before: &LintReport,
     after: &LintReport,
-    selected: &ast::Span,
+    removed: impl Fn(&Finding) -> bool,
 ) -> Result<(), String> {
     for finding in &before.findings {
-        if !matches!(finding.detail, FindingKind::UnusedEffectCapability { .. }) {
+        if !matches!(
+            finding.detail,
+            FindingKind::UnusedEffectCapability { .. } | FindingKind::FieldShorthand { .. }
+        ) {
             continue;
         }
         let expected = before
             .findings
             .iter()
-            .filter(|old| same_finding(old, finding) && !intersects(selected, &old.span))
+            .filter(|old| same_finding(old, finding) && !removed(old))
             .count();
         let actual = after
             .findings
@@ -1132,31 +1259,11 @@ fn validate_selected_delta(
             .filter(|new| same_finding(new, finding))
             .count();
         if expected != actual {
-            return Err(
-                "selected autofix did not remove exactly the selected unused effects".into(),
-            );
+            return Err("autofix did not remove exactly the planned source findings".into());
         }
     }
     for finding in &after.findings {
         if !before.findings.iter().any(|old| same_finding(old, finding)) {
-            return Err("selected autofix introduced a new lint diagnostic".into());
-        }
-    }
-    for skipped in &after.skipped {
-        if !before.skipped.iter().any(|old| old == skipped) {
-            return Err("selected autofix introduced unsupported evidence".into());
-        }
-    }
-    Ok(())
-}
-
-fn validate_lint_delta(before: &LintReport, after: &LintReport) -> Result<(), String> {
-    for finding in &after.findings {
-        if !before
-            .findings
-            .iter()
-            .any(|old| old.function == finding.function && old.detail == finding.detail)
-        {
             return Err("autofix introduced a new lint diagnostic".into());
         }
     }

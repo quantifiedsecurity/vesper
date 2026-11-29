@@ -118,7 +118,7 @@ const POLICY_ERRORS: [(ErrorKind, &str); 38] = [
 /// table whose first key is serde's private datetime marker).
 const POLICY_UNSUPPORTED: u64 = 38;
 
-const LINTS: [LintName; 7] = [
+const LINTS: [LintName; 8] = [
     LintName::OverbroadInoutProjection,
     LintName::UnusedEffectCapability,
     LintName::DemoteAllocToRegion,
@@ -126,6 +126,7 @@ const LINTS: [LintName; 7] = [
     LintName::MissedFipOpportunity,
     LintName::EarlyCancelCheckpoint,
     LintName::UnredactedPiiBoundary,
+    LintName::FieldShorthand,
 ];
 
 fn lint_error(e: LintFail) -> LintError {
@@ -556,16 +557,17 @@ pub(crate) fn policy_parse(
             _ => continue,
         };
         levels.push((lint, severity));
-        if words[7] & (1 << i) != 0 {
+        if words[LINTS.len()] & (1 << i) != 0 {
             configured.push(lint);
         }
     }
+    let usage_row = LINTS.len() + 1;
     let usage = PolicyUsage {
         input_bytes: Some(source.len()),
-        decoded_bytes: words[8] as usize,
-        tokens: words[9] as usize,
-        nodes: words[10] as usize,
-        work: words[11] as usize,
+        decoded_bytes: words[usage_row] as usize,
+        tokens: words[usage_row + 1] as usize,
+        nodes: words[usage_row + 2] as usize,
+        work: words[usage_row + 3] as usize,
     };
     Some(Ok(Policy::from_parts(levels, configured, usage)))
 }

@@ -317,7 +317,7 @@ pub fn code_actions(
                 crate::tooling::frontend::AnalysisLimits::default(),
             )
             .map_err(|error| ActionError::LintUnavailable(error.to_string()))?;
-            lint::prepare_source_with_policy(document.source, true, true, policy, provenance)
+            lint::prepare_unused_effects_with_policy(document.source, policy, provenance)
         }
     }
     .map_err(|reason| ActionError::LintUnavailable(bounded_reason(reason)))?;
@@ -354,7 +354,7 @@ pub fn code_actions(
         serde_json::to_vec(&rules).map_err(|_| ActionError::Invariant("policy serialization"))?;
     let (title, kind) = match request {
         ActionRequest::QuickFix => (
-            "Remove selected unused effect capabilities (checked, SemVer compatible)",
+            "Apply selected lint fixes (checked, SemVer compatible)",
             "quickfix",
         ),
         ActionRequest::FixAllUnusedEffects => (
