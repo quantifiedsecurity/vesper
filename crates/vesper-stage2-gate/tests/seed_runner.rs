@@ -163,6 +163,32 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_wasm_resolves_scoped_models_and_derives() {
+    with_large_stack(|| {
+        let dir = fresh("wasm-trait-evidence");
+        let compiler = stage_a(&dir);
+        let source = r#"
+@derive(Eq)
+copy struct Point { n: u64 }
+trait Score { fn score(in self) -> u64; }
+impl Score for Point { fn score(in self) -> u64 { self.n } }
+model Twice: Score for Point { fn score(in self) -> u64 { self.n *% 2u64 } }
+fn invoke[T: Score](in point: T) -> u64 { point.score() }
+fn main() -> u64 {
+    let point = Point { n: 21 };
+    let other = Point { n: 20 };
+    let selected = with model Twice { invoke(point) };
+    if invoke(point) == 21 && point.eq(point) && !point.eq(other) { selected } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "scoped-model-and-derive", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
