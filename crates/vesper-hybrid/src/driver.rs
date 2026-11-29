@@ -627,10 +627,11 @@ pub mod host {
         crate::commands::ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The CLI's help (`--help` among a compile command's options).
+    /// The CLI's help (`--help` among a compile command's options), as
+    /// src/main.rs prints it: `HELP`, then `SCRIPT_HELP` (#3073).
     #[unsafe(no_mangle)]
     pub extern "C" fn hd_help() {
-        print!("{}", crate::HELP);
+        print!("{}{}", crate::HELP, crate::SCRIPT_HELP);
     }
 
     /// Open the session over `@vesper/driver`'s record: 1, or 0 when the
