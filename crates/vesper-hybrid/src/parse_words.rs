@@ -10,7 +10,7 @@
 //! A malformed stream is a bug in the Vesper module, so it panics.
 use rowan::{GreenNodeBuilder, SyntaxKind};
 use vesper_syntax::ast::*;
-use vesper_syntax::parser::Parse;
+use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, Parse};
 
 /// The layout version this reader understands (`format()` in lib.ves).
 pub const FORMAT: u64 = 1;
@@ -18,6 +18,9 @@ pub const FORMAT: u64 = 1;
 const NONE: u32 = u32::MAX;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 const TYPE_ALIAS_WORDS: usize = 5;
+const TYPE_KIND: usize = 0;
+const TYPE_NAME: usize = 1;
+const NAMED_TYPE: u64 = 1;
 const ALIAS_NAME: usize = 0;
 const ALIAS_PARAMS: usize = 1;
 const ALIAS_TARGET: usize = 2;
@@ -790,9 +793,18 @@ impl<'a> Ast<'a> {
     }
 
     fn module(&self) -> Module {
+        let symbolic_array_lengths = self.types.rows.chunks_exact(self.types.width).any(|r| {
+            if r[TYPE_KIND] != NAMED_TYPE {
+                return false;
+            }
+            let symbol = r[TYPE_NAME] as usize;
+            &self.text[self.starts[symbol] as usize..self.starts[symbol + 1] as usize]
+                == ARRAY_LENGTH_MARKER
+        });
         Module {
             sugar_origins: Vec::new(),
             items: self.m_items.iter().map(|&i| self.item(i)).collect(),
+            symbolic_array_lengths,
             type_aliases: self
                 .type_aliases
                 .rows

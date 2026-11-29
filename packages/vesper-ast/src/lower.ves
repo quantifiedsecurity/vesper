@@ -20,13 +20,17 @@
 // paths are transliterated.
 
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
+use @vesper/check-data::names::{
+    ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST
+};
 use self::{
     Ast, ast_clone_in_heap, ast_new, none, ListRef, Lit, ExprNode, PatNode, TypeNode, StmtNode,
     ArgNode, ClauseNode, ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode,
     TypeAliasNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode,
     TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode,
-    UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING
+    UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING,
+    LIT_INT, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL,
+    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
@@ -2258,17 +2262,7 @@ fn ty(inout l: L) -> u32 {
         bump(inout l);
         let element = ty(inout l);
         expect(inout l, k_semi());
-        let mut n = array_length(inout l);
-        expect(inout l, k_r_bracket());
-        if saturating_mul_u64(type_leaves(in l.ast, element), n) > max_array_length() {
-            n = 0;
-        }
-        let m = mark(in l);
-        for i in 0..n {
-            push(inout l, element);
-        }
-        let args = list_from(inout l, m);
-        mkt(inout l, 2, args, 0, 0, 0)
+        lower_array_type(inout l, element)
     } else if at(in l, k_lt()) || brackets == BracketType::ProjectionBracket {
         let end = if at(in l, k_lt()) {
             k_gt()
@@ -2394,10 +2388,105 @@ fn array_length(inout l: L) -> u64 {
     if ok && v <= max_array_length() { v } else { 0 }
 }
 
+fn unexpanded_array(inout l: L, element: u32, length: u32) -> u32 {
+    let m = mark(in l);
+    push(inout l, element);
+    push(inout l, length);
+    let args = list_from(inout l, m);
+    let marker = l.ast.names.intern(in ARRAY_LENGTH_MARKER).id();
+    mkt(inout l, TYPE_NAMED, marker, args, 0, 0)
+}
+
+fn lower_array_type(inout l: L, element: u32) -> u32 {
+    if at_path_root(in l) || at(in l, k_lower()) || at(in l, k_upper()) {
+        let (name, _) = qualified_path(inout l);
+        expect(inout l, k_r_bracket());
+        let length = mkt(inout l, TYPE_NAMED, name, 0, 0, 0);
+        return unexpanded_array(inout l, element, length);
+    }
+    let mut n = array_length(inout l);
+    expect(inout l, k_r_bracket());
+    if n != 0 {
+        match l.ast.names.lookup(in ARRAY_LENGTH_MARKER) {
+            Option::Some(marker) => {
+                if has_symbolic_array(in l.ast, element, marker.id()) {
+                    let literal = lit(inout l, LIT_INT, false, n);
+                    let length = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
+                    return unexpanded_array(inout l, element, length);
+                }
+            },
+            Option::None => {},
+        }
+        if saturating_mul_u64(type_leaves(in l.ast, element), n) > max_array_length() {
+            n = 0;
+        }
+    }
+    let m = mark(in l);
+    for i in 0..n {
+        push(inout l, element);
+    }
+    let args = list_from(inout l, m);
+    mkt(inout l, TYPE_TUPLE, args, 0, 0, 0)
+}
+
+fn has_symbolic_array(in a: Ast, t: u32, marker: u32) -> bool {
+    let node = type_at(in a, t);
+    if node.kind == TYPE_NAMED {
+        return node.a == marker || types_have_symbolic_array(in a, node.b, marker);
+    }
+    if node.kind == TYPE_TUPLE {
+        return types_have_symbolic_array(in a, node.a, marker);
+    }
+    if node.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, node.a) / FUNCTION_PARAM_WORDS) {
+            let child = list_at(
+                in a,
+                node.a,
+                wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE)
+            );
+            if has_symbolic_array(in a, child, marker) {
+                return true;
+            }
+        }
+        return has_symbolic_array(in a, node.b, marker)
+            || effects_have_symbolic_array(in a, node.c, marker);
+    }
+    node.kind == TYPE_ROW && effects_have_symbolic_array(in a, node.a, marker)
+}
+
+fn types_have_symbolic_array(in a: Ast, list: u32, marker: u32) -> bool {
+    for i in 0..list_len(in a, list) {
+        if has_symbolic_array(in a, list_at(in a, list, i), marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn effects_have_symbolic_array(in a: Ast, id: u32, marker: u32) -> bool {
+    match a.effects.get(idx_from_raw[EffectsNode](id)) {
+        Option::Some(row) => {
+            for i in 0..list_len(in a, row.instances) {
+                let effect = list_at(in a, row.instances, i);
+                match a.effect_nodes.get(idx_from_raw[EffectNode](effect)) {
+                    Option::Some(effect) => {
+                        if types_have_symbolic_array(in a, effect.args, marker) {
+                            return true;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+        },
+        Option::None => {},
+    }
+    false
+}
+
 // The scalar elements of a value of type `t`, through nested tuples.
-fn type_leaves(in a: Ast, t: u32) -> u64 {
+pub fn type_leaves(in a: Ast, t: u32) -> u64 {
     let n = type_at(in a, t);
-    if n.kind != 2 {
+    if n.kind != TYPE_TUPLE {
         return 1;
     }
     let mut sum: u64 = 0;

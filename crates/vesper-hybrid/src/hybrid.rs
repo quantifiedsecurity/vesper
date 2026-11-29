@@ -35,6 +35,10 @@ use swaps::{Swap, on, open, pass};
 #[path = "../../../tests/common/check_words.rs"]
 mod check_words;
 
+// The module as the AST section of the parse_words stream.
+#[path = "../../../tests/common/ast_words.rs"]
+mod ast_words;
+
 // Place IR words both ways (#1240), shared with tests/self_host_place_ir*.rs.
 #[path = "../../../tests/common/ir_words.rs"]
 pub(crate) mod ir_words;

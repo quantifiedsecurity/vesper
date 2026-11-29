@@ -502,6 +502,7 @@ fn parse_module_profile(
         uses: vec![],
         public_items: vec![],
         type_aliases: vec![],
+        symbolic_array_lengths: false,
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
@@ -544,6 +545,7 @@ fn parse_module_profile(
     module.uses = std::mem::take(&mut p.uses);
     module.public_items = std::mem::take(&mut p.public_items);
     module.type_aliases = std::mem::take(&mut p.type_aliases);
+    module.symbolic_array_lengths = p.symbolic_array_lengths;
     if p.halted {
         module = Module::default();
     }
@@ -654,6 +656,7 @@ struct Parser<'a> {
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
     type_aliases: Vec<TypeAlias>,
+    symbolic_array_lengths: bool,
     effect_aliases: Vec<effect_aliases::Alias>,
     conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
@@ -2266,8 +2269,25 @@ impl<'a> Parser<'a> {
             self.bump_token();
             let element = self.ty();
             self.expect(K::Semi);
+            if self.at_path_root() || matches!(self.kind(), K::Lower | K::Upper) {
+                let length = self.qualified_path();
+                self.expect(K::RBracket);
+                self.symbolic_array_lengths = true;
+                self.builder.finish_node();
+                return Type::Named(
+                    ARRAY_LENGTH_MARKER.into(),
+                    vec![element, Type::named(&length)],
+                );
+            }
             let mut n = self.array_length();
             self.expect(K::RBracket);
+            if has_symbolic_array(&element) && n != 0 {
+                self.builder.finish_node();
+                return Type::Named(
+                    ARRAY_LENGTH_MARKER.into(),
+                    vec![element, Type::IntLiteral(n as i128)],
+                );
+            }
             if type_leaves(&element).saturating_mul(n) > MAX_ARRAY_LENGTH {
                 self.error(format!(
                     "a nested array type holds more than {MAX_ARRAY_LENGTH} elements in all"
@@ -5020,13 +5040,70 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 
 /// The function name prefix of a module constant `const NAME: T = e;`.
 pub const CONST_PREFIX: &str = "const$";
+/// A symbolic array length, resolved before a type reaches the checker.
+pub const ARRAY_LENGTH_MARKER: &str = "$array_length";
 /// The largest `N` of an array type `[T; N]` or literal `[x; N]`.
 pub const MAX_ARRAY_LENGTH: usize = 1 << 16;
+/// Maximum number of type nodes materialized by symbolic arrays in a module.
+pub const ARRAY_EXPANSION_LIMIT: usize = 1 << 20;
 /// The binding a repeated array operand `[f(); N]` is evaluated into.
 pub const ARRAY_SPLAT_BINDING: &str = "$splat";
 
 /// The scalar elements of a value of type `t`, through nested tuples.
-fn type_leaves(t: &Type) -> usize {
+fn has_symbolic_array(ty: &Type) -> bool {
+    match ty {
+        Type::Named(name, args) => {
+            name == ARRAY_LENGTH_MARKER || args.iter().any(has_symbolic_array)
+        }
+        Type::Tuple(items) => items.iter().any(has_symbolic_array),
+        Type::Function {
+            params,
+            result,
+            effects,
+            ..
+        } => {
+            params.iter().any(|(_, ty)| has_symbolic_array(ty))
+                || has_symbolic_array(result)
+                || effects
+                    .instances
+                    .iter()
+                    .flat_map(|e| &e.args)
+                    .any(has_symbolic_array)
+        }
+        Type::Row(effects) => effects
+            .instances
+            .iter()
+            .flat_map(|e| &e.args)
+            .any(has_symbolic_array),
+        Type::Infer | Type::IntLiteral(_) => false,
+    }
+}
+
+pub fn type_expansion_nodes(t: &Type) -> usize {
+    fn count<'a>(types: impl IntoIterator<Item = &'a Type>) -> usize {
+        types.into_iter().fold(0, |total, ty| {
+            total.saturating_add(type_expansion_nodes(ty))
+        })
+    }
+    let children = match t {
+        Type::Named(_, args) | Type::Tuple(args) => count(args),
+        Type::Function {
+            params,
+            result,
+            effects,
+            ..
+        } => count(params.iter().map(|(_, ty)| ty))
+            .saturating_add(type_expansion_nodes(result))
+            .saturating_add(count(
+                effects.instances.iter().flat_map(|effect| &effect.args),
+            )),
+        Type::Row(effects) => count(effects.instances.iter().flat_map(|effect| &effect.args)),
+        Type::IntLiteral(_) | Type::Infer => 0,
+    };
+    1usize.saturating_add(children)
+}
+
+pub fn type_leaves(t: &Type) -> usize {
     match t {
         Type::Tuple(ts) => ts
             .iter()

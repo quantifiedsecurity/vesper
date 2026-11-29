@@ -39,6 +39,7 @@ fn parser<'a>(
         uses: vec![],
         public_items: vec![],
         type_aliases: vec![],
+        symbolic_array_lengths: false,
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
@@ -110,6 +111,7 @@ pub(crate) fn parse_source_item(
     Ok(Module {
         items,
         type_aliases: p.type_aliases,
+        symbolic_array_lengths: p.symbolic_array_lengths,
         model_uses: p.model_uses,
         trait_bounds: p.trait_bounds,
         public_items: p.public_items,

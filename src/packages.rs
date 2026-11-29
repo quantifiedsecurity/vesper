@@ -1865,6 +1865,7 @@ impl Loader<'_> {
                     shift: base,
                     values: vec![],
                     types: vec![],
+                    array_nodes_remaining: crate::parser::ARRAY_EXPANSION_LIMIT,
                     diagnostics: vec![],
                 };
                 for (region, (definition, rule)) in
@@ -2696,6 +2697,7 @@ struct Renamer<'a> {
     values: Vec<String>,
     /// Type and row parameters in scope.
     types: Vec<String>,
+    array_nodes_remaining: usize,
     diagnostics: Vec<Diagnostic>,
 }
 impl Renamer<'_> {
@@ -2857,6 +2859,69 @@ impl Renamer<'_> {
     }
     fn ty(&mut self, t: &mut Type, span: &Span) {
         match t {
+            Type::Named(name, args)
+                if name == crate::parser::ARRAY_LENGTH_MARKER && args.len() == 2 =>
+            {
+                let [element, length] = args.as_mut_slice() else {
+                    unreachable!()
+                };
+                self.ty(element, span);
+                let source = length.to_string();
+                let length = match length {
+                    Type::Named(source, args) if args.is_empty() => {
+                        let mut resolved = source.clone();
+                        if source.contains("::") {
+                            let local = format!("{CONST_PREFIX}{source}");
+                            if self.own.contains_key(&local)
+                                && let Some(target) = self.resolve(&local, span, Kind::Value)
+                            {
+                                resolved = target;
+                            } else {
+                                self.type_name(&mut resolved, span);
+                            }
+                        } else if let Some(target) =
+                            self.resolve(source, span, Kind::Value).or_else(|| {
+                                self.resolve(&format!("{CONST_PREFIX}{source}"), span, Kind::Value)
+                            })
+                        {
+                            resolved = target;
+                        }
+                        self.literals
+                            .get(&resolved)
+                            .and_then(|literal| match literal {
+                                Literal::Int(n) => usize::try_from(*n).ok(),
+                                _ => None,
+                            })
+                    }
+                    Type::IntLiteral(n) => usize::try_from(*n).ok(),
+                    _ => None,
+                };
+                let max = crate::parser::MAX_ARRAY_LENGTH;
+                if let Some(length) = length.filter(|n| {
+                    *n <= max && crate::parser::type_leaves(element).saturating_mul(*n) <= max
+                }) {
+                    let copies =
+                        crate::parser::type_expansion_nodes(element).saturating_mul(length);
+                    if copies <= self.array_nodes_remaining {
+                        self.array_nodes_remaining -= copies;
+                        *t = Type::Tuple(vec![element.clone(); length]);
+                    } else {
+                        self.diagnostics.push(Diagnostic::new(
+                            "E0221",
+                            "symbolic arrays exceed the per-module expansion limit",
+                            span.clone(),
+                        ));
+                        *t = Type::Infer;
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::new(
+                        "E0221",
+                        format!("array length '{source}' must be a compile-time integer within the {max}-element limit"),
+                        span.clone(),
+                    ));
+                    *t = Type::Infer;
+                }
+            }
             Type::Named(n, args) => {
                 if self.definition(span).is_none() && args.is_empty() && self.types.contains(n) {
                     return;

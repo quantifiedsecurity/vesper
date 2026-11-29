@@ -82,6 +82,7 @@ pub fn elaborate(module: &Module, cx: &Context) -> Elaborated {
         module: Module {
             items,
             type_aliases: module.type_aliases.clone(),
+            symbolic_array_lengths: module.symbolic_array_lengths,
             model_uses: module.model_uses.clone(),
             trait_bounds: module.trait_bounds.clone(),
             uses: module.uses.clone(),
