@@ -20,11 +20,18 @@
 //! The streams are not compared byte for byte: the Vesper context writes
 //! names and types in symbol and type-id order, the Rust encoder in order
 //! of first use, so the same input has other indices.
+//!
+//! The expressions of `Op::Closure` and `Op::Handle` are payload pool
+//! entries (Rust values): the program decodes against the pool of the
+//! Rust input (`rust_pool`), which the Vesper section names in the same
+//! order, so a payload named out of order differs.
 
 #[path = "common/check_harness.rs"]
 mod check_harness;
 #[path = "common/check_words.rs"]
 mod check_words;
+#[path = "common/ir_lower_words.rs"]
+mod ir_lower_words;
 #[path = "common/ir_words.rs"]
 mod ir_words;
 
@@ -145,6 +152,17 @@ fn checked_file(path: &std::path::Path) -> Option<(String, String, vesper::check
 /// harness's corpus workers' size: deep programs recurse far).
 const CORPUS_STACK_BYTES: usize = 256 << 20;
 
+/// The closure and handler expressions of `world`'s function bodies, in
+/// the order the Rust lowering input names them (`Lw::payload`): the
+/// Vesper input names its payloads by the same indices, and its program's
+/// `Op::Closure` and `Op::Handle` decode to these expressions.
+fn rust_pool(world: &vesper::check::World) -> ir_words::Pool {
+    let mut enc = check_words::Enc::default();
+    let mut lw = ir_lower_words::Lw::new(&mut enc, world);
+    lw.section(world);
+    std::mem::take(&mut lw.pool)
+}
+
 fn reason(code: u64) -> &'static str {
     REASONS
         .get(code as usize)
@@ -189,7 +207,7 @@ fn lowering_differential() {
         let lowered = &words[2..2 + n];
         let answer = &words[2 + n..];
         let skipped = lowered[n - 1];
-        let program = ir_words::decode_program(lowered, &ir_words::Pool::default());
+        let program = ir_words::decode_program(lowered, &rust_pool(&world));
         let difference = if skipped != 0 {
             Some(format!("{skipped} functions skipped"))
         } else if let Some(name) = rust
@@ -249,8 +267,23 @@ fn lowering_differential() {
             checked > check_total,
             "{checked} checked, {check_total} declined"
         );
+        // Closures and handlers lower with core typing's moves and
+        // handler effects: only a handler whose body may move an outer
+        // binding is still declined.
+        let foreign = declined.get(&DECLINED_FOREIGN).copied().unwrap_or(0);
+        assert!(
+            foreign <= MAX_FOREIGN_DECLINES,
+            "{foreign} closure or handler declines"
+        );
     }
 }
+
+/// The decline code of a closure or handler whose moves or outgoing
+/// effects are unknown (lib.ves `DECLINED_FOREIGN`).
+const DECLINED_FOREIGN: u64 = 5;
+/// The corpus's closure or handler declines: one handler moves an outer
+/// binding in its body (tests/fixtures/runtime_resource_trace/handlers.ves).
+const MAX_FOREIGN_DECLINES: usize = 1;
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
 /// counts the whole corpus.

@@ -1,4 +1,4 @@
-use vesper_fmt::{Error, Limits, format_source};
+use vesper_fmt::{Limits, format_source};
 use vesper_syntax::{
     lexer::{TokenKind, lex},
     macro_source,
@@ -32,6 +32,12 @@ fn formats_actual_fixed_expr_source_and_preserves_invocation_slot_spelling() {
     assert!(output.contains("macro keep($value: expr) -> expr {"));
     assert!(output.contains("keep!(n)"));
     assert!(output.contains("quote {\n        $value\n    }"));
+}
+
+#[test]
+fn singleton_tuple_stays_compact_inside_a_macro_invocation() {
+    let output = verify("macro keep($value:expr)->expr{quote{($value)}}fn main(){keep!((42,))}");
+    assert!(output.contains("keep!((42,))"), "{output}");
 }
 
 #[test]
@@ -84,13 +90,11 @@ fn bare_quote_names_do_not_opt_ordinary_source_into_macro_profile() {
         "fn quote()->i64{42}",
         "fn main()->i64{let quote=42;quote}",
         "fn main()->i64{let quasiquote=42;quasiquote}",
+        "fn main()->i64{let syntax_quote=42;syntax_quote}",
+        "fn main()->i64{let quote=true;if quote {42}else{0}}",
     ] {
-        assert_eq!(
-            format_source(source, Limits::default()).unwrap_err(),
-            Error::OpaqueMacro
-        );
+        verify(source);
     }
-    assert!(format_source("fn main()->i64{42}", Limits::default()).is_ok());
 }
 
 #[test]

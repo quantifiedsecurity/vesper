@@ -297,7 +297,8 @@ pub fn foreign_package_for(
     dir: &str,
     triple: Option<&str>,
 ) -> vesper::ffi_lowering::ForeignChecked {
-    let p = vesper::packages::load(&repo.join(dir)).unwrap_or_else(|e| panic!("{dir}: {e:?}"));
+    let p = vesper::packages::load_for_target(&repo.join(dir), triple, false)
+        .unwrap_or_else(|e| panic!("{dir}: {e:?}"));
     assert!(p.ok(), "{dir}: {:?} {:?}", p.diagnostics, p.manifest_errors);
     let imports = p.imports(triple).unwrap_or_else(|e| panic!("{dir}: {e:?}"));
     vesper::ffi_lowering::check_module(&p.module, &imports).unwrap_or_else(|e| panic!("{dir}: {e}"))
