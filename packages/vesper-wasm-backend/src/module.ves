@@ -3,7 +3,7 @@
 // sections in the order the binary format requires, written byte for
 // byte as wasm-encoder writes them.
 
-use self::enc::{Code, ValTy, append, put_bytes, put_valtype, sleb, uleb, uleb_size, vt};
+use self::enc::{ABI_MEMORY, Code, ValTy, append, put_bytes, put_valtype, sleb, uleb, uleb_size, vt};
 use self::err::{WErr, werr};
 
 // `err::K_INVALID` (constants cannot be imported yet).
@@ -12,7 +12,7 @@ const NONE32: u32 = 4294967295;
 // First byte of static data (string literals); the heap follows it
 // (`module::DATA_START`).
 pub const DATA_START: u64 = 16;
-const PAGE_BYTES: u64 = 65536;
+pub const PAGE_BYTES: u64 = 65536;
 
 // Shared with enc.ves's instruction and value type encodings.
 const VT_I64: u8 = 126;
@@ -31,6 +31,18 @@ const ELEM_ACTIVE_EXPLICIT_TABLE: u8 = 2;
 const ELEM_DECLARATIVE: u8 = 3;
 const ELEM_KIND_FUNCREF: u8 = 0;
 const DATA_ACTIVE_DEFAULT_MEMORY: u8 = 0;
+// Memory limits flag: the memory takes i64 addresses (memory64).
+const LIMITS_MEMORY64: u8 = 4;
+// A 32-bit memory's most pages (4 GiB). A larger `max_pages` asks for a
+// wide heap: memory 0 becomes a 64-bit memory and memory 1, a 32-bit
+// memory exported as "memory", carries the canonical ABI's bytes.
+pub const WASM32_MAX_PAGES: u64 = 65536;
+const WIDE_MEMORIES: u64 = 2;
+const DATA_SEGMENTS_WITH_GAP: u64 = 2;
+
+pub fn wide_heap(max_pages: u64) -> bool {
+    max_pages > WASM32_MAX_PAGES
+}
 
 const TD_FUNC: u8 = 0;
 const TD_CONT: u8 = 1;
@@ -90,6 +102,10 @@ pub copy struct ExportRow {
 pub struct Builder {
     imports: ChunkSeq[ImportRow],
     data: ChunkSeq[u8],
+    // `gap` bytes of zeros after the first `gap_at` data bytes that no data
+    // segment writes (`reserve_gap`; 0 for none).
+    gap_at: u64,
+    gap: u64,
     heap_global: u32,
     types: ChunkSeq[TypeDef],
     vals: ChunkSeq[ValTy],
@@ -107,6 +123,8 @@ pub fn builder_new() -> Builder {
     Builder {
         imports: ChunkSeq::new[ImportRow](),
         data: ChunkSeq::new[u8](),
+        gap_at: 0,
+        gap: 0,
         heap_global: NONE32,
         types: ChunkSeq::new[TypeDef](),
         vals: ChunkSeq::new[ValTy](),
@@ -143,6 +161,23 @@ fn copy_range(inout out: ChunkSeq[u8], in src: ChunkSeq[u8], start: u64, n: u64)
     for i in 0..n {
         out.push(byte_at(in src, wrapping_add(start, i)));
     }
+}
+
+// An active data segment of memory 0 at `addr`: `src[start..start+n]`.
+fn data_segment(
+    inout body: ChunkSeq[u8],
+    wide: bool,
+    addr: u64,
+    in src: ChunkSeq[u8],
+    start: u64,
+    n: u64
+) {
+    body.push(DATA_ACTIVE_DEFAULT_MEMORY);
+    body.push(if wide { OP_I64_CONST } else { OP_I32_CONST });
+    sleb(inout body, wrapping_i64(addr));
+    body.push(OP_END);
+    uleb(inout body, n);
+    copy_range(inout body, in src, start, n);
 }
 
 // A section: its id, its size and its bytes.
@@ -319,7 +354,7 @@ impl Builder {
 
     // Append 8-byte-aligned static bytes; returns their address.
     pub fn data(inout self, in bytes: ChunkSeq[u8]) -> u64 {
-        let addr = wrapping_add(DATA_START, self.data.len());
+        let addr = self.heap_start();
         append(inout self.data, in bytes);
         loop {
             if (self.data.len() & 7) == 0 {
@@ -335,7 +370,17 @@ impl Builder {
     }
 
     pub fn heap_start(in self) -> u64 {
-        wrapping_add(DATA_START, self.data.len())
+        wrapping_add(wrapping_add(DATA_START, self.data.len()), self.gap)
+    }
+
+    // Reserve `bytes` (a multiple of 8) of zeroed static memory after the
+    // data so far, without writing them into a data segment; returns their
+    // address. Once only.
+    pub fn reserve_gap(inout self, bytes: u64) -> u64 {
+        let addr = self.heap_start();
+        self.gap_at = self.data.len();
+        self.gap = bytes;
+        addr
     }
 
     // A mutable `i64` global with the given initial value.
@@ -381,7 +426,8 @@ impl Builder {
     }
 
     // The module's bytes (`Builder::finish`).
-    pub fn finish(in self, max_pages: u32) -> ChunkSeq[u8] eff [Fail[WErr]] {
+    pub fn finish(in self, max_pages: u64) -> ChunkSeq[u8] eff [Fail[WErr]] {
+        let wide = wide_heap(max_pages);
         let mut out = ChunkSeq::new[u8]();
         // "\0asm", version 1
         out.push(0);
@@ -463,14 +509,31 @@ impl Builder {
         if min_pages == 0 {
             min_pages = 1;
         }
-        if min_pages > widen_u64(max_pages) {
+        if min_pages > max_pages {
             Fail::raise(werr(K_INVALID, 0, 2));
         }
         body.clear();
-        uleb(inout body, 1);
-        body.push(LIMITS_WITH_MAX);
+        if wide {
+            uleb(inout body, WIDE_MEMORIES);
+            body.push(LIMITS_WITH_MAX | LIMITS_MEMORY64);
+        } else {
+            uleb(inout body, 1);
+            body.push(LIMITS_WITH_MAX);
+        }
         uleb(inout body, min_pages);
-        uleb(inout body, widen_u64(max_pages));
+        uleb(inout body, max_pages);
+        if wide {
+            // Memory 1 mirrors the static data up to the end of the gap,
+            // the window the host calls see (`host.ves`).
+            let window_end = wrapping_add(wrapping_add(DATA_START, self.gap_at), self.gap);
+            let mut abi_pages = wrapping_add(window_end, wrapping_sub(PAGE_BYTES, 1)) / PAGE_BYTES;
+            if abi_pages == 0 {
+                abi_pages = 1;
+            }
+            body.push(LIMITS_WITH_MAX);
+            uleb(inout body, abi_pages);
+            uleb(inout body, abi_pages);
+        }
         section(inout out, S_MEMORY, in body);
         if self.tags.len() != 0 {
             body.clear();
@@ -506,7 +569,7 @@ impl Builder {
         uleb(inout body, wrapping_add(self.exports.len(), 1));
         put_bytes(inout body, in "memory".as_bytes());
         body.push(EXPORT_MEMORY);
-        uleb(inout body, 0);
+        uleb(inout body, if wide { widen_u64(ABI_MEMORY) } else { 0 });
         for i in 0..self.exports.len() {
             match self.exports.try_get(i) {
                 Option::Some(export_row) => {
@@ -574,13 +637,16 @@ impl Builder {
         section(inout out, S_CODE, in body);
         if self.data.len() != 0 {
             body.clear();
-            uleb(inout body, 1);
-            body.push(DATA_ACTIVE_DEFAULT_MEMORY);
-            body.push(OP_I32_CONST);
-            sleb(inout body, wrapping_i64(DATA_START));
-            body.push(OP_END);
-            uleb(inout body, self.data.len());
-            append(inout body, in self.data);
+            if self.gap == 0 {
+                uleb(inout body, 1);
+                data_segment(inout body, wide, DATA_START, in self.data, 0, self.data.len());
+            } else {
+                uleb(inout body, DATA_SEGMENTS_WITH_GAP);
+                data_segment(inout body, wide, DATA_START, in self.data, 0, self.gap_at);
+                let after = wrapping_add(wrapping_add(DATA_START, self.gap_at), self.gap);
+                let rest = wrapping_sub(self.data.len(), self.gap_at);
+                data_segment(inout body, wide, after, in self.data, self.gap_at, rest);
+            }
             section(inout out, S_DATA, in body);
         }
         out
