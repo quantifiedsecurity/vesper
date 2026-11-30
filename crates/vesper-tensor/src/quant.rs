@@ -14,11 +14,7 @@
 //! These are the GGML `Q8_0`/`Q4_0` layouts. The quantizers follow GGML's
 //! reference (scalar) rounding rules. Blocks are parsed from bytes with no
 //! unsafe casts and no padding assumptions.
-// The port-backed build (src/port.rs) replaces some Rust bodies, leaving
-// their helpers unused there.
-#![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
 use crate::formats::{self, Fp8, MXFP4_BYTES, Q4_K_BYTES, QK_K};
-use crate::host::{decode_fp16, ieee};
 use crate::mmap::WeightBytes;
 use crate::simd::{self, DotAcc, Kernel};
 use crate::Error;
@@ -27,83 +23,13 @@ pub const BLOCK: usize = 32;
 pub const Q8_0_BYTES: usize = 34;
 pub const Q4_0_BYTES: usize = 18;
 
-/// IEEE binary32 → binary16 with round-to-nearest-even. Overflow becomes a
-/// signed infinity; NaNs stay NaNs (quiet, top payload bits kept).
-#[cfg(not(feature = "vesper-port"))]
-pub fn encode_fp16(value: f32) -> u16 {
-    use ieee::*;
-    let bits = value.to_bits();
-    let sign = ((bits >> BF16_SHIFT) & u32::from(F16_SIGN)) as u16;
-    let exponent = ((bits >> F32_MANT_BITS) & F32_EXP_FIELD) as i32;
-    let mantissa = bits & F32_MANT_MASK;
-    if exponent == F32_EXP_FIELD as i32 {
-        return if mantissa == 0 {
-            sign | F16_INFINITY
-        } else {
-            sign | F16_QUIET_NAN | (mantissa >> F32_TO_F16_SHIFT) as u16
-        };
-    }
-    let e = exponent - F32_TO_F16_REBIAS; // rebias 127 -> 15
-    if e >= i32::from(F16_EXP_FIELD) {
-        return sign | F16_INFINITY;
-    }
-    if e <= 0 {
-        if e < -(F16_MANT_BITS as i32) {
-            return sign; // below half the smallest subnormal: rounds to zero
-        }
-        let m = mantissa | F32_IMPLICIT_BIT;
-        let shift = (F32_TO_F16_SHIFT as i32 + 1 - e) as u32;
-        return sign | round_shift(m, shift) as u16;
-    }
-    // Carry out of the mantissa correctly increments the exponent (and can
-    // produce infinity).
-    sign | round_shift(((e as u32) << F32_MANT_BITS) | mantissa, F32_TO_F16_SHIFT) as u16
-}
-#[cfg(feature = "vesper-port")]
 pub fn encode_fp16(value: f32) -> u16 {
     crate::port::must(crate::port::binding::encode_fp16(value.to_bits()))
 }
 
-fn round_shift(value: u32, shift: u32) -> u32 {
-    let kept = value >> shift;
-    let rest = value & ((1 << shift) - 1);
-    let half = 1 << (shift - 1);
-    if rest > half || (rest == half && kept & 1 == 1) {
-        kept + 1
-    } else {
-        kept
-    }
-}
-
-/// IEEE binary32 → BF16 with round-to-nearest-even; NaNs stay quiet NaNs.
-#[cfg(not(feature = "vesper-port"))]
-pub fn encode_bf16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    if value.is_nan() {
-        return ((bits >> ieee::BF16_SHIFT) as u16) | ieee::BF16_QUIET_BIT;
-    }
-    round_shift_carry(bits)
-}
-#[cfg(feature = "vesper-port")]
 pub fn encode_bf16(value: f32) -> u16 {
     crate::port::must(crate::port::binding::encode_bf16(value.to_bits()))
 }
-fn round_shift_carry(bits: u32) -> u16 {
-    let kept = bits >> ieee::BF16_SHIFT;
-    let rest = bits & ((1 << ieee::BF16_SHIFT) - 1);
-    let half = 1 << (ieee::BF16_SHIFT - 1);
-    let rounded = if rest > half || (rest == half && kept & 1 == 1) {
-        kept + 1
-    } else {
-        kept
-    };
-    rounded as u16
-}
-#[cfg(not(feature = "vesper-port"))]
-pub fn decode_bf16(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
-#[cfg(feature = "vesper-port")]
 pub fn decode_bf16(bits: u16) -> f32 {
     f32::from_bits(crate::port::binding::decode_bf16(bits))
 }
@@ -171,7 +97,6 @@ impl WeightFormat {
 }
 
 /// The port's code for a format (`decode_piece` in `vesper/src/rows.ves`).
-#[cfg(feature = "vesper-port")]
 fn port_format(format: WeightFormat) -> u8 {
     match format {
         WeightFormat::F32 => 0,
@@ -280,46 +205,10 @@ impl Matrix {
             None if scale != 1.0 => return Err(Error::Shape("only FP8 matrices carry a scale")),
             _ => {}
         }
-        #[cfg(feature = "vesper-port")]
         let finite = crate::port::must(crate::port::binding::finite_payload(
             port_format(format),
             raw,
         ));
-        #[cfg(not(feature = "vesper-port"))]
-        let finite = match format {
-            WeightFormat::F32 => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|b| f32::from_le_bytes(*b).is_finite()),
-            WeightFormat::F16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|b| decode_fp16(u16::from_le_bytes(*b)).is_finite()),
-            WeightFormat::Bf16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|b| decode_bf16(u16::from_le_bytes(*b)).is_finite()),
-            WeightFormat::F8E4M3 | WeightFormat::F8E5M2 => {
-                let fp8 = format.fp8().expect("FP8 format");
-                raw.iter().all(|b| fp8.is_finite_code(*b))
-            }
-            WeightFormat::Q8_0 | WeightFormat::Q4_0 => raw
-                .chunks_exact(format.block_bytes())
-                .all(|b| decode_fp16(u16::from_le_bytes([b[0], b[1]])).is_finite()),
-            WeightFormat::Q4K => raw
-                .as_chunks::<Q4_K_BYTES>()
-                .0
-                .iter()
-                .all(|b| formats::check_q4_k_block(b).is_ok()),
-            WeightFormat::Mxfp4 => raw
-                .as_chunks::<MXFP4_BYTES>()
-                .0
-                .iter()
-                .all(|b| formats::check_mxfp4_block(b).is_ok()),
-        };
         if !finite {
             return Err(Error::NonFinite);
         }
@@ -440,78 +329,6 @@ impl Matrix {
         });
         Ok(())
     }
-    /// Calls `f(first_column, values)` for consecutive pieces of row `row`,
-    /// decoded to FP32. Every piece but the last has a length that is a
-    /// multiple of eight.
-    #[cfg(not(feature = "vesper-port"))]
-    fn row_chunks(&self, row: usize, mut f: impl FnMut(usize, &[f32])) {
-        let cols = self.cols;
-        let bytes = match &self.storage {
-            Storage::F32(data) => {
-                f(0, &data[row * cols..(row + 1) * cols]);
-                return;
-            }
-            Storage::Bytes(b) => b.as_slice(),
-        };
-        let row_bytes = (cols / self.format.block_elements()) * self.format.block_bytes();
-        let raw = &bytes[row * row_bytes..(row + 1) * row_bytes];
-        let mut buf = [0.0f32; ELEMENT_CHUNK];
-        match self.format {
-            WeightFormat::F32
-            | WeightFormat::F16
-            | WeightFormat::Bf16
-            | WeightFormat::F8E4M3
-            | WeightFormat::F8E5M2 => {
-                let width = self.format.block_bytes();
-                for (c, chunk) in raw.chunks(ELEMENT_CHUNK * width).enumerate() {
-                    let n = chunk.len() / width;
-                    let out = &mut buf[..n];
-                    match self.format {
-                        WeightFormat::F32 => {
-                            for (o, b) in out.iter_mut().zip(chunk.as_chunks::<4>().0) {
-                                *o = f32::from_le_bytes(*b);
-                            }
-                        }
-                        WeightFormat::F16 => {
-                            for (o, b) in out.iter_mut().zip(chunk.as_chunks::<2>().0) {
-                                *o = decode_fp16(u16::from_le_bytes(*b));
-                            }
-                        }
-                        WeightFormat::Bf16 => {
-                            for (o, b) in out.iter_mut().zip(chunk.as_chunks::<2>().0) {
-                                *o = decode_bf16(u16::from_le_bytes(*b));
-                            }
-                        }
-                        _ => {
-                            let fp8 = self.format.fp8().expect("FP8");
-                            for (o, b) in out.iter_mut().zip(chunk) {
-                                *o = fp8.decode(*b) * self.scale;
-                            }
-                        }
-                    }
-                    f(c * ELEMENT_CHUNK, out);
-                }
-            }
-            WeightFormat::Q8_0 | WeightFormat::Q4_0 | WeightFormat::Mxfp4 => {
-                let out = &mut buf[..BLOCK];
-                for (b, block) in raw.chunks_exact(self.format.block_bytes()).enumerate() {
-                    match self.format {
-                        WeightFormat::Q8_0 => dequantize_q8_0_block(block, out),
-                        WeightFormat::Q4_0 => dequantize_q4_0_block(block, out),
-                        _ => formats::dequantize_mxfp4_block(block, out),
-                    }
-                    f(b * BLOCK, out);
-                }
-            }
-            WeightFormat::Q4K => {
-                for (b, block) in raw.as_chunks::<Q4_K_BYTES>().0.iter().enumerate() {
-                    formats::dequantize_q4_k_block(block, &mut buf);
-                    f(b * QK_K, &buf);
-                }
-            }
-        }
-    }
-    #[cfg(feature = "vesper-port")]
     fn row_chunks(&self, row: usize, mut f: impl FnMut(usize, &[f32])) {
         let cols = self.cols;
         let bytes = match &self.storage {
@@ -601,14 +418,6 @@ impl Matrix {
     }
 }
 
-#[cfg(not(feature = "vesper-port"))]
-pub fn dequantize_q8_0_block(block: &[u8], out: &mut [f32]) {
-    let d = decode_fp16(u16::from_le_bytes([block[0], block[1]]));
-    for (q, out) in block[2..Q8_0_BYTES].iter().zip(out) {
-        *out = d * f32::from(*q as i8);
-    }
-}
-#[cfg(feature = "vesper-port")]
 pub fn dequantize_q8_0_block(block: &[u8], out: &mut [f32]) {
     // The Rust build writes the first `min(out.len(), 32)` values.
     let mut buf = [0u32; BLOCK];
@@ -618,16 +427,6 @@ pub fn dequantize_q8_0_block(block: &[u8], out: &mut [f32]) {
         *o = f32::from_bits(b);
     }
 }
-#[cfg(not(feature = "vesper-port"))]
-pub fn dequantize_q4_0_block(block: &[u8], out: &mut [f32]) {
-    let d = decode_fp16(u16::from_le_bytes([block[0], block[1]]));
-    for (i, out) in out.iter_mut().enumerate().take(BLOCK) {
-        let packed = block[2 + i % 16];
-        let nibble = if i < 16 { packed & 15 } else { packed >> 4 };
-        *out = d * f32::from(i16::from(nibble) - 8);
-    }
-}
-#[cfg(feature = "vesper-port")]
 pub fn dequantize_q4_0_block(block: &[u8], out: &mut [f32]) {
     // The Rust build writes the first `min(out.len(), 32)` values.
     let mut buf = [0u32; BLOCK];
@@ -638,32 +437,6 @@ pub fn dequantize_q4_0_block(block: &[u8], out: &mut [f32]) {
     }
 }
 
-fn check_rows(data: &[f32], cols: usize) -> Result<(), Error> {
-    if cols == 0 || !cols.is_multiple_of(BLOCK) || !data.len().is_multiple_of(cols) {
-        return Err(Error::Shape("quantized rows need whole 32-element blocks"));
-    }
-    if data.iter().any(|v| !v.is_finite()) {
-        return Err(Error::NonFinite);
-    }
-    Ok(())
-}
-
-/// GGML reference Q8_0: `d = amax / 127`, `q = round(x / d)` (half away from
-/// zero), scale stored as binary16.
-#[cfg(not(feature = "vesper-port"))]
-pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
-    check_rows(data, cols)?;
-    let mut out = Vec::with_capacity(data.len() / BLOCK * Q8_0_BYTES);
-    for block in data.as_chunks::<BLOCK>().0.iter() {
-        let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        out.extend_from_slice(&encode_fp16(d).to_le_bytes());
-        out.extend(block.iter().map(|v| ((v * id).round() as i8) as u8));
-    }
-    Ok(out)
-}
-#[cfg(feature = "vesper-port")]
 pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     crate::port::check(
         crate::port::binding::quantize_q8_0(crate::port::bits(data), cols as u64),
@@ -676,32 +449,6 @@ pub fn quantize_q8_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     )
 }
 
-/// GGML reference Q4_0: the signed value with the largest magnitude `m` gives
-/// `d = m / -8`; `q = min(15, trunc(x / d + 8.5))`.
-#[cfg(not(feature = "vesper-port"))]
-pub fn quantize_q4_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
-    check_rows(data, cols)?;
-    let mut out = Vec::with_capacity(data.len() / BLOCK * Q4_0_BYTES);
-    for block in data.as_chunks::<BLOCK>().0.iter() {
-        let mut amax = 0.0f32;
-        let mut max = 0.0f32;
-        for &v in block {
-            if amax < v.abs() {
-                amax = v.abs();
-                max = v;
-            }
-        }
-        let d = max / -8.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        out.extend_from_slice(&encode_fp16(d).to_le_bytes());
-        let q = |v: f32| ((v * id + 8.5) as i8).min(15) as u8;
-        for j in 0..16 {
-            out.push(q(block[j]) | (q(block[j + 16]) << 4));
-        }
-    }
-    Ok(out)
-}
-#[cfg(feature = "vesper-port")]
 pub fn quantize_q4_0(data: &[f32], cols: usize) -> Result<Vec<u8>, Error> {
     crate::port::check(
         crate::port::binding::quantize_q4_0(crate::port::bits(data), cols as u64),

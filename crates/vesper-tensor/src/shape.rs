@@ -422,15 +422,6 @@ impl Dimensions {
     }
 }
 
-#[cfg(not(feature = "vesper-port"))]
-pub fn gqa_ratio(query_heads: u64, kv_heads: u64) -> Result<u64, Error> {
-    if query_heads == 0 || kv_heads == 0 || !query_heads.is_multiple_of(kv_heads) {
-        return Err(Error::Shape("invalid GQA ratio"));
-    }
-    Ok(query_heads / kv_heads)
-}
-
-#[cfg(feature = "vesper-port")]
 pub fn gqa_ratio(query_heads: u64, kv_heads: u64) -> Result<u64, Error> {
     match crate::port::must(crate::port::binding::shape_gqa_ratio(query_heads, kv_heads)) {
         0 => Err(Error::Shape("invalid GQA ratio")),

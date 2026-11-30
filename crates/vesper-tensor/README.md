@@ -28,6 +28,14 @@ them: the package `vesper-tensor` runs only the port, and their frozen Rust
 lives in `seed/src/engine/`, which only the seed builds (the compiler links
 the seed until self-hosting Stage 2 retires it).
 
+**Also Vesper-only since 2026-11-30** ([#4279](https://github.com/robot-head/vesper/issues/4279),
+[#4304](https://github.com/robot-head/vesper/issues/4304); the owner waived the
+1.5x bar for ports with full function and 0 differences): the K/V pool, the
+quantized formats and kernels, sampling, shape plans and llama2.c decoding.
+`vesper-port` is a default feature, `src/` has no Rust implementation of these,
+and the seed holds it in `seed/src/shared/` (the Rust build of each module) over
+`seed/src/engine/`. Attention keeps its SIMD path in Rust.
+
 `port/test-port.sh` runs every test against both packages and checks that a
 deliberately divergent port fails, so the seed's Rust engine is the
 differential for the Vesper-only modules. The lane reports are

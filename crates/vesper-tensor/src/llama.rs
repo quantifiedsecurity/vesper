@@ -1105,7 +1105,6 @@ impl Tokenizer {
     /// Bytes `run.c` prints for `token` after `previous`: a leading space is
     /// dropped after BOS, `<0xHH>` pieces become that byte, and single
     /// non-printable, non-whitespace bytes are suppressed.
-    #[cfg(feature = "vesper-port")]
     pub fn decode(&self, previous: u32, token: u32) -> Result<Vec<u8>, Error> {
         let piece = self
             .piece(token)
@@ -1123,28 +1122,6 @@ impl Tokenizer {
             },
         )
     }
-    /// Bytes `run.c` prints for `token` after `previous`: a leading space is
-    /// dropped after BOS, `<0xHH>` pieces become that byte, and single
-    /// non-printable, non-whitespace bytes are suppressed.
-    #[cfg(not(feature = "vesper-port"))]
-    pub fn decode(&self, previous: u32, token: u32) -> Result<Vec<u8>, Error> {
-        let mut piece = self
-            .piece(token)
-            .ok_or(Error::Shape("token outside the vocabulary"))?;
-        if previous == BOS && piece.first() == Some(&b' ') {
-            piece = &piece[1..];
-        }
-        if let Some(byte) = raw_byte(piece) {
-            piece = std::slice::from_ref(byte);
-        }
-        if piece.len() == 1 {
-            let b = piece[0];
-            if !(b.is_ascii_graphic() || b.is_ascii_whitespace() || b == b' ') {
-                return Ok(Vec::new());
-            }
-        }
-        Ok(piece.to_vec())
-    }
     /// Concatenated [`Tokenizer::decode`] output for a generation that started
     /// from `first` (normally [`BOS`]).
     pub fn decode_all(&self, first: u32, tokens: &[u32]) -> Result<Vec<u8>, Error> {
@@ -1156,27 +1133,6 @@ impl Tokenizer {
         }
         Ok(out)
     }
-}
-
-#[cfg(not(feature = "vesper-port"))]
-static BYTES: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = i as u8;
-        i += 1;
-    }
-    table
-};
-#[cfg(not(feature = "vesper-port"))]
-fn raw_byte(piece: &[u8]) -> Option<&'static u8> {
-    let hex = piece.strip_prefix(b"<0x")?.strip_suffix(b">")?;
-    if hex.len() != 2 {
-        return None;
-    }
-    let s = std::str::from_utf8(hex).ok()?;
-    let v = u8::from_str_radix(s, 16).ok()?;
-    Some(&BYTES[v as usize])
 }
 
 // ---------------------------------------------------------------------------

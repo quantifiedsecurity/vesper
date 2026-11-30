@@ -5,35 +5,10 @@
 //! as the llama2.c reference (`run.c`) so results are reproducible; there is no
 //! claim of cross-ISA bit equality for `exp`, `powf`, `sin` and `cos`, which
 //! come from the platform math library.
-// The port-backed build (src/port.rs) replaces some Rust bodies, leaving
-// their helpers unused there.
-#![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
 use crate::quant::Matrix;
 use crate::simd::Kernel;
 use crate::Error;
 
-/// `out[i] = weight[i] * (x[i] / sqrt(mean(x^2) + epsilon))`.
-#[cfg(not(feature = "vesper-port"))]
-pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) -> Result<(), Error> {
-    if x.is_empty() || out.len() != x.len() || weight.len() != x.len() {
-        return Err(Error::Shape("rms_norm lengths"));
-    }
-    if !(epsilon.is_finite() && epsilon > 0.0) {
-        return Err(Error::InvalidEpsilon);
-    }
-    let mut ss = 0.0f32;
-    for v in x {
-        ss += v * v;
-    }
-    ss /= x.len() as f32;
-    ss += epsilon;
-    let inv = 1.0 / ss.sqrt();
-    for ((o, w), v) in out.iter_mut().zip(weight).zip(x) {
-        *o = w * (inv * v);
-    }
-    Ok(())
-}
-#[cfg(feature = "vesper-port")]
 pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::rms_norm(
@@ -102,28 +77,10 @@ pub(crate) fn rope_rotation(i: usize, head_dim: usize, position: usize, base: f3
     (angle.cos(), angle.sin())
 }
 
-/// `silu(v) = v * sigmoid(v)`.
-#[cfg(not(feature = "vesper-port"))]
-pub fn silu(v: f32) -> f32 {
-    v * (1.0 / (1.0 + (-v).exp()))
-}
-#[cfg(feature = "vesper-port")]
 pub fn silu(v: f32) -> f32 {
     f32::from_bits(crate::port::binding::silu(v.to_bits()))
 }
 
-/// Unfused SwiGLU gate: `gate[i] = silu(gate[i]) * up[i]`.
-#[cfg(not(feature = "vesper-port"))]
-pub fn swiglu(gate: &mut [f32], up: &[f32]) -> Result<(), Error> {
-    if gate.len() != up.len() || gate.is_empty() {
-        return Err(Error::Shape("swiglu lengths"));
-    }
-    for (g, u) in gate.iter_mut().zip(up) {
-        *g = silu(*g) * u;
-    }
-    Ok(())
-}
-#[cfg(feature = "vesper-port")]
 pub fn swiglu(gate: &mut [f32], up: &[f32]) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::swiglu(crate::port::bits_mut(gate), crate::port::bits(up)),
@@ -161,31 +118,6 @@ pub fn swiglu_matvec_with(
     Ok(())
 }
 
-/// In-place numerically stable softmax (max subtraction, ascending sums).
-#[cfg(not(feature = "vesper-port"))]
-pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
-    if x.is_empty() {
-        return Err(Error::Shape("softmax of empty vector"));
-    }
-    // `f32::max` ignores NaN, so reject NaN inputs explicitly.
-    if x.iter().any(|v| v.is_nan()) {
-        return Err(Error::NonFinite);
-    }
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        return Err(Error::NonFinite);
-    }
-    let mut sum = 0.0f32;
-    for v in x.iter_mut() {
-        *v = (*v - max).exp();
-        sum += *v;
-    }
-    for v in x.iter_mut() {
-        *v /= sum;
-    }
-    Ok(())
-}
-#[cfg(feature = "vesper-port")]
 pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::softmax(crate::port::bits_mut(x)),
@@ -196,24 +128,6 @@ pub fn softmax(x: &mut [f32]) -> Result<(), Error> {
     )
 }
 
-/// Index of the largest value; the first one wins ties. Non-finite inputs fail.
-#[cfg(not(feature = "vesper-port"))]
-pub fn argmax(x: &[f32]) -> Result<usize, Error> {
-    let mut best = (0usize, f32::NEG_INFINITY);
-    if x.is_empty() {
-        return Err(Error::Shape("argmax of empty vector"));
-    }
-    for (i, &v) in x.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(Error::NonFinite);
-        }
-        if v > best.1 {
-            best = (i, v);
-        }
-    }
-    Ok(best.0)
-}
-#[cfg(feature = "vesper-port")]
 pub fn argmax(x: &[f32]) -> Result<usize, Error> {
     crate::port::check(
         crate::port::binding::argmax(crate::port::bits(x)),
@@ -225,18 +139,6 @@ pub fn argmax(x: &[f32]) -> Result<usize, Error> {
     .map(|i| i as usize)
 }
 
-/// `acc[i] += x[i]`.
-#[cfg(not(feature = "vesper-port"))]
-pub fn add_assign(acc: &mut [f32], x: &[f32]) -> Result<(), Error> {
-    if acc.len() != x.len() {
-        return Err(Error::Shape("residual lengths"));
-    }
-    for (a, x) in acc.iter_mut().zip(x) {
-        *a += x;
-    }
-    Ok(())
-}
-#[cfg(feature = "vesper-port")]
 pub fn add_assign(acc: &mut [f32], x: &[f32]) -> Result<(), Error> {
     crate::port::check(
         crate::port::binding::add_assign(crate::port::bits_mut(acc), crate::port::bits(x)),
