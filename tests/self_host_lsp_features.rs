@@ -70,7 +70,7 @@ fn optimize() -> bool {
 }
 
 fn entry(name: &'static str) -> &'static Entry {
-    static ENTRIES: OnceLock<BTreeMap<&'static str, Entry>> = OnceLock::new();
+    static ENTRIES: OnceLock<BTreeMap<&'static str, OnceLock<Entry>>> = OnceLock::new();
     let entries = ENTRIES.get_or_init(|| {
         [
             "lsp_document_symbols",
@@ -93,10 +93,10 @@ fn entry(name: &'static str) -> &'static Entry {
             "lsp_lint_preflight",
         ]
         .into_iter()
-        .map(|n| (n, features().entry(n, optimize())))
+        .map(|n| (n, OnceLock::new()))
         .collect()
     });
-    &entries[name]
+    entries[name].get_or_init(|| features().entry(name, optimize()))
 }
 
 // ------------------------------------------------------------- inputs
