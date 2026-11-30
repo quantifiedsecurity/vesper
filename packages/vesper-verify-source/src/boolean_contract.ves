@@ -1,3 +1,5 @@
+use @vesper/coma::receipt_stream::{Receipts, disabled, bind_program};
+use @vesper/place-ir::dump_program;
 // Parse Boolean function clauses, using the same token stream
 // as the self-hosted frontend. Only parsed contract tokens are erased from
 // the executable input to Place IR lowering. Byte offsets stay unchanged.
@@ -14,7 +16,9 @@ use @vesper/front::kinds::{
     k_false, k_gt, k_pipe, k_eof, k_semi, k_bang, k_eq_eq, k_ne, k_and, k_or
 };
 use @vesper/coma::contract::{INVALID, VERIFIED, VACUOUS, UNKNOWN, REFUTED};
-use self::{MAX_BOOLEAN_PARAMETERS, check_lowered_table, check_boolean_lemma};
+use self::{
+    MAX_BOOLEAN_PARAMETERS, check_lowered_table_with_receipts, check_boolean_lemma_with_receipts
+};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/check-lower-input::lowered_from_source;
 
@@ -588,19 +592,26 @@ fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Con
     })
 }
 
-fn verify(in lowered: L, in contract: Contract, post: u64, budget: u64) -> u64 {
+fn verify(
+    in lowered: L,
+    in contract: Contract,
+    post: u64,
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
     let pre = contract.pre;
     let need_true = pre & (post ^ ALL);
     let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
     let required = need_true | need_false;
-    let primary = check_lowered_table(
+    let primary = check_lowered_table_with_receipts(
         in lowered,
         in contract.name.as_str(),
         contract.arity,
         need_true,
         required,
         true,
-        budget
+        budget,
+        inout receipts
     );
     if pre == 0 || primary == REFUTED || primary == UNKNOWN || primary == INVALID {
         return primary;
@@ -621,14 +632,15 @@ fn verify(in lowered: L, in contract: Contract, post: u64, budget: u64) -> u64 {
     if overlap == 0 {
         return VERIFIED;
     }
-    check_lowered_table(
+    check_lowered_table_with_receipts(
         in lowered,
         in contract.name.as_str(),
         contract.arity,
         0,
         overlap,
         true,
-        budget
+        budget,
+        inout receipts
     )
 }
 
@@ -652,7 +664,8 @@ fn check_file(
     all: bool,
     budget: u64,
     emit: bool,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts
 ) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
@@ -696,11 +709,12 @@ fn check_file(
                 for j in 0..lemma.posts.len() {
                     match lemma.posts.try_get(j) {
                         Option::Some(goal) => {
-                            let status = check_boolean_lemma(
+                            let status = check_boolean_lemma_with_receipts(
                                 lemma.arity,
                                 lemma.pre,
                                 goal.table,
-                                budget
+                                budget,
+                                inout receipts
                             );
                             if status != VERIFIED {
                                 return Report { status: status, start: goal.start, end: goal.end };
@@ -772,6 +786,11 @@ fn check_file(
         Option::Some(value) => value,
         Option::None => return unlocated(INVALID),
     };
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
     let mut found = proved;
     for i in 0..contracts.len() {
         match contracts.try_get(i) {
@@ -780,7 +799,13 @@ fn check_file(
                     for j in 0..contract.posts.len() {
                         match contract.posts.try_get(j) {
                             Option::Some(post) => {
-                                let status = verify(in lowered, in contract, post.table, budget);
+                                let status = verify(
+                                    in lowered,
+                                    in contract,
+                                    post.table,
+                                    budget,
+                                    inout receipts
+                                );
                                 if status != VERIFIED {
                                     return Report {
                                         status: status,
@@ -806,7 +831,8 @@ fn check_file(
 
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
     let mut out = ChunkSeq::new[u8]();
-    check_file(in source, in name, false, budget, false, inout out).status
+    let mut receipts = disabled();
+    check_file(in source, in name, false, budget, false, inout out, inout receipts).status
 }
 
 pub fn check_all(in source: Str, budget: u64) -> u64 {
@@ -814,14 +840,21 @@ pub fn check_all(in source: Str, budget: u64) -> u64 {
 }
 
 pub fn file_report(in source: Str, budget: u64) -> Report {
+    let mut receipts = disabled();
+    file_report_with_receipts(in source, budget, inout receipts)
+}
+pub fn file_report_with_receipts(in source: Str, budget: u64, inout receipts: Receipts) -> Report {
     let mut out = ChunkSeq::new[u8]();
-    check_file(in source, in "", true, budget, false, inout out)
+    check_file(in source, in "", true, budget, false, inout out, inout receipts)
 }
 
 // Return only executable code after checking every definition and contract.
 pub fn erase_checked(in source: Str, budget: u64) -> Option[String] {
     let mut out = ChunkSeq::new[u8]();
-    if check_file(in source, in "", true, budget, true, inout out).status != VERIFIED {
+    let mut receipts = disabled();
+    if check_file(in source, in "", true, budget, true, inout out, inout receipts).status
+        != VERIFIED
+    {
         return Option::None;
     }
     String::from_utf8(in out.as_slice())

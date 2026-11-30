@@ -1,0 +1,196 @@
+// One stream contains the obligations encountered in deterministic source
+// order. Each record is independently keyed and replayed on regenerated CNF.
+use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
+use @vesper/cert::{check_model};
+use @vesper/cert::lrat_binary::check_rup;
+use @vesper/sundance::lrat::encode;
+use self::{Cnf, negate_to_cnf};
+use self::discharge::{COUNTEREXAMPLE, PROVED, UNKNOWN, INVALID, discharge};
+use self::receipt_key::{formula_key, key};
+
+pub const MAX_RECEIPT_BYTES: u64 = 16777216;
+const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
+const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const DIGEST_BYTES: u64 = 32;
+const MODEL: u8 = 1;
+const REFUTATION: u8 = 2;
+
+pub struct Receipts {
+    pub enabled: bool,
+    pub complete: bool,
+    pub hits: u64,
+    input: ChunkSeq[u8],
+    pos: u64,
+    pub output: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+    program: ChunkSeq[u8],
+}
+pub fn disabled() -> Receipts {
+    Receipts {
+        enabled: false,
+        complete: true,
+        hits: 0,
+        input: ChunkSeq::new[u8](),
+        pos: 0,
+        output: ChunkSeq::new[u8](),
+        source: ChunkSeq::new[u8](),
+        program: ChunkSeq::new[u8]()
+    }
+}
+fn word(inout data: ChunkSeq[u8], value: u64) {
+    let mut v = value;
+    for i in 0..WORD_BYTES {
+        data.push(wrapping_u8(v));
+        v = wrapping_shr_u64(v, BYTE_BITS);
+    }
+}
+pub fn file_key(in source: Slice[u8], budget: u64) -> Digest {
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, budget);
+    key(
+        in SOURCE_FORMAT.as_bytes(),
+        in source,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        in config.as_slice(),
+        in KERNEL_VERSION.as_bytes()
+    )
+}
+pub fn begin(in source: Slice[u8], sink input: ChunkSeq[u8]) -> Receipts {
+    let mut tape = disabled();
+    tape.enabled = true;
+    digest_bytes(blake3(in source), inout tape.source);
+    if input.len() <= MAX_RECEIPT_BYTES {
+        tape.input = input;
+    }
+    tape
+}
+pub fn bind_program(inout tape: Receipts, in ir: Slice[u8]) {
+    tape.program.truncate(0);
+    digest_bytes(blake3(in ir), inout tape.program);
+}
+
+fn replay(inout tape: Receipts, in digest: Slice[u8], in cnf: Cnf) -> u64 {
+    let start = tape.pos;
+    let tag_at = wrapping_add(start, DIGEST_BYTES);
+    let size_at = wrapping_add(tag_at, 1);
+    let payload = wrapping_add(size_at, WORD_BYTES);
+    if payload > tape.input.len() {
+        return UNKNOWN;
+    }
+    let size = tape.input.as_slice().try_read_u64_le(size_at).unwrap_or(MAX_RECEIPT_BYTES);
+    if size > wrapping_sub(tape.input.len(), payload) {
+        return UNKNOWN;
+    }
+    let end = wrapping_add(payload, size);
+    tape.pos = end;
+    for i in 0..DIGEST_BYTES {
+        if tape.input.try_get(wrapping_add(start, i)) != digest.try_get(i) {
+            return UNKNOWN;
+        }
+    }
+    let tag = tape.input.try_get(tag_at).unwrap_or(0);
+    let data = tape.input.as_slice();
+    let status = if tag == MODEL && size == cnf.variables {
+        let mut model = ChunkSeq::new[u64]();
+        for i in payload..end {
+            model.push(widen_u64(data.try_get(i).unwrap_or(0)));
+        }
+        if check_model(in cnf.literals, in cnf.offsets, in model) {
+            COUNTEREXAMPLE
+        } else {
+            UNKNOWN
+        }
+    } else if tag == REFUTATION
+        && check_rup(in cnf.literals, in cnf.offsets, in data[payload..end])
+    {
+        PROVED
+    } else {
+        UNKNOWN
+    };
+    if status != UNKNOWN {
+        tape.hits = wrapping_add(tape.hits, 1);
+        if tape.complete
+            && wrapping_sub(end, start) <= wrapping_sub(MAX_RECEIPT_BYTES, tape.output.len())
+        {
+            tape.output.extend(in data[start..end]);
+        } else {
+            tape.complete = false;
+        }
+    }
+    status
+}
+pub fn resolve(
+    in tags: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    root: u64,
+    budget: u64,
+    inout tape: Receipts
+) -> u64 {
+    if !tape.enabled {
+        return discharge(in tags, in a, in b, root, budget).status;
+    }
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, budget);
+    let digest = match formula_key(
+        in tags,
+        in a,
+        in b,
+        root,
+        in tape.program.as_slice(),
+        in tape.source.as_slice(),
+        in "".as_bytes(),
+        in config.as_slice(),
+        in KERNEL_VERSION.as_bytes()
+    ) {
+        Option::Some(v) => v,
+        Option::None => return INVALID,
+    };
+    let cnf = match negate_to_cnf(in tags, in a, in b, root) {
+        Option::Some(v) => v,
+        Option::None => return INVALID,
+    };
+    let mut token = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout token);
+    let hit = replay(inout tape, in token.as_slice(), in cnf);
+    if hit != UNKNOWN {
+        return hit;
+    }
+    let result = discharge(in tags, in a, in b, root, budget);
+    let mut data = ChunkSeq::new[u8]();
+    let tag = if result.status == PROVED {
+        let proof = match result.proof {
+            Option::Some(v) => v,
+            Option::None => return INVALID,
+        };
+        data = match encode(in cnf.literals, in cnf.offsets, in proof) {
+            Option::Some(v) => v,
+            Option::None => {
+                tape.complete = false;
+                return PROVED;
+            },
+        };
+        REFUTATION
+    } else if result.status == COUNTEREXAMPLE {
+        for v in result.model {
+            data.push(wrapping_u8(v));
+        }
+        MODEL
+    } else {
+        tape.complete = false;
+        return result.status;
+    };
+    let size = wrapping_add(wrapping_add(wrapping_add(DIGEST_BYTES, 1), WORD_BYTES), data.len());
+    if tape.complete && size <= wrapping_sub(MAX_RECEIPT_BYTES, tape.output.len()) {
+        tape.output.extend(in token.as_slice());
+        tape.output.push(tag);
+        word(inout tape.output, data.len());
+        tape.output.extend(in data.as_slice());
+    } else {
+        tape.complete = false;
+    }
+    result.status
+}

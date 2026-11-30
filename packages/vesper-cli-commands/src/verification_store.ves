@@ -1,0 +1,105 @@
+// Native verification's content-addressed objects and source lookup records.
+// The index is a hint. Both the object digest and every proof are checked.
+use @vesper-std/env::{var_bytes, os, os_windows};
+use @vesper-std/fs::{IoError, create_dir_all_path, replace_path, read_nofollow_limit};
+use @vesper-std/hash::blake3::{blake3, Digest, digest_hex, digest_bytes};
+use @vesper/coma::receipt_stream::{begin, file_key, MAX_RECEIPT_BYTES};
+use @vesper/verify-source::boolean_contract::{Report, file_report, file_report_with_receipts};
+use @vesper/coma::contract::VERIFIED;
+use super::join;
+
+const DIGEST_WORD_BYTES: u64 = 8;
+const DIGEST_SIZE: u64 = 32;
+const SECOND_WORD: u64 = DIGEST_WORD_BYTES;
+const THIRD_WORD: u64 = SECOND_WORD + DIGEST_WORD_BYTES;
+const FOURTH_WORD: u64 = THIRD_WORD + DIGEST_WORD_BYTES;
+const RECEIPT_DIRECTORY: Str = "verification-v1";
+fn read(in path: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let f = read_nofollow_limit(in path, wrapping_add(limit, 1));
+        if f.id.regular && f.id.size <= limit && f.id.size == f.bytes.len() {
+            f.bytes
+        } else {
+            ChunkSeq::new[u8]()
+        }
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+fn named(in dir: Slice[u8], hash: Digest, windows: bool) -> ChunkSeq[u8] {
+    let mut name = String::new();
+    digest_hex(hash, inout name);
+    join(in dir, in name.as_bytes(), windows)
+}
+fn load(in dir: Slice[u8], in record: Slice[u8], windows: bool) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let id = read(in record, DIGEST_SIZE);
+    if id.len() != DIGEST_SIZE {
+        return ChunkSeq::new[u8]();
+    }
+    let bytes = id.as_slice();
+    let digest = Digest {
+        w0: bytes.try_read_u64_le(0).unwrap_or(0),
+        w1: bytes.try_read_u64_le(SECOND_WORD).unwrap_or(0),
+        w2: bytes.try_read_u64_le(THIRD_WORD).unwrap_or(0),
+        w3: bytes.try_read_u64_le(FOURTH_WORD).unwrap_or(0)
+    };
+    let path = named(in dir, digest, windows);
+    let data = read(in path.as_slice(), MAX_RECEIPT_BYTES);
+    if blake3(in data.as_slice()) == digest {
+        data
+    } else {
+        ChunkSeq::new[u8]()
+    }
+}
+pub fn verify_in_store(
+    in source: Str,
+    budget: u64,
+    in store: Slice[u8],
+    windows: bool,
+    inout hits: u64
+) -> Report eff [Ffi[StdFs]] {
+    let root = join(in store, in RECEIPT_DIRECTORY.as_bytes(), windows);
+    let indexes = join(in root.as_slice(), in "inputs".as_bytes(), windows);
+    let objects = join(in root.as_slice(), in "objects".as_bytes(), windows);
+    let index = named(in indexes.as_slice(), file_key(in source.as_bytes(), budget), windows);
+    let cached = load(in objects.as_slice(), in index.as_slice(), windows);
+    let mut tape = begin(in source.as_bytes(), sink cached);
+    let outcome = file_report_with_receipts(in source, budget, inout tape);
+    hits = tape.hits;
+    if outcome.status == VERIFIED
+        && tape.complete
+        && tape.output.len() > 0
+        && !tape.output.as_slice().eq(in tape.input.as_slice())
+    {
+        handle Fail[IoError] in {
+            let digest = blake3(in tape.output.as_slice());
+            let blob = named(in objects.as_slice(), digest, windows);
+            create_dir_all_path(in objects.as_slice());
+            replace_path(in blob.as_slice(), in tape.output.as_slice());
+            let mut id = ChunkSeq::new[u8]();
+            digest_bytes(digest, inout id);
+            create_dir_all_path(in indexes.as_slice());
+            replace_path(in index.as_slice(), in id.as_slice());
+        } with {
+            return v => v,
+            raise(_, _) => {},
+        }
+    }
+    outcome
+}
+pub fn verify_source(in source: Str, budget: u64) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
+    let name = if windows { "USERPROFILE" } else { "HOME" };
+    let home = match var_bytes(in name) {
+        Option::Some(v) => v,
+        Option::None => return file_report(in source, budget),
+    };
+    if home.len() == 0 {
+        return file_report(in source, budget);
+    }
+    let root = join(in home.as_slice(), in ".vesper".as_bytes(), windows);
+    let store = join(in root.as_slice(), in "store".as_bytes(), windows);
+    let mut hits: u64 = 0;
+    verify_in_store(in source, budget, in store.as_slice(), windows, inout hits)
+}
