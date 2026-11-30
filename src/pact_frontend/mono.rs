@@ -160,7 +160,7 @@ impl SpanMap {
 
     /// Maps a span inside a clone back to the source span it was cloned
     /// from (builtin source maps to `0..0`).
-    fn source_span(&self, span: &Span) -> Span {
+    pub(super) fn source_span(&self, span: &Span) -> Span {
         let (mut s, mut e) = (span.start, span.end);
         while let Some(r) = self.region(s) {
             match r.base {
@@ -1641,12 +1641,28 @@ impl Mono<'_> {
                     .find(|(_, n)| *n == target)
                     .map(|(k, _)| k.0.clone())
                     .unwrap_or_else(|| target.clone());
+                let (pass, explicit, operand) = match &base.kind {
+                    ExprKind::Unary(marker, operand)
+                        if let Some(pass) = Pass::from_receiver_marker(marker) =>
+                    {
+                        (pass, true, &**operand)
+                    }
+                    _ => (
+                        passes.get(&origin).copied().unwrap_or_default(),
+                        false,
+                        &**base,
+                    ),
+                };
+                crate::check::call_markers::exclude_receiver(
+                    (e.span.start, e.span.end),
+                    &operand.span,
+                );
                 args.insert(
                     0,
                     Arg {
-                        pass: passes.get(&origin).copied().unwrap_or_default(),
-                        explicit: false,
-                        expr: (**base).clone(),
+                        pass,
+                        explicit,
+                        expr: operand.clone(),
                     },
                 );
             }

@@ -95,7 +95,7 @@ impl Checker<'_> {
                 }
                 let t = self.expr(&a.expr, env, Usage::Own);
                 if !a.explicit {
-                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t, env);
                 }
                 if !is_seq_type(&t) && t != Type::Infer {
                     self.error(
@@ -170,7 +170,7 @@ impl Checker<'_> {
                 }
                 let t = self.expr_expected(&a.expr, env, Usage::Own, &first);
                 if !a.explicit {
-                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t, env);
                 }
                 self.expect_type(&first, &t, span);
                 continue;
@@ -636,7 +636,7 @@ impl Checker<'_> {
                         SeqOp::Push | SeqOp::Set | SeqOp::SliceSet | SeqOp::TrySet
                     )
                 {
-                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t, env);
                 }
                 self.expect_type(&elem_ty, &t, a.expr.span.clone());
             } else {

@@ -511,36 +511,36 @@ fn child_output(sink command: ProcCommand, seconds: u64) -> Ran eff [Ffi[StdProc
     stdio(inout command, stderr_stream(), capture());
     process_group(inout command);
     capture_limit(inout command, MAX_CAPTURE);
-    let mut process = match spawn(command) {
+    let mut process = match spawn(sink command) {
         Result::Ok(process) => process,
         Result::Err(e) => {
             let mut message = ChunkSeq::new[u8]();
             put(inout message, in "start process: ");
             put_io_error(inout message, e);
-            return ran(END_ERROR, message);
+            return ran(END_ERROR, sink message);
         }
     };
     let status = match wait_timeout(inout process, wrapping_mul(seconds, MILLIS_PER_SECOND)) {
         Result::Ok(Option::Some(s)) => s,
         Result::Ok(Option::None) => {
             let _ = kill_tree(inout process);
-            release(process);
+            release(sink process);
             let mut message = ChunkSeq::new[u8]();
             put(inout message, in "process exceeded ");
             put_u64(inout message, seconds);
             put(inout message, in " seconds");
-            return ran(END_ERROR, message);
+            return ran(END_ERROR, sink message);
         }
         Result::Err(e) => {
-            release(process);
+            release(sink process);
             let mut message = ChunkSeq::new[u8]();
             put_io_error(inout message, e);
-            return ran(END_ERROR, message);
+            return ran(END_ERROR, sink message);
         }
     };
     let stdout_bytes = stdout(in process);
     let stderr_bytes = stderr(in process);
-    release(process);
+    release(sink process);
     if success(status) {
         return ran(END_SUCCESS, lossy(in stdout_bytes.as_slice()));
     }
@@ -555,12 +555,12 @@ fn child_output(sink command: ProcCommand, seconds: u64) -> Ran eff [Ffi[StdProc
         text.clear();
         put_status(inout text, status);
     }
-    ran(END_FAILURE, text)
+    ran(END_FAILURE, sink text)
 }
 
 // `child`: success's output, or the error (a failure's first error line).
 fn child(sink command: ProcCommand, seconds: u64) -> Ran eff [Ffi[StdProcess]] {
-    let output = child_output(command, seconds);
+    let output = child_output(sink command, seconds);
     if output.outcome == END_FAILURE {
         return ran(END_FAILURE, first_error(in output.text.as_slice()));
     }
@@ -714,7 +714,7 @@ fn compile(inout runner: St, in module: ChunkSeq[u8], timeout: u64) -> bool eff 
     arg_bytes(inout command, in olean.as_slice());
     let lean = with_ext(in module, in ".lean");
     arg_bytes(inout command, in lean.as_slice());
-    let output = child(command, timeout);
+    let output = child(sink command, timeout);
     if output.outcome == END_SUCCESS {
         return true;
     }
@@ -840,7 +840,11 @@ fn cache_store(
 
 // `Cache::outcome`: a cached `refuted` or `checked_native` outcome of the
 // model keyed `key` under this Lean version.
-fn cache_outcome(in runner: St, in key: ChunkSeq[u8], inout r#out: Status) -> bool eff [Ffi[StdFs]] {
+fn cache_outcome(
+    in runner: St,
+    in key: ChunkSeq[u8],
+    inout r#out: Status
+) -> bool eff [Ffi[StdFs]] {
     let dir = join_bytes(in runner.cache, in key);
     let path = join(in dir, in "outcome.json");
     let data = match f_read(in path) {
@@ -976,7 +980,7 @@ fn bitvec_check(
     arg(inout command, in "-j1");
     arg(inout command, in "-M1024");
     arg_bytes(inout command, in lean_name.as_slice());
-    let output = child_output(command, timeout);
+    let output = child_output(sink command, timeout);
     if output.outcome == END_SUCCESS {
         return status1(
             CHECKED_NATIVE,
@@ -1028,7 +1032,12 @@ fn param_of(in job: Job, model: Model, in text: Slice[u8], name_start: u64, name
 
 // `Model::counterexample`: the assignment after "found a counterexample",
 // as source values, at most 16 of them.
-fn counterexample(in job: Job, model: Model, in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+fn counterexample(
+    in job: Job,
+    model: Model,
+    in text: Slice[u8],
+    inout r#out: ChunkSeq[u8]
+) -> bool {
     let start = find(in text, 0, text.len(), in "found a counterexample".as_bytes());
     if start == NONE {
         return false;
@@ -1124,7 +1133,13 @@ fn put_u128(inout r#out: ChunkSeq[u8], value: u128) {
 // `render_value`: a bool as written; else the digits before `#` (hex
 // after `0x`) as a u128, an i64 parameter as its low 64 bits signed; the
 // text itself when it does not parse.
-fn render_value(inout r#out: ChunkSeq[u8], in text: Slice[u8], start: u64, end: u64, kind_code: u64) {
+fn render_value(
+    inout r#out: ChunkSeq[u8],
+    in text: Slice[u8],
+    start: u64,
+    end: u64,
+    kind_code: u64
+) {
     if kind_code != KIND_BOOL {
         let mut digits_end = start;
         loop {
@@ -1353,7 +1368,7 @@ fn run_stages(
     }
     let mut command = command_path(in job.launcher.as_slice());
     arg(inout command, in "--print-prefix");
-    let output = child(command, PREFIX_TIMEOUT_SECONDS);
+    let output = child(sink command, PREFIX_TIMEOUT_SECONDS);
     if output.outcome != END_SUCCESS {
         return stop(inout runner, in "toolchain", in output.text.as_slice());
     }
@@ -1366,7 +1381,7 @@ fn run_stages(
     };
     let mut command = command_path(in runner.lean_binary.as_slice());
     arg(inout command, in "--version");
-    let output = child(command, timeout);
+    let output = child(sink command, timeout);
     if output.outcome != END_SUCCESS {
         return stop(inout runner, in "toolchain", in output.text.as_slice());
     }
@@ -1481,7 +1496,7 @@ fn run_stages(
     arg_bytes(inout command, in timeout_arg.as_slice());
     arg(inout command, in "--lean");
     arg_bytes(inout command, in runner.lean_binary.as_slice());
-    let output = child(command, wrapping_add(timeout, AUDIT_TIMEOUT_SLACK_SECONDS));
+    let output = child(sink command, wrapping_add(timeout, AUDIT_TIMEOUT_SLACK_SECONDS));
     if output.outcome != END_SUCCESS {
         return stop(inout runner, in "kernel", in output.text.as_slice());
     }

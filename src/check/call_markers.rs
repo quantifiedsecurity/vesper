@@ -1,6 +1,6 @@
 //! Resolved missing passing markers from the ordinary checker.
-use super::{Checker, Place};
-use crate::ast::{Expr, Mode, Pass, Span, Type};
+use super::{Checked, Checker, Env, Place};
+use crate::ast::{Diagnostic, Expr, Mode, Pass, Span, Type};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -43,6 +43,61 @@ pub fn collect<R>(check: impl FnOnce() -> R) -> (R, Vec<MissingMarker>) {
     (result, markers)
 }
 
+const MISSING_ARGUMENT_MODE: &str = "E0314";
+
+pub(crate) fn require(check: impl FnOnce() -> Checked) -> Checked {
+    // The migration command checks the legacy spelling while collecting its
+    // candidate edits, then checks the edited source with the same rules.
+    if MARKERS.with(|slot| slot.borrow().is_some()) {
+        return check();
+    }
+    let (mut checked, markers) = collect(check);
+    if checked.diagnostics.is_empty() {
+        checked
+            .diagnostics
+            .extend(markers.into_iter().map(|marker| {
+                let (message, help) = match marker.pass {
+                    Pass::Inout => (
+                        "mutating argument needs `inout`",
+                        "write `inout` before the place",
+                    ),
+                    Pass::Sink => (
+                        "moving a non-copy argument needs `sink`",
+                        "write `sink` before the place",
+                    ),
+                    Pass::In => unreachable!("shared arguments do not need a marker"),
+                };
+                Diagnostic::new(MISSING_ARGUMENT_MODE, message, marker.argument).with_help(help)
+            }));
+    }
+    checked
+}
+
+/// Retain the source coordinates of an elaborated call or discard a compiler builtin.
+pub(crate) fn relocate(resolve: impl Fn(&Span) -> Option<Span>) {
+    MARKERS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(markers) = slot.as_mut() else {
+            return;
+        };
+        for ((start, end, call_start, call_end), pass) in std::mem::take(markers) {
+            let (Some(argument), Some(call)) =
+                (resolve(&(start..end)), resolve(&(call_start..call_end)))
+            else {
+                continue;
+            };
+            markers
+                .entry((argument.start, argument.end, call.start, call.end))
+                .and_modify(|previous| {
+                    if *previous != pass {
+                        *previous = None;
+                    }
+                })
+                .or_insert(pass);
+        }
+    });
+}
+
 // Pact lowers a dot receiver into the first argument of a direct call.
 pub(crate) fn exclude_receiver(call: (usize, usize), receiver: &Span) {
     MARKERS.with(|slot| {
@@ -53,8 +108,17 @@ pub(crate) fn exclude_receiver(call: (usize, usize), receiver: &Span) {
 }
 
 impl Checker<'_> {
-    pub(super) fn record_place_marker(&self, expr: &Expr, call: &Span, pass: Pass, ty: &Type) {
-        self.record_call_marker(expr, call, pass, ty, Place::from_expr(expr).is_some());
+    pub(super) fn record_place_marker(
+        &self,
+        expr: &Expr,
+        call: &Span,
+        pass: Pass,
+        ty: &Type,
+        env: &Env,
+    ) {
+        let place =
+            Place::from_expr(expr).is_some_and(|place| env.bindings.contains_key(&place.root));
+        self.record_call_marker(expr, call, pass, ty, place);
     }
 
     pub(super) fn record_call_marker(

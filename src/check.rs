@@ -782,6 +782,10 @@ pub struct Checked {
 /// [`crate::pact_frontend`] into ordinary core functions and calls first;
 /// the returned World then contains only the existing core schema.
 pub fn check(module: &Module) -> Checked {
+    call_markers::require(|| check_module(module))
+}
+
+fn check_module(module: &Module) -> Checked {
     if module.symbolic_array_lengths || !module.type_aliases.is_empty() {
         return match crate::type_aliases::expand(module) {
             Ok(expanded) => check(&expanded),
@@ -3472,13 +3476,7 @@ impl Checker<'_> {
         };
         let actual = self.expr_expected(&arg.expr, env, Usage::Own, &value_expected);
         if !arg.explicit {
-            self.record_call_marker(
-                &arg.expr,
-                &span,
-                Pass::Sink,
-                &actual,
-                Place::from_expr(&arg.expr).is_some(),
-            );
+            self.record_place_marker(&arg.expr, &span, Pass::Sink, &actual, env);
         }
         if boxing_object {
             // A boxed trait object (§7.3): the box holds the concrete value,
@@ -4064,7 +4062,10 @@ impl Checker<'_> {
                 }
             };
             if explicit.is_none() && (receiver.is_none() || index != 0) {
-                self.record_call_marker(expr, &span, param.pass, &actual, place.is_some());
+                let bound = place
+                    .as_ref()
+                    .is_some_and(|place| env.bindings.contains_key(&place.root));
+                self.record_call_marker(expr, &span, param.pass, &actual, bound);
             }
             if lent_closure {
                 self.lent_closures.remove(&(expr.span.start, expr.span.end));

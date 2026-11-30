@@ -114,7 +114,7 @@ impl Checker<'_> {
                     .unwrap_or(Type::Infer);
                 let actual = self.expr_expected(&args[0].expr, env, Usage::Own, &hint);
                 if !args[0].explicit {
-                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &actual);
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &actual, env);
                 }
                 if hint != Type::Infer {
                     self.expect_type(&hint, &actual, args[0].expr.span.clone());
@@ -141,7 +141,7 @@ impl Checker<'_> {
                 };
                 let boxed = self.expr(&args[0].expr, env, usage);
                 if op == crate::regions::TAKE_OPERATION && !args[0].explicit {
-                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed);
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed, env);
                 }
                 let Some((label, payload)) = regions::box_parts(&boxed) else {
                     if boxed != Type::Infer {
@@ -217,7 +217,7 @@ impl Checker<'_> {
             "rewind" | "commit" => {
                 let mark = self.expr(&args[0].expr, env, Usage::Own);
                 if !args[0].explicit {
-                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &mark);
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &mark, env);
                 }
                 match regions::watermark_label(&mark) {
                     Some(l) if l == cap => {}
