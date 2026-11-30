@@ -16,6 +16,7 @@ const DATA_ALIGN: u64 = 8;
 pub const PAGE_BYTES: u64 = 65536;
 
 // Shared with enc.ves's instruction and value type encodings.
+const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const OP_I32_CONST: u8 = 65;
 const OP_I64_CONST: u8 = 66;
@@ -100,6 +101,11 @@ pub copy struct ExportRow {
 }
 
 // An append-only builder: every index it returns stays valid.
+copy struct Global {
+    ty: u8,
+    init: i64,
+}
+
 pub struct Builder {
     imports: ChunkSeq[ImportRow],
     data: ChunkSeq[u8],
@@ -112,7 +118,7 @@ pub struct Builder {
     vals: ChunkSeq[ValTy],
     funcs: ChunkSeq[FuncRow],
     bodies: ChunkSeq[u8],
-    globals: ChunkSeq[i64],
+    globals: ChunkSeq[Global],
     table: ChunkSeq[u32],
     declared: ChunkSeq[u32],
     tags: ChunkSeq[u32],
@@ -131,7 +137,7 @@ pub fn builder_new() -> Builder {
         vals: ChunkSeq::new[ValTy](),
         funcs: ChunkSeq::new[FuncRow](),
         bodies: ChunkSeq::new[u8](),
-        globals: ChunkSeq::new[i64](),
+        globals: ChunkSeq::new[Global](),
         table: ChunkSeq::new[u32](),
         declared: ChunkSeq::new[u32](),
         tags: ChunkSeq::new[u32](),
@@ -396,7 +402,13 @@ impl Builder {
 
     // A mutable `i64` global with the given initial value.
     pub fn global(inout self, init: i64) -> u32 {
-        self.globals.push(init);
+        self.globals.push(Global { ty: VT_I64, init: init });
+        wrapping_u32(wrapping_sub(self.globals.len(), 1))
+    }
+
+    // An internal address uses the heap's native pointer width.
+    pub fn address_global(inout self, wide: bool) -> u32 {
+        self.globals.push(Global { ty: if wide { VT_I64 } else { VT_I32 }, init: 0 });
         wrapping_u32(wrapping_sub(self.globals.len(), 1))
     }
 
@@ -561,17 +573,24 @@ impl Builder {
         body.clear();
         uleb(inout body, self.globals.len());
         for i in 0..self.globals.len() {
+            let global = match self.globals.try_get(i) {
+                Option::Some(global) => global,
+                Option::None => Global { ty: VT_I64, init: 0 },
+            };
             let init = if wrapping_u32(i) == self.heap_global {
                 wrapping_i64(heap_start)
             } else {
-                match self.globals.try_get(i) {
-                    Option::Some(value) => value,
-                    Option::None => 0,
-                }
+                global.init
             };
-            body.push(VT_I64);
+            body.push(global.ty);
             body.push(GLOBAL_MUTABLE);
-            body.push(OP_I64_CONST);
+            body.push(
+                if global.ty == VT_I32 {
+                    OP_I32_CONST
+                } else {
+                    OP_I64_CONST
+                }
+            );
             sleb(inout body, init);
             body.push(OP_END);
         }

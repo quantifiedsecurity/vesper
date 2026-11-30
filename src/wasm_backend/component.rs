@@ -823,8 +823,6 @@ pub(crate) fn exports(
         I::Call(l.funcs[entry]),
         I::LocalSet(r),
         I::GlobalGet(l.abort),
-        I::I64Const(0),
-        I::I64Ne,
         I::If(BlockType::Empty),
         I::Unreachable,
         I::End,

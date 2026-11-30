@@ -417,7 +417,7 @@ impl<'a> Lowerer<'a> {
         }
         let heap = b.global(0);
         b.set_heap_global(heap);
-        let abort = b.global(0);
+        let abort = b.global_i32(0);
         let cps = b.global(0);
         let tail_mark = b.global(0);
         let env = plan.keys.iter().map(|k| (k.clone(), b.global(0))).collect();
@@ -2020,6 +2020,7 @@ impl<'a> Lowerer<'a> {
                     }
                     code.extend([
                         I::LocalGet(frame),
+                        I::I32WrapI64,
                         I::GlobalSet(self.abort),
                         I::I64Const(0),
                         I::Return,
@@ -2089,8 +2090,6 @@ impl<'a> Lowerer<'a> {
                         I::End,
                         // An outer abort passes through.
                         I::GlobalGet(self.abort),
-                        I::I64Eqz,
-                        I::I32Eqz,
                         I::If(BlockType::Empty),
                         I::I64Const(0),
                         I::Return,
@@ -2106,6 +2105,7 @@ impl<'a> Lowerer<'a> {
                         I::LocalGet(r),
                         I::I64Store(mem(F_ARGS)),
                         I::LocalGet(frame),
+                        I::I32WrapI64,
                         I::GlobalSet(self.abort),
                         I::I64Const(0),
                         I::Return,
@@ -2267,16 +2267,15 @@ impl<'a> Lowerer<'a> {
         code.extend([
             I::GlobalGet(self.abort),
             I::LocalGet(frame),
-            I::I64Eq,
+            I::I32WrapI64,
+            I::I32Eq,
             I::If(BlockType::Empty),
-            I::I64Const(0),
+            I::I32Const(0),
             I::GlobalSet(self.abort),
             I::LocalGet(frame),
             I::ReturnCall(self.hfns[i].abort),
             I::End,
             I::GlobalGet(self.abort),
-            I::I64Const(0),
-            I::I64Ne,
             I::If(BlockType::Empty),
             I::I64Const(0),
             I::Return,
@@ -2694,8 +2693,6 @@ impl<'l, 'a> Emit<'l, 'a> {
         }
         self.code.extend([
             I::GlobalGet(self.l.abort),
-            I::I64Const(0),
-            I::I64Ne,
             I::If(BlockType::Empty),
             I::I64Const(0),
             I::Return,
@@ -4524,16 +4521,15 @@ impl<'l, 'a> Emit<'l, 'a> {
             self.code.extend([
                 I::GlobalGet(self.l.abort),
                 I::LocalGet(frame),
-                I::I64Eq,
+                I::I32WrapI64,
+                I::I32Eq,
                 I::If(BlockType::Result(ValType::I64)),
-                I::I64Const(0),
+                I::I32Const(0),
                 I::GlobalSet(self.l.abort),
                 I::LocalGet(frame),
                 I::Call(abort_fn),
                 I::Else,
                 I::GlobalGet(self.l.abort),
-                I::I64Const(0),
-                I::I64Ne,
                 I::If(BlockType::Empty),
                 I::I64Const(0),
                 I::Return,
@@ -4552,8 +4548,6 @@ impl<'l, 'a> Emit<'l, 'a> {
                     I::Block(BlockType::Empty),
                     I::Loop(BlockType::Empty),
                     I::GlobalGet(self.l.abort),
-                    I::I64Eqz,
-                    I::I32Eqz,
                     I::BrIf(1),
                     I::LocalGet(frame),
                     I::I32WrapI64,
