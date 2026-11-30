@@ -183,6 +183,10 @@ const MUTANTS: &[&str] = &[
     "fn mutant_realtime_recursion(x: u64) -> u64 eff [Realtime] { mutant_realtime_recursion(x) }",
     "fn mutant_realtime_tiled(x: u64) -> u64 eff [Realtime] { mutant_realtime_tiled(x) }\ntiled(12) struct MutantBadTile { hot x: u64 }",
     "fn mutant_det_float(x: f64) -> f64 eff [DetFloat] { x * 2.0 }",
+    "const MUTANT_CONSTANT: u64 = 7;",
+    "fn mutant_value(x: u64) -> u64 { x }\nconst MUTANT_CALL: u64 = mutant_value(1);",
+    "const MUTANT_LEFT: u64 = MUTANT_RIGHT;\nconst MUTANT_RIGHT: u64 = MUTANT_LEFT;",
+    "struct MutantShared { x: u64 }\nconst MutantShared: u64 = 1;",
     "fn mutant_clean(x: u64) -> u64 { x }",
 ];
 

@@ -1,0 +1,656 @@
+// `arrays::check_world`'s constant rules from the collected world and its
+// sources: a constant whose name is a type, constructor or effect, a value
+// enum named like a type or effect, an initializer that is not a constant
+// expression (E1541), and a cyclic initializer. A constant is a function
+// named `const$NAME` (a package renames it `{scope}__{package}__{module}__
+// const$NAME`).
+
+use @vesper/ast::{Ast, ExprNode, expr_at, list_at, list_len, none, pat_at};
+use @vesper/check-collect::{
+    Collected, Entry, entry_at, key_text, name_text, shift_of, sorted_keys, word32
+};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::world::{constructor};
+use self::post::{Post};
+use self::section::{arg_node, fn_node, name_str, record_at, stmt_node};
+
+const NONE_ID: u32 = 4294967295;
+const NO_CONSTRUCTOR: u64 = 18446744073709551615;
+const CONST_PREFIX: Str = "const$";
+const CONST_PREFIX_INFIX: Str = "__const$";
+const PATH_SEPARATOR: Str = "::";
+const CONST_PREFIX_LEN: u64 = 6;
+const PATH_SEPARATOR_LEN: u64 = 2;
+const NOT_CONSTANT: Str = "E1541";
+const CONST_NAME: Str = "E1542";
+const NOT_CONSTANT_HELP: Str = "a constant is built from literals, operators, tuple, array and struct literals, and other constants";
+
+// Expression kinds (@vesper/ast's numbering).
+const E_LITERAL: u8 = 1;
+const E_NAME: u8 = 2;
+const E_TUPLE: u8 = 3;
+const E_STRUCT: u8 = 4;
+const E_BLOCK: u8 = 5;
+const E_CALL: u8 = 6;
+const E_FIELD: u8 = 7;
+const E_INDEX: u8 = 8;
+const E_UNARY: u8 = 10;
+const E_BINARY: u8 = 11;
+const P_BIND: u8 = 2;
+const AST_LET: u8 = 1;
+// @vesper/ast lists of two-word records: a struct's (name, value) fields.
+const PAIR_WIDTH: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+
+// World table sources (`Entry.src` of check-collect).
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_WIDTH: u8 = 4;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+// The first part of an expression that is not constant, if any.
+copy struct Found {
+    some: bool,
+    start: u64,
+    end: u64
+}
+
+fn nothing() -> Found {
+    Found { some: false, start: 0, end: 0 }
+}
+
+fn at_span(start: u64, end: u64) -> Found {
+    Found { some: true, start: start, end: end }
+}
+
+fn at_node(n: ExprNode, shift: u32) -> Found {
+    at_span(widen_u64(wrapping_add(n.start, shift)), widen_u64(wrapping_add(n.end, shift)))
+}
+
+// The constants' graph while the functions are visited, indexed by the
+// function table's key ids: each constant's span, and the dependencies of
+// those that are constant expressions.
+struct Cs {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    // `graph`'s nodes in key order, and per node the range of `dep_ids`.
+    nodes: ChunkSeq[u32],
+    dep_first: ChunkSeq[u64],
+    dep_count: ChunkSeq[u64],
+    dep_ids: ChunkSeq[u32],
+    dep_starts: ChunkSeq[u64],
+    dep_ends: ChunkSeq[u64],
+    // Indexed by key id: in the graph, visited, active.
+    in_graph: ChunkSeq[bool],
+    visited: ChunkSeq[bool],
+    active: ChunkSeq[bool]
+}
+
+fn cs_new() -> Cs {
+    Cs {
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        nodes: ChunkSeq::new[u32](),
+        dep_first: ChunkSeq::new[u64](),
+        dep_count: ChunkSeq::new[u64](),
+        dep_ids: ChunkSeq::new[u32](),
+        dep_starts: ChunkSeq::new[u64](),
+        dep_ends: ChunkSeq::new[u64](),
+        in_graph: ChunkSeq::new[bool](),
+        visited: ChunkSeq::new[bool](),
+        active: ChunkSeq::new[bool]()
+    }
+}
+
+fn flag_at(in s: ChunkSeq[bool], i: u64) -> bool {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
+fn word_or(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn id_or(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => NONE_ID,
+    }
+}
+
+fn set_flag(inout s: ChunkSeq[bool], i: u64, v: bool) {
+    loop {
+        if s.len() > i {
+            break;
+        }
+        s.push(false);
+    }
+    let ok = s.try_set(i, v);
+}
+
+fn set_word(inout s: ChunkSeq[u64], i: u64, v: u64) {
+    loop {
+        if s.len() > i {
+            break;
+        }
+        s.push(0);
+    }
+    let ok = s.try_set(i, v);
+}
+
+// ---------------------------------------------------------------- names
+
+fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    match b.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Whether `b[at..]` starts with `pat`.
+fn starts_at(in b: Slice[u8], at: u64, in pat: Str) -> bool {
+    let n = pat.len();
+    if wrapping_add(at, n) > b.len() {
+        return false;
+    }
+    for i in 0..n {
+        if byte_at(in b, wrapping_add(at, i)) != byte_at(in pat.as_bytes(), i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The index of the first (`last` false) or last occurrence of `pat` in
+// `b`, or `b.len() + 1` when there is none.
+fn find(in b: Slice[u8], in pat: Str, last: bool) -> u64 {
+    let none_at = wrapping_add(b.len(), 1);
+    let mut found = none_at;
+    for i in 0..b.len() {
+        if starts_at(in b, i, pat) {
+            found = i;
+            if !last {
+                return found;
+            }
+        }
+    }
+    found
+}
+
+fn is_const_function(in name: Slice[u8]) -> bool {
+    starts_at(in name, 0, CONST_PREFIX) || find(in name, CONST_PREFIX_INFIX, false) <= name.len()
+}
+
+// `const_name`: the part after the last `const$`, else the name.
+fn const_name_from(in name: Slice[u8]) -> u64 {
+    let at = find(in name, CONST_PREFIX, true);
+    if at > name.len() {
+        0
+    } else {
+        wrapping_add(at, CONST_PREFIX_LEN)
+    }
+}
+
+fn count_separators(in b: Slice[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..b.len() {
+        if starts_at(in b, i, PATH_SEPARATOR) {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n
+}
+
+// `World::constructor(name)`.
+fn is_constructor(inout ctx: Ctx, in name: Slice[u8]) -> bool {
+    let n = count_separators(in name);
+    if n > 1 {
+        return false;
+    }
+    let mut qual = NONE_ID;
+    let mut short_from: u64 = 0;
+    if n == 1 {
+        let at = find(in name, PATH_SEPARATOR, false);
+        qual = ctx.names.intern(in name[0..at]);
+        short_from = wrapping_add(at, PATH_SEPARATOR_LEN);
+    }
+    let short = ctx.names.intern(in name[short_from..name.len()]);
+    constructor(in ctx.world, qual, short) != NO_CONSTRUCTOR
+}
+
+fn has_type_or_effect(inout ctx: Ctx, in name: Slice[u8]) -> bool {
+    let sym = ctx.names.intern(in name);
+    u32_or(in ctx.world.by_name, widen_u64(sym)) != 0
+        || u32_or(in ctx.world.effect_by_name, widen_u64(sym)) != 0
+}
+
+fn u32_or(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// ---------------------------------------------------------------- initializers
+
+fn bytes_of(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
+}
+
+// The bytes `from..to` of `b`.
+fn sub(in b: ChunkSeq[u8], from: u64, to: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in from..to {
+        r#out.push(byte_at(in b.as_slice(), i));
+    }
+    r#out
+}
+
+fn bound_has(in bound: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..bound.len() {
+        if id_or(in bound, i) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn first_of(
+    inout ctx: Ctx,
+    in a: Ast,
+    in w: Collected,
+    list: u32,
+    shift: u32,
+    inout bound: ChunkSeq[u32],
+    inout cs: Cs,
+    inout deps: ChunkSeq[u64]
+) -> Found {
+    let count = list_len(in a, list) / PAIR_WIDTH;
+    for i in 0..count {
+        let child = record_at(in a, list, i, PAIR_WIDTH, PAIR_VALUE);
+        let r = non_constant(
+            inout ctx,
+            in a,
+            in w,
+            child,
+            shift,
+            inout bound,
+            inout cs,
+            inout deps
+        );
+        if r.some {
+            return r;
+        }
+    }
+    nothing()
+}
+
+// The span of the first part of `x` that is not constant. A call of a
+// constant adds its callee, then its span, to `deps`.
+fn non_constant(
+    inout ctx: Ctx,
+    in a: Ast,
+    in w: Collected,
+    x: u32,
+    shift: u32,
+    inout bound: ChunkSeq[u32],
+    inout cs: Cs,
+    inout deps: ChunkSeq[u64]
+) -> Found {
+    let n = expr_at(in a, x);
+    if n.kind == E_LITERAL {
+        return nothing();
+    }
+    if n.kind == E_NAME {
+        let text = name_text(in a, n.a);
+        let sym = name_str(inout ctx, in text.as_str());
+        let tb = bytes_of(in text.as_str());
+        if bound_has(in bound, sym) || is_constructor(inout ctx, in tb.as_slice()) {
+            return nothing();
+        }
+        return at_node(n, shift);
+    }
+    if n.kind == E_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            let r = non_constant(
+                inout ctx,
+                in a,
+                in w,
+                list_at(in a, n.a, i),
+                shift,
+                inout bound,
+                inout cs,
+                inout deps
+            );
+            if r.some {
+                return r;
+            }
+        }
+        return nothing();
+    }
+    if n.kind == E_STRUCT {
+        return first_of(inout ctx, in a, in w, n.b, shift, inout bound, inout cs, inout deps);
+    }
+    if n.kind == E_UNARY {
+        return non_constant(inout ctx, in a, in w, n.b, shift, inout bound, inout cs, inout deps);
+    }
+    if n.kind == E_FIELD {
+        return non_constant(inout ctx, in a, in w, n.a, shift, inout bound, inout cs, inout deps);
+    }
+    if n.kind == E_BINARY {
+        let l = non_constant(inout ctx, in a, in w, n.b, shift, inout bound, inout cs, inout deps);
+        if l.some {
+            return l;
+        }
+        return non_constant(inout ctx, in a, in w, n.c, shift, inout bound, inout cs, inout deps);
+    }
+    if n.kind == E_INDEX {
+        let l = non_constant(inout ctx, in a, in w, n.a, shift, inout bound, inout cs, inout deps);
+        if l.some {
+            return l;
+        }
+        return non_constant(inout ctx, in a, in w, n.b, shift, inout bound, inout cs, inout deps);
+    }
+    if n.kind == E_BLOCK {
+        for i in 0..list_len(in a, n.a) {
+            let st = stmt_node(in a, list_at(in a, n.a, i));
+            if st.kind != AST_LET {
+                let value = expr_at(in a, st.value);
+                return at_node(value, shift);
+            }
+            let r = non_constant(
+                inout ctx,
+                in a,
+                in w,
+                st.value,
+                shift,
+                inout bound,
+                inout cs,
+                inout deps
+            );
+            if r.some {
+                return r;
+            }
+            let p = pat_at(in a, st.pat);
+            if p.kind == P_BIND {
+                let text = name_text(in a, p.a);
+                bound.push(name_str(inout ctx, in text.as_str()));
+            } else {
+                return at_span(
+                    widen_u64(wrapping_add(p.start, shift)),
+                    widen_u64(wrapping_add(p.end, shift))
+                );
+            }
+        }
+        if n.b == none() {
+            return nothing();
+        }
+        return non_constant(inout ctx, in a, in w, n.b, shift, inout bound, inout cs, inout deps);
+    }
+    if n.kind == E_CALL {
+        let callee = expr_at(in a, n.a);
+        if callee.kind == E_NAME {
+            let text = name_text(in a, callee.a);
+            let bytes = bytes_of(in text.as_str());
+            if is_const_function(in bytes.as_slice()) && list_len(in a, n.c) == 0 {
+                let id = match w.c.functions.keys.lookup_view(in bytes.as_slice()) {
+                    Option::Some(s) => s.id,
+                    Option::None => NONE_ID,
+                };
+                deps.push(widen_u64(id));
+                deps.push(widen_u64(wrapping_add(n.start, shift)));
+                deps.push(widen_u64(wrapping_add(n.end, shift)));
+                return nothing();
+            }
+            if is_constructor(inout ctx, in bytes.as_slice()) {
+                for i in 0..list_len(in a, n.c) {
+                    let arg = arg_node(in a, list_at(in a, n.c, i));
+                    let r = non_constant(
+                        inout ctx,
+                        in a,
+                        in w,
+                        arg.expr,
+                        shift,
+                        inout bound,
+                        inout cs,
+                        inout deps
+                    );
+                    if r.some {
+                        return r;
+                    }
+                }
+                return nothing();
+            }
+        }
+        return at_node(n, shift);
+    }
+    at_node(n, shift)
+}
+
+// ---------------------------------------------------------------- diagnostics
+
+fn message(in head: Str, in name: Slice[u8], in tail: Str) -> ChunkSeq[u8] {
+    let mut m = ChunkSeq::new[u8]();
+    m.extend(in head.as_bytes());
+    m.extend(in name);
+    m.extend(in tail.as_bytes());
+    m
+}
+
+// One constant: its name rules, then its initializer. `post` gets the
+// diagnostics; `cs` its span and dependencies.
+fn const_fn(
+    inout ctx: Ctx,
+    in a: Ast,
+    in w: Collected,
+    x: Entry,
+    id: u32,
+    in key: String,
+    shift: u32,
+    inout cs: Cs,
+    inout post: Post
+) {
+    let f = fn_node(in a, x.node);
+    let start = widen_u64(wrapping_add(f.start, shift));
+    let end = widen_u64(wrapping_add(f.end, shift));
+    set_word(inout cs.starts, widen_u64(id), start);
+    set_word(inout cs.ends, widen_u64(id), end);
+    let bytes = bytes_of(in key.as_str());
+    let source_from = const_name_from(in bytes.as_slice());
+    let source = sub(in bytes, source_from, bytes.len());
+    if starts_at(in bytes.as_slice(), 0, CONST_PREFIX)
+        && (has_type_or_effect(inout ctx, in source.as_slice())
+            || is_constructor(inout ctx, in source.as_slice()))
+    {
+        let m = message(
+            "constant `",
+            in source.as_slice(),
+            "` has the name of a type, constructor or effect"
+        );
+        post.add_plain(in CONST_NAME, in m.as_slice(), start, end, in "");
+    }
+    // A value enum `E` (members `const$E::M`) named like a type or effect
+    // of its module.
+    let at = find(in bytes.as_slice(), CONST_PREFIX, true);
+    if at <= bytes.len() {
+        let member = sub(in bytes, wrapping_add(at, CONST_PREFIX_LEN), bytes.len());
+        let sep = find(in member.as_slice(), PATH_SEPARATOR, false);
+        if sep <= member.len() {
+            let group = sub(in member, 0, sep);
+            let mut shared = sub(in bytes, 0, at);
+            shared.extend(in group.as_slice());
+            if has_type_or_effect(inout ctx, in shared.as_slice()) {
+                let m = message(
+                    "value enum `",
+                    in group.as_slice(),
+                    "` has the name of a type or effect"
+                );
+                post.add_plain(in CONST_NAME, in m.as_slice(), start, end, in "");
+            }
+        }
+    }
+    if f.body == none() {
+        return;
+    }
+    let mut bound = ChunkSeq::new[u32]();
+    let mut deps = ChunkSeq::new[u64]();
+    let r = non_constant(inout ctx, in a, in w, f.body, shift, inout bound, inout cs, inout deps);
+    if r.some {
+        let m = message(
+            "the initializer of constant `",
+            in source,
+            "` is not a constant expression"
+        );
+        post.add_plain(in NOT_CONSTANT, in m.as_slice(), r.start, r.end, in NOT_CONSTANT_HELP);
+    } else {
+        cs.nodes.push(id);
+        set_flag(inout cs.in_graph, widen_u64(id), true);
+        set_word(inout cs.dep_first, widen_u64(id), cs.dep_ids.len());
+        set_word(inout cs.dep_count, widen_u64(id), deps.len() / DEP_WIDTH);
+        for i in 0..deps.len() / DEP_WIDTH {
+            let row = wrapping_mul(i, DEP_WIDTH);
+            cs.dep_ids.push(wrapping_u32(word_or(in deps, row)));
+            cs.dep_starts.push(word_or(in deps, wrapping_add(row, DEP_START)));
+            cs.dep_ends.push(word_or(in deps, wrapping_add(row, DEP_END)));
+        }
+    }
+}
+
+// A dependency in `deps`: the callee's key id, then the call's span.
+const DEP_WIDTH: u64 = 3;
+const DEP_START: u64 = 1;
+const DEP_END: u64 = 2;
+
+fn const_entry(
+    inout ctx: Ctx,
+    in w: Collected,
+    x: Entry,
+    id: u32,
+    in key: String,
+    inout cs: Cs,
+    inout post: Post
+) {
+    let sh = shift_of(in w.s, x.src);
+    if x.src == SRC_BASE {
+        const_fn(inout ctx, in w.s.base, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_MODULE {
+        const_fn(inout ctx, in w.s.module, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_STRINGS {
+        const_fn(inout ctx, in w.s.strings, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_WIDTH {
+        const_fn(inout ctx, in w.s.width, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_ATOMICS {
+        const_fn(inout ctx, in w.s.atomics, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_FLOATS {
+        const_fn(inout ctx, in w.s.floats, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_SECRET {
+        const_fn(inout ctx, in w.s.secret, in w, x, id, in key, sh, inout cs, inout post);
+    } else if x.src == SRC_REGION {
+        const_fn(inout ctx, in w.s.region, in w, x, id, in key, sh, inout cs, inout post);
+    } else {
+        const_fn(inout ctx, in w.s.option, in w, x, id, in key, sh, inout cs, inout post);
+    }
+}
+
+// The first cycle through `node` (`constant_cycle`'s walk): the node whose
+// dependency leads back, and that dependency's range index; or NONE_ID.
+copy struct Cycle {
+    node: u32,
+    dep: u64
+}
+
+fn visit(inout cs: Cs, node: u32) -> Cycle {
+    set_flag(inout cs.active, widen_u64(node), true);
+    let first = word_or(in cs.dep_first, widen_u64(node));
+    let count = word_or(in cs.dep_count, widen_u64(node));
+    for i in 0..count {
+        let at = wrapping_add(first, i);
+        let dep = id_or(in cs.dep_ids, at);
+        if dep == NONE_ID {
+            continue;
+        }
+        if flag_at(in cs.active, widen_u64(dep)) {
+            return Cycle { node: node, dep: at };
+        }
+        if flag_at(in cs.in_graph, widen_u64(dep)) && !flag_at(in cs.visited, widen_u64(dep)) {
+            set_flag(inout cs.visited, widen_u64(dep), true);
+            let found = visit(inout cs, dep);
+            if found.node != NONE_ID {
+                return found;
+            }
+        }
+    }
+    set_flag(inout cs.active, widen_u64(node), false);
+    Cycle { node: NONE_ID, dep: 0 }
+}
+
+// The constant diagnostics of `w` (`arrays::check_world`), in its order,
+// added to `post`.
+pub fn const_diagnostics(inout ctx: Ctx, in w: Collected, inout post: Post) {
+    let mut cs = cs_new();
+    let functions = sorted_keys(in w.c.functions);
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        let key = key_text(in w.c.functions, id);
+        let key_bytes = bytes_of(in key.as_str());
+        if is_const_function(in key_bytes.as_slice()) {
+            const_entry(
+                inout ctx,
+                in w,
+                entry_at(in w.c.functions, id),
+                id,
+                in key,
+                inout cs,
+                inout post
+            );
+        }
+    }
+    for i in 0..cs.nodes.len() {
+        let root = id_or(in cs.nodes, i);
+        if flag_at(in cs.visited, widen_u64(root)) {
+            continue;
+        }
+        set_flag(inout cs.visited, widen_u64(root), true);
+        let found = visit(inout cs, root);
+        if found.node != NONE_ID {
+            let dep = id_or(in cs.dep_ids, found.dep);
+            let node_key = key_text(in w.c.functions, found.node);
+            let dep_key = key_text(in w.c.functions, dep);
+            let node_bytes = bytes_of(in node_key.as_str());
+            let dep_bytes = bytes_of(in dep_key.as_str());
+            let node_source = sub(
+                in node_bytes,
+                const_name_from(in node_bytes.as_slice()),
+                node_bytes.len()
+            );
+            let dep_source = sub(
+                in dep_bytes,
+                const_name_from(in dep_bytes.as_slice()),
+                dep_bytes.len()
+            );
+            let m = message("constant `", in node_source.as_slice(), "` has a cyclic initializer");
+            let rel = message("this reference leads back to `", in dep_source.as_slice(), "`");
+            post.add_related(
+                in NOT_CONSTANT,
+                in m.as_slice(),
+                word_or(in cs.dep_starts, found.dep),
+                word_or(in cs.dep_ends, found.dep),
+                word_or(in cs.starts, widen_u64(dep)),
+                word_or(in cs.ends, widen_u64(dep)),
+                in rel.as_slice()
+            );
+            return;
+        }
+    }
+}
