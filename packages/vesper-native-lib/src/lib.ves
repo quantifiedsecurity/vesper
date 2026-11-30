@@ -52,7 +52,7 @@ use @vesper/cranelift::{
     isa_triple_arch, module_clif, module_error_text, module_finish, module_free, module_keep_clif,
     module_new, new_error_text, object_bytes, object_publish, outline_cold, seal_all_blocks,
     switch_to_block, ty_i64, value_type, words_shapes, words_simd, create_stack_slot,
-    ins_stack_addr, module_pointer_type
+    ins_stack_addr, module_pointer_type, ins_load
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
@@ -74,8 +74,8 @@ use @vesper/library-ir::{
     library_walk_calls_input_rest, library_walk_segment
 };
 use self::declare::{
-    Declared, Exports, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, copy_declared,
-    declare_executable, declare_library, declared_new, exports_new
+    Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
+    copy_declared, declare_executable, declare_library, declared_new, exports_new, param_load_ty
 };
 use @vesper/check-data::util::{le_word_at, stage2_heap_mark, stage2_heap_reset};
 use self::generic::{
@@ -370,12 +370,34 @@ fn define_one(
     args.push(status);
     args.push(locations);
     args.push(widen_u64(wrapping_sub(np, first)));
+    // Each source parameter's variable: an `inout` scalar is loaded through
+    // its address at entry, which keeps a variable of its own (`FramePlan`'s
+    // `load`, #2563); the trailing trace flag, failure record and caller
+    // slot are plain.
+    let loads_from = at64(in d.loads_at, index);
+    let mut pointers: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in first..np {
         let v = block_param(inout b, entry, k);
-        let ty = value_type(inout b, v);
-        let var = declare_var(inout b, ty);
-        def_var(inout b, var, v);
-        args.push(widen_u64(var.id));
+        let at = wrapping_add(loads_from, widen_u64(wrapping_sub(k, first)));
+        let word = d.loads.try_get(at).unwrap_or(PARAM_VALUE);
+        let loaded = word != PARAM_VALUE && at < source_end(in d, index);
+        if loaded {
+            let value = ins_load(inout b, param_load_ty(word), PLAIN_LOAD, v, 0);
+            let value_ty = value_type(inout b, value);
+            let var = declare_var(inout b, value_ty);
+            def_var(inout b, var, value);
+            args.push(widen_u64(var.id));
+            let pointer_ty = value_type(inout b, v);
+            let address = declare_var(inout b, pointer_ty);
+            def_var(inout b, address, v);
+            pointers.push(widen_u64(address.id));
+        } else {
+            let ty = value_type(inout b, v);
+            let var = declare_var(inout b, ty);
+            def_var(inout b, var, v);
+            args.push(widen_u64(var.id));
+            pointers.push(NO_VALUE);
+        }
     }
     args.push(nc);
     args.extend(in callees.as_slice());
@@ -388,12 +410,9 @@ fn define_one(
     } else {
         args.push(0);
     }
-    // No parameter has an address: every one is its block parameter
-    // (`codegen_swap::body::NO_VALUE` per parameter, #2563).
+    // Each parameter's address variable, or `NO_VALUE` (#2563).
     args.push(widen_u64(wrapping_sub(np, first)));
-    for k in first..np {
-        args.push(NO_VALUE);
-    }
+    args.extend(in pointers.as_slice());
     // The slice parameters read once at entry (#2653), on the optimize
     // path.
     let view = at64(in plans.view_at, index);
@@ -1257,6 +1276,21 @@ fn contains(in s: Slice[u8], in word: Str) -> bool {
     }
     false
 }
+
+// Where instance `index`'s source parameters' load words end in
+// `Declared::loads`.
+fn source_end(in d: Declared, index: u64) -> u64 {
+    let next = wrapping_add(index, 1);
+    if next < d.loads_at.len() {
+        at64(in d.loads_at, next)
+    } else {
+        d.loads.len()
+    }
+}
+
+// The memory flags of a load through an `inout` parameter's address
+// (`MemFlags::new()`).
+const PLAIN_LOAD: u32 = 0;
 
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;

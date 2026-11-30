@@ -17,7 +17,8 @@ use @vesper/codegen-calls::instances::{
     Conc, Syms, concrete, discover_roots, is_root, program_facts, syms_new
 };
 use @vesper/codegen-calls::abi::{
-    Errs, Sig, V_F32, V_F64, V_I128, check_entry, default_abi, internal, push_symbol_key, signature
+    Errs, Sig, V_F32, V_F64, V_I128, V_I64, check_entry, default_abi, internal, push_symbol_key,
+    signature
 };
 use @vesper/native-walk::frame::{frame_plan};
 use @vesper/check-data::types::{Types};
@@ -49,6 +50,17 @@ const RESULT_SRET_TEXT: Str = "sret";
 const RESULT_BUFFER_TEXT: Str = "buffer";
 const RESULT_WORDS_TEXT: Str = "words";
 const SPACE: u8 = 32;
+// A frame plan text's parameter lines (`P <name> load <type>` or `P <name>
+// value`) and the load field with the value type names.
+const PARAM_LINE: Str = "P ";
+const LOAD_FIELD: Str = " load ";
+const TEXT_I128: Str = "i128";
+const TEXT_F64: Str = "f64";
+const TEXT_F32: Str = "f32";
+// A parameter's load word (`Declared::loads`): by value, or loaded through
+// its address (`PARAM_LOADED` plus the value type's code).
+pub const PARAM_VALUE: u64 = 0;
+pub const PARAM_LOADED: u64 = 1;
 pub const NEWLINE: u8 = 10;
 const DIGIT_NINE: u64 = 57;
 const UNDERSCORE: u8 = 95;
@@ -169,6 +181,12 @@ pub struct Declared {
     // of the `RESULT_*` codes) and the result's register words
     pub result_kind: ChunkSeq[u64],
     pub result_words: ChunkSeq[u64],
+    // per instance: where its source parameters' load words start in
+    // `loads`, one word each: `PARAM_VALUE`, or `PARAM_LOADED` above the
+    // value type code of an `inout` scalar loaded through its address
+    // (`FramePlan::params`)
+    pub loads_at: ChunkSeq[u64],
+    pub loads: ChunkSeq[u64],
     // per instance: the index of its export in the request, or the
     // exports' count when it is not exported
     pub export: ChunkSeq[u64],
@@ -193,6 +211,8 @@ pub fn copy_declared(in d: Declared) -> Declared {
         const_time: copy_words(in d.const_time),
         result_kind: copy_words(in d.result_kind),
         result_words: copy_words(in d.result_words),
+        loads_at: copy_words(in d.loads_at),
+        loads: copy_words(in d.loads),
         export: copy_words(in d.export),
         optimize: d.optimize,
     }
@@ -226,6 +246,8 @@ pub fn declared_new() -> Declared {
         const_time: ChunkSeq::new[u64](),
         result_kind: ChunkSeq::new[u64](),
         result_words: ChunkSeq::new[u64](),
+        loads_at: ChunkSeq::new[u64](),
+        loads: ChunkSeq::new[u64](),
         export: ChunkSeq::new[u64](),
         optimize: false,
     }
@@ -472,6 +494,8 @@ fn declare_task(
         let mut result_words: u64 = 0;
         d.result_kind.push(frame_result(in plan_text, inout result_words));
         d.result_words.push(result_words);
+        d.loads_at.push(d.loads.len());
+        frame_loads(in plan_text, inout d.loads);
         d.const_time.push(
             if row_const_time(in c.types, k, in f) {
                 1
@@ -561,6 +585,67 @@ fn frame_result(in text: ChunkSeq[u8], inout words: u64) -> u64 {
     }
     words = n;
     kind
+}
+
+// The `P <name> load <type>` or `P <name> value` lines of a frame plan
+// text, one word per source parameter in order.
+fn frame_loads(in text: ChunkSeq[u8], inout r#out: ChunkSeq[u64]) {
+    let mut at: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        if starts_at(in text, at, in PARAM_LINE.as_bytes()) {
+            let mut end = at;
+            loop {
+                if end >= text.len() || text.try_get(end).unwrap_or(NEWLINE) == NEWLINE {
+                    break;
+                }
+                end = wrapping_add(end, 1);
+            }
+            let mut word = PARAM_VALUE;
+            let mut k = at;
+            loop {
+                if k >= end {
+                    break;
+                }
+                if starts_at(in text, k, in LOAD_FIELD.as_bytes()) {
+                    let ty = wrapping_add(k, LOAD_FIELD.len());
+                    let code = if starts_at(in text, ty, in TEXT_I128.as_bytes()) {
+                        V_I128
+                    } else if starts_at(in text, ty, in TEXT_F64.as_bytes()) {
+                        V_F64
+                    } else if starts_at(in text, ty, in TEXT_F32.as_bytes()) {
+                        V_F32
+                    } else {
+                        V_I64
+                    };
+                    word = wrapping_add(PARAM_LOADED, widen_u64(code));
+                    break;
+                }
+                k = wrapping_add(k, 1);
+            }
+            r#out.push(word);
+            at = end;
+        }
+        // The next line.
+        loop {
+            if at >= text.len() {
+                break;
+            }
+            let c = text.try_get(at).unwrap_or(NEWLINE);
+            at = wrapping_add(at, 1);
+            if c == NEWLINE {
+                break;
+            }
+        }
+    }
+}
+
+// The type a loaded parameter's load word names (`PARAM_LOADED` and its
+// value type code).
+pub fn param_load_ty(word: u64) -> Ty {
+    ty_of(wrapping_u8(wrapping_sub(word, PARAM_LOADED)))
 }
 
 fn starts_at(in text: ChunkSeq[u8], at: u64, in word: Slice[u8]) -> bool {
