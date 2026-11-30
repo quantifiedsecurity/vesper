@@ -1,22 +1,23 @@
 // Constant tables of the Rust checker (src/arrays.rs `lower_world`): a use
 // of a constant aggregate whose value is a tree of literals calls
 // `$table$NAME`, which no pass inlines and native code reads as read-only
-// data, instead of the constant's function `NAME`. Only the native front
-// end (`stage2_lower_dir`) runs this pass, as the Rust checker's native
-// lowering does.
+// data, instead of calling the initializer for each read. Both Stage 2
+// routes run the pass before lowering to Place IR.
 //
 // A constant's value encodes (`constant_bytes`) when it is a literal of
 // its scalar type (an integer that fits a kind narrower than 128 bits,
 // `bool`, `f64`, or the negation of such a literal), a tuple, array or
-// struct of such values, or a call of another such constant. A block
-// with statements does not encode here (Rust resolves `let` bindings).
+// struct of such values, or a call of another such constant. Checked
+// lexical lets over encodable values are substituted first.
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
-use @vesper/place-ir::codes::{Lit};
-use @vesper/place-ir-lower::ast::{Ast, Ex};
+use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir-lower::ast::{
+    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ex
+};
 use self::ast_lower::{SEQ_EQ_PASS_SHIFT};
 
 const NONE32: u32 = 4294967295;
@@ -37,6 +38,8 @@ const SCOPED_CONST_PREFIX: Str = "__const$";
 // `arrays::TABLE_PREFIX`.
 const TABLE_PREFIX: Str = "$table$";
 const NEGATE: Str = "-";
+const WIDEN_LITERAL_PREFIX: Str = "widen_";
+const FLOAT_LITERAL_PREFIX: Str = "nearest_";
 // `arrays::MAX_CONST_DEPTH`.
 const MAX_CONST_DEPTH: u64 = 64;
 
@@ -288,11 +291,203 @@ fn aggregate(in types: Types, in world: World, ty: u32) -> bool {
     adt_index != NONE32 && !world.adt(adt_index).is_enum
 }
 
+const CONSTANT_FIELD_WORDS: u64 = 2;
+
+copy struct ConstantBinding {
+    name: u64,
+    value: u64,
+}
+
+struct ConstantNormalizer {
+    bindings: ChunkSeq[ConstantBinding],
+    first_binding: u64,
+    normalized: ChunkSeq[bool],
+}
+
+impl ConstantNormalizer {
+    fn normalize(
+        inout self,
+        inout a: Ast,
+        in names: Names,
+        in types: Types,
+        in world: World,
+        declaration: u64,
+        depth: u64
+    ) -> bool {
+        if self.normalized.try_get(declaration).unwrap_or(false) {
+            return true;
+        }
+        if depth > MAX_CONST_DEPTH {
+            return false;
+        }
+        let mut f = a.function(declaration);
+        // A referenced declaration has its own lexical scope.
+        let previous = self.first_binding;
+        let mark = self.bindings.len();
+        self.first_binding = mark;
+        let body = self.expression(inout a, in names, in types, in world, f.body, depth);
+        self.bindings.truncate(mark);
+        self.first_binding = previous;
+        if body == NONE64 || !encodes(in a, in names, in types, in world, body, f.result, depth) {
+            return false;
+        }
+        if body != f.body {
+            f.body = body;
+            let _ = a.fns.try_set(declaration, f);
+        }
+        let _ = self.normalized.try_set(declaration, true);
+        true
+    }
+
+    fn expression(
+        inout self,
+        inout a: Ast,
+        in names: Names,
+        in types: Types,
+        in world: World,
+        id: u64,
+        depth: u64
+    ) -> u64 {
+        if depth > MAX_CONST_DEPTH {
+            return NONE64;
+        }
+        let mut e = match ex(in a, id) {
+            Option::Some(value) => value,
+            Option::None => return NONE64,
+        };
+        let next = depth +% 1;
+        if e.kind == X_NAME {
+            let mut i = self.bindings.len();
+            while i > self.first_binding {
+                i = i -% 1;
+                if let Option::Some(binding) = self.bindings.try_get(i) {
+                    if binding.name == e.a {
+                        return binding.value;
+                    }
+                }
+            }
+        } else if e.kind == X_BLOCK {
+            let mark = self.bindings.len();
+            let tail = self.block(inout a, in names, in types, in world, e, next);
+            self.bindings.truncate(mark);
+            return tail;
+        } else if e.kind == X_CALL && e.n == 0 {
+            let callee = a.ex(e.a);
+            if callee.kind == X_NAME && is_const_function(in names, n32(callee.a)) {
+                let declaration = a.fn_index(n32(callee.a));
+                if declaration == NONE64
+                    || !self.normalize(inout a, in names, in types, in world, declaration, next)
+                {
+                    return NONE64;
+                }
+            }
+        } else if e.kind == X_TUPLE || e.kind == X_STRUCT {
+            let tuple = e.kind == X_TUPLE;
+            let mut children = ChunkSeq::new[u64]();
+            let mut changed = false;
+            for i in 0..e.n {
+                let value_at = if tuple {
+                    e.a +% i
+                } else {
+                    let field = e.b +% i *% CONSTANT_FIELD_WORDS;
+                    children.push(xs(in a, field));
+                    field +% 1
+                };
+                let value = xs(in a, value_at);
+                let folded = self.expression(inout a, in names, in types, in world, value, next);
+                if folded == NONE64 {
+                    return NONE64;
+                }
+                changed = changed || folded != value;
+                children.push(folded);
+            }
+            if changed {
+                let base = a.xs.len();
+                a.xs.extend(children.as_slice());
+                if tuple {
+                    e.a = base;
+                } else {
+                    e.b = base;
+                }
+                let replacement = a.exs.len();
+                a.exs.push(e);
+                return replacement;
+            }
+        } else if e.kind == X_UNARY {
+            // The parser gives a fixed-type literal a conversion wrapper
+            // around a zero-width operand. Its checked type is available at
+            // the wrapper's full source span.
+            let mut literal = a.ex(e.b);
+            if literal.kind == X_LITERAL && literal.s0 == e.s0 && literal.s0 == literal.s1 {
+                let op = n32(e.a);
+                let fixed_integer = literal.a == Lit::Int
+                    && names.has_prefix(op, WIDEN_LITERAL_PREFIX.as_bytes());
+                let fixed_float = literal.a == Lit::Float
+                    && names.has_prefix(op, FLOAT_LITERAL_PREFIX.as_bytes());
+                let ty = world.expr_type(e.s0, e.s1);
+                if (fixed_integer || fixed_float)
+                    && scalar_encodes(in types, in world, literal, false, ty)
+                {
+                    literal.s1 = e.s1;
+                    let replacement = a.exs.len();
+                    a.exs.push(literal);
+                    return replacement;
+                }
+            }
+            let folded = self.expression(inout a, in names, in types, in world, e.b, next);
+            if folded == NONE64 {
+                return NONE64;
+            }
+            if folded != e.b {
+                e.b = folded;
+                let replacement = a.exs.len();
+                a.exs.push(e);
+                return replacement;
+            }
+        }
+        id
+    }
+
+    fn block(
+        inout self,
+        inout a: Ast,
+        in names: Names,
+        in types: Types,
+        in world: World,
+        e: Ex,
+        depth: u64
+    ) -> u64 {
+        for i in 0..e.n {
+            let at = e.a +% i *% BLOCK_STATEMENT_WORDS;
+            let pat = a.pt(xs(in a, at +% BLOCK_STATEMENT_PATTERN_OFFSET));
+            if xs(in a, at) == 0 || pat.kind != Pat::Bind {
+                return NONE64;
+            }
+            let value = xs(in a, at +% BLOCK_STATEMENT_VALUE_OFFSET);
+            let value_expr = a.ex(value);
+            let ty = world.expr_type(value_expr.s0, value_expr.s1);
+            let folded = self.expression(inout a, in names, in types, in world, value, depth);
+            if folded == NONE64 || !encodes(in a, in names, in types, in world, folded, ty, depth) {
+                return NONE64;
+            }
+            self.bindings.push(ConstantBinding { name: pat.a, value: folded });
+        }
+        self.expression(inout a, in names, in types, in world, e.b, depth)
+    }
+}
+
 /// `arrays::lower_world`'s table reads: every argument-free call of a
 /// constant aggregate that encodes calls `$table$NAME` instead.
 pub fn lower_table_reads(inout a: Ast, inout names: Names, in types: Types, in world: World) {
     // The table constants, as their `$table$` names by symbol (+ 1).
     let mut tables = ChunkSeq::new[u32]();
+    let mut normalized = ChunkSeq::new[bool]();
+    normalized.resize(a.fns.len(), false);
+    let mut normalizer = ConstantNormalizer {
+        bindings: ChunkSeq::new[ConstantBinding](),
+        first_binding: 0,
+        normalized: normalized
+    };
     let mut any = false;
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
@@ -303,7 +498,7 @@ pub fn lower_table_reads(inout a: Ast, inout names: Names, in types: Types, in w
             continue;
         }
         if !aggregate(in types, in world, f.result)
-            || !encodes(in a, in names, in types, in world, f.body, f.result, 0)
+            || !normalizer.normalize(inout a, in names, in types, in world, fi, 0)
         {
             continue;
         }

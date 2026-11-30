@@ -1666,9 +1666,18 @@ fn stage2_reads_aggregate_constants_from_static_data() {
         let compiler = stage_a(&dir);
         let source = r#"
 copy struct Board { row: [u64; 2], low: i64 }
-const ROW: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_323b];
-const SOURCE: Board = Board { row: ROW, low: -4 };
 const ALIAS: Board = SOURCE;
+const SOURCE: Board = {
+    let row = ROW;
+    let low: i64 = -4;
+    Board { row, low }
+};
+const ROW: [u64; 2] = {
+    let word = 0x0123_4567_89ab_cdefu64;
+    let first = word;
+    let word = 0xfedc_ba98_7654_323bu64;
+    [first, word]
+};
 fn main() -> u64 {
     let mut local = ALIAS;
     local.row[0] = 0;
