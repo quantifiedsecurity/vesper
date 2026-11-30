@@ -1262,6 +1262,45 @@ fn lowering_matches_rust_on_the_corpus() {
 }
 
 #[test]
+fn short_lived_frame_slots_match_rust() {
+    let mut source = String::from(
+        "fn work(x: u64, choose: bool) -> u64 { let part = if choose { let mut value = x;",
+    );
+    for _ in 0..32 {
+        source.push_str("value = wrapping_add(value, 1);");
+    }
+    source.push_str(
+        "value } else { x }; wrapping_add(part, x) }
+         fn main() -> (u64, u64) { (work(5, true), work(5, false)) }",
+    );
+
+    let parsed = vesper::parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut options = verified::Options::new(verified::Target::X86_64_LINUX);
+    options.optimize = false;
+    let (program, sites, lowered) =
+        verified::lowering_for_test(&checked.world, "main", &options).unwrap();
+    assert!(!sites);
+    assert!(lowered.is_ok(), "{lowered:?}");
+    let rust = rust_lowering_text(&lowered);
+    let (_, rows) = lowered
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name == "work")
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| matches!(row, Lir::Enter { words } if *words <= 12))
+    );
+    let input = lowering_input(&checked.world, &program, "main", &options).unwrap();
+    let port = package().entry("lowering_text", false).text(&input);
+    assert_eq!(first_difference(&rust, &port), None);
+}
+
+#[test]
 fn lexical_region_capabilities_match_rust() {
     let lower = package().entry("lowering_text", false);
     for path in [

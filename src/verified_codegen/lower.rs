@@ -2704,8 +2704,8 @@ impl FnLower<'_> {
                 div0: TrapKind::DivisionByZero.label(),
             })?;
         }
-        let words = self
-            .next_slot
+        let slots = compact_frame(&mut self.rows, self.next_slot);
+        let words = slots
             .checked_add(self.out_words)
             .filter(|n| *n <= super::MAX_FRAME_WORDS)
             .ok_or_else(|| VerifiedError::Limit(format!("frame of '{}'", self.f.name)))?;
@@ -2719,7 +2719,7 @@ impl FnLower<'_> {
         }
         Ok(Lowered {
             rows: self.rows,
-            slots: self.next_slot,
+            slots,
             out_words: out,
         })
     }
@@ -2728,38 +2728,49 @@ impl FnLower<'_> {
 /// Slot `s` lives at frame word `out + s` (the outgoing area is at the bottom
 /// of the frame).
 fn relocate(row: &mut Lir, out: u32) {
+    visit_slots(row, |slot, _| *slot += out);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotAccess {
+    Read,
+    Write,
+}
+
+// Visit reads before the optional write. All operands address individual
+// words of the current frame. LoadPtr/StorePtr address the separate heap.
+fn visit_slots(row: &mut Lir, mut visit: impl FnMut(&mut Slot, SlotAccess)) {
+    use SlotAccess::{Read, Write};
     match row {
-        Lir::Const { dst, .. } | Lir::LoadOut { dst, .. } | Lir::LoadIn { dst, .. } => *dst += out,
+        Lir::Const { dst, .. } | Lir::LoadOut { dst, .. } | Lir::LoadIn { dst, .. } => {
+            visit(dst, Write)
+        }
         Lir::Move { dst, src } => {
-            *dst += out;
-            *src += out;
+            visit(src, Read);
+            visit(dst, Write);
         }
         Lir::Arith { dst, a, b, .. }
         | Lir::Wrapping { dst, a, b, .. }
-        | Lir::Compare { dst, a, b, .. } => {
-            *dst += out;
-            *a += out;
-            *b += out;
+        | Lir::Compare { dst, a, b, .. }
+        | Lir::FArith { dst, a, b, .. }
+        | Lir::FCompare { dst, a, b, .. } => {
+            visit(a, Read);
+            visit(b, Read);
+            visit(dst, Write);
         }
-        Lir::FArith { dst, a, b, .. } | Lir::FCompare { dst, a, b, .. } => {
-            *dst += out;
-            *a += out;
-            *b += out;
+        Lir::Neg { dst, a, .. }
+        | Lir::Not { dst, a }
+        | Lir::FNeg { dst, a }
+        | Lir::LoadPtr { dst, ptr: a, .. } => {
+            visit(a, Read);
+            visit(dst, Write);
         }
-        Lir::Neg { dst, a, .. } | Lir::Not { dst, a } | Lir::FNeg { dst, a } => {
-            *dst += out;
-            *a += out;
-        }
-        Lir::StoreOut { src, .. } | Lir::StoreIn { src, .. } => *src += out,
-        Lir::LoadPtr { dst, ptr, .. } => {
-            *dst += out;
-            *ptr += out;
-        }
+        Lir::StoreOut { src, .. } | Lir::StoreIn { src, .. } => visit(src, Read),
         Lir::StorePtr { ptr, src, .. } => {
-            *ptr += out;
-            *src += out;
+            visit(ptr, Read);
+            visit(src, Read);
         }
-        Lir::BranchZero { cond, .. } => *cond += out,
+        Lir::BranchZero { cond, .. } => visit(cond, Read),
         Lir::Call { .. }
         | Lir::Label(_)
         | Lir::Jump(_)
@@ -2768,6 +2779,81 @@ fn relocate(row: &mut Lir, out: u32) {
         | Lir::Trap(_)
         | Lir::Scope { .. } => {}
     }
+}
+
+#[derive(Clone, Default)]
+struct SlotLifetime {
+    first: Option<usize>,
+    last: Option<usize>,
+    region: usize,
+    pinned: bool,
+    home: Slot,
+}
+
+fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
+    use SlotAccess::{Read, Write};
+    let mut lives = vec![SlotLifetime::default(); slots as usize];
+    let mut region = 0;
+    for (index, row) in rows.iter_mut().enumerate() {
+        if matches!(row, Lir::Label(_)) {
+            region += 1;
+        }
+        visit_slots(row, |slot, access| {
+            let life = &mut lives[*slot as usize];
+            if life.first.is_none() {
+                life.first = Some(index);
+                life.region = region;
+                life.pinned = access == Read;
+            } else if life.region != region || access == Write {
+                life.pinned = true;
+            }
+            life.last = Some(index);
+        });
+        if matches!(
+            row,
+            Lir::Jump(_) | Lir::BranchZero { .. } | Lir::Return | Lir::Trap(_)
+        ) {
+            region += 1;
+        }
+    }
+    // Fixed homes handle multiple definitions, read-before-write and values
+    // that cross a branch. Local intervals cannot be entered after their
+    // definition, since every jump target is a region boundary.
+    let mut next = 0;
+    for life in &mut lives {
+        if life.pinned {
+            life.home = next;
+            next += 1;
+        }
+    }
+    let mut free = Vec::new();
+    for (index, row) in rows.iter_mut().enumerate() {
+        visit_slots(row, |slot, _| {
+            let life = &mut lives[*slot as usize];
+            if !life.pinned && life.first == Some(index) {
+                life.home = free.pop().unwrap_or_else(|| {
+                    let home = next;
+                    next += 1;
+                    home
+                });
+                life.first = None;
+            }
+        });
+        // Release after the row, so operands used by one row stay distinct.
+        visit_slots(row, |slot, _| {
+            let life = &mut lives[*slot as usize];
+            if !life.pinned && life.last == Some(index) {
+                free.push(life.home);
+                life.last = None;
+            }
+        });
+    }
+    if next < slots {
+        for row in rows {
+            visit_slots(row, |slot, _| *slot = lives[*slot as usize].home);
+        }
+    }
+    next
 }
 
 /// Lower one planned function to slot IR.

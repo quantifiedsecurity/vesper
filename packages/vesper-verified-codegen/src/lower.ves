@@ -4527,7 +4527,8 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         fl.stubs.clear();
         push(inout fl, lir(LIR_SCOPE, 0, 0, widen_u64(T_OVERFLOW), widen_u64(T_DIV0), 0));
     }
-    let words = add(fl.next_slot, fl.out_words);
+    let slots = compact_frame(inout fl.rows, fl.next_slot);
+    let words = add(slots, fl.out_words);
     if words > MAX_FRAME_WORDS {
         let mut d = tx("frame of '");
         lw.put_sym(f.name, inout d);
@@ -4651,14 +4652,22 @@ fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64, nres: u64) eff 
     push(inout fl, lir(LIR_TRAP, T_UNREACHABLE, 0, 0, 0, 0));
 }
 
-// `relocate`: slot `s` lives at frame word `out + s`.
-fn relocate(r: Lir, out: u64) -> Lir {
+const SLOT_F1: u8 = 1;
+const SLOT_F2: u8 = 2;
+const SLOT_F3: u8 = 4;
+
+// The masks of frame fields read and written by a row. A write always
+// uses f1. The reads use ascending field order, before any write.
+fn slot_fields(r: Lir) -> (u8, u8) {
     let t = r.tag;
-    if t == LIR_CONST || t == LIR_LOAD_OUT || t == LIR_LOAD_IN || t == LIR_BRANCH_ZERO {
-        return lir(t, r.op, r.kind, add(r.f1, out), r.f2, r.f3);
+    if t == LIR_CONST || t == LIR_LOAD_OUT || t == LIR_LOAD_IN {
+        return (0, SLOT_F1);
+    }
+    if t == LIR_BRANCH_ZERO {
+        return (SLOT_F1, 0);
     }
     if t == LIR_MOVE || t == LIR_NEG || t == LIR_NOT || t == LIR_FNEG || t == LIR_LOAD_PTR {
-        return lir(t, r.op, r.kind, add(r.f1, out), add(r.f2, out), r.f3);
+        return (SLOT_F2, SLOT_F1);
     }
     if t == LIR_ARITH
         || t == LIR_WRAPPING
@@ -4666,15 +4675,190 @@ fn relocate(r: Lir, out: u64) -> Lir {
         || t == LIR_FARITH
         || t == LIR_FCOMPARE
     {
-        return lir(t, r.op, r.kind, add(r.f1, out), add(r.f2, out), add(r.f3, out));
+        return (SLOT_F2 | SLOT_F3, SLOT_F1);
     }
     if t == LIR_STORE_OUT || t == LIR_STORE_IN {
-        return lir(t, r.op, r.kind, r.f1, add(r.f2, out), r.f3);
+        return (SLOT_F2, 0);
     }
     if t == LIR_STORE_PTR {
-        return lir(t, r.op, r.kind, add(r.f1, out), r.f2, add(r.f3, out));
+        return (SLOT_F1 | SLOT_F3, 0);
     }
-    r
+    (0, 0)
+}
+
+// `relocate`: slot `s` lives at frame word `out + s`.
+fn relocate(r: Lir, out: u64) -> Lir {
+    let (reads, writes) = slot_fields(r);
+    let fields = reads | writes;
+    lir(
+        r.tag,
+        r.op,
+        r.kind,
+        if fields & SLOT_F1 != 0 {
+            add(r.f1, out)
+        } else {
+            r.f1
+        },
+        if fields & SLOT_F2 != 0 {
+            add(r.f2, out)
+        } else {
+            r.f2
+        },
+        if fields & SLOT_F3 != 0 {
+            add(r.f3, out)
+        } else {
+            r.f3
+        }
+    )
+}
+
+copy struct SlotLifetime {
+    first: u64,
+    last: u64,
+    region: u64,
+    pinned: bool,
+    home: u64
+}
+
+fn empty_slot_lifetime() -> SlotLifetime {
+    SlotLifetime { first: NONE, last: NONE, region: 0, pinned: false, home: 0 }
+}
+
+fn slot_lifetime(in lives: ChunkSeq[SlotLifetime], slot: u64) -> SlotLifetime {
+    lives.try_get(slot).unwrap_or(empty_slot_lifetime())
+}
+
+fn record_slot(
+    inout lives: ChunkSeq[SlotLifetime],
+    slot: u64,
+    index: u64,
+    region: u64,
+    write: bool
+) {
+    let mut life = slot_lifetime(in lives, slot);
+    if life.first == NONE {
+        life.first = index;
+        life.region = region;
+        life.pinned = !write;
+    } else if life.region != region || write {
+        life.pinned = true;
+    }
+    life.last = index;
+    let _ = lives.try_set(slot, life);
+}
+
+fn release_slot(
+    inout lives: ChunkSeq[SlotLifetime],
+    inout free: ChunkSeq[u64],
+    slot: u64,
+    index: u64
+) {
+    let mut life = slot_lifetime(in lives, slot);
+    if !life.pinned && life.last == index {
+        free.push(life.home);
+        life.last = NONE;
+        let _ = lives.try_set(slot, life);
+    }
+}
+
+fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
+    let mut lives = ChunkSeq::with_capacity[SlotLifetime](slots);
+    for _ in 0..slots {
+        lives.push(empty_slot_lifetime());
+    }
+    let mut region: u64 = 0;
+    for i in 0..rows.len() {
+        let r = match rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if r.tag == LIR_LABEL {
+            region = inc(region);
+        }
+        let (reads, writes) = slot_fields(r);
+        if reads & SLOT_F1 != 0 {
+            record_slot(inout lives, r.f1, i, region, false);
+        }
+        if reads & SLOT_F2 != 0 {
+            record_slot(inout lives, r.f2, i, region, false);
+        }
+        if reads & SLOT_F3 != 0 {
+            record_slot(inout lives, r.f3, i, region, false);
+        }
+        if writes != 0 {
+            record_slot(inout lives, r.f1, i, region, true);
+        }
+        if r.tag == LIR_JUMP
+            || r.tag == LIR_BRANCH_ZERO
+            || r.tag == LIR_RETURN
+            || r.tag == LIR_TRAP
+        {
+            region = inc(region);
+        }
+    }
+    let mut next: u64 = 0;
+    for slot in 0..slots {
+        let mut life = slot_lifetime(in lives, slot);
+        if life.pinned {
+            life.home = next;
+            next = inc(next);
+            let _ = lives.try_set(slot, life);
+        }
+    }
+    let mut free = ChunkSeq::new[u64]();
+    for i in 0..rows.len() {
+        let r = match rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let (reads, writes) = slot_fields(r);
+        if writes != 0 {
+            let mut life = slot_lifetime(in lives, r.f1);
+            if !life.pinned && life.first == i {
+                match free.pop() {
+                    Option::Some(home) => life.home = home,
+                    Option::None => {
+                        life.home = next;
+                        next = inc(next);
+                    },
+                }
+                let _ = lives.try_set(r.f1, life);
+            }
+        }
+        if reads & SLOT_F1 != 0 {
+            release_slot(inout lives, inout free, r.f1, i);
+        }
+        if reads & SLOT_F2 != 0 {
+            release_slot(inout lives, inout free, r.f2, i);
+        }
+        if reads & SLOT_F3 != 0 {
+            release_slot(inout lives, inout free, r.f3, i);
+        }
+        if writes != 0 {
+            release_slot(inout lives, inout free, r.f1, i);
+        }
+    }
+    if next < slots {
+        for i in 0..rows.len() {
+            let mut r = match rows.try_get(i) {
+                Option::Some(r) => r,
+                Option::None => continue,
+            };
+            let (reads, writes) = slot_fields(r);
+            let fields = reads | writes;
+            if fields & SLOT_F1 != 0 {
+                r.f1 = slot_lifetime(in lives, r.f1).home;
+            }
+            if fields & SLOT_F2 != 0 {
+                r.f2 = slot_lifetime(in lives, r.f2).home;
+            }
+            if fields & SLOT_F3 != 0 {
+                r.f3 = slot_lifetime(in lives, r.f3).home;
+            }
+            let _ = rows.try_set(i, r);
+        }
+    }
+    next
 }
 
 // ----- the entry ----------------------------------------------------------------
