@@ -3,7 +3,8 @@ use @vesper/codegen-freestanding::codes::{
 };
 use @vesper/codegen-freestanding::obj::{section_header};
 use @vesper/codegen-freestanding::util::{align_up, grow, push16, push32, push64, put64};
-use self::scalar::{PLT_CALL};
+use self::scalar::{PLT_CALL, X86_FUNCTION_GOT};
+use self::aarch64::{ARM64_CALL, ARM64_FUNCTION_GOT_LOAD, ARM64_FUNCTION_GOT_PAGE};
 
 // The words start with the symbol count, followed by a size and alignment
 // for each payload section. Zero alignment omits the section.
@@ -22,6 +23,11 @@ const SECTION_WORDS: u64 = 2;
 const SYMBOL_COUNT: u64 = 0;
 const SECTION_START: u64 = 1;
 const HEADER_WORDS: u64 = SECTION_START + SECTION_COUNT * SECTION_WORDS;
+// The high bit introduces a count and size/alignment pairs for individual
+// .text.subsection sections immediately after the fixed section descriptors.
+// These requests group relocation records by ascending source section.
+const HAS_TEXT_SUBSECTIONS: u64 = 0x8000000000000000;
+const SUBSECTION_START: u64 = HEADER_WORDS + 1;
 const SYMBOL_WORDS: u64 = 6;
 const SYM_NAME: u64 = 0;
 const SYM_NAME_SIZE: u64 = 1;
@@ -31,20 +37,22 @@ const SYM_KIND: u64 = 4;
 const SYM_SECTION: u64 = 5;
 const NO_SECTION: u64 = 0xffffffffffffffff;
 const LOCAL: u64 = 0;
-const EXPORTED: u64 = 1;
-const UNDEFINED: u64 = 2;
+pub const EXPORTED: u64 = 1;
+pub const UNDEFINED: u64 = 2;
 const HIDDEN: u64 = 3;
 const FILE: u64 = 4;
-const RELOC_WORDS: u64 = 5;
+const WEAK_DEFINED: u64 = 5;
+const WEAK_UNDEFINED: u64 = 6;
+pub const RELOC_WORDS: u64 = 5;
 const RELOC_SOURCE: u64 = 0;
-const RELOC_OFFSET: u64 = 1;
-const RELOC_SYMBOL: u64 = 2;
-const RELOC_KIND: u64 = 3;
+pub const RELOC_OFFSET: u64 = 1;
+pub const RELOC_SYMBOL: u64 = 2;
+pub const RELOC_KIND: u64 = 3;
 const RELOC_ADDEND: u64 = 4;
 const ABS64: u64 = 1;
 const PC32: u64 = 2;
-const PLT32: u64 = 3;
-const GOTPCREL: u64 = 4;
+pub const PLT32: u64 = 3;
+pub const GOTPCREL: u64 = 4;
 
 const EM_X86_64: u16 = 62;
 const R_X86_64_64: u64 = 1;
@@ -68,7 +76,7 @@ const CALL_RELOCATION_WORDS: u64 = 3;
 const CALL_RELOCATION_KIND: u64 = 1;
 const CALL_RELOCATION_SYMBOL: u64 = 2;
 
-copy struct TextSymbol {
+pub copy struct TextSymbol {
     name: u64,
     name_length: u64,
     offset: u64,
@@ -76,15 +84,43 @@ copy struct TextSymbol {
     linkage: u64,
 }
 
-pub struct X86TextObject {
+pub struct TextObject {
+    aarch64: bool,
     text: ChunkSeq[u8],
     names: ChunkSeq[u8],
     symbols: ChunkSeq[TextSymbol],
     relocations: ChunkSeq[u64],
 }
 
+pub struct X86TextObject {
+    object: TextObject
+}
+
 pub fn x86_text_object() -> X86TextObject {
-    X86TextObject {
+    X86TextObject { object: text_object(false) }
+}
+
+impl X86TextObject {
+    pub fn add_function(
+        inout self,
+        in code: Slice[u8],
+        in name: Slice[u8],
+        in calls: Slice[u64],
+        exported: bool
+    ) -> bool {
+        self.object.add_function(in code, in name, in calls, exported)
+    }
+    pub fn add_import(inout self, in name: Slice[u8]) -> bool {
+        self.object.add_import(in name)
+    }
+    pub fn write(in self) -> ChunkSeq[u8] {
+        self.object.write()
+    }
+}
+
+pub fn text_object(aarch64: bool) -> TextObject {
+    TextObject {
+        aarch64: aarch64,
         text: ChunkSeq::new[u8](),
         names: ChunkSeq::new[u8](),
         symbols: ChunkSeq::new[TextSymbol](),
@@ -92,7 +128,7 @@ pub fn x86_text_object() -> X86TextObject {
     }
 }
 
-impl X86TextObject {
+impl TextObject {
     // Relocation targets are insertion-order symbol IDs, including functions
     // and imports which have yet to be added to this object.
     pub fn add_function(
@@ -110,16 +146,31 @@ impl X86TextObject {
         for i in 0..(calls.len() / CALL_RELOCATION_WORDS) {
             let at = wrapping_mul(i, CALL_RELOCATION_WORDS);
             let offset = word(in calls, at);
-            if word(in calls, wrapping_add(at, CALL_RELOCATION_KIND)) != PLT_CALL
-                || !fits(offset, PC32_FIELD_BYTES, code.len())
-            {
+            let encoded = word(in calls, wrapping_add(at, CALL_RELOCATION_KIND));
+            let (kind, width, addend) = if self.aarch64 {
+                let kind = match encoded {
+                    ARM64_CALL => R_AARCH64_CALL26,
+                    ARM64_FUNCTION_GOT_PAGE => R_AARCH64_ADR_GOT_PAGE,
+                    ARM64_FUNCTION_GOT_LOAD => R_AARCH64_LD64_GOT_LO12_NC,
+                    _ => return false,
+                };
+                (kind, AARCH64_INSTRUCTION_BYTES, 0)
+            } else {
+                let kind = match encoded {
+                    PLT_CALL => PLT32,
+                    X86_FUNCTION_GOT => GOTPCREL,
+                    _ => return false,
+                };
+                (kind, PC32_FIELD_BYTES, wrapping_sub(0, PC32_FIELD_BYTES))
+            };
+            if !fits(offset, width, code.len()) {
                 return false;
             }
             relocations.push(TEXT);
             relocations.push(wrapping_add(base, offset));
             relocations.push(word(in calls, wrapping_add(at, CALL_RELOCATION_SYMBOL)));
-            relocations.push(PLT32);
-            relocations.push(wrapping_sub(0, PC32_FIELD_BYTES));
+            relocations.push(kind);
+            relocations.push(addend);
         }
         self.symbols.push(TextSymbol {
             name: self.names.len(),
@@ -154,7 +205,13 @@ impl X86TextObject {
         let mut words = ChunkSeq::new[u64]();
         words.push(self.symbols.len());
         words.push(size);
-        words.push(1);
+        words.push(
+            if self.aarch64 {
+                AARCH64_INSTRUCTION_BYTES
+            } else {
+                1
+            }
+        );
         for section in RODATA..SECTION_COUNT {
             words.push(0);
             words.push(0);
@@ -182,7 +239,7 @@ impl X86TextObject {
         let mut bytes = ChunkSeq::new[u8]();
         bytes.extend(in self.text.as_slice());
         bytes.extend(in self.names.as_slice());
-        write_elf(in words.as_slice(), in bytes.as_slice(), false)
+        write_elf(in words.as_slice(), in bytes.as_slice(), self.aarch64)
     }
 }
 
@@ -228,7 +285,8 @@ fn make_symbols(
     in bytes: Slice[u8],
     in sections: ChunkSeq[Layout],
     payload_size: u64,
-    count: u64
+    count: u64,
+    symbol_start: u64
 ) -> Option[Symbols] {
     let mut table = ChunkSeq::new[u8]();
     let mut names = ChunkSeq::new[u8]();
@@ -242,19 +300,23 @@ fn make_symbols(
     let symbol_passes: u64 = 2;
     for pass in 0..symbol_passes {
         for index in 0..count {
-            let at = wrapping_add(HEADER_WORDS, wrapping_mul(index, SYMBOL_WORDS));
+            let at = wrapping_add(symbol_start, wrapping_mul(index, SYMBOL_WORDS));
             let kind = word(in words, wrapping_add(at, SYM_KIND));
             let file = kind == FILE;
             let local = kind == LOCAL || file;
             if local != (pass == local_pass) {
                 continue;
             }
-            let undefined = kind == UNDEFINED;
+            let undefined = kind == UNDEFINED || kind == WEAK_UNDEFINED;
             let value = word(in words, wrapping_add(at, SYM_VALUE));
             let size = word(in words, wrapping_add(at, SYM_SIZE));
             let name_at = word(in words, wrapping_add(at, SYM_NAME));
             let name_size = word(in words, wrapping_add(at, SYM_NAME_SIZE));
-            let supported = local || undefined || kind == EXPORTED || kind == HIDDEN;
+            let supported = local
+                || undefined
+                || kind == EXPORTED
+                || kind == HIDDEN
+                || kind == WEAK_DEFINED;
             let ordinal = word(in words, wrapping_add(at, SYM_SECTION));
             let section = if undefined || file {
                 if ordinal != NO_SECTION {
@@ -288,12 +350,18 @@ fn make_symbols(
                 }
             }
             let string_offset = append_name(inout names, in name);
-            let binding = if local { Stb::Local } else { Stb::Global };
+            let binding = if local {
+                Stb::Local
+            } else if kind == WEAK_DEFINED || kind == WEAK_UNDEFINED {
+                Stb::Weak
+            } else {
+                Stb::Global
+            };
             let symbol_type = if file {
                 Stt::File
             } else if undefined {
                 Stt::Notype
-            } else if ordinal != TEXT {
+            } else if ordinal != TEXT && ordinal < SECTION_COUNT {
                 STT_OBJECT
             } else {
                 Stt::Func
@@ -327,6 +395,7 @@ fn append_relocations(
     in words: Slice[u64],
     in symbols: Symbols,
     source: u64,
+    section_count: u64,
     in layout: Layout,
     aarch64: bool
 ) -> bool {
@@ -336,7 +405,7 @@ fn append_relocations(
     for index in 0..(words.len() / RELOC_WORDS) {
         let at = wrapping_mul(index, RELOC_WORDS);
         let from = word(in words, wrapping_add(at, RELOC_SOURCE));
-        if from >= SECTION_COUNT {
+        if from >= section_count {
             return false;
         }
         if from != source {
@@ -400,7 +469,8 @@ fn section_name(ordinal: u64) -> Str {
         RODATA => ".rodata",
         RELRO => ".data.rel.ro",
         DATA => ".data",
-        _ => ".bss",
+        BSS => ".bss",
+        _ => ".text.subsection",
     }
 }
 
@@ -409,7 +479,8 @@ fn relocation_name(ordinal: u64) -> Str {
         TEXT => ".rela.text",
         RODATA => ".rela.rodata",
         RELRO => ".rela.data.rel.ro",
-        _ => ".rela.data",
+        DATA => ".rela.data",
+        _ => ".rela.text.subsection",
     }
 }
 
@@ -434,9 +505,25 @@ fn header(inout r#out: ChunkSeq[u8], aarch64: bool) {
 }
 
 pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> ChunkSeq[u8] {
-    let count = word(in words, SYMBOL_COUNT);
-    if words.len() < HEADER_WORDS
-        || count > wrapping_sub(words.len(), HEADER_WORDS) / SYMBOL_WORDS
+    let tagged_count = word(in words, SYMBOL_COUNT);
+    let extended = (tagged_count & HAS_TEXT_SUBSECTIONS) != 0;
+    let count = tagged_count & wrapping_sub(HAS_TEXT_SUBSECTIONS, 1);
+    let extra = if extended {
+        word(in words, HEADER_WORDS)
+    } else {
+        0
+    };
+    if extended && (extra == 0 || extra >= Shn::Loreserve) {
+        return ChunkSeq::new[u8]();
+    }
+    let section_count = wrapping_add(SECTION_COUNT, extra);
+    let symbol_start = if extended {
+        wrapping_add(SUBSECTION_START, wrapping_mul(extra, SECTION_WORDS))
+    } else {
+        HEADER_WORDS
+    };
+    if words.len() < symbol_start
+        || count > wrapping_sub(words.len(), symbol_start) / SYMBOL_WORDS
         || count >= MAX_STRING_OFFSET
     {
         return ChunkSeq::new[u8]();
@@ -445,11 +532,16 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
     header(inout r#out, aarch64);
     let mut names = ChunkSeq::new[u8]();
     names.push(0);
-    let mut sections = ChunkSeq::with_capacity[Layout](SECTION_COUNT);
+    let mut sections = ChunkSeq::with_capacity[Layout](section_count);
     let mut next_index: u64 = 1;
     let mut payload: u64 = 0;
-    for ordinal in 0..SECTION_COUNT {
-        let at = wrapping_add(SECTION_START, wrapping_mul(ordinal, SECTION_WORDS));
+    for ordinal in 0..section_count {
+        let start = if ordinal >= SECTION_COUNT {
+            wrapping_add(SECTION_START, 1)
+        } else {
+            SECTION_START
+        };
+        let at = wrapping_add(start, wrapping_mul(ordinal, SECTION_WORDS));
         let size = word(in words, at);
         let alignment = word(in words, wrapping_add(at, 1));
         let mut layout = Layout {
@@ -463,7 +555,7 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
             rela_name: 0
         };
         if alignment == 0 {
-            if ordinal == TEXT || size != 0 {
+            if ordinal == TEXT || ordinal >= SECTION_COUNT || size != 0 {
                 return ChunkSeq::new[u8]();
             }
         } else {
@@ -487,12 +579,23 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
         }
         sections.push(layout);
     }
-    let symbols = match make_symbols(in words, in bytes, in sections, payload, count) {
+    let symbols = match make_symbols(
+        in words,
+        in bytes,
+        in sections,
+        payload,
+        count,
+        symbol_start
+    ) {
         Option::Some(symbols) => symbols,
         Option::None => return ChunkSeq::new[u8](),
     };
-    let reloc_start = wrapping_add(HEADER_WORDS, wrapping_mul(count, SYMBOL_WORDS));
-    for ordinal in 0..SECTION_COUNT {
+    let reloc_start = wrapping_add(symbol_start, wrapping_mul(count, SYMBOL_WORDS));
+    if wrapping_sub(words.len(), reloc_start) % RELOC_WORDS != 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut cursor = reloc_start;
+    for ordinal in 0..section_count {
         let mut layout = sections
             .try_get(ordinal)
             .unwrap_or(Layout {
@@ -506,11 +609,19 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
                 rela_name: 0
             });
         let start = pad(inout r#out, ELF_WORD_ALIGNMENT);
+        let first = cursor;
+        if extended {
+            while cursor < words.len() && word(in words, cursor) == ordinal {
+                cursor = wrapping_add(cursor, RELOC_WORDS);
+            }
+        }
+        let last = if extended { cursor } else { words.len() };
         if !append_relocations(
             inout r#out,
-            in words[reloc_start..words.len()],
+            in words[first..last],
             in symbols,
             ordinal,
+            section_count,
             in layout,
             aarch64
         ) {
@@ -523,6 +634,9 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
             let _ = sections.try_set(ordinal, layout);
             next_index = wrapping_add(next_index, 1);
         }
+    }
+    if extended && cursor != words.len() {
+        return ChunkSeq::new[u8]();
     }
     let symbol_section = next_index;
     let strings_section = wrapping_add(symbol_section, 1);
@@ -539,13 +653,16 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
     let section_names_name = append_name(inout names, in ".shstrtab".as_bytes());
     r#out.extend(in names.as_slice());
 
-    // The fixed payload set plus its relocation sections always fits one byte.
-    let _ = r#out.try_set(Ehdr::Shnum, wrapping_u8(wrapping_add(names_section, 1)));
-    let _ = r#out.try_set(Ehdr::Shstrndx, wrapping_u8(names_section));
+    let total_sections = wrapping_add(names_section, 1);
+    if total_sections >= Shn::Loreserve {
+        return ChunkSeq::new[u8]();
+    }
+    let _ = r#out.try_write_u16_le(Ehdr::Shnum, wrapping_u16(total_sections));
+    let _ = r#out.try_write_u16_le(Ehdr::Shstrndx, wrapping_u16(names_section));
     let headers = pad(inout r#out, ELF_WORD_ALIGNMENT);
     put64(inout r#out, Ehdr::Shoff, headers);
     let _ = grow(inout r#out, Shdr::Bytes);
-    for ordinal in 0..SECTION_COUNT {
+    for ordinal in 0..section_count {
         match sections.try_get(ordinal) {
             Option::Some(layout) => {
                 if layout.index == 0 {
@@ -556,10 +673,12 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
                 } else {
                     Sht::Progbits
                 };
-                let flags: u64 = match ordinal {
-                    TEXT => Shf::Alloc | Shf::Execinstr,
-                    RODATA => Shf::Alloc,
-                    _ => Shf::Alloc | Shf::Write,
+                let flags: u64 = if ordinal == TEXT || ordinal >= SECTION_COUNT {
+                    Shf::Alloc | Shf::Execinstr
+                } else if ordinal == RODATA {
+                    Shf::Alloc
+                } else {
+                    Shf::Alloc | Shf::Write
                 };
                 section_header(
                     inout r#out,
@@ -577,7 +696,7 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
             Option::None => return ChunkSeq::new[u8](),
         };
     }
-    for ordinal in 0..SECTION_COUNT {
+    for ordinal in 0..section_count {
         match sections.try_get(ordinal) {
             Option::Some(layout) => {
                 if layout.rela_size != 0 {

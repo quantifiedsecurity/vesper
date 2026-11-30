@@ -8,6 +8,7 @@
 use @vesper/check-data::util::{add, copy_seq, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-data::input::{Ctx, Reader};
+use @vesper/check-data::types::{Types, TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/place-ir::codes::{Lit, Pat};
 
 const NONE32: u32 = 4294967295;
@@ -35,7 +36,7 @@ const X_RANGE: u8 = 17;
 const X_BREAK: u8 = 18;
 const X_CONTINUE: u8 = 19;
 const X_RETURN: u8 = 20;
-const X_CLOSURE: u8 = 21;
+pub const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 // One expression. By kind (lists are ranges of `xs`):
@@ -186,6 +187,57 @@ pub copy struct Eop {
     param_start: u64,
     param_count: u64,
     result: u32,
+}
+
+pub fn handler_return_input(inout types: Types, h: Hd, body: u32, state: u32) -> u32 {
+    if !h.has_state {
+        return body;
+    }
+    let mut pair = ChunkSeq::new[u32]();
+    pair.push(body);
+    pair.push(state);
+    types.tuple(in pair)
+}
+
+// Concrete types of the operation arguments, optional state, and continuation.
+// Typechecking the source clause and lifting it to a function use the same signature.
+pub fn handler_parameters(
+    in a: Ast,
+    inout types: Types,
+    h: Hd,
+    effect: Ef,
+    op: Eop,
+    state: u32,
+    output: u32
+) -> ChunkSeq[u32] {
+    let mut vars = vars_new();
+    for i in 0.. effect.generic_count {
+        if i >= h.arg_ty_count {
+            break;
+        }
+        vars.set(a.egen(add(effect.generic_start, i)), n32(a.x(add(h.arg_ty_start, i))));
+    }
+    let mut params = ChunkSeq::new[u32]();
+    for i in 0..op.param_count {
+        params.push(substitute(inout types, a.param(add(op.param_start, i)).ty, in vars));
+    }
+    let mut args = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    args.push(substitute(inout types, op.result, in vars));
+    passes.push(TyPass::Sink);
+    if h.has_state {
+        params.push(state);
+        args.push(state);
+        passes.push(TyPass::Sink);
+    }
+    let mode = if effect.linear {
+        TyMode::Linear
+    } else {
+        TyMode::Affine
+    };
+    let row = types.node(h.outgoing).r2;
+    params.push(types.mk_with(TyKind::Fn, mode, 0, in args, in passes, output, row, 0));
+    params
 }
 
 // A handler clause: patterns xs[pattern_start..pattern_start+pattern_count], body.

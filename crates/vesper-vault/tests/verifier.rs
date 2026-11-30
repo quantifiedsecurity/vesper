@@ -1,3 +1,5 @@
+#![cfg(feature = "ssa-verifier")]
+
 //! Acceptance and per-rule rejection tests for the §23.5 constant-time
 //! verifier, over real Cranelift functions built with cranelift-frontend.
 

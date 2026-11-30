@@ -33,7 +33,8 @@ use self::ast_lower::{
 use self::collect::{collect_program, collect_program_traits};
 use self::byte_views::{byte_views_valid};
 use self::traits::{
-    DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mono_plan, mono_plan_new
+    DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mark_for_instantiation,
+    mono_plan, mono_plan_new
 };
 use self::facts::{record_failure_ops};
 use self::handler_rows::{infer_handler_rows};
@@ -715,6 +716,7 @@ fn lower_dir_with_modules(
         in mods,
         inout foreign,
         in "",
+        false,
         inout err
     ) {
         Option::Some(front) => front,
@@ -858,6 +860,7 @@ fn front_with_traits(
     in mods: ChunkSeq[AssembledModule],
     inout foreign: Foreign,
     in entry_name: Str,
+    specialize_generics: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[(IrAst, Names, Types, World, DynOut)] {
     // The heap mark before the first pass (0 without Stage 2's heap).
@@ -869,7 +872,18 @@ fn front_with_traits(
     if err.len() != 0 {
         return Option::None;
     }
-    if first.tr.traits.len() == 0 && first.tr.confs.len() == 0 {
+    let mut instances = first.tr.traits.len() != 0 || first.tr.confs.len() != 0;
+    if specialize_generics {
+        for i in 0..first.fns.len() {
+            if let Option::Some(f) = first.fns.try_get(i) {
+                if f.gn != 0 {
+                    mark_for_instantiation(inout first.tr, f.name);
+                    instances = true;
+                }
+            }
+        }
+    }
+    if !instances {
         add_foreign_decls(inout first, inout foreign);
         let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
             sink first,
@@ -905,7 +919,13 @@ fn front_with_traits(
     }
     let mut names = names2;
     let mut types = types2;
-    let plan = mono_plan(in ir1, in tr2, in calls, inout names, inout types);
+    let plan = match mono_plan(in ir1, in tr2, in calls, inout names, inout types) {
+        Option::Some(plan) => plan,
+        Option::None => {
+            err.extend(in "E0615 generic instantiation limit exceeded".as_bytes());
+            return Option::None;
+        },
+    };
     let dyn_objects = dyn_out(in plan, in tr2, inout names);
     let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
         scratch,
@@ -1031,9 +1051,14 @@ pub fn stage2_lower_entry(
         inout entry,
         inout calls,
         inout pairs,
-        false,
+        LowerTarget::Native,
         inout fault
     )
+}
+
+enum LowerTarget: _ {
+    Wasm = 0,
+    Native = 1,
 }
 
 fn stage2_lower_entry_impl(
@@ -1046,7 +1071,7 @@ fn stage2_lower_entry_impl(
     inout entry: u32,
     inout calls: ChunkSeq[CallRow],
     inout pairs: ChunkSeq[Pair],
-    allow_byte_views: bool,
+    target: u8,
     inout fault: (u64, u64)
 ) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
@@ -1114,6 +1139,7 @@ fn stage2_lower_entry_impl(
         in mods,
         inout foreign,
         in entry_name,
+        target == LowerTarget::Native,
         inout detail
     ) {
         Option::Some(front) => front,
@@ -1130,6 +1156,7 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     if contains_byte_strings(in ir_ast0) {
+        let allow_byte_views = target == LowerTarget::Wasm;
         if !allow_byte_views || !byte_views_valid(in ir_ast0, in names_seed, in types_seed) {
             let message = if allow_byte_views {
                 BYTE_STRING_VIEW_CHECK
@@ -1291,7 +1318,7 @@ fn stage2_compile_dir_impl(
         inout entry_sym,
         inout call_rows,
         inout call_pairs,
-        true,
+        LowerTarget::Wasm,
         inout fault
     ) {
         Option::Some(low) => low,

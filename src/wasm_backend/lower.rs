@@ -3234,6 +3234,9 @@ impl<'l, 'a> Emit<'l, 'a> {
                 *n as i64
             }
             Literal::WideInt(n) => {
+                if IntegerKind::from_type(ty) == Some(IntegerKind::U128) {
+                    return Err(self.err(Unsupported::IntegerWidth, format!("integer kind {ty}")));
+                }
                 return Err(WasmError::Invalid(format!("literal {n} does not fit {ty}")));
             }
             Literal::Bool(b) => i64::from(*b),

@@ -14,9 +14,7 @@ use cranelift_codegen::{
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
-use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{cell::RefCell, rc::Rc};
 
@@ -47,6 +45,7 @@ mod float_math;
 /// Lane 27: bare-metal RISC-V and AArch64 images with no runtime.
 #[path = "native_freestanding.rs"]
 pub mod freestanding;
+use vesper_native_link::module as host;
 #[path = "native_function_cache.rs"]
 mod function_cache;
 /// Experimental machine-code swap downstream of CLIF construction.
@@ -1186,8 +1185,8 @@ fn compile<M: Module>(
         &BTreeMap::new(),
     )
 }
-fn compile_jit(
-    m: &mut JITModule,
+fn compile_jit<M: Module>(
+    m: &mut M,
     world: &World,
     entry: &str,
     optimize: bool,
@@ -1699,7 +1698,7 @@ impl DefinitionLinkage {
             // JIT allocations need not be within a signed 32-bit displacement
             // of one another. A final linkage makes Cranelift assume they are
             // colocated; Preemptible is definable without that assumption.
-            // JITModule resolves our defined functions to their compiled ptrs.
+            // The host linker resolves defined functions to their compiled addresses.
             Self::Jit => Linkage::Preemptible,
         }
     }
@@ -1819,14 +1818,11 @@ fn define_instances_observed_with_trace<M: Module>(
     frames: Option<&BTreeMap<String, FramePlan>>,
 ) -> Result<String, String> {
     let _readonly_data = crate::codegen_swap::readonly_data_scope();
-    let _module_kind = crate::codegen_swap::module_kind_scope(
-        std::any::type_name::<M>().ends_with("JITModule"),
-        abi.optimize,
-    );
+    let _module_kind =
+        crate::codegen_swap::module_kind_scope(crate::native::is_host_module::<M>(), abi.optimize);
     let mut clif = String::new();
     let denorm = crate::capability_effects::const_denorm_spans(world);
-    let try_machine =
-        matches!(linkage, DefinitionLinkage::Object) && observer.is_none() && instrument.is_none();
+    let machine_linkage = (observer.is_none() && instrument.is_none()).then_some(linkage);
     let mut deferred_defs = Vec::new();
     let mut fbctx = FunctionBuilderContext::new();
     let mut ctx = m.make_context();
@@ -2077,13 +2073,13 @@ fn define_instances_observed_with_trace<M: Module>(
                 body_gate: Some(body_gate),
             });
         }
-        machine::define(m, define_id, &mut ctx, try_machine)
+        machine::define(m, define_id, &mut ctx, machine_linkage)
             .map_err(|e| format!("native codegen '{name}': {e}"))?;
         m.clear_context(&mut ctx);
     }
     // Lowering can declare runtime helpers. Outline only after it has done
     // so for every instance, keeping function IDs in declaration order.
-    let mut parallel = if try_machine
+    let mut parallel = if matches!(machine_linkage, Some(DefinitionLinkage::Object))
         && !machine::has_encoder()
         && trace_entry.is_none()
         && m.isa().triple().operating_system == target_lexicon::OperatingSystem::Linux
@@ -2179,12 +2175,12 @@ fn define_instances_observed_with_trace<M: Module>(
             }
             continue;
         }
-        machine::define(m, define_id, &mut ctx, try_machine)
+        machine::define(m, define_id, &mut ctx, machine_linkage)
             .map_err(|e| format!("native codegen '{name}': {e}"))?;
         m.clear_context(&mut ctx);
         for (cold_id, cold_key, cold_func) in cold_helpers {
             ctx.func = cold_func;
-            machine::define(m, cold_id, &mut ctx, try_machine)
+            machine::define(m, cold_id, &mut ctx, machine_linkage)
                 .map_err(|e| format!("native codegen '{cold_key}': {e}"))?;
             m.clear_context(&mut ctx);
         }
@@ -2227,7 +2223,7 @@ fn define_instances_observed_with_trace<M: Module>(
             "; {entry_name} (trace wrapper)\n{}\n",
             ctx.func.display()
         ));
-        m.define_function(public_id, &mut ctx)
+        machine::define(m, public_id, &mut ctx, machine_linkage)
             .map_err(|e| format!("native codegen '{entry_name}': {e}"))?;
         m.clear_context(&mut ctx);
     }
@@ -2264,7 +2260,7 @@ pub const MAX_WORD_FUNCTION_ARGS: usize = 8;
 /// [`crate::atomics`]). The module owns the code; the function pointer is
 /// valid while this value lives.
 pub struct WordFunction {
-    _module: JITModule,
+    _module: vesper_native_link::Executable,
     code: usize,
     arity: usize,
 }
@@ -2331,10 +2327,7 @@ impl WordFunction {
             .map_err(str::to_string)?
             .finish(settings::Flags::new(flags))
             .map_err(|e| e.to_string())?;
-        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        register_jit_runtime_symbols(&mut builder, false);
-        keep_code_near(&mut builder);
-        let mut m = JITModule::new(builder);
+        let mut m = host::HostModule::new(isa);
         let (ids, _) = compile_entry(
             &mut m,
             crate::check::IrInput::from_world(world),
@@ -2359,8 +2352,8 @@ impl WordFunction {
         {
             return Err("word function ABI mismatch".into());
         }
-        m.finalize_definitions().map_err(|e| e.to_string())?;
-        let code = m.get_finalized_function(ids[entry]) as usize;
+        let m = m.link(&jit_runtime_symbols(false))?;
+        let code = m.function(ids[entry].as_u32() as usize)? as usize;
         Ok(Self {
             _module: m,
             code,
@@ -2435,50 +2428,32 @@ pub(crate) fn local_symbol(i: usize, key: &str) -> String {
         .collect();
     format!("vesper_function_{i}_{name}")
 }
-/// Keeps a JIT module's code in one contiguous reservation on AArch64 and
-/// x86-64.
-///
-/// Calls between a module's functions are `bl` on AArch64, which reaches
-/// ±128 MiB, and `call rel32` on x86-64, which reaches ±2 GiB. The default
-/// memory provider maps each allocation on its own, and in a long-lived
-/// process (a test that JIT-runs hundreds of programs) the mappings of one
-/// module can land further apart than that, so cranelift-jit aborts on the
-/// call relocation (`compiled_blob.rs`: `diff >> 26` on AArch64,
-/// `i32::try_from` (`PosOverflow`) on x86-64, seen in
-/// `stage2_compiles_compiler_packages` and, on Windows MSVC,
-/// `vesper_rewritten_graphs_stay_on_rust`). An arena keeps every function
-/// of the module within its reservation.
-pub(crate) fn keep_code_near(builder: &mut JITBuilder) {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(JIT_ARENA_BYTES) {
-        builder.memory_provider(Box::new(arena));
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let _ = builder;
-}
-/// The reservation of [`keep_code_near`]: address space only (pages are
-/// committed as the module grows), and short enough that a `bl` from any
-/// byte of it reaches any other.
-#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows)))]
-const JIT_ARENA_BYTES: usize = 120 << 20;
-/// [`keep_code_near`]'s reservation on Windows, where the `region` crate
-/// commits the whole arena up front (`MEM_RESERVE | MEM_COMMIT`), so each
-/// live module charges all of it against the commit limit: smaller than
-/// elsewhere, and still far more than one JIT-run program's code and data.
-#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), windows))]
-const JIT_ARENA_BYTES: usize = 64 << 20;
-pub(crate) fn register_jit_runtime_symbols(builder: &mut JITBuilder, trace_host: bool) {
-    builder.symbol("fmod", native_float_remainder as *const u8);
-    builder.symbol("fmodf", float_math::native_float_remainder_f32 as *const u8);
-    builder.symbols(crate::regions::native_runtime::symbols());
+pub(crate) fn jit_runtime_symbols(
+    trace_host: bool,
+) -> std::collections::HashMap<String, *const u8> {
+    let mut symbols = vec![
+        ("fmod", native_float_remainder as *const u8),
+        ("fmodf", float_math::native_float_remainder_f32 as *const u8),
+    ];
+    symbols.extend(crate::regions::native_runtime::symbols());
     if trace_host {
-        builder.symbols(crate::trace_effects::native_runtime::symbols());
+        symbols.extend(crate::trace_effects::native_runtime::symbols());
     }
-    builder.symbols(crate::tiled::native_runtime::symbols());
-    builder.symbols(crate::seq::native_runtime::symbols());
-    builder.symbols(crate::fip::native_runtime::symbols());
-    builder.symbols(crate::atomics::workers::symbols());
-    builder.symbols(crate::ffi_lowering::jit_symbols());
+    symbols.extend(crate::tiled::native_runtime::symbols());
+    symbols.extend(crate::seq::native_runtime::symbols());
+    symbols.extend(crate::fip::native_runtime::symbols());
+    symbols.extend(crate::atomics::workers::symbols());
+    symbols
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .chain(crate::ffi_lowering::jit_symbols())
+        .collect()
+}
+
+/// Host code uses the process's runtime imports. Object code defines any
+/// required standalone helpers in the artifact.
+pub(crate) fn is_host_module<M: ?Sized>() -> bool {
+    std::any::type_name::<M>().contains(std::any::type_name::<host::HostModule>())
 }
 fn jit_run_entry(
     world: &World,
@@ -2520,10 +2495,7 @@ fn jit_run_entry(
         .map_err(str::to_string)?
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
-    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    register_jit_runtime_symbols(&mut builder, entry_effects == EntryEffects::TraceHost);
-    keep_code_near(&mut builder);
-    let mut m = JITModule::new(builder);
+    let mut m = host::HostModule::new(isa);
     let (ids, _) = compile_entry(
         &mut m,
         crate::check::IrInput::from_world(world),
@@ -2536,8 +2508,10 @@ fn jit_run_entry(
         DefinitionLinkage::Jit,
         &BTreeMap::new(),
     )?;
-    m.finalize_definitions().map_err(|e| e.to_string())?;
-    let code = m.get_finalized_function(ids[entry]);
+    let m = m.link(&jit_runtime_symbols(
+        entry_effects == EntryEffects::TraceHost,
+    ))?;
+    let code = m.function(ids[entry].as_u32() as usize)?;
     // SAFETY: compile() verified the signature and entry arity above. The module
     // owns executable code and remains alive through this call.
     let value = unsafe {
@@ -2599,11 +2573,6 @@ fn jit_run_entry(
     crate::regions::native_runtime::finish().map_err(|e| format!("native region fault: {e}"))?;
     crate::tiled::native_runtime::finish().map_err(|e| format!("native tiled fault: {e}"))?;
     crate::fip::native_runtime::finish();
-    // SAFETY: the result was decoded into an owned value and the runtimes
-    // above have finished, so nothing still points into the module's code
-    // or data. Without this every run would leak its mappings (an arena's
-    // whole reservation on AArch64).
-    unsafe { m.free_memory() };
     sequences?;
     Ok(value)
 }
@@ -2663,12 +2632,9 @@ pub fn script_caller_object(
         return windows::emit_with(isa, "vesper", |m| compile_caller(m, world, entry, imports))
             .map(|(bytes, _)| bytes);
     }
-    let mut builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    builder.per_function_section(true);
-    let mut module = ObjectModule::new(builder);
+    let mut module = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, true)?;
     compile_caller(&mut module, world, entry, imports)?;
-    module.finish().emit().map_err(|e| e.to_string())
+    module.emit().map_err(|e| e.to_string())
 }
 /// The ISA (target and codegen flags) object emission compiles with. The
 /// stack verifier measures frames with exactly this ISA.
@@ -2863,7 +2829,7 @@ fn object_for_isa_inner(
     observer: Option<&mut dyn FnMut(EmittedFunction)>,
     capture_machine_code: bool,
 ) -> Result<ObjectWithMachineCode, String> {
-    let mut m = elf::ObjectModule::new(isa, false, false)?;
+    let mut m = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, false)?;
     if capture_machine_code {
         m.capture_machine_code();
     }
@@ -2892,9 +2858,7 @@ pub fn object_traced_with_options(
     optimize: bool,
 ) -> Result<(Vec<u8>, String), String> {
     let isa = object_isa_optimized(world, target, optimize)?;
-    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    let mut m = ObjectModule::new(builder);
+    let mut m = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, false)?;
     let (_, clif) = compile_entry(
         &mut m,
         crate::check::IrInput::from_world(world),
@@ -2907,7 +2871,7 @@ pub fn object_traced_with_options(
         DefinitionLinkage::Object,
         &BTreeMap::new(),
     )?;
-    let bytes = m.finish().emit().map_err(|e| e.to_string())?;
+    let bytes = m.emit().map_err(|e| e.to_string())?;
     Ok((bytes, clif))
 }
 /// Compile a standalone entry whose effects are closed built-in capabilities
@@ -2921,9 +2885,7 @@ pub fn emit_capability_entry(
     observer: &mut dyn FnMut(EmittedFunction),
 ) -> Result<(), String> {
     let isa = object_isa_optimized(world, target, optimize)?;
-    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    let mut m = ObjectModule::new(builder);
+    let mut m = vesper_native_link::module::HostModule::new(isa);
     let _ = compile_entry(
         &mut m,
         crate::check::IrInput::from_world(world),
@@ -2996,8 +2958,7 @@ pub fn object_from_input(
     if windows::is_windows(isa.triple()) {
         return windows::object(input, entry, isa, optimize, observer, instrument, options);
     }
-    let capture_elf = observer.is_none() && instrument.is_none() && elf::enabled(isa.triple());
-    let mut m = elf::ObjectModule::new(isa, capture_elf, options.function_sections)?;
+    let mut m = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, options.function_sections)?;
     let (_, clif) = compile(
         &mut m, input, entry, optimize, observer, instrument, options,
     )?;
@@ -3013,7 +2974,7 @@ pub fn object_from_input(
 /// [`crate::native_coverage::NativeCoverage`], which owns the buffer the
 /// instrumentation writes and drops it after this owner, constructs one.
 pub(crate) struct InstrumentedJit {
-    module: Option<JITModule>,
+    _module: vesper_native_link::Executable,
     code: *const u8,
     _single_thread: std::marker::PhantomData<Rc<()>>,
 }
@@ -3058,16 +3019,9 @@ impl InstrumentedJit {
             .map_err(str::to_string)?
             .finish(settings::Flags::new(flags))
             .map_err(|e| e.to_string())?;
-        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        register_jit_runtime_symbols(&mut builder, false);
-        let mut owned = Self {
-            module: Some(JITModule::new(builder)),
-            code: std::ptr::null(),
-            _single_thread: std::marker::PhantomData,
-        };
-        let m = owned.module.as_mut().expect("owned JIT module");
+        let mut m = host::HostModule::new(isa);
         let (ids, _) = compile_jit(
-            m,
+            &mut m,
             world,
             entry,
             false,
@@ -3075,7 +3029,7 @@ impl InstrumentedJit {
             Some(instrument),
             CodegenOptions::default(),
         )?;
-        let sig = signature(m, world, f)?;
+        let sig = signature(&m, world, f)?;
         if !sig.params.is_empty()
             || sig.returns.len() != 1
             || sig.returns[0].value_type != types::I64
@@ -3083,9 +3037,13 @@ impl InstrumentedJit {
         {
             return Err("instrumented JIT ABI mismatch".into());
         }
-        m.finalize_definitions().map_err(|e| e.to_string())?;
-        owned.code = m.get_finalized_function(ids[entry]);
-        Ok(owned)
+        let module = m.link(&jit_runtime_symbols(false))?;
+        let code = module.function(ids[entry].as_u32() as usize)?;
+        Ok(Self {
+            _module: module,
+            code,
+            _single_thread: std::marker::PhantomData,
+        })
     }
     /// Call the entry once.
     pub(crate) fn run(&mut self) -> i64 {
@@ -3096,17 +3054,6 @@ impl InstrumentedJit {
         unsafe {
             let call: unsafe extern "C" fn() -> i64 = std::mem::transmute(self.code);
             call()
-        }
-    }
-}
-impl Drop for InstrumentedJit {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // SAFETY: the code pointer is private, calls need &mut self and
-            // return an owned scalar, and this owner is !Send/!Sync.
-            unsafe {
-                module.free_memory();
-            }
         }
     }
 }
@@ -9845,7 +9792,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         if name == crate::atomics::PARALLEL_FOR
             && self.world.workers_prelude
             && args.len() == 3
-            && std::any::type_name::<M>().contains("JITModule")
+            && crate::native::is_host_module::<M>()
             && let Some(done) = self.parallel_for_call(args, site)?
         {
             // A fork-join loop (`atomics` scoped workers) on the Pulse pool.
@@ -10337,7 +10284,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         Ok(result)
     }
     fn fip_box_alloc(&mut self, size: u32) -> Result<ir::Value, String> {
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         let id = if jit {
             let mut sig = self.m.make_signature();
             sig.params.push(AbiParam::new(types::I64));
@@ -11355,7 +11302,7 @@ fn declare_or_define_eq_helper<M: Module>(
     sig.params.push(AbiParam::new(arg_ty));
     sig.returns.push(AbiParam::new(types::I8));
 
-    let jit = std::any::type_name::<M>().contains("JITModule");
+    let jit = crate::native::is_host_module::<M>();
     let linkage = if jit {
         Linkage::Preemptible
     } else {
@@ -11381,16 +11328,19 @@ fn declare_or_define_eq_helper<M: Module>(
         b.seal_all_blocks();
         b.finalize();
     }
-    if jit {
-        DefinitionLinkage::Jit.normalize_references(&mut ctx.func);
-    }
-    m.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+    let definition = if jit {
+        DefinitionLinkage::Jit
+    } else {
+        DefinitionLinkage::Object
+    };
+    definition.normalize_references(&mut ctx.func);
+    machine::define(m, id, &mut ctx, Some(definition))?;
     m.clear_context(&mut ctx);
     Ok(id)
 }
 
 pub(super) fn fip_box_free_id<M: Module>(m: &mut M) -> Result<FuncId, String> {
-    let jit = std::any::type_name::<M>().contains("JITModule");
+    let jit = crate::native::is_host_module::<M>();
     if jit {
         let mut sig = m.make_signature();
         sig.params.push(AbiParam::new(types::I64));
@@ -11573,7 +11523,7 @@ fn declare_or_define_drop_helper<M: Module>(
     let mut sig = m.make_signature();
     sig.params.push(AbiParam::new(arg_ty));
 
-    let jit = std::any::type_name::<M>().contains("JITModule");
+    let jit = crate::native::is_host_module::<M>();
     let linkage = if jit {
         Linkage::Preemptible
     } else {
@@ -11597,10 +11547,13 @@ fn declare_or_define_drop_helper<M: Module>(
         b.seal_all_blocks();
         b.finalize();
     }
-    if jit {
-        DefinitionLinkage::Jit.normalize_references(&mut ctx.func);
-    }
-    m.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+    let definition = if jit {
+        DefinitionLinkage::Jit
+    } else {
+        DefinitionLinkage::Object
+    };
+    definition.normalize_references(&mut ctx.func);
+    machine::define(m, id, &mut ctx, Some(definition))?;
     m.clear_context(&mut ctx);
     Ok(id)
 }
@@ -11616,9 +11569,8 @@ pub mod batch;
 mod far_call_tests {
     use super::*;
     use cranelift_codegen::{Context, binemit::Reloc, control::ControlPlane, isa::OwnedTargetIsa};
-    use cranelift_jit::{BranchProtection, JITMemoryProvider};
-    use cranelift_module::{ModuleError, ModuleResult};
-    use std::{io, panic::AssertUnwindSafe};
+    use std::io;
+    use vesper_native_link::{DATA_NAMESPACE, FUNCTION_NAMESPACE, Target};
 
     const GAP: usize = 1 << 32;
 
@@ -11627,14 +11579,9 @@ mod far_call_tests {
     struct FarPages {
         base: *mut u8,
         page: usize,
-        used: usize,
         reverse: bool,
-        data: bool,
+        function_slots: BTreeMap<usize, usize>,
     }
-
-    // SAFETY: this uniquely owned reservation moves with its JIT module. No
-    // pointers escape the test, and the module is never accessed concurrently.
-    unsafe impl Send for FarPages {}
 
     impl FarPages {
         fn new(reverse: bool) -> Self {
@@ -11657,9 +11604,8 @@ mod far_call_tests {
             Self {
                 base: base.cast(),
                 page,
-                used: 0,
                 reverse,
-                data: false,
+                function_slots: BTreeMap::new(),
             }
         }
 
@@ -11688,75 +11634,53 @@ mod far_call_tests {
         }
     }
 
-    impl JITMemoryProvider for FarPages {
-        fn allocate_readexec(&mut self, size: usize, align: u64) -> io::Result<*mut u8> {
-            if self.used == (if self.data { 1 } else { 2 })
-                || size > self.page
-                || align > self.page as u64
-            {
-                return Err(io::Error::other(
-                    "far-call fixture needs two tiny functions",
+    impl FarPages {
+        fn finalize(&mut self, module: host::HostModule) -> Result<(), String> {
+            let (functions, data) = module.into_definitions()?;
+            assert_eq!(functions.len() + data.len(), 2);
+            let mut slots = BTreeMap::new();
+            let mut objects = Vec::new();
+            for f in functions {
+                let slot = objects.len();
+                self.function_slots.insert(f.func_id, slot);
+                slots.insert([FUNCTION_NAMESPACE, f.func_id], slot);
+                objects.push((
+                    f.code,
+                    f.alignment,
+                    f.relocs,
+                    libc::PROT_READ | libc::PROT_EXEC,
                 ));
             }
-            let at = self.address(self.used);
-            // SAFETY: committing only the owned page selected for this function.
-            if unsafe { libc::mprotect(at.cast(), self.page, libc::PROT_READ | libc::PROT_WRITE) }
-                != 0
-            {
-                return Err(io::Error::last_os_error());
+            for d in data {
+                assert!(!d.writable);
+                slots.insert([DATA_NAMESPACE, d.id], objects.len());
+                objects.push((d.bytes, d.alignment, d.relocs, libc::PROT_READ));
             }
-            self.used += 1;
-            Ok(at)
-        }
-
-        fn allocate_readwrite(&mut self, _: usize, _: u64) -> io::Result<*mut u8> {
-            Err(io::Error::other("far-call fixture has no writable data"))
-        }
-
-        fn allocate_readonly(&mut self, size: usize, align: u64) -> io::Result<*mut u8> {
-            assert_eq!(self.used, 0);
-            assert!(!self.data && size <= self.page && align <= self.page as u64);
-            let at = self.address(1);
-            // SAFETY: committing the opposite owned page, before any code allocation.
-            if unsafe { libc::mprotect(at.cast(), self.page, libc::PROT_READ | libc::PROT_WRITE) }
-                != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            self.data = true;
-            Ok(at)
-        }
-
-        unsafe fn free_memory(&mut self) {
-            // SAFETY: the caller guarantees that no retrieved code pointers remain live.
-            unsafe { self.release() };
-        }
-
-        fn finalize(&mut self, protection: BranchProtection) -> ModuleResult<()> {
-            assert_eq!(protection, BranchProtection::None);
-            assert_eq!(self.used + usize::from(self.data), 2);
-            for slot in 0..2 {
-                // SAFETY: both pages are owned code allocations; x86 instruction
-                // caches are coherent. No call occurs before this finalization.
-                if unsafe {
-                    libc::mprotect(
-                        self.address(slot).cast(),
-                        self.page,
-                        if self.data && slot == 1 {
-                            libc::PROT_READ
-                        } else {
-                            libc::PROT_READ | libc::PROT_EXEC
-                        },
-                    )
-                } != 0
-                {
-                    return Err(ModuleError::Allocation {
-                        message: "protect far-call fixture",
-                        err: io::Error::last_os_error(),
-                    });
+            for (slot, (mut bytes, align, relocs, protection)) in objects.into_iter().enumerate() {
+                let at = self.address(slot);
+                assert!(bytes.len() <= self.page && (at as usize).is_multiple_of(align));
+                for relocation in relocs {
+                    let Target::User(id) = relocation.target else {
+                        panic!("unexpected far-call fixture relocation");
+                    };
+                    relocation.apply(&mut bytes, at as usize, self.address(slots[&id]) as usize)?;
+                }
+                // SAFETY: this reservation owns the whole page. Copy while writable,
+                // then seal it before the fixture can execute any code.
+                unsafe {
+                    assert_eq!(
+                        libc::mprotect(at.cast(), self.page, libc::PROT_READ | libc::PROT_WRITE),
+                        0
+                    );
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+                    assert_eq!(libc::mprotect(at.cast(), self.page, protection), 0);
                 }
             }
             Ok(())
+        }
+
+        fn function(&self, id: FuncId) -> *const u8 {
+            self.address(self.function_slots[&(id.as_u32() as usize)])
         }
     }
 
@@ -11771,7 +11695,7 @@ mod far_call_tests {
         checked.world
     }
 
-    fn module(reverse: bool) -> (JITModule, OwnedTargetIsa) {
+    fn module() -> (host::HostModule, OwnedTargetIsa) {
         let mut flags = settings::builder();
         flags.set("is_pic", "false").unwrap();
         flags.set("use_colocated_libcalls", "false").unwrap();
@@ -11779,10 +11703,7 @@ mod far_call_tests {
             .unwrap()
             .finish(settings::Flags::new(flags))
             .unwrap();
-        let mut builder =
-            JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
-        builder.memory_provider(Box::new(FarPages::new(reverse)));
-        (JITModule::new(builder), isa)
+        (host::HostModule::new(isa.clone()), isa)
     }
 
     fn relocations(isa: &OwnedTargetIsa, function: EmittedFunction, out: &mut Vec<Reloc>) {
@@ -11810,7 +11731,7 @@ mod far_call_tests {
     fn near_calls_fail_and_jit_far_calls_execute_across_four_gib() {
         let world = world();
         for reverse in [false, true] {
-            let (mut old, isa) = module(reverse);
+            let (mut old, isa) = module();
             let mut near = Vec::new();
             // The unchanged object policy is exactly the old JIT's final-linkage
             // behavior: Export/Local make direct calls assume colocation.
@@ -11835,21 +11756,10 @@ mod far_call_tests {
                 Linkage::Local
             );
             assert!(near.contains(&Reloc::X86CallPCRel4), "{near:?}");
-            let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                old.finalize_definitions()
-                    .map_err(|error| error.to_string())
-            }))
-            .expect_err("near relocation must fail across the forced four-GiB gap");
-            let message = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("");
-            assert!(message.contains("TryFromIntError"), "{message}");
-            eprintln!("old near relocations {near:?}, reverse={reverse}: {message}");
-            drop(old);
+            let err = FarPages::new(reverse).finalize(old).unwrap_err();
+            assert!(err.contains("relative address"), "{err}");
 
-            let (mut fixed, isa) = module(reverse);
+            let (mut fixed, isa) = module();
             let mut far = Vec::new();
             let (ids, _) = compile_jit(
                 &mut fixed,
@@ -11874,9 +11784,10 @@ mod far_call_tests {
             );
             assert!(far.contains(&Reloc::Abs8), "{far:?}");
             assert!(!far.contains(&Reloc::X86CallPCRel4), "{far:?}");
-            fixed.finalize_definitions().unwrap();
-            let entry = fixed.get_finalized_function(ids["main"]);
-            let target = fixed.get_finalized_function(ids["aaa_target"]);
+            let mut pages = FarPages::new(reverse);
+            pages.finalize(fixed).unwrap();
+            let entry = pages.function(ids["main"]);
+            let target = pages.function(ids["aaa_target"]);
             assert_eq!((entry as usize).abs_diff(target as usize), GAP);
             assert_eq!((target as usize) > (entry as usize), reverse);
             // SAFETY: actual production compilation checked fn() -> i64; the module
@@ -11887,8 +11798,6 @@ mod far_call_tests {
             eprintln!(
                 "fixed far relocations {far:?}: target={target:p}, entry={entry:p}, result=42"
             );
-            // SAFETY: the only code call returned, and no function pointer escapes.
-            unsafe { fixed.free_memory() };
         }
     }
 
@@ -11899,7 +11808,7 @@ mod far_call_tests {
         for reverse in [false, true] {
             for data in [false, true] {
                 for normalize in [false, true] {
-                    let (mut m, isa) = module(reverse);
+                    let (mut m, isa) = module();
                     let mut sig = m.make_signature();
                     sig.returns.push(AbiParam::new(types::I64));
                     let helper = if data {
@@ -11989,26 +11898,21 @@ mod far_call_tests {
                         );
                     }
                     m.define_function(entry, &mut ctx).unwrap();
+                    let mut pages = FarPages::new(reverse);
+                    let linked = pages.finalize(m);
                     if normalize {
-                        m.finalize_definitions().unwrap();
+                        linked.unwrap();
                         // SAFETY: the test constructed fn() -> i64 and owns all code/data until it returns.
                         let call: unsafe extern "C" fn() -> i64 =
-                            unsafe { std::mem::transmute(m.get_finalized_function(entry)) };
+                            unsafe { std::mem::transmute(pages.function(entry)) };
                         // SAFETY: checked signature and finalized live mappings above.
                         assert_eq!(unsafe { call() }, 42);
                         eprintln!(
                             "normalized local/data reference reverse={reverse} data={data}: {relocs:?}, result=42"
                         );
-                        // SAFETY: the call returned, and no pointer escapes.
-                        unsafe { m.free_memory() };
                     } else {
-                        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            m.finalize_definitions().map_err(|e| e.to_string())
-                        }));
-                        assert!(
-                            panic.is_err(),
-                            "near reference must overflow reverse={reverse} data={data}"
-                        );
+                        let err = linked.unwrap_err();
+                        assert!(err.contains("relative address"), "{err}");
                     }
                 }
             }

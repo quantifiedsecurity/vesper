@@ -64,7 +64,7 @@ impl std::error::Error for EvidenceError {}
 /// ```compile_fail
 /// let _ = vesper_fiber_abi::evidence::Installation {
 ///     effect: 1,
-///     handler_fn: Some(vesper_fiber_abi::prototype::clock_handler),
+///     handler_fn: None,
 ///     state_ptr: std::ptr::null_mut(), // error[E0451]: private fields
 /// };
 /// ```

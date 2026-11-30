@@ -263,7 +263,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             let results = b.inst_results(call).to_vec();
             // In the JIT a sequence fault is recorded per thread and C may
             // call from any thread: hand it to the entry's `finish`.
-            if std::any::type_name::<M>().contains("JITModule") {
+            if crate::native::is_host_module::<M>() {
                 let sig = self.m.make_signature();
                 let id = self
                     .m
@@ -780,7 +780,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             return Ok((reg_id, unreg_id));
         }
 
-        let is_jit = std::any::type_name::<M>().ends_with("JITModule");
+        let is_jit = crate::native::is_host_module::<M>();
         let linkage = if is_jit {
             Linkage::Preemptible
         } else {
@@ -2730,7 +2730,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             (t, None) => t.clone(),
         };
         let result = plan.function.result();
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if (*result == ValueType::CStr || *result == ValueType::CWStr) && !jit {
             if self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_ {
                 return Err(

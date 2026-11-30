@@ -1,7 +1,6 @@
-//! Standalone Stage 2 x86-64 ELF objects (SH7, #2209): Stage 2 builds
-//! @vesper/stage2-native, which compiles scalar, aggregate and enum entries
-//! to System V x86-64 objects, and a C caller links them and checks every
-//! result.
+//! Stage 2 builds @vesper/stage2-native and checks the architecture,
+//! symbols and relocations of its ELF and Mach-O objects. A C caller
+//! links and exercises the x86-64 Linux entries (SH7, #2209).
 use super::support::*;
 use std::path::Path;
 
@@ -109,6 +108,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              let value = match x {\n\
                  -9223372036854775808 => return seed,\n\
                  -9 | -8 => wrapping_add(seed, 3),\n\
+                 -7..=-4 => wrapping_add(seed, 7),\n\
                  0 => 17,\n\
                  9223372036854775807 => wrapping_add(seed, 5),\n\
                  fallback => wrapping_sub(fallback, seed),\n\
@@ -131,6 +131,103 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              wrapping_add(widen_i64(negative),\n\
                           wrapping_add(widen_i64(product), wrapping_add(widen_i64(zero), constant)))\n\
          }\n\
+         pub fn guarded_division(x: i64) -> i64 { if x == 0 { 41 } else { 10 / x } }\n\
+         fn choose_delta(positive: bool) -> copy fn(i64) -> i64 {\n\
+             if positive { |n| wrapping_add(n, 1) } else { |n| wrapping_sub(n, 2) }\n\
+         }\n\
+         fn add_one(value: i64) -> i64 { let apply = choose_delta(value > 0); apply(value) }\n\
+         pub fn apply_callback(callback: copy fn(i64) -> i64, x: i64, local: bool) -> i64 {\n\
+             let apply = if local { add_one } else { callback };\n\
+             apply(x)\n\
+         }\n\
+         fn gcd(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] {\n\
+             if b == 0 { a } else { gcd(b, a % b) }\n\
+         }\n\
+         pub fn caught_product(a: i16, b: i16) -> i16 {\n\
+             handle Fail[ArithOverflow] in { a * b } with { return n => n, raise(_, _) => 17, }\n\
+         }\n\
+         fn checked_factorial(n: i64) -> i64 eff [Fail[ArithOverflow]] {\n\
+             if n <= 1 { 1 } else { n * checked_factorial(n - 1) }\n\
+         }\n\
+         pub fn factorial_pair(n: i64) -> (i64, i64) {\n\
+             handle Fail[ArithOverflow] in { (checked_factorial(n), n) } with {\n\
+                 return pair => pair, raise(_, _) => (-1, -2),\n\
+             }\n\
+         }\n\
+         pub fn wrap_factorial(n: i64) -> (i64, i64) {\n\
+             handle Fail[ArithOverflow] in { checked_factorial(n) } with {\n\
+                 return value => (value, n), raise(_, _) => (-1, -2),\n\
+             }\n\
+         }\n\
+         pub fn caught_factorial(n: i64) -> i64 {\n\
+             handle Fail[ArithOverflow] in { wrapping_add(checked_factorial(n), 2) } with {\n\
+                 return v => wrapping_add(v, 10), raise(_, _) => -99,\n\
+             }\n\
+         }\n\
+         fn checked_square(d: i16) -> i16 eff [Fail[ArithOverflow]] { d * d }\n\
+         fn increment_square(d: i16) -> i16 eff [Fail[ArithOverflow]] { wrapping_add(checked_square(d), 1) }\n\
+         pub fn captured_fault(n: i16, scale: f64, delta: i16, enabled: bool) -> f64 {\n\
+             let mut adjustment = delta;\n\
+             if enabled { adjustment = wrapping_add(adjustment, 1); };\n\
+             handle Fail[ArithOverflow] in { increment_square(n) } with {\n\
+                 return value => if value == adjustment { scale + 1.0 } else { scale + 2.0 },\n\
+                 raise(e, _) => if adjustment == 5 { scale * 2.0 } else { scale * 3.0 },\n\
+             }\n\
+         }\n\
+         fn read_result(ok: bool) -> Result[i16, f64] { if ok { Ok(-13) } else { Err(3.25) } }\n\
+         pub fn tried_result(ok: bool) -> f64 {\n\
+             handle Fail[f64] in { let n = read_result(ok)?; wrapping_add(n, 2) } with {\n\
+                 return n => if n == -11 { 7.5 } else { -1.0 }, raise(e, _) => e * 2.0,\n\
+             }\n\
+         }\n\
+         fn discard_square(d: i16) -> () eff [Fail[ArithOverflow]] { let square = checked_square(d); () }\n\
+         pub fn changed_result(d: i16) -> f64 {\n\
+             handle Fail[ArithOverflow] in { discard_square(d); checked_square(d) } with {\n\
+                 return n => if n == 4 { 3.5 } else { 5.25 }, raise(e, _) => -19.25,\n\
+             }\n\
+         }\n\
+         fn divide_by(divisor: i64) -> i64 eff [Fail[RuntimeError]] { 84 / divisor }\n\
+         fn forward_divide(d: i64) -> i64 eff [Fail[RuntimeError]] {\n\
+             if d == 1 { 84 } else { divide_by(d) }\n\
+         }\n\
+         pub fn checked_branch(a: i64, b: i64, sub: bool) -> i64 {\n\
+             handle Fail[ArithOverflow] in { if sub { a - b } else { a + b } } with {\n\
+                 return n => n, raise(e, _) => 17,\n\
+             }\n\
+         }\n\
+         pub fn caught_division(x: i64, y: i64) -> i64 {\n\
+             let a = handle Fail[RuntimeError] in { forward_divide(x) } with {\n\
+                 return n => wrapping_add(n, 1),\n\
+                 raise(e, _) => match e { RuntimeError::DivisionByZero => 31, RuntimeError::IndexOutOfBounds => -99, },\n\
+             };\n\
+             let b = handle Fail[RuntimeError] in { forward_divide(y) } with {\n\
+                 return n => wrapping_sub(n, 1), raise(e, resume) => 17,\n\
+             };\n\
+             wrapping_add(wrapping_mul(a, 100), b)\n\
+         }\n\
+         pub fn handled_exits(x: i64) -> i64 {\n\
+             let done = handle Fail[i64] in { () } with { return u => u, raise(e, _) => (), };\n\
+             let fallback = handle Fail[i64] in { done } with { return _ => 3, raise(e, _) => -1, };\n\
+             handle Fail[i64] in {\n\
+                 let value = if x == 0 { fallback } else { Fail::raise(x) };\n\
+                 wrapping_add(value, 7)\n\
+             } with { return r => wrapping_add(r, 1), raise(e, _) => wrapping_mul(e, 2), }\n\
+         }\n\
+         pub fn captured_handler(x: i64, scale: f64, plus: bool) -> f64 {\n\
+             let mut n = x;\n\
+             if plus { n = wrapping_add(n, 3); };\n\
+             handle Fail[RuntimeError] in { scale } with {\n\
+                 return value => if n == 0 { value } else { value + scale },\n\
+                 raise(e, _) => 0.0,\n\
+             }\n\
+         }\n\
+         pub fn normal_handler() -> i64 {\n\
+             handle Fail[ArithOverflow] in {\n\
+                 handle Fail[RuntimeError] in { gcd(1071, 462) } with {\n\
+                     return n => n, raise(e, _) => -1,\n\
+                 }\n\
+             } with { return n => wrapping_mul(n, 2), raise(e, _) => -2, }\n\
+         }\n\
          pub fn factored_bounds(x: i64, amount: i64) -> i8 {\n\
              let quotient = x / (((amount & 7) * 2) + 1);\n\
              let remainder = x % ((amount & 3) - 4);\n\
@@ -138,22 +235,31 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              let low: i64 = -128;\n\
              narrow_i8(low + ((wrapping_add(shifted, remainder) & 31) * 4))\n\
          }\n\
-         fn magnitude(a: f32, b: f32) -> f32 { sqrt(a * a + b * b) }\n\
+         fn mixed_stack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,\n\
+                        s0: f32, s1: f32, s2: f32, s3: f32, s4: f32, s5: f32, s6: f32, s7: f32,\n\
+                        x: u64, s8: f32, y: u64, s9: f64) -> u64 {\n\
+             if s8 == 8.5 && s9 == 9.25 && s0 == 1.0 && s7 == 7.0 {\n\
+                 wrapping_add(wrapping_mul(x, 3), wrapping_add(y, wrapping_add(a, h)))\n\
+             } else { 255 }\n\
+         }\n\
+         pub fn mixed_stack_call() -> u64 {\n\
+             mixed_stack(1,2,3,4,5,6,7,8,1.0,2.0,3.0,4.0,5.0,6.0,7.0,7.0,13,8.5,17,9.25)\n\
+         }\n\
+         fn magnitude(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, last: f32) -> f32 { sqrt(a * a + last * last) }\n\
          pub fn floating_call(scale: f64, mode: i64, a: f32, b: f32) -> f64 {\n\
-             let mut result: f64 = widen_f64(magnitude(a, b));\n\
+             let mut result: f64 = widen_f64(magnitude(a, a, a, a, a, a, a, a, b));\n\
              if mode < 0 { result = result / scale; } else { result = result * scale; };\n\
              result + 2.5\n\
          }\n\
-         fn apply_delta(inout value: u64, delta: u64, active: bool) {\n\
+         fn apply_delta(inout value: u64, done: (), delta: u64, active: bool) {\n\
              if !active { return (); };\n\
              value = wrapping_add(value, delta);\n\
          }\n\
          pub fn procedure_value(seed: u64, delta: u64, active: bool) -> u64 {\n\
              let mut value = seed;\n\
              let prior = value;\n\
-             let done = apply_delta(inout value, delta, active);\n\
-             done;\n\
-             apply_delta(value, 1, true);\n\
+             let done = apply_delta(inout value, (), delta, active);\n\
+             apply_delta(value, done, 1, true);\n\
              wrapping_add(wrapping_mul(prior, 3), value)\n\
          }\n\
          fn tuple_tick(inout state: i64) -> i64 {\n\
@@ -172,8 +278,13 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              } else { wrapping_sub(twice_field(alias.1), state) }\n\
          }\n\
          copy struct FieldValues { left: i64, right: i64, bias: i64 }\n\
+         linear struct NativeTicket { id: i64 }\n\
+         fn consume_ticket(sink ticket: NativeTicket) -> i64 {\n\
+             let NativeTicket { id } = ticket;\n\
+             id\n\
+         }\n\
          pub fn record_value(a: i64, b: i64, flag: bool) -> i64 {\n\
-             let mut state = a;\n\
+             let mut state = consume_ticket(sink NativeTicket { id: a });\n\
              let record = FieldValues { right: tuple_tick(state), bias: b, left: tuple_tick(state) };\n\
              let alias = record;\n\
              if flag { wrapping_add(twice_field(alias.left), alias.bias) }\n\
@@ -361,9 +472,100 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              let pair = (x, (y, ready));\n\
              match pair {\n\
                  (-1, (0, true)) | (-2, (1, false)) => 100,\n\
+                 (-8..=-4, (3..=7, true)) => 300,\n\
                  (0, (n, true)) | (1, (n, false)) => wrapping_add(200, widen_u64(n)),\n\
                  (_, (n, false)) => widen_u64(n),\n\
                  _ => { let (_, (n, _)) = pair; wrapping_add(1000, widen_u64(n)) },\n\
+             }\n\
+         }\n\
+         struct NativePacket { value: u64 }\n\
+         fn packet_value(sink p: NativePacket) -> u64 { p.value }\n\
+         pub fn affine_branch(value: u64, consume: bool) -> u64 {\n\
+             let p = NativePacket { value };\n\
+             if consume { packet_value(sink p) } else { 1 }\n\
+         }\n\
+         pub fn short_circuit_fault() -> bool { false && 1 / 0 == 1 }\n\
+         fn checked_product(a: i64, b: i64) -> Result[i64, i64] eff [Fail[ArithOverflow]] {\n\
+             if a == 0 { Err(-1) } else { Ok(a * b) }\n\
+         }\n\
+         pub fn handle_product(a: i64, b: i64) -> i64 {\n\
+             handle Fail[ArithOverflow] in {\n\
+                 match checked_product(a, b) { Ok(v) => wrapping_add(v, 1), Err(e) => e }\n\
+             } with { return v => wrapping_mul(v, 2), raise(e, _) => -5, }\n\
+         }\n\
+         copy struct BorrowedRow { left: i64, right: i64 }\n\
+         fn update_fields(inout a.{left}: BorrowedRow, inout b.{right}: BorrowedRow) {\n\
+             a.left = wrapping_add(a.left, 3);\n\
+             b.right = wrapping_add(b.right, 5);\n\
+         }\n\
+         fn bump_field(inout v: i64) { v = wrapping_add(v, 1); }\n\
+         pub fn borrowed_fields(inout input: BorrowedRow, change: bool) -> (i64, i64, i64) {\n\
+             let before = input;\n\
+             if change { update_fields(inout input, inout input); };\n\
+             let mut row = input;\n\
+             bump_field(inout row.left);\n\
+             input = BorrowedRow { right: row.left, left: row.right };\n\
+             (before.left, input.left, input.right)\n\
+         }\n\
+         pub fn nested_arithmetic(a: i64, b: i64) -> i64 {\n\
+             handle Fail[RuntimeError] in {\n\
+                 handle Fail[ArithOverflow] in { a / b + 1 } with {\n\
+                     return v => wrapping_add(v, 10), raise(e, _) => -1,\n\
+                 }\n\
+             } with { return v => v, raise(e, _) => -2, }\n\
+         }\n\
+         fn reject_if(n: u64, reject: bool) -> u64 eff [stop: Fail[u64]] {\n\
+             if reject { stop.raise(n) } else { n }\n\
+         }\n\
+         pub fn labeled_failure(n: u64, reject: bool) -> u64 {\n\
+             handle stop: Fail[u64] in { reject_if(n, reject) } with {\n\
+                 return v => v, raise(error, _) => wrapping_add(error, 7),\n\
+             }\n\
+         }\n\
+         linear effect NativeAsk { fn get(n: i64) -> i64; }\n\
+         linear effect NativeSample { fn sample() -> i64; }\n\
+         fn two_samples() -> i64 eff [NativeSample, Fail[ArithOverflow]] {\n\
+             NativeSample::sample() + NativeSample::sample()\n\
+         }\n\
+         pub fn stateful_samples(seed: i64, delta: i64) -> i64 {\n\
+             handle Fail[ArithOverflow] in {\n\
+                 handle NativeSample state count = seed in { two_samples() } with {\n\
+                     return (v, count) => v + count,\n\
+                     sample(count, k) => k(count, wrapping_add(count, delta)),\n\
+                 }\n\
+             } with { return v => v, raise(e, _) => -99, }\n\
+         }\n\
+         pub fn resumed_sample(bias: i64) -> i64 {\n\
+             handle NativeSample in { NativeSample::sample() } with {\n\
+                 return v => wrapping_add(v, 5),\n\
+                 sample(k) => { let again = k; wrapping_mul(again(bias), 2) },\n\
+             }\n\
+         }\n\
+         pub fn resumed_branch(bias: i64) -> i64 {\n\
+             handle NativeSample in {\n\
+                 let x = NativeSample::sample();\n\
+                 if x > 0 { wrapping_add(x, 1) } else { wrapping_sub(x, 3) }\n\
+             } with {\n\
+                 return v => wrapping_add(v, 5),\n\
+                 sample(k) => { let again = k; wrapping_mul(again(bias), 2) },\n\
+             }\n\
+         }\n\
+         fn ask_pair(x: i64) -> i64 eff [NativeAsk] {\n\
+             wrapping_add(NativeAsk::get(x), NativeAsk::get(0))\n\
+         }\n\
+         pub fn handled_ask(x: i64, bias: i64) -> i64 {\n\
+             handle NativeAsk in { ask_pair(x) } with {\n\
+                 return v => wrapping_add(v, 1),\n\
+                 get(n, k) => if n == 0 { k(bias) } else { k(wrapping_mul(n, bias)) },\n\
+             }\n\
+         }\n\
+         copy struct NativeRecord { head: i8, tail: (u16, bool) }\n\
+         pub fn record_match_native(x: i8, y: u16, ready: bool) -> u64 {\n\
+             let row = NativeRecord { head: x, tail: (y, ready) };\n\
+             match row {\n\
+                 NativeRecord { tail: (7, true), head: -3..=-1 } => 100,\n\
+                 NativeRecord { head: 0, tail: (n, false) } => widen_u64(n),\n\
+                 NativeRecord { head: _, tail: (n, _) } => wrapping_add(1000, widen_u64(n)),\n\
              }\n\
          }\n\
          copy enum NativeChoice { Empty, Number(i8, bool), Sample { raw: f32, count: u64 } }\n\
@@ -375,19 +577,30 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          pub fn enum_reader(value: NativeChoice) -> u64 {\n\
              match value {\n\
                  NativeChoice::Number(-1, true) => 100,\n\
+                 NativeChoice::Number(-8..=-4, true) => 101,\n\
                  NativeChoice::Number(tag, ready) => if ready { wrapping_u64(tag) } else { 200 },\n\
                  NativeChoice::Sample { count: n, raw: x } => wrapping_add(n, widen_u64(to_bits_f32(x))),\n\
                  NativeChoice::Empty => 300,\n\
              }\n\
          }\n\
+         copy enum NativeArgs { Fields(i8, f32, bool) }\n\
          pub fn enum_pipeline(pick: u64, tag: i8, raw: f32, ready: bool) -> u64 {\n\
+             let NativeArgs::Fields(tag, raw, ready) = NativeArgs::Fields(tag, raw, ready);\n\
              enum_reader(enum_packer(pick, tag, raw, ready))\n\
          }\n\
          fn forwarded_source(tag: i8, sample: f32) -> CallFields {\n\
              CallFields { tag: tag, sample: sample, active: true }\n\
          }\n\
+         copy struct NativePair[A: mod copy, B: mod copy] { left: A, right: B }\n\
+         fn native_pair_values(pair: NativePair[i8, f32]) -> (i8, f32) {\n\
+             let NativePair { right, left } = pair;\n\
+             (left, right)\n\
+         }\n\
          fn forwarded_update(row: CallFields) -> CallFields {\n\
-             CallFields { tag: wrapping_add(row.tag, 1), sample: row.sample + 1.0, active: !row.active }\n\
+             let CallFields { active: enabled, tag, sample } = row;\n\
+             let pair: NativePair[i8, f32] = NativePair { right: sample, left: tag };\n\
+             let (prior, raw) = native_pair_values(pair);\n\
+             CallFields { tag: wrapping_add(prior, 1), sample: raw + 1.0, active: !enabled }\n\
          }\n\
          fn forwarded_fields(a: CallFields, b: CallFields, prior: CallFields) -> (i64, f32, i64, f32, bool) {\n\
              let same = a.tag == b.tag && to_bits_f32(a.sample) == to_bits_f32(b.sample) && a.active == b.active;\n\
@@ -462,16 +675,13 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     )
     .unwrap();
     let object = dir.join("native-scalar.o");
-    let compile = |entry| {
+    let compile_with = |arguments: &[&'static str]| {
+        let mut args = vec!["stage2-native", "native-scalar", "/out/native-scalar.o"];
+        args.extend_from_slice(arguments);
         native
             .prepared
             .run(&Ctx {
-                args: vec![
-                    "stage2-native",
-                    "native-scalar",
-                    "/out/native-scalar.o",
-                    entry,
-                ],
+                args,
                 dirs: vec![(dir.into(), ".".into()), (dir.into(), "/out".into())],
                 fuel: Some(u64::MAX),
                 diag_base: Some(object.clone()),
@@ -479,6 +689,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             })
             .expect("Stage 2 native object request")
     };
+    let compile = |entry| compile_with(&[entry]);
     assert_eq!(
         compile("mix"),
         0,
@@ -515,6 +726,43 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     );
     let calls = dir.join("native-calls.o");
     std::fs::rename(&object, &calls).unwrap();
+    assert_eq!(
+        compile_with(&["calls", "--target", "aarch64-unknown-linux-gnu"]),
+        0
+    );
+    let arm_bytes = std::fs::read(&object).unwrap();
+    let arm = object::File::parse(arm_bytes.as_slice()).unwrap();
+    assert_eq!(arm.architecture(), object::Architecture::Aarch64);
+    let text = arm.section_by_name(".text").unwrap();
+    assert_eq!(text.align(), 4);
+    assert_eq!(text.relocations().count(), 4);
+    assert!(text.relocations().all(|(_, relocation)| relocation.flags()
+        == object::RelocationFlags::Elf {
+            r_type: object::elf::R_AARCH64_CALL26
+        }));
+    assert_eq!(
+        compile_with(&["mixed_stack_call", "--target", "aarch64-unknown-linux-gnu"]),
+        0
+    );
+    assert_eq!(
+        compile_with(&["calls", "--target", "x86_64-apple-darwin"]),
+        0
+    );
+    let mac_bytes = std::fs::read(&object).unwrap();
+    let mac = object::File::parse(mac_bytes.as_slice()).unwrap();
+    assert_eq!(mac.format(), object::BinaryFormat::MachO);
+    assert_eq!(mac.architecture(), object::Architecture::X86_64);
+    assert!(mac.symbol_by_name("_calls").unwrap().is_global());
+    let text = mac.section_by_name("__text").unwrap();
+    assert_eq!(text.relocations().count(), 4);
+    assert!(text.relocations().all(|(_, reloc)| matches!(
+        reloc.flags(),
+        object::RelocationFlags::MachO {
+            r_type: object::macho::X86_64_RELOC_BRANCH,
+            r_pcrel: true,
+            ..
+        }
+    )));
     assert_eq!(
         compile("stack_args"),
         0,
@@ -603,6 +851,79 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     );
     let bounds_object = dir.join("native-bounds.o");
     std::fs::rename(&object, &bounds_object).unwrap();
+    assert_eq!(
+        compile("guarded_division"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let guarded_object = dir.join("native-guarded-division.o");
+    std::fs::rename(&object, &guarded_object).unwrap();
+    assert_eq!(
+        compile("apply_callback"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let callback_object = dir.join("native-callback.o");
+    std::fs::rename(&object, &callback_object).unwrap();
+    assert_eq!(
+        compile("normal_handler"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let handler_object = dir.join("native-normal-handler.o");
+    std::fs::rename(&object, &handler_object).unwrap();
+    assert_eq!(
+        compile("captured_handler"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let captured_handler_object = dir.join("native-captured-handler.o");
+    std::fs::rename(&object, &captured_handler_object).unwrap();
+    assert_eq!(
+        compile("handled_exits"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let handled_exits_object = dir.join("native-handled-exits.o");
+    std::fs::rename(&object, &handled_exits_object).unwrap();
+    let mut additional_objects = Vec::new();
+    for entry in [
+        "caught_product",
+        "factorial_pair",
+        "wrap_factorial",
+        "caught_division",
+        "checked_branch",
+        "caught_factorial",
+        "changed_result",
+        "tried_result",
+        "captured_fault",
+        "affine_branch",
+        "short_circuit_fault",
+        "nested_arithmetic",
+        "handled_ask",
+        "resumed_sample",
+        "resumed_branch",
+        "stateful_samples",
+        "labeled_failure",
+        "mixed_stack_call",
+        "borrowed_fields",
+        "handle_product",
+    ] {
+        assert_eq!(
+            compile(entry),
+            0,
+            "{:?}",
+            read_stage2_sidecar_notes(&object)
+        );
+        let path = dir.join(format!("native-{entry}.o"));
+        std::fs::rename(&object, &path).unwrap();
+        additional_objects.push(path);
+    }
     assert_eq!(
         compile("floating_call"),
         0,
@@ -794,6 +1115,14 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     let tuple_match_object = dir.join("native-tuple-match.o");
     std::fs::rename(&object, &tuple_match_object).unwrap();
     assert_eq!(
+        compile("record_match_native"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let record_match_object = dir.join("native-record-match.o");
+    std::fs::rename(&object, &record_match_object).unwrap();
+    assert_eq!(
         compile("enum_pipeline"),
         0,
         "{:?}",
@@ -831,6 +1160,37 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "{:?}",
         read_stage2_sidecar_notes(&object)
     );
+    let routes_object = dir.join("native-enum-routes.o");
+    std::fs::rename(&object, &routes_object).unwrap();
+    let alternatives =
+        std::fs::read_to_string(repo().join("tests/fixtures/ergonomics/or_patterns.ves")).unwrap();
+    std::fs::write(
+        package.join("src/lib.ves"),
+        alternatives.replace("fn main()", "pub fn pattern_result()"),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("pattern_result"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
+    let pattern_object = dir.join("native-or-patterns.o");
+    std::fs::rename(&object, &pattern_object).unwrap();
+    let generics =
+        std::fs::read_to_string(repo().join("tests/fixtures/verified_codegen/generics.ves"))
+            .unwrap();
+    std::fs::write(
+        package.join("src/lib.ves"),
+        generics.replace("fn main()", "pub fn generic_result()"),
+    )
+    .unwrap();
+    assert_eq!(
+        compile("generic_result"),
+        0,
+        "{:?}",
+        read_stage2_sidecar_notes(&object)
+    );
 
     let caller = dir.join("native-scalar-caller.c");
     let binary = dir.join("native-scalar-caller");
@@ -839,6 +1199,8 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "#include <stdbool.h>\n\
          #include <stdint.h>\n\
          #include <math.h>\n\
+         extern uint64_t generic_result(uint64_t *);\n\
+         extern uint64_t pattern_result(void);\n\
          extern uint64_t mix(uint64_t, uint64_t);\n\
          extern uint64_t choose(uint64_t, uint64_t);\n\
          extern uint64_t calls(uint64_t, uint64_t);\n\
@@ -854,6 +1216,21 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern int16_t integer_ops(int16_t, uint64_t);\n\
          extern int64_t proven_arithmetic(int8_t);\n\
          extern int8_t factored_bounds(int64_t, int64_t);\n\
+         extern int64_t guarded_division(int64_t);\n\
+         extern int64_t apply_callback(int64_t (*)(int64_t), int64_t, bool);\n\
+         static int64_t twice(int64_t x) { return x * 2; }\n\
+         extern int64_t normal_handler(void);\n\
+         extern int64_t handled_exits(int64_t);\n\
+         extern int16_t caught_product(int16_t, int16_t);\n\
+         extern void factorial_pair(int64_t *, int64_t);\n\
+         extern void wrap_factorial(int64_t *, int64_t);\n\
+         extern int64_t caught_division(int64_t, int64_t);\n\
+         extern int64_t checked_branch(int64_t, int64_t, bool);\n\
+         extern int64_t caught_factorial(int64_t);\n\
+         extern double changed_result(int16_t);\n\
+         extern double tried_result(bool);\n\
+         extern double captured_fault(int16_t, double, int16_t, bool);\n\
+         extern double captured_handler(int64_t, double, bool);\n\
          extern double floating_call(double, int64_t, float, float);\n\
          extern uint64_t procedure_value(uint64_t, uint64_t, bool);\n\
          extern int64_t tuple_value(int64_t, int64_t, bool);\n\
@@ -875,6 +1252,18 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern uint64_t product_caller(uint64_t *, int64_t, float, bool);\n\
          extern uint64_t compound_values(uint64_t *, double, double, float, bool);\n\
          extern uint64_t tuple_match_native(int8_t, uint16_t, bool);\n\
+         extern uint64_t record_match_native(int8_t, uint16_t, bool);\n\
+         extern uint64_t affine_branch(uint64_t, bool);\n\
+         extern bool short_circuit_fault(void);\n\
+         extern int64_t nested_arithmetic(int64_t, int64_t);\n\
+         extern int64_t handled_ask(int64_t, int64_t);\n\
+         extern int64_t resumed_sample(int64_t);\n\
+         extern int64_t resumed_branch(int64_t);\n\
+         extern int64_t stateful_samples(int64_t, int64_t);\n\
+         extern uint64_t labeled_failure(uint64_t, bool);\n\
+         extern uint64_t mixed_stack_call(void);\n\
+         extern void borrowed_fields(int64_t *, int64_t *, bool);\n\
+         extern int64_t handle_product(int64_t, int64_t);\n\
          extern uint64_t enum_pipeline(uint64_t, int8_t, float, bool);\n\
          extern uint64_t forwarded_results(uint64_t *, int8_t, float);\n\
          extern uint64_t generic_enum_pipeline(bool, float, int8_t);\n\
@@ -902,11 +1291,41 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  || mixed_narrow(120, 300, 60, 20, 200, 5, -100) != 8484) return 10;\n\
              if (match_score(INT64_MIN, -3, false) != -3 || match_score(-9, 4, true) != 91\n\
                  || match_score(-8, 4, true) != 91 || match_score(0, 4, false) != 38\n\
+                 || match_score(-7, 2, true) != 117 || match_score(-4, 2, true) != 117\n\
+                 || match_score(-3, 2, false) != 16\n\
                  || match_score(INT64_MAX, 2, true) != 91 || match_score(10, 4, false) != 27) return 11;\n\
              if (integer_ops(INT16_MIN, 63) != 6552 || integer_ops(7, 0) != -16385) return 12;\n\
              if (proven_arithmetic(3) != -109 || proven_arithmetic(6) != 16\n\
                  || proven_arithmetic(-1) != -121) return 13;\n\
              if (factored_bounds(63, 0) != -120 || factored_bounds(-128, 3) != -4) return 14;\n\
+             if (guarded_division(0) != 41 || guarded_division(-1) != -10\n\
+                 || guarded_division(3) != 3 || guarded_division(INT64_MIN) != 0) return 14;\n\
+             if (normal_handler() != 42) return 14;\n\
+             if (caught_factorial(5) != 132 || caught_factorial(22) != -99) return 14;\n\
+             if (changed_result(2) != 3.5 || changed_result(-9) != 5.25 || changed_result(200) != -19.25) return 14;\n\
+             if (tried_result(true) != 7.5 || tried_result(false) != 6.5) return 14;\n\
+             if (captured_fault(2, 3.25, 4, true) != 4.25 || captured_fault(2, 2.25, 1, true) != 4.25\n\
+                 || captured_fault(200, -2.75, 4, true) != -5.5 || captured_fault(200, 4.5, 5, true) != 13.5) return 14;\n\
+             if (checked_branch(4, 9, true) != -5 || checked_branch(4, 9, false) != 13\n\
+                 || checked_branch(INT64_MAX, 1, false) != 17 || checked_branch(INT64_MIN, 1, true) != 17) return 14;\n\
+             if (handled_exits(0) != 11 || handled_exits(-7) != -14 || handled_exits(9) != 18) return 14;\n\
+             int64_t pair_cells[] = {77, 0, 0, 99};\n\
+             factorial_pair(pair_cells + 1, 5);\n\
+             if (pair_cells[1] != 120 || pair_cells[2] != 5) return 14;\n\
+             factorial_pair(pair_cells + 1, 21);\n\
+             if (pair_cells[0] != 77 || pair_cells[1] != -1 || pair_cells[2] != -2 || pair_cells[3] != 99) return 14;\n\
+             wrap_factorial(pair_cells + 1, 5);\n\
+             if (pair_cells[1] != 120 || pair_cells[2] != 5) return 14;\n\
+             wrap_factorial(pair_cells + 1, 21);\n\
+             if (pair_cells[0] != 77 || pair_cells[1] != -1 || pair_cells[2] != -2 || pair_cells[3] != 99) return 14;\n\
+             if (caught_product(-91, 137) != -12467 || caught_product(INT16_MIN, -1) != 17\n\
+                 || caught_product(300, 200) != 17 || caught_division(0, 0) != 3117\n\
+                 || caught_division(3, 7) != 2911 || caught_division(0, -4) != 3078\n\
+                 || caught_division(-3, 0) != -2683) return 14;\n\
+             if (captured_handler(0, 2.25, false) != 2.25 || captured_handler(-3, 1.5, true) != 1.5\n\
+                 || captured_handler(0, -2.25, true) != -4.5) return 14;\n\
+             if (apply_callback(twice, 9, true) != 10 || apply_callback(twice, -9, true) != -11\n\
+                 || apply_callback(twice, -9, false) != -18) return 14;\n\
              if (floating_call(2.0, -1, 3.0f, 4.0f) != 5.0\n\
                  || floating_call(2.0, 1, 3.0f, 4.0f) != 12.5) return 15;\n\
              if (procedure_value(1, 8, false) != 5 || procedure_value(10, 4, true) != 45\n\
@@ -1016,9 +1435,14 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
                  || compound[0] != UINT64_C(0x3ff8000000000000) || compound[1] != UINT64_C(0x40500000)\n\
                  || compound[2] != 2 || compound[3] != UINT64_MAX || compound[4] != UINT64_MAX) return 40;\n\
              if (tuple_match_native(-1, 0, true) != 100 || tuple_match_native(-2, 1, false) != 100\n\
+                 || tuple_match_native(-8, 7, true) != 300 || tuple_match_native(-3, 7, true) != 1007\n\
                  || tuple_match_native(0, UINT16_MAX, true) != 65735 || tuple_match_native(1, 9, false) != 209\n\
                  || tuple_match_native(-1, 1, false) != 1 || tuple_match_native(127, 0, true) != 1000) return 41;\n\
+             if (record_match_native(-1, 7, true) != 100 || record_match_native(-3, 7, true) != 100\n\
+                 || record_match_native(0, 7, false) != 7 || record_match_native(-4, 7, true) != 1007\n\
+                 || record_match_native(-1, 7, false) != 1007 || record_match_native(0, UINT16_MAX, true) != 66535) return 61;\n\
              if (enum_pipeline(0, -1, 0.0f, true) != 100\n\
+                 || enum_pipeline(0, -4, 0.0f, true) != 101 || enum_pipeline(0, -3, 0.0f, true) != UINT64_MAX - 2\n\
                  || enum_pipeline(0, -128, 1.25f, true) != UINT64_MAX - 127\n\
                  || enum_pipeline(0, -1, 0.0f, false) != 200\n\
                  || enum_pipeline(1, 0, -0.0f, false) != UINT64_C(0x80000009)\n\
@@ -1044,6 +1468,27 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              if (aggregate_join(joined, false, -32768, 32767, -0.0f) != 0\n\
                  || (int64_t)joined[0] != -32768 || joined[2] != 0\n\
                  || joined[1] != UINT64_C(0x80000000) || joined[3] != 9 || joined[4] != UINT64_MAX) return 47;\n\
+             uint64_t specialized[10] = {0};\n\
+             specialized[9] = UINT64_MAX;\n\
+             const uint64_t expected[] = {4, 1, 9, 20, 10, 2, 1, 3, 4, UINT64_MAX};\n\
+             if (generic_result(specialized) != 0) return 50;\n\
+             if (pattern_result() != UINT64_C(15486243038747119066)) return 62;\n\
+             if (affine_branch(42, true) != 42 || affine_branch(42, false) != 1 || short_circuit_fault()) return 63;\n\
+             if (handled_ask(3, 7) != 29 || handled_ask(0, -3) != -5 || handled_ask(-1, 99) != 1) return 64;\n\
+             if (resumed_sample(-7) != -4 || resumed_sample(10) != 30) return 65;\n\
+             if (resumed_branch(-7) != -10 || resumed_branch(10) != 32) return 67;\n\
+             if (stateful_samples(10, 2) != 36 || stateful_samples(-2, 3) != 3 || stateful_samples(INT64_MAX, 0) != -99 || stateful_samples(INT64_MAX / 2, 0) != -99) return 68;\n\
+             int64_t borrowed_row[2] = {7, 11}, observed_row[3];\n\
+             borrowed_fields(observed_row, borrowed_row, true);\n\
+             if (observed_row[0] != 7 || observed_row[1] != 16 || observed_row[2] != 11 || borrowed_row[0] != 16 || borrowed_row[1] != 11) return 69;\n\
+             borrowed_fields(observed_row, borrowed_row, false);\n\
+             if (observed_row[0] != 16 || borrowed_row[0] != 11 || borrowed_row[1] != 17) return 70;\n\
+             if (handle_product(2, 3) != 14 || handle_product(0, 5) != -2 || handle_product(INT64_MAX, 2) != -5) return 71;\n\
+             if (labeled_failure(42, false) != 42 || labeled_failure(42, true) != 49) return 72;\n\
+             if (mixed_stack_call() != 65) return 73;\n\
+             if (nested_arithmetic(12, 3) != 15 || nested_arithmetic(1, 0) != -2 || nested_arithmetic(INT64_MIN, -1) != -1 || nested_arithmetic(INT64_MAX, 1) != -1) return 66;\n\
+             for (unsigned i = 0; i < sizeof(expected)/sizeof(expected[0]); ++i)\n\
+                 if (specialized[i] != expected[i]) return 50;\n\
              uint64_t seen = UINT64_MAX;\n\
              uint64_t routes[4];\n\
              if (enum_routes(routes, &seen, true, -1) != 0 || seen != 0\n\
@@ -1074,6 +1519,11 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             &integer_object,
             &arithmetic_object,
             &bounds_object,
+            &guarded_object,
+            &callback_object,
+            &handler_object,
+            &captured_handler_object,
+            &handled_exits_object,
             &float_object,
             &procedure_object,
             &tuple_object,
@@ -1094,12 +1544,16 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             &product_caller_object,
             &compound_object,
             &tuple_match_object,
+            &record_match_object,
             &enum_object,
             &forwarded_object,
             &generic_enum_object,
             &aggregate_join_object,
+            &routes_object,
+            &pattern_object,
             &object,
         ])
+        .args(&additional_objects)
         .arg("-lm")
         .arg("-o")
         .arg(&binary)
@@ -1116,4 +1570,82 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             .unwrap()
             .success()
     );
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "linear struct Ticket { id: i64 }\n\
+         fn consume(sink ticket: Ticket) -> i64 { let Ticket { id } = ticket; id }\n\
+         pub fn early(flag: bool) -> i64 {\n\
+             let ticket = Ticket { id: 1 };\n\
+             if flag { return 0; }\n\
+             consume(ticket)\n\
+         }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("early"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("E0302"));
+    for (declaration, argument) in [
+        ("struct Packet { value: u64 }", "Packet"),
+        ("struct Packet[T] { value: T }", "Packet[u64]"),
+    ] {
+        let body = "fn main() -> u64 {\n\
+             let p = Packet { value: 42 };\n\
+             let a = take(sink p);\n\
+             wrapping_add(a, take(sink p))\n\
+         }\n";
+        std::fs::write(
+            package.join("src/lib.ves"),
+            format!("{declaration}\nfn take(sink p: {argument}) -> u64 {{ p.value }}\n{body}"),
+        )
+        .unwrap();
+        assert_ne!(compile("main"), 0);
+        assert!(read_stage2_sidecar_notes(&object).contains("E0303"));
+    }
+    for (fixture, expected) in [
+        ("lockstep/accept_resume_then_overflow.ves", (-7_i8) as u8),
+        ("native_handlers/resume_then_compute.ves", 42),
+        ("freestanding/checked_sum.ves", 25),
+        ("lean_extract/generic_contracts.ves", 42),
+    ] {
+        std::fs::copy(
+            repo().join("tests/fixtures").join(fixture),
+            package.join("src/lib.ves"),
+        )
+        .unwrap();
+        assert_eq!(
+            compile("main"),
+            0,
+            "{fixture}: {}",
+            read_stage2_sidecar_notes(&object)
+        );
+        let executable = dir.join("resumption");
+        let link = std::process::Command::new("cc")
+            .arg(&object)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        assert_eq!(
+            std::process::Command::new(executable)
+                .status()
+                .unwrap()
+                .code(),
+            Some(i32::from(expected)),
+            "{fixture}"
+        );
+    }
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "fn deep[T: mod copy](x: T, n: i64) -> i64 {\n\
+             if n == 0 { 0 } else { deep((x, x), wrapping_sub(n, 1)) }\n\
+         }\n\
+         fn main() -> i64 { deep(1, 3) }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("main"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("E0615"));
 }

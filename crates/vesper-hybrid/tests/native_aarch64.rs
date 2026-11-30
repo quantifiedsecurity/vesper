@@ -2739,6 +2739,7 @@ fn aarch64_scalar_functions_reach_elf_and_macho_object_emission() {
     const TAPE_RECORD_WORDS: usize = 4;
     static SELECTED: AtomicUsize = AtomicUsize::new(0);
     static RELOCATED: AtomicUsize = AtomicUsize::new(0);
+    static ELF_OBJECTS: AtomicUsize = AtomicUsize::new(0);
     let checked = |source| {
         let parsed = parser::parse(source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -2763,6 +2764,15 @@ fn aarch64_scalar_functions_reach_elf_and_macho_object_emission() {
             compile(&text, triple),
         )
     });
+    native::elf::install_aarch64_object_encoder(|words, data| {
+        let bytes = binding::aarch64_elf_object(words, data);
+        if bytes.is_empty() {
+            return None;
+        }
+        ELF_OBJECTS.fetch_add(1, Relaxed);
+        Some(bytes)
+    })
+    .unwrap();
     assert!(
         native::machine::install_aarch64_encoder(|words| {
             let records = words[TAPE_HEADER_WORDS..]
@@ -2830,4 +2840,5 @@ fn aarch64_scalar_functions_reach_elf_and_macho_object_emission() {
     }
     assert_eq!(RELOCATED.load(Relaxed), 2 * TRIPLES.len());
     assert_eq!(SELECTED.load(Relaxed), 5 * TRIPLES.len());
+    assert_eq!(ELF_OBJECTS.load(Relaxed), 4);
 }

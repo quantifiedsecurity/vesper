@@ -1,4 +1,4 @@
-//! ELF serializer swap for Linux x86-64 code and data.
+//! ELF serializer swap for Linux x86-64 and AArch64 code and data.
 use super::machine::{DATA_NAMESPACE, FUNCTION_NAMESPACE};
 use cranelift_codegen::{
     Context,
@@ -22,17 +22,27 @@ use super::function_cache::FunctionCache;
 
 type Encoder = fn(&[u64], &[u8]) -> Option<Vec<u8>>;
 static ENCODER: OnceLock<Encoder> = OnceLock::new();
+static AARCH64_ENCODER: OnceLock<Encoder> = OnceLock::new();
 
-const MODULE_NAME: &str = "vesper";
+pub(super) const MODULE_NAME: &str = "vesper";
 
 /// Installs the opt-in ELF encoder. Declined objects use the existing writer.
 pub fn install_object_encoder(encode: Encoder) -> Result<(), Encoder> {
     ENCODER.set(encode)
 }
 
+pub fn install_aarch64_object_encoder(encode: Encoder) -> Result<(), Encoder> {
+    AARCH64_ENCODER.set(encode)
+}
+
 pub(super) fn enabled(triple: &target_lexicon::Triple) -> bool {
-    ENCODER.get().is_some()
-        && triple.architecture == target_lexicon::Architecture::X86_64
+    use target_lexicon::{Aarch64Architecture, Architecture};
+    let installed = match triple.architecture {
+        Architecture::X86_64 => ENCODER.get(),
+        Architecture::Aarch64(Aarch64Architecture::Aarch64) => AARCH64_ENCODER.get(),
+        _ => None,
+    };
+    installed.is_some()
         && triple.operating_system == target_lexicon::OperatingSystem::Linux
         && triple.binary_format == target_lexicon::BinaryFormat::Elf
 }
@@ -45,6 +55,8 @@ enum SymbolType {
     Undefined = 2,
     Hidden = 3,
     File = 4,
+    WeakDefined = 5,
+    WeakUndefined = 6,
 }
 
 #[repr(usize)]
@@ -84,18 +96,25 @@ enum RelocationType {
     Relative32 = 2,
     PltRelative32 = 3,
     GotRelative32 = 4,
+    ArmCall = object::elf::R_AARCH64_CALL26 as u64,
+    ArmPage = object::elf::R_AARCH64_ADR_PREL_PG_HI21 as u64,
+    ArmAdd = object::elf::R_AARCH64_ADD_ABS_LO12_NC as u64,
+    ArmGotPage = object::elf::R_AARCH64_ADR_GOT_PAGE as u64,
+    ArmGotLoad = object::elf::R_AARCH64_LD64_GOT_LO12_NC as u64,
 }
 
 impl RelocationType {
     fn field_bytes(&self) -> u64 {
         match self {
             Self::Absolute64 => size_of::<u64>() as u64,
-            Self::Relative32 | Self::PltRelative32 | Self::GotRelative32 => size_of::<u32>() as u64,
+            _ => size_of::<u32>() as u64,
         }
     }
 }
 
 const SYMBOL_COUNT_WORD: usize = 0;
+const HAS_TEXT_SUBSECTIONS: u64 = 1 << 63;
+const TEXT_SUBSECTION: &str = ".text.subsection";
 const NO_SECTION: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
@@ -114,7 +133,9 @@ struct Relocation {
 }
 
 struct ElfObject {
+    module_name: String,
     alignments: [u64; Section::ALL.len()],
+    function_alignments: HashMap<FuncId, u64>,
     relocations: Vec<Relocation>,
 }
 
@@ -148,8 +169,10 @@ impl ElfObject {
         if product.object.flags != FileFlags::None {
             return None;
         }
-        let mut ids: [Option<SectionId>; Section::ALL.len()] = [None; Section::ALL.len()];
-        let mut sizes = [0; Section::ALL.len()];
+        let mut ids: Vec<Option<SectionId>> = vec![None; Section::ALL.len()];
+        let mut sizes = vec![0; Section::ALL.len()];
+        let mut alignments = self.alignments.to_vec();
+        let mut section_indices = HashMap::new();
         let mut symbol_ids = HashMap::new();
         let targets = product
             .functions
@@ -171,31 +194,49 @@ impl ElfObject {
             } else {
                 SymbolKind::Data
             };
-            if symbol.kind != expected_kind || symbol.weak || symbol.flags != SymbolFlags::None {
+            if symbol.kind != expected_kind || symbol.flags != SymbolFlags::None {
                 return None;
             }
             let (kind, section) = match (defined, symbol.section, symbol.scope) {
-                (false, SymbolSection::Undefined, SymbolScope::Unknown) => {
+                (false, SymbolSection::Undefined, SymbolScope::Dynamic) if symbol.weak => {
+                    (SymbolType::WeakUndefined, NO_SECTION)
+                }
+                (false, SymbolSection::Undefined, SymbolScope::Unknown) if !symbol.weak => {
                     (SymbolType::Undefined, NO_SECTION)
                 }
                 (true, SymbolSection::Section(id), scope) => {
                     let name = product.object.section(id).name()?;
-                    let section = Section::ALL
-                        .into_iter()
-                        .find(|section| section.name() == name)?;
-                    let index = section as usize;
-                    if text != (section == Section::Text)
+                    let index = if name == TEXT_SUBSECTION {
+                        let Target::Function(function) = target else {
+                            return None;
+                        };
+                        if section_indices.contains_key(&id) {
+                            return None;
+                        }
+                        ids.push(None);
+                        sizes.push(0);
+                        alignments.push(*self.function_alignments.get(&function)?);
+                        ids.len() - 1
+                    } else {
+                        Section::ALL
+                            .into_iter()
+                            .find(|section| section.name() == name)?
+                            as usize
+                    };
+                    if text != (index == Section::Text as usize || index >= Section::ALL.len())
                         || ids[index].is_some_and(|current| current != id)
-                        || self.alignments[index] == 0
+                        || alignments[index] == 0
                     {
                         return None;
                     }
                     ids[index] = Some(id);
+                    section_indices.insert(id, index);
                     sizes[index] = sizes[index].max(symbol.value.checked_add(symbol.size)?);
-                    let kind = match scope {
-                        SymbolScope::Compilation => SymbolType::Local,
-                        SymbolScope::Dynamic => SymbolType::Export,
-                        SymbolScope::Linkage => SymbolType::Hidden,
+                    let kind = match (scope, symbol.weak) {
+                        (SymbolScope::Compilation, false) => SymbolType::Local,
+                        (SymbolScope::Dynamic, false) => SymbolType::Export,
+                        (SymbolScope::Dynamic, true) => SymbolType::WeakDefined,
+                        (SymbolScope::Linkage, false) => SymbolType::Hidden,
                         _ => return None,
                     };
                     (kind, index as u64)
@@ -235,25 +276,32 @@ impl ElfObject {
             }
         }
 
-        let mut words = vec![0];
+        let subsections = ids.len() - Section::ALL.len();
+        let mut words = vec![if subsections == 0 {
+            0
+        } else {
+            HAS_TEXT_SUBSECTIONS
+        }];
         let mut bytes = Vec::new();
-        for section in Section::ALL {
-            let index = section as usize;
-            let Some(id) = ids[index] else {
-                words.extend([0, if section == Section::Text { 1 } else { 0 }]);
+        for (index, &id) in ids.iter().enumerate() {
+            if index == Section::ALL.len() {
+                words.push(subsections as u64);
+            }
+            let Some(id) = id else {
+                words.extend([0, u64::from(index == Section::Text as usize)]);
                 continue;
             };
-            if section != Section::Bss {
+            if index != Section::Bss as usize {
                 let data = product.object.section(id).data();
                 sizes[index] = data.len() as u64;
                 bytes.extend_from_slice(data);
             }
-            words.extend([sizes[index], self.alignments[index]]);
+            words.extend([sizes[index], alignments[index]]);
         }
         append_symbol(
             &mut words,
             &mut bytes,
-            MODULE_NAME.as_bytes(),
+            self.module_name.as_bytes(),
             0,
             0,
             SymbolType::File,
@@ -270,13 +318,14 @@ impl ElfObject {
                 section,
             );
         }
+        let mut relocations = Vec::with_capacity(self.relocations.len());
         for reloc in &self.relocations {
             let (source, true) = reloc.from.symbol(product)? else {
                 return None;
             };
             let source = product.object.symbol(source);
             let section = source.section.id()?;
-            let section = ids.iter().position(|&id| id == Some(section))?;
+            let section = *section_indices.get(&section)?;
             let offset = u64::from(reloc.offset);
             if section == Section::Bss as usize
                 || offset.checked_add(reloc.kind.field_bytes())? > source.size
@@ -288,14 +337,18 @@ impl ElfObject {
                 Target::LibCall(call) => *libcalls.get(&call)?,
                 target => *symbol_ids.get(&target.symbol(product)?.0)?,
             };
-            words.extend([
-                section as u64,
-                at,
-                target,
-                reloc.kind as u64,
-                reloc.addend as u64,
-            ]);
+            let kind = match (product.object.architecture(), reloc.kind) {
+                (object::Architecture::Aarch64, RelocationType::Absolute64) => {
+                    u64::from(object::elf::R_AARCH64_ABS64)
+                }
+                (_, kind) => kind as u64,
+            };
+            relocations.push([section as u64, at, target, kind, reloc.addend as u64]);
         }
+        if subsections != 0 {
+            relocations.sort_by_key(|record| record[0]);
+        }
+        words.extend(relocations.into_iter().flatten());
         Some((words, bytes))
     }
 
@@ -311,6 +364,11 @@ impl ElfObject {
                 Reloc::X86PCRel4 => RelocationType::Relative32,
                 Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4 => RelocationType::PltRelative32,
                 Reloc::X86GOTPCRel4 => RelocationType::GotRelative32,
+                Reloc::Arm64Call => RelocationType::ArmCall,
+                Reloc::Aarch64AdrPrelPgHi21 => RelocationType::ArmPage,
+                Reloc::Aarch64AddAbsLo12Nc => RelocationType::ArmAdd,
+                Reloc::Aarch64AdrGotPage21 => RelocationType::ArmGotPage,
+                Reloc::Aarch64Ld64GotLo12Nc => RelocationType::ArmGotLoad,
                 _ => return None,
             };
             self.relocations.push(Relocation {
@@ -348,7 +406,7 @@ fn append_symbol(
 
 /// Retains the metadata the Vesper serializer needs alongside the regular
 /// module. The regular artifact is available intact if the writer declines.
-pub(super) struct ObjectModule {
+pub struct ObjectModule {
     inner: CraneliftObject,
     function_cache: FunctionCache,
     capture: Option<ElfObject>,
@@ -358,22 +416,37 @@ pub(super) struct ObjectModule {
 pub(super) type MachineCode = HashMap<FuncId, (Vec<u8>, Vec<cranelift_codegen::MachTrap>)>;
 
 impl ObjectModule {
+    /// Open a host-supplied ELF writer when this target has an encoder.
+    pub fn for_host(isa: &OwnedTargetIsa, name: &str, split: bool) -> Option<Result<Self, String>> {
+        enabled(isa.triple()).then(|| Self::new(isa.clone(), name, true, split))
+    }
+
+    pub(super) fn for_emission(
+        isa: OwnedTargetIsa,
+        name: &str,
+        function_sections: bool,
+    ) -> Result<Self, String> {
+        let capture = enabled(isa.triple());
+        Self::new(isa, name, capture, function_sections)
+    }
+
     pub(super) fn new(
         isa: OwnedTargetIsa,
+        name: &str,
         capture: bool,
         function_sections: bool,
     ) -> Result<Self, String> {
-        let mut builder =
-            ObjectBuilder::new(isa, MODULE_NAME, cranelift_module::default_libcall_names())
-                .map_err(|error| error.to_string())?;
-        // The opt-in serializer's wire format still describes a single text section.
-        builder.per_function_section(function_sections && !capture);
+        let mut builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
+            .map_err(|error| error.to_string())?;
+        builder.per_function_section(function_sections);
         Ok(Self {
             inner: CraneliftObject::new(builder),
             function_cache: FunctionCache::default(),
             machine_code: None,
             capture: capture.then(|| ElfObject {
+                module_name: name.to_owned(),
                 alignments: [0; Section::ALL.len()],
+                function_alignments: HashMap::new(),
                 relocations: Vec::new(),
             }),
         })
@@ -395,18 +468,23 @@ impl ObjectModule {
     ) {
         if let Some(capture) = &mut self.capture {
             let text = &mut capture.alignments[Section::Text as usize];
-            *text = (*text)
-                .max(alignment)
-                .max(self.inner.isa().symbol_alignment());
+            let alignment = alignment.max(self.inner.isa().symbol_alignment());
+            *text = (*text).max(alignment);
+            capture.function_alignments.insert(from, alignment);
             if capture.record(Target::Function(from), relocs).is_none() {
                 self.capture = None;
             }
         }
     }
 
-    pub(super) fn emit(self) -> Result<Vec<u8>, object::write::Error> {
+    pub fn emit(self) -> Result<Vec<u8>, object::write::Error> {
         let product = self.inner.finish();
-        if let (Some(capture), Some(encode)) = (self.capture, ENCODER.get())
+        let encoder = match product.object.architecture() {
+            object::Architecture::X86_64 => ENCODER.get(),
+            object::Architecture::Aarch64 => AARCH64_ENCODER.get(),
+            _ => None,
+        };
+        if let (Some(capture), Some(encode)) = (self.capture, encoder)
             && let Some((words, bytes)) = capture.request(&product)
             && let Some(object) = encode(&words, &bytes)
         {
@@ -545,7 +623,7 @@ mod tests {
             .finish(settings::Flags::new(settings::builder()))
             .unwrap();
         let object = |capture| {
-            let mut module = ObjectModule::new(isa.clone(), capture, false).unwrap();
+            let mut module = ObjectModule::new(isa.clone(), MODULE_NAME, capture, false).unwrap();
             let signature = module.make_signature();
             let entry = module
                 .declare_function("sh7_entry", Linkage::Export, &signature)

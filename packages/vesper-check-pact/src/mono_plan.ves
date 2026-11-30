@@ -5,7 +5,10 @@
 use @vesper/check-data::input::{Reader};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::{pack_text};
-use @vesper/check-data::types::{TyKind, TypeNode, Types, Vars, default_type, substitute, vars_new};
+use @vesper/check-data::types::{
+    TyKind, TypeNode, Types, Vars, default_type, fits_type_budget, MAX_MONO_INSTANCES,
+    MAX_MONO_DEPTH, MAX_MONO_TYPE_SIZE, substitute, vars_new
+};
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use self::decl::{Conf, Decls, Gen, TRef, TraitRow};
 use self::mono_check::{
@@ -20,7 +23,6 @@ use self::session::{PactSession, session_open_reader};
 use self::session_input::{put_num, put_str, read_q_names, read_q_types};
 use self::tyops::{Sy, key_segment, same_type};
 
-const K_FN: u8 = TyKind::Fn;
 const K_NAMED: u8 = TyKind::Named;
 const K_ROW: u8 = TyKind::Row;
 const K_TUPLE: u8 = TyKind::Tuple;
@@ -33,10 +35,6 @@ const ST_ERR: u8 = 1;
 
 const CODE_E0607: u8 = 0;
 const CODE_E0615: u8 = 4;
-
-const MAX_INSTANCES: u64 = 4096;
-const MAX_DEPTH: u64 = 64;
-const MAX_TYPE_SIZE: u64 = 256;
 
 struct PlanState {
     // Cached instances: `(origin_idx, type_ids, evidence) -> inst_name_sym`
@@ -75,29 +73,6 @@ fn plan_state_new() -> PlanState {
         rw_span_end: ChunkSeq::new[u64](),
         rw_target: ChunkSeq::new[u32]()
     }
-}
-
-fn type_size(in types: Types, ty: u32) -> u64 {
-    let node = types.node(ty);
-    if node.kind == K_NAMED || node.kind == K_TUPLE {
-        let mut sum: u64 = 1;
-        let arg_start = w(node.a);
-        let arg_count = w(node.n);
-        for i in 0..arg_count {
-            sum = add(sum, type_size(in types, u32_at(in types.items, add(arg_start, i))));
-        }
-        return sum;
-    }
-    if node.kind == K_FN {
-        let mut sum: u64 = 1;
-        let arg_start = w(node.a);
-        let arg_count = w(node.n);
-        for i in 0..arg_count {
-            sum = add(sum, type_size(in types, u32_at(in types.items, add(arg_start, i))));
-        }
-        return add(sum, type_size(in types, node.r));
-    }
-    1
 }
 
 fn has_generic_name(in decls: Decls, gen_start: u64, gen_count: u64, name: u32) -> bool {
@@ -420,11 +395,15 @@ fn plan_instance(
     if cached != NONE32 {
         return cached;
     }
-    let mut total_size: u64 = 0;
+    let mut remaining = MAX_MONO_TYPE_SIZE;
+    let mut fits = true;
     for i in 0..types.len() {
-        total_size = add(total_size, type_size(in sess.ctx.types, u32_at(in types, i)));
+        if !fits_type_budget(in sess.ctx.types, u32_at(in types, i), inout remaining) {
+            fits = false;
+            break;
+        }
     }
-    if depth > MAX_DEPTH || plan.inst_origin.len() >= MAX_INSTANCES || total_size > MAX_TYPE_SIZE {
+    if depth > MAX_MONO_DEPTH || plan.inst_origin.len() >= MAX_MONO_INSTANCES || !fits {
         let mut msg = ChunkSeq::new[u8]();
         put_str(inout msg, "instantiating '");
         put_sym_bytes(in sess.ctx.names, origin_sym, inout msg);

@@ -32,9 +32,44 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
             .0
     };
     let baseline_code = object(&code);
+    let observed = || {
+        let mut functions = Vec::new();
+        let bytes = native::object_with_observer(
+            &code.world,
+            "main",
+            None,
+            false,
+            Some(&mut |f| {
+                functions.push((f.symbol, f.function.display().to_string(), f.callees));
+            }),
+        )
+        .unwrap()
+        .0;
+        (bytes, functions)
+    };
+    let (baseline_observed, metadata) = observed();
+    assert!(!metadata.is_empty());
+    assert_eq!(baseline_observed, baseline_code);
     let baseline_data = object(&data);
     let baseline_vtable = object(&vtable);
     let baseline_growth = object(&growth);
+    let sectioned = || {
+        native::object_with_codegen_options(
+            &data.world,
+            "main",
+            None,
+            false,
+            None,
+            None,
+            native::CodegenOptions {
+                function_sections: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let baseline_sectioned = sectioned();
     assert!(
         object::File::parse(baseline_data.as_slice())
             .unwrap()
@@ -102,10 +137,31 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
     };
     assert!(!relocations(&expected).is_empty());
     assert_eq!(relocations(&actual), relocations(&expected));
-    let (observed, _) =
-        native::object_with_observer(&code.world, "main", None, false, Some(&mut |_| {})).unwrap();
-    assert_eq!(observed, baseline_code);
-    assert_eq!(EMITTED.load(Relaxed), 2);
+    let (observed, observed_metadata) = observed();
+    assert_eq!(observed, candidate_code);
+    assert_eq!(observed_metadata, metadata);
+    assert_eq!(EMITTED.load(Relaxed), 3);
+
+    let candidate_sectioned = sectioned();
+    assert_eq!(EMITTED.load(Relaxed), 4);
+    let functions = |bytes: &[u8]| {
+        let file = object::File::parse(bytes).unwrap();
+        file.symbols()
+            .filter(|s| s.is_definition() && s.kind() == object::SymbolKind::Text)
+            .map(|s| {
+                let section = file.section_by_index(s.section_index().unwrap()).unwrap();
+                assert_eq!(section.name().unwrap(), ".text.subsection");
+                assert_eq!(s.address(), 0);
+                (
+                    s.name().unwrap().to_owned(),
+                    (section.align(), section.data().unwrap().to_vec()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let expected_functions = functions(&baseline_sectioned);
+    assert!(expected_functions.len() > 1);
+    assert_eq!(functions(&candidate_sectioned), expected_functions);
 
     assert!(native::machine::install_integer_encoder(|_| None).is_ok());
     assert!(
@@ -116,7 +172,7 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
         .is_ok()
     );
     let candidate_data = object(&data);
-    assert_eq!(EMITTED.load(Relaxed), 3);
+    assert_eq!(EMITTED.load(Relaxed), 5);
     let actual = object::File::parse(candidate_data.as_slice()).unwrap();
     let pc32 = RelocationFlags::Elf {
         r_type: elf::R_X86_64_PC32,
@@ -127,7 +183,7 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
         })
     );
     let candidate_vtable = object(&vtable);
-    assert_eq!(EMITTED.load(Relaxed), 4);
+    assert_eq!(EMITTED.load(Relaxed), 6);
     let table = object::File::parse(candidate_vtable.as_slice()).unwrap();
     assert!(
         table
@@ -140,13 +196,38 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
                 })
     );
     let candidate_growth = object(&growth);
-    assert_eq!(EMITTED.load(Relaxed), 5);
+    assert_eq!(EMITTED.load(Relaxed), 7);
     let sequence = object::File::parse(candidate_growth.as_slice()).unwrap();
     assert!(
         sequence
             .symbols()
             .any(|symbol| symbol.is_undefined() && symbol.name() == Ok("memmove"))
     );
+    {
+        use vesper_cranelift_sys::cranelift_module::{DataDescription, Linkage, Module};
+        let isa = native::object_isa(None).unwrap();
+        let mut module = native::elf::ObjectModule::for_host(&isa, "weak", false)
+            .unwrap()
+            .unwrap();
+        let sig = module.make_signature();
+        module
+            .declare_function("optional", Linkage::Preemptible, &sig)
+            .unwrap();
+        let id = module
+            .declare_data("overrideable", Linkage::Preemptible, false, false)
+            .unwrap();
+        let mut data = DataDescription::new();
+        data.define(Box::new([42]));
+        module.define_data(id, &data).unwrap();
+        let before = EMITTED.load(Relaxed);
+        let bytes = module.emit().unwrap();
+        assert_eq!(EMITTED.load(Relaxed), before + 1);
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let optional = file.symbol_by_name("optional").unwrap();
+        assert!(optional.is_undefined() && optional.is_weak());
+        let defined = file.symbol_by_name("overrideable").unwrap();
+        assert!(defined.is_definition() && defined.is_weak());
+    }
     if Command::new("cc").arg("--version").output().is_err() {
         return;
     }
@@ -154,6 +235,7 @@ fn ordinary_native_objects_use_opt_in_elf_with_strings_and_vtables() {
     fs::create_dir(&dir).unwrap();
     for (name, object, result) in [
         ("rodata", candidate_data, 9),
+        ("sectioned-rodata", candidate_sectioned, 9),
         ("vtable-baseline", baseline_vtable, 42),
         ("vtable-candidate", candidate_vtable, 42),
         ("growth-baseline", baseline_growth, 122),

@@ -1,0 +1,137 @@
+//! Width-aware bounds for checked native integer arithmetic.
+use @vesper/hybrid-native-backend::scalar::{ADD, SUB, MUL};
+use @vesper/hybrid-native-backend::x86_64::{ALL_REGISTER_BITS, QWORD_BITS};
+
+pub fn low_bits_mask(width: u64) -> u64 {
+    wrapping_shr_u64(ALL_REGISTER_BITS, wrapping_u32(wrapping_sub(QWORD_BITS, width)))
+}
+
+pub fn sign_bit(width: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(wrapping_sub(width, 1)))
+}
+
+pub copy struct IntegerBounds {
+    min: u64,
+    max: u64,
+}
+
+fn checked_integer(op: u64, lhs: u64, rhs: u64, signed: bool, width: u64) -> Option[u64] {
+    let mask = low_bits_mask(width);
+    let sign = sign_bit(width);
+    if op == ADD {
+        let result = wrapping_add(lhs, rhs) & mask;
+        let overflow = if signed {
+            ((lhs ^ result) & (rhs ^ result) & sign) != 0
+        } else {
+            lhs > wrapping_sub(mask, rhs)
+        };
+        if overflow {
+            Option::None
+        } else {
+            Option::Some(result)
+        }
+    } else if op == SUB {
+        let result = wrapping_sub(lhs, rhs) & mask;
+        let overflow = if signed {
+            ((lhs ^ rhs) & (lhs ^ result) & sign) != 0
+        } else {
+            lhs < rhs
+        };
+        if overflow {
+            Option::None
+        } else {
+            Option::Some(result)
+        }
+    } else {
+        // Multiplication of the magnitudes covers both signed extrema,
+        // including MIN's magnitude, which is representable as u64.
+        let a_negative = signed && (lhs & sign) != 0;
+        let b_negative = signed && (rhs & sign) != 0;
+        let a = if a_negative {
+            wrapping_sub(0, lhs) & mask
+        } else {
+            lhs
+        };
+        let b = if b_negative {
+            wrapping_sub(0, rhs) & mask
+        } else {
+            rhs
+        };
+        let limit = if !signed {
+            mask
+        } else if a_negative != b_negative {
+            sign
+        } else {
+            wrapping_sub(sign, 1)
+        };
+        let (lo, hi) = mul_wide(a, b);
+        if hi != 0 || lo > limit {
+            Option::None
+        } else {
+            Option::Some(wrapping_mul(lhs, rhs) & mask)
+        }
+    }
+}
+
+fn ordered_integer(bits: u64, signed: bool, width: u64) -> u64 {
+    if signed { bits ^ sign_bit(width) } else { bits }
+}
+
+pub fn bounds_include(bounds: IntegerBounds, bits: u64, signed: bool, width: u64) -> bool {
+    let at = ordered_integer(bits, signed, width);
+    at >= ordered_integer(bounds.min, signed, width)
+        && at <= ordered_integer(bounds.max, signed, width)
+}
+
+fn extend_bounds(bounds: IntegerBounds, bits: u64, signed: bool, width: u64) -> IntegerBounds {
+    let rank = ordered_integer(bits, signed, width);
+    IntegerBounds {
+        min: if rank < ordered_integer(bounds.min, signed, width) {
+            bits
+        } else {
+            bounds.min
+        },
+        max: if rank > ordered_integer(bounds.max, signed, width) {
+            bits
+        } else {
+            bounds.max
+        },
+    }
+}
+
+pub fn arithmetic_bounds(
+    op: u64,
+    a: IntegerBounds,
+    b: IntegerBounds,
+    signed: bool,
+    width: u64
+) -> Option[IntegerBounds] {
+    let low_rhs = if op == SUB { b.max } else { b.min };
+    let high_rhs = if op == SUB { b.min } else { b.max };
+    let first = match checked_integer(op, a.min, low_rhs, signed, width) {
+        Option::Some(bits) => bits,
+        Option::None => return Option::None,
+    };
+    if a.min == a.max && b.min == b.max {
+        return Option::Some(IntegerBounds { min: first, max: first });
+    }
+    let last = match checked_integer(op, a.max, high_rhs, signed, width) {
+        Option::Some(bits) => bits,
+        Option::None => return Option::None,
+    };
+    if op != MUL {
+        return Option::Some(IntegerBounds { min: first, max: last });
+    }
+    // A product's extrema over two intervals occur at the corners.
+    let cross1 = match checked_integer(op, a.min, b.max, signed, width) {
+        Option::Some(bits) => bits,
+        Option::None => return Option::None,
+    };
+    let cross2 = match checked_integer(op, a.max, b.min, signed, width) {
+        Option::Some(bits) => bits,
+        Option::None => return Option::None,
+    };
+    let bounds = extend_bounds(IntegerBounds { min: first, max: first }, last, signed, width);
+    let bounds = extend_bounds(bounds, cross1, signed, width);
+    Option::Some(extend_bounds(bounds, cross2, signed, width))
+}

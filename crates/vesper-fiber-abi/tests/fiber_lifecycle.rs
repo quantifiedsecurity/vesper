@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Owned cancellation of native fibers at the fiber/continuation-table level:
 //! cancel before start, cancellation edges that park again, table-wide
 //! cancellation and the counted drop fallback. These need no Pulse scheduler,

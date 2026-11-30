@@ -1,7 +1,7 @@
 //! Vesper Vault (design §23): constant-time cryptography, fenced
 //! zeroization and nonce-safe AEAD, as a host library.
 //!
-//! * [`verifier`]: the §23.5 Stage 5 constant-time SSA taint verifier over
+//! * `verifier` (feature `ssa-verifier`): the §23.5 Stage 5 constant-time SSA taint verifier over
 //!   real `cranelift_codegen::ir::Function`s.
 //! * [`secret`]: §23.2 opaque secret scalars and masks.
 //! * [`slot`]: `SecretSlot[K]` in page-aligned, `mlock`ed,
@@ -111,6 +111,7 @@ pub mod obligation;
 pub mod secret;
 pub mod slot;
 mod sys;
+#[cfg(feature = "ssa-verifier")]
 pub mod verifier;
 
 pub use aead::{
@@ -127,4 +128,5 @@ pub use obligation::{LeakAuditor, LeakReport, ObligationKind};
 pub use secret::{SecMask64, SecU8, SecU32, SecU64, SecVec, verify_tag_16_ct};
 pub use slot::{LockPolicy, SecretSlot, ShredReceipt, SlotError, SlotProtection};
 pub use sys::Protection;
+#[cfg(feature = "ssa-verifier")]
 pub use verifier::{CtPolicy, DECLASSIFY_MARKER, VerifierFinding, verify_constant_time};

@@ -44,7 +44,7 @@ pub use {cranelift_codegen, cranelift_frontend, cranelift_module, cranelift_obje
 /// under `wasm32-wasip2` (the Cranelift component that Stage 2 calls, #2210)
 /// there is no host to detect and no code to map.
 #[cfg(not(target_family = "wasm"))]
-pub use {cranelift_jit, cranelift_native};
+pub use {cranelift_native, vesper_native_link};
 
 pub mod clif_outline;
 pub mod clif_words;
@@ -79,16 +79,16 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::{Context, settings, settings::Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
-#[cfg(not(target_family = "wasm"))]
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_family = "wasm"))]
+use vesper_native_link::module::Jit;
 
 /// The result of a failed call that returns an entity number.
 pub const INVALID: u32 = u32::MAX;
@@ -142,6 +142,36 @@ enum DefinitionReadback {
     Full,
 }
 
+type ObjectDefinition =
+    fn(&mut dyn cranelift_module::Module, FuncId, &Context) -> Option<Result<usize, String>>;
+static OBJECT_DEFINITION: OnceLock<ObjectDefinition> = OnceLock::new();
+
+/// Install the host's machine encoder for plain object definitions. A
+/// declined function still uses the module's compiler. Metadata-producing
+/// definitions always go through the compiler that supplies their metadata.
+pub fn install_object_definition(define: ObjectDefinition) -> Result<(), ObjectDefinition> {
+    OBJECT_DEFINITION.set(define)
+}
+
+/// An owned object writer supplied by the host. All definitions and the final
+/// serialization go through the same module, including data and relocations.
+pub trait ObjectWriter {
+    fn module(&self) -> &dyn cranelift_module::Module;
+    fn module_mut(&mut self) -> &mut dyn cranelift_module::Module;
+    fn emit(self: Box<Self>) -> Result<Vec<u8>, String>;
+}
+
+type ObjectFactory = fn(
+    &cranelift_codegen::isa::OwnedTargetIsa,
+    &str,
+    bool,
+) -> Option<Result<Box<dyn ObjectWriter>, String>>;
+static OBJECT_FACTORY: OnceLock<ObjectFactory> = OnceLock::new();
+
+pub fn install_object_writer(factory: ObjectFactory) -> Result<(), ObjectFactory> {
+    OBJECT_FACTORY.set(factory)
+}
+
 /// A module under construction: an object file, a JIT image, or a module
 /// a Rust host lends for one call ([`lend`]).
 pub struct Module {
@@ -191,7 +221,7 @@ pub type ReadOnlyData = HashMap<u64, HashMap<Box<[u8]>, DataId>>;
 pub enum ModuleKind {
     /// An object module (`cranelift_object`).
     Object = 0,
-    /// A JIT module (`cranelift_jit`): definitions are `Preemptible` and
+    /// An in-process module: definitions are `Preemptible` and
     /// their references are not colocated.
     Jit = 1,
     /// An object module for a target with no operating system (a
@@ -205,8 +235,9 @@ pub enum ModuleKind {
 #[allow(clippy::large_enum_variant)]
 enum Backend {
     Object(ObjectModule),
+    HostObject(Box<dyn ObjectWriter>),
     #[cfg(not(target_family = "wasm"))]
-    Jit(Box<JITModule>),
+    Jit(Box<Jit>),
     /// A module the Rust host owns and lends for one hook call ([`lend`]).
     /// Its function and data indices are Cranelift's own ids.
     Lent(NonNull<dyn cranelift_module::Module>),
@@ -225,8 +256,9 @@ impl Module {
     fn get(&self) -> &dyn cranelift_module::Module {
         match &self.m {
             Backend::Object(m) => m,
+            Backend::HostObject(m) => m.module(),
             #[cfg(not(target_family = "wasm"))]
-            Backend::Jit(m) => &**m,
+            Backend::Jit(m) => &m.module,
             // SAFETY: `lend` keeps the lent module alive and unaliased for
             // the whole call, and the handle never outlives it.
             Backend::Lent(m) => unsafe { m.as_ref() },
@@ -235,8 +267,9 @@ impl Module {
     fn get_mut(&mut self) -> &mut dyn cranelift_module::Module {
         match &mut self.m {
             Backend::Object(m) => m,
+            Backend::HostObject(m) => m.module_mut(),
             #[cfg(not(target_family = "wasm"))]
-            Backend::Jit(m) => &mut **m,
+            Backend::Jit(m) => &mut m.module,
             // SAFETY: as in `get`.
             Backend::Lent(m) => unsafe { m.as_mut() },
         }
@@ -252,8 +285,9 @@ impl Module {
         let ctx = self.ctx.as_mut().expect("context made above");
         let m: &mut dyn cranelift_module::Module = match &mut self.m {
             Backend::Object(m) => m,
+            Backend::HostObject(m) => m.module_mut(),
             #[cfg(not(target_family = "wasm"))]
-            Backend::Jit(m) => &mut **m,
+            Backend::Jit(m) => &mut m.module,
             // SAFETY: as in `get`.
             Backend::Lent(m) => unsafe { m.as_mut() },
         };
@@ -821,11 +855,20 @@ fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
     let name = if name.is_empty() { "vesper" } else { name };
     let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
     let has_flag = |flag| flags.split([';', '\n']).any(|part| part.trim() == flag);
-    let mut builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    builder.per_function_section(!is_windows && has_flag(SPLIT_FUNCTION_SECTIONS));
+    let split = !is_windows && has_flag(SPLIT_FUNCTION_SECTIONS);
+    let backend = if let Some(writer) = OBJECT_FACTORY
+        .get()
+        .and_then(|make| make(&isa, name, split))
+    {
+        Backend::HostObject(writer?)
+    } else {
+        let mut builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
+            .map_err(|e| e.to_string())?;
+        builder.per_function_section(split);
+        Backend::Object(ObjectModule::new(builder))
+    };
     born(MODULE);
-    let mut module = Module::empty(Backend::Object(ObjectModule::new(builder)));
+    let mut module = Module::empty(backend);
     module.definition_readback = if has_flag(SKIP_DEFINITION_READBACK) {
         DefinitionReadback::None
     } else if has_flag(TRAP_DEFINITION_READBACK) {
@@ -839,7 +882,6 @@ fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
 #[cfg(not(target_family = "wasm"))]
 fn new_jit_module(flags: &str, symbols: &str, addrs: &[u64]) -> Result<Module, String> {
     let isa = isa_for("", flags)?;
-    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     let names: Vec<&str> = symbols
         .split('\n')
         .map(str::trim)
@@ -852,12 +894,14 @@ fn new_jit_module(flags: &str, symbols: &str, addrs: &[u64]) -> Result<Module, S
             addrs.len()
         ));
     }
-    for (name, &addr) in names.into_iter().zip(addrs) {
-        builder.symbol(name, addr as usize as *const u8);
-    }
+    let imports = names
+        .into_iter()
+        .zip(addrs)
+        .map(|(name, &addr)| (name.to_owned(), addr as usize as *const u8))
+        .collect();
     born(MODULE);
-    Ok(Module::empty(Backend::Jit(Box::new(JITModule::new(
-        builder,
+    Ok(Module::empty(Backend::Jit(Box::new(Jit::new(
+        isa, imports,
     )))))
 }
 
@@ -914,15 +958,7 @@ pub unsafe extern "C" fn vcl_module_free(m: *mut Module) {
     }
     if !m.is_null() {
         // SAFETY: the sink import consumes the handle exactly once.
-        let m = *unsafe { Box::from_raw(m) };
-        #[cfg(not(target_family = "wasm"))]
-        if let Backend::Jit(j) = m.m {
-            // SAFETY: freeing the module ends its code; the `.vsys`
-            // contract is that no address it handed out is called after.
-            unsafe { j.free_memory() };
-        }
-        #[cfg(target_family = "wasm")]
-        drop(m);
+        drop(unsafe { Box::from_raw(m) });
         died(MODULE);
     }
 }
@@ -1131,8 +1167,19 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
             normalize_jit_references(&mut ctx.func);
         }
         let clif = keep_clif.then(|| ctx.func.display().to_string());
-        let r = module.define_function(id, ctx);
-        let r = finished(module.isa(), ctx, r, readback);
+        let r = if readback == DefinitionReadback::None
+            && !jit
+            && let Some(define) = OBJECT_DEFINITION.get()
+            && let Some(result) = define(module, id, ctx)
+        {
+            result.map(|size| Finished {
+                code_size: size as u64,
+                ..Default::default()
+            })
+        } else {
+            let result = module.define_function(id, ctx);
+            finished(module.isa(), ctx, result, readback)
+        };
         module.clear_context(ctx);
         if let Some(clif) = &clif {
             m.clif.push_str(clif);
@@ -1330,7 +1377,7 @@ pub unsafe extern "C" fn vcl_module_finish(m: *mut Module) -> *mut Object {
         return std::ptr::null_mut();
     }
     // SAFETY: a live handle.
-    if let Some(lent) = unsafe { m.as_mut() }.filter(|m| !matches!(m.m, Backend::Object(_))) {
+    if let Some(lent) = unsafe { m.as_mut() }.filter(|m| m.lent() || m.jit) {
         let e = if lent.lent() {
             "a lent module is finished by its host"
         } else {
@@ -1353,11 +1400,10 @@ pub unsafe extern "C" fn vcl_module_finish(m: *mut Module) -> *mut Object {
         *NEW_ERROR.lock().unwrap() = e.clone();
         return std::ptr::null_mut();
     }
-    let Backend::Object(object) = m.m else {
-        unreachable!("only object modules reach here");
-    };
-    let made = catch_unwind(AssertUnwindSafe(move || {
-        object.finish().emit().map_err(|e| e.to_string())
+    let made = catch_unwind(AssertUnwindSafe(move || match m.m {
+        Backend::Object(object) => object.finish().emit().map_err(|e| e.to_string()),
+        Backend::HostObject(object) => object.emit(),
+        _ => unreachable!("only object modules reach here"),
     }))
     .unwrap_or_else(|p| Err(panic_message(p)));
     match made {
@@ -2965,7 +3011,7 @@ pub unsafe extern "C" fn vcl_module_finalize(m: *mut Module) -> u32 {
     with_module(m, 1, |m| match &mut m.m {
         #[cfg(not(target_family = "wasm"))]
         Backend::Jit(j) => {
-            j.finalize_definitions().map_err(|e| e.to_string())?;
+            j.finalize()?;
             Ok(0)
         }
         _ => Err("only a JIT module is finalized".into()),
@@ -2980,7 +3026,7 @@ pub unsafe extern "C" fn vcl_function_address(m: *mut Module, func: u32) -> u64 
         let id = func_id(m, func)?;
         match &m.m {
             #[cfg(not(target_family = "wasm"))]
-            Backend::Jit(j) => Ok(j.get_finalized_function(id) as usize as u64),
+            Backend::Jit(j) => j.function(id).map(|addr| addr as usize as u64),
             _ => Err("only a JIT module has function addresses".into()),
         }
     })

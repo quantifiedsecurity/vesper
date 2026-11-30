@@ -2,6 +2,9 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "support/host_jit.rs"]
+mod host_jit;
+
 #[rustfmt::skip]
 #[allow(clippy::all)]
 #[path = "../port/native_backend.rs"]
@@ -28,9 +31,9 @@ use cranelift_codegen::ir::{
     MemFlags, Opcode, StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use vesper::native::machine::{aarch64_leaf_words, integer_block_words};
+use vesper_native_link::module::Jit;
 
 const ABI_ARGS: usize = 6;
 const MACHINE_HEADER_WORDS: usize = 2;
@@ -150,8 +153,7 @@ fn constant_stores_use_memory_immediates_when_the_bits_fit() {
         (STORE_QWORD, 0, u64::MAX - 1, CELL_BYTES, Some(QWORD_STORE)),
         (STORE_QWORD, 0, u64::from(u32::MAX), CELL_BYTES, None),
     ];
-    let mut module =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut module = crate::host_jit::new();
     let mut signature = module.make_signature();
     signature.params.push(AbiParam::new(types::I64));
     let alignment = u64::from(module.isa().function_alignment().minimum);
@@ -166,9 +168,9 @@ fn constant_stores_use_memory_immediates_when_the_bits_fit() {
         module
             .define_function_bytes(id, alignment, &code, &[])
             .unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
         type Store = unsafe extern "C" fn(*mut u8);
-        let store: Store = unsafe { std::mem::transmute(module.get_finalized_function(id)) };
+        let store: Store = unsafe { std::mem::transmute(module.function(id).unwrap()) };
         let mut expected = [0x55; CELL_BYTES];
         let mut actual = expected;
         let offset = offset as usize;
@@ -176,7 +178,7 @@ fn constant_stores_use_memory_immediates_when_the_bits_fit() {
         unsafe { store(actual.as_mut_ptr()) };
         assert_eq!(actual, expected);
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -328,8 +330,7 @@ fn integer_backend_matches_cranelift_results() {
             cranelift_codegen::settings::builder(),
         ))
         .unwrap();
-    let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    let mut module = JITModule::new(builder);
+    let mut module = Jit::new(isa, Default::default());
     let mut signature = module.make_signature();
     signature.params = vec![AbiParam::new(types::I64); ABI_ARGS];
     signature.returns.push(AbiParam::new(types::I64));
@@ -1347,14 +1348,13 @@ fn integer_backend_matches_cranelift_results() {
         module
             .define_function_bytes(candidate, alignment, &bytes, &[])
             .unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
 
         type Fn6 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
         // Both functions have six normal i64 arguments and one i64 result
         // under System V, and the module keeps their finalized code alive.
-        let baseline: Fn6 = unsafe { std::mem::transmute(module.get_finalized_function(baseline)) };
-        let candidate: Fn6 =
-            unsafe { std::mem::transmute(module.get_finalized_function(candidate)) };
+        let baseline: Fn6 = unsafe { std::mem::transmute(module.function(baseline).unwrap()) };
+        let candidate: Fn6 = unsafe { std::mem::transmute(module.function(candidate).unwrap()) };
         if matches!(case, Case::Atomic(_)) {
             for (value, input) in [
                 (0, 1),
@@ -1512,7 +1512,7 @@ fn integer_backend_matches_cranelift_results() {
         byte_differences, case_count
     );
     // All code pointers have gone out of scope.
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1691,8 +1691,7 @@ fn fixed_arithmetic_preserves_live_rax_and_rdx() {
     const WIDE_BITS: u64 = u64::BITS as u64;
 
     type Entry = unsafe extern "C" fn(u64, u64, u64) -> u64;
-    let mut module =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut module = crate::host_jit::new();
     let alignment = u64::from(module.isa().function_alignment().minimum);
     let mut signature = module.make_signature();
     signature.params = vec![AbiParam::new(types::I64); 3];
@@ -1722,10 +1721,9 @@ fn fixed_arithmetic_preserves_live_rax_and_rdx() {
             module
                 .define_function_bytes(id, alignment, &bytes, &[])
                 .unwrap();
-            module.finalize_definitions().unwrap();
-            let function = unsafe {
-                std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id))
-            };
+            module.finalize().unwrap();
+            let function =
+                unsafe { std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap()) };
             for (a, b) in [(0, 1), (19, 5), (19, mask - 4), (minimum, mask), (mask, 11)] {
                 if op == SIGNED_DIV && a == minimum && b == mask {
                     continue;
@@ -1801,10 +1799,7 @@ fn integer_backend_matches_paired_system_v_returns() {
             cranelift_codegen::settings::builder(),
         ))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
     let mut signature = module.make_signature();
     signature.params = vec![AbiParam::new(types::I64); ABI_ARGS];
     signature.returns = vec![AbiParam::new(types::I64); 2];
@@ -1872,12 +1867,11 @@ fn integer_backend_matches_paired_system_v_returns() {
         module
             .define_function_bytes(candidate, alignment, &bytes, &[])
             .unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
         // On System V the C pair of u64 fields uses the two registers of the
         // CLIF signature. The module owns both pointers for these calls.
-        let baseline: Fn6 = unsafe { std::mem::transmute(module.get_finalized_function(baseline)) };
-        let candidate: Fn6 =
-            unsafe { std::mem::transmute(module.get_finalized_function(candidate)) };
+        let baseline: Fn6 = unsafe { std::mem::transmute(module.function(baseline).unwrap()) };
+        let candidate: Fn6 = unsafe { std::mem::transmute(module.function(candidate).unwrap()) };
         for [a, b, c, d, e, f] in [
             [0, 2, 3, 5, 7, 11],
             [13, 17, 19, 23, 29, 31],
@@ -1890,7 +1884,7 @@ fn integer_backend_matches_paired_system_v_returns() {
             );
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]

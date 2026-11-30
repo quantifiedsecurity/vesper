@@ -92,7 +92,7 @@ pub const UNSIGNED_ADD_OVERFLOW: u64 = 68;
 pub const SIGNED_ADD_OVERFLOW: u64 = 69;
 pub const UNSIGNED_SUB_OVERFLOW: u64 = 70;
 pub const SIGNED_SUB_OVERFLOW: u64 = 71;
-const UNSIGNED_MUL_OVERFLOW: u64 = 72;
+pub const UNSIGNED_MUL_OVERFLOW: u64 = 72;
 pub const SIGNED_MUL_OVERFLOW: u64 = 73;
 pub const OVERFLOW_FLAG: u64 = 74;
 pub const BRANCH_TABLE: u64 = 75;
@@ -229,6 +229,7 @@ pub const VECTOR_SAR: u64 = 205;
 pub const VECTOR_INTEGER_MIN_MAX: u64 = 206;
 pub const VECTOR_WIDEN: u64 = 207;
 pub const VECTOR_NARROW: u64 = 208;
+pub const VECTOR_SIGNED_DWORDS_TO_FLOAT: u64 = 209;
 const POWER_SHIFT_MASK: u64 = QWORD_BITS - 1;
 const POWER_SIGNED: u64 = 0x40;
 const POWER_NEGATIVE: u64 = 0x80;
@@ -255,7 +256,7 @@ pub const PLT_CALL: u64 = 0;
 const WIN64_CALL: u64 = 11;
 const RELATIVE_DATA: u64 = 1;
 const GOT_DATA: u64 = 2;
-const X86_FUNCTION_GOT: u64 = 10;
+pub const X86_FUNCTION_GOT: u64 = 10;
 const PLT_LIBCALL: u64 = 3;
 
 pub const EQUAL: u64 = 0;
@@ -289,8 +290,8 @@ pub const INDIRECT_CALL: u64 = 0x8000000000000000;
 // The high bit of the argument count selects the Win64 calling convention.
 const WINDOWS_ABI: u64 = 0x8000000000000000;
 const WIN64_REFERENCE_CALL: u64 = 1;
-pub const MEMCPY_LIBCALL: u64 = 1;
-const MEMORY_COPY_ARGUMENTS: u64 = 3;
+pub const MEMSET_LIBCALL: u64 = 2;
+const MEMORY_CALL_ARGUMENTS: u64 = 3;
 const STACK_ALIGNMENT: u64 = 16;
 const RETURN_ADDRESS_BYTES: u64 = 8;
 const SPILL_SLOT_BYTES: u64 = 8;
@@ -332,6 +333,7 @@ copy struct BranchArm {
 copy enum BlockPart {
     End,
     Body,
+    Guarded(u64),
     Taken(u64),
     AwaitingEdge(u64),
     Untaken,
@@ -1155,7 +1157,7 @@ pub fn valid_vector_float_condition(mode: u64) -> bool {
 }
 
 fn is_vector_convert(op: u64) -> bool {
-    op == VECTOR_PROMOTE_LOW || op == VECTOR_DEMOTE
+    op == VECTOR_PROMOTE_LOW || op == VECTOR_DEMOTE || op == VECTOR_SIGNED_DWORDS_TO_FLOAT
 }
 
 pub fn uses_vector_left(op: u64) -> bool {
@@ -1196,7 +1198,7 @@ fn vector_binary_opcode(op: u64, width: u64) -> u8 {
 pub fn is_vector_result(op: u64) -> bool {
     (op >= VECTOR_CONSTANT && op <= VECTOR_INSERT && op != VECTOR_STORE)
         || op == VECTOR_INTEGER_COMPARE
-        || (op >= VECTOR_FLOAT_ADD && op <= VECTOR_NARROW)
+        || (op >= VECTOR_FLOAT_ADD && op <= VECTOR_SIGNED_DWORDS_TO_FLOAT)
 }
 
 pub fn vector_value(in words: Slice[u64], arguments: u64, value: u64) -> bool {
@@ -1294,6 +1296,40 @@ fn is_branch_return(op: u64) -> bool {
     op == EARLY_RETURN || op == BLOCK_RETURN
 }
 
+// A vector edge copy uses two records because its stack home is addressed
+// explicitly. Both records must belong to the same copy and fit in the slot.
+fn valid_edge_copy(
+    in words: Slice[u64],
+    index: u64,
+    start: u64,
+    count: u64,
+    in record: Record
+) -> bool {
+    if is_stack_store(record.op) {
+        return true;
+    }
+    let address_index = if record.op == STACK_ADDRESS && wrapping_add(index, 1) < count {
+        index
+    } else if record.op == VECTOR_STORE && index > start {
+        wrapping_sub(index, 1)
+    } else {
+        return false;
+    };
+    let address = read_record(in words, address_index);
+    let store = read_record(in words, wrapping_add(address_index, 1));
+    let arguments = word_at(in words, ARGUMENT_COUNT) & ~WINDOWS_ABI;
+    if address.op != STACK_ADDRESS
+        || address.left >= start
+        || store.op != VECTOR_STORE
+        || store.left != wrapping_add(arguments, address_index)
+        || store.extra != 0
+    {
+        return false;
+    }
+    let slot = read_record(in words, address.left);
+    address.right <= slot.left && VECTOR_SLOT_BYTES <= wrapping_sub(slot.left, address.right)
+}
+
 pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns: u64) -> bool {
     let mut part = BlockPart::End;
     for index in start..count {
@@ -1311,7 +1347,9 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
                 part = BlockPart::Body;
             },
             BlockPart::Body => {
-                if record.op == BRANCH_LABEL {
+                if record.op == BRANCH_ZERO {
+                    part = BlockPart::Guarded(1);
+                } else if record.op == BRANCH_LABEL {
                     part = BlockPart::Taken(record.right);
                 } else if record.op == BRANCH_BLOCK {
                     part = BlockPart::JumpOnly;
@@ -1329,7 +1367,6 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
                     part = BlockPart::End;
                 } else if record.op == BLOCK_LABEL
                     || record.op == EDGE_LABEL
-                    || record.op == BRANCH_ZERO
                     || record.op == EARLY_RETURN
                     || record.op == RETURN_PAIR
                     || record.op == TRAP
@@ -1338,10 +1375,31 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
                     return false;
                 }
             },
+            BlockPart::Guarded(depth) => {
+                // The allocator checks the matching branch id and the lifetime
+                // of every value defined on this early-return path.
+                if record.op == EARLY_RETURN {
+                    part = if depth == 1 {
+                        BlockPart::Body
+                    } else {
+                        BlockPart::Guarded(wrapping_sub(depth, 1))
+                    };
+                } else if record.op == BRANCH_ZERO {
+                    part = BlockPart::Guarded(wrapping_add(depth, 1));
+                } else if (record.op >= BLOCK_LABEL && record.op <= BRANCH_BLOCK)
+                    || record.op == BRANCH_TABLE
+                    || record.op == BRANCH_TABLE_TARGET
+                    || record.op == RETURN_PAIR
+                    || record.op == TRAP
+                    || record.op == TAIL_CALL
+                {
+                    return false;
+                }
+            },
             BlockPart::Taken(label) => {
                 if record.op == JUMP_LABEL {
                     part = BlockPart::AwaitingEdge(label);
-                } else if !is_stack_store(record.op) {
+                } else if !valid_edge_copy(in words, index, start, count, in record) {
                     return false;
                 }
             },
@@ -1354,7 +1412,7 @@ pub fn valid_block_layout(in words: Slice[u64], start: u64, count: u64, returns:
             BlockPart::Untaken => {
                 if record.op == JUMP_LABEL {
                     part = BlockPart::End;
-                } else if !is_stack_store(record.op) {
+                } else if !valid_edge_copy(in words, index, start, count, in record) {
                     return false;
                 }
             },
@@ -1507,8 +1565,8 @@ fn prepare_sysv_call(
         || (!indirect
             && record.left >= LIBCALL_TARGET_BASE
             && (record.op != CALL
-                || wrapping_sub(record.left, LIBCALL_TARGET_BASE) > MEMCPY_LIBCALL
-                || record.right != MEMORY_COPY_ARGUMENTS
+                || wrapping_sub(record.left, LIBCALL_TARGET_BASE) > MEMSET_LIBCALL
+                || record.right != MEMORY_CALL_ARGUMENTS
                 || fp_arguments != 0))
     {
         return false;
@@ -1735,7 +1793,8 @@ fn find_last_reads(
                     valid_width(record.extra & VECTOR_LANE_WIDTH_MASK)
                         && wrapping_shr_u64(record.extra, VECTOR_CONDITION_SHIFT)
                             <= UNSIGNED_LESS_EQUAL,
-                VECTOR_PROMOTE_LOW | VECTOR_DEMOTE => record.right == 0 && record.extra == 0,
+                VECTOR_PROMOTE_LOW | VECTOR_DEMOTE | VECTOR_SIGNED_DWORDS_TO_FLOAT =>
+                    record.right == 0 && record.extra == 0,
                 VECTOR_INSERT =>
                     valid_vector_lane(
                         wrapping_shr_u64(record.extra, VECTOR_LANE_INDEX_SHIFT),
@@ -2778,7 +2837,11 @@ fn move_call_arguments(
         }
         if ready < arguments {
             let home = assigned(in homes, ready);
-            move_return(inout r#out, in home, call_destination(in words, start, ready, in registers));
+            move_return(
+                inout r#out,
+                in home,
+                call_destination(in words, start, ready, in registers)
+            );
             let _ = homes.try_set(ready, Location::Absent);
         } else {
             // Every pending destination is still needed, so these moves
@@ -3341,6 +3404,7 @@ fn emit_vector_instruction(
             Instruction::Load(destination, left, wrapping_u32(record.right), VECTOR_BITS),
         VECTOR_PROMOTE_LOW | VECTOR_DEMOTE =>
             Instruction::VectorConvert(destination, left, record.op == VECTOR_DEMOTE),
+        VECTOR_SIGNED_DWORDS_TO_FLOAT => Instruction::VectorSignedDwordsToFloat(destination, left),
         VECTOR_FLOAT_ADD | VECTOR_FLOAT_SUB | VECTOR_FLOAT_MUL | VECTOR_FLOAT_DIV => {
             let opcode = match record.op {
                 VECTOR_FLOAT_ADD => SSE_ADD,

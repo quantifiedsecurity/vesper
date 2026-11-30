@@ -10,27 +10,24 @@ use cranelift_codegen::{
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 use vesper::native::machine::x86_64_block_words;
+use vesper_native_link::module::Jit;
 
-fn module() -> JITModule {
+fn module() -> Jit {
     let isa = cranelift_native::builder()
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ))
+    Jit::new(isa, Default::default())
 }
 
-fn compile(module: &mut JITModule, context: &mut Context) -> (*const u8, *const u8) {
+fn compile(module: &mut Jit, context: &mut Context) -> (*const u8, *const u8) {
     compile_with_reference(module, context, None)
 }
 
 fn compile_with_reference(
-    module: &mut JITModule,
+    module: &mut Jit,
     context: &mut Context,
     reference: Option<&mut Context>,
 ) -> (*const u8, *const u8) {
@@ -51,15 +48,15 @@ fn compile_with_reference(
     module
         .define_function_bytes(candidate, alignment, &code, &[])
         .unwrap();
-    module.finalize_definitions().unwrap();
+    module.finalize().unwrap();
     (
-        module.get_finalized_function(baseline),
-        module.get_finalized_function(candidate),
+        module.function(baseline).unwrap(),
+        module.function(candidate).unwrap(),
     )
 }
 
 fn scalar_conversion(
-    module: &mut JITModule,
+    module: &mut Jit,
     convert: impl FnOnce(&mut FunctionBuilder<'_>, Value) -> Value,
     output: Type,
 ) -> [unsafe extern "C" fn(u64) -> u64; 2] {
@@ -68,7 +65,7 @@ fn scalar_conversion(
 }
 
 fn scalar_conversion_context(
-    module: &JITModule,
+    module: &Jit,
     convert: impl FnOnce(&mut FunctionBuilder<'_>, Value) -> Value,
     output: Type,
 ) -> Context {
@@ -226,7 +223,7 @@ fn sse2_saturating_float_to_integer_matches_cranelift() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -317,7 +314,7 @@ fn sse2_min_max_matches_nan_payloads_and_signed_zero() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -375,7 +372,7 @@ fn sse41_rounding_matches_cranelift_at_ties_and_signed_zero() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -520,7 +517,7 @@ fn avx_fma_matches_cranelift_for_fused_rounding_and_nan_payloads() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -636,7 +633,7 @@ fn sse2_integer_and_precision_conversions_match_cranelift() {
         let [reference, candidate] = demote.map(|run| unsafe { run(bits) });
         assert_eq!(candidate, reference, "{bits:#x}");
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -701,7 +698,7 @@ fn sse2_comparisons_match_all_cranelift_predicates() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -788,7 +785,7 @@ fn sse2_values_survive_spills_bitcasts_and_mixed_register_arguments() {
         assert_eq!(a.to_bits(), b.to_bits());
         assert_eq!(reference_memory.to_bits(), candidate_memory.to_bits());
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -881,5 +878,58 @@ fn labeled_float_edges_preserve_parallel_values_and_copy_sign_bits() {
             assert_eq!(candidate, reference, "{width}: {count}, {left}, {right}");
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
+}
+
+#[test]
+fn floating_result_keeps_its_abi_with_a_terminal_trap() {
+    use cranelift_codegen::ir::TrapCode;
+    use vesper::native::machine::hosted_program_words;
+
+    let mut module = module();
+    let mut ctx = module.make_context();
+    ctx.func
+        .signature
+        .params
+        .extend([AbiParam::new(types::I64), AbiParam::new(types::F64)]);
+    ctx.func.signature.returns.push(AbiParam::new(types::F64));
+    let mut frontend = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
+    let entry = b.create_block();
+    let good = b.create_block();
+    let bad = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let [condition, value] = *b.block_params(entry) else {
+        unreachable!()
+    };
+    b.ins().brif(condition, good, &[], bad, &[]);
+    b.switch_to_block(good);
+    b.ins().return_(&[value]);
+    b.switch_to_block(bad);
+    b.ins().trap(TrapCode::INTEGER_OVERFLOW);
+    b.seal_all_blocks();
+    b.finalize();
+
+    let words = hosted_program_words(&ctx.func, Some(module.isa()), false, true, false)
+        .unwrap()
+        .0;
+    let code = binding::x86_64_integer_block(&words);
+    assert!(!code.is_empty());
+    let id = module
+        .declare_anonymous_function(&ctx.func.signature)
+        .unwrap();
+    let alignment = u64::from(module.isa().function_alignment().minimum);
+    module
+        .define_function_bytes(id, alignment, &code, &[])
+        .unwrap();
+    module.finalize().unwrap();
+    // The compiler's host signature matches the entry and the module owns it until the call returns.
+    let run = unsafe {
+        std::mem::transmute::<*const u8, extern "C" fn(u64, f64) -> f64>(
+            module.function(id).unwrap(),
+        )
+    };
+    assert_eq!(run(1, -3.25), -3.25);
+    drop(module);
 }

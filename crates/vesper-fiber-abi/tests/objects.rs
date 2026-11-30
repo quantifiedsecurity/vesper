@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Relocatable object emission for the ABI v2 targets (ELF and Mach-O).
 use object::{Architecture, Object, ObjectSection, ObjectSymbol, RelocationTarget};
 use vesper_fiber_abi::clif::PARK_SYMBOL;

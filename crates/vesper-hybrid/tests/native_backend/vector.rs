@@ -11,9 +11,9 @@ use cranelift_codegen::{
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 use vesper::native::machine::x86_64_block_words;
+use vesper_native_link::module::Jit;
 
 const VECTOR_BYTES: usize = 16;
 const UNALIGNED: i32 = 1;
@@ -32,23 +32,20 @@ fn equal_float_lane(ty: Type, got: &[u8], want: &[u8]) -> bool {
     got == want || (is_nan(got) && is_nan(want))
 }
 
-fn module() -> JITModule {
+fn module() -> Jit {
     let isa = cranelift_native::builder()
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ))
+    Jit::new(isa, Default::default())
 }
 
-fn compile(module: &mut JITModule, context: &mut Context) -> [*const u8; 2] {
+fn compile(module: &mut Jit, context: &mut Context) -> [*const u8; 2] {
     compile_with_reference(module, context, None)
 }
 
 fn compile_with_reference(
-    module: &mut JITModule,
+    module: &mut Jit,
     context: &mut Context,
     baseline: Option<&mut Context>,
 ) -> [*const u8; 2] {
@@ -70,8 +67,58 @@ fn compile_with_reference(
     module
         .define_function_bytes(candidate, alignment, &bytes, &[])
         .unwrap();
-    module.finalize_definitions().unwrap();
-    [reference, candidate].map(|function| module.get_finalized_function(function))
+    module.finalize().unwrap();
+    [reference, candidate].map(|function| module.function(function).unwrap())
+}
+
+#[test]
+fn loop_carried_vector_survives_block_argument_transfers() {
+    let mut module = module();
+    let mut context = module.make_context();
+    context
+        .func
+        .signature
+        .params
+        .push(AbiParam::new(types::I64));
+    context
+        .func
+        .signature
+        .returns
+        .push(AbiParam::new(types::I64));
+    let mut frontend = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = b.create_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let done = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    let count = b.append_block_param(header, types::I64);
+    let acc = b.append_block_param(header, types::I64X2);
+    let incremented = b.append_block_param(body, types::I64X2);
+    let result = b.append_block_param(done, types::I64X2);
+    b.switch_to_block(entry);
+    let n = b.block_params(entry)[0];
+    let seed = b.ins().splat(types::I64X2, n);
+    b.ins().jump(header, &[n.into(), seed.into()]);
+    b.switch_to_block(header);
+    let next = b.ins().iadd(acc, seed);
+    b.ins()
+        .brif(count, body, &[next.into()], done, &[acc.into()]);
+    b.switch_to_block(body);
+    let rem = b.ins().iadd_imm(count, -1);
+    b.ins().jump(header, &[rem.into(), incremented.into()]);
+    b.switch_to_block(done);
+    let lane = b.ins().extractlane(result, 1);
+    b.ins().return_(&[lane]);
+    b.seal_all_blocks();
+    b.finalize();
+    for ptr in compile(&mut module, &mut context) {
+        let run = unsafe { std::mem::transmute::<*const u8, extern "C" fn(u64) -> u64>(ptr) };
+        for n in [0, 1, 3, 12] {
+            assert_eq!(run(n), n * (n + 1));
+        }
+    }
+    drop(module);
 }
 
 #[test]
@@ -157,7 +204,7 @@ fn vector_constants_splats_and_bitselect_match_cranelift() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -245,7 +292,7 @@ fn vector_loads_keep_both_halves_across_spills_and_calls() {
         unsafe { run(source.as_ptr(), result.as_mut_ptr(), clobber_vectors) };
         assert_eq!(result, expected);
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -254,6 +301,12 @@ fn packed_integer_arithmetic_matches_cranelift_at_lane_boundaries() {
     enum Op {
         Add,
         Sub,
+        Neg,
+        Abs,
+        Not,
+        AndNot,
+        OrNot,
+        XorNot,
         SignedAdd,
         UnsignedAdd,
         SignedSub,
@@ -274,7 +327,18 @@ fn packed_integer_arithmetic_matches_cranelift_at_lane_boundaries() {
         let sign = 1u64 << (lane.bits() - 1);
         let max = (sign - 1) | sign;
         let edges = [0, 1, sign - 1, sign, sign + 1, max - 1, max];
-        let ops = [Op::Add, Op::Sub].into_iter().chain(
+        let ops = [
+            Op::Add,
+            Op::Sub,
+            Op::Neg,
+            Op::Abs,
+            Op::Not,
+            Op::AndNot,
+            Op::OrNot,
+            Op::XorNot,
+        ]
+        .into_iter()
+        .chain(
             saturated
                 .into_iter()
                 .filter(|_| lane_bytes <= size_of::<u16>()),
@@ -296,6 +360,12 @@ fn packed_integer_arithmetic_matches_cranelift_at_lane_boundaries() {
             let value = match op {
                 Op::Add => builder.ins().iadd(left, right),
                 Op::Sub => builder.ins().isub(left, right),
+                Op::Neg => builder.ins().ineg(left),
+                Op::Abs => builder.ins().iabs(left),
+                Op::Not => builder.ins().bnot(left),
+                Op::AndNot => builder.ins().band_not(left, right),
+                Op::OrNot => builder.ins().bor_not(left, right),
+                Op::XorNot => builder.ins().bxor_not(left, right),
                 Op::SignedAdd => builder.ins().sadd_sat(left, right),
                 Op::UnsignedAdd => builder.ins().uadd_sat(left, right),
                 Op::SignedSub => builder.ins().ssub_sat(left, right),
@@ -331,7 +401,7 @@ fn packed_integer_arithmetic_matches_cranelift_at_lane_boundaries() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -350,10 +420,7 @@ fn packed_integer_multiply_wraps_on_sse2_and_sse41() {
         let isa = isa
             .finish(settings::Flags::new(settings::builder()))
             .unwrap();
-        let mut module = JITModule::new(JITBuilder::with_isa(
-            isa,
-            cranelift_module::default_libcall_names(),
-        ));
+        let mut module = Jit::new(isa, Default::default());
         for ty in [types::I8X16, types::I16X8, types::I32X4, types::I64X2] {
             let width = ty.lane_type().bytes() as usize;
             let mask = u64::MAX >> (u64::BITS - ty.lane_bits());
@@ -374,7 +441,7 @@ fn packed_integer_multiply_wraps_on_sse2_and_sse41() {
                 })
             };
             for (keep_left, spills) in [(false, false), (true, false), (false, true)] {
-                let build = |module: &JITModule, scalar_byte_reference| {
+                let build = |module: &Jit, scalar_byte_reference| {
                     let mut context = module.make_context();
                     context.func.signature.params = vec![AbiParam::new(types::I64); 3];
                     let mut state = FunctionBuilderContext::new();
@@ -459,7 +526,7 @@ fn packed_integer_multiply_wraps_on_sse2_and_sse41() {
                 }
             }
         }
-        unsafe { module.free_memory() };
+        drop(module);
     }
 }
 
@@ -479,10 +546,7 @@ fn packed_integer_min_max_matches_cranelift_across_features() {
         let isa = isa
             .finish(settings::Flags::new(settings::builder()))
             .unwrap();
-        let mut module = JITModule::new(JITBuilder::with_isa(
-            isa,
-            cranelift_module::default_libcall_names(),
-        ));
+        let mut module = Jit::new(isa, Default::default());
         for ty in [types::I8X16, types::I16X8, types::I32X4, types::I64X2] {
             let width = ty.lane_type().bytes() as usize;
             let sign = 1u64 << (ty.lane_bits() - 1);
@@ -581,7 +645,7 @@ fn packed_integer_min_max_matches_cranelift_across_features() {
                 }
             }
         }
-        unsafe { module.free_memory() };
+        drop(module);
     }
 }
 
@@ -600,10 +664,7 @@ fn packed_integer_conversions_match_cranelift_across_features() {
         let isa = isa
             .finish(settings::Flags::new(settings::builder()))
             .unwrap();
-        let mut module = JITModule::new(JITBuilder::with_isa(
-            isa,
-            cranelift_module::default_libcall_names(),
-        ));
+        let mut module = Jit::new(isa, Default::default());
         for (narrow, wide) in [
             (types::I8X16, types::I16X8),
             (types::I16X8, types::I32X4),
@@ -650,7 +711,7 @@ fn packed_integer_conversions_match_cranelift_across_features() {
                     })
                 };
                 for (keep_left, spills) in [(false, false), (true, false), (false, true)] {
-                    let build = |module: &JITModule, scalar_reference| {
+                    let build = |module: &Jit, scalar_reference| {
                         let mut context = module.make_context();
                         context.func.signature.params = vec![AbiParam::new(types::I64); 3];
                         let mut state = FunctionBuilderContext::new();
@@ -757,7 +818,7 @@ fn packed_integer_conversions_match_cranelift_across_features() {
                 }
             }
         }
-        unsafe { module.free_memory() };
+        drop(module);
     }
 }
 
@@ -862,14 +923,13 @@ fn packed_shifts_match_cranelift_with_modulo_counts() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
 fn packed_float_precision_conversions_match_cranelift() {
     let mut module = module();
-    for demote in [false, true] {
-        let input_type = if demote { types::F64X2 } else { types::F32X4 };
+    for input_type in [types::F64X2, types::F32X4, types::I32X4] {
         let mut context = module.make_context();
         context.func.signature.params = vec![AbiParam::new(types::I64); 2];
         let mut frontend = FunctionBuilderContext::new();
@@ -882,7 +942,9 @@ fn packed_float_precision_conversions_match_cranelift() {
         };
         let flags = MemFlags::new().with_notrap();
         let source = builder.ins().load(input_type, flags, source, 0);
-        let result = if demote {
+        let result = if input_type == types::I32X4 {
+            builder.ins().fcvt_from_sint(types::F32X4, source)
+        } else if input_type == types::F64X2 {
             builder.ins().fvdemote(source)
         } else {
             builder.ins().fvpromote_low(source)
@@ -909,11 +971,17 @@ fn packed_float_precision_conversions_match_cranelift() {
             assert_eq!(candidate, reference, "{input_type} {input:?}");
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
 fn packed_float_arithmetic_matches_cranelift() {
+    for canonicalize in [false, true] {
+        check_packed_float_arithmetic(canonicalize);
+    }
+}
+
+fn check_packed_float_arithmetic(canonicalize: bool) {
     const LIVE_VECTORS: u8 = 21;
     const ARM_ADD: u32 = 0x4e20_d400;
     const ARM_SUB: u32 = 0x4ea0_d400;
@@ -926,13 +994,15 @@ fn packed_float_arithmetic_matches_cranelift() {
     const ARM_RN_RD: u32 = 0x3ff;
     const ARM_RM: u32 = 0x1f_0000;
     type Entry = unsafe extern "C" fn(*const u8, *const u8, *mut u8);
-    let mut module = module();
     let mut flags = settings::builder();
-    flags.enable(NAN_CANONICALIZATION).unwrap();
-    let deterministic = cranelift_native::builder()
+    if canonicalize {
+        flags.enable(NAN_CANONICALIZATION).unwrap();
+    }
+    let isa = cranelift_native::builder()
         .unwrap()
         .finish(settings::Flags::new(flags))
         .unwrap();
+    let mut module = Jit::new(isa, Default::default());
     for ty in [types::F32X4, types::F64X2] {
         let width = ty.lane_type().bytes() as usize;
         let values = if ty == types::F32X4 {
@@ -1031,7 +1101,6 @@ fn packed_float_arithmetic_matches_cranelift() {
                 b.seal_all_blocks();
                 b.finalize();
 
-                assert!(x86_64_block_words(&context.func, deterministic.as_ref()).is_none());
                 let tape = aarch64_leaf_words(&context.func).unwrap();
                 let mask = !(ARM_RN_RD | if opcode == Opcode::Sqrt { 0 } else { ARM_RM });
                 let arm = arm | if ty == types::F64X2 { ARM_DOUBLE } else { 0 };
@@ -1062,7 +1131,10 @@ fn packed_float_arithmetic_matches_cranelift() {
                             .zip(reference[..VECTOR_BYTES].chunks_exact(width))
                         {
                             assert!(
-                                got == want || (!min_max && equal_float_lane(ty, got, want)),
+                                got == want
+                                    || (!canonicalize
+                                        && !min_max
+                                        && equal_float_lane(ty, got, want)),
                                 "{opcode} {ty} {keep_left} {spills} {i} {j} {got:x?} {want:x?}"
                             );
                         }
@@ -1071,7 +1143,7 @@ fn packed_float_arithmetic_matches_cranelift() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1101,7 +1173,7 @@ fn packed_float_comparisons_match_every_cranelift_predicate() {
         };
         for &predicate in FloatCC::all() {
             for (keep_inputs, spills) in [(false, false), (true, false), (false, true)] {
-                let build = |module: &JITModule, compose| {
+                let build = |module: &Jit, compose| {
                     let mut context = module.make_context();
                     context.func.signature.params = vec![AbiParam::new(types::I64); 3];
                     let mut state = FunctionBuilderContext::new();
@@ -1182,7 +1254,7 @@ fn packed_float_comparisons_match_every_cranelift_predicate() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1272,9 +1344,11 @@ fn packed_float_rounding_matches_cranelift_at_ties_and_signed_zero() {
                 b.ins().return_(&[]);
                 b.seal_all_blocks();
                 b.finalize();
-                for isa in [&legacy, &deterministic] {
-                    assert!(x86_64_block_words(&context.func, isa.as_ref()).is_none());
-                }
+                assert!(x86_64_block_words(&context.func, legacy.as_ref()).is_none());
+                assert_eq!(
+                    x86_64_block_words(&context.func, deterministic.as_ref()).is_some(),
+                    deterministic.has_round()
+                );
                 if !std::is_x86_feature_detected!("sse4.1") {
                     let arm = aarch64_leaf_words(&context.func).unwrap();
                     assert!(!binding::aarch64_integer_leaf(&arm).is_empty());
@@ -1299,7 +1373,7 @@ fn packed_float_rounding_matches_cranelift_at_ties_and_signed_zero() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1409,7 +1483,18 @@ fn packed_fma_matches_cranelift_with_fused_rounding_and_spills() {
             b.seal_all_blocks();
             b.finalize();
             for isa in &fallback_isas {
-                assert!(x86_64_block_words(&context.func, isa.as_ref()).is_none());
+                let supports_fma = isa
+                    .isa_flags()
+                    .iter()
+                    .any(|flag| flag.name == AVX_FLAG && flag.as_bool() == Some(true))
+                    && isa
+                        .isa_flags()
+                        .iter()
+                        .any(|flag| flag.name == FMA_FLAG && flag.as_bool() == Some(true));
+                assert_eq!(
+                    x86_64_block_words(&context.func, isa.as_ref()).is_some(),
+                    supports_fma
+                );
             }
             if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("fma") {
                 continue;
@@ -1447,7 +1532,7 @@ fn packed_fma_matches_cranelift_with_fused_rounding_and_spills() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1487,7 +1572,7 @@ fn packed_float_sign_operations_preserve_every_non_sign_bit() {
         };
         for opcode in [Opcode::Fneg, Opcode::Fabs, Opcode::Fcopysign] {
             for (keep_left, spills) in [(false, false), (true, false), (false, true)] {
-                let build = |module: &JITModule, expanded| {
+                let build = |module: &Jit, expanded| {
                     let mut context = module.make_context();
                     context.func.signature.params = vec![AbiParam::new(types::I64); 3];
                     let mut state = FunctionBuilderContext::new();
@@ -1570,7 +1655,7 @@ fn packed_float_sign_operations_preserve_every_non_sign_bit() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1616,6 +1701,15 @@ fn vector_lane_access_matches_cranelift_for_each_index() {
                 input
             };
             let after = builder.ins().insertlane(before, input, index as u8);
+            // The reference x86 backend accepts scalar_to_vector from 32-
+            // and 64-bit registers. Exercise those widths in the differential.
+            let compare_scalar_to_vector = width >= size_of::<u32>();
+            if compare_scalar_to_vector {
+                let first_lane = builder.ins().scalar_to_vector(ty, input);
+                builder
+                    .ins()
+                    .store(flags, first_lane, destination, VECTOR_BYTES as i32);
+            }
             let extracted = builder.ins().extractlane(before, index as u8);
             let extracted = if lane.is_float() {
                 builder.ins().bitcast(int, MemFlags::new(), extracted)
@@ -1644,15 +1738,20 @@ fn vector_lane_access_matches_cranelift_for_each_index() {
                 for pointer in functions {
                     type Entry = unsafe extern "C" fn(*const u8, *mut u8, u64) -> u64;
                     let run = unsafe { std::mem::transmute::<*const u8, Entry>(pointer) };
-                    let mut got = [0; VECTOR_BYTES];
+                    let mut got = [0xff; VECTOR_BYTES * 2];
                     let result = unsafe { run(source.as_ptr(), got.as_mut_ptr(), bits) };
-                    assert_eq!(got, want, "{ty} lane {index}");
+                    assert_eq!(got[..VECTOR_BYTES], want, "{ty} lane {index}");
+                    if compare_scalar_to_vector {
+                        let mut first_lane = [0; VECTOR_BYTES];
+                        first_lane[..width].copy_from_slice(&bits.to_le_bytes()[..width]);
+                        assert_eq!(got[VECTOR_BYTES..], first_lane, "{ty} scalar_to_vector");
+                    }
                     assert_eq!(result, u64::from_le_bytes(old), "{ty} lane {index}");
                 }
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1719,7 +1818,7 @@ fn vector_reductions_match_cranelift_on_zero_and_sign_bits() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1857,7 +1956,7 @@ fn vector_rearrangements_match_cranelift_with_ssse3() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1935,5 +2034,5 @@ fn packed_integer_comparisons_match_cranelift_on_sign_and_half_boundaries() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }

@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Direct park/resume round trips of Cranelift-generated code on the host.
 //!
 //! Runs wherever direct fibers are implemented (Linux x86_64/AArch64, macOS

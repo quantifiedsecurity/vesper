@@ -2,8 +2,8 @@
 //!
 //! * [`abi`]: versioned `repr(C)` evidence/continuation layouts and offsets.
 //! * [`evidence`]: never-reused handler identities and owned evidence vectors.
-//! * [`clif`]: Cranelift emission helpers that encode the ABI.
-//! * [`prototype`]: hand-built CLIF entries exercising park/resume, JIT for the
+//! * `clif` (codegen feature): Cranelift emission helpers that encode the ABI.
+//! * `prototype`: hand-built CLIF entries exercising park/resume, JIT for the
 //!   host and object emission for x86_64/AArch64.
 //! * `fiber`, `stack`, `switch` (Linux x86_64/AArch64, macOS AArch64 and
 //!   Windows x86_64): pinned stacks, context switching and one-shot
@@ -25,12 +25,14 @@
 //!   the MMU (`mprotect` faults, Windows write watches) for checkpointable
 //!   memory written through raw pointers.
 //!
-//! The [`abi`], [`evidence`], and [`prototype`] modules document the
+//! The [`abi`], [`evidence`], and `prototype` modules document the
 //! implemented layouts, ownership boundaries, and prototype limitations.
 pub mod abi;
+#[cfg(feature = "clif")]
 pub mod clif;
 pub mod data;
 pub mod evidence;
+#[cfg(feature = "codegen")]
 pub mod prototype;
 
 #[cfg(all(vesper_direct_fibers, windows))]

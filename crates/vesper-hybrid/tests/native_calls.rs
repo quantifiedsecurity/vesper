@@ -17,7 +17,6 @@ use cranelift_codegen::{
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, elf};
@@ -27,6 +26,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use vesper::{check, native, parser};
+use vesper_native_link::module::Jit;
 
 const PROGRAM: &str = "
 fn mix(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
@@ -56,9 +56,9 @@ fn forward(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u6
 }
 fn main() -> u64 { forward(1, 2, 3, 4, 5, 6, 7, 8, 9) }
 ";
-const UNSUPPORTED_SIGNATURE: &str = "
+const STACK_FLOAT: &str = "
 fn ninth(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64 { i }
-fn main() -> u64 { if ninth(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0) > 0.0 { 1 } else { 0 } }
+fn main() -> u64 { if ninth(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0) == 9.0 { 1 } else { 0 } }
 ";
 const DETFLOAT: &str = "
 fn eval32(x: f32, y: f32) -> f32 eff [DetFloat] { sqrt(x + y) }
@@ -228,11 +228,10 @@ fn indirect_calls_preserve_targets_through_register_and_stack_arguments() {
             .define_function_bytes(candidate, alignment, &code, &[])
             .unwrap();
         module.define_function(reference, &mut context).unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
 
-        let entry = |id| unsafe {
-            std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id))
-        };
+        let entry =
+            |id| unsafe { std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap()) };
         let reference = entry(reference);
         let candidate = entry(candidate);
         for inputs in [[1, 2, 3, 4, 5, 6, 7, 8], [9, u64::MAX, 0, 7, 2, 13, 5, 21]] {
@@ -244,24 +243,21 @@ fn indirect_calls_preserve_targets_through_register_and_stack_arguments() {
             });
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
-fn jit_module() -> JITModule {
+fn jit_module() -> Jit {
     let mut flags = settings::builder();
     flags.set("enable_llvm_abi_extensions", "true").unwrap();
     let isa = cranelift_native::builder()
         .unwrap()
         .finish(settings::Flags::new(flags))
         .unwrap();
-    JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ))
+    Jit::new(isa, Default::default())
 }
 
 fn define_callable(
-    module: &mut JITModule,
+    module: &mut Jit,
     entry: FuncId,
     callee: FuncId,
     function: &Function,
@@ -313,10 +309,7 @@ fn direct_tail_calls_restore_the_frame_and_preserve_register_cycles() {
         .unwrap()
         .finish(settings::Flags::new(flags))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
     for (ty, frame) in [(types::I64, false), (types::I64, true), (types::F64, false)] {
         let count = if ty.is_float() { 2 } else { 3 };
         let mut signature = module.make_signature();
@@ -377,9 +370,9 @@ fn direct_tail_calls_restore_the_frame_and_preserve_register_cycles() {
         b.finalize();
         define_callable(&mut module, candidate, callee, &context.func, 1);
         module.define_function(reference, &mut context).unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
         for id in [reference, candidate] {
-            let entry = module.get_finalized_function(id);
+            let entry = module.function(id).unwrap();
             if ty.is_float() {
                 type Entry = unsafe extern "C" fn(f64, f64) -> f64;
                 let run = unsafe { std::mem::transmute::<*const u8, Entry>(entry) };
@@ -391,7 +384,7 @@ fn direct_tail_calls_restore_the_frame_and_preserve_register_cycles() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -445,9 +438,8 @@ fn returning_a_callee_saved_temporary_preserves_its_value() {
     module
         .define_function_bytes(id, alignment, &bytes, &[])
         .unwrap();
-    module.finalize_definitions().unwrap();
-    let call =
-        unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
+    module.finalize().unwrap();
+    let call = unsafe { std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap()) };
     let mut values = [0; VALUES];
     for input in [0u64, u64::MAX - 1] {
         let expected: [u64; VALUES] =
@@ -458,7 +450,7 @@ fn returning_a_callee_saved_temporary_preserves_its_value() {
         );
         assert_eq!(values, expected);
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -569,7 +561,7 @@ fn narrow_system_v_cells_cross_both_backend_boundaries() {
         }
         entries.push(id);
     }
-    module.finalize_definitions().unwrap();
+    module.finalize().unwrap();
     for (a, z) in [
         (0, 0),
         (u64::MAX, 1),
@@ -581,13 +573,12 @@ fn narrow_system_v_cells_cross_both_backend_boundaries() {
             .wrapping_add(i32::from(a as i16) as u32);
         let expected = (u64::from(high) << u8::BITS) | low;
         for &id in &entries {
-            let run = unsafe {
-                std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id))
-            };
+            let run =
+                unsafe { std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap()) };
             assert_eq!(unsafe { run(a, z) }, expected, "{id:?}({a:#x}, {z:#x})");
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -671,10 +662,10 @@ fn void_calls_and_conditional_returns_preserve_side_effects() {
         }
         define_callable(&mut module, entry, add, &context.func, 2);
     }
-    module.finalize_definitions().unwrap();
+    module.finalize().unwrap();
     for function in [reference, candidate] {
         let procedure = unsafe {
-            std::mem::transmute::<*const u8, Procedure>(module.get_finalized_function(function))
+            std::mem::transmute::<*const u8, Procedure>(module.function(function).unwrap())
         };
         for input in [0u64, 3, u64::MAX] {
             let mut result = 7u64;
@@ -784,10 +775,9 @@ fn paired_call_results_survive_live_registers_and_spills() {
         b.finalize();
         define_callable(&mut module, candidate, callee, &context.func, 1);
         module.define_function(baseline, &mut context).unwrap();
-        module.finalize_definitions().unwrap();
-        let entry = |id| unsafe {
-            std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id))
-        };
+        module.finalize().unwrap();
+        let entry =
+            |id| unsafe { std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap()) };
         let a = entry(baseline);
         let b = entry(candidate);
         for [i, j, k, l, m, n] in [[3, 5, 7, 11, 13, 17], [u64::MAX, 42, 1, 3, 0, 1]] {
@@ -860,9 +850,9 @@ fn wide_direct_calls_use_consecutive_integer_registers() {
         .unwrap();
     define_callable(&mut module, candidate, callee, &context.func, 1);
     module.define_function(reference, &mut context).unwrap();
-    module.finalize_definitions().unwrap();
+    module.finalize().unwrap();
     let entry =
-        |id| unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
+        |id| unsafe { std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap()) };
     let reference = entry(reference);
     let candidate = entry(candidate);
     for [a, lo, hi, b] in [
@@ -874,20 +864,57 @@ fn wide_direct_calls_use_consecutive_integer_registers() {
             reference(a, lo, hi, b)
         });
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
 fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
-    type Single = unsafe extern "C" fn(u64, f32, f32, u64, f32, u64, u64, u64, u64, u64) -> f32;
-    type Double = unsafe extern "C" fn(u64, f64, f64, u64, f64, u64, u64, u64, u64, u64) -> f64;
+    type Single = unsafe extern "C" fn(
+        u64,
+        f32,
+        f32,
+        u64,
+        f32,
+        u64,
+        u64,
+        u64,
+        u64,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        u64,
+        f32,
+    ) -> f32;
+    type Double = unsafe extern "C" fn(
+        u64,
+        f64,
+        f64,
+        u64,
+        f64,
+        u64,
+        u64,
+        u64,
+        u64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        u64,
+        f64,
+    ) -> f64;
     let mut module = jit_module();
     let integer = types::I64;
     for fp in [types::F32, types::F64] {
         let mut signature = module.make_signature();
         signature.params.extend(
             [
-                integer, fp, fp, integer, fp, integer, integer, integer, integer, integer,
+                integer, fp, fp, integer, fp, integer, integer, integer, integer, fp, fp, fp, fp,
+                fp, fp, integer, fp,
             ]
             .map(AbiParam::new),
         );
@@ -901,14 +928,35 @@ fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
-            let [first, left, middle, _, right, _, _, _, _, stack] = *b.block_params(entry) else {
+            let [
+                first,
+                left,
+                middle,
+                _,
+                right,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                ninth,
+                stack,
+                tenth,
+            ] = *b.block_params(entry)
+            else {
                 unreachable!()
             };
             let difference = b.ins().fsub(left, middle);
             let product = b.ins().fmul(difference, right);
             let gp_difference = b.ins().isub(first, stack);
             let float_difference = b.ins().fcvt_from_sint(fp, gp_difference);
-            let result = b.ins().fadd(product, float_difference);
+            let partial = b.ins().fadd(product, float_difference);
+            let spilled = b.ins().fsub(ninth, tenth);
+            let result = b.ins().fadd(partial, spilled);
             b.ins().return_(&[result]);
             b.seal_all_blocks();
             b.finalize();
@@ -922,14 +970,37 @@ fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
-            let [first, left, middle, gp, right, a, c, d, e, stack] = *b.block_params(entry) else {
+            let [
+                first,
+                left,
+                middle,
+                gp,
+                right,
+                a,
+                c,
+                d,
+                e,
+                f4,
+                f5,
+                f6,
+                f7,
+                f8,
+                ninth,
+                stack,
+                tenth,
+            ] = *b.block_params(entry)
+            else {
                 unreachable!()
             };
             // This rotates the first three XMM registers and passes the first
             // integer argument on the stack. The original XMM0 stays live.
-            let call = b
-                .ins()
-                .call(target, &[stack, middle, right, gp, left, a, c, d, e, first]);
+            let call = b.ins().call(
+                target,
+                &[
+                    stack, middle, right, gp, left, a, c, d, e, f4, f5, f6, f7, f8, tenth, first,
+                    ninth,
+                ],
+            );
             let returned = b.inst_results(call)[0];
             let result = b.ins().fsub(returned, left);
             b.ins().return_(&[result]);
@@ -940,9 +1011,9 @@ fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
         let candidate = module.declare_anonymous_function(&signature).unwrap();
         define_callable(&mut module, candidate, callee, &context.func, 1);
         module.define_function(reference, &mut context).unwrap();
-        module.finalize_definitions().unwrap();
-        let reference = module.get_finalized_function(reference);
-        let candidate = module.get_finalized_function(candidate);
+        module.finalize().unwrap();
+        let reference = module.function(reference).unwrap();
+        let candidate = module.function(candidate).unwrap();
         for (first, left, middle, right, stack) in [
             (23, 2.0, 7.0, 3.0, 89),
             (55, -5.0, -0.0, 8.0, 13),
@@ -963,7 +1034,14 @@ fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
                             11,
                             17,
                             19,
+                            4.0,
+                            5.0,
+                            6.0,
+                            7.0,
+                            8.0,
+                            -19.5,
                             stack,
+                            31.25,
                         )
                         .to_bits()
                     };
@@ -972,7 +1050,11 @@ fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
                     let reference = std::mem::transmute::<*const u8, Double>(reference);
                     let candidate = std::mem::transmute::<*const u8, Double>(candidate);
                     let run = |entry: Double| {
-                        entry(first, left, middle, 5, right, 7, 11, 17, 19, stack).to_bits()
+                        entry(
+                            first, left, middle, 5, right, 7, 11, 17, 19, 4.0, 5.0, 6.0, 7.0, 8.0,
+                            -19.5, stack, 31.25,
+                        )
+                        .to_bits()
                     };
                     (run(reference), run(candidate))
                 }
@@ -980,7 +1062,7 @@ fn mixed_float_calls_preserve_live_xmm_values_and_stack_arguments() {
             assert_eq!(candidate, reference, "{fp}");
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1053,14 +1135,13 @@ fn float_cfg_homes_survive_a_callee_clobbering_the_xmm_home_bank() {
         .declare_anonymous_function(&context.func.signature)
         .unwrap();
     define_callable(&mut module, candidate, callee, &context.func, 1);
-    module.finalize_definitions().unwrap();
-    let entry = unsafe {
-        std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(candidate))
-    };
+    module.finalize().unwrap();
+    let entry =
+        unsafe { std::mem::transmute::<*const u8, Entry>(module.function(candidate).unwrap()) };
     for value in [3.5, -0.0, f64::from_bits(0x7ff8_0000_0000_1234)] {
         assert_eq!(unsafe { entry(3, value) }.to_bits(), value.to_bits());
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -1079,6 +1160,7 @@ fn compiler_memory_calls_relocate_to_the_runtime_symbols() {
     for (call, id, name) in [
         (LibCall::Memmove, 0, "move_bytes"),
         (LibCall::Memcpy, 1, "copy_bytes"),
+        (LibCall::Memset, 2, "fill_bytes"),
     ] {
         let signature = call.signature(module.isa().default_call_conv(), types::I64);
         let mut context = module.make_context();
@@ -1149,7 +1231,7 @@ fn compiler_memory_calls_relocate_to_the_runtime_symbols() {
             object.symbol_by_index(index).unwrap().name().unwrap()
         })
         .collect();
-    assert_eq!(symbols, ["memmove", "memcpy"]);
+    assert_eq!(symbols, ["memmove", "memcpy", "memset"]);
 
     if Command::new("cc").arg("--version").output().is_err() {
         return;
@@ -1167,6 +1249,7 @@ fn compiler_memory_calls_relocate_to_the_runtime_symbols() {
 #include <string.h>
 void *move_bytes(void *, const void *, size_t);
 void *copy_bytes(void *, const void *, size_t);
+void *fill_bytes(void *, int, size_t);
 int main(void) {
     char expected[16] = "0123456789abcde";
     char actual[16] = "0123456789abcde";
@@ -1175,6 +1258,9 @@ int main(void) {
     if (memcmp(expected, actual, sizeof(actual)) != 0) return 2;
     memcpy(expected + 8, expected, 5);
     if (copy_bytes(actual + 8, actual, 5) != actual + 8) return 3;
+    if (memcmp(expected, actual, sizeof(actual)) != 0) return 4;
+    memset(expected + 1, 0x180, 7);
+    if (fill_bytes(actual + 1, 0x180, 7) != actual + 1) return 5;
     return memcmp(expected, actual, sizeof(actual)) != 0;
 }
 "#,
@@ -1208,11 +1294,14 @@ fn direct_calls_preserve_the_abi_across_object_writers() {
     static CALLABLE_BLOCKS: AtomicUsize = AtomicUsize::new(0);
     static STACK_LEAF_BLOCKS: AtomicUsize = AtomicUsize::new(0);
     static MEMORY_LEAF_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+    static DATA_REFERENCES: AtomicUsize = AtomicUsize::new(0);
+    const SYMBOL_GOT: u64 = 44;
     static DETFLOAT_LEAF_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+    static ENCODED_BLOCKS: AtomicUsize = AtomicUsize::new(0);
     let program = checked(PROGRAM);
     let stack_arguments = checked(STACK_ARGUMENT);
     let memory = checked(INOUT_MEMORY);
-    let unsupported = checked(UNSUPPORTED_SIGNATURE);
+    let stack_float = checked(STACK_FLOAT);
     let detfloat = checked(DETFLOAT);
     assert!(native::needs_nan_canonicalization(&detfloat.world));
     let compile = |checked: &check::Checked| {
@@ -1223,7 +1312,7 @@ fn direct_calls_preserve_the_abi_across_object_writers() {
     let baseline = compile(&program);
     let baseline_stack = compile(&stack_arguments);
     let baseline_memory = compile(&memory);
-    let baseline_unsupported = compile(&unsupported);
+    let baseline_float = compile(&stack_float);
     let baseline_detfloat = compile(&detfloat);
     assert!(
         native::machine::install_integer_encoder(|words| {
@@ -1231,6 +1320,7 @@ fn direct_calls_preserve_the_abi_across_object_writers() {
             if code.is_empty() {
                 return None;
             }
+            ENCODED_BLOCKS.fetch_add(1, Relaxed);
             if words
                 .first()
                 .is_some_and(|count| *count > REGISTER_ARGUMENTS)
@@ -1260,12 +1350,19 @@ fn direct_calls_preserve_the_abi_across_object_writers() {
                 return None;
             }
             CALLABLE_BLOCKS.fetch_add(1, Relaxed);
+            if words[HEADER_WORDS..]
+                .as_chunks::<RECORD_WORDS>()
+                .0
+                .iter()
+                .any(|r| r[0] == SYMBOL_GOT)
+            {
+                DATA_REFERENCES.fetch_add(1, Relaxed);
+            }
             Some(packet)
         })
         .is_ok()
     );
     let candidate = compile(&program);
-    assert_eq!(compile(&unsupported), baseline_unsupported);
     assert_eq!(CALLABLE_BLOCKS.load(Relaxed), 2);
     let file = object::File::parse(candidate.as_slice()).unwrap();
     let relocations: Vec<_> = file
@@ -1311,6 +1408,52 @@ fn direct_calls_preserve_the_abi_across_object_writers() {
         combined, candidate,
         "the ELF writer should also be selected"
     );
+    let encoded_before = ENCODED_BLOCKS.load(Relaxed);
+    let relocatable_before = CALLABLE_BLOCKS.load(Relaxed);
+    let jit = native::WordFunction::compile(&program.world, "main", false).unwrap();
+    // The entry takes no arguments and returns one scalar word.
+    assert_eq!(unsafe { jit.call(&[]) }.unwrap(), 96);
+    assert!(ENCODED_BLOCKS.load(Relaxed) > encoded_before);
+    assert!(CALLABLE_BLOCKS.load(Relaxed) > relocatable_before);
+    let memory_before = MEMORY_LEAF_BLOCKS.load(Relaxed);
+    let bump = native::WordFunction::compile(&memory.world, "main", false).unwrap();
+    assert_eq!(unsafe { bump.call(&[]) }.unwrap(), 42);
+    assert!(MEMORY_LEAF_BLOCKS.load(Relaxed) > memory_before);
+    let data = checked(
+        r#"fn read(in s: Str) -> u64 {
+        match s.try_byte_at(1) { Option::Some(byte) => widen_u64(byte), Option::None => 0 }
+    }
+    fn main() -> u64 { read("abc") }"#,
+    );
+    let data_before = DATA_REFERENCES.load(Relaxed);
+    let reader = native::WordFunction::compile(&data.world, "main", false).unwrap();
+    assert_eq!(unsafe { reader.call(&[]) }.unwrap(), u64::from(b'b'));
+    assert!(DATA_REFERENCES.load(Relaxed) > data_before);
+    let leaf_before = STACK_LEAF_BLOCKS.load(Relaxed);
+    let relocatable_before = CALLABLE_BLOCKS.load(Relaxed);
+    let candidate_float = compile(&stack_float);
+    assert!(STACK_LEAF_BLOCKS.load(Relaxed) > leaf_before);
+    assert!(CALLABLE_BLOCKS.load(Relaxed) > relocatable_before);
+    let relocatable_before = CALLABLE_BLOCKS.load(Relaxed);
+    let (darwin, _) =
+        native::object_with_options(&program.world, "main", Some("x86_64-apple-darwin"), false)
+            .unwrap();
+    let macho = object::File::parse(darwin.as_slice()).unwrap();
+    let calls: Vec<_> = macho
+        .section_by_name("__text")
+        .unwrap()
+        .relocations()
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|(_, reloc)| matches!(
+        reloc.flags(),
+        RelocationFlags::MachO {
+            r_type: object::macho::X86_64_RELOC_BRANCH,
+            r_pcrel: true,
+            ..
+        }
+    )));
+    assert!(CALLABLE_BLOCKS.load(Relaxed) > relocatable_before);
     if Command::new("cc").arg("--version").output().is_err() {
         return;
     }
@@ -1323,6 +1466,8 @@ fn direct_calls_preserve_the_abi_across_object_writers() {
         ("baseline_stack", baseline_stack, 207),
         ("candidate_stack", candidate_stack, 207),
         ("combined_stack", combined_stack, 207),
+        ("baseline_float", baseline_float, 1),
+        ("candidate_float", candidate_float, 1),
         ("baseline_memory", baseline_memory, 42),
         ("candidate_memory", candidate_memory, 42),
         ("combined_memory", combined_memory, 42),

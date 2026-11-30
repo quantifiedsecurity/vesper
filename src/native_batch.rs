@@ -1,6 +1,7 @@
-//! One owned JIT module for a conservative finite scalar/direct-call subset.
+//! One owned executable mapping for a conservative finite scalar/direct-call subset.
 //! Bounds are structural, not hard timeouts, SimPulse isolation or a sandbox.
 use super::*;
+use vesper_native_link as host;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BatchLimits {
@@ -79,33 +80,23 @@ pub struct BatchStats {
     pub runs: u64,
     pub max_entry_work: usize,
 }
-#[derive(Clone, Copy)]
-enum ResultKind {
-    /// A signed integer of the given width, sign-extended in its lane.
-    Signed(u32),
-    Unsigned(u32),
-    Float,
-    Float32,
-    Bool,
-    Unit,
-}
-fn result_kind(t: &Type) -> Result<ResultKind, String> {
+fn result_kind(t: &Type) -> Result<BatchResult, String> {
     if *t == Type::unit() || t.name() == "Unit" {
-        return Ok(ResultKind::Unit);
+        return Ok(BatchResult::Unit);
     }
     match t {
         Type::Named(n, args) if args.is_empty() => match n.as_str() {
             n if crate::numeric::is_integer_name(n) => {
                 let k = crate::numeric::IntegerKind::from_name(n).unwrap();
                 Ok(if k.unsigned() {
-                    ResultKind::Unsigned(k.bits())
+                    BatchResult::Unsigned(k.bits())
                 } else {
-                    ResultKind::Signed(k.bits())
+                    BatchResult::Signed(k.bits())
                 })
             }
-            "f64" => Ok(ResultKind::Float),
-            "f32" => Ok(ResultKind::Float32),
-            "bool" => Ok(ResultKind::Bool),
+            "f64" => Ok(BatchResult::F64),
+            "f32" => Ok(BatchResult::F32),
+            "bool" => Ok(BatchResult::Bool),
             _ => Err(format!("native batch unsupported scalar type {t}")),
         },
         _ => Err(format!("native batch unsupported scalar type {t}")),
@@ -116,13 +107,13 @@ fn scalar_value(t: &Type) -> bool {
 }
 struct Entry {
     code: *const u8,
-    result: ResultKind,
+    result: BatchResult,
 }
 /// Code pointers never escape this owner. Calls borrow the owner exclusively;
 /// dropping it frees its single module only after all calls have returned.
 /// Optimization is deliberately OFF; existing backend lowering is reused.
 pub struct NativeBatch {
-    module: Option<JITModule>,
+    _image: host::Executable,
     entries: BTreeMap<String, Entry>,
     stats: BatchStats,
     max_runs: u64,
@@ -130,28 +121,33 @@ pub struct NativeBatch {
 }
 impl NativeBatch {
     pub fn compile(world: &World, entries: &[&str], limits: BatchLimits) -> Result<Self, String> {
-        let plan = BatchPlan::new(world, entries, limits)?;
-        let mut builder =
-            JITBuilder::with_isa(plan.isa.clone(), cranelift_module::default_libcall_names());
-        super::register_jit_runtime_symbols(&mut builder, false);
-        let mut owned = Self {
-            module: Some(JITModule::new(builder)),
-            entries: BTreeMap::new(),
-            stats: plan.stats(entries),
+        let batch = compile_code(world, entries, limits)?;
+        let declarations = batch
+            .declarations
+            .into_iter()
+            .map(super::host::host_declaration)
+            .collect::<Vec<_>>();
+        let functions = batch
+            .functions
+            .into_iter()
+            .map(super::host::host_function)
+            .collect::<Result<Vec<_>, _>>()?;
+        let image = host::Executable::link(&declarations, &functions)?;
+        let entries = batch
+            .entries
+            .into_iter()
+            .map(|(name, id, result)| {
+                let code = image.function(id as usize)?;
+                Ok((name, Entry { code, result }))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            _image: image,
+            entries,
+            stats: batch.stats,
             max_runs: limits.max_runs,
             _single_thread: std::marker::PhantomData,
-        };
-        let module = owned.module.as_mut().expect("owned JIT module");
-        let ids = plan.define(module, world, entries)?;
-        module.finalize_definitions().map_err(|e| e.to_string())?;
-        owned.entries = ids
-            .into_iter()
-            .map(|(name, (id, result))| {
-                let code = module.get_finalized_function(id);
-                (name, Entry { code, result })
-            })
-            .collect();
-        Ok(owned)
+        })
     }
     pub fn stats(&self) -> BatchStats {
         self.stats
@@ -174,17 +170,17 @@ impl NativeBatch {
         // no argument entry and exact return kind. The exclusively borrowed
         // owner keeps executable memory alive; pointers cannot escape this API.
         let value = unsafe {
-            if matches!(entry.result, ResultKind::Float) {
+            if matches!(entry.result, BatchResult::F64) {
                 let call: unsafe extern "C" fn() -> f64 = std::mem::transmute(entry.code);
                 crate::runtime::Value::Float(call())
-            } else if matches!(entry.result, ResultKind::Float32) {
+            } else if matches!(entry.result, BatchResult::F32) {
                 let call: unsafe extern "C" fn() -> f32 = std::mem::transmute(entry.code);
                 crate::runtime::Value::Float32(call())
             } else {
                 let call: unsafe extern "C" fn() -> i64 = std::mem::transmute(entry.code);
                 let n = call();
                 match entry.result {
-                    ResultKind::Signed(bits) => {
+                    BatchResult::Signed(bits) => {
                         if bits < 64 && (n << (64 - bits)) >> (64 - bits) != n {
                             return Err("noncanonical native signed result".into());
                         }
@@ -197,43 +193,31 @@ impl NativeBatch {
                             n as u64,
                         )
                     }
-                    ResultKind::Unsigned(bits) => {
+                    BatchResult::Unsigned(bits) => {
                         let value = n as u64;
                         if bits < 64 && value >> bits != 0 {
                             return Err("noncanonical native unsigned result".into());
                         }
                         crate::runtime::Value::UInt(value, bits)
                     }
-                    ResultKind::Bool => match n {
+                    BatchResult::Bool => match n {
                         0 => crate::runtime::Value::Bool(false),
                         1 => crate::runtime::Value::Bool(true),
                         _ => return Err("noncanonical native bool result".into()),
                     },
-                    ResultKind::Unit => {
+                    BatchResult::Unit => {
                         if n != 0 {
                             return Err("noncanonical native Unit result".into());
                         }
                         crate::runtime::Value::Tuple(vec![])
                     }
-                    ResultKind::Float | ResultKind::Float32 => unreachable!(),
+                    BatchResult::F64 | BatchResult::F32 => unreachable!(),
                 }
             }
         };
         Ok(value)
     }
 }
-impl Drop for NativeBatch {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // SAFETY: entry pointers are private, calls require &mut self and
-            // return only owned scalar values, and this owner is !Send/!Sync.
-            unsafe {
-                module.free_memory();
-            }
-        }
-    }
-}
-
 /// The checked, preflighted program of a batch, before any code exists:
 /// what [`NativeBatch::compile`] and [`compile_code`] share.
 struct BatchPlan {
@@ -285,7 +269,7 @@ impl BatchPlan {
         module: &mut M,
         world: &World,
         entries: &[&str],
-    ) -> Result<BTreeMap<String, (FuncId, ResultKind)>, String> {
+    ) -> Result<BTreeMap<String, (FuncId, BatchResult)>, String> {
         // Union declared and defined ONCE; shared helpers occur only once.
         let ids = declare_instances(
             module,
@@ -308,9 +292,9 @@ impl BatchPlan {
             let f = &world.functions[*name];
             let sig = signature(module, world, f)?;
             let result = result_kind(&f.result)?;
-            let expected = if matches!(result, ResultKind::Float) {
+            let expected = if matches!(result, BatchResult::F64) {
                 types::F64
-            } else if matches!(result, ResultKind::Float32) {
+            } else if matches!(result, BatchResult::F32) {
                 types::F32
             } else {
                 types::I64
@@ -352,15 +336,7 @@ pub fn batch_isa(
         .map_err(|e| e.to_string())
 }
 
-/// One function of a batch, compiled to host machine code but not loaded:
-/// its bytes, its relocations and how it is declared.
-pub struct BatchFunction {
-    /// The module's function id (`u0:<index>` in its relocations).
-    pub func_id: u32,
-    pub alignment: u64,
-    pub code: Vec<u8>,
-    pub relocs: Vec<cranelift_module::ModuleReloc>,
-}
+pub use vesper_native_link::module::BatchFunction;
 
 /// A batch compiled to machine code for a loader in another process
 /// (`vesper bench`, #2670): the module's declarations in id order, every
@@ -388,19 +364,6 @@ pub enum BatchResult {
     Bool,
     Unit,
 }
-impl From<ResultKind> for BatchResult {
-    fn from(kind: ResultKind) -> Self {
-        match kind {
-            ResultKind::Signed(bits) => Self::Signed(bits),
-            ResultKind::Unsigned(bits) => Self::Unsigned(bits),
-            ResultKind::Float => Self::F64,
-            ResultKind::Float32 => Self::F32,
-            ResultKind::Bool => Self::Bool,
-            ResultKind::Unit => Self::Unit,
-        }
-    }
-}
-
 /// [`NativeBatch::compile`]'s program, compiled with the same ISA and the
 /// same lowering, but handed back as code and relocations instead of being
 /// loaded into this process.
@@ -410,14 +373,12 @@ pub fn compile_code(
     limits: BatchLimits,
 ) -> Result<BatchCode, String> {
     let plan = BatchPlan::new(world, entries, limits)?;
-    let builder = JITBuilder::with_isa(plan.isa.clone(), cranelift_module::default_libcall_names());
-    let mut module = CaptureModule {
-        inner: JITModule::new(builder),
-        functions: Vec::new(),
-    };
+    let mut module = super::host::HostModule::new(plan.isa.clone());
     let ids = plan.define(&mut module, world, entries)?;
+    if module.has_data() {
+        return Err("native scalar batches cannot carry data definitions".into());
+    }
     let declarations = module
-        .inner
         .declarations()
         .get_functions()
         .map(|(id, decl)| (decl.linkage_name(id).into_owned(), decl.linkage))
@@ -426,105 +387,16 @@ pub fn compile_code(
         .iter()
         .map(|name| {
             let (id, result) = ids[*name];
-            ((*name).to_string(), id.as_u32(), BatchResult::from(result))
+            ((*name).to_string(), id.as_u32(), result)
         })
         .collect();
     let stats = plan.stats(entries);
-    // The JIT module only held declarations: nothing was defined in it.
-    // SAFETY: no code of this module was ever made executable or handed out.
-    unsafe { module.inner.free_memory() };
     Ok(BatchCode {
         declarations,
         functions: module.functions,
         entries: entries_code,
         stats,
     })
-}
-
-/// A module that declares through a JIT module but compiles each defined
-/// function to bytes and relocations, as the JIT would, without loading it.
-struct CaptureModule {
-    inner: JITModule,
-    functions: Vec<BatchFunction>,
-}
-impl Module for CaptureModule {
-    fn isa(&self) -> &dyn cranelift_codegen::isa::TargetIsa {
-        self.inner.isa()
-    }
-    fn declarations(&self) -> &cranelift_module::ModuleDeclarations {
-        self.inner.declarations()
-    }
-    fn declare_function(
-        &mut self,
-        name: &str,
-        linkage: Linkage,
-        signature: &ir::Signature,
-    ) -> cranelift_module::ModuleResult<FuncId> {
-        self.inner.declare_function(name, linkage, signature)
-    }
-    fn declare_anonymous_function(
-        &mut self,
-        signature: &ir::Signature,
-    ) -> cranelift_module::ModuleResult<FuncId> {
-        self.inner.declare_anonymous_function(signature)
-    }
-    fn declare_data(
-        &mut self,
-        name: &str,
-        linkage: Linkage,
-        writable: bool,
-        tls: bool,
-    ) -> cranelift_module::ModuleResult<cranelift_module::DataId> {
-        self.inner.declare_data(name, linkage, writable, tls)
-    }
-    fn declare_anonymous_data(
-        &mut self,
-        writable: bool,
-        tls: bool,
-    ) -> cranelift_module::ModuleResult<cranelift_module::DataId> {
-        self.inner.declare_anonymous_data(writable, tls)
-    }
-    fn define_function_with_control_plane(
-        &mut self,
-        func: FuncId,
-        ctx: &mut cranelift_codegen::Context,
-        ctrl_plane: &mut cranelift_codegen::control::ControlPlane,
-    ) -> cranelift_module::ModuleResult<()> {
-        // What `JITModule::define_function_with_control_plane` compiles.
-        ctx.compile(self.inner.isa(), ctrl_plane)
-            .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner))?;
-        let compiled = ctx.compiled_code().expect("compiled just now");
-        let relocs = compiled
-            .buffer
-            .relocs()
-            .iter()
-            .map(|reloc| cranelift_module::ModuleReloc::from_mach_reloc(reloc, &ctx.func, func))
-            .collect();
-        self.functions.push(BatchFunction {
-            func_id: func.as_u32(),
-            alignment: u64::from(compiled.buffer.alignment),
-            code: compiled.code_buffer().to_vec(),
-            relocs,
-        });
-        Ok(())
-    }
-    fn define_function_bytes(
-        &mut self,
-        func_id: FuncId,
-        alignment: u64,
-        bytes: &[u8],
-        relocs: &[cranelift_module::ModuleReloc],
-    ) -> cranelift_module::ModuleResult<()> {
-        self.inner
-            .define_function_bytes(func_id, alignment, bytes, relocs)
-    }
-    fn define_data(
-        &mut self,
-        data_id: cranelift_module::DataId,
-        data: &cranelift_module::DataDescription,
-    ) -> cranelift_module::ModuleResult<()> {
-        self.inner.define_data(data_id, data)
-    }
 }
 
 /// The most ADTs a batch world may declare.

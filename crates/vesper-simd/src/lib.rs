@@ -13,7 +13,6 @@ use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, condcodes::IntCC, t
 use cranelift_codegen::isa::{self, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::fmt;
@@ -483,22 +482,8 @@ pub struct ScanResult {
 
 type Entry = unsafe extern "C" fn(*const u8, u64, u8, *mut u8) -> u64;
 
-// Also frees allocations if code generation returns an error partway through.
-struct ModuleMemory(Option<JITModule>);
-
-impl Drop for ModuleMemory {
-    fn drop(&mut self) {
-        if let Some(module) = self.0.take() {
-            // SAFETY: during building, code has never escaped. After building,
-            // Rc is local and the last owner is being destroyed; entry is
-            // private, no call can survive its scanner's borrow.
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
 struct NativeCode {
-    _module: ModuleMemory,
+    _module: vesper_native_link::Executable,
     entry: Entry,
     metadata: CodeMetadata,
     clif: String,
@@ -532,14 +517,10 @@ impl JitScanner {
         // in safe Rust, and compile_profile also checks before reaching here.
         let isa = make_isa(Triple::host())?;
         let metadata = metadata(isa.as_ref());
-        let mut memory = ModuleMemory(Some(JITModule::new(JITBuilder::with_isa(
-            isa,
-            default_libcall_names(),
-        ))));
-        let module = memory.0.as_mut().expect("module just created");
-        let (id, clif) = define_scanner(module, true)?;
-        module.finalize_definitions().map_err(codegen)?;
-        let pointer = module.get_finalized_function(id);
+        let mut module = vesper_native_link::module::HostModule::new(isa);
+        let (id, clif) = define_scanner(&mut module, true)?;
+        let memory = module.link(&Default::default()).map_err(codegen)?;
+        let pointer = memory.function(id.as_u32() as usize).map_err(codegen)?;
         // SAFETY: define_scanner uses precisely this C signature and both
         // supported host targets have 64-bit pointers. Module owns the code.
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(pointer) };

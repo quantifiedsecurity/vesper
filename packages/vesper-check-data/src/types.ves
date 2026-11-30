@@ -20,6 +20,26 @@ const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
 const DEFAULT_TYPE_SLOTS: u64 = 4096;
 const DEFAULT_ROW_SLOTS: u64 = 1024;
 
+pub const MAX_MONO_INSTANCES: u64 = 4096;
+pub const MAX_MONO_DEPTH: u64 = 64;
+pub const MAX_MONO_TYPE_SIZE: u64 = 256;
+
+// Spend at most the caller's budget, even for a type DAG that represents
+// an exponentially large tree of nested tuples.
+pub fn fits_type_budget(in types: Types, ty: u32, inout remaining: u64) -> bool {
+    if remaining == 0 {
+        return false;
+    }
+    remaining = wrapping_sub(remaining, 1);
+    for i in 0..types.arity(ty) {
+        if !fits_type_budget(in types, types.arg(ty, i), inout remaining) {
+            return false;
+        }
+    }
+    let node = types.node(ty);
+    node.kind != TyKind::Fn || fits_type_budget(in types, node.r, inout remaining)
+}
+
 // A type node's kind. Every checker, lowering and backend package that
 // reads check-data's type table compares against these, so they live here
 // as value enums and fold to the same literals everywhere.
@@ -1106,18 +1126,22 @@ fn push_unique(
 
 // `numeric::default_type`: integer literals take `IntegerKind::default_for`:
 // i128 past u64::MAX or below i64::MIN, u64 above i64::MAX, else i64.
+pub fn default_integer_name(in types: Types, node: TypeNode) -> u32 {
+    let lo = wrapping_u64(node.lit);
+    if literal_hi(node) != 0 || (node.mode == 1 && lo > I64_MIN_MAGNITUDE) {
+        types.s_i128
+    } else if node.mode == 0 && lo > I64_MAX_U64 {
+        types.s_u64
+    } else {
+        types.s_i64
+    }
+}
+
 pub fn default_type(inout types: Types, ty: u32) -> u32 {
     let node = types.node(ty);
     if node.kind == TyKind::Lit {
-        let lo = wrapping_u64(node.lit);
-        let wide = literal_hi(node) != 0;
-        if wide || (node.mode == 1 && lo > I64_MIN_MAGNITUDE) {
-            return types.named0(types.s_i128);
-        }
-        if node.mode == 0 && lo > I64_MAX_U64 {
-            return types.named0(types.s_u64);
-        }
-        return types.named0(types.s_i64);
+        let name = default_integer_name(in types, node);
+        return types.named0(name);
     }
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
         if node.n == 0 {

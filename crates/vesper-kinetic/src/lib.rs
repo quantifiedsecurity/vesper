@@ -1,6 +1,6 @@
 //! Vesper Kinetic (design §36): bit-deterministic physics host library.
 //!
-//! * [`detfloat`]: the §36.5 DetFloat auditor over real Cranelift IR.
+//! * `detfloat` (feature `detfloat-audit`): the §36.5 DetFloat auditor over real Cranelift IR.
 //! * [`morton`]: branchless 30-bit 3D Morton codes (optional BMI2 path).
 //! * [`coloring`]: deterministic greedy constraint-graph colouring.
 //! * [`tile`] and [`world`]: AoSoA rigid-body tiles and a fixed-timestep XPBD
@@ -39,6 +39,7 @@ pub mod articulation;
 pub mod coloring;
 pub mod couple;
 pub mod crmath;
+#[cfg(feature = "detfloat-audit")]
 pub mod detfloat;
 pub mod diff;
 pub mod fastmath;
@@ -87,6 +88,7 @@ pub use articulation::{
 };
 pub use coloring::{BodyId, Colorer, ColoringError, ConstraintBodies, MultiColorer};
 pub use couple::{CoupledError, CoupledWorld, CouplingConfig};
+#[cfg(feature = "detfloat-audit")]
 pub use detfloat::{AuditError, DetFloatPolicy, ReductionOrder, VerifierFinding, audit};
 pub use morton::MortonError;
 pub use rigid::{

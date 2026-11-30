@@ -9,7 +9,7 @@
 //!   unresolved indirect callee, a loop the policy does not bound, recursion,
 //!   or a worst-case stack depth over its budget. It is a reachability
 //!   analysis over declared effects, not a callee-name allowlist.
-//! * [`clif`]: builds the same [`confine::CallGraph`] from real Cranelift
+//! * `clif` (feature `clif-call-graph`): builds the same [`confine::CallGraph`] from real Cranelift
 //!   `ir::Function`s (calls, indirect calls, loops, stack slots) plus a
 //!   symbol-effect table, so integration can run the verifier on emitted code.
 //! * [`pdc`]: the delay-compensated DAG compiler (topological schedule,
@@ -40,6 +40,7 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "clif-call-graph")]
 pub mod clif;
 pub mod confine;
 pub mod denorm;

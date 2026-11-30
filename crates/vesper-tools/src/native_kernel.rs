@@ -5,59 +5,14 @@
 //! the compiler to run each call. Instead `vesper tool-facts bench` hands back
 //! the kernel's native batch as machine code and relocations
 //! (`native::batch::compile_code` in the root package), and this module
-//! loads them into a Cranelift JIT module of its own: the declarations in the
-//! compiler's order (so every function keeps its id and the relocations apply
-//! unchanged), then each function's bytes. Calls then run as they did when
-//! the tool JIT-compiled the kernel itself (`NativeBatch` in the compiler).
-use cranelift_codegen::{
-    binemit::Reloc,
-    ir::LibCall,
-    settings::{self, Configurable},
-};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget};
+//! links those functions in one executable mapping. All relocation offsets
+//! and function IDs refer to the compiler's batch.
+use serde::Deserialize;
 use serde_json::Value as Json;
-use std::{fmt, str::FromStr};
+use std::fmt;
+use vesper_native_link::{Declaration, Executable, Function};
 
-/// The most calls one kernel may run (`BatchLimits::max_runs` in the
-/// compiler's default limits).
 const MAX_RUNS: u64 = 1_000_000;
-
-/// The relocation kinds the compiler's batch ISA emits (non-PIC, no
-/// colocated libcalls) that this loader applies, matched by their Cranelift
-/// names.
-const RELOCS: [Reloc; 6] = [
-    Reloc::Abs4,
-    Reloc::Abs8,
-    Reloc::X86PCRel4,
-    Reloc::X86CallPCRel4,
-    Reloc::X86CallPLTRel4,
-    Reloc::Arm64Call,
-];
-
-/// Every declaration linkage, matched by its Cranelift name.
-const LINKAGES: [Linkage; 5] = [
-    Linkage::Import,
-    Linkage::Local,
-    Linkage::Preemptible,
-    Linkage::Hidden,
-    Linkage::Export,
-];
-
-/// The function namespace of a user relocation target (`u0:<index>`).
-const FUNCTION_NAMESPACE: u32 = 0;
-
-/// The imports a kernel may name: the float remainders the backend calls
-/// out to (`register_jit_runtime_symbols` in the compiler).
-extern "C" fn float_remainder(a: f64, b: f64) -> f64 {
-    a % b
-}
-extern "C" fn float_remainder_f32(a: f32, b: f32) -> f32 {
-    a % b
-}
-const FMOD: &str = "fmod";
-const FMODF: &str = "fmodf";
-
 /// What one entry returns, as the compiler encoded it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResultKind {
@@ -109,7 +64,7 @@ pub struct KernelStats {
 /// exclusively, and dropping it frees its one module after every call has
 /// returned.
 pub struct NativeKernel {
-    module: Option<JITModule>,
+    _image: Executable,
     code: *const u8,
     result: ResultKind,
     stats: KernelStats,
@@ -124,37 +79,12 @@ fn u64_field(value: &Json, name: &str) -> Result<u64, String> {
     value[name].as_u64().ok_or_else(|| malformed(name))
 }
 
-fn u32_field(value: &Json, name: &str) -> Result<u32, String> {
-    u32::try_from(u64_field(value, name)?).map_err(|_| malformed(name))
-}
-
-fn str_field<'j>(value: &'j Json, name: &str) -> Result<&'j str, String> {
-    value[name].as_str().ok_or_else(|| malformed(name))
-}
-
-fn by_name<T: Copy + fmt::Debug>(table: &[T], name: &str, what: &str) -> Result<T, String> {
-    table
-        .iter()
-        .copied()
-        .find(|item| format!("{item:?}") == name)
-        .ok_or_else(|| format!("native batch {what} {name} is unsupported by this tool"))
-}
-
-fn bytes(text: &str) -> Result<Vec<u8>, String> {
-    if !text.len().is_multiple_of(2) {
-        return Err(malformed("code"));
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).map_err(|_| malformed("code")))
-        .collect()
-}
-
 fn result_kind(value: &Json) -> Result<ResultKind, String> {
     let bits = |field: &str| {
         value[field]
             .as_u64()
             .and_then(|b| u32::try_from(b).ok())
+            .filter(|b| matches!(b, 8 | 16 | 32 | 64))
             .ok_or_else(|| malformed("result"))
     };
     if value.get("signed").is_some() {
@@ -172,124 +102,36 @@ fn result_kind(value: &Json) -> Result<ResultKind, String> {
     }
 }
 
-fn reloc(value: &Json) -> Result<ModuleReloc, String> {
-    let target = &value["target"];
-    let pair = |field: &str| -> Result<(u32, u32), String> {
-        let items = target[field]
-            .as_array()
-            .ok_or_else(|| malformed("target"))?;
-        let item = |i: usize| {
-            items
-                .get(i)
-                .and_then(Json::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| malformed("target"))
-        };
-        Ok((item(0)?, item(1)?))
-    };
-    let name = if target.get("user").is_some() {
-        let (namespace, index) = pair("user")?;
-        if namespace != FUNCTION_NAMESPACE {
-            return Err("native batch data relocations are unsupported by this tool".into());
-        }
-        ModuleRelocTarget::user(namespace, index)
-    } else if target.get("function_offset").is_some() {
-        let (func, offset) = pair("function_offset")?;
-        ModuleRelocTarget::FunctionOffset(FuncId::from_u32(func), offset)
-    } else if let Some(libcall) = target["libcall"].as_str() {
-        ModuleRelocTarget::LibCall(LibCall::from_str(libcall).map_err(|()| malformed("libcall"))?)
-    } else {
-        return Err(malformed("target"));
-    };
-    Ok(ModuleReloc {
-        offset: u32_field(value, "offset")?,
-        kind: by_name(&RELOCS, str_field(value, "kind")?, "relocation")?,
-        name,
-        addend: value["addend"]
-            .as_i64()
-            .ok_or_else(|| malformed("addend"))?,
-    })
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    func_id: usize,
+    result: Json,
+}
+
+#[derive(Deserialize)]
+struct Batch {
+    declarations: Vec<Declaration>,
+    functions: Vec<Function>,
+    entries: Vec<Entry>,
 }
 
 impl NativeKernel {
-    /// Load the compiler's `batch` answer and resolve its entry `entry`.
-    pub fn load(batch: &Json, entry: &str) -> Result<Self, String> {
-        let mut flags = settings::builder();
-        flags
-            .set("use_colocated_libcalls", "false")
-            .map_err(|e| e.to_string())?;
-        flags.set("is_pic", "false").map_err(|e| e.to_string())?;
-        let isa = cranelift_native::builder()
-            .map_err(str::to_string)?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| e.to_string())?;
-        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        builder.symbol(FMOD, float_remainder as *const u8);
-        builder.symbol(FMODF, float_remainder_f32 as *const u8);
-        let mut module = JITModule::new(builder);
-        let result = Self::define(&mut module, batch, entry);
-        let (code, result, stats) = match result {
-            Ok(defined) => defined,
-            Err(error) => {
-                // SAFETY: nothing of this module was handed out.
-                unsafe { module.free_memory() };
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            module: Some(module),
-            code,
-            result,
-            stats,
-            _single_thread: std::marker::PhantomData,
-        })
-    }
-
-    fn define(
-        module: &mut JITModule,
-        batch: &Json,
-        entry: &str,
-    ) -> Result<(*const u8, ResultKind, KernelStats), String> {
-        let list = |name: &str| batch[name].as_array().ok_or_else(|| malformed(name));
-        let signature = module.make_signature();
-        for (index, declaration) in list("declarations")?.iter().enumerate() {
-            let linkage = by_name(&LINKAGES, str_field(declaration, "linkage")?, "linkage")?;
-            let symbol = str_field(declaration, "symbol")?;
-            if linkage == Linkage::Import && symbol != FMOD && symbol != FMODF {
-                return Err(format!(
-                    "native batch import {symbol} is unavailable in this tool"
-                ));
-            }
-            let id = module
-                .declare_function(symbol, linkage, &signature)
-                .map_err(|e| e.to_string())?;
-            if id.as_u32() as usize != index {
-                return Err(malformed("declarations"));
-            }
-        }
-        for function in list("functions")? {
-            let relocs = function["relocs"]
-                .as_array()
-                .ok_or_else(|| malformed("relocs"))?
-                .iter()
-                .map(reloc)
-                .collect::<Result<Vec<_>, _>>()?;
-            module
-                .define_function_bytes(
-                    FuncId::from_u32(u32_field(function, "func_id")?),
-                    u64_field(function, "alignment")?,
-                    &bytes(str_field(function, "code")?)?,
-                    &relocs,
-                )
-                .map_err(|e| e.to_string())?;
-        }
-        module.finalize_definitions().map_err(|e| e.to_string())?;
-        let entry = list("entries")?
+    /// Link the compiler's native batch and resolve the named entry.
+    ///
+    /// # Safety
+    /// The batch must come from the trusted compiler for the current host.
+    /// It supplies machine code and the signature used to call it.
+    pub unsafe fn load(batch: &Json, entry: &str) -> Result<Self, String> {
+        let module = Batch::deserialize(batch).map_err(|e| malformed(&e.to_string()))?;
+        let image = Executable::link(&module.declarations, &module.functions)?;
+        let entry = module
+            .entries
             .iter()
-            .find(|e| e["name"].as_str() == Some(entry))
+            .find(|e| e.name == entry)
             .ok_or("unknown native batch entry")?;
-        let code = module.get_finalized_function(FuncId::from_u32(u32_field(entry, "func_id")?));
-        let result = result_kind(&entry["result"])?;
+        let code = image.function(entry.func_id)?;
+        let result = result_kind(&entry.result)?;
         let stats = &batch["stats"];
         let stats = KernelStats {
             module_count: u64_field(stats, "modules")?,
@@ -299,9 +141,14 @@ impl NativeKernel {
             runs: 0,
             max_entry_work: u64_field(stats, "max_entry_work")?,
         };
-        Ok((code, result, stats))
+        Ok(Self {
+            _image: image,
+            code,
+            result,
+            stats,
+            _single_thread: std::marker::PhantomData,
+        })
     }
-
     pub fn stats(&self) -> KernelStats {
         self.stats
     }
@@ -370,18 +217,5 @@ fn integer(kind: ResultKind, n: i64) -> Result<Scalar, String> {
             Ok(Scalar::Unit)
         }
         ResultKind::F64 | ResultKind::F32 => unreachable!("float results are read as floats"),
-    }
-}
-
-impl Drop for NativeKernel {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // SAFETY: the entry pointer is private, calls require &mut self
-            // and return only owned scalar values, and this owner is
-            // !Send/!Sync.
-            unsafe {
-                module.free_memory();
-            }
-        }
     }
 }

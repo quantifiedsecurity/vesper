@@ -65,7 +65,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
 
     pub(super) fn seq_has_jit(&self) -> bool {
-        std::any::type_name::<M>().contains("JITModule")
+        crate::native::is_host_module::<M>()
     }
 
     pub(super) fn seq_is_freestanding(&self) -> bool {
@@ -219,7 +219,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         name: &str,
         args: &[ir::Value],
     ) -> Result<ir::Value, String> {
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if !jit {
             if self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_ {
                 return Err(
@@ -255,7 +255,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         signature.params.push(AbiParam::new(types::I64));
         signature.params.push(AbiParam::new(types::I64));
         signature.returns.push(AbiParam::new(types::I64));
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if !jit {
             if self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_ {
                 return Err(
@@ -306,7 +306,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 return crate::codegen_swap::value_of(&res);
             }
         }
-        if std::any::type_name::<M>().contains("JITModule") {
+        if crate::native::is_host_module::<M>() {
             let address = crate::seq::native_runtime::empty_header();
             return Ok(self.b.ins().iconst(types::I64, address as i64));
         }
@@ -333,7 +333,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         only: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Vec<SeqDropSlot>, String> {
         let mut slots = vec![];
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if !jit && self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_
         {
             // A freestanding image has no allocator to return buffers to.
@@ -3012,7 +3012,7 @@ fn glue_runtime_call<M: Module>(
     name: &str,
     args: &[ir::Value],
 ) -> Result<(), String> {
-    let jit = std::any::type_name::<M>().contains("JITModule");
+    let jit = crate::native::is_host_module::<M>();
     if !jit {
         define_runtime(b, m, world, None)?;
     }
@@ -3174,7 +3174,7 @@ pub(super) fn emit_drop_glue<M: Module>(
             crate::codegen_swap::word(value),
         ];
         if encode_drop_tree_world(world, &ty, elements, &mut tree)? {
-            let jit = std::any::type_name::<M>().contains("JITModule");
+            let jit = crate::native::is_host_module::<M>();
             if !jit && m.isa().triple().operating_system != target_lexicon::OperatingSystem::None_ {
                 define_runtime(b, m, world, None)?;
             }
@@ -3292,7 +3292,7 @@ pub(super) fn emit_drop_elements<M: Module>(
             let mut sig = m.make_signature();
             sig.params.push(AbiParam::new(types::I64));
             sig.params.push(AbiParam::new(types::I64));
-            let jit = std::any::type_name::<M>().contains("JITModule");
+            let jit = crate::native::is_host_module::<M>();
             let linkage = if jit {
                 Linkage::Preemptible
             } else {
@@ -3350,7 +3350,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     /// Whether this function frees what it drops: not in `@fip` code, and
     /// not in a freestanding image, which has no allocator to return to.
     pub(super) fn drops_enabled(&self) -> bool {
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         !self.in_fip_fn
             && (jit
                 || self.m.isa().triple().operating_system != target_lexicon::OperatingSystem::None_)

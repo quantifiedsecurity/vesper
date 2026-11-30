@@ -1280,7 +1280,7 @@ pub fn object(
         })
         .map(|(bytes, _)| bytes);
     }
-    let mut m = elf::ObjectModule::new(isa, false, true)?;
+    let mut m = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, true)?;
     compile_exports(&mut m, world, interface, &exports, optimize)?;
     m.emit().map_err(|e| e.to_string())
 }
@@ -1554,7 +1554,7 @@ fn define_wide_entry<M: Module>(
         b.seal_all_blocks();
         b.finalize();
     }
-    m.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+    super::machine::define(m, id, &mut ctx, Some(super::DefinitionLinkage::Object))?;
     m.clear_context(&mut ctx);
     Ok(())
 }

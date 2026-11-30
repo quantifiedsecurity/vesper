@@ -16,7 +16,7 @@ use self::scalar::{
     JUMP_LABEL, BRANCH_LABEL, BLOCK_RETURN, BRANCH_BLOCK, BRANCH_TABLE, BRANCH_TABLE_TARGET,
     TableFixup, ARGUMENT_COUNT, RETURN_VALUE, HEADER_WORDS, RECORD_WORDS, NEVER_READ, NO_VALUE,
     DISP32_MASK, RETURN_PAIR, CALL, CALL_ARGUMENT, CALL_VOID, CALL_PAIR, CALL_HIGH,
-    LIBCALL_TARGET_BASE, MEMCPY_LIBCALL, SIGNED_DIV, UNSIGNED_DIV, SIGNED_REM, UNSIGNED_REM,
+    LIBCALL_TARGET_BASE, MEMSET_LIBCALL, SIGNED_DIV, UNSIGNED_DIV, SIGNED_REM, UNSIGNED_REM,
     is_integer_division, TRAP, TRAP_VALUE, is_symbol, UNSIGNED_ADD_OVERFLOW, SIGNED_ADD_OVERFLOW,
     UNSIGNED_SUB_OVERFLOW, SIGNED_SUB_OVERFLOW, SIGNED_MUL_OVERFLOW, OVERFLOW_FLAG, ADD_CARRY,
     CHECKED_ARITHMETIC_RECORDS, is_checked_arithmetic, live_overflow_flag, consumes_carry,
@@ -48,8 +48,9 @@ use self::scalar::{
     VECTOR_FLOAT_FLOOR, VECTOR_FLOAT_TRUNC, VECTOR_FLOAT_NEAREST, VECTOR_FLOAT_MIN,
     VECTOR_FLOAT_MAX, VECTOR_MUL, VECTOR_SHL, VECTOR_SHR, VECTOR_SAR, VECTOR_SHIFT_IMMEDIATE,
     valid_vector_shift, VECTOR_INTEGER_MIN_MAX, VECTOR_MINMAX_SIGNED, VECTOR_MINMAX_MINIMUM,
-    VECTOR_WIDEN, VECTOR_NARROW, VECTOR_CONVERSION_SIGNED, VECTOR_WIDEN_HIGH,
-    VECTOR_NARROW_UNSIGNED_INPUT, valid_vector_widen, valid_vector_narrow, valid_vector_min_max
+    VECTOR_WIDEN, VECTOR_NARROW, VECTOR_SIGNED_DWORDS_TO_FLOAT, VECTOR_CONVERSION_SIGNED,
+    VECTOR_WIDEN_HIGH, VECTOR_NARROW_UNSIGNED_INPUT, valid_vector_widen, valid_vector_narrow,
+    valid_vector_min_max
 };
 use self::x86_64::{
     BYTE_BITS, WORD_BITS, DWORD_BITS, QWORD_BITS, FLOAT_ORDERED, FLOAT_UNORDERED, FLOAT_EQUAL,
@@ -59,7 +60,7 @@ use self::x86_64::{
     VECTOR_BITS
 };
 
-const ARGUMENT_REGISTERS: u64 = 8;
+pub const ARGUMENT_REGISTERS: u64 = 8;
 const FP_ARGUMENT_REGISTERS: u64 = 8;
 const CALL_FLOAT_BITS: u32 = 4;
 const CALL_FLOAT_MASK: u64 = 0xf;
@@ -100,12 +101,12 @@ const STACK_ALIGNMENT: u64 = 16;
 const HOME_WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
 const HOME_REGISTERS: u64 = 8;
 const CALL_SAVE_REGISTERS: u64 = 16;
-const ARM64_CALL: u64 = 4;
+pub const ARM64_CALL: u64 = 4;
 const ARM64_LIBCALL: u64 = 5;
 const ARM64_GOT_PAGE: u64 = 6;
 const ARM64_GOT_LOAD: u64 = 7;
-const ARM64_FUNCTION_GOT_PAGE: u64 = 8;
-const ARM64_FUNCTION_GOT_LOAD: u64 = 9;
+pub const ARM64_FUNCTION_GOT_PAGE: u64 = 8;
+pub const ARM64_FUNCTION_GOT_LOAD: u64 = 9;
 // Larger frames need to probe the stack at least once per base page.
 const MAX_FRAME_BYTES: u64 = 4096;
 const RETURN: u32 = 0xd65f03c0;
@@ -156,6 +157,7 @@ const VECTOR_UNSIGNED_SAT_SUB_REG: u32 = 0x6e202c00;
 const VECTOR_ROUNDED_AVERAGE_REG: u32 = 0x6e201400;
 const VECTOR_FLOAT_NARROW: u32 = 0x0e616800;
 const VECTOR_FLOAT_WIDEN: u32 = 0x0e617800;
+const SCVTF_4S: u32 = 0x4e21d800;
 const VECTOR_FADD: u32 = 0x4e20d400;
 const VECTOR_FSUB: u32 = 0x4ea0d400;
 const VECTOR_FMUL: u32 = 0x6e20dc00;
@@ -1045,7 +1047,13 @@ fn vector_narrow(inout r#out: ChunkSeq[u8], mode: u64, dest: u32, left: u32, rig
     push32(inout r#out, opcode | VECTOR_Q | size | sh(rhs, RN_SHIFT) | dest);
 }
 
-fn vector_integer_min_max(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, left: u32, right: u32) {
+fn vector_integer_min_max(
+    inout r#out: ChunkSeq[u8],
+    in r: Record,
+    dest: u32,
+    left: u32,
+    right: u32
+) {
     let width = r.extra & VECTOR_LANE_WIDTH_MASK;
     let signed = (r.extra & VECTOR_MINMAX_SIGNED) != 0;
     let min = (r.extra & VECTOR_MINMAX_MINIMUM) != 0;
@@ -1086,7 +1094,13 @@ fn vector_integer_min_max(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, le
     }
 }
 
-fn vector_integer_compare(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, left: u32, right: u32) {
+fn vector_integer_compare(
+    inout r#out: ChunkSeq[u8],
+    in r: Record,
+    dest: u32,
+    left: u32,
+    right: u32
+) {
     let condition = wrapping_shr_u64(r.extra, VECTOR_CONDITION_SHIFT);
     let opcode = match condition {
         EQUAL | NOT_EQUAL => VECTOR_COMPARE_EQUAL,
@@ -1262,6 +1276,10 @@ fn flags_survive_stack_stores(in words: Slice[u64], start: u64, end: u64, value:
 
 fn call_stack_count(layout: u64) -> u64 {
     wrapping_shr_u64(layout & ~INDIRECT_CALL, CALL_FLOAT_BITS)
+}
+
+pub fn call_layout(floats: u64, stack: u64) -> u64 {
+    floats | wrapping_shl_u64(stack, CALL_FLOAT_BITS)
 }
 
 fn float_call(op: u64) -> bool {
@@ -1453,7 +1471,9 @@ fn operands(in r: Record, returns: u64) -> Option[u64] {
                 Option::None
             },
             VECTOR_FLOAT_FMA32 | VECTOR_FLOAT_FMA64 => Option::Some(3),
-            VECTOR_PROMOTE_LOW | VECTOR_DEMOTE => if r.right == 0 && r.extra == 0 {
+            VECTOR_PROMOTE_LOW | VECTOR_DEMOTE | VECTOR_SIGNED_DWORDS_TO_FLOAT =>
+                if r.right == 0 && r.extra == 0
+            {
                 Option::Some(1)
             } else {
                 Option::None
@@ -1559,7 +1579,7 @@ fn operands(in r: Record, returns: u64) -> Option[u64] {
                 || (r.op != CALL_PAIR
                     && !float_call(r.op)
                     && r.extra == 0
-                    && wrapping_sub(r.left, LIBCALL_TARGET_BASE) <= MEMCPY_LIBCALL))
+                    && wrapping_sub(r.left, LIBCALL_TARGET_BASE) <= MEMSET_LIBCALL))
         {
             Option::Some(if indirect { 1 } else { 0 })
         } else {
@@ -1823,7 +1843,14 @@ fn overflow_condition(op: u64) -> u32 {
     }
 }
 
-fn emit_checked(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs: u32, rhs: u32, flags: bool) {
+fn emit_checked(
+    inout r#out: ChunkSeq[u8],
+    in r: Record,
+    dest: u32,
+    lhs: u32,
+    rhs: u32,
+    flags: bool
+) {
     let reg_mask = scalar_opcode_mask(r.extra);
     let opcode = match r.op {
         UNSIGNED_ADD_OVERFLOW | SIGNED_ADD_OVERFLOW => if flags { ADDS_REG } else { ADD_REG },
@@ -1883,7 +1910,10 @@ fn emit_atomic_cas(
     rrr(inout r#out, compare, ZERO, old, expected);
     let mismatch = sh(CAS_MISMATCH_DISTANCE, BRANCH_IMM19_SHIFT);
     push32(inout r#out, BRANCH_IF_CONDITION | mismatch | NE);
-    push32(inout r#out, STORE_RELEASE_EXCLUSIVE | base | sh(SECOND_SCRATCH, RM_SHIFT) | replacement);
+    push32(
+        inout r#out,
+        STORE_RELEASE_EXCLUSIVE | base | sh(SECOND_SCRATCH, RM_SHIFT) | replacement
+    );
     let retry = sh(wrapping_sub(0, CAS_RETRY_DISTANCE) & BRANCH_IMM19_MASK, BRANCH_IMM19_SHIFT);
     push32(inout r#out, (BRANCH_IF_NOT_ZERO & ~REG64) | retry | SECOND_SCRATCH);
     // A successful exclusive store already cleared the reservation.
@@ -1962,7 +1992,7 @@ fn emit_atomic(
 
 fn emit_float_predicate(inout r#out: ChunkSeq[u8], predicate: u64, dest: u32) {
     // FCMP sets C for equal, greater and unordered, and V only for unordered.
-    let (first, second) = match predicate {
+    let (first, second): (u32, Option[u32]) = match predicate {
         FLOAT_ORDERED => (VC, Option::None),
         FLOAT_UNORDERED => (VS, Option::None),
         FLOAT_EQUAL => (EQ, Option::None),
@@ -2197,7 +2227,14 @@ fn emit_bit_operation(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, source
             } else {
                 UBFM
             };
-            bitfield(inout r#out, extend & ~BITFIELD64, SCRATCH, source, 0, wrapping_sub(r.extra, 1));
+            bitfield(
+                inout r#out,
+                extend & ~BITFIELD64,
+                SCRATCH,
+                source,
+                0,
+                wrapping_sub(r.extra, 1)
+            );
             source = SCRATCH;
         }
         if r.op == POPULATION_COUNT {
@@ -2299,7 +2336,14 @@ fn emit_narrow_shift(
     let mut source = lhs;
     if r.op != SHL_REGISTER {
         let extend = if r.op == SAR_REGISTER { SBFM } else { UBFM };
-        bitfield(inout r#out, extend & ~BITFIELD64, SECOND_SCRATCH, lhs, 0, wrapping_sub(r.extra, 1));
+        bitfield(
+            inout r#out,
+            extend & ~BITFIELD64,
+            SECOND_SCRATCH,
+            lhs,
+            0,
+            wrapping_sub(r.extra, 1)
+        );
         source = SECOND_SCRATCH;
     }
     rrr(inout r#out, op & ~REG64, dest, source, SCRATCH);
@@ -2824,7 +2868,10 @@ fn emit_tail_arguments(
             return false;
         }
         let reg = materialize(inout r#out, source, SCRATCH, frame_bytes);
-        push32(inout r#out, FMOV_FROM_GP | FP_DOUBLE | REG64 | sh(reg, RN_SHIFT) | wrapping_u32(arg));
+        push32(
+            inout r#out,
+            FMOV_FROM_GP | FP_DOUBLE | REG64 | sh(reg, RN_SHIFT) | wrapping_u32(arg)
+        );
     }
     loop {
         let mut pending = NO_VALUE;
@@ -2933,7 +2980,10 @@ fn emit_call(
             return Option::None;
         }
         let reg = materialize(inout r#out, source, SCRATCH, frame_bytes);
-        push32(inout r#out, FMOV_FROM_GP | FP_DOUBLE | REG64 | sh(reg, RN_SHIFT) | wrapping_u32(arg));
+        push32(
+            inout r#out,
+            FMOV_FROM_GP | FP_DOUBLE | REG64 | sh(reg, RN_SHIFT) | wrapping_u32(arg)
+        );
     }
     let target = if indirect_call(record.extra) {
         let source = location(in locations, record.left);
@@ -3005,7 +3055,11 @@ fn emit_call(
         // The low result's allocator runs before the high result is placed.
         rrr(inout r#out, ORR_REG, SECOND_SCRATCH, ZERO, SECOND_RESULT);
     }
-    frame_registers(inout r#out, in SavedRegisters { mask: used, first: 0, offset: save_base }, true);
+    frame_registers(
+        inout r#out,
+        in SavedRegisters { mask: used, first: 0, offset: save_base },
+        true
+    );
     Option::Some(result)
 }
 
@@ -3720,7 +3774,14 @@ fn encode_pass(
             if !emit_tail_arguments(inout r#out, in words, in locations, in r, index, frame_bytes) {
                 return ChunkSeq::new[u8]();
             }
-            emit_epilogue(inout r#out, adjustment, spill_mode, link_slot, in callee, inout restores);
+            emit_epilogue(
+                inout r#out,
+                adjustment,
+                spill_mode,
+                link_slot,
+                in callee,
+                inout restores
+            );
             relocations.push(r#out.len());
             relocations.push(ARM64_CALL);
             relocations.push(r.left);
@@ -3902,6 +3963,8 @@ fn encode_pass(
                 VECTOR_INTEGER_COMPARE => vector_integer_compare(inout r#out, in r, dest, lhs, rhs),
                 VECTOR_INTEGER_MIN_MAX => vector_integer_min_max(inout r#out, in r, dest, lhs, rhs),
                 VECTOR_WIDEN => vector_widen(inout r#out, r.extra, dest, lhs),
+                VECTOR_SIGNED_DWORDS_TO_FLOAT =>
+                    push32(inout r#out, SCVTF_4S | sh(lhs, RN_SHIFT) | dest),
                 VECTOR_NARROW => vector_narrow(inout r#out, r.extra, dest, lhs, rhs),
                 VECTOR_SHL | VECTOR_SHR | VECTOR_SAR => {
                     let count = if (r.extra & VECTOR_SHIFT_IMMEDIATE) != 0 {
@@ -3914,7 +3977,14 @@ fn encode_pass(
                 VECTOR_FLOAT_COMPARE => vector_float_compare(inout r#out, in r, dest, lhs, rhs),
                 VECTOR_FLOAT_FMA32 | VECTOR_FLOAT_FMA64 => {
                     let addend = materialize_vector(inout r#out, extra, FP_LEFT, frame_bytes);
-                    vector_float_fma(inout r#out, dest, lhs, rhs, addend, r.op == VECTOR_FLOAT_FMA64);
+                    vector_float_fma(
+                        inout r#out,
+                        dest,
+                        lhs,
+                        rhs,
+                        addend,
+                        r.op == VECTOR_FLOAT_FMA64
+                    );
                 },
                 VECTOR_FLOAT_COPY_SIGN =>
                     vector_float_copy_sign(inout r#out, dest, lhs, rhs, r.extra),
@@ -4029,7 +4099,12 @@ fn encode_pass(
         }
         if division {
             if r.extra < DWORD_BITS {
-                let (narrow_lhs, narrow_rhs) = narrow_division_operands(inout r#out, in r, lhs, rhs);
+                let (narrow_lhs, narrow_rhs) = narrow_division_operands(
+                    inout r#out,
+                    in r,
+                    lhs,
+                    rhs
+                );
                 lhs = narrow_lhs;
                 rhs = narrow_rhs;
             }
@@ -4343,7 +4418,12 @@ fn encode_pass(
         push32(inout r#out, TRAP_INSTRUCTION);
     } else if !terminal_call {
         let low = materialize(inout r#out, location(in locations, result), SPILL_LEFT, frame_bytes);
-        let high = materialize(inout r#out, location(in locations, second), SPILL_RIGHT, frame_bytes);
+        let high = materialize(
+            inout r#out,
+            location(in locations, second),
+            SPILL_RIGHT,
+            frame_bytes
+        );
         emit_return(
             inout r#out,
             low,

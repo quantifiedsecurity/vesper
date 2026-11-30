@@ -239,6 +239,7 @@ fn annex_f_special_values_match_the_correctly_rounded_path() {
 }
 
 #[test]
+#[cfg(feature = "detfloat-audit")]
 fn detfloat_policy_allows_the_fast_symbols() {
     let policy = vesper_kinetic::DetFloatPolicy::default().with_fast_deterministic_math();
     for s in fastmath::SYMBOLS {

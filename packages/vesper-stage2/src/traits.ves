@@ -12,8 +12,9 @@
 //    its type, and one on a bounded parameter to the bound's stub. It
 //    records both (`TraitCall`) and every call of a generic function with
 //    its type arguments (`GenCall`).
-// 2. `mono_plan` starts from every unbounded function, as `Mono` does:
-//    each call of a bounded function at concrete type arguments names an
+// 2. `mono_plan` starts from functions that need no specialization.
+//    The Wasm frontend specializes trait-bound functions, and the native
+//    frontend specializes all generics. Each concrete call names an
 //    instance `f$mono$<keys>`, whose body is the original's with the type
 //    arguments substituted and whose stub calls name the conformance
 //    selected for the concrete type. Collect and lowering then run again
@@ -31,7 +32,10 @@ use @vesper/ast::{
     PROJECTION_TYPE_NAME, PROJECTION_ARITY, PROJECTION_SUBJECT, PROJECTION_TRAIT, PROJECTION_MEMBER
 };
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, Types, Vars, substitute, vars_new};
+use @vesper/check-data::types::{
+    TyKind, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE,
+    substitute, vars_new
+};
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, FnR};
@@ -116,8 +120,8 @@ pub struct TraitInfo {
     cf_method: ChunkSeq[u32],
     cf_fn: ChunkSeq[u32],
     bounds: ChunkSeq[BoundRow],
-    // By function symbol: 1 when the function has trait bounds.
-    bounded: ChunkSeq[u32],
+    // By function symbol: 1 when calls require a specialized instance.
+    specialized: ChunkSeq[u32],
     // By function symbol: 1 for a stub.
     is_stub: ChunkSeq[u32],
     muses: ChunkSeq[ModelUseRow],
@@ -136,7 +140,7 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         cf_method: ChunkSeq::new[u32](),
         cf_fn: ChunkSeq::new[u32](),
         bounds: ChunkSeq::new[BoundRow](),
-        bounded: ChunkSeq::new[u32](),
+        specialized: ChunkSeq::new[u32](),
         is_stub: ChunkSeq::new[u32](),
         muses: ChunkSeq::new[ModelUseRow](),
         associated: ChunkSeq::new[AssociatedBinding](),
@@ -144,16 +148,16 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
     }
 }
 
-pub fn is_bounded(in tr: TraitInfo, sym: u32) -> bool {
-    u32_at(in tr.bounded, w(sym)) != 0
+pub fn needs_instance(in tr: TraitInfo, sym: u32) -> bool {
+    u32_at(in tr.specialized, w(sym)) != 0
 }
 
 pub fn is_stub(in tr: TraitInfo, sym: u32) -> bool {
     u32_at(in tr.is_stub, w(sym)) != 0
 }
 
-pub fn mark_bounded(inout tr: TraitInfo, sym: u32) {
-    set_by_symbol(inout tr.bounded, sym, 1);
+pub fn mark_for_instantiation(inout tr: TraitInfo, sym: u32) {
+    set_by_symbol(inout tr.specialized, sym, 1);
 }
 
 pub fn mark_stub(inout tr: TraitInfo, sym: u32) {
@@ -1136,10 +1140,27 @@ fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> bool {
     if k == TyKind::Infer {
         return true;
     }
-    if k == TyKind::Named || k == TyKind::Tuple {
-        for i in 0..types.arity(ty) {
-            if mentions_generic(in a, in types, in f, types.arg(ty, i)) {
-                return true;
+    for i in 0..types.arity(ty) {
+        if mentions_generic(in a, in types, in f, types.arg(ty, i)) {
+            return true;
+        }
+    }
+    if k == TyKind::Fn || k == TyKind::Row {
+        let node = types.node(ty);
+        if k == TyKind::Fn && mentions_generic(in a, in types, in f, node.r) {
+            return true;
+        }
+        let row = types.row(node.r2);
+        if row.tail != 0 {
+            return true;
+        }
+        for i in 0..w(row.n) {
+            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            for j in 0..w(effect.n) {
+                let ty = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                if mentions_generic(in a, in types, in f, ty) {
+                    return true;
+                }
             }
         }
     }
@@ -1150,6 +1171,9 @@ struct Planner {
     plan: MonoPlan,
     // Worklist of instance contexts still to visit (1-based instance ids).
     work: ChunkSeq[u32],
+    depths: ChunkSeq[u64],
+    depth: u64,
+    limit_hit: bool,
     // By caller symbol: the first trait call (index + 1) and the next one.
     tc_head: ChunkSeq[u32],
     tc_next: ChunkSeq[u64],
@@ -1222,6 +1246,20 @@ fn instance(
             return inst.name;
         }
     }
+    let depth = wrapping_add(p.depth, 1);
+    if depth > MAX_MONO_DEPTH || p.plan.insts.len() >= MAX_MONO_INSTANCES {
+        p.limit_hit = true;
+        return origin;
+    }
+    let mut remaining = MAX_MONO_TYPE_SIZE;
+    for k in 0..args.len() {
+        if let Option::Some(arg) = args.try_get(k) {
+            if !fits_type_budget(in types, arg.ty, inout remaining) {
+                p.limit_hit = true;
+                return origin;
+            }
+        }
+    }
     let mut buf = ChunkSeq::new[u8]();
     names.write(origin, inout buf);
     buf.extend(in "$mono$".as_bytes());
@@ -1266,6 +1304,7 @@ fn instance(
         .insts
         .push(Inst { origin: origin, name: name, v0: v0, vn: args.len(), e0: e0, en: evs.len() });
     p.work.push(n32(p.plan.insts.len()));
+    p.depths.push(depth);
     name
 }
 
@@ -1394,7 +1433,7 @@ fn visit(
                 continue;
             }
             let cr = conf_at(in tr, conf);
-            if cr.gn > 0 && is_bounded(in tr, target) {
+            if cr.gn > 0 && needs_instance(in tr, target) {
                 let mut hv = vars_new();
                 let _ok = ty_bind(
                     inout types,
@@ -1420,7 +1459,7 @@ fn visit(
             } else {
                 push_rename(inout p, ctx, c.s0, c.s1, target, first_pass(in a, target), false);
             }
-        } else if !is_bounded(in tr, c.target) {
+        } else if !needs_instance(in tr, c.target) {
             push_rename(inout p, ctx, c.s0, c.s1, c.target, first_pass(in a, c.target), false);
         }
     }
@@ -1435,7 +1474,7 @@ fn visit(
             Option::Some(v) => v,
             Option::None => continue,
         };
-        if !is_bounded(in tr, g.callee) || is_stub(in tr, g.callee) {
+        if !needs_instance(in tr, g.callee) || is_stub(in tr, g.callee) {
             continue;
         }
         let callee = match fn_of(in a, g.callee) {
@@ -1527,7 +1566,7 @@ fn dyn_vtable(
             return;
         }
         let cr = conf_at(in tr, conf);
-        let target = if cr.gn > 0 && is_bounded(in tr, generated) {
+        let target = if cr.gn > 0 && needs_instance(in tr, generated) {
             let mut hv = vars_new();
             let _ok = ty_bind(
                 inout types,
@@ -1603,12 +1642,15 @@ pub fn mono_plan(
     in r#out: TraitCalls,
     inout names: Names,
     inout types: Types
-) -> MonoPlan {
+) -> Option[MonoPlan] {
     let mut plan = mono_plan_new();
     plan.active = true;
     let mut p = Planner {
         plan: plan,
         work: ChunkSeq::new[u32](),
+        depths: ChunkSeq::new[u64](),
+        depth: 0,
+        limit_hit: false,
         tc_head: ChunkSeq::new[u32](),
         tc_next: ChunkSeq::new[u64](),
         gc_head: ChunkSeq::new[u32](),
@@ -1655,7 +1697,7 @@ pub fn mono_plan(
             Option::Some(v) => v,
             Option::None => continue,
         };
-        if is_bounded(in tr, f.name) || is_stub(in tr, f.name) {
+        if needs_instance(in tr, f.name) || is_stub(in tr, f.name) {
             set_by_symbol(inout p.plan.dropped, f.name, 1);
             continue;
         }
@@ -1666,10 +1708,14 @@ pub fn mono_plan(
     }
     let mut wi: u64 = 0;
     loop {
+        if p.limit_hit {
+            return Option::None;
+        }
         if wi >= p.work.len() {
             break;
         }
         let ctx = u32_at(in p.work, wi);
+        p.depth = u64_at(in p.depths, wi);
         wi = wrapping_add(wi, 1);
         let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
         let vars = inst_vars(in p.plan, ctx);
@@ -1678,6 +1724,9 @@ pub fn mono_plan(
     let Planner {
         plan: done,
         work: _w,
+        depths: _depths,
+        depth: _depth,
+        limit_hit: _limit,
         tc_head: _a,
         tc_next: _b,
         gc_head: _c,
@@ -1687,5 +1736,5 @@ pub fn mono_plan(
     } = p;
     let mut result = done;
     sort_renames(inout result.renames);
-    result
+    Option::Some(sink result)
 }

@@ -13,7 +13,7 @@ fn little() -> MemFlags {
 
 impl<M: Module> Codegen<'_, '_, M> {
     fn tiled_runtime_call(&mut self, name: &str, args: &[ir::Value]) -> Result<ir::Value, String> {
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if !jit {
             if self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_ {
                 return Err(
@@ -179,7 +179,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         if codegen_swap::hook(Family::Numeric).is_none() {
             return Ok(None);
         }
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         let w = |x: usize| x as u64;
         let v = |x: ir::Value| codegen_swap::word(x);
         let arg = |i: usize| args.get(i).copied().map(v);

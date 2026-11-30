@@ -1,6 +1,11 @@
 use @vesper/codegen-freestanding::util::{grow, push16, push32, push64};
 use self::object_bytes::{fits, pad_to, valid_name};
 use self::scalar::{align_up, word_at};
+use self::elf::{
+    TextObject, EXPORTED, UNDEFINED as TEXT_UNDEFINED, RELOC_WORDS as TEXT_RELOC_WORDS,
+    RELOC_SYMBOL as TEXT_RELOC_SYMBOL, RELOC_OFFSET as TEXT_RELOC_OFFSET,
+    RELOC_KIND as TEXT_RELOC_KIND, PLT32, GOTPCREL
+};
 
 // Object request words:
 //   (architecture, section count, symbol count, relocation count, macOS minos, file flags)
@@ -185,6 +190,132 @@ fn symbol_group(kind: u64) -> u64 {
     } else {
         1
     }
+}
+
+const CODE_SECTION: u64 = 0;
+const TEXT_SEGMENT: Str = "__TEXT";
+const TEXT_SECTION: Str = "__text";
+const C_SYMBOL_PREFIX: Str = "_";
+const MACOS_X86_MIN_VERSION: u64 = 0x000a0c00;
+
+// Put imported symbols in lexical order for LC_DYSYMTAB and preserve
+// insertion order for locals. Relocations keep the original symbol IDs.
+fn text_symbol_order(in object: TextObject) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for id in 0..object.symbols.len() {
+        let symbol = match object.symbols.try_get(id) {
+            Option::Some(value) => value,
+            Option::None => return ChunkSeq::new[u64](),
+        };
+        let mut pos = order.len();
+        order.push(id);
+        while pos > 0 {
+            let before = wrapping_sub(pos, 1);
+            let prev_id = order.try_get(before).unwrap_or(NO_SECTION);
+            let prev = match object.symbols.try_get(prev_id) {
+                Option::Some(value) => value,
+                Option::None => return ChunkSeq::new[u64](),
+            };
+            if prev.linkage != TEXT_UNDEFINED
+                || (symbol.linkage == TEXT_UNDEFINED
+                    && !name_after(
+                        in object.names.as_slice(),
+                        prev.name,
+                        prev.name_length,
+                        symbol.name,
+                        symbol.name_length
+                    ))
+            {
+                break;
+            }
+            let _ = order.try_set(pos, prev_id);
+            pos = before;
+        }
+        let _ = order.try_set(pos, id);
+    }
+    order
+}
+
+pub fn write_x86_text(in object: TextObject) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in object.text.as_slice());
+    let segment = bytes.len();
+    bytes.extend(in TEXT_SEGMENT.as_bytes());
+    let section = bytes.len();
+    bytes.extend(in TEXT_SECTION.as_bytes());
+    let mut words = ChunkSeq::new[u64]();
+    let relocations = object.relocations.len() / TEXT_RELOC_WORDS;
+    words.push(X86_64);
+    words.push(1);
+    words.push(object.symbols.len());
+    words.push(relocations);
+    words.push(MACOS_X86_MIN_VERSION);
+    words.push(0);
+    words.push(segment);
+    words.push(TEXT_SEGMENT.len());
+    words.push(section);
+    words.push(TEXT_SECTION.len());
+    words.push(0);
+    words.push(object.text.len());
+    words.push(1);
+    words.push(CODE);
+    let order = text_symbol_order(in object);
+    let mut indices = ChunkSeq::new[u64]();
+    indices.resize(order.len(), NO_SECTION);
+    for i in 0..order.len() {
+        let id = order.try_get(i).unwrap_or(NO_SECTION);
+        let symbol = match object.symbols.try_get(id) {
+            Option::Some(s) => s,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let _ = indices.try_set(id, i);
+        let defined = symbol.linkage != TEXT_UNDEFINED;
+        let name = bytes.len();
+        bytes.extend(in C_SYMBOL_PREFIX.as_bytes());
+        for j in 0..symbol.name_length {
+            bytes.push(object.names.try_get(wrapping_add(symbol.name, j)).unwrap_or(0));
+        }
+        words.push(name);
+        words.push(wrapping_sub(bytes.len(), name));
+        words.push(if defined { CODE_SECTION } else { NO_SECTION });
+        words.push(symbol.offset);
+        words.push(
+            if !defined {
+                UNDEFINED
+            } else if symbol.linkage == EXPORTED {
+                EXPORT
+            } else {
+                LOCAL
+            }
+        );
+    }
+    for i in 0..relocations {
+        let at = wrapping_mul(i, TEXT_RELOC_WORDS);
+        let kind = match word_at(
+            in object.relocations.as_slice(),
+            wrapping_add(at, TEXT_RELOC_KIND)
+        ) {
+            PLT32 => X86_BRANCH,
+            GOTPCREL => X86_GOT_LOAD,
+            _ => return ChunkSeq::new[u8](),
+        };
+        let id = object
+            .relocations
+            .try_get(wrapping_add(at, TEXT_RELOC_SYMBOL))
+            .unwrap_or(NO_SECTION);
+        words.push(CODE_SECTION);
+        words.push(
+            object.relocations.try_get(wrapping_add(at, TEXT_RELOC_OFFSET)).unwrap_or(NO_SECTION)
+        );
+        words.push(indices.try_get(id).unwrap_or(NO_SECTION));
+        words.push(
+            wrapping_shl_u64(kind, R_TYPE_SHIFT)
+                | wrapping_shl_u64(R_WORD, R_LENGTH_SHIFT)
+                | R_EXTERN
+                | R_PCREL
+        );
+    }
+    write_macho(in words.as_slice(), in bytes.as_slice())
 }
 
 pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {

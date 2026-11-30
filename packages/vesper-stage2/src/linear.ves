@@ -106,7 +106,7 @@ pub enum LinearCode: _ {
     Reused = 2,
     // E0309: branches disagree on whether a linear value is consumed.
     Merged = 3,
-    RegionMovedPlace = 4,
+    MovedPlace = 4,
     RegionRewindLive = 5,
     GuardAccess = 6,
     ArgumentLoan = 7,
@@ -417,7 +417,11 @@ fn pop_to(inout lc: Lc, mark: u64) {
 
 fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
-    let mode = if owned && region {
+    let named_record = owned
+        && ty != NONE32
+        && c.types.kind(ty) == TyKind::Named
+        && has_name(in lc.handles, c.types.name(ty));
+    let mode = if owned && (region || named_record) {
         mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
     } else if owned && is_linear(inout c, in lc, ty) {
         TyMode::Linear
@@ -500,10 +504,10 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         return;
     }
     if b.state == Own::Moved {
-        if b.region {
+        if b.region || !b.required {
             b.s0 = e.s0;
             b.s1 = e.s1;
-            report(inout lc, LinearCode::RegionMovedPlace, b);
+            report(inout lc, LinearCode::MovedPlace, b);
         } else {
             report(inout lc, LinearCode::Reused, b);
         }
@@ -1617,7 +1621,15 @@ fn leave_loop(inout lc: Lc, to_exit: bool) {
                         && frame.head.try_get(i).unwrap_or(Own::Unknown) == Own::Live
                         && now.try_get(i).unwrap_or(Own::Unknown) == Own::Moved
                     {
-                        report(inout lc, LinearCode::Reused, b);
+                        report(
+                            inout lc,
+                            if b.required {
+                                LinearCode::Reused
+                            } else {
+                                LinearCode::MovedPlace
+                            },
+                            b
+                        );
                     }
                 }
             }
@@ -1775,6 +1787,14 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     check_functions(in a, inout c, in handles, region_active)
 }
 
+/// Check ownership of the source record types a native backend can lower.
+pub fn check_owned_records(in a: Ast, inout c: Ctx, in names: ChunkSeq[u32]) -> LinearFault {
+    if names.len() == 0 {
+        return no_fault();
+    }
+    check_functions(in a, inout c, in names, false)
+}
+
 // The library path needs the region ownership rules, independently of the
 // Cranelift handles checked by the Wasm entry point.
 pub fn check_region_linear(in a: Ast, inout c: Ctx) -> LinearFault {
@@ -1834,7 +1854,7 @@ fn check_functions(
 
 // The fault as `E0302: ...` text.
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: ChunkSeq[u8]) {
-    if fault.code == LinearCode::RegionMovedPlace {
+    if fault.code == LinearCode::MovedPlace {
         r#out.extend(in "E0303: use of moved place '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());

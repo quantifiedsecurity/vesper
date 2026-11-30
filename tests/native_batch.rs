@@ -32,6 +32,24 @@ fn actual_shared_module_union_and_repeated_results_match_evaluator() {
     assert_eq!(batch.stats().runs, 40);
 }
 #[test]
+fn linked_remainder_imports_match_the_evaluator() {
+    let w = world(
+        "fn rem(a: f64, b: f64) -> f64 { a % b }
+                   fn rem32(a: f32, b: f32) -> f32 { a % b }
+                   fn double() -> f64 { rem(-7.5, 2.0) }
+                   fn single() -> f32 { rem32(9.5, 4.0) }",
+    );
+    let entries = ["double", "single"];
+    let mut batch = NativeBatch::compile(&w, &entries, BatchLimits::default()).unwrap();
+    for name in entries {
+        assert_eq!(
+            batch.run(name).unwrap().to_string(),
+            Runtime::new(&w).run(name, vec![]).unwrap().to_string()
+        );
+    }
+}
+
+#[test]
 fn unrelated_functions_do_not_count_toward_the_batch() {
     use std::fmt::Write as _;
 

@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Owned cancellation, shutdown and drain of native fibers.
 //!
 //! Runs on every direct-fiber target (Linux x86_64/AArch64, macOS AArch64,

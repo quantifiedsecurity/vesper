@@ -1,0 +1,303 @@
+//! ABI classification and ownership requirements for native values.
+use @vesper/check-data::types::{TyKind, TyMode, default_integer_name};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-data::world::{Adt, Variant};
+use @vesper/hybrid-native-backend::x86_64::{BYTE_BITS, WORD_BITS, DWORD_BITS, QWORD_BITS};
+use @vesper/place-ir-lower::lower::{L};
+
+pub enum ScalarKind: _ {
+    Unsupported = 0,
+    U64 = 1,
+    I64 = 2,
+    Bool = 3,
+    Unit = 4,
+    U8 = 5,
+    I8 = 6,
+    U16 = 7,
+    I16 = 8,
+    U32 = 9,
+    I32 = 10,
+    Usize = 11,
+    Isize = 12,
+    F32 = 13,
+    F64 = 14,
+    Tuple = 15,
+    Struct = 16,
+    Enum = 17,
+    Function = 18,
+}
+
+pub fn is_integer(kind: u8) -> bool {
+    kind != ScalarKind::Bool
+        && kind != ScalarKind::Function
+        && !is_float(kind)
+        && abi_width(kind) != 0
+}
+
+pub fn is_float(kind: u8) -> bool {
+    kind == ScalarKind::F32 || kind == ScalarKind::F64
+}
+
+pub fn is_signed(kind: u8) -> bool {
+    kind == ScalarKind::I8
+        || kind == ScalarKind::I16
+        || kind == ScalarKind::I32
+        || kind == ScalarKind::I64
+        || kind == ScalarKind::Isize
+}
+
+pub fn abi_width(kind: u8) -> u64 {
+    match kind {
+        ScalarKind::Bool | ScalarKind::U8 | ScalarKind::I8 => BYTE_BITS,
+        ScalarKind::U16 | ScalarKind::I16 => WORD_BITS,
+        ScalarKind::U32 | ScalarKind::I32 | ScalarKind::F32 => DWORD_BITS,
+        ScalarKind::U64 | ScalarKind::I64 | ScalarKind::Usize | ScalarKind::Isize | ScalarKind::F64
+        | ScalarKind::Function =>
+            QWORD_BITS,
+        _ => 0,
+    }
+}
+
+pub fn scalar_kind(in low: L, ty: u32) -> u8 {
+    if ty == low.ctx.types.unit {
+        return ScalarKind::Unit;
+    }
+    let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Fn {
+        return ScalarKind::Function;
+    }
+    if node.kind == TyKind::Lit {
+        return primitive_kind(in low, default_integer_name(in low.ctx.types, node));
+    }
+    if node.kind == TyKind::Tuple {
+        return if node.n == 0 {
+            ScalarKind::Unit
+        } else {
+            ScalarKind::Tuple
+        };
+    }
+    if node.kind != TyKind::Named {
+        return ScalarKind::Unsupported;
+    }
+    if node.n == 0 {
+        let kind = primitive_kind(in low, node.name);
+        if kind != ScalarKind::Unsupported {
+            return kind;
+        }
+    }
+    let adt = low.ctx.world.adt(low.ctx.world.lookup(node.name));
+    if adt.gn != node.n {
+        return ScalarKind::Unsupported;
+    }
+    if adt.is_enum && adt.vn != 0 && adt.mode != TyMode::Linear {
+        return ScalarKind::Enum;
+    }
+    if !adt.is_enum
+        && adt.vn == 1
+        && (adt.mode == TyMode::Copy || plain_owned_record(in low, ty, adt))
+    {
+        return ScalarKind::Struct;
+    }
+    ScalarKind::Unsupported
+}
+
+// Scalar fields carry no cleanup obligations. Ownership is checked before
+// native lowering, including exact consumption for linear records.
+fn plain_owned_record(in low: L, ty: u32, adt: Adt) -> bool {
+    if adt.span_zero || adt.gn != low.ctx.types.node(ty).n || adt.is_enum || adt.vn != 1 {
+        return false;
+    }
+    let variant = low.ctx.world.variant(w(adt.va));
+    if variant.fc == 0 {
+        return false;
+    }
+    for i in 0..w(variant.fc) {
+        let declared = low.ctx.world.field(add(w(variant.fa), i)).ty;
+        let field = low.ctx.types.node(instantiated_field_type(in low, ty, declared));
+        if field.kind != TyKind::Named
+            || field.n != 0
+            || abi_width(primitive_kind(in low, field.name)) == 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn owned_record_names(in low: L) -> ChunkSeq[u32] {
+    let mut records = ChunkSeq::new[u32]();
+    let mut registered = ChunkSeq::new[bool]();
+    for i in 0..low.ctx.world.adts.len() {
+        registered.push(false);
+    }
+    for i in 0..low.ctx.types.nodes.len() {
+        let ty = n32(i);
+        let node = low.ctx.types.node(ty);
+        if node.kind == TyKind::Named {
+            let index = low.ctx.world.lookup(node.name);
+            if registered.try_get(w(index)) == Option::Some(false) {
+                let adt = low.ctx.world.adt(index);
+                if adt.mode != TyMode::Copy && plain_owned_record(in low, ty, adt) {
+                    records.push(adt.name);
+                    let _ = registered.try_set(w(index), true);
+                }
+            }
+        }
+    }
+    records
+}
+
+fn primitive_kind(in low: L, name: u32) -> u8 {
+    let k = low.ctx.world.k;
+    if name == k.u64_ {
+        ScalarKind::U64
+    } else if name == k.i64_ {
+        ScalarKind::I64
+    } else if name == k.bool_ {
+        ScalarKind::Bool
+    } else if name == k.unit {
+        ScalarKind::Unit
+    } else if name == k.u8_ {
+        ScalarKind::U8
+    } else if name == k.i8_ {
+        ScalarKind::I8
+    } else if name == k.u16_ {
+        ScalarKind::U16
+    } else if name == k.i16_ {
+        ScalarKind::I16
+    } else if name == k.u32_ {
+        ScalarKind::U32
+    } else if name == k.i32_ {
+        ScalarKind::I32
+    } else if name == k.usize_ {
+        ScalarKind::Usize
+    } else if name == k.isize_ {
+        ScalarKind::Isize
+    } else if name == k.f32_ {
+        ScalarKind::F32
+    } else if name == k.f64_ {
+        ScalarKind::F64
+    } else {
+        ScalarKind::Unsupported
+    }
+}
+
+pub fn is_aggregate(kind: u8) -> bool {
+    kind == ScalarKind::Tuple || kind == ScalarKind::Struct || kind == ScalarKind::Enum
+}
+
+pub const ENUM_TAG_CELLS: u64 = 1;
+const PATH_SEPARATOR: u8 = 58;
+const PATH_SEPARATOR_BYTES: u64 = 2;
+
+pub fn struct_variant(in low: L, ty: u32) -> Variant {
+    low.ctx.world.variant(w(product_adt(in low, ty).va))
+}
+
+pub fn product_adt(in low: L, ty: u32) -> Adt {
+    let node = low.ctx.types.node(ty);
+    low.ctx.world.adt(low.ctx.world.lookup(node.name))
+}
+
+pub copy struct EnumVariant {
+    ordinal: u64,
+    variant: Variant,
+}
+
+fn constructor_name(in low: L, name: u32, short: u32) -> bool {
+    let size = low.ctx.names.size(name);
+    let suffix = low.ctx.names.size(short);
+    if size < suffix {
+        return false;
+    }
+    let start = wrapping_sub(size, suffix);
+    if start != 0
+        && (start <= PATH_SEPARATOR_BYTES
+            || low.ctx.names.byte(name, wrapping_sub(start, 1)) != PATH_SEPARATOR
+            || low.ctx.names.byte(name, wrapping_sub(start, PATH_SEPARATOR_BYTES))
+                != PATH_SEPARATOR)
+    {
+        return false;
+    }
+    for i in 0..suffix {
+        if low.ctx.names.byte(name, add(start, i)) != low.ctx.names.byte(short, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn enum_variant(in low: L, ty: u32, name: u32) -> Option[EnumVariant] {
+    let adt = product_adt(in low, ty);
+    for ordinal in 0..w(adt.vn) {
+        let variant = low.ctx.world.variant(add(w(adt.va), ordinal));
+        if constructor_name(in low, name, variant.name) {
+            return Option::Some(EnumVariant { ordinal: ordinal, variant: variant });
+        }
+    }
+    Option::None
+}
+
+// Resolve fields declared with a direct type parameter against the concrete ADT.
+pub fn instantiated_field_type(in low: L, ty: u32, field: u32) -> u32 {
+    let adt = product_adt(in low, ty);
+    if adt.gn != 0 {
+        let node = low.ctx.types.node(field);
+        if node.kind == TyKind::Named && node.n == 0 {
+            for i in 0..w(adt.gn) {
+                let generic = low.ctx.world.generic(add(w(adt.ga), i));
+                if !generic.row && generic.name == node.name {
+                    return low.ctx.types.arg(ty, i);
+                }
+            }
+        }
+    }
+    field
+}
+
+pub fn enum_field_kind(in low: L, ty: u32, field: u32) -> u8 {
+    scalar_kind(in low, instantiated_field_type(in low, ty, field))
+}
+
+// The native enum layout is one tag word and enough cells for its largest payload.
+pub fn enum_cells(in low: L, ty: u32) -> u64 {
+    let adt = product_adt(in low, ty);
+    let mut payload: u64 = 0;
+    for i in 0..w(adt.vn) {
+        let variant = low.ctx.world.variant(add(w(adt.va), i));
+        for field in 0..w(variant.fc) {
+            let kind = enum_field_kind(
+                in low,
+                ty,
+                low.ctx.world.field(add(w(variant.fa), field)).ty
+            );
+            if abi_width(kind) == 0 && kind != ScalarKind::Unit {
+                return 0;
+            }
+        }
+        if w(variant.fc) > payload {
+            payload = w(variant.fc);
+        }
+    }
+    add(ENUM_TAG_CELLS, payload)
+}
+
+pub fn product_count(in low: L, ty: u32) -> u64 {
+    let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Tuple {
+        w(node.n)
+    } else if product_adt(in low, ty).is_enum {
+        enum_cells(in low, ty)
+    } else {
+        w(struct_variant(in low, ty).fc)
+    }
+}
+
+pub fn product_field_type(in low: L, ty: u32, field: u64) -> u32 {
+    if low.ctx.types.kind(ty) == TyKind::Tuple {
+        low.ctx.types.arg(ty, field)
+    } else {
+        let variant = struct_variant(in low, ty);
+        instantiated_field_type(in low, ty, low.ctx.world.field(add(w(variant.fa), field)).ty)
+    }
+}

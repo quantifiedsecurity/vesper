@@ -276,14 +276,12 @@ fn vesper_port_builds_the_reference_scanner() {
     if profile_support(IsaProfileKind::Baseline128).is_ok() {
         let jit = |port: bool| {
             let isa = make_isa(Triple::host()).unwrap();
-            let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+            let mut module = vesper_native_link::module::HostModule::new(isa);
             let (_, clif) = if port {
                 define_scanner(&mut module, true).unwrap()
             } else {
                 reference_define_scanner(&mut module).unwrap()
             };
-            // SAFETY: nothing was finalized, so no code escaped.
-            unsafe { module.free_memory() };
             clif
         };
         assert_eq!(jit(true), jit(false));

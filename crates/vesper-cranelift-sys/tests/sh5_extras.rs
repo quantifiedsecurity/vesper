@@ -719,6 +719,54 @@ fn vesper_reaches_every_new_call() {
 }
 
 #[test]
+fn host_encoder_only_handles_plain_object_definitions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _serial = serial();
+    const ENCODED_NAME: &str = "host_encoded";
+    const X86_UD2: [u8; 2] = [0x0f, 0x0b];
+    static ENCODED: AtomicUsize = AtomicUsize::new(0);
+    install_object_definition(|module, id, _| {
+        if module.declarations().get_function_decl(id).name.as_deref() != Some(ENCODED_NAME) {
+            return None;
+        }
+        ENCODED.fetch_add(1, Ordering::Relaxed);
+        Some(
+            module
+                .define_function_bytes(id, 1, &X86_UD2, &[])
+                .map(|()| X86_UD2.len())
+                .map_err(|e| e.to_string()),
+        )
+    })
+    .unwrap();
+    for (flags, plain) in [
+        ("vesper_definition_readback=false", true),
+        (TRAP_DEFINITION_READBACK, false),
+    ] {
+        let m = shim_module_with_flags(TRIPLES[0], flags);
+        // SAFETY: the builder, block and function all belong to this module.
+        unsafe {
+            let sig = vcl_sig_new(m, 0);
+            let f = decl(m, ENCODED_NAME, Linkage::Export, sig);
+            let b = vcl_builder_new(m, sig);
+            let block = vcl_create_block(b);
+            vcl_switch_to_block(b, block);
+            vcl_trap(b, 1);
+            vcl_seal_all_blocks(b);
+            assert_eq!(vcl_define_function(m, f, b), 0, "{}", module_error(m));
+            if plain {
+                assert_eq!(vcl_module_code_bytes(m), X86_UD2.len() as u64);
+            }
+            assert_eq!(
+                words(|out, len| vcl_module_last_traps(m, out, len)).is_empty(),
+                plain
+            );
+            assert!(!finish(m).is_empty());
+        }
+    }
+    assert_eq!(ENCODED.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn trap_only_definitions_keep_the_object_and_trap_records() {
     let _serial = serial();
     for triple in TRIPLES {

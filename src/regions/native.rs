@@ -28,7 +28,7 @@ pub(crate) mod aot_runtime;
 
 impl<M: Module> Codegen<'_, '_, M> {
     fn region_call(&mut self, name: &str, args: &[ir::Value]) -> Result<ir::Value, String> {
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if !jit {
             if self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_ {
                 return Err(
@@ -62,7 +62,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         if codegen_swap::hook(Family::Numeric).is_none() {
             return Ok(None);
         }
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         if !jit {
             if self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::None_ {
                 return Ok(None);

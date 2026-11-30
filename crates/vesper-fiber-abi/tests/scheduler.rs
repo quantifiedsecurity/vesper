@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Native fibers scheduled by the unmodified `vesper_pulse` scheduler.
 //!
 //! Runs on every direct-fiber target (Linux x86_64/AArch64, macOS AArch64,

@@ -31,8 +31,9 @@
 //! reported for frame 0 from the switch frame but not unwound further.
 use crate::image::{FrameAbi, RegisterFrame, StackImage};
 use crate::switch::SWITCH_FRAME_BYTES;
-use cranelift_codegen::gimli;
+#[cfg(feature = "codegen")]
 use cranelift_codegen::isa::TargetIsa;
+#[cfg(feature = "codegen")]
 use cranelift_codegen::isa::unwind::UnwindInfo;
 use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, Register, RegisterRule, UnwindSection};
 use std::fmt;
@@ -84,6 +85,7 @@ impl CfiTable {
     /// Build `.eh_frame` for functions at their final addresses.
     /// `functions` are `(name, start, len, unwind)`, the unwind information
     /// from `CompiledCode::create_unwind_info_of_kind(isa, SystemV)`.
+    #[cfg(feature = "codegen")]
     pub fn build(
         isa: &dyn TargetIsa,
         functions: &[(String, u64, u64, UnwindInfo)],

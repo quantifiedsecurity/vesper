@@ -1,5 +1,5 @@
 //! The SH7 flip gate (#2209): whole programs built by the hybrid with and
-//! without one opt-in native backend row, on Linux x86-64.
+//! without one native backend row, on Linux x86-64.
 //!
 //! The row is the environment variable in `NATIVE_GATE_SWAP`
 //! (`VESPER_HYBRID_NATIVE_BACKEND` by default, or `VESPER_HYBRID_NATIVE_ELF`).

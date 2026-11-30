@@ -418,9 +418,9 @@ mod freshness {
 mod resumes {
     use super::*;
     use vesper_fiber_abi::{
+        abi::{OP_READ, OP_YIELD},
         evidence::{EvidenceRegistry, EvidenceVector, Installation},
         fiber::{ContinuationTable, ResumeError, Resumption},
-        prototype::{OP_READ, OP_YIELD},
     };
 
     fn session() -> (check::World, NativeSession) {

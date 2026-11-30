@@ -24,13 +24,11 @@ use cranelift_module::{FuncId, Linkage, Module};
 use std::rc::Rc;
 
 pub const EFFECT_CLOCK: u32 = 1;
-pub const EFFECT_ASYNC: u32 = 2;
 pub const EFFECT_NET: u32 = 3;
 pub const EFFECT_ASK: u32 = 4;
 
 pub const OP_NOW: u32 = 1;
-pub const OP_YIELD: u32 = 2;
-pub const OP_READ: u32 = 3;
+pub use crate::abi::{EFFECT_ASYNC, OP_READ, OP_YIELD};
 pub const OP_ASK: u32 = 4;
 
 pub const PULSE_READ_SYMBOL: &str = "vesper_proto_pulse_read";
@@ -932,7 +930,7 @@ pub fn emit_object(triple: &str, opt: OptLevel) -> Result<(Vec<u8>, String), Str
 /// machine code while any fiber created from it is alive.
 #[cfg(vesper_direct_fibers)]
 pub struct JitPrototype {
-    code: Rc<JitCode>,
+    code: Rc<vesper_native_link::Executable>,
     pulse_read: crate::fiber::EntryFn,
     nested: crate::fiber::EntryFn,
     stale_base: crate::fiber::EntryFn,
@@ -943,66 +941,45 @@ pub struct JitPrototype {
 }
 
 #[cfg(vesper_direct_fibers)]
-struct JitCode {
-    module: Option<cranelift_jit::JITModule>,
-}
-
-#[cfg(vesper_direct_fibers)]
-impl Drop for JitCode {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // SAFETY: the last Rc is gone, so no fiber stack can return into
-            // this code and no entry pointer derived from it is reachable.
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
-#[cfg(vesper_direct_fibers)]
 impl JitPrototype {
     pub fn new(opt: OptLevel) -> Result<Self, String> {
         let isa = cranelift_native::builder()
             .map_err(str::to_string)?
             .finish(flags_with(false, opt, true)?)
             .map_err(|e| e.to_string())?;
-        let mut builder =
-            cranelift_jit::JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        builder.symbol(
-            clif::PARK_SYMBOL,
+        let imports = std::collections::HashMap::from([(
+            clif::PARK_SYMBOL.to_owned(),
             crate::fiber::vesper_fiber_park as *const u8,
-        );
-        let mut module = cranelift_jit::JITModule::new(builder);
+        )]);
+        let mut module = vesper_native_link::module::HostModule::new(isa.clone());
         let mut defined = vec![];
         let (ids, mut clif) = define_recording(&mut module, Linkage::Local, &mut defined)?;
         let (deep, deep_clif) = define_deep(&mut module, Linkage::Local, &mut defined)?;
         clif.push_str(&deep_clif);
-        module.finalize_definitions().map_err(|e| e.to_string())?;
+        let image = module.link(&imports)?;
         let mut functions = vec![];
         for f in defined {
             if let Some(unwind) = f.unwind {
-                let start = module.get_finalized_function(f.id) as u64;
+                let start = image.function(f.id.as_u32() as usize)? as u64;
                 functions.push((f.name.to_string(), start, f.size, unwind));
             }
         }
         let cfi =
-            crate::unwind::CfiTable::build(module.isa(), &functions).map_err(|e| e.to_string())?;
+            crate::unwind::CfiTable::build(isa.as_ref(), &functions).map_err(|e| e.to_string())?;
         // SAFETY: both functions were defined with `entry_signature`.
-        let entry = |id| unsafe {
-            std::mem::transmute::<*const u8, crate::fiber::EntryFn>(
-                module.get_finalized_function(id),
-            )
+        let entry = |id: FuncId| -> Result<crate::fiber::EntryFn, String> {
+            let pointer = image.function(id.as_u32() as usize)?;
+            Ok(unsafe { std::mem::transmute::<*const u8, crate::fiber::EntryFn>(pointer) })
         };
         let (pulse_read, nested, stale_base, cancel_repark, deep) = (
-            entry(ids.pulse_read),
-            entry(ids.nested),
-            entry(ids.stale_base),
-            entry(ids.cancel_repark),
-            entry(deep),
+            entry(ids.pulse_read)?,
+            entry(ids.nested)?,
+            entry(ids.stale_base)?,
+            entry(ids.cancel_repark)?,
+            entry(deep)?,
         );
         Ok(Self {
-            code: Rc::new(JitCode {
-                module: Some(module),
-            }),
+            code: Rc::new(image),
             pulse_read,
             nested,
             stale_base,

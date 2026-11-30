@@ -871,7 +871,7 @@ fn cranelift_native_lowers_the_same_machine_words() {
         ("aarch64 canonical", None, true, false, true),
     ];
     let mut compared = 0;
-    let mut lowered = 0;
+    let mut lowered = targets.map(|_| 0usize);
     let mut failures = vec![];
     for (library, source) in LIBRARIES {
         let Ok((_, record)) = rust_build_passes_on(library, source) else {
@@ -892,7 +892,7 @@ fn cranelift_native_lowers_the_same_machine_words() {
                 failures.push(format!("{library} function {n}: cannot rebuild"));
                 continue;
             };
-            for &(name, isa, aarch64, faults, nans) in &targets {
+            for (index, &(name, isa, aarch64, faults, nans)) in targets.iter().enumerate() {
                 compared += 1;
                 let mut bits = isa.map_or(0, x86_bits);
                 if aarch64 {
@@ -914,7 +914,7 @@ fn cranelift_native_lowers_the_same_machine_words() {
                 match machine_program(&answer) {
                     Ok(vesper) if vesper == rust => {
                         if rust.is_some() {
-                            lowered += 1;
+                            lowered[index] += 1;
                         }
                     }
                     Ok(vesper) => failures.push(fail(format!(
@@ -927,9 +927,23 @@ fn cranelift_native_lowers_the_same_machine_words() {
         }
     }
     eprintln!(
-        "cranelift-native machine: {} of {compared} lowerings the same ({lowered} lowered)",
-        compared - failures.len()
+        "cranelift-native machine: {} of {compared} lowerings the same ({} lowered)",
+        compared - failures.len(),
+        lowered.iter().sum::<usize>()
     );
-    assert!(lowered > 0, "no function lowered to machine words");
+    for ((name, _, _, hosted_faults, _), count) in targets.iter().zip(lowered) {
+        eprintln!(
+            "{name}: {count} of {} functions lowered",
+            compared / targets.len()
+        );
+        assert!(count > 0, "no function lowered to machine words for {name}");
+        if *hosted_faults {
+            assert_eq!(
+                count,
+                compared / targets.len(),
+                "hosted corpus fallback for {name}"
+            );
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

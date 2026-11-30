@@ -1,0 +1,253 @@
+//! Function instances and handler specializations referenced by a native object.
+use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
+
+pub enum NativeImport: _ {
+    None = 0,
+    Fmod = 1,
+    Fmodf = 2,
+    Floor = 3,
+    Floorf = 4,
+    Ceil = 5,
+    Ceilf = 6,
+    Trunc = 7,
+    Truncf = 8,
+    Round = 9,
+    Roundf = 10,
+    Fma = 11,
+    Fmaf = 12,
+    Count = 13,
+}
+
+pub fn import_symbol(imported: u64) -> Str {
+    match imported {
+        NativeImport::Fmod => "fmod",
+        NativeImport::Fmodf => "fmodf",
+        NativeImport::Floor => "floor",
+        NativeImport::Floorf => "floorf",
+        NativeImport::Ceil => "ceil",
+        NativeImport::Ceilf => "ceilf",
+        NativeImport::Trunc => "trunc",
+        NativeImport::Truncf => "truncf",
+        NativeImport::Round => "round",
+        NativeImport::Roundf => "roundf",
+        NativeImport::Fma => "fma",
+        NativeImport::Fmaf => "fmaf",
+        _ => "",
+    }
+}
+
+pub copy struct CallTarget {
+    function: u64,
+    imported: u64,
+    handler: Option[FailExit],
+    operation: Option[TailOperation],
+    continuation_return: u64,
+}
+
+// A tail-resuming clause computes the operation's value. Its caller owns
+// the remainder of the handled body and applies the return clause once.
+pub copy struct TailOperation {
+    effect: u32,
+    qualified: u32,
+    clause: u64,
+    captures: ClauseCaptures,
+    state_kind: u8,
+}
+
+// A lifted handler body can return directly through either clause. A raise
+// exits the whole body, including any subsequent expressions in its block.
+pub copy struct FailExit {
+    normal: u64,
+    raised: u64,
+    label: u32,
+    error_ty: u32,
+    result_kind: u8,
+    returned_captures: ClauseCaptures,
+    raised_captures: ClauseCaptures,
+    bind_normal: bool,
+    bind_error: bool,
+    unused_resume: bool,
+    // Internal calls return their ordinary result until an operation clause
+    // aborts. A hidden argument points to the caller's flag and result cell.
+    propagating: bool,
+    fault: u8,
+    tag: u64,
+    outer: Option[ArithmeticExit],
+}
+
+pub copy struct ArithmeticExit {
+    fault: u8,
+    tag: u64,
+    raised: u64,
+    bind_error: bool,
+    unused_resume: bool,
+}
+
+fn outer_clause(route: FailExit) -> u64 {
+    match route.outer {
+        Option::Some(exit) => exit.raised,
+        Option::None => NO_VALUE,
+    }
+}
+
+pub copy struct ClauseCaptures {
+    first: u64,
+    count: u64,
+    singles: u64,
+    doubles: u64,
+}
+
+pub fn needs_environment(route: FailExit) -> bool {
+    route.returned_captures.count != 0 || route.raised_captures.count != 0
+}
+
+pub enum ArithmeticFault: _ {
+    None = 0,
+    Overflow = 1,
+    DivisionByZero = 2,
+}
+
+pub struct CallGraph {
+    rows: ChunkSeq[u32],
+    indices: ChunkSeq[u64],
+    imports: ChunkSeq[u64],
+    pending: ChunkSeq[CallTarget],
+}
+
+impl CallGraph {
+    pub fn handled(inout self, index: u64, route: FailExit) -> u64 {
+        self.scoped(index, route, Option::None, NO_VALUE)
+    }
+
+    pub fn scoped(
+        inout self,
+        index: u64,
+        route: FailExit,
+        operation: Option[TailOperation],
+        finish: u64
+    ) -> u64 {
+        let clause = match operation {
+            Option::Some(op) => op.clause,
+            Option::None => NO_VALUE
+        };
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                let other = match target.operation {
+                    Option::Some(op) => op.clause,
+                    Option::None => NO_VALUE
+                };
+                if target.function == index
+                    && target.continuation_return == finish
+                    && other == clause
+                {
+                    if let Option::Some(existing) = target.handler {
+                        if existing.normal == route.normal
+                            && existing.raised == route.raised
+                            && existing.error_ty == route.error_ty
+                            && existing.label == route.label
+                            && existing.propagating == route.propagating
+                            && outer_clause(existing) == outer_clause(route)
+                        {
+                            return i;
+                        }
+                    }
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: Option::Some(route),
+            operation: operation,
+            continuation_return: finish
+        });
+        id
+    }
+
+    pub fn with_operation(inout self, index: u64, op: TailOperation) -> u64 {
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                if target.function == index && target.handler.is_none() {
+                    if let Option::Some(other) = target.operation {
+                        if other.clause == op.clause {
+                            return i;
+                        }
+                    }
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::Some(op),
+            continuation_return: NO_VALUE
+        });
+        id
+    }
+
+    pub fn continuation(inout self, index: u64, finish: u64) -> u64 {
+        for i in 0..self.pending.len() {
+            if let Option::Some(target) = self.pending.try_get(i) {
+                if target.function == index
+                    && target.continuation_return == finish
+                    && target.handler.is_none()
+                {
+                    return i;
+                }
+            }
+        }
+        let id = self.pending.len();
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: finish
+        });
+        id
+    }
+
+    pub fn discover(inout self, index: u64) -> u64 {
+        let existing = self.indices.try_get(index).unwrap_or(NO_VALUE);
+        if existing != NO_VALUE {
+            return existing;
+        }
+        let id = self.pending.len();
+        if !self.indices.try_set(index, id) {
+            return NO_VALUE;
+        }
+        self.pending.push(CallTarget {
+            function: index,
+            imported: NativeImport::None,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: NO_VALUE
+        });
+        id
+    }
+
+    pub fn discover_import(inout self, imported: u64) -> u64 {
+        if self.imports.len() == 0 {
+            self.imports.resize(NativeImport::Count, NO_VALUE);
+        }
+        let existing = self.imports.try_get(imported).unwrap_or(NO_VALUE);
+        if existing != NO_VALUE {
+            return existing;
+        }
+        let id = self.pending.len();
+        if !self.imports.try_set(imported, id) {
+            return NO_VALUE;
+        }
+        self.pending.push(CallTarget {
+            function: NO_VALUE,
+            imported: imported,
+            handler: Option::None,
+            operation: Option::None,
+            continuation_return: NO_VALUE
+        });
+        id
+    }
+}

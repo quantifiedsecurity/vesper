@@ -39,7 +39,7 @@ pub const F32_MAX_ULP: u64 = 1;
 
 /// Symbols under which Vesper code calls these functions (the DetFloat
 /// auditor accepts them, see
-/// [`crate::detfloat::DetFloatPolicy::with_fast_deterministic_math`]).
+/// `crate::detfloat::DetFloatPolicy::with_fast_deterministic_math`).
 pub const SYMBOLS: &[&str] = &[
     "vesper_fastmath_sin",
     "vesper_fastmath_cos",

@@ -598,7 +598,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 return Ok(FuncId::from_u32(adapter as u32));
             }
         }
-        let jit = std::any::type_name::<M>().contains("JITModule");
+        let jit = crate::native::is_host_module::<M>();
         let linkage = if jit {
             Linkage::Preemptible
         } else {
@@ -647,7 +647,7 @@ fn dyn_drop_helper<M: Module>(m: &mut M, world: &World, ty: &Type) -> Result<Fun
     }
     let mut sig = m.make_signature();
     sig.params.push(AbiParam::new(types::I64));
-    let jit = std::any::type_name::<M>().contains("JITModule");
+    let jit = crate::native::is_host_module::<M>();
     let linkage = if jit {
         Linkage::Preemptible
     } else {

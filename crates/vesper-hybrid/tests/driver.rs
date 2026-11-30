@@ -352,6 +352,10 @@ fn run(compiler: &Path, cwd: &Path, args: &[String], out: &Path) -> Run {
     let output = spawn_output(
         Command::new(compiler)
             .current_dir(cwd)
+            // This differential compares the driver's output files byte for byte.
+            // The native backend gates compare executions across different encoders.
+            .env("VESPER_HYBRID_NATIVE_BACKEND", "0")
+            .env("VESPER_HYBRID_NATIVE_ELF", "0")
             .env_remove("VESPER_HYBRID_STATS")
             .args(args),
     )
@@ -692,7 +696,10 @@ fn native_driver_writes_the_published_object_and_reports_write_errors() {
 
     let emit = |path: &Path| {
         Command::new(hybrid())
+            .env("VESPER_HYBRID_SWAPS", "all")
             .env("VESPER_HYBRID_DRIVER_NATIVE", "1")
+            .env_remove("VESPER_HYBRID_NATIVE_BACKEND")
+            .env_remove("VESPER_HYBRID_NATIVE_ELF")
             .env("VESPER_HYBRID_STATS", "1")
             .args(["emit", "--emit", "object", "-o"])
             .arg(path)
@@ -707,6 +714,10 @@ fn native_driver_writes_the_published_object_and_reports_write_errors() {
         stderr.contains("driver built 1 native objects with @vesper/native-lib"),
         "{stderr}"
     );
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert!(stderr.contains("native_backend emitted 1 "), "{stderr}");
+        assert!(stderr.contains("native_elf wrote 1 "), "{stderr}");
+    }
     let bytes = std::fs::read(output).unwrap();
     assert!(object::File::parse(bytes.as_slice()).is_ok());
 

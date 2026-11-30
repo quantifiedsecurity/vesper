@@ -39,8 +39,8 @@
 //! [`NativeRuntime`] the task's live owner is retained, not dropped, and can
 //! be recovered with [`NativeRuntime::take_retained`].
 use crate::abi::exit;
+use crate::abi::{OP_READ, OP_YIELD};
 use crate::fiber::{Exit, Fiber, Outcome, Parked, Resumption};
-use crate::prototype::{OP_READ, OP_YIELD};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::File;

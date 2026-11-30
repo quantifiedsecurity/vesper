@@ -16,6 +16,13 @@ use std::mem::{align_of, offset_of, size_of};
 ///   version still changes because the runtime-side switch frame and the
 ///   lifecycle contract changed.
 pub const ABI_VERSION: u32 = 2;
+
+/// Effect tag for an asynchronous Pulse operation.
+pub const EFFECT_ASYNC: u32 = 2;
+/// Yield to the Pulse scheduler.
+pub const OP_YIELD: u32 = 2;
+/// Park for a Pulse read completion.
+pub const OP_READ: u32 = 3;
 /// `b"VFIB"` little endian. A context with another magic is not a fiber.
 pub const CONTEXT_MAGIC: u32 = u32::from_le_bytes(*b"VFIB");
 

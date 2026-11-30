@@ -1,3 +1,5 @@
+#![cfg(feature = "detfloat-audit")]
+
 //! DetFloat auditor tests on real Cranelift 0.125 IR built with
 //! `cranelift-frontend`.
 

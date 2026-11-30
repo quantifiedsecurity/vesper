@@ -15,8 +15,8 @@ use vesper::{
 };
 use vesper_fiber_abi::{
     abi::exit,
+    abi::{OP_READ, OP_YIELD},
     fiber::{Outcome, Resumption},
-    prototype::{OP_READ, OP_YIELD},
     pulse::{CancelPoint, Incomplete, NativeRuntime, NativeTask},
 };
 use vesper_pulse::{

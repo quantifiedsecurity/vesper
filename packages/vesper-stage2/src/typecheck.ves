@@ -33,7 +33,7 @@ use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
     Eop, Ex, FnR, Hd, PathR, Pm, Pt, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, MATCH_OR_LIMIT, X_CALL,
-    X_FIELD, call_arg_is_receiver, call_arg_mode_explicit
+    X_FIELD, call_arg_is_receiver, call_arg_mode_explicit, handler_parameters, handler_return_input
 };
 use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled, seq_element_pass};
 use self::passing_modes::{
@@ -42,6 +42,15 @@ use self::passing_modes::{
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
+use self::vector_operand::{
+    VI_NONE, VI_SPLAT, VI_FROM, VI_BINARY, VI_UNARY, VI_MUL_ADD, VI_CONVERT, VI_SHIFT, VI_COMPARE,
+    VI_SELECT, VI_MASK_BINARY, VI_MASK_NOT, VI_MASK_COUNT, VI_MASK_TEST, VI_REDUCE, VI_EXTRACT,
+    VI_REPLACE, VI_SHUFFLE, VI_LOAD_MASKED, VI_IN_BOUNDS, VI_ACTIVE, VI_LOAD, VI_STORE,
+    VI_STORE_MASKED, VI_ISA_SUPPORTED, VC_TO_BITS, VC_FROM_BITS, VC_WIDEN, VC_NARROW, VG_VEC,
+    VG_MASK, VG_LANE, VG_U64, VG_STRING, VECTOR_SHAPE_ARGS, VECTOR_LOAD_ARGS, VECTOR_STORE_ARGS,
+    VECTOR_AT_ARG, VECTOR_STORED_ARG, vector_takes_shape, vector_mask_result, vector_mask_operand,
+    vector_operand
+};
 use self::tables::{int_fits, int_kind, is_const_function};
 use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCalls, TraitInfo, boxed_object, boxed_trait, bound_stub,
@@ -501,6 +510,29 @@ fn find_fn(in a: Ast, name: u32) -> Option[FnR] {
         }
     }
     Option::None
+}
+
+// A monomorphic function with an empty effect row determines its own
+// callable type even in an unannotated binding or branch.
+fn inferred_function_item(inout tc: Tc, in a: Ast, name: u32, expected: u32) -> u32 {
+    if tc.types.kind(expected) != TyKind::Infer {
+        return expected;
+    }
+    let f = match find_fn(in a, name) {
+        Option::Some(f) => f,
+        Option::None => return expected,
+    };
+    if f.generic_count != 0 || f.effects != tc.types.empty_row {
+        return expected;
+    }
+    let mut types = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    for i in 0..f.param_count {
+        let p = a.param(wrapping_add(f.param_start, i));
+        types.push(p.ty);
+        passes.push(p.pass);
+    }
+    tc.types.mk_with(TyKind::Fn, TyMode::Copy, 0, in types, in passes, f.result, f.effects, 0)
 }
 
 pub fn find_eop(in a: Ast, inout names: Names, cname: u32) -> Option[(Ef, Eop)] {
@@ -2785,6 +2817,17 @@ fn check_fn_call(
             match a.pms.try_get(wrapping_add(f.param_start, pi)) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
+                    if e.m == 0 && a.ex(av).kind == X_STRUCT {
+                        // A callee's unbound parameters are holes in the
+                        // constructor hint. Its fields supply the call's types.
+                        let mut hint = vars_new();
+                        for gi in 0..gnames.len() {
+                            let name = u32_at(in gnames, gi);
+                            let bound = vars.get(name);
+                            hint.set(name, if bound == NONE32 { tc.infer_ty } else { bound });
+                        }
+                        pt = substitute(inout tc.types, pm.ty, in hint);
+                    }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
                     check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                     if check_projections {
@@ -3934,7 +3977,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                     tc.types.named0(tc.world.adt(adt).name)
                 }
             } else {
-                expected
+                inferred_function_item(inout tc, in a, nm, expected)
             }
         }
     } else if e.kind == X_TUPLE {
@@ -3975,7 +4018,19 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     } else if e.kind == X_STRUCT {
         let nm = n32(e.a);
         let dt = default_type(inout tc.types, expected);
-        let (adt, vi, vars) = ctor_info(inout tc, nm, dt);
+        let (adt, vi, initial) = ctor_info(inout tc, nm, dt);
+        let mut vars = initial;
+        let mut generics = ChunkSeq::new[u32]();
+        if adt != NONE32 {
+            let record = tc.world.adt(adt);
+            for gi in 0..w(record.gn) {
+                let name = tc.world.generic(wrapping_add(w(record.ga), gi)).name;
+                generics.push(name);
+                if vars.get(name) == NONE32 {
+                    vars.set(name, tc.infer_ty);
+                }
+            }
+        }
         for i in 0..e.n {
             let fnm = n32(u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(i, 2))));
             let sub = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
@@ -3983,19 +4038,30 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 update_fail(inout tc, UpdateError::Invalid, e);
             }
             let mut fty = tc.infer_ty;
+            let mut declared = NONE32;
             if adt != NONE32 {
                 let v = tc.world.variant(vi);
                 for fj in 0..w(v.fc) {
                     let f = tc.world.field(wrapping_add(w(v.fa), fj));
                     if f.name == fnm {
+                        declared = f.ty;
                         fty = substitute(inout tc.types, f.ty, in vars);
                         break;
                     }
                 }
             }
-            let _t = check_owned_expr(inout tc, in a, sub, fty);
+            let actual = check_owned_expr(inout tc, in a, sub, fty);
+            if declared != NONE32 && generics.len() != 0 {
+                infer(inout tc.types, tc.world.k, declared, actual, in generics, inout vars);
+            }
         }
-        if adt != NONE32
+        if generics.len() != 0 {
+            tc.scratch1.clear();
+            for gi in 0..generics.len() {
+                tc.scratch1.push(vars.get(u32_at(in generics, gi)));
+            }
+            tc.types.named(tc.world.adt(adt).name, in tc.scratch1)
+        } else if adt != NONE32
             && tc.types.kind(dt) == TyKind::Named
             && tc.types.name(dt) == tc.world.adt(adt).name
         {
@@ -4587,10 +4653,13 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                     note_region_form(inout tc, RegionProblem::RegionManualHandler, h.eff_name, e);
                     return tc.infer_ty;
                 }
-                if h.has_state {
+                let state = if h.has_state {
                     let st = check_owned_expr(inout tc, in a, h.state_expr, tc.infer_ty);
                     bind_pat(inout tc, in a, h.state_pattern, st);
-                }
+                    st
+                } else {
+                    tc.unit_ty
+                };
                 let outer_handler_row = tc.sugar_handler_row;
                 let outer_region_aliases = tc.region_aliases;
                 tc.sugar_handler_row = policy_handler_row(inout tc, in a, h);
@@ -4632,11 +4701,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                     Option::Some(rc) => {
                         push_scope(inout tc);
                         if rc.pattern_count > 0 {
+                            let input = handler_return_input(inout tc.types, h, bt, state);
                             bind_irrefutable_pat(
                                 inout tc,
                                 in a,
                                 u64_at(in a.xs, rc.pattern_start),
-                                bt
+                                input
                             );
                         }
                         rt = check_owned_expr(inout tc, in a, rc.body, expected);
@@ -4644,16 +4714,29 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                     },
                     Option::None => {},
                 }
+                let effect = a.effect_decl(a.effect_index(h.eff_name));
                 for oi in 0..h.op_count {
                     match a.cls.try_get(wrapping_add(h.return_clause, wrapping_add(oi, 1))) {
                         Option::Some(oc) => {
                             push_scope(inout tc);
+                            let mut params = ChunkSeq::new[u32]();
+                            for oi in 0.. effect.op_count {
+                                let op = a.eop(wrapping_add(effect.op_start, oi));
+                                if op.name == oc.name {
+                                    params = handler_parameters(
+                                        in a,
+                                        inout tc.types,
+                                        h,
+                                        effect,
+                                        op,
+                                        state,
+                                        rt
+                                    );
+                                    break;
+                                }
+                            }
                             for pi in 0..oc.pattern_count {
-                                let pty = if pi == 0 && h.arg_ty_count > 0 {
-                                    n32(u64_at(in a.xs, h.arg_ty_start))
-                                } else {
-                                    tc.infer_ty
-                                };
+                                let pty = params.try_get(pi).unwrap_or(tc.infer_ty);
                                 bind_irrefutable_pat(
                                     inout tc,
                                     in a,
@@ -6515,60 +6598,6 @@ fn trait_call(
     Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))
 }
 
-// ----- Vector intrinsics -----------------------------------------------------
-// The reserved `Vec::`, `Mask::` and `Isa::` calls (§14.3), typed as Rust's
-// `vector/check.rs` types them. The families are Rust's `vector::Intrinsic`.
-const VI_NONE: u8 = 0;
-const VI_SPLAT: u8 = 1;
-const VI_FROM: u8 = 2;
-const VI_BINARY: u8 = 3;
-const VI_UNARY: u8 = 4;
-const VI_MUL_ADD: u8 = 5;
-const VI_CONVERT: u8 = 6;
-const VI_SHIFT: u8 = 7;
-const VI_COMPARE: u8 = 8;
-const VI_SELECT: u8 = 9;
-const VI_MASK_BINARY: u8 = 10;
-const VI_MASK_NOT: u8 = 11;
-const VI_MASK_COUNT: u8 = 12;
-const VI_MASK_TEST: u8 = 13;
-const VI_REDUCE: u8 = 14;
-const VI_EXTRACT: u8 = 15;
-const VI_REPLACE: u8 = 16;
-const VI_SHUFFLE: u8 = 17;
-const VI_LOAD_MASKED: u8 = 18;
-const VI_IN_BOUNDS: u8 = 19;
-const VI_ACTIVE: u8 = 20;
-const VI_LOAD: u8 = 21;
-const VI_STORE: u8 = 22;
-const VI_STORE_MASKED: u8 = 23;
-const VI_ISA_SUPPORTED: u8 = 24;
-// The lane conversions of VI_CONVERT (Rust's `vector::Conv`).
-const VC_TO_BITS: u8 = 1;
-const VC_FROM_BITS: u8 = 2;
-const VC_WIDEN: u8 = 3;
-const VC_NARROW: u8 = 4;
-// What an operand position takes: a vector, a mask, a lane, a u64 or a
-// borrowed String.
-const VG_VEC: u8 = 1;
-const VG_MASK: u8 = 2;
-const VG_LANE: u8 = 3;
-const VG_U64: u8 = 4;
-const VG_STRING: u8 = 5;
-// The `[T, N]` type arguments of a shaped intrinsic.
-const VECTOR_SHAPE_ARGS: u64 = 2;
-// Operand counts and positions of the families' signatures.
-const VECTOR_TWO_OPERANDS: u64 = 2;
-const VECTOR_THREE_OPERANDS: u64 = 3;
-const VECTOR_SECOND_OPERAND: u64 = 1;
-const VECTOR_THIRD_OPERAND: u64 = 2;
-// `Vec::load(in s, at)` and `Vec::store(inout s, at, v)`: their argument
-// counts and the offset and stored-vector positions.
-const VECTOR_LOAD_ARGS: u64 = 2;
-const VECTOR_STORE_ARGS: u64 = 3;
-const VECTOR_AT_ARG: u64 = 1;
-const VECTOR_STORED_ARG: u64 = 2;
-
 // The family and conversion a `Vec::`/`Mask::` method names, (VI_NONE, 0)
 // outside them.
 fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
@@ -6689,31 +6718,6 @@ fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
     (VI_NONE, 0)
 }
 
-fn vector_takes_shape(fam: u8) -> bool {
-    fam == VI_SPLAT
-        || fam == VI_FROM
-        || fam == VI_LOAD_MASKED
-        || fam == VI_LOAD
-        || fam == VI_IN_BOUNDS
-        || fam == VI_ACTIVE
-}
-
-fn vector_mask_result(fam: u8) -> bool {
-    fam == VI_COMPARE
-        || fam == VI_MASK_BINARY
-        || fam == VI_MASK_NOT
-        || fam == VI_IN_BOUNDS
-        || fam == VI_ACTIVE
-}
-
-fn vector_mask_operand(fam: u8) -> bool {
-    fam == VI_SELECT
-        || fam == VI_MASK_BINARY
-        || fam == VI_MASK_NOT
-        || fam == VI_MASK_COUNT
-        || fam == VI_MASK_TEST
-}
-
 // The `(elem, lanes)` type arguments of a `Vec[T, N]` (kind k.vec) or
 // `Mask[T, N]` (k.mask) type, (NONE32, NONE32) for any other type.
 fn vector_shape(in tc: Tc, ty: u32, kind: u32) -> (u32, u32) {
@@ -6749,79 +6753,6 @@ fn convert_target(inout tc: Tc, conv: u8, elem: u32) -> u32 {
         tc.world.k.f64_
     };
     tc.types.named0(target)
-}
-
-// The goal of operand `i` of family `fam` (VG_*), 0 past the last one.
-fn vector_operand(fam: u8, i: u64, n: u64) -> u8 {
-    if fam == VI_SPLAT || fam == VI_FROM {
-        return VG_LANE;
-    }
-    if fam == VI_BINARY || fam == VI_COMPARE {
-        return if i < VECTOR_TWO_OPERANDS { VG_VEC } else { 0 };
-    }
-    if fam == VI_UNARY || fam == VI_CONVERT || fam == VI_REDUCE {
-        return if i == 0 { VG_VEC } else { 0 };
-    }
-    if fam == VI_MUL_ADD {
-        return if i < VECTOR_THREE_OPERANDS { VG_VEC } else { 0 };
-    }
-    if fam == VI_SHIFT || fam == VI_EXTRACT {
-        return if i == 0 {
-            VG_VEC
-        } else if i == VECTOR_SECOND_OPERAND {
-            VG_U64
-        } else {
-            0
-        };
-    }
-    if fam == VI_SELECT {
-        return if i == 0 {
-            VG_MASK
-        } else if i < VECTOR_THREE_OPERANDS {
-            VG_VEC
-        } else {
-            0
-        };
-    }
-    if fam == VI_MASK_BINARY {
-        return if i < VECTOR_TWO_OPERANDS { VG_MASK } else { 0 };
-    }
-    if fam == VI_MASK_NOT || fam == VI_MASK_COUNT || fam == VI_MASK_TEST {
-        return if i == 0 { VG_MASK } else { 0 };
-    }
-    if fam == VI_REPLACE {
-        return if i == 0 {
-            VG_VEC
-        } else if i == VECTOR_SECOND_OPERAND {
-            VG_U64
-        } else if i == VECTOR_THIRD_OPERAND {
-            VG_LANE
-        } else {
-            0
-        };
-    }
-    if fam == VI_SHUFFLE {
-        return if i == 0 {
-            VG_VEC
-        } else if i < n {
-            VG_U64
-        } else {
-            0
-        };
-    }
-    if fam == VI_LOAD_MASKED || fam == VI_IN_BOUNDS {
-        return if i == 0 {
-            VG_STRING
-        } else if i == VECTOR_SECOND_OPERAND {
-            VG_U64
-        } else {
-            0
-        };
-    }
-    if fam == VI_ACTIVE {
-        return if i < VECTOR_TWO_OPERANDS { VG_U64 } else { 0 };
-    }
-    0
 }
 
 // Checks every argument of `e` from `from` on against Infer.

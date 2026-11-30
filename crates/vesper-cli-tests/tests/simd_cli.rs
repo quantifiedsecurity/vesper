@@ -35,14 +35,37 @@ impl Drop for Fixture {
     }
 }
 
+// Check the Baseline128 host requirements independently of the scanner.
+fn baseline_support() -> Result<(), &'static str> {
+    const UNSUPPORTED_HOST: &str =
+        "SIMD JIT requires an x86_64 or AArch64 host with 64-bit pointers";
+    if !cfg!(target_pointer_width = "64") {
+        return Err(UNSUPPORTED_HOST);
+    }
+    #[cfg(target_arch = "x86_64")]
+    let supported = std::is_x86_feature_detected!("sse3")
+        && std::is_x86_feature_detected!("ssse3")
+        && std::is_x86_feature_detected!("sse4.1")
+        && std::is_x86_feature_detected!("sse4.2");
+    #[cfg(target_arch = "aarch64")]
+    let supported = std::arch::is_aarch64_feature_detected!("neon");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        const MISSING_FEATURES: &str = "host lacks the Baseline128 CPU features";
+        supported.then_some(()).ok_or(MISSING_FEATURES)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    Err(UNSUPPORTED_HOST)
+}
+
 #[test]
 fn streamed_native_results_match_scalar_reference_at_chunk_and_vector_boundaries() {
     let f = Fixture::new();
     // On unsupported hosts, ensure the CLI rejects execution explicitly.
-    if let Err(error) = vesper_simd::profile_support(vesper_simd::IsaProfileKind::Baseline128) {
+    if let Err(error) = baseline_support() {
         let output = f.run(&["scan", "input", "--delimiter", "0", "--json"]);
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(&error.to_string()));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
         assert!(output.stdout.is_empty());
         return;
     }
@@ -138,7 +161,7 @@ fn argument_errors_are_explicit_and_help_is_discoverable() {
 
 #[test]
 fn text_output_dash_filename_and_read_errors() {
-    if vesper_simd::profile_support(vesper_simd::IsaProfileKind::Baseline128).is_err() {
+    if baseline_support().is_err() {
         return;
     }
     let f = Fixture::new();

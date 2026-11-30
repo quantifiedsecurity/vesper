@@ -4,8 +4,8 @@ use cranelift_codegen::{
     settings,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
+use vesper_native_link::module::Jit;
 
 const MACHINE_CONSTANT: u64 = 0;
 const MACHINE_TRUNCATE: u64 = 15;
@@ -64,10 +64,7 @@ fn division_by_power_of_two_matches_cranelift() {
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
     let alignment = u64::from(module.isa().function_alignment().minimum);
     for width in [types::I32, types::I64] {
         let sign = 1u64 << (width.bits() - 1);
@@ -137,9 +134,9 @@ fn division_by_power_of_two_matches_cranelift() {
                 module
                     .define_function_bytes(candidate, alignment, &bytes, &[])
                     .unwrap();
-                module.finalize_definitions().unwrap();
+                module.finalize().unwrap();
                 let [reference, candidate] = [reference, candidate].map(|id| unsafe {
-                    std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id))
+                    std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap())
                 });
                 for input in [
                     0,
@@ -163,7 +160,7 @@ fn division_by_power_of_two_matches_cranelift() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]

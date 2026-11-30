@@ -1,5 +1,4 @@
-//! `vesper build --target wasm32-wasip2`: the CLI writes a component that
-//! Wasmtime 50 instantiates and runs.
+//! CLI diagnostics for unsupported source and native-only options on wasm32-wasip2.
 mod support;
 use std::process::Command;
 

@@ -7,11 +7,11 @@
 use std::any::Any;
 use std::io;
 use std::rc::Rc;
+use vesper_fiber_abi::abi::{EFFECT_ASYNC, OP_YIELD};
 use vesper_fiber_abi::abi::{FLAG_FP_ENV_SAVED, FiberContext, ParkRequest, exit};
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector, Installation};
 use vesper_fiber_abi::fiber::vesper_fiber_park;
 use vesper_fiber_abi::fpenv::{self, Rounding};
-use vesper_fiber_abi::prototype::{EFFECT_ASYNC, OP_YIELD};
 use vesper_fiber_abi::pulse::{Completed, NativeTask};
 use vesper_fiber_abi::{Fiber, FiberConfig};
 use vesper_pulse::io_driver::Request;

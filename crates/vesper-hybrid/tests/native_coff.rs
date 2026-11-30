@@ -1,5 +1,9 @@
 //! AMD64 COFF writer differentials for the native backend.
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "support/host_jit.rs"]
+mod host_jit;
+
 #[rustfmt::skip]
 #[allow(clippy::all)]
 #[path = "../port/native_backend.rs"]
@@ -292,7 +296,7 @@ fn coff_imported_calls_retain_reference_pointer_relocations() {
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn win64_function_pair(
-    jit: &mut cranelift_jit::JITModule,
+    jit: &mut vesper_native_link::module::Jit,
     context: &mut cranelift_codegen::Context,
 ) -> ([*const u8; 2], Vec<u8>) {
     use cranelift_codegen::{binemit::Reloc, isa, settings};
@@ -341,9 +345,9 @@ fn win64_function_pair(
     jit.define_function_bytes(candidate, alignment, code, &relocations)
         .unwrap();
     jit.define_function(reference, context).unwrap();
-    jit.finalize_definitions().unwrap();
+    jit.finalize().unwrap();
     (
-        [candidate, reference].map(|function| jit.get_finalized_function(function)),
+        [candidate, reference].map(|function| jit.function(function).unwrap()),
         packet,
     )
 }
@@ -356,12 +360,10 @@ fn win64_leaf_integer_registers_and_stack_match_cranelift() {
         isa::CallConv,
     };
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::Module;
 
     type Entry = unsafe extern "win64" fn(u8, u16, u32, u64, u64, u64, u64, u64) -> u64;
-    let mut jit =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut jit = crate::host_jit::new();
     let mut context = jit.make_context();
     context.func.signature.call_conv = CallConv::WindowsFastcall;
     let params = [
@@ -421,7 +423,7 @@ fn win64_leaf_integer_registers_and_stack_match_cranelift() {
             assert_eq!(call(candidate), call(reference));
         }
     }
-    unsafe { jit.free_memory() };
+    drop(jit);
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -432,14 +434,12 @@ fn win64_leaf_mixed_registers_and_stack_match_cranelift() {
         isa::CallConv,
     };
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::Module;
 
     type Single = unsafe extern "win64" fn(u8, f32, u32, f64, f64, u64, f32) -> f32;
     type Double = unsafe extern "win64" fn(u8, f32, u32, f64, f64, u64, f32) -> f64;
     type Integer = unsafe extern "win64" fn(u8, f32, u32, f64, f64, u64, f32) -> u64;
-    let mut jit =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut jit = crate::host_jit::new();
     let inputs = [
         -0.0,
         0.0,
@@ -532,7 +532,7 @@ fn win64_leaf_mixed_registers_and_stack_match_cranelift() {
             }
         }
     }
-    unsafe { jit.free_memory() };
+    drop(jit);
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -543,7 +543,6 @@ fn win64_calls_match_cranelift_with_register_cycles_and_stack_arguments() {
         isa::CallConv,
     };
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::Module;
 
     type Entry = unsafe extern "win64" fn(u64, f64, u64, f64, u64, f32, f64) -> f64;
@@ -557,8 +556,7 @@ fn win64_calls_match_cranelift_with_register_cycles_and_stack_arguments() {
         Register,
         Stack,
     }
-    let mut jit =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut jit = crate::host_jit::new();
     let mut signature = jit.make_signature();
     signature.call_conv = CallConv::WindowsFastcall;
     signature.params = [
@@ -677,7 +675,7 @@ fn win64_calls_match_cranelift_with_register_cycles_and_stack_arguments() {
                 2
             );
         }
-        let address = jit.get_finalized_function(callee);
+        let address = jit.function(callee).unwrap();
         for a in [0, 3, 17, u64::MAX] {
             for (x, y, z, w) in [(3.5, -1.75, 0.0, 7.0), (-0.0, 1.0, 123.25, -512.0)] {
                 let [candidate, reference] = functions.map(|f| unsafe {
@@ -712,7 +710,7 @@ fn win64_calls_match_cranelift_with_register_cycles_and_stack_arguments() {
             }
         }
     }
-    unsafe { jit.free_memory() };
+    drop(jit);
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -723,7 +721,6 @@ fn win64_float_pressure_preserves_nonvolatile_xmm_lanes() {
         isa::CallConv,
     };
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::Module;
     use std::arch::asm;
 
@@ -748,8 +745,7 @@ fn win64_float_pressure_preserves_nonvolatile_xmm_lanes() {
         }
     }
 
-    let mut jit =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut jit = crate::host_jit::new();
     let mut context = jit.make_context();
     context.func.signature.call_conv = CallConv::WindowsFastcall;
     context.func.signature.params = vec![AbiParam::new(types::I64); 2];
@@ -848,7 +844,7 @@ fn win64_float_pressure_preserves_nonvolatile_xmm_lanes() {
         );
     }
     assert_eq!(after, before);
-    unsafe { jit.free_memory() };
+    drop(jit);
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -859,7 +855,6 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
         isa::CallConv,
     };
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::Module;
 
     const UNWIND_VERSION: u8 = 1;
@@ -882,8 +877,7 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
     const SLOT_BYTES: usize = size_of::<u64>();
     type Entry = unsafe extern "win64" fn(u64, u64, u64, u64, f64, u64) -> u64;
 
-    let mut jit =
-        JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).unwrap());
+    let mut jit = crate::host_jit::new();
     for (slot_size, loads, expected_alloc) in [
         (8, 1, ALLOC_SMALL),
         (256, 1, ALLOC_LARGE),
@@ -1014,7 +1008,7 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
             });
         }
     }
-    unsafe { jit.free_memory() };
+    drop(jit);
 }
 
 #[test]

@@ -686,7 +686,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     /// Whether generated code can call the C library (`memmove`, `memset`):
     /// the JIT and every hosted executable, but not a freestanding image.
     fn seq_has_libc(&self) -> bool {
-        std::any::type_name::<M>().contains("JITModule")
+        crate::native::is_host_module::<M>()
             || self.m.isa().triple().operating_system != target_lexicon::OperatingSystem::None_
     }
 

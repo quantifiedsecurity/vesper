@@ -3,7 +3,7 @@
 //!
 //! `vesper bench` used to link this library to check the kernel and JIT it.
 //! Now it asks for the kernel's native batch as machine code and relocations
-//! ([`native::batch::compile_code`]) and loads them into its own JIT module,
+//! ([`native::batch::compile_code`]) and links them into executable memory,
 //! so the measured windows still call native code in the bench process. The
 //! answer also carries what bench reports beside the timings: the evaluator's
 //! step count (`--steps`, for `--deterministic`) and the CLIF and machine

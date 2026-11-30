@@ -1,3 +1,5 @@
+#![cfg(feature = "clif-call-graph")]
+
 //! The realtime verifier on real Cranelift IR built with cranelift-frontend.
 
 use cranelift_codegen::ir::{

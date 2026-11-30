@@ -53,9 +53,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vesper_fiber_abi::{
-    abi::{ResumeKind, exit, offsets},
+    abi::{OP_READ, OP_YIELD, ResumeKind, exit, offsets},
     clif,
-    prototype::{OP_READ, OP_YIELD},
 };
 
 /// Largest read buffer, matching the scheduler adapter's limit.
@@ -1176,7 +1175,7 @@ fn compile_session_with_linkage<M: Module>(
     });
     check_data_base_freshness(&ctx.func, context, park)?;
     text.push_str(&format!("; {name}\n{}\n", ctx.func.display()));
-    m.define_function(id, &mut ctx)
+    super::machine::define(m, id, &mut ctx, Some(linkage))
         .map_err(|e| format!("native session codegen '{}': {e}", plan.entry))?;
     m.clear_context(&mut ctx);
     Ok((id, text))
@@ -1412,15 +1411,9 @@ pub fn object(
             Ok(compile_session(m, world, &plan, true)?.1)
         });
     }
-    let builder = cranelift_object::ObjectBuilder::new(
-        isa,
-        "vesper-session",
-        cranelift_module::default_libcall_names(),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut m = cranelift_object::ObjectModule::new(builder);
+    let mut m = super::elf::ObjectModule::for_emission(isa, "vesper-session", false)?;
     let (_, clif) = compile_session(&mut m, world, &plan, true)?;
-    let bytes = m.finish().emit().map_err(|e| e.to_string())?;
+    let bytes = m.emit().map_err(|e| e.to_string())?;
     Ok((bytes, clif))
 }
 
@@ -1450,19 +1443,6 @@ mod host {
     };
     use vesper_pulse::scheduler::Driver;
 
-    struct Code {
-        module: Option<cranelift_jit::JITModule>,
-    }
-    impl Drop for Code {
-        fn drop(&mut self) {
-            if let Some(module) = self.module.take() {
-                // SAFETY: the last share is gone, so no fiber stack can
-                // return into this code.
-                unsafe { module.free_memory() };
-            }
-        }
-    }
-
     /// How a session fiber ended.
     #[derive(Debug)]
     pub enum SessionResult {
@@ -1479,7 +1459,7 @@ mod host {
     /// machine code, so dropping this handle never unmaps a parked stack's
     /// return addresses.
     pub struct NativeSession {
-        code: Rc<Code>,
+        code: Rc<vesper_native_link::Executable>,
         entry: EntryFn,
         plan: Plan,
         clif: String,
@@ -1513,14 +1493,12 @@ mod host {
                 .map_err(str::to_string)?
                 .finish(isa_flags(world, false, optimize)?)
                 .map_err(|e| e.to_string())?;
-            let mut builder =
-                cranelift_jit::JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-            builder.symbol(
-                clif::PARK_SYMBOL,
+            let mut imports = super::super::jit_runtime_symbols(false);
+            imports.insert(
+                clif::PARK_SYMBOL.to_owned(),
                 vesper_fiber_abi::fiber::vesper_fiber_park as *const u8,
             );
-            super::super::register_jit_runtime_symbols(&mut builder, false);
-            let mut module = cranelift_jit::JITModule::new(builder);
+            let mut module = super::super::host::HostModule::new(isa);
             let (id, clif) = compile_session_with_linkage(
                 &mut module,
                 world,
@@ -1528,15 +1506,13 @@ mod host {
                 optimize,
                 super::super::DefinitionLinkage::Jit,
             )?;
-            module.finalize_definitions().map_err(|e| e.to_string())?;
+            let module = module.link(&imports)?;
             // SAFETY: `id` was defined with `clif::entry_signature`.
             let entry = unsafe {
-                std::mem::transmute::<*const u8, EntryFn>(module.get_finalized_function(id))
+                std::mem::transmute::<*const u8, EntryFn>(module.function(id.as_u32() as usize)?)
             };
             Ok(Self {
-                code: Rc::new(Code {
-                    module: Some(module),
-                }),
+                code: Rc::new(module),
                 entry,
                 plan,
                 clif,

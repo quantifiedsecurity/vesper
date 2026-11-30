@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Register unwinding below the saved switch frame through DWARF CFI: a
 //! parked fiber three generated frames deep (`deep_entry` -> `deep_mid` ->
 //! `deep_leaf` -> park) is walked with the JIT's `.eh_frame`, and every

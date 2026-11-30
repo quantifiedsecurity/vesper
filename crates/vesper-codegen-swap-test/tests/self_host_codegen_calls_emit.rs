@@ -117,19 +117,16 @@ fn the_call_swap_matches_on_test_sources() {
     })
 }
 
-fn jit_module() -> vesper_cranelift_sys::cranelift_jit::JITModule {
+fn jit_module() -> vesper_cranelift_sys::vesper_native_link::module::HostModule {
     use vesper_cranelift_sys::cranelift_codegen::settings::{self, Configurable};
-    use vesper_cranelift_sys::{cranelift_jit, cranelift_native};
+    use vesper_cranelift_sys::{cranelift_native, vesper_native_link::module::HostModule};
     let mut flags = settings::builder();
     flags.set("enable_llvm_abi_extensions", "true").unwrap();
     let isa = cranelift_native::builder()
         .unwrap()
         .finish(settings::Flags::new(flags))
         .unwrap();
-    cranelift_jit::JITModule::new(cranelift_jit::JITBuilder::with_isa(
-        isa,
-        vesper_cranelift_sys::cranelift_module::default_libcall_names(),
-    ))
+    HostModule::new(isa)
 }
 
 /// How the caller emits its call.

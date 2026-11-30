@@ -226,6 +226,7 @@ enum IntegerOp {
     VectorIntegerMinMax = 206,
     VectorWiden = 207,
     VectorNarrow = 208,
+    VectorSignedDwordsToFloat = 209,
 }
 
 fn integer_bit_op(op: Opcode) -> Option<IntegerOp> {
@@ -344,6 +345,7 @@ const WIN64_CALL: u64 = 11;
 const LIBCALL_TARGET_BASE: u64 = u32::MAX as u64 + 1;
 const MEMMOVE_LIBCALL: u32 = 0;
 const MEMCPY_LIBCALL: u32 = 1;
+const MEMSET_LIBCALL: u32 = 2;
 
 fn binary_op(opcode: Opcode) -> Option<IntegerOp> {
     Some(match opcode {
@@ -533,25 +535,42 @@ fn aarch64_arguments(params: &[AbiParam], convention: CallConv) -> Option<Aarch6
 }
 
 fn x86_argument_cells(params: &[AbiParam]) -> Option<(usize, usize)> {
-    let mut cells = 0;
+    let mut gp = 0;
+    let mut stack: usize = 0;
     let mut floats = 0;
     for param in params {
-        if integer_width(param.value_type).is_some() && *param == AbiParam::new(param.value_type) {
-            cells += 1;
-        } else if *param == AbiParam::new(types::I128) {
-            cells += WIDE_INTEGER_CELLS;
-            if cells > GP_REGISTER_ARGUMENTS {
-                return None;
+        let ty = param.value_type;
+        if *param != AbiParam::new(ty) {
+            return None;
+        }
+        if float_width(ty).is_some() {
+            if floats < XMM_REGISTER_ARGUMENTS {
+                floats += 1;
+            } else {
+                stack += 1;
             }
-        } else if float_width(param.value_type).is_some()
-            && *param == AbiParam::new(param.value_type)
-        {
-            floats += 1;
+        } else if ty == types::I128 || integer_width(ty).is_some() {
+            let width = if ty == types::I128 {
+                WIDE_INTEGER_CELLS
+            } else {
+                1
+            };
+            if gp + width <= GP_REGISTER_ARGUMENTS {
+                gp += width;
+            } else {
+                gp = GP_REGISTER_ARGUMENTS;
+                stack = stack.next_multiple_of(width) + width;
+            }
         } else {
             return None;
         }
     }
-    (cells <= MAX_GP_ARGUMENTS && floats <= XMM_REGISTER_ARGUMENTS).then_some((cells, floats))
+    let cells = if stack == 0 {
+        gp
+    } else {
+        GP_REGISTER_ARGUMENTS + stack
+    };
+    (cells <= MAX_GP_ARGUMENTS).then_some((cells, floats))
 }
 
 fn integer_return_cells(returns: &[AbiParam]) -> Option<usize> {
@@ -684,12 +703,13 @@ fn entry_values(blocks: &mut IntegerBlocks<'_>, block: Block) -> Option<Values> 
                     values.low[value] =
                         Some(blocks.append(IntegerOp::FloatArgument, [index as u64, 0, width]));
                 }
-            } else {
+            } else if xmm < XMM_REGISTER_ARGUMENTS as u64 {
                 values.low[value] = Some(blocks.append(IntegerOp::FloatArgument, [xmm, 0, width]));
                 xmm += 1;
             }
         }
     }
+    let mut stack = GP_REGISTER_ARGUMENTS;
     for (index, &value) in params.iter().enumerate() {
         let ty = function.dfg.value_type(value);
         if let Some(layout) = &blocks.aarch64_entry {
@@ -708,7 +728,23 @@ fn entry_values(blocks: &mut IntegerBlocks<'_>, block: Block) -> Option<Values> 
                 Some(blocks.normalize_abi_integer(index as u64, ty))
             };
             continue;
-        } else if float_width(ty).is_some() {
+        } else if let Some(width) = float_width(ty) {
+            if values.low[value].is_none() {
+                values.low[value] =
+                    Some(blocks.append(IntegerOp::BitsToFloat, [stack as u64, 0, width]));
+                stack += 1;
+            }
+            continue;
+        } else if ty == types::I128 && next + WIDE_INTEGER_CELLS > GP_REGISTER_ARGUMENTS {
+            next = GP_REGISTER_ARGUMENTS;
+            stack = stack.next_multiple_of(WIDE_INTEGER_CELLS);
+            values.low[value] = Some(stack as u64);
+            values.high[value] = Some((stack + 1) as u64);
+            stack += WIDE_INTEGER_CELLS;
+            continue;
+        } else if next >= GP_REGISTER_ARGUMENTS {
+            values.low[value] = Some(blocks.normalize_abi_integer(stack as u64, ty));
+            stack += 1;
             continue;
         }
         values.low[value] = Some(blocks.normalize_abi_integer(next as u64, ty));
@@ -948,7 +984,10 @@ impl IntegerBlocks<'_> {
             .map(|(&param, arg)| {
                 let arg = arg.as_value()?;
                 let ty = self.value_type(arg);
-                if (ty != types::I128 && integer_width(ty).is_none() && float_width(ty).is_none())
+                if (ty != types::I128
+                    && !vector_type(ty)
+                    && integer_width(ty).is_none()
+                    && float_width(ty).is_none())
                     || self.value_type(param) != ty
                 {
                     return None;
@@ -987,15 +1026,16 @@ impl IntegerBlocks<'_> {
                 }
                 u64::from(name.index)
             }
-            ExternalName::LibCall(call @ (LibCall::Memmove | LibCall::Memcpy)) => {
+            ExternalName::LibCall(call) => {
+                let libcall = match call {
+                    LibCall::Memmove => MEMMOVE_LIBCALL,
+                    LibCall::Memcpy => MEMCPY_LIBCALL,
+                    LibCall::Memset => MEMSET_LIBCALL,
+                    _ => return None,
+                };
                 if *signature != call.signature(signature.call_conv, types::I64) {
                     return None;
                 }
-                let libcall = if call == LibCall::Memmove {
-                    MEMMOVE_LIBCALL
-                } else {
-                    MEMCPY_LIBCALL
-                };
                 LIBCALL_TARGET_BASE + u64::from(libcall)
             }
             _ => return None,
@@ -1159,8 +1199,9 @@ impl IntegerBlocks<'_> {
             return None;
         }
         let dfg = &self.function.dfg;
-        let mut xmm = [0; XMM_REGISTER_ARGUMENTS];
-        let mut xmm_count = 0;
+        let mut xmm = Vec::with_capacity(float_arguments);
+        let mut gp = Vec::new();
+        let mut stack = Vec::new();
         for (&arg, param) in args.iter().zip(params) {
             let arg = dfg.resolve_aliases(arg);
             let ty = dfg.value_type(arg);
@@ -1168,17 +1209,29 @@ impl IntegerBlocks<'_> {
                 return None;
             }
             let low = values.low[arg]?;
-            if float_width(ty).is_some() {
-                xmm[xmm_count] = low;
-                xmm_count += 1;
+            if let Some(width) = float_width(ty) {
+                if xmm.len() < XMM_REGISTER_ARGUMENTS {
+                    xmm.push(low);
+                } else {
+                    stack.push(self.append(IntegerOp::FloatToBits, [low, 0, width]));
+                }
+            } else if ty == types::I128 && gp.len() + WIDE_INTEGER_CELLS > GP_REGISTER_ARGUMENTS {
+                gp.resize(GP_REGISTER_ARGUMENTS, low);
+                stack.resize(stack.len().next_multiple_of(WIDE_INTEGER_CELLS), low);
+                stack.extend([low, values.high[arg]?]);
+            } else if gp.len() >= GP_REGISTER_ARGUMENTS {
+                stack.push(low);
             } else {
-                self.append(IntegerOp::CallArgument, [low, 0, 0]);
+                gp.push(low);
                 if ty == types::I128 {
-                    self.append(IntegerOp::CallArgument, [values.high[arg]?, 0, 0]);
+                    gp.push(values.high[arg]?);
                 }
             }
         }
-        for &arg in &xmm[..float_arguments] {
+        if let Some(&padding) = stack.first() {
+            gp.resize(GP_REGISTER_ARGUMENTS, padding);
+        }
+        for arg in gp.into_iter().chain(stack).chain(xmm) {
             self.append(IntegerOp::CallArgument, [arg, 0, 0]);
         }
         Some([
@@ -1553,6 +1606,53 @@ impl IntegerBlocks<'_> {
         })
     }
 
+    fn wide_shift_register(
+        &mut self,
+        [low, high]: [u64; 2],
+        amount: u64,
+        opcode: Opcode,
+    ) -> [u64; 2] {
+        let width = INTEGER_CELL_BITS;
+        let left = opcode == Opcode::Ishl;
+        let signed = opcode == Opcode::Sshr;
+        let (outer, inner) = if left { (low, high) } else { (high, low) };
+        let (shift, complement, first) = if left {
+            (
+                IntegerOp::ShiftLeftRegister,
+                IntegerOp::ShiftRightLogicalRegister,
+                IntegerOp::ShiftRightLogical,
+            )
+        } else {
+            (
+                IntegerOp::ShiftRightLogicalRegister,
+                IntegerOp::ShiftLeftRegister,
+                IntegerOp::ShiftLeft,
+            )
+        };
+        // Split the complementary shift into one bit and 63 - (amount % 64)
+        // so a zero count never wraps a 64-bit shift back to zero.
+        let opposite = self.append(IntegerOp::Not, [amount, 0, width]);
+        let carry = self.append(first, [outer, 1, width]);
+        let carry = self.append(complement, [carry, opposite, width]);
+        let inner = self.append(shift, [inner, amount, width]);
+        let inner = self.append(IntegerOp::Or, [inner, carry, width]);
+        let outer_shift = if signed {
+            IntegerOp::ShiftRightArithmeticRegister
+        } else {
+            shift
+        };
+        let fill = if signed {
+            self.append(IntegerOp::ShiftRightArithmetic, [outer, width - 1, width])
+        } else {
+            self.append(IntegerOp::Constant, [0; 3])
+        };
+        let outer = self.append(outer_shift, [outer, amount, width]);
+        let crosses = self.append(IntegerOp::AndImmediate, [amount, width, width]);
+        let inner = self.append(IntegerOp::Select, [crosses, outer, inner]);
+        let outer = self.append(IntegerOp::Select, [crosses, fill, outer]);
+        if left { [outer, inner] } else { [inner, outer] }
+    }
+
     fn wide_rotate_register(&mut self, [low, high]: [u64; 2], amount: u64) -> [u64; 2] {
         let width = INTEGER_CELL_BITS;
         let other_shift = self.append(IntegerOp::Not, [amount, 0, width]);
@@ -1568,6 +1668,17 @@ impl IntegerBlocks<'_> {
             self.append(IntegerOp::Select, [swap, rotated[1], rotated[0]]),
             self.append(IntegerOp::Select, [swap, rotated[0], rotated[1]]),
         ]
+    }
+
+    fn wide_memory_operands(&mut self, base: u64, offset: Offset32) -> (u64, [u64; 2]) {
+        let start = i32::from(offset);
+        let lo = u64::from(start as u32);
+        if let Some(end) = start.checked_add(size_of::<u64>() as i32) {
+            (base, [lo, u64::from(end as u32)])
+        } else {
+            let address = self.append(IntegerOp::AddImmediate, [base, lo, INTEGER_CELL_BITS]);
+            (address, [0, size_of::<u64>() as u64])
+        }
     }
 
     fn wide_instruction(&mut self, inst: Inst, values: &mut Values) -> Option<()> {
@@ -1614,6 +1725,29 @@ impl IntegerBlocks<'_> {
             return Some(());
         }
         let [lo, hi] = match dfg.insts[inst] {
+            InstructionData::StackLoad {
+                opcode: Opcode::StackLoad,
+                stack_slot,
+                offset,
+            } if output == types::I128 => {
+                let [slot, start] = self.stack_location(stack_slot, offset, output.bytes())?;
+                [start, start + CFG_HOME_BYTES]
+                    .map(|off| self.append(IntegerOp::StackLoad, [slot, off, INTEGER_CELL_BITS]))
+            }
+            InstructionData::Load {
+                opcode: Opcode::Load,
+                flags,
+                arg,
+                offset,
+            } if output == types::I128
+                && ty(arg) == types::I64
+                && supports_memory_format(flags)
+                && (self.supports_memory_access(flags)
+                    || self.stack_operand(arg, offset, output.bytes()).is_some()) =>
+            {
+                let (address, offsets) = self.wide_memory_operands(low(arg)?, offset);
+                offsets.map(|off| self.append(IntegerOp::Load, [address, off, INTEGER_CELL_BITS]))
+            }
             InstructionData::Binary {
                 opcode: Opcode::Iconcat,
                 args: [a, b],
@@ -1639,12 +1773,58 @@ impl IntegerBlocks<'_> {
                     self.wide_rotate_register(value, amount)
                 }
             }
+            InstructionData::Binary {
+                opcode: opcode @ (Opcode::Ishl | Opcode::Ushr | Opcode::Sshr),
+                args: [value, amount],
+            } if output == types::I128 => {
+                self.wide_shift_register(pair(value)?, low(amount)?, opcode)
+            }
             InstructionData::BinaryImm64 {
                 opcode: opcode @ (Opcode::RotlImm | Opcode::RotrImm),
                 arg,
                 imm,
             } if output == types::I128 => {
                 self.wide_rotate_immediate(pair(arg)?, right_rotation_count(opcode, imm.bits()))
+            }
+            InstructionData::BinaryImm64 {
+                opcode: opcode @ (Opcode::IshlImm | Opcode::UshrImm | Opcode::SshrImm),
+                arg,
+                imm,
+            } if output == types::I128 => {
+                let [mut lo, mut hi] = pair(arg)?;
+                let amount = imm.bits() as u64;
+                let left = opcode == Opcode::IshlImm;
+                let signed = opcode == Opcode::SshrImm;
+                if amount & INTEGER_CELL_BITS != 0 {
+                    let fill = if signed {
+                        self.append(
+                            IntegerOp::ShiftRightArithmetic,
+                            [hi, INTEGER_CELL_BITS - 1, INTEGER_CELL_BITS],
+                        )
+                    } else {
+                        self.append(IntegerOp::Constant, [0; 3])
+                    };
+                    [lo, hi] = if left { [fill, lo] } else { [hi, fill] };
+                }
+                let shift = amount & (INTEGER_CELL_BITS - 1);
+                if shift == 0 {
+                    [lo, hi]
+                } else if left {
+                    [
+                        self.append(IntegerOp::ShiftLeft, [lo, shift, INTEGER_CELL_BITS]),
+                        self.append(IntegerOp::FunnelRight, [lo, hi, INTEGER_CELL_BITS - shift]),
+                    ]
+                } else {
+                    let op = if signed {
+                        IntegerOp::ShiftRightArithmetic
+                    } else {
+                        IntegerOp::ShiftRightLogical
+                    };
+                    [
+                        self.append(IntegerOp::FunnelRight, [lo, hi, shift]),
+                        self.append(op, [hi, shift, INTEGER_CELL_BITS]),
+                    ]
+                }
             }
             InstructionData::BinaryImm64 {
                 opcode: Opcode::IrsubImm,
@@ -1666,6 +1846,21 @@ impl IntegerBlocks<'_> {
                 let [a_low, a_high] = pair(a)?;
                 let [b_low, b_high] = pair(b)?;
                 match opcode {
+                    Opcode::Imul => {
+                        let lo = self.append(IntegerOp::Mul, [a_low, b_low, INTEGER_CELL_BITS]);
+                        let hi = self.append(
+                            IntegerOp::UnsignedMulHigh,
+                            [a_low, b_low, INTEGER_CELL_BITS],
+                        );
+                        let first = self.append(IntegerOp::Mul, [a_low, b_high, INTEGER_CELL_BITS]);
+                        let second =
+                            self.append(IntegerOp::Mul, [a_high, b_low, INTEGER_CELL_BITS]);
+                        let cross = self.append(IntegerOp::Add, [first, second, INTEGER_CELL_BITS]);
+                        [
+                            lo,
+                            self.append(IntegerOp::Add, [hi, cross, INTEGER_CELL_BITS]),
+                        ]
+                    }
                     Opcode::Iadd | Opcode::Isub => {
                         self.wrapping_wide(opcode == Opcode::Isub, [a_low, a_high], [b_low, b_high])
                     }
@@ -1721,6 +1916,13 @@ impl IntegerBlocks<'_> {
                     self.append(IntegerOp::Select, [test, yes[0], no[0]]),
                     self.append(IntegerOp::Select, [test, yes[1], no[1]]),
                 ]
+            }
+            InstructionData::Unary {
+                opcode: Opcode::Ineg,
+                arg,
+            } if output == types::I128 => {
+                let zero = self.append(IntegerOp::Constant, [0; 3]);
+                self.wrapping_wide(true, [zero, zero], pair(arg)?)
             }
             InstructionData::Unary {
                 opcode: Opcode::Iabs,
@@ -2093,6 +2295,11 @@ impl IntegerBlocks<'_> {
         ))
     }
 
+    fn vector_not(&mut self, value: u64) -> u64 {
+        let ones = self.append(IntegerOp::VectorConstant, [u64::MAX, u64::MAX, 0]);
+        self.append(IntegerOp::VectorXor, [value, ones, 0])
+    }
+
     fn vector_bitselect(&mut self, mask: u64, yes: u64, no: u64) -> u64 {
         let difference = self.append(IntegerOp::VectorXor, [yes, no, 0]);
         let selected = self.append(IntegerOp::VectorAnd, [mask, difference, 0]);
@@ -2306,7 +2513,7 @@ impl IntegerBlocks<'_> {
                 return self.vector_constant(dfg.constants.get(constant_handle).as_slice());
             }
             InstructionData::Unary {
-                opcode: Opcode::Splat,
+                opcode: opcode @ (Opcode::Splat | Opcode::ScalarToVector),
                 arg,
             } if ty(arg) == output.lane_type() => {
                 let lane = ty(arg);
@@ -2317,7 +2524,18 @@ impl IntegerBlocks<'_> {
                 } else {
                     integer_width(lane)?
                 };
-                (IntegerOp::VectorSplat, [source, 0, width])
+                if opcode == Opcode::ScalarToVector {
+                    let zero = self.append(IntegerOp::VectorConstant, [0, 0, 0]);
+                    (IntegerOp::VectorInsert, [zero, source, width])
+                } else {
+                    (IntegerOp::VectorSplat, [source, 0, width])
+                }
+            }
+            InstructionData::Unary {
+                opcode: Opcode::FcvtFromSint,
+                arg,
+            } if ty(arg) == types::I32X4 && output == types::F32X4 => {
+                (IntegerOp::VectorSignedDwordsToFloat, [input(arg)?, 0, 0])
             }
             InstructionData::Unary { opcode, arg }
                 if matches!(
@@ -2386,6 +2604,16 @@ impl IntegerBlocks<'_> {
             } if ty(left) == output && ty(right) == output => {
                 let lane = output.lane_type();
                 let (op, width) = match opcode {
+                    Opcode::BandNot | Opcode::BorNot | Opcode::BxorNot => {
+                        let left = input(left)?;
+                        let right = self.vector_not(input(right)?);
+                        let op = match opcode {
+                            Opcode::BandNot => IntegerOp::VectorAnd,
+                            Opcode::BorNot => IntegerOp::VectorOr,
+                            _ => IntegerOp::VectorXor,
+                        };
+                        return Some(self.append(op, [left, right, 0]));
+                    }
                     Opcode::Band => (IntegerOp::VectorAnd, 0),
                     Opcode::Bor => (IntegerOp::VectorOr, 0),
                     Opcode::Bxor => (IntegerOp::VectorXor, 0),
@@ -2409,7 +2637,7 @@ impl IntegerBlocks<'_> {
                         (IntegerOp::VectorMul, integer_width(lane)? | mode)
                     }
                     Opcode::Fcopysign => (IntegerOp::VectorFloatCopySign, float_width(lane)?),
-                    Opcode::Fmin | Opcode::Fmax if !self.canonicalize_nans => (
+                    Opcode::Fmin | Opcode::Fmax => (
                         if opcode == Opcode::Fmin {
                             IntegerOp::VectorFloatMin
                         } else {
@@ -2417,9 +2645,7 @@ impl IntegerBlocks<'_> {
                         },
                         float_width(lane)?,
                     ),
-                    Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv
-                        if !self.canonicalize_nans =>
-                    {
+                    Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv => {
                         let op = match opcode {
                             Opcode::Fadd => IntegerOp::VectorFloatAdd,
                             Opcode::Fsub => IntegerOp::VectorFloatSub,
@@ -2523,6 +2749,28 @@ impl IntegerBlocks<'_> {
                 );
             }
             InstructionData::Unary {
+                opcode: Opcode::Bnot,
+                arg,
+            } if ty(arg) == output => return Some(self.vector_not(input(arg)?)),
+            InstructionData::Unary {
+                opcode: opcode @ (Opcode::Ineg | Opcode::Iabs),
+                arg,
+            } if ty(arg) == output => {
+                let width = integer_width(output.lane_type())?;
+                let source = input(arg)?;
+                let zero = self.append(IntegerOp::VectorConstant, [0, 0, 0]);
+                let negated = self.append(IntegerOp::VectorSub, [zero, source, width]);
+                if opcode == Opcode::Iabs {
+                    return self.vector_integer_min_max(
+                        Opcode::Smax,
+                        output.lane_type(),
+                        source,
+                        negated,
+                    );
+                }
+                return Some(negated);
+            }
+            InstructionData::Unary {
                 opcode: opcode @ (Opcode::Fneg | Opcode::Fabs),
                 arg,
             } if ty(arg) == output => (
@@ -2536,15 +2784,14 @@ impl IntegerBlocks<'_> {
             InstructionData::Unary {
                 opcode: Opcode::Sqrt,
                 arg,
-            } if !self.canonicalize_nans && ty(arg) == output => (
+            } if ty(arg) == output => (
                 IntegerOp::VectorFloatSqrt,
                 [input(arg)?, 0, float_width(output.lane_type())?],
             ),
             InstructionData::Unary {
                 opcode: opcode @ (Opcode::Ceil | Opcode::Floor | Opcode::Trunc | Opcode::Nearest),
                 arg,
-            } if !self.canonicalize_nans
-                && (self.aarch64 || self.x86_isa.is_some_and(TargetIsa::has_round))
+            } if (self.aarch64 || self.x86_isa.is_some_and(TargetIsa::has_round))
                 && ty(arg) == output =>
             {
                 let op = match opcode {
@@ -2558,20 +2805,19 @@ impl IntegerBlocks<'_> {
             InstructionData::Unary {
                 opcode: Opcode::FvpromoteLow,
                 arg,
-            } if !self.canonicalize_nans && ty(arg) == types::F32X4 && output == types::F64X2 => {
+            } if ty(arg) == types::F32X4 && output == types::F64X2 => {
                 (IntegerOp::VectorPromoteLow, [input(arg)?, 0, 0])
             }
             InstructionData::Unary {
                 opcode: Opcode::Fvdemote,
                 arg,
-            } if !self.canonicalize_nans && ty(arg) == types::F64X2 && output == types::F32X4 => {
+            } if ty(arg) == types::F64X2 && output == types::F32X4 => {
                 (IntegerOp::VectorDemote, [input(arg)?, 0, 0])
             }
             InstructionData::Ternary {
                 opcode: Opcode::Fma,
                 args: [left, right, addend],
-            } if !self.canonicalize_nans
-                && (self.aarch64 || self.has_x86_fma())
+            } if (self.aarch64 || self.has_x86_fma())
                 && ty(left) == output
                 && ty(right) == output
                 && ty(addend) == output =>
@@ -2620,7 +2866,40 @@ impl IntegerBlocks<'_> {
             }
             _ => return None,
         };
-        Some(self.append(op, operands))
+        let result = self.append(op, operands);
+        if self.canonicalize_nans
+            && matches!(
+                op,
+                IntegerOp::VectorFloatAdd
+                    | IntegerOp::VectorFloatSub
+                    | IntegerOp::VectorFloatMul
+                    | IntegerOp::VectorFloatDiv
+                    | IntegerOp::VectorFloatSqrt
+                    | IntegerOp::VectorFloatMin
+                    | IntegerOp::VectorFloatMax
+                    | IntegerOp::VectorFloatCeil
+                    | IntegerOp::VectorFloatFloor
+                    | IntegerOp::VectorFloatTrunc
+                    | IntegerOp::VectorFloatNearest
+                    | IntegerOp::VectorPromoteLow
+                    | IntegerOp::VectorDemote
+                    | IntegerOp::VectorFloatFma32
+                    | IntegerOp::VectorFloatFma64
+            )
+        {
+            let lane = output.lane_type();
+            let bits = if lane == types::F32 {
+                u64::from(Ieee32::NAN.bits())
+            } else {
+                Ieee64::NAN.bits()
+            };
+            let mode =
+                float_width(lane)? | (float_condition(FloatCC::Unordered) << SIMD_CONDITION_SHIFT);
+            let mask = self.append(IntegerOp::VectorFloatCompare, [result, result, mode]);
+            let canonical = self.vector_integer_splat(lane, bits)?;
+            return Some(self.vector_bitselect(mask, canonical, result));
+        }
+        Some(result)
     }
 
     fn vector_scalar_instruction(
@@ -2749,7 +3028,15 @@ impl IntegerBlocks<'_> {
             {
                 let source = ty(arg);
                 let [slot, offset] = self.stack_location(stack_slot, offset, source.bytes())?;
-                if vector_type(source) {
+                if source == types::I128 {
+                    self.store_cfg_value(
+                        source,
+                        function.dfg.resolve_aliases(arg),
+                        values,
+                        slot,
+                        offset,
+                    )?;
+                } else if vector_type(source) {
                     let address = self.append(IntegerOp::StackAddress, [slot, offset, 0]);
                     self.append(IntegerOp::VectorStore, [address, input(arg)?, 0]);
                 } else {
@@ -2768,6 +3055,20 @@ impl IntegerBlocks<'_> {
                     return None;
                 }
                 let address = input(base)?;
+                if opcode == Opcode::Store && ty(source) == types::I128 {
+                    if !self.supports_memory_access(flags)
+                        && self
+                            .stack_operand(base, offset, types::I128.bytes())
+                            .is_none()
+                    {
+                        return None;
+                    }
+                    let high = values.high[function.dfg.resolve_aliases(source)]?;
+                    let (address, [start, end]) = self.wide_memory_operands(address, offset);
+                    self.append(IntegerOp::StoreQword, [address, input(source)?, start]);
+                    self.append(IntegerOp::StoreQword, [address, high, end]);
+                    continue;
+                }
                 if opcode == Opcode::Store && vector_type(ty(source)) {
                     if !self.supports_memory_access(flags)
                         && self.stack_operand(base, offset, SIMD_BYTES).is_none()
@@ -3326,7 +3627,9 @@ impl IntegerBlocks<'_> {
         mut visited: SecondaryMap<Block, bool>,
     ) -> Option<PathExit> {
         let terminator = self.follow_jumps(entry, &mut values, &mut visited)?;
-        if self.function.dfg.insts[terminator].opcode() == Opcode::BrTable {
+        if self.function.dfg.insts[terminator].opcode() == Opcode::BrTable
+            || (self.float_return && self.emits_trap(terminator))
+        {
             self.needs_cfg = true;
             return None;
         }
@@ -3405,7 +3708,10 @@ impl IntegerBlocks<'_> {
         slot: u64,
         offset: u64,
     ) -> Option<()> {
-        if ty == types::I128 {
+        if vector_type(ty) {
+            let address = self.append(IntegerOp::StackAddress, [slot, offset, 0]);
+            self.append(IntegerOp::VectorStore, [address, values.low[value]?, 0]);
+        } else if ty == types::I128 {
             self.append(
                 IntegerOp::StackStoreQword,
                 [values.low[value]?, slot, offset],
@@ -3513,7 +3819,7 @@ impl IntegerBlocks<'_> {
         let mut cells: Vec<(Type, BTreeSet<Block>)> = Vec::new();
         for value in home_values {
             let ty = dfg.value_type(value);
-            let width = if ty == types::I128 {
+            let width = if ty == types::I128 || vector_type(ty) {
                 WIDE_INTEGER_CELLS
             } else {
                 integer_width(ty).or_else(|| float_width(ty))?;
@@ -3581,6 +3887,11 @@ impl IntegerBlocks<'_> {
             for &value in &incoming[block] {
                 let ty = dfg.value_type(value);
                 let offset = homes[value]?;
+                if vector_type(ty) {
+                    let address = self.append(IntegerOp::StackAddress, [slot, offset, 0]);
+                    values.low[value] = Some(self.append(IntegerOp::VectorLoad, [address, 0, 0]));
+                    continue;
+                }
                 let width = if ty == types::I128 {
                     INTEGER_CELL_BITS
                 } else {
@@ -4052,9 +4363,6 @@ fn integer_program(
             }
         }
         Some(PathExit::Trap) => {
-            if float_return {
-                return None;
-            }
             blocks.words[RETURN_VALUE] = NO_VALUE;
             blocks.append(IntegerOp::Trap, [return_cells as u64, 0, 0]);
         }
@@ -4097,6 +4405,126 @@ fn integer_program(
 pub(super) struct MachineCode {
     pub bytes: Vec<u8>,
     pub relocations: Vec<ModuleReloc>,
+}
+
+impl MachineCode {
+    /// Bind AArch64 references to local literals. Only the absolute addresses
+    /// in those literals depend on where the JIT places the other symbols.
+    fn for_aarch64_jit(mut self) -> Option<Self> {
+        const INSTRUCTION_BYTES: usize = size_of::<u32>();
+        const REGISTER_MASK: u32 = 0x1f;
+        const BASE_REGISTER_SHIFT: u32 = 5;
+        const BRANCH: u32 = 0x1400_0000;
+        const BRANCH_LINK: u32 = 0x9400_0000;
+        const BRANCH_BITS: u32 = 26;
+        const LITERAL_BITS: u32 = 19;
+        const LOAD_LITERAL: u32 = 0x5800_0000;
+        const ADRP: u32 = 0x9000_0000;
+        const LOAD_QWORD: u32 = 0xf940_0000;
+        const NOP: u32 = 0xd503_201f;
+        // ldr x16, .+8; br x16. IP0 is reserved for linker veneers.
+        const LOAD_TARGET: u32 = 0x5800_0050;
+        const JUMP_TARGET: u32 = 0xd61f_0200;
+
+        let mut records = std::mem::take(&mut self.relocations).into_iter();
+        while let Some(mut record) = records.next() {
+            let site = usize::try_from(record.offset).ok()?;
+            let end = site.checked_add(INSTRUCTION_BYTES)?;
+            let inst = u32::from_le_bytes(self.bytes.get(site..end)?.try_into().ok()?);
+            let target = self
+                .bytes
+                .len()
+                .checked_next_multiple_of(size_of::<u64>())?;
+            let distance = target.checked_sub(site)?;
+            if !distance.is_multiple_of(INSTRUCTION_BYTES) || record.addend != 0 {
+                return None;
+            }
+            let words = u32::try_from(distance / INSTRUCTION_BYTES).ok()?;
+            self.bytes.resize(target, 0);
+            let patched = match record.kind {
+                Reloc::Arm64Call if matches!(inst, BRANCH | BRANCH_LINK) => {
+                    if words >= 1 << (BRANCH_BITS - 1) {
+                        return None;
+                    }
+                    self.bytes.extend_from_slice(&LOAD_TARGET.to_le_bytes());
+                    self.bytes.extend_from_slice(&JUMP_TARGET.to_le_bytes());
+                    inst | words
+                }
+                Reloc::Aarch64AdrGotPage21 if inst & !REGISTER_MASK == ADRP => {
+                    let load = records.next()?;
+                    let dest = inst & REGISTER_MASK;
+                    let load_inst = LOAD_QWORD | (dest << BASE_REGISTER_SHIFT) | dest;
+                    let slot = self
+                        .bytes
+                        .get_mut(end..end.checked_add(INSTRUCTION_BYTES)?)?;
+                    if words >= 1 << (LITERAL_BITS - 1)
+                        || load.kind != Reloc::Aarch64Ld64GotLo12Nc
+                        || !matches!((&load.name, &record.name),
+                            (ModuleRelocTarget::User { namespace: a, index: i },
+                             ModuleRelocTarget::User { namespace: b, index: j }) if a == b && i == j)
+                        || load.addend != 0
+                        || usize::try_from(load.offset).ok()? != end
+                        || slot != load_inst.to_le_bytes()
+                    {
+                        return None;
+                    }
+                    slot.copy_from_slice(&NOP.to_le_bytes());
+                    LOAD_LITERAL | (words << BASE_REGISTER_SHIFT) | dest
+                }
+                _ => return None,
+            };
+            self.bytes[site..end].copy_from_slice(&patched.to_le_bytes());
+            record.offset = u32::try_from(self.bytes.len()).ok()?;
+            record.kind = Reloc::Abs8;
+            self.bytes.extend_from_slice(&0u64.to_le_bytes());
+            self.relocations.push(record);
+        }
+        Some(self)
+    }
+
+    /// Resolve x86 RIP-relative references inside this allocation. The JIT
+    /// fills each pointer with the final address after defining all symbols.
+    fn for_x86_jit(mut self) -> Option<Self> {
+        // jmp qword ptr [rip + 0], followed by the absolute callee address.
+        // A call into the stub has already pushed the caller's return address.
+        const JUMP_THROUGH_NEXT_POINTER: &[u8] = &[0xff, 0x25, 0, 0, 0, 0];
+        for relocation in &mut self.relocations {
+            let start = usize::try_from(relocation.offset).ok()?;
+            let end = start.checked_add(size_of::<i32>())?;
+            let target = self.bytes.len();
+            let displacement = i32::try_from(target.checked_sub(end)?).ok()?;
+            match relocation.kind {
+                Reloc::X86CallPLTRel4 | Reloc::X86CallPCRel4 => {
+                    self.bytes.extend_from_slice(JUMP_THROUGH_NEXT_POINTER);
+                }
+                Reloc::X86GOTPCRel4 => {}
+                Reloc::X86PCRel4 => {
+                    // The encoder takes a local data address with lea reg,[rip+disp32].
+                    // Load its address from the appended literal with mov reg,[rip+disp32].
+                    const LEA: u8 = 0x8d;
+                    const MOV_FROM_MEMORY: u8 = 0x8b;
+                    const RIP_RELATIVE: u8 = 0x05;
+                    const ADDRESSING_MASK: u8 = 0xc7;
+                    let [opcode, modrm] = self.bytes.get_mut(start.checked_sub(2)?..start)? else {
+                        return None;
+                    };
+                    if *opcode != LEA || *modrm & ADDRESSING_MASK != RIP_RELATIVE {
+                        return None;
+                    }
+                    *opcode = MOV_FROM_MEMORY;
+                }
+                _ => return None,
+            }
+            self.bytes
+                .get_mut(start..end)?
+                .copy_from_slice(&displacement.to_le_bytes());
+            relocation.offset = u32::try_from(self.bytes.len()).ok()?;
+            relocation.kind = Reloc::Abs8;
+            relocation.addend = 0;
+            self.bytes.extend_from_slice(&0u64.to_le_bytes());
+        }
+        Some(self)
+    }
 }
 
 fn split_length_prefixed(packet: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -4168,6 +4596,7 @@ fn decode_machine_code(bytes: &[u8], records: &[u8]) -> Option<MachineCode> {
                 let call = match target {
                     MEMMOVE_LIBCALL => LibCall::Memmove,
                     MEMCPY_LIBCALL => LibCall::Memcpy,
+                    MEMSET_LIBCALL => LibCall::Memset,
                     _ => return None,
                 };
                 let kind = if packet_kind == ARM64_LIBCALL {
@@ -4205,46 +4634,54 @@ fn encode_integer_block(
     isa: &dyn TargetIsa,
     function: &Function,
     declarations: Option<&ModuleDeclarations>,
+    linkage: super::DefinitionLinkage,
 ) -> Option<MachineCode> {
     use target_lexicon::{Aarch64Architecture, Architecture, BinaryFormat, OperatingSystem};
 
-    if isa.flags().preserve_frame_pointers() {
+    if isa.flags().preserve_frame_pointers() || isa.flags().enable_pinned_reg() {
         return None;
     }
     let triple = isa.triple();
-    if triple.architecture == Architecture::Aarch64(Aarch64Architecture::Aarch64)
-        && matches!(
-            (triple.operating_system, triple.binary_format),
-            (OperatingSystem::Linux, BinaryFormat::Elf)
-                | (
-                    OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_),
-                    BinaryFormat::Macho
-                )
-        )
-    {
+    let object = matches!(linkage, super::DefinitionLinkage::Object);
+    let hosted = matches!(
+        (triple.operating_system, triple.binary_format),
+        (OperatingSystem::Linux, BinaryFormat::Elf)
+            | (
+                OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_),
+                BinaryFormat::Macho
+            )
+    );
+    if triple.architecture == Architecture::Aarch64(Aarch64Architecture::Aarch64) && hosted {
         const AARCH64_ENTRY_EXIT_FLAGS: [&str; 2] = ["use_bti", "sign_return_address"];
         let encode = AARCH64_ENCODER.get()?;
         if (function.signature.call_conv != isa.default_call_conv()
             && function.signature.call_conv != CallConv::Tail)
-            || isa.flags().enable_pinned_reg()
             || isa.isa_flags().iter().any(|flag| {
                 AARCH64_ENTRY_EXIT_FLAGS.contains(&flag.name) && flag.as_bool() == Some(true)
             })
         {
             return None;
         }
-        // Hosted objects use CPU memory faults directly, with no trap table.
+        // Both native executable paths deliver faults through the host OS.
         let (primary, fallback) = aarch64_program(
             function,
             declarations,
-            true,
+            hosted,
             isa.flags().enable_nan_canonicalization(),
         )?;
-        let emit = |program: IntegerProgram| decode_relocatable(&encode(&program.words)?);
+        let emit = |program: IntegerProgram| {
+            let code = decode_relocatable(&encode(&program.words)?)?;
+            if object {
+                Some(code)
+            } else {
+                code.for_aarch64_jit()
+            }
+        };
         return emit(primary).or_else(|| fallback.and_then(emit));
     }
     if triple.architecture != Architecture::X86_64
-        || triple.operating_system != OperatingSystem::Linux
+        || (object && !hosted)
+        || isa.default_call_conv() != CallConv::SystemV
     {
         return None;
     }
@@ -4253,11 +4690,11 @@ fn encode_integer_block(
     if !matches!(call_conv, CallConv::SystemV | CallConv::Tail) {
         return None;
     }
-    // Ordinary native ELF objects use CPU memory faults directly. They carry
-    // no Cranelift trap table, unlike JIT and freestanding emission.
+    // The native JIT publishes code and relocations without a trap table.
+    // Its ordinary hosted accesses have the same fault behavior as AOT.
     let (primary, fallback) = integer_program(
         function,
-        true,
+        hosted,
         isa.flags().enable_nan_canonicalization(),
         declarations,
         call_conv,
@@ -4267,7 +4704,12 @@ fn encode_integer_block(
     let emit = |program: IntegerProgram| {
         if program.relocations {
             let packet = RELOCATION_ENCODER.get()?(&program.words)?;
-            decode_relocatable(&packet)
+            let code = decode_relocatable(&packet)?;
+            if object {
+                Some(code)
+            } else {
+                code.for_x86_jit()
+            }
         } else {
             Some(MachineCode {
                 bytes: encode(&program.words)?,
@@ -4278,22 +4720,139 @@ fn encode_integer_block(
     emit(primary).or_else(|| fallback.and_then(emit))
 }
 
-/// Defines one already-lowered function. JIT and instrumented/observed
-/// compilation pass `try_machine = false` and keep their existing path.
+/// Define a plain object function from the Vesper driver's finalized IR.
+/// The caller delegates unsupported functions to its usual compiler.
+pub fn define_object_if_supported(
+    module: &mut dyn cranelift_module::Module,
+    id: cranelift_module::FuncId,
+    context: &cranelift_codegen::Context,
+) -> Option<Result<usize, String>> {
+    define_if_supported(module, id, context, super::DefinitionLinkage::Object)
+}
+
+fn define_if_supported(
+    module: &mut dyn cranelift_module::Module,
+    id: cranelift_module::FuncId,
+    context: &cranelift_codegen::Context,
+    linkage: super::DefinitionLinkage,
+) -> Option<Result<usize, String>> {
+    let code = encode_integer_block(
+        module.isa(),
+        &context.func,
+        Some(module.declarations()),
+        linkage,
+    )?;
+    Some((|| {
+        context.verify_if(module.isa()).map_err(|e| e.to_string())?;
+        let alignment = u64::from(module.isa().function_alignment().minimum);
+        module
+            .define_function_bytes(id, alignment, &code.bytes, &code.relocations)
+            .map_err(|e| e.to_string())?;
+        Ok(code.bytes.len())
+    })())
+}
+
+/// Defines one already-lowered function. Instrumented and observed
+/// compilation need the original code generator's metadata.
 pub(super) fn define(
     module: &mut impl cranelift_module::Module,
     id: cranelift_module::FuncId,
     context: &mut cranelift_codegen::Context,
-    try_machine: bool,
+    linkage: Option<super::DefinitionLinkage>,
 ) -> Result<(), String> {
-    let definition = if try_machine
-        && let Some(code) =
-            encode_integer_block(module.isa(), &context.func, Some(module.declarations()))
+    if let Some(result) =
+        linkage.and_then(|linkage| define_if_supported(module, id, context, linkage))
     {
-        let alignment = u64::from(module.isa().function_alignment().minimum);
-        module.define_function_bytes(id, alignment, &code.bytes, &code.relocations)
-    } else {
-        module.define_function(id, context)
-    };
-    definition.map_err(|error| error.to_string())
+        return result.map(|_| ());
+    }
+    module
+        .define_function(id, context)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod jit_relocation_tests {
+    use super::*;
+
+    #[test]
+    fn x86_local_data_address_loads_the_absolute_pointer_literal() {
+        let code = MachineCode {
+            bytes: vec![0x4c, 0x8d, 0x1d, 0, 0, 0, 0, 0xc3],
+            relocations: vec![ModuleReloc {
+                offset: 3,
+                kind: Reloc::X86PCRel4,
+                name: ModuleRelocTarget::user(DATA_NAMESPACE, 0),
+                addend: -REL32_BYTES,
+            }],
+        }
+        .for_x86_jit()
+        .unwrap();
+        assert_eq!(
+            code.bytes,
+            [0x4c, 0x8b, 0x1d, 1, 0, 0, 0, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(code.relocations[0].offset, 8);
+        assert_eq!(code.relocations[0].kind, Reloc::Abs8);
+    }
+
+    #[test]
+    fn arm64_calls_tail_calls_and_symbol_addresses_bind_to_local_literals() {
+        // bl, b, adrp x3, ldr x3,[x3], ret.
+        let input = [
+            0x94000000u32,
+            0x14000000,
+            0x90000003,
+            0xf9400063,
+            0xd65f03c0,
+        ];
+        let call = ModuleRelocTarget::user(FUNCTION_NAMESPACE, 1);
+        let data = ModuleRelocTarget::user(DATA_NAMESPACE, 2);
+        let records = [
+            (0, Reloc::Arm64Call, call.clone()),
+            (4, Reloc::Arm64Call, call.clone()),
+            (8, Reloc::Aarch64AdrGotPage21, data.clone()),
+            (12, Reloc::Aarch64Ld64GotLo12Nc, data.clone()),
+        ];
+        let code = MachineCode {
+            bytes: input.into_iter().flat_map(u32::to_le_bytes).collect(),
+            relocations: records
+                .into_iter()
+                .map(|(offset, kind, name)| ModuleReloc {
+                    offset,
+                    kind,
+                    name,
+                    addend: 0,
+                })
+                .collect(),
+        }
+        .for_aarch64_jit()
+        .unwrap();
+        let (instructions, trailing) = code.bytes.as_chunks::<{ size_of::<u32>() }>();
+        assert!(trailing.is_empty());
+        let words: Vec<_> = instructions
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        assert_eq!(
+            words,
+            [
+                0x94000006, 0x14000009, 0x58000183, 0xd503201f, 0xd65f03c0, 0, 0x58000050,
+                0xd61f0200, 0, 0, 0x58000050, 0xd61f0200, 0, 0, 0, 0,
+            ]
+        );
+        let patches: Vec<_> = code
+            .relocations
+            .into_iter()
+            .map(|r| (r.offset, r.kind, r.name.to_string()))
+            .collect();
+        assert_eq!(
+            patches,
+            [
+                (32, Reloc::Abs8, call.to_string()),
+                (48, Reloc::Abs8, call.to_string()),
+                (56, Reloc::Abs8, data.to_string())
+            ]
+        );
+    }
 }

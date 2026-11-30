@@ -9,12 +9,12 @@ use self::machine::{
     INTEGER_CELL_BITS, Machine, MAX_LINEARIZED_BRANCHES, MIN_DUPLICATED_INSTRUCTIONS_FOR_CFG,
     NO_VALUE, OP_BLOCK_LABEL, OP_BLOCK_RETURN, OP_BRANCH_BLOCK, OP_BRANCH_LABEL, OP_BRANCH_TABLE,
     OP_BRANCH_TABLE_TARGET, OP_BRANCH_ZERO, OP_EARLY_RETURN, OP_EDGE_LABEL, OP_FLOAT_RETURN,
-    OP_FLOAT_STACK_LOAD, OP_JUMP_LABEL, OP_RETURN_PAIR, OP_STACK_LOAD, OP_STACK_SLOT,
-    OP_STACK_STORE_QWORD, OP_TRAP, RETURN_VALUE, ARGUMENT_COUNT, STACK_PROBE_INTERVAL, TRAP_VALUE,
-    Target, U32_MAX, Values, WIDE_INTEGER_CELLS, WINDOWS_ABI, aarch64_arguments, copy_u64s,
-    copy_u8s, copy_values, entry_values, float_width, integer_return_cells, integer_width,
-    layout_has_stack, new_values, no_layout, return_of, returns_float, vty, windows_signature,
-    x86_argument_cells
+    OP_FLOAT_STACK_LOAD, OP_JUMP_LABEL, OP_RETURN_PAIR, OP_STACK_ADDRESS, OP_STACK_LOAD,
+    OP_STACK_SLOT, OP_VECTOR_LOAD, OP_VECTOR_STORE, vector_type, OP_STACK_STORE_QWORD, OP_TRAP,
+    RETURN_VALUE, ARGUMENT_COUNT, STACK_PROBE_INTERVAL, TRAP_VALUE, Target, U32_MAX, Values,
+    WIDE_INTEGER_CELLS, WINDOWS_ABI, aarch64_arguments, copy_u64s, copy_u8s, copy_values,
+    entry_values, float_width, integer_return_cells, integer_width, layout_has_stack, new_values,
+    no_layout, return_of, returns_float, vty, windows_signature, x86_argument_cells
 };
 use self::machine_ops::{direct_call, emit_block, stack_store_op};
 use self::types::{TY_I128, TY_I32};
@@ -230,7 +230,7 @@ fn edge(in f: Func, d: u32, inout values: Values) -> u32 {
         let param = f.param(target, n32(k));
         let raw = u32_at(in f.args, wrapping_add(w(dest.a0), k));
         let ty = vty(in f, raw);
-        if (ty != TY_I128 && integer_width(ty) == 0 && float_width(ty) == 0)
+        if (ty != TY_I128 && !vector_type(ty) && integer_width(ty) == 0 && float_width(ty) == 0)
             || vty(in f, param) != ty
         {
             return NONE;
@@ -359,7 +359,7 @@ fn path_exit(
         return (EXIT_NONE, 0, 0);
     }
     let row = f.inst(terminator);
-    if row.cat == Cat::BrTable {
+    if row.cat == Cat::BrTable || (m.float_return && m.emits_trap(in f, terminator)) {
         m.needs_cfg = true;
         return (EXIT_NONE, 0, 0);
     }
@@ -431,6 +431,11 @@ fn store_cfg_value(
     let low = values.lo(value);
     if low == ABSENT {
         return false;
+    }
+    if vector_type(ty) {
+        let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
+        let stored = m.append(OP_VECTOR_STORE, address, low, 0);
+        return true;
     }
     if ty == TY_I128 {
         let high = values.hi(value);
@@ -700,7 +705,7 @@ fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
         let value = u32_at(in c.home_values, h);
         let ty = f.value_type(value);
         let mut width: u64 = 1;
-        if ty == TY_I128 {
+        if ty == TY_I128 || vector_type(ty) {
             width = WIDE_INTEGER_CELLS;
         } else if integer_width(ty) == 0 && float_width(ty) == 0 {
             return false;
@@ -815,6 +820,11 @@ fn cfg_reload(
         let offset = u64_at(in c.homes, w(value));
         if offset == ABSENT {
             return false;
+        }
+        if vector_type(ty) {
+            let address = m.append(OP_STACK_ADDRESS, slot, offset, 0);
+            values.set_lo(value, m.append(OP_VECTOR_LOAD, address, 0, 0));
+            continue;
         }
         let mut width = INTEGER_CELL_BITS;
         if ty != TY_I128 {
@@ -1207,9 +1217,6 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
             let fr = m.append(OP_FLOAT_RETURN, 0, 0, 0);
         }
     } else if kind == EXIT_TRAP {
-        if float_return {
-            return declined(in m);
-        }
         set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
         let trapped = m.append(OP_TRAP, return_cells, 0, 0);
     } else if m.needs_cfg {

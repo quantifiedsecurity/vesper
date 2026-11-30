@@ -55,7 +55,7 @@ pub struct MutantPlan {
 }
 
 /// Indirect function-pointer dispatch table entry for hot-swapping mutants in
-/// one shared `JITModule`.
+/// one shared native code module.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutantDispatchSlot {
     /// Index into the module-owned `AtomicPtr<u8>` dispatch table.

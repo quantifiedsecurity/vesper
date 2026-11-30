@@ -5,9 +5,9 @@ use cranelift_codegen::{
     settings,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 use vesper::native::machine::x86_64_block_words;
+use vesper_native_link::module::Jit;
 
 fn store_bits(b: &mut FunctionBuilder<'_>, ty: Type, output: Value, index: usize, value: Value) {
     let [low, high] = if ty == types::I128 {
@@ -36,10 +36,7 @@ fn scalar_and_wide_bit_operations_match_cranelift_with_and_without_popcnt() {
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
 
     for ty in [types::I8, types::I16, types::I32, types::I64, types::I128] {
         let mut context = module.make_context();
@@ -103,7 +100,7 @@ fn scalar_and_wide_bit_operations_match_cranelift_with_and_without_popcnt() {
         let zeros = cursor.ins().clz(unsigned);
         cursor.func.dfg.replace(cls).iadd_imm(zeros, -1);
         module.define_function(ids[0], &mut context).unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
         let width = ty.bits();
         let padding = u128::BITS - width;
         let mask = u128::MAX >> padding;
@@ -136,7 +133,7 @@ fn scalar_and_wide_bit_operations_match_cranelift_with_and_without_popcnt() {
             ]
             .map(|value| [value as u64, (value >> u64::BITS) as u64]);
             for &id in &ids {
-                let entry = module.get_finalized_function(id);
+                let entry = module.function(id).unwrap();
                 let run = unsafe { std::mem::transmute::<*const u8, Entry>(entry) };
                 let mut output = [[u64::MAX; 2]; RESULTS];
                 unsafe {
@@ -150,7 +147,7 @@ fn scalar_and_wide_bit_operations_match_cranelift_with_and_without_popcnt() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -163,10 +160,7 @@ fn scalar_and_wide_rotates_complements_and_min_max_match_cranelift() {
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
     for ty in [types::I8, types::I16, types::I32, types::I64, types::I128] {
         let mut context = module.make_context();
         context.func.signature.params = vec![AbiParam::new(types::I64); 6];
@@ -243,7 +237,7 @@ fn scalar_and_wide_rotates_complements_and_min_max_match_cranelift() {
             }
         }
         module.define_function(reference, &mut context).unwrap();
-        module.finalize_definitions().unwrap();
+        module.finalize().unwrap();
 
         let width = ty.bits();
         let mask = u128::MAX >> (u128::BITS - width);
@@ -286,7 +280,7 @@ fn scalar_and_wide_rotates_complements_and_min_max_match_cranelift() {
                 ]
                 .map(|value| [value as u64, (value >> u64::BITS) as u64]);
                 for id in [reference, candidate] {
-                    let entry = module.get_finalized_function(id);
+                    let entry = module.function(id).unwrap();
                     let run = unsafe { std::mem::transmute::<*const u8, Entry>(entry) };
                     let mut result = [[u64::MAX; 2]; RESULTS];
                     unsafe {
@@ -304,5 +298,5 @@ fn scalar_and_wide_rotates_complements_and_min_max_match_cranelift() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }

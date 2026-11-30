@@ -1,7 +1,24 @@
-use @vesper/check-data::types::{TyKind, TyMode, TyPass};
-use @vesper/check-data::util::{add, inc, n32, u32_at, w};
-use @vesper/check-data::world::{Adt, Variant, set_by_symbol};
-use @vesper/hybrid-native-backend::elf::{x86_text_object};
+use self::integer_bounds::{
+    IntegerBounds, low_bits_mask, sign_bit, bounds_include, arithmetic_bounds
+};
+use self::call_graph::{
+    ArithmeticExit, ArithmeticFault, CallGraph, CallTarget, ClauseCaptures, FailExit, NativeImport,
+    TailOperation, import_symbol, needs_environment
+};
+use self::abi::{ScalarKind, abi_width, is_aggregate, is_float, is_integer, is_signed, scalar_kind};
+use self::abi::{
+    ENUM_TAG_CELLS, EnumVariant, enum_cells, enum_field_kind, enum_variant, instantiated_field_type,
+    product_adt, product_count, product_field_type, struct_variant
+};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
+use @vesper/check-data::world::{set_by_symbol};
+use @vesper/hybrid-native-backend::elf::{text_object};
+use @vesper/hybrid-native-backend::macho::{write_x86_text};
+use @vesper/hybrid-native-backend::aarch64::{
+    ARGUMENT_REGISTERS as AARCH64_ARGUMENTS, call_layout as aarch64_call_layout,
+    encode as encode_aarch64
+};
 use @vesper/hybrid-native-backend::scalar::{
     ADD, AND, BLOCK_LABEL, BLOCK_RETURN, BRANCH_BLOCK, CALL, CALL_ARGUMENT, CALL_FLOAT, COMPARE,
     COMPARE_BYTE, COMPARE_DWORD, COMPARE_IMMEDIATE, COMPARE_WORD, CONSTANT, EQUAL, FLOAT_ABS,
@@ -19,18 +36,24 @@ use @vesper/hybrid-native-backend::scalar::{
     FLOAT_TO_SIGNED_SAT, FLOAT_TO_UNSIGNED_SAT, SIGNED_TO_FLOAT, UNSIGNED_TO_FLOAT
 };
 use @vesper/hybrid-native-backend::x86_64::{
-    ALL_REGISTER_BITS, BYTE_BITS, DWORD_BITS, FLOAT_EQUAL, FLOAT_GREATER, FLOAT_GREATER_EQUAL,
-    FLOAT_LESS, FLOAT_LESS_EQUAL, FLOAT_NOT_EQUAL, QWORD_BITS, WORD_BITS
+    ALL_REGISTER_BITS, ARGUMENTS, BYTE_BITS, DWORD_BITS, FLOAT_EQUAL, FLOAT_GREATER,
+    FLOAT_GREATER_EQUAL, FLOAT_LESS, FLOAT_LESS_EQUAL, FLOAT_NOT_EQUAL, QWORD_BITS, WORD_BITS
 };
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, Tag, Term};
-use @vesper/place-ir-lower::ast::{FnR};
-use @vesper/place-ir-lower::lower::{L};
+use @vesper/place-ir-lower::ast::{FnR, Hd, X_CLOSURE};
+use @vesper/place-ir-lower::lower::{FIELD_PATH_SEPARATOR, L};
 use @vesper/hybrid-native-backend::scalar::{
-    CALL_VOID, DISP32_MASK, FLOAT_LOAD, FLOAT_STORE32, FLOAT_STORE64, LOAD, STACK_ADDRESS,
-    STORE_QWORD, ROTATE_LEFT_REGISTER, ROTATE_RIGHT, ROTATE_RIGHT_REGISTER
+    CALL_STACK_ARGUMENT, CALL_VOID, DISP32_MASK, FLOAT_LOAD, FLOAT_STORE32, FLOAT_STORE64,
+    FUNCTION_GOT, INDIRECT_CALL, STACK_ARGUMENT, LOAD, STACK_ADDRESS, STORE_QWORD,
+    ROTATE_LEFT_REGISTER, ROTATE_RIGHT, ROTATE_RIGHT_REGISTER
 };
 use @vesper/hybrid-native-backend::scalar::{
     COMPARE_BYTE_IMMEDIATE, COMPARE_DWORD_IMMEDIATE, COMPARE_WORD_IMMEDIATE
+};
+use @vesper/hybrid-native-backend::scalar::{
+    BRANCH_ZERO, EARLY_RETURN, OVERFLOW_FLAG, TRAP, TRAP_VALUE, SIGNED_ADD_OVERFLOW,
+    SIGNED_SUB_OVERFLOW, SIGNED_MUL_OVERFLOW, UNSIGNED_ADD_OVERFLOW, UNSIGNED_SUB_OVERFLOW,
+    UNSIGNED_MUL_OVERFLOW
 };
 use @vesper/stage2::float_math::{
     BINARY_FLOAT_ARGUMENTS, FUSED_FLOAT_ARGUMENTS, FloatMath, NEAREST_PREFIX, SATURATING_PREFIX,
@@ -59,13 +82,19 @@ const READ_PASS: u64 = 2;
 const READ_PROJECTIONS: u64 = 3;
 const BIND_PATTERN: u64 = 1;
 const PATTERN_HEADER_WORDS: u64 = 3;
+const NAMED_FIELD_HEADER_WORDS: u64 = 1 + PATTERN_HEADER_WORDS;
+const LITERAL_PATTERN_WORDS: u64 = PATTERN_HEADER_WORDS + LITERAL_WORDS;
+const RANGE_PATTERN_WORDS: u64 = PATTERN_HEADER_WORDS
+    + LITERAL_PATTERN_WORDS
+    + LITERAL_PATTERN_WORDS;
 const CONSTRUCTOR_PATTERN_NAME: u64 = PATTERN_HEADER_WORDS;
 const CONSTRUCTOR_PATTERN_COUNT: u64 = 5;
 const CONSTRUCTOR_PATTERN_FIELDS: u64 = 6;
 const BIND_NAME: u64 = BIND_PATTERN + PATTERN_HEADER_WORDS;
-const ENUM_TAG_CELLS: u64 = 1;
-const PATH_SEPARATOR: u8 = 58;
-const PATH_SEPARATOR_BYTES: u64 = 2;
+const RESULT_VARIANTS: u32 = 2;
+const RESULT_TYPE_ARGUMENTS: u64 = 2;
+const RESULT_OK_TYPE: u64 = 0;
+const RESULT_ERROR_TYPE: u64 = 1;
 const WRITE_WORDS: u64 = 3;
 const WRITE_OPERATOR: u64 = 1;
 const WRITE_VALUE: u64 = 2;
@@ -98,9 +127,10 @@ const ARGUMENT_WORDS: u64 = 4;
 const ARGUMENT_VALUE: u64 = 1;
 const ARGUMENT_ROOT: u64 = 2;
 const ARGUMENT_PATH: u64 = 3;
-// A supported function has no parameter projections, bounds, or captures.
+// A parameter's projection paths follow its projection count in the header.
 const PARAMETER_WORDS: u64 = 6;
-const VALUE_TYPES_COUNT: u64 = 4;
+const PARAMETER_PROJECTIONS: u64 = 2;
+const EXTERNAL_CAPTURES_COUNT: u64 = 3;
 const VALUE_TYPE_WORDS: u64 = 2;
 const WRAPPING_CONVERSION_PREFIX: Str = "wrapping_";
 const WIDEN_CONVERSION_PREFIX: Str = "widen_";
@@ -121,27 +151,6 @@ const F32_DISCARDED_BITS: u64 = F64_FRACTION_BITS - F32_FRACTION_BITS;
 const F32_INFINITY_BITS: u64 = F32_EXPONENT_MASK << F32_FRACTION_BITS;
 const F32_NAN_QUIET_BIT: u64 = 1 << (F32_FRACTION_BITS - 1);
 
-enum ScalarKind: _ {
-    Unsupported = 0,
-    U64 = 1,
-    I64 = 2,
-    Bool = 3,
-    Unit = 4,
-    U8 = 5,
-    I8 = 6,
-    U16 = 7,
-    I16 = 8,
-    U32 = 9,
-    I32 = 10,
-    Usize = 11,
-    Isize = 12,
-    F32 = 13,
-    F64 = 14,
-    Tuple = 15,
-    Struct = 16,
-    Enum = 17,
-}
-
 enum Assignment: _ {
     Unsupported = 0,
     Replace = 1,
@@ -152,82 +161,16 @@ enum Assignment: _ {
     Remainder = 6,
 }
 
-enum NativeImport: _ {
-    None = 0,
-    Fmod = 1,
-    Fmodf = 2,
-    Floor = 3,
-    Floorf = 4,
-    Ceil = 5,
-    Ceilf = 6,
-    Trunc = 7,
-    Truncf = 8,
-    Round = 9,
-    Roundf = 10,
-    Fma = 11,
-    Fmaf = 12,
-    Count = 13,
-}
-
-fn import_symbol(imported: u64) -> Str {
-    match imported {
-        NativeImport::Fmod => "fmod",
-        NativeImport::Fmodf => "fmodf",
-        NativeImport::Floor => "floor",
-        NativeImport::Floorf => "floorf",
-        NativeImport::Ceil => "ceil",
-        NativeImport::Ceilf => "ceilf",
-        NativeImport::Trunc => "trunc",
-        NativeImport::Truncf => "truncf",
-        NativeImport::Round => "round",
-        NativeImport::Roundf => "roundf",
-        NativeImport::Fma => "fma",
-        NativeImport::Fmaf => "fmaf",
-        _ => "",
+fn resume_arity(op: TailOperation) -> u64 {
+    if op.state_kind == ScalarKind::Unsupported {
+        1
+    } else {
+        STATEFUL_RESUME_ARITY
     }
 }
 
-copy struct CallTarget {
-    function: u64,
-    imported: u64,
-}
-
-struct CallGraph {
-    indices: ChunkSeq[u64],
-    imports: ChunkSeq[u64],
-    pending: ChunkSeq[CallTarget],
-}
-
-impl CallGraph {
-    fn discover(inout self, index: u64) -> u64 {
-        let existing = self.indices.try_get(index).unwrap_or(NO_VALUE);
-        if existing != NO_VALUE {
-            return existing;
-        }
-        let id = self.pending.len();
-        if !self.indices.try_set(index, id) {
-            return NO_VALUE;
-        }
-        self.pending.push(CallTarget { function: index, imported: NativeImport::None });
-        id
-    }
-
-    fn discover_import(inout self, imported: u64) -> u64 {
-        if self.imports.len() == 0 {
-            self.imports.resize(NativeImport::Count, NO_VALUE);
-        }
-        let existing = self.imports.try_get(imported).unwrap_or(NO_VALUE);
-        if existing != NO_VALUE {
-            return existing;
-        }
-        let id = self.pending.len();
-        if !self.imports.try_set(imported, id) {
-            return NO_VALUE;
-        }
-        self.pending.push(CallTarget { function: NO_VALUE, imported: imported });
-        id
-    }
-}
+const STATEFUL_RESUME_ARITY: u64 = 2;
+const HANDLE_STATE_VALUE: u64 = 1;
 
 copy struct Value {
     owner: u64,
@@ -253,9 +196,17 @@ copy struct LocalValue {
 }
 
 struct Function {
+    integer_registers: u64,
+    aarch64: bool,
     arguments: u64,
     gp_arguments: u64,
+    incoming_stack_arguments: u64,
     result: u8,
+    handler: Option[FailExit],
+    operation: Option[TailOperation],
+    operation_environment: bool,
+    continuation_return: u64,
+    exited: bool,
     words: ChunkSeq[u64],
     values: ChunkSeq[Value],
     kinds: ChunkSeq[u8],
@@ -269,6 +220,7 @@ struct Function {
     products: ChunkSeq[Product],
     call_result_bytes: u64,
     call_argument_bytes: u64,
+    capture_bytes: u64,
     forwards_call_result: bool,
     mutable_slots: ChunkSeq[u32],
     mutable_values: ChunkSeq[LocalValue],
@@ -318,8 +270,17 @@ impl Function {
         }
     }
 
+    fn machine_result(in self) -> u8 {
+        if let Option::Some(route) = self.handler {
+            if !route.propagating {
+                return route.result_kind;
+            }
+        }
+        self.result
+    }
+
     fn return_layout(in self) -> u64 {
-        if is_float(self.result) {
+        if is_float(self.machine_result()) {
             FLOAT_RETURN_LAYOUT
         } else {
             SCALAR_RESULTS
@@ -371,7 +332,7 @@ impl Function {
     }
 
     fn call_result_home(in self) -> u64 {
-        let result_bytes = if is_aggregate(self.result) && self.blocks.len() > 1 {
+        let result_bytes = if self.saves_result_pointer() {
             HOME_BYTES
         } else {
             0
@@ -381,6 +342,70 @@ impl Function {
 
     fn call_argument_home(in self) -> u64 {
         add(self.call_result_home(), self.call_result_bytes)
+    }
+    fn error_home(in self) -> u64 {
+        add(self.call_argument_home(), self.call_argument_bytes)
+    }
+
+    fn abort_flag_home(in self) -> u64 {
+        add(self.error_home(), HOME_BYTES)
+    }
+
+    fn abort_pointer_home(in self) -> u64 {
+        add(self.abort_value_home(), HOME_BYTES)
+    }
+
+    fn abort_value_home(in self) -> u64 {
+        add(self.abort_flag_home(), HOME_BYTES)
+    }
+
+    fn saves_result_pointer(in self) -> bool {
+        is_aggregate(self.machine_result()) && (self.blocks.len() > 1 || self.handler.is_some())
+    }
+
+    // Every checked call in an aggregate handler forwards the final destination.
+    // The callee's own result buffer can hold a different, intermediate value.
+    fn handler_result_pointer(inout self, route: FailExit) -> u64 {
+        if route.propagating {
+            let home = self.abort_pointer_home();
+            let control = self.load_cell(home, ScalarKind::U64);
+            self.record(LOAD, control, HOME_BYTES, QWORD_BITS)
+        } else {
+            let home = self.result_home();
+            self.load_cell(home, ScalarKind::U64)
+        }
+    }
+
+    fn environment_home(in self) -> u64 {
+        add(self.abort_pointer_home(), HOME_BYTES)
+    }
+
+    fn capture_home(in self) -> u64 {
+        if self.handler.is_some() || self.operation_environment {
+            add(self.environment_home(), HOME_BYTES)
+        } else {
+            self.error_home()
+        }
+    }
+
+    fn abort_result(inout self, route: FailExit, handled: u64) -> u64 {
+        if !route.propagating {
+            return handled;
+        }
+        let offset = self.abort_pointer_home();
+        let pointer = self.load_cell(offset, ScalarKind::U64);
+        let raised = self.record(CONSTANT, 1, 0, 0);
+        self.store_addressed(pointer, raised, ScalarKind::U64, 0);
+        if route.result_kind != ScalarKind::Unit && !is_aggregate(route.result_kind) {
+            self.store_addressed(pointer, handled, route.result_kind, HOME_BYTES);
+        }
+        // The caller takes the handler result from the frame, so the ordinary
+        // return register only has to satisfy this function's calling convention.
+        if is_float(self.result) {
+            self.record(FLOAT_CONSTANT, 0, 0, abi_width(self.result))
+        } else {
+            self.record(CONSTANT, 0, 0, 0)
+        }
     }
 
     fn label(in self, block: u64) -> u64 {
@@ -612,129 +637,63 @@ fn integer_comparison(in low: L, symbol: u32, kind: u8) -> u64 {
     }
 }
 
-fn is_integer(kind: u8) -> bool {
-    kind != ScalarKind::Bool && !is_float(kind) && abi_width(kind) != 0
-}
-
-fn is_float(kind: u8) -> bool {
-    kind == ScalarKind::F32 || kind == ScalarKind::F64
-}
-
-fn is_signed(kind: u8) -> bool {
-    kind == ScalarKind::I8
-        || kind == ScalarKind::I16
-        || kind == ScalarKind::I32
-        || kind == ScalarKind::I64
-        || kind == ScalarKind::Isize
-}
-
-fn abi_width(kind: u8) -> u64 {
-    match kind {
-        ScalarKind::Bool | ScalarKind::U8 | ScalarKind::I8 => BYTE_BITS,
-        ScalarKind::U16 | ScalarKind::I16 => WORD_BITS,
-        ScalarKind::U32 | ScalarKind::I32 | ScalarKind::F32 => DWORD_BITS,
-        ScalarKind::U64 | ScalarKind::I64 | ScalarKind::Usize | ScalarKind::Isize
-        | ScalarKind::F64 =>
-            QWORD_BITS,
-        _ => 0,
+// A closed Fail row needs no evidence at runtime when every reachable
+// operation is proven to return normally by the instruction lowering.
+fn direct_call_effects(in low: L, effects: u32, operation: Option[TailOperation]) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 {
+        return false;
     }
-}
-
-fn scalar_kind(in low: L, ty: u32) -> u8 {
-    if ty == low.ctx.types.unit {
-        return ScalarKind::Unit;
-    }
-    let node = low.ctx.types.node(ty);
-    if node.kind == TyKind::Tuple {
-        return if node.n == 0 {
-            ScalarKind::Unit
-        } else {
-            ScalarKind::Tuple
-        };
-    }
-    if node.kind != TyKind::Named {
-        return ScalarKind::Unsupported;
-    }
-    if node.n != 0 {
-        let adt = low.ctx.world.adt(low.ctx.world.lookup(node.name));
-        return if adt.is_enum && adt.vn != 0 && adt.gn == node.n && adt.mode != TyMode::Linear {
-            ScalarKind::Enum
-        } else {
-            ScalarKind::Unsupported
-        };
-    }
-    let k = low.ctx.world.k;
-    if node.name == k.u64_ {
-        ScalarKind::U64
-    } else if node.name == k.i64_ {
-        ScalarKind::I64
-    } else if node.name == k.bool_ {
-        ScalarKind::Bool
-    } else if node.name == k.unit {
-        ScalarKind::Unit
-    } else if node.name == k.u8_ {
-        ScalarKind::U8
-    } else if node.name == k.i8_ {
-        ScalarKind::I8
-    } else if node.name == k.u16_ {
-        ScalarKind::U16
-    } else if node.name == k.i16_ {
-        ScalarKind::I16
-    } else if node.name == k.u32_ {
-        ScalarKind::U32
-    } else if node.name == k.i32_ {
-        ScalarKind::I32
-    } else if node.name == k.usize_ {
-        ScalarKind::Usize
-    } else if node.name == k.isize_ {
-        ScalarKind::Isize
-    } else if node.name == k.f32_ {
-        ScalarKind::F32
-    } else if node.name == k.f64_ {
-        ScalarKind::F64
-    } else {
-        let adt = low.ctx.world.adt(low.ctx.world.lookup(node.name));
-        if adt.is_enum && adt.vn != 0 && adt.gn == 0 && adt.mode != TyMode::Linear {
-            ScalarKind::Enum
-        } else if adt.vn == 1 && adt.gn == 0 && !adt.is_enum && adt.mode == TyMode::Copy {
-            ScalarKind::Struct
-        } else {
-            ScalarKind::Unsupported
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if low.ctx.names.spells(effect.name, in "Fail".as_bytes()) {
+            continue;
         }
+        match operation {
+            Option::Some(op) => if effect.name != op.effect || effect.label != 0 || effect.n != 0 {
+                return false;
+            },
+            Option::None => return false,
+        };
     }
+    true
 }
 
-fn is_aggregate(kind: u8) -> bool {
-    kind == ScalarKind::Tuple || kind == ScalarKind::Struct || kind == ScalarKind::Enum
-}
-
-fn sysv_signature(in low: L, f: FnR) -> bool {
+fn sysv_signature(in low: L, f: FnR, operation: Option[TailOperation]) -> bool {
     let result = scalar_kind(in low, f.result);
     let buffer = is_aggregate(result);
     let arguments = add(f.param_count, if buffer { 1 } else { 0 });
     if !f.has_body
         || f.generic_count != 0
-        || f.ext_count != 0
         || arguments > MAX_ARGUMENTS
         || result == ScalarKind::Unsupported
-        || f.effects != low.ctx.types.empty_row
+        || !direct_call_effects(in low, f.effects, operation)
     {
         return false;
     }
-    let mut floats: u64 = 0;
+    for i in 0..f.ext_count {
+        let source = argument_value(in low, f, low.ast.ext(add(f.ext_start, i)));
+        if source == NO_VALUE {
+            return false;
+        }
+        let kind = scalar_kind(in low, low.ast.param(add(f.param_start, source)).ty);
+        if abi_width(kind) == 0 && kind != ScalarKind::Unit && !is_aggregate(kind) {
+            return false;
+        }
+    }
     for index in 0..f.param_count {
         let p = low.ast.param(add(f.param_start, index));
         let kind = scalar_kind(in low, p.ty);
-        if p.proj_count != 0
-            || (abi_width(kind) == 0 && (!is_aggregate(kind) || p.pass == TyPass::Inout))
+        let record_loan = p.pass == TyPass::Inout && flat_record_cells(in low, p.ty) != 0;
+        if (p.proj_count != 0 && !record_loan)
+            || (abi_width(kind) == 0
+                && !record_loan
+                && (p.pass == TyPass::Inout || (kind != ScalarKind::Unit && !is_aggregate(kind))))
         {
             return false;
         }
-        if p.pass != TyPass::Inout && is_float(kind) {
-            floats = inc(floats);
-        }
     }
-    floats <= XMM_ARGUMENTS
+    true
 }
 
 fn argument_value(in low: L, f: FnR, root: u32) -> u64 {
@@ -746,113 +705,23 @@ fn argument_value(in low: L, f: FnR, root: u32) -> u64 {
     NO_VALUE
 }
 
-fn struct_variant(in low: L, ty: u32) -> Variant {
-    low.ctx.world.variant(w(product_adt(in low, ty).va))
-}
-
-fn product_adt(in low: L, ty: u32) -> Adt {
-    let node = low.ctx.types.node(ty);
-    low.ctx.world.adt(low.ctx.world.lookup(node.name))
-}
-
-copy struct EnumVariant {
-    ordinal: u64,
-    variant: Variant,
-}
-
-fn constructor_name(in low: L, name: u32, short: u32) -> bool {
-    let size = low.ctx.names.size(name);
-    let suffix = low.ctx.names.size(short);
-    if size < suffix {
-        return false;
-    }
-    let start = wrapping_sub(size, suffix);
-    if start != 0
-        && (start <= PATH_SEPARATOR_BYTES
-            || low.ctx.names.byte(name, wrapping_sub(start, 1)) != PATH_SEPARATOR
-            || low.ctx.names.byte(name, wrapping_sub(start, PATH_SEPARATOR_BYTES))
-                != PATH_SEPARATOR)
+fn function_item_matches(in low: L, f: FnR, ty: u32) -> bool {
+    let arrow = low.ctx.types.node(ty);
+    if arrow.kind != TyKind::Fn
+        || w(arrow.n) != f.param_count
+        || arrow.r != f.result
+        || (f.effects != low.ctx.types.empty_row && arrow.r2 != f.effects)
+        || !sysv_signature(in low, f, Option::None)
     {
         return false;
     }
-    for i in 0..suffix {
-        if low.ctx.names.byte(name, add(start, i)) != low.ctx.names.byte(short, i) {
+    for i in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, i));
+        if low.ctx.types.arg(ty, i) != p.ty || low.ctx.types.param_pass(ty, i) != p.pass {
             return false;
         }
     }
     true
-}
-
-fn enum_variant(in low: L, ty: u32, name: u32) -> Option[EnumVariant] {
-    let adt = product_adt(in low, ty);
-    for ordinal in 0..w(adt.vn) {
-        let variant = low.ctx.world.variant(add(w(adt.va), ordinal));
-        if constructor_name(in low, name, variant.name) {
-            return Option::Some(EnumVariant { ordinal: ordinal, variant: variant });
-        }
-    }
-    Option::None
-}
-
-// Scalar payloads need only the direct type-parameter substitution. Composite
-// fields still fall back, so no new type nodes are needed here.
-fn enum_field_kind(in low: L, ty: u32, field: u32) -> u8 {
-    let adt = product_adt(in low, ty);
-    if adt.gn != 0 {
-        let node = low.ctx.types.node(field);
-        if node.kind == TyKind::Named && node.n == 0 {
-            for i in 0..w(adt.gn) {
-                let generic = low.ctx.world.generic(add(w(adt.ga), i));
-                if !generic.row && generic.name == node.name {
-                    return scalar_kind(in low, low.ctx.types.arg(ty, i));
-                }
-            }
-        }
-    }
-    scalar_kind(in low, field)
-}
-
-// The native enum layout is one tag word and enough cells for its largest payload.
-fn enum_cells(in low: L, ty: u32) -> u64 {
-    let adt = product_adt(in low, ty);
-    let mut payload: u64 = 0;
-    for i in 0..w(adt.vn) {
-        let variant = low.ctx.world.variant(add(w(adt.va), i));
-        for field in 0..w(variant.fc) {
-            let kind = enum_field_kind(
-                in low,
-                ty,
-                low.ctx.world.field(add(w(variant.fa), field)).ty
-            );
-            if abi_width(kind) == 0 && kind != ScalarKind::Unit {
-                return 0;
-            }
-        }
-        if w(variant.fc) > payload {
-            payload = w(variant.fc);
-        }
-    }
-    add(ENUM_TAG_CELLS, payload)
-}
-
-fn product_count(in low: L, ty: u32) -> u64 {
-    let node = low.ctx.types.node(ty);
-    if node.kind == TyKind::Tuple {
-        w(node.n)
-    } else if product_adt(in low, ty).is_enum {
-        enum_cells(in low, ty)
-    } else {
-        w(struct_variant(in low, ty).fc)
-    }
-}
-
-fn product_field_type(in low: L, ty: u32, field: u64) -> u32 {
-    if low.ctx.types.kind(ty) == TyKind::Tuple {
-        low.ctx.types.arg(ty, field)
-    } else {
-        let variant = struct_variant(in low, ty);
-        low.ctx.world.field(add(w(variant.fa), field)).ty
-    }
 }
 
 fn struct_member(in low: L, inst: InstRow, name: u32) -> u64 {
@@ -920,7 +789,7 @@ fn supported_struct(in low: L, inst: InstRow, in m: Function) -> bool {
     }
     for i in 0..count {
         let field = low.ctx.world.field(add(w(variant.fa), i));
-        let kind = scalar_kind(in low, field.ty);
+        let kind = scalar_kind(in low, instantiated_field_type(in low, inst.ty, field.ty));
         let value = struct_member(in low, inst, field.name);
         if kind == ScalarKind::Unsupported || value == NO_VALUE || m.kind(value) != kind {
             return false;
@@ -1066,6 +935,7 @@ fn read_source(in low: L, f: FnR, at: u64, in m: Function) -> u64 {
     let path = low.program.op(add(at, READ_PATH));
     let count = low.program.path(path).n;
     if count != 0
+        && m.value_kind(source) != ScalarKind::Struct
         && (m.mutable_offset(name) != NO_VALUE
             || low.program.op(add(at, READ_PASS)) == TyPass::Inout)
     {
@@ -1078,6 +948,76 @@ fn read_source(in low: L, f: FnR, at: u64, in m: Function) -> u64 {
         }
     }
     source
+}
+
+// Addressed records use the same declaration-ordered word cells as the
+// native product ABI. A scalar borrow points directly into that storage.
+fn record_address(
+    in low: L,
+    f: FnR,
+    name: u32,
+    path: u64,
+    kind: u8,
+    block: u64,
+    inout m: Function
+) -> u64 {
+    let count = low.program.path(path).n;
+    if count > 1 {
+        return NO_VALUE;
+    }
+    let member = if count == 0 {
+        NO_VALUE
+    } else {
+        w(low.program.path_name(path, 0))
+    };
+    record_member_address(in low, f, name, member, kind, block, inout m)
+}
+
+fn record_member_address(
+    in low: L,
+    f: FnR,
+    name: u32,
+    member: u64,
+    kind: u8,
+    block: u64,
+    inout m: Function
+) -> u64 {
+    let root = place_value(in low, f, name, in m);
+    let product = match m.product(root) {
+        Option::Some(product) => product,
+        Option::None => return NO_VALUE,
+    };
+    let cells = flat_record_cells(in low, product.ty);
+    if cells == 0 {
+        return NO_VALUE;
+    }
+    let mut field: u64 = 0;
+    if member != NO_VALUE {
+        let variant = struct_variant(in low, product.ty);
+        let index = low.ctx.world.find_field(variant, n32(member));
+        field = wrapping_sub(w(index), w(variant.fa));
+        if field >= cells
+            || scalar_kind(in low, product_field_type(in low, product.ty, field)) != kind
+        {
+            return NO_VALUE;
+        }
+    } else if kind != ScalarKind::Struct {
+        return NO_VALUE;
+    }
+    let displacement = wrapping_mul(field, HOME_BYTES);
+    if m.is_inout(root) {
+        let address = m.read(root, block);
+        if address == NO_VALUE || displacement == 0 {
+            return address;
+        }
+        let offset = m.record(CONSTANT, displacement, 0, 0);
+        return m.record(ADD, address, offset, QWORD_BITS);
+    }
+    let home = m.mutable_offset(name);
+    if home == NO_VALUE {
+        return NO_VALUE;
+    }
+    m.record(STACK_ADDRESS, HOME_SLOT, add(home, displacement), 0)
 }
 
 fn project_source(in low: L, at: u64, in m: Function) -> u64 {
@@ -1152,19 +1092,62 @@ fn collect_binding(in low: L, inst: InstRow, inout m: Function) -> bool {
     // Product fields are available only after their source values are planned.
     pattern == Pat::Tuple || pattern == Pat::Constructor
 }
-fn collect_mutating_place(in low: L, f: FnR, name: u32, inout m: Function) -> bool {
+fn flat_record_cells(in low: L, ty: u32) -> u64 {
+    if scalar_kind(in low, ty) != ScalarKind::Struct {
+        return 0;
+    }
+    let count = product_count(in low, ty);
+    if count == 0 || count > MAX_RESULT_CELLS {
+        return 0;
+    }
+    for i in 0..count {
+        if abi_width(scalar_kind(in low, product_field_type(in low, ty, i))) == 0 {
+            return 0;
+        }
+    }
+    count
+}
+
+fn collect_mutating_place(in low: L, f: FnR, row: FnRow, name: u32, inout m: Function) -> bool {
     if m.is_inout(argument_value(in low, f, name)) {
         return true;
     }
     if u32_at(in m.bindings, w(name)) == 0 {
         return false;
     }
+    let source = place_value(in low, f, name, in m);
+    let mut cells: u64 = 1;
+    if m.value_kind(source) == ScalarKind::Struct {
+        let index = wrapping_sub(source, m.arguments);
+        let ty = match declared_value_type(in low, row, m.arguments, index) {
+            Option::Some(ty) => ty,
+            Option::None => return false,
+        };
+        cells = flat_record_cells(in low, ty);
+        if cells == 0 {
+            return false;
+        }
+    }
+    reserve_mutable_cells(name, cells, inout m);
+    true
+}
+
+fn reserve_mutable_slot(name: u32, inout m: Function) {
+    reserve_mutable_cells(name, 1, inout m);
+}
+
+fn reserve_mutable_cells(name: u32, cells: u64, inout m: Function) {
     if u32_at(in m.mutable_slots, w(name)) == 0 {
         let slot = inc(m.mutable_bytes / HOME_BYTES);
         set_by_symbol(inout m.mutable_slots, name, n32(slot));
-        m.mutable_bytes = add(m.mutable_bytes, HOME_BYTES);
+        m.mutable_bytes = add(m.mutable_bytes, wrapping_mul(cells, HOME_BYTES));
+        if m.mutable_values.len() != 0 {
+            m.mutable_values.resize(
+                m.mutable_bytes / HOME_BYTES,
+                LocalValue { block: NO_VALUE, machine: NO_VALUE, kind: ScalarKind::Unsupported }
+            );
+        }
     }
-    true
 }
 
 fn assignment(in low: L, at: u64) -> u8 {
@@ -1186,6 +1169,27 @@ fn assignment(in low: L, at: u64) -> u8 {
     }
 }
 
+fn write_place(in low: L, display: u32) -> (u32, u64) {
+    let length = low.ctx.names.size(display);
+    for i in 0..length {
+        if low.ctx.names.byte(display, i) == FIELD_PATH_SEPARATOR {
+            let mut root = ChunkSeq::new[u8]();
+            let mut member = ChunkSeq::new[u8]();
+            for j in 0..i {
+                root.push(low.ctx.names.byte(display, j));
+            }
+            for j in inc(i)..length {
+                member.push(low.ctx.names.byte(display, j));
+            }
+            return (
+                low.ctx.names.lookup(in root.as_slice()),
+                w(low.ctx.names.lookup(in member.as_slice()))
+            );
+        }
+    }
+    (display, NO_VALUE)
+}
+
 fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
     let mut track_writes = false;
     for layout in 0..m.blocks.len() {
@@ -1194,17 +1198,17 @@ fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bo
         for index in b.i0..add(b.i0, b.ic) {
             let inst = low.program.inst(index);
             if inst.op == Op::Write {
-                let name = n32(low.program.op(inst.a));
+                let (name, _) = write_place(in low, n32(low.program.op(inst.a)));
                 let op = assignment(in low, inst.a);
                 if inst.n != WRITE_WORDS
                     || inst.fallible != 0
                     || op == Assignment::Unsupported
-                    || !collect_mutating_place(in low, f, name, inout m)
+                    || !collect_mutating_place(in low, f, row, name, inout m)
                 {
                     return false;
                 }
                 track_writes = track_writes || op != Assignment::Replace;
-            } else if inst.op == Op::Call {
+            } else if is_call(inst.op) {
                 let count = call_arity(in low, inst);
                 if count == NO_VALUE {
                     return false;
@@ -1213,9 +1217,7 @@ fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bo
                     let at = call_argument(inst.a, index);
                     if low.program.op(at) == TyPass::Inout {
                         let name = argument_root(in low, at);
-                        if low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0
-                            || !collect_mutating_place(in low, f, name, inout m)
-                        {
+                        if !collect_mutating_place(in low, f, row, name, inout m) {
                             return false;
                         }
                         if !m.is_inout(argument_value(in low, f, name)) {
@@ -1262,7 +1264,7 @@ fn lower_compound(
     }
     let signed = is_signed(kind);
     if op == Assignment::Divide || op == Assignment::Remainder {
-        return lower_division(op == Assignment::Remainder, signed, width, lhs, rhs, inout m);
+        return lower_division(op == Assignment::Remainder, signed, width, lhs, rhs, false, inout m);
     }
     let instruction = match op {
         Assignment::Add => ADD,
@@ -1284,13 +1286,13 @@ fn lower_local_store(
     let at = inst.a;
     if inst.op == Op::Bind {
         let pattern = low.program.op(add(at, BIND_PATTERN));
-        if pattern == Pat::Constructor {
+        if pattern == Pat::Constructor && m.kind(low.program.op(at)) == ScalarKind::Enum {
             return lower_enum_binding(in low, inst, block, inout m);
         }
-        if pattern == Pat::Tuple {
-            return true;
+        if pattern == Pat::Tuple || pattern == Pat::Constructor {
+            return product_binding_stores(in low, inst, block, false, inout m);
         }
-        if pattern == Pat::Wild || pattern == Pat::Literal {
+        if pattern == Pat::Wild || pattern == Pat::Literal || pattern == Pat::Range {
             // Planning confirms that literal binds belong to match arms.
             return m.kind(low.program.op(at)) != ScalarKind::Unsupported;
         }
@@ -1300,7 +1302,12 @@ fn lower_local_store(
     } else {
         at
     };
-    let name = n32(low.program.op(name_at));
+    let display = n32(low.program.op(name_at));
+    let (name, member) = if inst.op == Op::Write {
+        write_place(in low, display)
+    } else {
+        (display, NO_VALUE)
+    };
     let offset = m.mutable_offset(name);
     let source_at = if inst.op == Op::Bind {
         at
@@ -1314,7 +1321,54 @@ fn lower_local_store(
     } else {
         Assignment::Replace
     };
+    let target = place_value(in low, f, name, in m);
+    if kind == ScalarKind::Struct
+        && member == NO_VALUE
+        && op == Assignment::Replace
+        && (offset != NO_VALUE || m.is_inout(target))
+    {
+        let value = add(m.arguments, source);
+        let from = match m.product(value) {
+            Option::Some(product) => product,
+            Option::None => return false
+        };
+        let to = match m.product(target) {
+            Option::Some(product) => product,
+            Option::None => return false
+        };
+        if from.ty != to.ty {
+            return false;
+        }
+        let mut fields = ChunkSeq::new[u64]();
+        if !product_cells(in low, value, in m, inout fields) {
+            return false;
+        }
+        let address = record_member_address(in low, f, name, NO_VALUE, kind, block, inout m);
+        if address == NO_VALUE {
+            return false;
+        }
+        return store_fields(in fields, address, block, inout m);
+    }
     if inst.op == Op::Write {
+        if member != NO_VALUE {
+            let address = record_member_address(in low, f, name, member, kind, block, inout m);
+            let rhs = m.read(add(m.arguments, source), block);
+            if address == NO_VALUE || rhs == NO_VALUE {
+                return false;
+            }
+            let stored = if op == Assignment::Replace {
+                rhs
+            } else {
+                let load = if is_float(kind) { FLOAT_LOAD } else { LOAD };
+                let value = m.record(load, address, 0, abi_width(kind));
+                lower_compound(op, kind, value, rhs, inout m, inout graph)
+            };
+            if stored == NO_VALUE {
+                return false;
+            }
+            m.store_addressed(address, stored, kind, 0);
+            return true;
+        }
         let target = argument_value(in low, f, name);
         if m.is_inout(target) {
             let width = abi_width(kind);
@@ -1377,16 +1431,23 @@ fn lower_local_store(
     true
 }
 
+fn is_call(op: u8) -> bool {
+    op == Op::Call || op == Op::Indirect
+}
+
 fn call_arity(in low: L, inst: InstRow) -> u64 {
     let count = low.program.op(add(inst.a, CALL_COUNT));
     if count > MAX_ARGUMENTS {
         return NO_VALUE;
     }
     let type_args = add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS));
+    if inst.op == Op::Indirect {
+        return if inst.n == type_args { count } else { NO_VALUE };
+    }
     let capability = inc(type_args);
     if inst.n != inc(capability)
         || low.program.op(add(inst.a, type_args)) != 0
-        || low.program.op(add(inst.a, capability)) != 0
+        || (low.program.op(add(inst.a, capability)) != 0 && !is_raise(in low, inst))
     {
         return NO_VALUE;
     }
@@ -1402,7 +1463,7 @@ fn argument_root(in low: L, at: u64) -> u32 {
     n32(wrapping_sub(low.program.op(add(at, ARGUMENT_ROOT)), 1))
 }
 
-fn math_argument(in low: L, at: u64, kind: u8, block: u64, inout m: Function) -> u64 {
+fn scalar_argument(in low: L, at: u64, kind: u8, block: u64, inout m: Function) -> u64 {
     let arg = low.program.op(add(at, ARGUMENT_VALUE));
     if low.program.op(at) == TyPass::Inout || m.kind(arg) != kind {
         return NO_VALUE;
@@ -1410,12 +1471,94 @@ fn math_argument(in low: L, at: u64, kind: u8, block: u64, inout m: Function) ->
     m.read(add(m.arguments, arg), block)
 }
 
+struct CallArguments {
+    integers: ChunkSeq[u64],
+    floats: ChunkSeq[u64],
+    stack: ChunkSeq[u64],
+}
+
+impl CallArguments {
+    fn new() -> CallArguments {
+        CallArguments {
+            integers: ChunkSeq::new[u64](),
+            floats: ChunkSeq::new[u64](),
+            stack: ChunkSeq::new[u64]()
+        }
+    }
+    fn push(inout self, value: u64, float_width: u64, inout m: Function) {
+        if float_width != 0 {
+            if self.floats.len() < XMM_ARGUMENTS {
+                self.floats.push(value);
+            } else {
+                self.stack.push(m.float_bits(value, float_width));
+            }
+        } else if self.integers.len() >= m.integer_registers {
+            self.stack.push(value);
+        } else {
+            self.integers.push(value);
+        }
+    }
+    fn call(inout self, target: u64, result: u8, indirect: bool, inout m: Function) -> u64 {
+        // Operand loads must precede the contiguous call argument records.
+        if m.aarch64 {
+            for i in 0..self.stack.len() {
+                let value = self.stack.try_get(i).unwrap_or(NO_VALUE);
+                let _ = m.record(
+                    CALL_STACK_ARGUMENT,
+                    value,
+                    wrapping_mul(i, HOME_BYTES),
+                    QWORD_BITS
+                );
+            }
+        } else if self.stack.len() > 0 {
+            while self.integers.len() < m.integer_registers {
+                self.integers.push(self.stack.try_get(0).unwrap_or(NO_VALUE));
+            }
+        }
+        for i in 0..self.integers.len() {
+            let _ = m.record(CALL_ARGUMENT, self.integers.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+        }
+        if !m.aarch64 {
+            for i in 0..self.stack.len() {
+                let _ = m.record(CALL_ARGUMENT, self.stack.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+            }
+        }
+        for i in 0..self.floats.len() {
+            let _ = m.record(CALL_ARGUMENT, self.floats.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+        }
+        let op = if result == ScalarKind::Unit || is_aggregate(result) {
+            CALL_VOID
+        } else if is_float(result) {
+            CALL_FLOAT
+        } else {
+            CALL
+        };
+        let layout = if m.aarch64 {
+            aarch64_call_layout(self.floats.len(), self.stack.len())
+        } else {
+            self.floats.len()
+        };
+        m.record(
+            op,
+            target,
+            add(add(self.integers.len(), self.stack.len()), self.floats.len()),
+            if indirect {
+                layout | INDIRECT_CALL
+            } else {
+                layout
+            }
+        )
+    }
+}
+
 fn lower_call(
     in low: L,
     caller: FnR,
+    row: FnRow,
     inst: InstRow,
     block: u64,
     resident: u64,
+    tail: bool,
     inout m: Function,
     inout graph: CallGraph
 ) -> u64 {
@@ -1424,7 +1567,89 @@ fn lower_call(
     if count == NO_VALUE {
         return NO_VALUE;
     }
-    if index >= low.ast.fns.len() {
+    let indirect = inst.op == Op::Indirect;
+    let mut checked_resume = false;
+    if let Option::Some(op) = m.operation {
+        let clause = low.ast.function(op.clause);
+        checked_resume = caller.name == clause.name && indirect && m.handler.is_some();
+        if caller.name == clause.name && indirect && !checked_resume {
+            // The clause proof identifies every indirect call as its final
+            // resumption. Return the operand to the suspended operation site.
+            if count != resume_arity(op) || inst.ty != clause.result {
+                return NO_VALUE;
+            }
+            if op.state_kind != ScalarKind::Unsupported {
+                let state = scalar_argument(
+                    in low,
+                    call_argument(inst.a, 1),
+                    op.state_kind,
+                    block,
+                    inout m
+                );
+                let address = m.read(add(m.arguments, low.program.op(inst.a)), block);
+                if state == NO_VALUE || address == NO_VALUE {
+                    return NO_VALUE;
+                }
+                m.store_addressed(
+                    address,
+                    state,
+                    op.state_kind,
+                    wrapping_mul(op.captures.count, HOME_BYTES)
+                );
+            }
+            let at = call_argument(inst.a, 0);
+            return scalar_argument(in low, at, scalar_kind(in low, inst.ty), block, inout m);
+        }
+        if !indirect && low.program.op(inst.a) == w(op.qualified) {
+            if add(add(count, resume_arity(op)), op.captures.count) != clause.param_count
+                || inst.ty != clause.result
+            {
+                return NO_VALUE;
+            }
+            let mut arguments = CallArguments::new();
+            push_captures(op.captures, inout arguments, inout m);
+            for i in 0..count {
+                let param = low.ast.param(add(add(clause.param_start, op.captures.count), i));
+                let kind = scalar_kind(in low, param.ty);
+                let value = scalar_argument(in low, call_argument(inst.a, i), kind, block, inout m);
+                if value == NO_VALUE {
+                    return NO_VALUE;
+                }
+                arguments.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+            }
+            let continuation = if op.state_kind == ScalarKind::Unsupported {
+                m.record(CONSTANT, 0, 0, 0)
+            } else {
+                let home = m.environment_home();
+                let address = m.load_cell(home, ScalarKind::U64);
+                let load = if is_float(op.state_kind) {
+                    FLOAT_LOAD
+                } else {
+                    LOAD
+                };
+                let state = m.record(
+                    load,
+                    address,
+                    wrapping_mul(op.captures.count, HOME_BYTES),
+                    abi_width(op.state_kind)
+                );
+                arguments.push(
+                    state,
+                    if is_float(op.state_kind) {
+                        abi_width(op.state_kind)
+                    } else {
+                        0
+                    },
+                    inout m
+                );
+                address
+            };
+            arguments.push(continuation, 0, inout m);
+            let target = graph.with_operation(op.clause, op);
+            return arguments.call(target, scalar_kind(in low, inst.ty), false, inout m);
+        }
+    }
+    if !indirect && index >= low.ast.fns.len() {
         let symbol = n32(low.program.op(inst.a));
         let result_kind = scalar_kind(in low, inst.ty);
         if count != UNARY_FLOAT_ARGUMENTS {
@@ -1432,21 +1657,21 @@ fn lower_call(
             if !is_float(result_kind) || op != FloatMath::Fma || count != FUSED_FLOAT_ARGUMENTS {
                 return NO_VALUE;
             }
-            let first = math_argument(
+            let first = scalar_argument(
                 in low,
                 call_argument(inst.a, 0),
                 result_kind,
                 block,
                 inout m
             );
-            let second = math_argument(
+            let second = scalar_argument(
                 in low,
                 call_argument(inst.a, 1),
                 result_kind,
                 block,
                 inout m
             );
-            let third = math_argument(
+            let third = scalar_argument(
                 in low,
                 call_argument(inst.a, 2),
                 result_kind,
@@ -1471,42 +1696,89 @@ fn lower_call(
     let callee = low.ast.function(index);
     let result = scalar_kind(in low, inst.ty);
     let aggregate = is_aggregate(result);
-    if count != callee.param_count
-        || !sysv_signature(in low, callee)
+    let pointer = low.program.op(inst.a);
+    let arrow = if indirect {
+        match declared_value_type(in low, row, m.arguments, pointer) {
+            Option::Some(ty) => ty,
+            Option::None => return NO_VALUE,
+        }
+    } else {
+        callee.result
+    };
+    if indirect {
+        let signature = low.ctx.types.node(arrow);
+        if signature.kind != TyKind::Fn
+            || (signature.r2 != low.ctx.types.empty_row && !checked_resume)
+            || count != w(signature.n)
+            || result != scalar_kind(in low, signature.r)
+            || (aggregate && inst.ty != signature.r)
+        {
+            return NO_VALUE;
+        }
+    } else if count != callee.param_count
+        || !sysv_signature(in low, callee, m.operation)
         || result != scalar_kind(in low, callee.result)
         || (aggregate && inst.ty != callee.result)
     {
         return NO_VALUE;
     }
-    let mut args = ChunkSeq::new[u64]();
-    let mut floats = ChunkSeq::new[u64]();
+    let mut arguments = CallArguments::new();
     let buffer = m.call_result_home();
-    let mut argument_buffer = m.call_argument_home();
-    let argument_end = add(argument_buffer, m.call_argument_bytes);
     let mut result_pointer = NO_VALUE;
     if aggregate {
         result_pointer = m.record(STACK_ADDRESS, HOME_SLOT, buffer, 0);
-        args.push(result_pointer);
+        arguments.integers.push(result_pointer);
     }
+    let forwards_operation = !indirect
+        && m.operation.is_some()
+        && !direct_call_effects(in low, callee.effects, Option::None);
+    if forwards_operation && m.operation_environment {
+        let offset = m.environment_home();
+        let environment = m.load_cell(offset, ScalarKind::U64);
+        arguments.push(environment, 0, inout m);
+    }
+    let mut checked_call = checked_resume;
+    if !indirect && callee.effects != low.ctx.types.empty_row {
+        if let Option::Some(route) = m.handler {
+            checked_call = aggregate || !tail || route.propagating || result != route.result_kind;
+            if needs_environment(route) {
+                let offset = m.environment_home();
+                let environment = m.load_cell(offset, ScalarKind::U64);
+                arguments.push(environment, 0, inout m);
+            }
+        }
+    }
+    if checked_call {
+        push_abort_pointer(inout arguments, inout m);
+    }
+    let mut argument_buffer = m.call_argument_home();
+    let argument_end = add(argument_buffer, m.call_argument_bytes);
     for i in 0..count {
         let at = call_argument(inst.a, i);
         let operand = low.program.op(add(at, ARGUMENT_VALUE));
-        let param = low.ast.param(add(callee.param_start, i));
+        let (pass, ty) = if indirect {
+            (low.ctx.types.param_pass(arrow, i), low.ctx.types.arg(arrow, i))
+        } else {
+            let param = low.ast.param(add(callee.param_start, i));
+            (param.pass, param.ty)
+        };
         let kind = m.kind(operand);
         let inout_arg = low.program.op(at) == TyPass::Inout;
-        if inout_arg != (param.pass == TyPass::Inout)
-            || (inout_arg && low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0)
-            || kind != scalar_kind(in low, param.ty)
-        {
+        if inout_arg != (pass == TyPass::Inout) || kind != scalar_kind(in low, ty) {
             return NO_VALUE;
         }
         let value = if inout_arg {
             let name = argument_root(in low, at);
             let place = place_value(in low, caller, name, in m);
-            if abi_width(kind) == 0 || m.value_kind(place) != kind {
+            let path = low.program.op(add(at, ARGUMENT_PATH));
+            if m.value_kind(place) == ScalarKind::Struct {
+                record_address(in low, caller, name, path, kind, block, inout m)
+            } else if low.program.path(path).n != 0
+                || abi_width(kind) == 0
+                || m.value_kind(place) != kind
+            {
                 return NO_VALUE;
-            }
-            if m.is_inout(place) {
+            } else if m.is_inout(place) {
                 m.read(place, block)
             } else {
                 let offset = m.mutable_offset(name);
@@ -1515,10 +1787,13 @@ fn lower_call(
                 }
                 m.record(STACK_ADDRESS, HOME_SLOT, offset, 0)
             }
+        } else if kind == ScalarKind::Unit {
+            // Unit occupies a zero-valued integer argument in the native ABI.
+            m.record(CONSTANT, 0, 0, 0)
         } else if is_aggregate(kind) {
             let source = add(m.arguments, operand);
             match m.product(source) {
-                Option::Some(product) => if product.ty != param.ty {
+                Option::Some(product) => if product.ty != ty {
                     return NO_VALUE;
                 },
                 Option::None => return NO_VALUE,
@@ -1551,31 +1826,52 @@ fn lower_call(
         if value == NO_VALUE {
             return NO_VALUE;
         }
-        if !inout_arg && is_float(kind) {
-            floats.push(value);
+        let float_width = if !inout_arg && is_float(kind) {
+            abi_width(kind)
         } else {
-            args.push(value);
-        }
+            0
+        };
+        arguments.push(value, float_width, inout m);
     }
-    let target = graph.discover(index);
+    let target = if indirect {
+        m.read(add(m.arguments, pointer), block)
+    } else if forwards_operation {
+        match m.operation {
+            Option::Some(op) => if let Option::Some(parent) = m.handler {
+                if !checked_call || needs_environment(parent) {
+                    return NO_VALUE;
+                }
+                let mut route = parent;
+                route.propagating = true;
+                graph.scoped(index, route, Option::Some(op), NO_VALUE)
+            } else {
+                graph.with_operation(index, op)
+            },
+            Option::None => return NO_VALUE,
+        }
+    } else if (tail || checked_call) && callee.effects != low.ctx.types.empty_row {
+        match m.handler {
+            Option::Some(route) => {
+                let mut nested = route;
+                if checked_call {
+                    nested.propagating = true;
+                } else {
+                    m.exited = true;
+                }
+                graph.handled(index, nested)
+            },
+            Option::None => graph.discover(index),
+        }
+    } else {
+        graph.discover(index)
+    };
     if target == NO_VALUE {
         return NO_VALUE;
     }
-    // Operand loads must precede the contiguous call argument records.
-    for i in 0..args.len() {
-        let _ = m.record(CALL_ARGUMENT, args.try_get(i).unwrap_or(NO_VALUE), 0, 0);
+    let call = arguments.call(target, result, indirect, inout m);
+    if checked_call {
+        check_abort(inout m);
     }
-    for i in 0..floats.len() {
-        let _ = m.record(CALL_ARGUMENT, floats.try_get(i).unwrap_or(NO_VALUE), 0, 0);
-    }
-    let op = if result == ScalarKind::Unit || aggregate {
-        CALL_VOID
-    } else if is_float(result) {
-        CALL_FLOAT
-    } else {
-        CALL
-    };
-    let call = m.record(op, target, add(args.len(), floats.len()), floats.len());
     if aggregate {
         // Take the scalar fields out before another call can reuse this buffer.
         let mut fields = ChunkSeq::new[u64]();
@@ -1612,6 +1908,10 @@ fn block_parameter(in low: L, b: BlockRow) -> u64 {
     }
 }
 
+fn is_test_pattern(kind: u64) -> bool {
+    kind == Pat::Literal || kind == Pat::Range
+}
+
 fn pattern_payload(in low: L, at: u64, end: u64) -> u64 {
     if end < at || wrapping_sub(end, at) < PATTERN_HEADER_WORDS {
         return NO_VALUE;
@@ -1620,6 +1920,17 @@ fn pattern_payload(in low: L, at: u64, end: u64) -> u64 {
         Pat::Wild => 0,
         Pat::Bind | Pat::Tuple => 1,
         Pat::Literal => LITERAL_WORDS,
+        Pat::Range => {
+            let first = add(at, PATTERN_HEADER_WORDS);
+            let last = add(first, LITERAL_PATTERN_WORDS);
+            if wrapping_sub(end, at) < RANGE_PATTERN_WORDS
+                || low.program.op(first) != Pat::Literal
+                || low.program.op(last) != Pat::Literal
+            {
+                return NO_VALUE;
+            }
+            add(LITERAL_PATTERN_WORDS, LITERAL_PATTERN_WORDS)
+        },
         Pat::Constructor => wrapping_sub(CONSTRUCTOR_PATTERN_FIELDS, PATTERN_HEADER_WORDS),
         _ => return NO_VALUE,
     };
@@ -1664,7 +1975,7 @@ fn enum_match_arm(in low: L, pattern: u64, end: u64) -> MatchArm {
         if next == NO_VALUE {
             return invalid;
         }
-        if low.program.op(inc(field)) == Pat::Literal {
+        if is_test_pattern(low.program.op(inc(field))) {
             tests = inc(tests);
         }
         field = next;
@@ -1676,35 +1987,47 @@ fn enum_match_arm(in low: L, pattern: u64, end: u64) -> MatchArm {
     }
 }
 
-fn match_arm(in low: L, pattern: u64, end: u64) -> MatchArm {
+fn match_arm(in low: L, pattern: u64, end: u64, tagged: bool) -> MatchArm {
     let invalid = MatchArm { target: NO_VALUE, tests: 0 };
-    if pattern < end && low.program.op(pattern) == Pat::Constructor {
+    if tagged && pattern < end && low.program.op(pattern) == Pat::Constructor {
         return enum_match_arm(in low, pattern, end);
     }
     let mut at = pattern;
-    let mut pending: u64 = 1;
+    let mut fields = ChunkSeq::new[bool]();
+    fields.push(false);
     let mut tests: u64 = 0;
     loop {
-        if pending == 0 {
-            break;
+        let named = match fields.pop() {
+            Option::Some(named) => named,
+            Option::None => break,
+        };
+        if named {
+            if at >= end || low.program.tag(at) != Tag::Name {
+                return invalid;
+            }
+            at = inc(at);
         }
         let next = pattern_payload(in low, at, end);
         if next == NO_VALUE {
             return invalid;
         }
-        pending = wrapping_sub(pending, 1);
         let kind = low.program.op(at);
-        if kind == Pat::Constructor {
-            return invalid;
-        }
-        if kind == Pat::Tuple {
-            let fields = low.program.op(add(at, PATTERN_HEADER_WORDS));
-            if fields > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
+        if kind == Pat::Tuple || kind == Pat::Constructor {
+            let named_children = kind == Pat::Constructor;
+            let count_at = if named_children {
+                CONSTRUCTOR_PATTERN_COUNT
+            } else {
+                PATTERN_HEADER_WORDS
+            };
+            let count = low.program.op(add(at, count_at));
+            if count > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
                 return invalid;
             }
-            pending = add(pending, fields);
+            for _ in 0..count {
+                fields.push(named_children);
+            }
         }
-        if kind == Pat::Literal {
+        if is_test_pattern(kind) {
             tests = inc(tests);
         }
         at = next;
@@ -1720,6 +2043,11 @@ copy struct PatternLeaf {
     value: u64,
     operand: u64,
     kind: u8,
+}
+
+copy struct PatternValue {
+    value: u64,
+    named_field: bool,
 }
 
 copy struct EnumPatternField {
@@ -1784,14 +2112,25 @@ fn pattern_leaves(
     in m: Function,
     inout leaves: ChunkSeq[PatternLeaf]
 ) -> bool {
-    let mut values = ChunkSeq::new[u64]();
-    values.push(root);
+    let mut values = ChunkSeq::new[PatternValue]();
+    values.push(PatternValue { value: root, named_field: false });
     let mut at = pattern;
     loop {
-        let value = match values.pop() {
-            Option::Some(value) => value,
+        let pending = match values.pop() {
+            Option::Some(pending) => pending,
             Option::None => return at == end,
         };
+        let mut value = pending.value;
+        if pending.named_field {
+            if at >= end || low.program.tag(at) != Tag::Name {
+                return false;
+            }
+            value = aggregate_member(in low, value, n32(low.program.op(at)), in m);
+            if value == NO_VALUE {
+                return false;
+            }
+            at = inc(at);
+        }
         let next = pattern_payload(in low, at, end);
         let kind = m.value_kind(value);
         if next == NO_VALUE || kind == ScalarKind::Unsupported {
@@ -1820,7 +2159,25 @@ fn pattern_leaves(
                     if child == NO_VALUE {
                         return false;
                     }
-                    values.push(child);
+                    values.push(PatternValue { value: child, named_field: false });
+                }
+            },
+            Pat::Constructor => {
+                let product = match m.product(value) {
+                    Option::Some(product) => product,
+                    Option::None => return false,
+                };
+                let count = low.program.op(add(at, CONSTRUCTOR_PATTERN_COUNT));
+                if kind != ScalarKind::Struct
+                    || n32(low.program.op(add(at, CONSTRUCTOR_PATTERN_NAME)))
+                        != product_adt(in low, product.ty).name
+                    || count > product_count(in low, product.ty)
+                    || count > wrapping_sub(end, next) / NAMED_FIELD_HEADER_WORDS
+                {
+                    return false;
+                }
+                for _ in 0..count {
+                    values.push(PatternValue { value: value, named_field: true });
                 }
             },
             Pat::Bind => {
@@ -1832,6 +2189,12 @@ fn pattern_leaves(
                     operand: low.program.op(payload),
                     kind: Pat::Bind
                 });
+            },
+            Pat::Range => {
+                if !is_integer(kind) {
+                    return false;
+                }
+                leaves.push(PatternLeaf { value: value, operand: at, kind: Pat::Range });
             },
             Pat::Literal => {
                 let bits = match literal_bits(in low, payload, kind) {
@@ -1848,20 +2211,40 @@ fn pattern_leaves(
 }
 
 fn is_match_binding(in low: L, row: FnRow, b: BlockRow, index: u64, inst: InstRow) -> bool {
-    if index != b.i0 {
-        return false;
-    }
     let count = add(b.ha, BLOCK_INCOMING_COUNT);
     if low.program.op(count) != 1 {
         return false;
     }
     let pred = low.program.block(add(row.b0, low.program.op(inc(count))));
-    pred.term == Term::Match && low.program.op(pred.ta) == low.program.op(inst.a)
+    if pred.term != Term::Match {
+        return false;
+    }
+    if index == b.i0 {
+        return low.program.op(pred.ta) == low.program.op(inst.a);
+    }
+    // Grouped alternatives probe a slot, then read the same slot in the
+    // selected arm before binding the pattern there.
+    if index != inc(b.i0) || pred.ic == 0 {
+        return false;
+    }
+    let probe = low.program.inst(wrapping_sub(add(pred.i0, pred.ic), 1));
+    let owned = low.program.inst(b.i0);
+    probe.op == Op::Read
+        && owned.op == Op::Read
+        && w(probe.dest) == low.program.op(pred.ta)
+        && w(owned.dest) == low.program.op(inst.a)
+        && probe.n == PLAIN_READ_WORDS
+        && owned.n == PLAIN_READ_WORDS
+        && low.program.op(probe.a) == low.program.op(owned.a)
+        && low.program.op(add(probe.a, READ_PATH)) == low.program.op(add(owned.a, READ_PATH))
+        && low.program.op(add(probe.a, READ_PROJECTIONS)) == 0
+        && low.program.op(add(owned.a, READ_PROJECTIONS)) == 0
 }
 
-fn is_match_literal_binding(in low: L, row: FnRow, b: BlockRow, index: u64, inst: InstRow) -> bool {
-    inst.n == add(BIND_NAME, LITERAL_WORDS)
-        && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Literal
+fn is_match_test_binding(in low: L, row: FnRow, b: BlockRow, index: u64, inst: InstRow) -> bool {
+    let pat = low.program.op(add(inst.a, BIND_PATTERN));
+    ((pat == Pat::Literal && inst.n == add(BIND_PATTERN, LITERAL_PATTERN_WORDS))
+        || (pat == Pat::Range && inst.n == add(BIND_PATTERN, RANGE_PATTERN_WORDS)))
         && is_match_binding(in low, row, b, index, inst)
 }
 
@@ -1874,6 +2257,29 @@ fn queue_block(inout labels: ChunkSeq[u64], inout pending: ChunkSeq[u64], target
         pending.push(target);
     }
     true
+}
+
+// A literal guard fixes the successor of a short-circuit expression. Its
+// unselected operand can contain a checked operation with no enclosing handler.
+fn literal_successor(in low: L, b: BlockRow) -> u64 {
+    if b.tn != BRANCH_WORDS {
+        return NO_VALUE;
+    }
+    let condition = low.program.op(b.ta);
+    for i in 0..b.ic {
+        let inst = low.program.inst(wrapping_sub(add(b.i0, b.ic), inc(i)));
+        if w(inst.dest) == condition {
+            if inst.op != Op::Const || inst.n != LITERAL_WORDS {
+                return NO_VALUE;
+            }
+            return match literal_bits(in low, inst.a, ScalarKind::Bool) {
+                Option::Some(bit) =>
+                    low.program.op(add(b.ta, if bit == 0 { BRANCH_FALSE } else { BRANCH_TRUE })),
+                Option::None => NO_VALUE,
+            };
+        }
+    }
+    NO_VALUE
 }
 
 // A `break` or `continue` can be followed by synthetic blocks with no
@@ -1899,7 +2305,12 @@ fn plan_blocks(in low: L, row: FnRow, inout m: Function) -> bool {
         } else if b.term == Term::Branch {
             let yes = low.program.op(add(b.ta, BRANCH_TRUE));
             let no = low.program.op(add(b.ta, BRANCH_FALSE));
-            if !queue_block(inout m.labels, inout pending, yes)
+            let known = literal_successor(in low, b);
+            if known != NO_VALUE {
+                if !queue_block(inout m.labels, inout pending, known) {
+                    return false;
+                }
+            } else if !queue_block(inout m.labels, inout pending, yes)
                 || !queue_block(inout m.labels, inout pending, no)
             {
                 return false;
@@ -1908,8 +2319,12 @@ fn plan_blocks(in low: L, row: FnRow, inout m: Function) -> bool {
             let count = low.program.op(add(b.ta, MATCH_ARM_COUNT));
             let end = add(b.ta, b.tn);
             let mut pattern = add(b.ta, MATCH_FIRST_ARM);
+            let tagged = match declared_value_type(in low, row, m.arguments, low.program.op(b.ta)) {
+                Option::Some(ty) => scalar_kind(in low, ty) == ScalarKind::Enum,
+                Option::None => return false,
+            };
             for arm in 0..count {
-                let shape = match_arm(in low, pattern, end);
+                let shape = match_arm(in low, pattern, end, tagged);
                 if shape.target == NO_VALUE
                     || !queue_block(inout m.labels, inout pending, low.program.op(shape.target))
                 {
@@ -1933,15 +2348,20 @@ fn plan_blocks(in low: L, row: FnRow, inout m: Function) -> bool {
     true
 }
 
-fn value_types_count_at(row: FnRow, arguments: u64) -> u64 {
-    // After the parameters come the result, effects, bound count and capture
-    // count, then the table of (value ID, type ID) pairs.
-    let after_parameters = inc(add(row.ha, wrapping_mul(arguments, PARAMETER_WORDS)));
-    add(after_parameters, VALUE_TYPES_COUNT)
+fn value_types_count_at(in low: L, row: FnRow, arguments: u64) -> u64 {
+    // Monomorphization has already resolved generic bounds.
+    // Each external capture contributes a name before the typed values.
+    let mut after_parameters = inc(row.ha);
+    for i in 0..arguments {
+        let projections = low.program.op(add(after_parameters, PARAMETER_PROJECTIONS));
+        after_parameters = add(add(after_parameters, PARAMETER_WORDS), projections);
+    }
+    let captures = add(after_parameters, EXTERNAL_CAPTURES_COUNT);
+    add(inc(captures), low.program.op(captures))
 }
 
 fn plan_types(in low: L, row: FnRow, inout m: Function) -> bool {
-    let count_at = value_types_count_at(row, m.arguments);
+    let count_at = value_types_count_at(in low, row, m.arguments);
     let end = add(row.ha, row.hn);
     if count_at >= end {
         return false;
@@ -1967,7 +2387,7 @@ fn plan_types(in low: L, row: FnRow, inout m: Function) -> bool {
 }
 
 fn declared_value_type(in low: L, row: FnRow, arguments: u64, value: u64) -> Option[u32] {
-    let count_at = value_types_count_at(row, arguments);
+    let count_at = value_types_count_at(in low, row, arguments);
     let first = inc(count_at);
     for i in 0..low.program.op(count_at) {
         let at = add(first, wrapping_mul(i, VALUE_TYPE_WORDS));
@@ -2057,7 +2477,10 @@ fn plan_call_arguments(in low: L, inst: InstRow, resident: u64, inout m: Functio
             continue;
         }
         if low.program.op(at) == TyPass::Inout {
-            return false;
+            if m.kind(operand) != ScalarKind::Struct {
+                return false;
+            }
+            continue;
         }
         let source = add(m.arguments, operand);
         if m.result_is_resident(source, resident) {
@@ -2080,7 +2503,7 @@ fn plan_call_arguments(in low: L, inst: InstRow, resident: u64, inout m: Functio
     true
 }
 
-fn plan_tuple_binding(in low: L, inst: InstRow, matched: bool, inout m: Function) -> bool {
+fn plan_product_binding(in low: L, inst: InstRow, matched: bool, inout m: Function) -> bool {
     let root = add(m.arguments, low.program.op(inst.a));
     let mut leaves = ChunkSeq::new[PatternLeaf]();
     if !pattern_leaves(
@@ -2097,8 +2520,18 @@ fn plan_tuple_binding(in low: L, inst: InstRow, matched: bool, inout m: Function
         match leaves.try_get(i) {
             Option::Some(leaf) => {
                 if leaf.kind == Pat::Bind {
-                    if !record_binding(n32(leaf.operand), leaf.value, inout m) {
-                        return false;
+                    let name = n32(leaf.operand);
+                    if !record_binding(name, leaf.value, inout m) {
+                        let old = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
+                        if !matched || m.value_kind(old) != m.value_kind(leaf.value) {
+                            return false;
+                        }
+                        if old != leaf.value {
+                            if abi_width(m.value_kind(old)) == 0 || m.is_inout(old) {
+                                return false;
+                            }
+                            reserve_mutable_slot(name, inout m);
+                        }
                     }
                 } else if !matched {
                     return false;
@@ -2106,6 +2539,57 @@ fn plan_tuple_binding(in low: L, inst: InstRow, matched: bool, inout m: Function
             },
             Option::None => return false,
         };
+    }
+    true
+}
+
+// Alternatives may bind their shared arm-local name from different fields.
+// Store only those bindings that require a cell at the control-flow join.
+fn product_binding_stores(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    planning: bool,
+    inout m: Function
+) -> bool {
+    if m.mutable_bytes == 0 {
+        return true;
+    }
+    let source = add(m.arguments, low.program.op(inst.a));
+    let mut leaves = ChunkSeq::new[PatternLeaf]();
+    if !pattern_leaves(
+        in low,
+        source,
+        add(inst.a, BIND_PATTERN),
+        add(inst.a, inst.n),
+        in m,
+        inout leaves
+    ) {
+        return false;
+    }
+    for i in 0..leaves.len() {
+        let leaf = match leaves.try_get(i) {
+            Option::Some(leaf) => leaf,
+            Option::None => return false,
+        };
+        if leaf.kind != Pat::Bind {
+            continue;
+        }
+        let offset = m.mutable_offset(n32(leaf.operand));
+        if offset == NO_VALUE {
+            continue;
+        }
+        if planning {
+            if !m.use_in(leaf.value, block) {
+                return false;
+            }
+        } else {
+            let value = m.read(leaf.value, block);
+            if value == NO_VALUE {
+                return false;
+            }
+            m.store_cell(value, offset, m.value_kind(leaf.value));
+        }
     }
     true
 }
@@ -2131,22 +2615,51 @@ fn enum_binding_fields(
         .is_some()
 }
 
-fn plan_enum_binding(in low: L, inst: InstRow, block: u64, inout m: Function) -> bool {
+fn plan_enum_binding(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    matched: bool,
+    inout m: Function
+) -> bool {
     let mut fields = ChunkSeq::new[EnumPatternField]();
     if !enum_binding_fields(in low, inst, in m, inout fields) {
         return false;
+    }
+    if !matched {
+        let source = add(m.arguments, low.program.op(inst.a));
+        let product = match m.product(source) {
+            Option::Some(product) => product,
+            Option::None => return false,
+        };
+        if product_adt(in low, product.ty).vn != 1 {
+            return false;
+        }
     }
     for i in 0..fields.len() {
         let field = match fields.try_get(i) {
             Option::Some(field) => field,
             Option::None => return false,
         };
-        if low.program.op(field.pattern) == Pat::Bind {
+        let pattern = low.program.op(field.pattern);
+        if !matched && is_test_pattern(pattern) {
+            return false;
+        }
+        if pattern == Pat::Bind {
             let at = add(field.pattern, PATTERN_HEADER_WORDS);
-            if low.program.tag(at) != Tag::Name
-                || !record_binding(n32(low.program.op(at)), m.values.len(), inout m)
-            {
+            if low.program.tag(at) != Tag::Name {
                 return false;
+            }
+            let name = n32(low.program.op(at));
+            if !record_binding(name, m.values.len(), inout m) {
+                let old = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
+                if !matched || m.value_kind(old) != field.kind {
+                    return false;
+                }
+                if field.kind != ScalarKind::Unit {
+                    reserve_mutable_slot(name, inout m);
+                }
+                continue;
             }
             m.kinds.push(field.kind);
             m.values.push(value_new(block));
@@ -2175,19 +2688,92 @@ fn lower_enum_binding(in low: L, inst: InstRow, block: u64, inout m: Function) -
         if dest == NO_VALUE || raw == NO_VALUE {
             return false;
         }
-        let width = abi_width(field.kind);
-        let value = if is_float(field.kind) {
-            m.record(BITS_TO_FLOAT, raw, 0, width)
-        } else if width < QWORD_BITS {
-            m.record(TRUNCATE, raw, QWORD_BITS, width)
-        } else {
-            raw
-        };
-        if !m.define(dest, block, value) {
+        let value = enum_payload_value(raw, field.kind, inout m);
+        let offset = m.mutable_offset(name);
+        if offset != NO_VALUE {
+            m.store_cell(value, offset, field.kind);
+        } else if !m.define(dest, block, value) {
             return false;
         }
     }
     true
+}
+
+fn enum_payload_value(raw: u64, kind: u8, inout m: Function) -> u64 {
+    let width = abi_width(kind);
+    if kind == ScalarKind::Unit {
+        m.record(CONSTANT, 0, 0, 0)
+    } else if is_float(kind) {
+        m.record(BITS_TO_FLOAT, raw, 0, width)
+    } else if width < QWORD_BITS {
+        m.record(TRUNCATE, raw, QWORD_BITS, width)
+    } else {
+        raw
+    }
+}
+
+// The error payload of Result[T, E]? takes the same exceptional exit as
+// Fail[E]::raise. Only its Ok payload reaches subsequent instructions.
+fn lower_try(in low: L, inst: InstRow, block: u64, inout m: Function) -> u64 {
+    let route = match m.handler {
+        Option::Some(route) => route,
+        Option::None => return NO_VALUE,
+    };
+    let source = add(m.arguments, low.program.op(inst.a));
+    let product = match m.product(source) {
+        Option::Some(product) => product,
+        Option::None => return NO_VALUE,
+    };
+    let adt = product_adt(in low, product.ty);
+    let ok = scalar_kind(in low, inst.ty);
+    let error = scalar_kind(in low, route.error_ty);
+    if route.label != 0
+        || !adt.is_enum
+        || !low.ctx.names.spells(adt.name, in "Result".as_bytes())
+        || adt.vn != RESULT_VARIANTS
+        || low.ctx.types.arity(product.ty) != RESULT_TYPE_ARGUMENTS
+        || low.ctx.types.arg(product.ty, RESULT_OK_TYPE) != inst.ty
+        || low.ctx.types.arg(product.ty, RESULT_ERROR_TYPE) != route.error_ty
+        || (abi_width(ok) == 0 && ok != ScalarKind::Unit)
+        || (abi_width(error) == 0 && error != ScalarKind::Unit)
+    {
+        return NO_VALUE;
+    }
+    let mut error_tag = NO_VALUE;
+    for i in 0..w(adt.vn) {
+        let variant = low.ctx.world.variant(add(w(adt.va), i));
+        if variant.fc != 1 {
+            return NO_VALUE;
+        }
+        let field = low.ctx.world.field(w(variant.fa));
+        let ty = instantiated_field_type(in low, product.ty, field.ty);
+        if low.ctx.names.spells(variant.name, in "Err".as_bytes()) && ty == route.error_ty {
+            error_tag = i;
+        } else if !low.ctx.names.spells(variant.name, in "Ok".as_bytes()) || ty != inst.ty {
+            return NO_VALUE;
+        }
+    }
+    let tag = m.read(product.first_child, block);
+    let raw = m.read(add(product.first_child, ENUM_TAG_CELLS), block);
+    if tag == NO_VALUE || raw == NO_VALUE || error_tag == NO_VALUE {
+        return NO_VALUE;
+    }
+    let failed = m.record(COMPARE_IMMEDIATE, tag, error_tag, EQUAL);
+    let branch = m.record(BRANCH_ZERO, failed, 0, 0);
+    let payload = enum_payload_value(raw, error, inout m);
+    let handled = clause_value(
+        route.raised,
+        route.raised_captures,
+        route.bind_error,
+        route.unused_resume,
+        payload,
+        error,
+        route.result_kind,
+        inout m
+    );
+    let returned = m.abort_result(route, handled);
+    let _ = m.record(EARLY_RETURN, returned, 0, branch);
+    enum_payload_value(raw, ok, inout m)
 }
 
 // Cache the product behind each aggregate SSA value.
@@ -2235,9 +2821,34 @@ fn plan_aggregates(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
             let inst = low.program.inst(index);
             let value = add(m.arguments, w(inst.dest));
             let aggregate = is_aggregate(m.value_kind(value));
-            if inst.op == Op::Bind && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Tuple {
+            if inst.op == Op::Handle {
+                let mut cells: u64 = 0;
+                for i in 0..low.program.op(add(inst.a, HANDLE_ALIASES)) {
+                    let pair = add(add(inst.a, HANDLE_FIRST_ALIAS), wrapping_mul(i, ALIAS_WORDS));
+                    let root = n32(low.program.op(inc(pair)));
+                    let source = place_value(in low, f, root, in m);
+                    if is_aggregate(m.value_kind(source)) {
+                        let mut fields = ChunkSeq::new[u64]();
+                        if product_cells(in low, source, in m, inout fields) {
+                            cells = add(cells, fields.len());
+                        }
+                    }
+                }
+                if cells > MAX_RESULT_CELLS {
+                    return false;
+                }
+                let size = wrapping_mul(cells, HOME_BYTES);
+                if size > m.call_argument_bytes {
+                    m.call_argument_bytes = size;
+                }
+            }
+            if inst.op == Op::Bind
+                && (low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Tuple
+                    || (low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Constructor
+                        && m.kind(low.program.op(inst.a)) == ScalarKind::Struct))
+            {
                 let matched = is_match_binding(in low, row, b, index, inst);
-                if !plan_tuple_binding(in low, inst, matched, inout m) {
+                if !plan_product_binding(in low, inst, matched, inout m) {
                     return false;
                 }
                 continue;
@@ -2245,12 +2856,24 @@ fn plan_aggregates(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
             if inst.op == Op::Bind
                 && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Constructor
             {
-                if !is_match_binding(in low, row, b, index, inst)
-                    || !plan_enum_binding(in low, inst, block, inout m)
-                {
+                let matched = is_match_binding(in low, row, b, index, inst);
+                if !plan_enum_binding(in low, inst, block, matched, inout m) {
                     return false;
                 }
                 continue;
+            }
+            if aggregate && inst.op == Op::Read {
+                let name = n32(low.program.op(inst.a));
+                let source = place_value(in low, f, name, in m);
+                if m.value_kind(source) == ScalarKind::Struct
+                    && (m.mutable_offset(name) != NO_VALUE || m.is_inout(source))
+                {
+                    let root = PendingProduct { value: value, ty: inst.ty };
+                    if plan_product(in low, root, block, NO_VALUE, inout m) == 0 {
+                        return false;
+                    }
+                    continue;
+                }
             }
             if inst.op == Op::Data && m.value_kind(value) == ScalarKind::Enum {
                 let root = PendingProduct { value: value, ty: inst.ty };
@@ -2259,8 +2882,8 @@ fn plan_aggregates(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 }
                 continue;
             }
-            if inst.op == Op::Call {
-                if !plan_call_arguments(in low, inst, resident, inout m) {
+            if is_call(inst.op) || (inst.op == Op::Handle && aggregate) {
+                if is_call(inst.op) && !plan_call_arguments(in low, inst, resident, inout m) {
                     return false;
                 }
                 if aggregate {
@@ -2393,7 +3016,7 @@ fn plan_tuple_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fu
     let count = low.program.op(add(b.ta, MATCH_ARM_COUNT));
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
     for arm in 0..count {
-        let shape = match_arm(in low, pattern, end);
+        let shape = match_arm(in low, pattern, end, false);
         if shape.target == NO_VALUE {
             return false;
         }
@@ -2403,7 +3026,7 @@ fn plan_tuple_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fu
         }
         for i in 0..leaves.len() {
             match leaves.try_get(i) {
-                Option::Some(leaf) => if leaf.kind == Pat::Literal {
+                Option::Some(leaf) => if is_test_pattern(widen_u64(leaf.kind)) {
                     // Later arm tests use synthetic machine blocks and reload their operands.
                     let planned = if arm == 0 {
                         m.use_in(leaf.value, block)
@@ -2471,7 +3094,7 @@ fn enum_target_for_tag(in low: L, b: BlockRow, product: Product, tag: u64) -> u6
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
     let mut fields = ChunkSeq::new[EnumPatternField]();
     for _ in 0..count {
-        let shape = match_arm(in low, pattern, end);
+        let shape = match_arm(in low, pattern, end, true);
         if shape.target == NO_VALUE {
             return NO_VALUE;
         }
@@ -2520,7 +3143,7 @@ fn plan_enum_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fun
     let count = low.program.op(add(b.ta, MATCH_ARM_COUNT));
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
     for arm in 0..count {
-        let shape = match_arm(in low, pattern, end);
+        let shape = match_arm(in low, pattern, end, true);
         if shape.target == NO_VALUE {
             return false;
         }
@@ -2550,7 +3173,7 @@ fn plan_enum_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fun
                 Option::Some(field) => field,
                 Option::None => return false,
             };
-            if low.program.op(field.pattern) == Pat::Literal
+            if is_test_pattern(low.program.op(field.pattern))
                 && !plan_match_operand(inout m, field.value, arm, block)
             {
                 return false;
@@ -2583,22 +3206,30 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 value_count = inc(dest);
             }
             if reachable {
+                if inst.op == Op::Handle {
+                    let count = low.program.op(add(inst.a, HANDLE_ALIASES));
+                    // The same captured name can be needed by both clauses.
+                    let cells = add(wrapping_mul(count, FAIL_CLAUSE_COUNT), low.program.op(inst.a));
+                    let bytes = wrapping_mul(cells, HOME_BYTES);
+                    if bytes > m.capture_bytes {
+                        m.capture_bytes = bytes;
+                    }
+                }
                 has_aggregates = has_aggregates
                     || (inst.op == Op::Tuple && inst.n > EMPTY_TUPLE_WORDS)
                     || inst.op == Op::Data
                     || (inst.op == Op::Bind
                         && (low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Tuple
                             || low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Constructor))
-                    || (inst.op == Op::Call && is_aggregate(scalar_kind(in low, inst.ty)));
+                    || ((is_call(inst.op) || inst.op == Op::Handle)
+                        && is_aggregate(scalar_kind(in low, inst.ty)));
                 if inst.op == Op::Bind
-                    && !is_match_literal_binding(in low, row, b, index, inst)
+                    && !is_match_test_binding(in low, row, b, index, inst)
                     && !collect_binding(in low, inst, inout m)
                 {
                     return false;
                 }
-                has_place_actions = has_place_actions
-                    || inst.op == Op::Write
-                    || inst.op == Op::Call;
+                has_place_actions = has_place_actions || inst.op == Op::Write || is_call(inst.op);
             }
         }
     }
@@ -2652,7 +3283,20 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
             let at = inst.a;
             if inst.op == Op::Read {
                 let name = n32(low.program.op(at));
+                let root = place_value(in low, f, name, in m);
+                if m.is_inout(root) && m.value_kind(root) == ScalarKind::Struct {
+                    if !m.use_in(root, block) {
+                        return false;
+                    }
+                    continue;
+                }
                 let value = read_source(in low, f, at, in m);
+                if value == NO_VALUE
+                    && m.kind(w(inst.dest)) == ScalarKind::Function
+                    && low.ast.fn_index(name) < low.ast.fns.len()
+                {
+                    continue;
+                }
                 let kind = m.value_kind(value);
                 if m.mutable_offset(name) == NO_VALUE
                     && kind != ScalarKind::Unit
@@ -2660,6 +3304,51 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     && !m.use_in(value, block)
                 {
                     return false;
+                }
+            } else if inst.op == Op::Try {
+                if inst.n != 1 || !plan_value(in low, low.program.op(at), block, inout m) {
+                    return false;
+                }
+            } else if inst.op == Op::Handle {
+                let count = low.program.op(add(at, HANDLE_ALIASES));
+                if low.program.op(at) != 0
+                    && !plan_value(
+                        in low,
+                        low.program.op(add(at, HANDLE_STATE_VALUE)),
+                        block,
+                        inout m
+                    )
+                {
+                    return false;
+                }
+                for i in 0..count {
+                    let pair = add(add(at, HANDLE_FIRST_ALIAS), wrapping_mul(i, ALIAS_WORDS));
+                    let root = n32(low.program.op(inc(pair)));
+                    let source = place_value(in low, f, root, in m);
+                    if is_aggregate(m.value_kind(source))
+                        && m.mutable_offset(root) == NO_VALUE
+                        && !m.is_inout(source)
+                    {
+                        let mut fields = ChunkSeq::new[u64]();
+                        if product_cells(in low, source, in m, inout fields) {
+                            for j in 0..fields.len() {
+                                let field = fields.try_get(j).unwrap_or(NO_VALUE);
+                                if field != NO_VALUE
+                                    && m.value_kind(field) != ScalarKind::Unit
+                                    && !m.use_in(field, block)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    if source != NO_VALUE
+                        && abi_width(m.value_kind(source)) != 0
+                        && m.mutable_offset(root) == NO_VALUE
+                        && !m.use_in(source, block)
+                    {
+                        return false;
+                    }
                 }
             } else if inst.op == Op::Project {
                 let source = project_source(in low, at, in m);
@@ -2670,22 +3359,24 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     return false;
                 }
             } else if inst.op == Op::Write {
-                if !m.use_in(add(f.param_count, low.program.op(add(at, WRITE_VALUE))), block) {
+                if !plan_value(in low, low.program.op(add(at, WRITE_VALUE)), block, inout m) {
                     return false;
                 }
-                let dst = argument_value(in low, f, n32(low.program.op(at)));
+                let (name, _) = write_place(in low, n32(low.program.op(at)));
+                let dst = argument_value(in low, f, name);
                 if m.is_inout(dst) && !m.use_in(dst, block) {
                     return false;
                 }
             } else if inst.op == Op::Bind && inst.n == inc(BIND_NAME) {
                 let name = n32(low.program.op(add(at, BIND_NAME)));
                 if m.mutable_offset(name) != NO_VALUE
-                    && !m.use_in(add(f.param_count, low.program.op(at)), block)
+                    && !plan_value(in low, low.program.op(at), block, inout m)
                 {
                     return false;
                 }
             } else if inst.op == Op::Bind
                 && low.program.op(add(at, BIND_PATTERN)) == Pat::Constructor
+                && m.kind(low.program.op(at)) == ScalarKind::Enum
             {
                 let mut fields = ChunkSeq::new[EnumPatternField]();
                 if !enum_binding_fields(in low, inst, in m, inout fields) {
@@ -2702,6 +3393,13 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     {
                         return false;
                     }
+                }
+            } else if inst.op == Op::Bind
+                && (low.program.op(add(at, BIND_PATTERN)) == Pat::Tuple
+                    || low.program.op(add(at, BIND_PATTERN)) == Pat::Constructor)
+            {
+                if !product_binding_stores(in low, inst, block, true, inout m) {
+                    return false;
                 }
             } else if inst.op == Op::Binary {
                 let lhs = add(f.param_count, low.program.op(add(at, BINARY_LHS)));
@@ -2748,7 +3446,12 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 if !plan_value(in low, low.program.op(at), block, inout m) {
                     return false;
                 }
-            } else if inst.op == Op::Call {
+            } else if is_call(inst.op) {
+                if inst.op == Op::Indirect
+                    && !plan_value(in low, low.program.op(at), block, inout m)
+                {
+                    return false;
+                }
                 let count = call_arity(in low, inst);
                 if count == NO_VALUE {
                     return false;
@@ -2784,7 +3487,9 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 continue;
             }
             if b.term == Term::Match
-                && (m.kind(id) == ScalarKind::Tuple || m.kind(id) == ScalarKind::Unit)
+                && (m.kind(id) == ScalarKind::Tuple
+                    || m.kind(id) == ScalarKind::Struct
+                    || m.kind(id) == ScalarKind::Unit)
             {
                 if !plan_tuple_match(in low, b, source, block, inout m) {
                     return false;
@@ -2796,7 +3501,7 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
             }
             if b.term == Term::Match
                 && low.program.op(add(b.ta, MATCH_ARM_COUNT)) > DIRECT_MATCH_ARM_LIMIT
-                && low.program.op(add(b.ta, MATCH_FIRST_ARM)) == Pat::Literal
+                && is_test_pattern(low.program.op(add(b.ta, MATCH_FIRST_ARM)))
                 && !m.home(source, block)
             {
                 return false;
@@ -2810,19 +3515,6 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
     }
     pack_homes(in low, row, inout m);
     true
-}
-
-fn low_bits_mask(width: u64) -> u64 {
-    wrapping_shr_u64(ALL_REGISTER_BITS, wrapping_u32(wrapping_sub(QWORD_BITS, width)))
-}
-
-fn sign_bit(width: u64) -> u64 {
-    wrapping_shl_u64(1, wrapping_u32(wrapping_sub(width, 1)))
-}
-
-copy struct IntegerBounds {
-    min: u64,
-    max: u64,
 }
 
 // Endpoints are canonical bit patterns ordered by the integer kind, so a
@@ -2872,127 +3564,6 @@ fn integer_bounds(
     }
 }
 
-fn checked_integer(op: u64, lhs: u64, rhs: u64, signed: bool, width: u64) -> Option[u64] {
-    let mask = low_bits_mask(width);
-    let sign = sign_bit(width);
-    if op == ADD {
-        let result = wrapping_add(lhs, rhs) & mask;
-        let overflow = if signed {
-            ((lhs ^ result) & (rhs ^ result) & sign) != 0
-        } else {
-            lhs > wrapping_sub(mask, rhs)
-        };
-        if overflow {
-            Option::None
-        } else {
-            Option::Some(result)
-        }
-    } else if op == SUB {
-        let result = wrapping_sub(lhs, rhs) & mask;
-        let overflow = if signed {
-            ((lhs ^ rhs) & (lhs ^ result) & sign) != 0
-        } else {
-            lhs < rhs
-        };
-        if overflow {
-            Option::None
-        } else {
-            Option::Some(result)
-        }
-    } else {
-        // Multiplication of the magnitudes covers both signed extrema,
-        // including MIN's magnitude, which is representable as u64.
-        let a_negative = signed && (lhs & sign) != 0;
-        let b_negative = signed && (rhs & sign) != 0;
-        let a = if a_negative {
-            wrapping_sub(0, lhs) & mask
-        } else {
-            lhs
-        };
-        let b = if b_negative {
-            wrapping_sub(0, rhs) & mask
-        } else {
-            rhs
-        };
-        let limit = if !signed {
-            mask
-        } else if a_negative != b_negative {
-            sign
-        } else {
-            wrapping_sub(sign, 1)
-        };
-        let (lo, hi) = mul_wide(a, b);
-        if hi != 0 || lo > limit {
-            Option::None
-        } else {
-            Option::Some(wrapping_mul(lhs, rhs) & mask)
-        }
-    }
-}
-
-fn ordered_integer(bits: u64, signed: bool, width: u64) -> u64 {
-    if signed { bits ^ sign_bit(width) } else { bits }
-}
-
-fn bounds_include(bounds: IntegerBounds, bits: u64, signed: bool, width: u64) -> bool {
-    let at = ordered_integer(bits, signed, width);
-    at >= ordered_integer(bounds.min, signed, width)
-        && at <= ordered_integer(bounds.max, signed, width)
-}
-
-fn extend_bounds(bounds: IntegerBounds, bits: u64, signed: bool, width: u64) -> IntegerBounds {
-    let rank = ordered_integer(bits, signed, width);
-    IntegerBounds {
-        min: if rank < ordered_integer(bounds.min, signed, width) {
-            bits
-        } else {
-            bounds.min
-        },
-        max: if rank > ordered_integer(bounds.max, signed, width) {
-            bits
-        } else {
-            bounds.max
-        },
-    }
-}
-
-fn arithmetic_bounds(
-    op: u64,
-    a: IntegerBounds,
-    b: IntegerBounds,
-    signed: bool,
-    width: u64
-) -> Option[IntegerBounds] {
-    let low_rhs = if op == SUB { b.max } else { b.min };
-    let high_rhs = if op == SUB { b.min } else { b.max };
-    let first = match checked_integer(op, a.min, low_rhs, signed, width) {
-        Option::Some(bits) => bits,
-        Option::None => return Option::None,
-    };
-    if a.min == a.max && b.min == b.max {
-        return Option::Some(IntegerBounds { min: first, max: first });
-    }
-    let last = match checked_integer(op, a.max, high_rhs, signed, width) {
-        Option::Some(bits) => bits,
-        Option::None => return Option::None,
-    };
-    if op != MUL {
-        return Option::Some(IntegerBounds { min: first, max: last });
-    }
-    // A product's extrema over two intervals occur at the corners.
-    let cross1 = match checked_integer(op, a.min, b.max, signed, width) {
-        Option::Some(bits) => bits,
-        Option::None => return Option::None,
-    };
-    let cross2 = match checked_integer(op, a.max, b.min, signed, width) {
-        Option::Some(bits) => bits,
-        Option::None => return Option::None,
-    };
-    let bounds = extend_bounds(IntegerBounds { min: first, max: first }, last, signed, width);
-    let bounds = extend_bounds(bounds, cross1, signed, width);
-    Option::Some(extend_bounds(bounds, cross2, signed, width))
-}
-
 fn lower_checked_integer(
     op: u64,
     lhs: u64,
@@ -3012,8 +3583,124 @@ fn lower_checked_integer(
         } else {
             m.record(op, lhs, rhs, width)
         },
-        Option::None => NO_VALUE,
+        Option::None => checked_with_handler(op, lhs, rhs, signed, width, inout m),
     }
+}
+
+fn checked_with_handler(
+    op: u64,
+    lhs: u64,
+    rhs: u64,
+    signed: bool,
+    width: u64,
+    inout m: Function
+) -> u64 {
+    let route = match arithmetic_route(m.handler, ArithmeticFault::Overflow) {
+        Option::Some(route) => route,
+        Option::None => return NO_VALUE,
+    };
+    let (value, flag) = if width >= DWORD_BITS {
+        let checked = if op == ADD {
+            if signed {
+                SIGNED_ADD_OVERFLOW
+            } else {
+                UNSIGNED_ADD_OVERFLOW
+            }
+        } else if op == SUB {
+            if signed {
+                SIGNED_SUB_OVERFLOW
+            } else {
+                UNSIGNED_SUB_OVERFLOW
+            }
+        } else {
+            if signed {
+                SIGNED_MUL_OVERFLOW
+            } else {
+                UNSIGNED_MUL_OVERFLOW
+            }
+        };
+        let result = m.record(checked, lhs, rhs, width);
+        (result, m.record(OVERFLOW_FLAG, 0, 0, 0))
+    } else {
+        let a = if signed {
+            m.record(SIGN_EXTEND, lhs, width, DWORD_BITS)
+        } else {
+            lhs
+        };
+        let b = if signed {
+            m.record(SIGN_EXTEND, rhs, width, DWORD_BITS)
+        } else {
+            rhs
+        };
+        let full = m.record(op, a, b, DWORD_BITS);
+        let narrowed = m.record(TRUNCATE, full, DWORD_BITS, width);
+        let exact = if signed {
+            m.record(SIGN_EXTEND, narrowed, width, DWORD_BITS)
+        } else {
+            narrowed
+        };
+        (narrowed, m.record(COMPARE_DWORD, full, exact, NOT_EQUAL))
+    };
+    conditional_failure(route, flag, inout m);
+    value
+}
+
+fn conditional_failure(route: FailExit, flag: u64, inout m: Function) {
+    let branch = m.record(BRANCH_ZERO, flag, 0, 0);
+    let mut args = CallArguments::new();
+    if is_aggregate(route.result_kind) {
+        let buffer = m.handler_result_pointer(route);
+        args.push(buffer, 0, inout m);
+    }
+    push_captures(route.raised_captures, inout args, inout m);
+    if route.bind_error {
+        let offset = m.error_home();
+        let tag = m.record(CONSTANT, route.tag, 0, 0);
+        m.store_cell(tag, offset, ScalarKind::U64);
+        let address = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+        args.push(address, 0, inout m);
+    }
+    if route.unused_resume {
+        let unused = m.record(CONSTANT, 0, 0, 0);
+        args.push(unused, 0, inout m);
+    }
+    let kind = route.result_kind;
+    let failure = args.call(route.raised, kind, false, inout m);
+    let result = if kind == ScalarKind::Unit || is_aggregate(kind) {
+        m.record(CONSTANT, 0, 0, 0)
+    } else {
+        failure
+    };
+    let returned = m.abort_result(route, result);
+    let _ = m.record(EARLY_RETURN, returned, 0, branch);
+}
+
+fn arithmetic_route(handler: Option[FailExit], fault: u8) -> Option[FailExit] {
+    if let Option::Some(route) = handler {
+        if route.fault == fault {
+            return Option::Some(route);
+        }
+        if let Option::Some(exit) = route.outer {
+            if exit.fault == fault {
+                let mut outer = route;
+                outer.raised = exit.raised;
+                outer.tag = exit.tag;
+                outer.bind_error = exit.bind_error;
+                outer.unused_resume = exit.unused_resume;
+                outer.raised_captures.count = 0;
+                return Option::Some(outer);
+            }
+        }
+    }
+    Option::None
+}
+
+fn division_guard(fault: u8, flag: u64, inout m: Function) -> bool {
+    if let Option::Some(route) = arithmetic_route(m.handler, fault) {
+        conditional_failure(route, flag, inout m);
+        return true;
+    }
+    false
 }
 
 fn literal_bits(in low: L, at: u64, kind: u8) -> Option[u64] {
@@ -3632,24 +4319,41 @@ fn lower_division(
     width: u64,
     lhs: u64,
     rhs: u64,
+    nonzero: bool,
     inout m: Function
 ) -> u64 {
     let divisor = m.constant(rhs);
     let mask = low_bits_mask(width);
+    let compare = match width {
+        BYTE_BITS => COMPARE_BYTE,
+        WORD_BITS => COMPARE_WORD,
+        DWORD_BITS => COMPARE_DWORD,
+        _ => COMPARE,
+    };
     match divisor {
         Option::Some(bits) => {
+            if bits == 0 {
+                let always = m.record(CONSTANT, 1, 0, 0);
+                if !division_guard(ArithmeticFault::DivisionByZero, always, inout m) {
+                    return NO_VALUE;
+                }
+                return m.record(CONSTANT, 0, 0, 0);
+            }
             match m.constant(lhs) {
                 Option::Some(a) =>
                     return match constant_division(remainder, signed, width, a, bits)
                 {
                     Option::Some(result) => m.record(CONSTANT, result, 0, 0),
-                    Option::None => NO_VALUE,
+                    Option::None => {
+                        let always = m.record(CONSTANT, 1, 0, 0);
+                        if !division_guard(ArithmeticFault::Overflow, always, inout m) {
+                            return NO_VALUE;
+                        }
+                        m.record(CONSTANT, 0, 0, 0)
+                    },
                 },
                 Option::None => (),
             };
-            if bits == 0 {
-                return NO_VALUE;
-            }
             if remainder && (bits == 1 || (signed && bits == mask)) {
                 // MIN % -1 is zero, even though the hardware quotient overflows.
                 return m.record(CONSTANT, 0, 0, 0);
@@ -3660,20 +4364,35 @@ fn lower_division(
             if signed && bits == mask {
                 let numerator = integer_bounds(in m, lhs, signed, width, INTEGER_BOUND_DEPTH);
                 if numerator.min == sign_bit(width) {
-                    return NO_VALUE;
+                    let min = m.record(CONSTANT, sign_bit(width), 0, 0);
+                    let flag = m.record(compare, lhs, min, EQUAL);
+                    if !division_guard(ArithmeticFault::Overflow, flag, inout m) {
+                        return NO_VALUE;
+                    }
                 }
                 return m.record(NEG, lhs, 0, width);
             }
         },
         Option::None => {
             let bounds = integer_bounds(in m, rhs, signed, width, INTEGER_BOUND_DEPTH);
-            if bounds_include(bounds, 0, signed, width) {
-                return NO_VALUE;
+            if !nonzero && bounds_include(bounds, 0, signed, width) {
+                let zero = m.record(CONSTANT, 0, 0, 0);
+                let flag = m.record(compare, rhs, zero, EQUAL);
+                if !division_guard(ArithmeticFault::DivisionByZero, flag, inout m) {
+                    return NO_VALUE;
+                }
             }
             if signed && !remainder && bounds_include(bounds, mask, signed, width) {
                 let numerator = integer_bounds(in m, lhs, signed, width, INTEGER_BOUND_DEPTH);
                 if numerator.min == sign_bit(width) {
-                    return NO_VALUE;
+                    let min = m.record(CONSTANT, sign_bit(width), 0, 0);
+                    let minus_one = m.record(CONSTANT, mask, 0, 0);
+                    let low = m.record(compare, lhs, min, EQUAL);
+                    let negative = m.record(compare, rhs, minus_one, EQUAL);
+                    let flag = m.record(AND, low, negative, QWORD_BITS);
+                    if !division_guard(ArithmeticFault::Overflow, flag, inout m) {
+                        return NO_VALUE;
+                    }
                 }
             }
         },
@@ -3710,12 +4429,80 @@ fn lower_division(
     m.record(TRUNCATE, result, DWORD_BITS, width)
 }
 
+// Only a read of an immutable, unaliased parameter can carry this fact
+// through intervening writes or calls.
+fn immutable_argument(in low: L, f: FnR, inst: InstRow, in m: Function) -> u64 {
+    if inst.op != Op::Read
+        || inst.n != PLAIN_READ_WORDS
+        || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+        || low.program.path(low.program.op(add(inst.a, READ_PATH))).n != 0
+    {
+        return NO_VALUE;
+    }
+    let name = n32(low.program.op(inst.a));
+    let source = place_value(in low, f, name, in m);
+    if source < m.arguments && !m.is_inout(source) && m.mutable_offset(name) == NO_VALUE {
+        source
+    } else {
+        NO_VALUE
+    }
+}
+
+fn nonzero_argument(in low: L, f: FnR, row: FnRow, b: BlockRow, block: u64, in m: Function) -> u64 {
+    let incoming = add(b.ha, BLOCK_INCOMING_COUNT);
+    if block == 0 || low.program.op(incoming) != 1 {
+        return NO_VALUE;
+    }
+    let pred = low.program.block(add(row.b0, low.program.op(inc(incoming))));
+    if pred.term != Term::Branch || pred.tn != BRANCH_WORDS || pred.ic == 0 {
+        return NO_VALUE;
+    }
+    let yes = low.program.op(add(pred.ta, BRANCH_TRUE));
+    let no = low.program.op(add(pred.ta, BRANCH_FALSE));
+    let cond = low.program.inst(wrapping_sub(add(pred.i0, pred.ic), 1));
+    if yes == no
+        || cond.op != Op::Binary
+        || cond.n != BINARY_WORDS
+        || w(cond.dest) != low.program.op(pred.ta)
+    {
+        return NO_VALUE;
+    }
+    let compare = n32(low.program.op(cond.a));
+    if !(no == block && low.ctx.names.spells(compare, in "==".as_bytes()))
+        && !(yes == block && low.ctx.names.spells(compare, in "!=".as_bytes()))
+    {
+        return NO_VALUE;
+    }
+    let lhs = low.program.op(add(cond.a, BINARY_LHS));
+    let rhs = low.program.op(add(cond.a, BINARY_RHS));
+    if m.kind(lhs) != m.kind(rhs) || !is_integer(m.kind(lhs)) {
+        return NO_VALUE;
+    }
+    let mut arg = NO_VALUE;
+    let mut zero = NO_VALUE;
+    for index in pred.i0..add(pred.i0, pred.ic) {
+        let operand = low.program.inst(index);
+        if w(operand.dest) == lhs || w(operand.dest) == rhs {
+            if operand.op == Op::Const
+                && operand.n == LITERAL_WORDS
+                && literal_bits(in low, operand.a, m.kind(lhs)).unwrap_or(NO_VALUE) == 0
+            {
+                zero = w(operand.dest);
+            } else {
+                arg = immutable_argument(in low, f, operand, in m);
+            }
+        }
+    }
+    if zero != NO_VALUE { arg } else { NO_VALUE }
+}
+
 fn lower_binary(
     in low: L,
     at: u64,
     kind: u8,
     block: u64,
     range_step: bool,
+    nonzero: bool,
     inout m: Function,
     inout graph: CallGraph
 ) -> u64 {
@@ -3780,7 +4567,7 @@ fn lower_binary(
             }
             let remainder = low.ctx.names.spells(symbol, in "%".as_bytes());
             if remainder || low.ctx.names.spells(symbol, in "/".as_bytes()) {
-                return lower_division(remainder, signed, width, lhs, rhs, inout m);
+                return lower_division(remainder, signed, width, lhs, rhs, nonzero, inout m);
             }
         }
         let left_wrapping_shift = low.ctx.names.spells(symbol, in "<<%".as_bytes());
@@ -3906,19 +4693,1287 @@ fn lower_enum_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
     true
 }
 
+const HANDLE_POOL: u64 = 2;
+const HANDLE_ALIASES: u64 = 3;
+const HANDLE_FIRST_ALIAS: u64 = 4;
+const HANDLER_BODY_PREFIX: Str = "$handler_body_";
+const HANDLER_CLAUSE_PREFIX: Str = "$handler_clause_";
+const CLOSURE_PREFIX: Str = "$closure_";
+const CLOSURE_ALIAS_COUNT: u64 = 1;
+const CLOSURE_FIRST_ALIAS: u64 = 2;
+const ALIAS_WORDS: u64 = 2;
+const FAIL_CLAUSE_COUNT: u64 = 2;
+
+fn lifted_function(in low: L, body: u64, in prefix: Str) -> u64 {
+    for index in 0..low.ast.fns.len() {
+        let f = low.ast.function(index);
+        if f.body == body && low.ctx.names.has_prefix(f.name, in prefix.as_bytes()) {
+            return index;
+        }
+    }
+    NO_VALUE
+}
+
+fn lower_closure(in low: L, inst: InstRow, inout m: Function, inout graph: CallGraph) -> u64 {
+    let aliases = low.program.op(add(inst.a, CLOSURE_ALIAS_COUNT));
+    let moves = add(CLOSURE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+        return NO_VALUE;
+    }
+    let pool = low.program.op(inst.a);
+    for i in 0..low.ast.exs.len() {
+        let e = low.ast.ex(i);
+        if e.kind == X_CLOSURE && e.a == pool {
+            let index = lifted_function(in low, e.c, in CLOSURE_PREFIX);
+            if index == NO_VALUE {
+                return NO_VALUE;
+            }
+            let f = low.ast.function(index);
+            // Captures are prepended to the closure's explicit parameters.
+            // A closure without captures has the ordinary function-pointer ABI.
+            if f.param_count != e.n || !function_item_matches(in low, f, inst.ty) {
+                return NO_VALUE;
+            }
+            let target = graph.discover(index);
+            if target == NO_VALUE {
+                return NO_VALUE;
+            }
+            return m.record(FUNCTION_GOT, target, 0, 0);
+        }
+    }
+    NO_VALUE
+}
+
+fn push_abort_pointer(inout arguments: CallArguments, inout m: Function) {
+    let offset = m.abort_flag_home();
+    let clear = m.record(CONSTANT, 0, 0, 0);
+    m.store_cell(clear, offset, ScalarKind::U64);
+    if let Option::Some(route) = m.handler {
+        if is_aggregate(route.result_kind) {
+            let result = m.handler_result_pointer(route);
+            let home = m.abort_value_home();
+            m.store_cell(result, home, ScalarKind::U64);
+        }
+    }
+    let pointer = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+    arguments.push(pointer, 0, inout m);
+}
+
+fn check_abort(inout m: Function) {
+    if let Option::Some(route) = m.handler {
+        let offset = m.abort_flag_home();
+        let flag = m.load_cell(offset, ScalarKind::U64);
+        let branch = m.record(BRANCH_ZERO, flag, 0, 0);
+        let handled = if route.result_kind == ScalarKind::Unit || is_aggregate(route.result_kind) {
+            m.record(CONSTANT, 0, 0, 0)
+        } else {
+            let home = m.abort_value_home();
+            m.load_cell(home, route.result_kind)
+        };
+        let returned = m.abort_result(route, handled);
+        let _ = m.record(EARLY_RETURN, returned, 0, branch);
+    }
+}
+
+fn handler_call(
+    in low: L,
+    owner: FnR,
+    callee: FnR,
+    target: u64,
+    inst: InstRow,
+    block: u64,
+    returned: u64,
+    result: u8,
+    environment: u64,
+    inout m: Function
+) -> u64 {
+    let mut arguments = CallArguments::new();
+    let destination = if is_aggregate(result) {
+        let offset = m.call_result_home();
+        let address = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+        arguments.push(address, 0, inout m);
+        address
+    } else {
+        NO_VALUE
+    };
+    if environment != NO_VALUE {
+        arguments.push(environment, 0, inout m);
+    }
+    let mut used: u64 = 0;
+    for i in 0..callee.param_count {
+        let param = low.ast.param(add(callee.param_start, i));
+        let kind = scalar_kind(in low, param.ty);
+        if is_aggregate(kind) && param.pass != TyPass::Inout {
+            let root = capture_root(in low, inst, param.name);
+            let source = place_value(in low, owner, root, in m);
+            let product = match m.product(source) {
+                Option::Some(product) => product,
+                Option::None => return NO_VALUE,
+            };
+            if product.ty != param.ty || (inc(i) == callee.param_count && returned != NO_VALUE) {
+                return NO_VALUE;
+            }
+            let pointer = if m.mutable_offset(root) != NO_VALUE || m.is_inout(source) {
+                record_member_address(in low, owner, root, NO_VALUE, kind, block, inout m)
+            } else {
+                let mut fields = ChunkSeq::new[u64]();
+                if !product_cells(in low, source, in m, inout fields) {
+                    return NO_VALUE;
+                }
+                let offset = add(m.call_argument_home(), used);
+                used = add(used, wrapping_mul(fields.len(), HOME_BYTES));
+                if used > m.call_argument_bytes {
+                    return NO_VALUE;
+                }
+                let address = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+                if !store_fields(in fields, address, block, inout m) {
+                    return NO_VALUE;
+                }
+                address
+            };
+            if pointer == NO_VALUE {
+                return NO_VALUE;
+            }
+            arguments.push(pointer, 0, inout m);
+            continue;
+        }
+        if kind == ScalarKind::Unit && param.pass != TyPass::Inout {
+            let unit = m.record(CONSTANT, 0, 0, 0);
+            arguments.push(unit, 0, inout m);
+            continue;
+        }
+        if abi_width(kind) == 0 || param.pass == TyPass::Inout {
+            return NO_VALUE;
+        }
+        let value = if inc(i) == callee.param_count && returned != NO_VALUE {
+            returned
+        } else {
+            captured_value(in low, owner, inst, block, param.name, kind, inout m)
+        };
+        if value == NO_VALUE {
+            return NO_VALUE;
+        }
+        arguments.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+    }
+    let call = arguments.call(target, result, false, inout m);
+    if destination != NO_VALUE {
+        if !load_product(in low, add(m.arguments, w(inst.dest)), destination, block, inout m) {
+            return NO_VALUE;
+        }
+        return m.record(CONSTANT, 0, 0, 0);
+    }
+    call
+}
+
+fn capture_root(in low: L, inst: InstRow, name: u32) -> u32 {
+    for i in 0..low.program.op(add(inst.a, HANDLE_ALIASES)) {
+        let at = add(add(inst.a, HANDLE_FIRST_ALIAS), wrapping_mul(i, ALIAS_WORDS));
+        if n32(low.program.op(at)) == name {
+            return n32(low.program.op(inc(at)));
+        }
+    }
+    n32(NO_VALUE)
+}
+
+fn captured_value(
+    in low: L,
+    owner: FnR,
+    inst: InstRow,
+    block: u64,
+    name: u32,
+    kind: u8,
+    inout m: Function
+) -> u64 {
+    if kind == ScalarKind::Unit {
+        return m.record(CONSTANT, 0, 0, 0);
+    }
+    let root = capture_root(in low, inst, name);
+    let source = place_value(in low, owner, root, in m);
+    if source == NO_VALUE || m.value_kind(source) != kind || m.is_inout(source) {
+        return NO_VALUE;
+    }
+    let offset = m.mutable_offset(root);
+    if offset == NO_VALUE {
+        m.read(source, block)
+    } else {
+        m.load_mutable(root, offset, kind, block)
+    }
+}
+
+const FAIL_RAISE: Str = "Fail::raise";
+
+fn is_raise(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Call
+        && low.ctx.names.spells(n32(low.program.op(inst.a)), in FAIL_RAISE.as_bytes())
+}
+
+fn uses_parameter(in low: L, f: FnR, name: u32, in graph: CallGraph) -> bool {
+    let id = u32_at(in graph.rows, w(f.name));
+    if id == 0 {
+        return true;
+    }
+    let row = low.program.function(wrapping_sub(w(id), 1));
+    for i in 0..row.bc {
+        let b = low.program.block(add(row.b0, i));
+        for j in 0..b.ic {
+            let inst = low.program.inst(add(b.i0, j));
+            for at in inst.a..add(inst.a, inst.n) {
+                let word = low.program.op(at);
+                let tag = low.program.tag(at);
+                if (tag == Tag::Name && word == w(name))
+                    || (tag == Tag::OptName && word == inc(w(name)))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tail_call(in low: L, row: FnRow, b: BlockRow, inst: InstRow, index: u64) -> bool {
+    if !is_call(inst.op) || inc(index) != add(b.i0, b.ic) {
+        return false;
+    }
+    let mut block = b;
+    let mut value = w(inst.dest);
+    // An if or match can forward the call result through empty join blocks.
+    for step in 0..row.bc {
+        if block.term == Term::Return {
+            return block.tn == 1 && low.program.op(block.ta) == value;
+        }
+        if block.term != Term::Jump
+            || block.tn != inc(JUMP_ARGUMENT)
+            || low.program.op(add(block.ta, JUMP_ARGUMENT_COUNT)) != 1
+            || low.program.op(add(block.ta, JUMP_ARGUMENT)) != value
+        {
+            return false;
+        }
+        let target = low.program.op(block.ta);
+        if target >= row.bc {
+            return false;
+        }
+        block = low.program.block(add(row.b0, target));
+        value = block_parameter(in low, block);
+        if block.ic != 0 || value == NO_VALUE {
+            return false;
+        }
+    }
+    false
+}
+
+// Prove that each use of the continuation is a tail call and that every
+// path from the clause entry reaches one. A value returned directly from
+// an operation clause would instead abandon the enclosing computation.
+fn direct_resumptions(
+    in low: L,
+    f: FnR,
+    resume: u32,
+    tail_only: bool,
+    in graph: CallGraph
+) -> bool {
+    let number = u32_at(in graph.rows, w(f.name));
+    if number == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    let mut guaranteed = ChunkSeq::new[bool]();
+    let formal = low.ast.param(wrapping_sub(add(f.param_start, f.param_count), 1));
+    let arity = w(low.ctx.types.node(formal.ty).n);
+    guaranteed.resize(row.bc, false);
+    for i in 0..row.bc {
+        let b = low.program.block(add(row.b0, i));
+        let mut pointer = NO_VALUE;
+        for j in b.i0..add(b.i0, b.ic) {
+            let inst = low.program.inst(j);
+            if inst.op == Op::Read && low.program.op(inst.a) == w(resume) {
+                if pointer != NO_VALUE
+                    || inst.n != PLAIN_READ_WORDS
+                    || low.program.op(add(inst.a, READ_PROJECTIONS)) != 0
+                {
+                    return false;
+                }
+                pointer = w(inst.dest);
+            } else if inst.op == Op::Indirect {
+                if pointer == NO_VALUE
+                    || low.program.op(inst.a) != pointer
+                    || call_arity(in low, inst) != arity
+                    || (tail_only && !tail_call(in low, row, b, inst, j))
+                {
+                    return false;
+                }
+                for arg in 0..arity {
+                    if low.program.op(add(call_argument(inst.a, arg), ARGUMENT_VALUE)) == pointer {
+                        return false;
+                    }
+                }
+                let _ = guaranteed.try_set(i, true);
+                pointer = NO_VALUE;
+            } else {
+                if inst.op != Op::Const
+                    && inst.op != Op::Read
+                    && inst.op != Op::Unary
+                    && inst.op != Op::Binary
+                    && (tail_only || inst.op != Op::Bind)
+                {
+                    return false;
+                }
+                for at in inst.a..add(inst.a, inst.n) {
+                    if low.program.tag(at) == Tag::Value && low.program.op(at) == pointer {
+                        return false;
+                    }
+                }
+            }
+        }
+        if pointer != NO_VALUE {
+            return false;
+        }
+    }
+    if !tail_only {
+        return true;
+    }
+    for _ in 0..row.bc {
+        let mut changed = false;
+        for i in 0..row.bc {
+            if guaranteed.try_get(i).unwrap_or(false) {
+                continue;
+            }
+            let b = low.program.block(add(row.b0, i));
+            let reaches = if b.term == Term::Jump {
+                guaranteed.try_get(low.program.op(b.ta)).unwrap_or(false)
+            } else if b.term == Term::Branch {
+                guaranteed.try_get(low.program.op(add(b.ta, BRANCH_TRUE))).unwrap_or(false)
+                    && guaranteed.try_get(low.program.op(add(b.ta, BRANCH_FALSE))).unwrap_or(false)
+            } else {
+                false
+            };
+            if reaches {
+                let _ = guaranteed.try_set(i, true);
+                changed = true;
+            }
+        }
+        if !changed || guaranteed.try_get(0).unwrap_or(false) {
+            break;
+        }
+    }
+    guaranteed.try_get(0).unwrap_or(false)
+}
+
+fn handler_operation(in low: L, h: Hd) -> Option[TailOperation] {
+    if h.label != 0 || h.arg_ty_count != 0 || h.op_count != 1 {
+        return Option::None;
+    }
+    let effect = low.ast.effect_decl(low.ast.effect_index(h.eff_name));
+    let clause = low.ast.clause(inc(h.return_clause));
+    let declared = low.ast.eop(effect.op_start);
+    if effect.op_count != 1
+        || effect.generic_count != 0
+        || declared.name != clause.name
+        || clause.pattern_count
+            != add(
+                declared.param_count,
+                if h.has_state {
+                    STATEFUL_RESUME_ARITY
+                } else {
+                    1
+                }
+            )
+    {
+        return Option::None;
+    }
+    let index = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+    if index == NO_VALUE {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    let captures = match clause_captures(in low, f, clause.pattern_count, 0) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    let first = add(f.param_start, captures.count);
+    if !sysv_signature(in low, f, Option::None)
+        || abi_width(scalar_kind(in low, declared.result)) == 0
+    {
+        return Option::None;
+    }
+    for i in 0..declared.param_count {
+        let formal = low.ast.param(add(first, i));
+        let param = low.ast.param(add(declared.param_start, i));
+        let pattern = low.ast.pt(low.ast.x(add(clause.pattern_start, i)));
+        if pattern.kind != Pat::Bind
+            || formal.name != n32(pattern.a)
+            || formal.ty != param.ty
+            || param.pass == TyPass::Inout
+            || abi_width(scalar_kind(in low, param.ty)) == 0
+        {
+            return Option::None;
+        }
+    }
+    let mut resume_index = declared.param_count;
+    let mut state_kind = ScalarKind::Unsupported;
+    if h.has_state {
+        let pattern = low.ast.pt(low.ast.x(add(clause.pattern_start, resume_index)));
+        let param = low.ast.param(add(first, resume_index));
+        state_kind = scalar_kind(in low, param.ty);
+        if pattern.kind != Pat::Bind || n32(pattern.a) != param.name || abi_width(state_kind) == 0 {
+            return Option::None;
+        }
+        resume_index = inc(resume_index);
+    }
+    let resume = low.ast.pt(low.ast.x(add(clause.pattern_start, resume_index)));
+    let formal = low.ast.param(add(first, resume_index));
+    let arrow = low.ctx.types.node(formal.ty);
+    if resume.kind != Pat::Bind
+        || formal.name != n32(resume.a)
+        || arrow.kind != TyKind::Fn
+        || w(arrow.n) != if h.has_state
+    {
+        STATEFUL_RESUME_ARITY
+    } else {
+        1
+    }
+    || low.ctx.types.arg(formal.ty, 0) != declared.result || arrow.r != f.result {
+        return Option::None;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    for i in 0..low.ctx.names.size(effect.name) {
+        qualified.push(low.ctx.names.byte(effect.name, i));
+    }
+    qualified.extend(in "::".as_bytes());
+    for i in 0..low.ctx.names.size(clause.name) {
+        qualified.push(low.ctx.names.byte(clause.name, i));
+    }
+    Option::Some(TailOperation {
+        effect: h.eff_name,
+        qualified: low.ctx.names.lookup(in qualified.as_slice()),
+        clause: index,
+        captures: captures,
+        state_kind: state_kind
+    })
+}
+
+// When the body's only instruction is a nullary operation, its complete
+// continuation is the return clause. Pass its native function address so
+// the operation clause can alias the continuation or compute after calling it.
+fn returns_operation(in low: L, body: FnR, op: TailOperation, in graph: CallGraph) -> bool {
+    if let Option::Some(call) = only_returned_instruction(in low, body, in graph) {
+        return call.op == Op::Call
+            && low.program.op(call.a) == w(op.qualified)
+            && call_arity(in low, call) == 0;
+    }
+    false
+}
+
+// In a capture-free body a leading nullary operation has no live inputs.
+// Its continuation can enter the body with the operation's result as its
+// sole ABI argument, then execute the remaining instructions normally.
+fn starts_with_operation(in low: L, body: FnR, op: TailOperation, in graph: CallGraph) -> bool {
+    let number = u32_at(in graph.rows, w(body.name));
+    if body.param_count != 0 || number == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(number), 1));
+    if row.bc == 0 {
+        return false;
+    }
+    let b = low.program.block(row.b0);
+    if b.ic == 0 {
+        return false;
+    }
+    let call = low.program.inst(b.i0);
+    let kind = scalar_kind(in low, call.ty);
+    call.op == Op::Call
+        && low.program.op(call.a) == w(op.qualified)
+        && call_arity(in low, call) == 0
+        && (is_integer(kind) || kind == ScalarKind::Bool)
+}
+
+fn only_returned_instruction(in low: L, body: FnR, in graph: CallGraph) -> Option[InstRow] {
+    let number = u32_at(in graph.rows, w(body.name));
+    if number != 0 {
+        let row = low.program.function(wrapping_sub(w(number), 1));
+        let b = low.program.block(row.b0);
+        if row.bc == 1 && b.ic == 1 && b.term == Term::Return && b.tn == 1 {
+            let inst = low.program.inst(b.i0);
+            if low.program.op(b.ta) == w(inst.dest) {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+// Both handlers have the same exit point when the outer body returns the
+// inner handle directly and its return clause is the identity.
+fn transparent_scope(in low: L, body: FnR, ret: FnR, in graph: CallGraph) -> bool {
+    if ret.param_count != 1 || ret.result != low.ast.param(ret.param_start).ty {
+        return false;
+    }
+    if let Option::Some(inst) = only_returned_instruction(in low, body, in graph) {
+        if inst.op == Op::Handle {
+            if let Option::Some(read) = only_returned_instruction(in low, ret, in graph) {
+                return read.op == Op::Read
+                    && read.n == PLAIN_READ_WORDS
+                    && low.program.op(read.a) == w(low.ast.param(ret.param_start).name)
+                    && low.program.path(low.program.op(add(read.a, READ_PATH))).n == 0;
+            }
+        }
+    }
+    false
+}
+
+fn body_raises(in low: L, body: FnR, in graph: CallGraph) -> bool {
+    let row_id = u32_at(in graph.rows, w(body.name));
+    if row_id == 0 {
+        return false;
+    }
+    let row = low.program.function(wrapping_sub(w(row_id), 1));
+    for i in 0..row.bc {
+        let b = low.program.block(add(row.b0, i));
+        for j in 0..b.ic {
+            let inst = low.program.inst(add(b.i0, j));
+            if inst.op == Op::Call {
+                let callee = low.ast.fn_index(n32(low.program.op(inst.a)));
+                if callee < low.ast.fns.len()
+                    && low.ast.function(callee).effects != low.ctx.types.empty_row
+                {
+                    return true;
+                }
+            }
+            if inst.op == Op::Handle
+                || inst.op == Op::Try
+                || is_raise(in low, inst)
+                || (inst.fallible != 0 && (inst.op == Op::Binary || inst.op == Op::Unary))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The checked arithmetic errors fit in one ABI word. Validate their shape
+// against the world's declarations and use its actual enum discriminant.
+fn arithmetic_error(in low: L, ty: u32) -> (u8, u64) {
+    let adt = product_adt(in low, ty);
+    if low.ctx.names.spells(adt.name, in "ArithOverflow".as_bytes())
+        && !adt.is_enum
+        && adt.vn == 1
+        && low.ctx.world.variant(w(adt.va)).fc == 0
+    {
+        return (ArithmeticFault::Overflow, 0);
+    }
+    if adt.is_enum && low.ctx.names.spells(adt.name, in "RuntimeError".as_bytes()) {
+        let mut tag = NO_VALUE;
+        for i in 0..w(adt.vn) {
+            let variant = low.ctx.world.variant(add(w(adt.va), i));
+            if variant.fc != 0 {
+                return (ArithmeticFault::None, 0);
+            }
+            if low.ctx.names.spells(variant.name, in "DivisionByZero".as_bytes()) {
+                tag = i;
+            }
+        }
+        if tag != NO_VALUE {
+            return (ArithmeticFault::DivisionByZero, tag);
+        }
+    }
+    (ArithmeticFault::None, 0)
+}
+
+fn clause_captures(in low: L, f: FnR, explicit: u64, first: u64) -> Option[ClauseCaptures] {
+    if explicit > f.param_count {
+        return Option::None;
+    }
+    let count = wrapping_sub(f.param_count, explicit);
+    if count > QWORD_BITS {
+        return Option::None;
+    }
+    let mut layout = ClauseCaptures { first: first, count: count, singles: 0, doubles: 0 };
+    for i in 0..count {
+        let param = low.ast.param(add(f.param_start, i));
+        let kind = scalar_kind(in low, param.ty);
+        if param.pass == TyPass::Inout || (abi_width(kind) == 0 && kind != ScalarKind::Unit) {
+            return Option::None;
+        }
+        if kind == ScalarKind::F32 {
+            layout.singles = layout.singles | block_bit(i);
+        }
+        if kind == ScalarKind::F64 {
+            layout.doubles = layout.doubles | block_bit(i);
+        }
+    }
+    Option::Some(layout)
+}
+
+fn store_captures(
+    in low: L,
+    owner: FnR,
+    inst: InstRow,
+    block: u64,
+    f: FnR,
+    layout: ClauseCaptures,
+    inout m: Function
+) -> bool {
+    let end = wrapping_mul(add(layout.first, layout.count), HOME_BYTES);
+    if end > m.capture_bytes {
+        return false;
+    }
+    let base = m.capture_home();
+    for i in 0..layout.count {
+        let param = low.ast.param(add(f.param_start, i));
+        let kind = scalar_kind(in low, param.ty);
+        let value = captured_value(in low, owner, inst, block, param.name, kind, inout m);
+        if value == NO_VALUE {
+            return false;
+        }
+        let offset = add(base, wrapping_mul(add(layout.first, i), HOME_BYTES));
+        m.store_cell(value, offset, kind);
+    }
+    true
+}
+
+fn push_captures(layout: ClauseCaptures, inout args: CallArguments, inout m: Function) {
+    if layout.count == 0 {
+        return;
+    }
+    let home = m.environment_home();
+    let address = m.load_cell(home, ScalarKind::U64);
+    for i in 0..layout.count {
+        let bit = block_bit(i);
+        let float_width = if (layout.singles & bit) != 0 {
+            DWORD_BITS
+        } else if (layout.doubles & bit) != 0 {
+            QWORD_BITS
+        } else {
+            0
+        };
+        let offset = wrapping_mul(add(layout.first, i), HOME_BYTES);
+        let value = if float_width == 0 {
+            m.record(LOAD, address, offset, QWORD_BITS)
+        } else {
+            m.record(FLOAT_LOAD, address, offset, float_width)
+        };
+        args.push(value, float_width, inout m);
+    }
+}
+
+fn fail_exit(
+    in low: L,
+    h: Hd,
+    ret: FnR,
+    finish: u64,
+    bind_normal: bool,
+    inout graph: CallGraph
+) -> Option[FailExit] {
+    if h.op_count != 1 || h.arg_ty_count != 1 {
+        return Option::None;
+    }
+    let clause = low.ast.clause(inc(h.return_clause));
+    if clause.pattern_count != 2 || !low.ctx.names.spells(clause.name, in "raise".as_bytes()) {
+        return Option::None;
+    }
+    let pattern = low.ast.pt(low.ast.x(clause.pattern_start));
+    let resume = low.ast.pt(low.ast.x(inc(clause.pattern_start)));
+    let unused_resume = resume.kind == Pat::Bind;
+    if !unused_resume && resume.kind != Pat::Wild {
+        return Option::None;
+    }
+    let bind = pattern.kind == Pat::Bind;
+    let error_ty = n32(low.ast.x(h.arg_ty_start));
+    let (fault, tag) = arithmetic_error(in low, error_ty);
+    if h.label != 0 && fault != ArithmeticFault::None {
+        return Option::None;
+    }
+    let index = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+    if (!bind && pattern.kind != Pat::Wild)
+        || (abi_width(scalar_kind(in low, error_ty)) == 0 && fault == ArithmeticFault::None)
+        || index == NO_VALUE
+    {
+        return Option::None;
+    }
+    let raised = low.ast.function(index);
+    let returned_captures = match clause_captures(in low, ret, if bind_normal { 1 } else { 0 }, 0) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    let explicit = add(if bind { 1 } else { 0 }, if unused_resume { 1 } else { 0 });
+    let raised_captures = match clause_captures(in low, raised, explicit, returned_captures.count) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    if !sysv_signature(in low, raised, Option::None)
+        || scalar_kind(in low, raised.result) != scalar_kind(in low, ret.result)
+        || (is_aggregate(scalar_kind(in low, ret.result)) && raised.result != ret.result)
+    {
+        return Option::None;
+    }
+    if bind {
+        let formal = low.ast.param(add(raised.param_start, raised_captures.count));
+        if formal.name != n32(pattern.a) || formal.ty != error_ty {
+            return Option::None;
+        }
+    }
+    if unused_resume {
+        let param = low.ast.param(wrapping_sub(add(raised.param_start, raised.param_count), 1));
+        if param.name != n32(resume.a)
+            || low.ctx.types.kind(param.ty) != TyKind::Fn
+            || uses_parameter(in low, raised, param.name, in graph)
+        {
+            return Option::None;
+        }
+    }
+    let target = graph.discover(index);
+    if target == NO_VALUE {
+        return Option::None;
+    }
+    Option::Some(FailExit {
+        normal: finish,
+        raised: target,
+        label: h.label,
+        error_ty: error_ty,
+        result_kind: scalar_kind(in low, ret.result),
+        returned_captures: returned_captures,
+        raised_captures: raised_captures,
+        bind_normal: bind_normal,
+        bind_error: bind,
+        unused_resume: unused_resume,
+        propagating: false,
+        fault: fault,
+        tag: tag,
+        outer: Option::None
+    })
+}
+
+fn tail_resuming_handle(
+    in low: L,
+    owner: FnR,
+    inst: InstRow,
+    block: u64,
+    h: Hd,
+    body_index: u64,
+    ret_index: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let body = low.ast.function(body_index);
+    let ret = low.ast.function(ret_index);
+    let clause = low.ast.clause(h.return_clause);
+    let pattern = low.ast.pt(low.ast.x(clause.pattern_start));
+    let op = match handler_operation(in low, h) {
+        Option::Some(op) => op,
+        Option::None => return NO_VALUE,
+    };
+    let lifted = low.ast.function(op.clause);
+    let resume = low.ast.param(wrapping_sub(add(lifted.param_start, lifted.param_count), 1));
+    let argument = scalar_kind(in low, body.result);
+    let result = scalar_kind(in low, ret.result);
+    let initial = low.program.op(add(inst.a, HANDLE_STATE_VALUE));
+    if (h.has_state && (pattern.kind != Pat::Tuple || pattern.n != STATEFUL_RESUME_ARITY))
+        || (!h.has_state && pattern.kind != Pat::Bind)
+        || ret.param_count != resume_arity(op)
+        || abi_width(argument) == 0
+        || abi_width(result) == 0
+        || result != scalar_kind(in low, inst.ty)
+        || (h.has_state && m.kind(initial) != op.state_kind)
+        || low.ctx.types.arg(resume.ty, 0) != lifted.result
+        || !sysv_signature(in low, body, Option::Some(op))
+        || !sysv_signature(in low, ret, Option::None)
+        || !direct_resumptions(in low, lifted, resume.name, true, in graph)
+    {
+        return NO_VALUE;
+    }
+    for i in 0..ret.param_count {
+        let binding = if h.has_state {
+            low.ast.pt(low.ast.px(add(pattern.b, i)))
+        } else {
+            pattern
+        };
+        let formal = low.ast.param(add(ret.param_start, i));
+        let expected_kind = if i == 0 { argument } else { op.state_kind };
+        if binding.kind != Pat::Bind
+            || n32(binding.a) != formal.name
+            || scalar_kind(in low, formal.ty) != expected_kind
+        {
+            return NO_VALUE;
+        }
+    }
+    if !store_captures(in low, owner, inst, block, lifted, op.captures, inout m) {
+        return NO_VALUE;
+    }
+    let base = m.capture_home();
+    let home = add(base, wrapping_mul(op.captures.count, HOME_BYTES));
+    if h.has_state {
+        let initial_state = m.read(add(m.arguments, initial), block);
+        if initial_state == NO_VALUE || home >= add(base, m.capture_bytes) {
+            return NO_VALUE;
+        }
+        m.store_cell(initial_state, home, op.state_kind);
+    }
+    let mut args = CallArguments::new();
+    if h.has_state || op.captures.count != 0 {
+        let environment = m.record(STACK_ADDRESS, HOME_SLOT, base, 0);
+        args.push(environment, 0, inout m);
+    }
+    let mut finish_args = CallArguments::new();
+    let (target, finish) = match m.handler {
+        Option::Some(parent) => {
+            if needs_environment(parent) {
+                return NO_VALUE;
+            }
+            let mut route = parent;
+            route.propagating = true;
+            push_abort_pointer(inout args, inout m);
+            (
+                graph.scoped(body_index, route, Option::Some(op), NO_VALUE),
+                graph.handled(ret_index, route)
+            )
+        },
+        Option::None => (graph.with_operation(body_index, op), graph.discover(ret_index)),
+    };
+    for i in 0..body.param_count {
+        let param = low.ast.param(add(body.param_start, i));
+        let kind = scalar_kind(in low, param.ty);
+        if param.pass == TyPass::Inout || abi_width(kind) == 0 {
+            return NO_VALUE;
+        }
+        let value = captured_value(in low, owner, inst, block, param.name, kind, inout m);
+        if value == NO_VALUE {
+            return NO_VALUE;
+        }
+        args.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+    }
+    let value = args.call(target, argument, false, inout m);
+    if m.handler.is_some() {
+        check_abort(inout m);
+        push_abort_pointer(inout finish_args, inout m);
+    }
+    finish_args.push(
+        value,
+        if is_float(argument) {
+            abi_width(argument)
+        } else {
+            0
+        },
+        inout m
+    );
+    if h.has_state {
+        let state = m.load_cell(home, op.state_kind);
+        finish_args.push(
+            state,
+            if is_float(op.state_kind) {
+                abi_width(op.state_kind)
+            } else {
+                0
+            },
+            inout m
+        );
+    }
+    let returned = finish_args.call(finish, result, false, inout m);
+    check_abort(inout m);
+    returned
+}
+
+fn lower_handle(
+    in low: L,
+    owner: FnR,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let aliases = low.program.op(add(inst.a, HANDLE_ALIASES));
+    let moves = add(HANDLE_FIRST_ALIAS, wrapping_mul(aliases, ALIAS_WORDS));
+    if moves >= inst.n {
+        return NO_VALUE;
+    }
+    let count = low.program.op(add(inst.a, moves));
+    if inst.n != add(inc(moves), wrapping_mul(count, ALIAS_WORDS)) {
+        return NO_VALUE;
+    }
+    // Moving a scalar copy capture needs no destructor or external storage.
+    for j in 0..count {
+        let at = add(add(inst.a, inc(moves)), wrapping_mul(j, ALIAS_WORDS));
+        let root = n32(low.program.op(at));
+        let source = place_value(in low, owner, root, in m);
+        let kind = m.value_kind(source);
+        if source == NO_VALUE
+            || low.program.path(low.program.op(inc(at))).n != 0
+            || !(kind == ScalarKind::Unit
+                || kind == ScalarKind::Bool
+                || is_integer(kind)
+                || is_float(kind))
+        {
+            return NO_VALUE;
+        }
+    }
+    let pool = low.program.op(add(inst.a, HANDLE_POOL));
+    for i in 0..low.ast.hds.len() {
+        let h = low.ast.handler(i);
+        if h.pool != pool {
+            continue;
+        }
+        if h.has_state != (low.program.op(inst.a) != 0) {
+            return NO_VALUE;
+        }
+        let clause = low.ast.clause(h.return_clause);
+        if clause.pattern_count != 1 {
+            return NO_VALUE;
+        }
+        let pattern = low.ast.pt(low.ast.x(clause.pattern_start));
+        let body_index = lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
+        let ret_index = lifted_function(in low, clause.body, in HANDLER_CLAUSE_PREFIX);
+        if body_index == NO_VALUE || ret_index == NO_VALUE {
+            return NO_VALUE;
+        }
+        if h.has_state {
+            return tail_resuming_handle(
+                in low,
+                owner,
+                inst,
+                block,
+                h,
+                body_index,
+                ret_index,
+                inout m,
+                inout graph
+            );
+        }
+        let body = low.ast.function(body_index);
+        let ret = low.ast.function(ret_index);
+        if (pattern.kind != Pat::Bind && pattern.kind != Pat::Wild)
+            || !sysv_signature(in low, body, Option::None)
+            || !sysv_signature(in low, ret, Option::None)
+        {
+            return NO_VALUE;
+        }
+        if pattern.kind == Pat::Bind {
+            if ret.param_count == 0 {
+                return NO_VALUE;
+            }
+            let formal = low.ast.param(wrapping_sub(add(ret.param_start, ret.param_count), 1));
+            if formal.name != n32(pattern.a) || formal.ty != body.result {
+                return NO_VALUE;
+            }
+        }
+        let argument = scalar_kind(in low, body.result);
+        let result = scalar_kind(in low, ret.result);
+        let aggregate = is_aggregate(result) && ret.result == inst.ty;
+        if scalar_kind(in low, inst.ty) != result
+            || (abi_width(argument) == 0
+                && argument != ScalarKind::Unit
+                && !(aggregate && body.result == ret.result))
+            || (!aggregate && abi_width(result) == 0 && result != ScalarKind::Unit)
+        {
+            return NO_VALUE;
+        }
+        let finish = graph.discover(ret_index);
+        if finish == NO_VALUE {
+            return NO_VALUE;
+        }
+        // Install an exceptional edge when the body or a callee can raise.
+        // Unused operation clauses need not be representable by the backend.
+        let fail = low.ctx.names.spells(h.eff_name, in "Fail".as_bytes());
+        if fail
+            && (aggregate
+                || body_raises(in low, body, in graph)
+                || transparent_scope(in low, body, ret, in graph))
+        {
+            if let Option::Some(inner) = fail_exit(
+                in low,
+                h,
+                ret,
+                finish,
+                pattern.kind == Pat::Bind,
+                inout graph
+            ) {
+                let mut route = inner;
+                if let Option::Some(parent) = m.handler {
+                    if let Option::Some(normal) = graph.pending.try_get(parent.normal) {
+                        if !parent.propagating
+                            && !needs_environment(parent)
+                            && parent.outer.is_none()
+                            && parent.fault != ArithmeticFault::None
+                            && parent.fault != route.fault
+                            && parent.result_kind == result
+                            && (!aggregate
+                                || low.ast.function(normal.function).result == ret.result)
+                            && transparent_scope(
+                                in low,
+                                owner,
+                                low.ast.function(normal.function),
+                                in graph
+                            )
+                        {
+                            route
+                                .outer = Option::Some(ArithmeticExit {
+                                    fault: parent.fault,
+                                    tag: parent.tag,
+                                    raised: parent.raised,
+                                    bind_error: parent.bind_error,
+                                    unused_resume: parent.unused_resume
+                                });
+                        }
+                    }
+                }
+                let target = graph.handled(body_index, route);
+                let environment = if needs_environment(route) {
+                    let clause_target = graph.pending.try_get(route.raised);
+                    let raised = match clause_target {
+                        Option::Some(target) => low.ast.function(target.function),
+                        Option::None => return NO_VALUE,
+                    };
+                    if !store_captures(
+                        in low,
+                        owner,
+                        inst,
+                        block,
+                        ret,
+                        route.returned_captures,
+                        inout m
+                    )
+                        || !store_captures(
+                            in low,
+                            owner,
+                            inst,
+                            block,
+                            raised,
+                            route.raised_captures,
+                            inout m
+                        )
+                    {
+                        return NO_VALUE;
+                    }
+                    let base = m.capture_home();
+                    m.record(STACK_ADDRESS, HOME_SLOT, base, 0)
+                } else {
+                    NO_VALUE
+                };
+                return handler_call(
+                    in low,
+                    owner,
+                    body,
+                    target,
+                    inst,
+                    block,
+                    NO_VALUE,
+                    result,
+                    environment,
+                    inout m
+                );
+            }
+        }
+        if aggregate {
+            return NO_VALUE;
+        }
+        let mut environment = NO_VALUE;
+        let target = if fail {
+            graph.discover(body_index)
+        } else {
+            let op = match handler_operation(in low, h) {
+                Option::Some(op) => op,
+                Option::None => return NO_VALUE,
+            };
+            let lifted = low.ast.function(op.clause);
+            let resume = low.ast
+                .param(wrapping_sub(add(lifted.param_start, lifted.param_count), 1));
+            if lifted.param_count == inc(op.captures.count)
+                && pattern.kind == Pat::Bind
+                && function_item_matches(in low, ret, resume.ty)
+            {
+                if let Option::Some(parent) = m.handler {
+                    if let Option::Some(normal) = graph.pending.try_get(parent.normal) {
+                        if !parent.propagating
+                            && !needs_environment(parent)
+                            && body.result == ret.result
+                            && result == parent.result_kind
+                            && starts_with_operation(in low, body, op, in graph)
+                            && transparent_scope(
+                                in low,
+                                owner,
+                                low.ast.function(normal.function),
+                                in graph
+                            )
+                            && direct_resumptions(in low, lifted, resume.name, false, in graph)
+                        {
+                            let mut routed = parent;
+                            routed.propagating = true;
+                            let continuation = graph
+                                .scoped(body_index, routed, Option::None, finish);
+                            let pointer = m.record(FUNCTION_GOT, continuation, 0, 0);
+                            let target = graph
+                                .scoped(op.clause, parent, Option::Some(op), NO_VALUE);
+                            return handler_call(
+                                in low,
+                                owner,
+                                lifted,
+                                target,
+                                inst,
+                                block,
+                                pointer,
+                                result,
+                                NO_VALUE,
+                                inout m
+                            );
+                        }
+                    }
+                }
+                let continuation = if returns_operation(in low, body, op, in graph) {
+                    finish
+                } else if body.result == ret.result
+                    && starts_with_operation(in low, body, op, in graph)
+                    && !direct_resumptions(in low, lifted, resume.name, true, in graph)
+                {
+                    graph.continuation(body_index, finish)
+                } else {
+                    NO_VALUE
+                };
+                if continuation != NO_VALUE {
+                    let pointer = m.record(FUNCTION_GOT, continuation, 0, 0);
+                    let target = graph.discover(op.clause);
+                    return handler_call(
+                        in low,
+                        owner,
+                        lifted,
+                        target,
+                        inst,
+                        block,
+                        pointer,
+                        result,
+                        NO_VALUE,
+                        inout m
+                    );
+                }
+            }
+            if low.ctx.types.arg(resume.ty, 0) != lifted.result
+                || !direct_resumptions(in low, lifted, resume.name, true, in graph)
+            {
+                return NO_VALUE;
+            }
+            if let Option::Some(parent) = m.handler {
+                if !needs_environment(parent)
+                    && pattern.kind == Pat::Bind
+                    && ret.param_count == 1
+                    && abi_width(argument) != 0
+                    && abi_width(result) != 0
+                {
+                    return tail_resuming_handle(
+                        in low,
+                        owner,
+                        inst,
+                        block,
+                        h,
+                        body_index,
+                        ret_index,
+                        inout m,
+                        inout graph
+                    );
+                }
+            }
+            if op.captures.count != 0 {
+                if !store_captures(in low, owner, inst, block, lifted, op.captures, inout m) {
+                    return NO_VALUE;
+                }
+                let offset = m.capture_home();
+                environment = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
+            }
+            graph.with_operation(body_index, op)
+        };
+        if target == NO_VALUE {
+            return NO_VALUE;
+        }
+        let value = handler_call(
+            in low,
+            owner,
+            body,
+            target,
+            inst,
+            block,
+            NO_VALUE,
+            argument,
+            environment,
+            inout m
+        );
+        if value == NO_VALUE {
+            return NO_VALUE;
+        }
+        let returned = if pattern.kind == Pat::Bind {
+            value
+        } else {
+            NO_VALUE
+        };
+        return handler_call(
+            in low,
+            owner,
+            ret,
+            finish,
+            inst,
+            block,
+            returned,
+            result,
+            NO_VALUE,
+            inout m
+        );
+    }
+    NO_VALUE
+}
+
 fn lower_block(
     in low: L,
     f: FnR,
+    row: FnRow,
     b: BlockRow,
     block: u64,
+    guarded: u64,
     inout m: Function,
     inout graph: CallGraph
 ) -> bool {
     // A result is resident until another call writes this block's shared buffer.
     let mut resident = NO_VALUE;
+    let mut nonzero = ChunkSeq::new[bool]();
+    if guarded != NO_VALUE {
+        nonzero.resize(m.kinds.len(), false);
+    }
     for index in b.i0..add(b.i0, b.ic) {
         let inst = low.program.inst(index);
         let at = inst.a;
+        if is_raise(in low, inst) {
+            let route = match m.handler {
+                Option::Some(route) => route,
+                Option::None => return false,
+            };
+            if call_arity(in low, inst) != 1
+                || low.program.op(wrapping_sub(add(at, inst.n), 1)) != w(route.label)
+            {
+                return false;
+            }
+            let arg = low.program.op(add(call_argument(at, 0), ARGUMENT_VALUE));
+            let kind = scalar_kind(in low, route.error_ty);
+            let arg_ty = declared_value_type(in low, row, m.arguments, arg);
+            if m.kind(arg) != kind || arg_ty != Option::Some(route.error_ty) {
+                return false;
+            }
+            let value = m.read(add(m.arguments, arg), block);
+            if value == NO_VALUE {
+                return false;
+            }
+            m.exited = true;
+            let handled = clause_value(
+                route.raised,
+                route.raised_captures,
+                route.bind_error,
+                route.unused_resume,
+                value,
+                kind,
+                route.result_kind,
+                inout m
+            );
+            let returned = m.abort_result(route, handled);
+            return machine_return(returned, inout m);
+        }
+        if guarded != NO_VALUE && immutable_argument(in low, f, inst, in m) == guarded {
+            let _ = nonzero.try_set(w(inst.dest), true);
+        }
         if inst.op == Op::Bind || inst.op == Op::Write {
             if !lower_local_store(in low, f, inst, block, inout m, inout graph) {
                 return false;
@@ -3940,7 +5995,9 @@ fn lower_block(
         // Integer expression lowering proves its own bounds or declines.
         let checks_integer_bounds = is_integer(kind)
             && (inst.op == Op::Unary || inst.op == Op::Binary);
-        if (inst.fallible != 0 && !checks_integer_bounds) || kind == ScalarKind::Unsupported {
+        if (inst.fallible != 0 && !checks_integer_bounds && inst.op != Op::Try)
+            || kind == ScalarKind::Unsupported
+        {
             return false;
         }
         if inst.op == Op::Tuple {
@@ -3977,32 +6034,83 @@ fn lower_block(
         let value = if inst.op == Op::Const && inst.n == LITERAL_WORDS {
             lower_literal(in low, at, kind, inout m)
         } else if inst.op == Op::Read
-            && inst.n == PLAIN_READ_WORDS
-            && low.program.op(add(at, READ_PROJECTIONS)) == 0
+            && inst.n == add(PLAIN_READ_WORDS, low.program.op(add(at, READ_PROJECTIONS)))
+            && (low.program.op(add(at, READ_PROJECTIONS)) == 0
+                || (kind == ScalarKind::Struct
+                    && low.program.op(add(at, READ_PASS)) == TyPass::Inout))
         {
             let name = n32(low.program.op(at));
             let source = read_source(in low, f, at, in m);
             if source == NO_VALUE {
-                return false;
+                let index = low.ast.fn_index(name);
+                if kind != ScalarKind::Function
+                    || index >= low.ast.fns.len()
+                    || low.program.path(low.program.op(add(at, READ_PATH))).n != 0
+                    || !function_item_matches(in low, low.ast.function(index), inst.ty)
+                {
+                    return false;
+                }
+                let target = graph.discover(index);
+                if target == NO_VALUE {
+                    return false;
+                }
+                let ptr = m.record(FUNCTION_GOT, target, 0, 0);
+                if !m.define(add(f.param_count, w(inst.dest)), block, ptr) {
+                    return false;
+                }
+                continue;
             }
             if m.value_kind(source) != kind {
                 return false;
             }
             let offset = m.mutable_offset(name);
             let inout_read = low.program.op(add(at, READ_PASS)) == TyPass::Inout;
-            if inout_read && offset == NO_VALUE && !m.is_inout(source) {
+            let root = place_value(in low, f, name, in m);
+            let record = m.value_kind(root) == ScalarKind::Struct
+                && (offset != NO_VALUE || m.is_inout(root));
+            if inout_read && offset == NO_VALUE && !m.is_inout(source) && !record {
                 return false;
             }
             if kind == ScalarKind::Unit {
                 continue;
             }
             if is_aggregate(kind) {
-                if m.product_index(add(m.arguments, w(inst.dest))) == NO_VALUE {
+                let dest = add(m.arguments, w(inst.dest));
+                if m.product_index(dest) == NO_VALUE {
                     return false;
+                }
+                if record && !inout_read {
+                    let address = record_address(
+                        in low,
+                        f,
+                        name,
+                        low.program.op(add(at, READ_PATH)),
+                        kind,
+                        block,
+                        inout m
+                    );
+                    if address == NO_VALUE || !load_product(in low, dest, address, block, inout m) {
+                        return false;
+                    }
                 }
                 continue;
             }
-            if m.is_inout(source) {
+            if record {
+                let address = record_address(
+                    in low,
+                    f,
+                    name,
+                    low.program.op(add(at, READ_PATH)),
+                    kind,
+                    block,
+                    inout m
+                );
+                if address == NO_VALUE {
+                    return false;
+                }
+                let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
+                m.record(op, address, 0, abi_width(kind))
+            } else if m.is_inout(source) {
                 let address = m.read(source, block);
                 if address == NO_VALUE {
                     return false;
@@ -4032,11 +6140,47 @@ fn lower_block(
                 kind,
                 block,
                 range_increment(in low, b, index, inst),
+                nonzero.try_get(low.program.op(add(at, BINARY_RHS))).unwrap_or(false),
                 inout m,
                 inout graph
             )
-        } else if inst.op == Op::Call {
-            let value = lower_call(in low, f, inst, block, resident, inout m, inout graph);
+        } else if inst.op == Op::Try && inst.n == 1 {
+            lower_try(in low, inst, block, inout m)
+        } else if inst.op == Op::Closure {
+            lower_closure(in low, inst, inout m, inout graph)
+        } else if inst.op == Op::Handle {
+            if is_aggregate(kind) {
+                resident = NO_VALUE;
+            }
+            lower_handle(in low, f, inst, block, inout m, inout graph)
+        } else if m.continuation_return != NO_VALUE && block == 0 && index == b.i0 {
+            // starts_with_operation checked that the resumed value arrives
+            // after the optional abort-result pointer.
+            if m.handler.is_some() { 1 } else { 0 }
+        } else if is_call(inst.op) {
+            let tail = tail_call(in low, row, b, inst, index);
+            let value = lower_call(
+                in low,
+                f,
+                row,
+                inst,
+                block,
+                resident,
+                tail,
+                inout m,
+                inout graph
+            );
+            if m.exited {
+                if value == NO_VALUE {
+                    return false;
+                }
+                let result = if kind == ScalarKind::Unit {
+                    m.record(CONSTANT, 0, 0, 0)
+                } else {
+                    value
+                };
+                return machine_return(result, inout m);
+            }
             if is_aggregate(kind) {
                 resident = m.product_index(add(m.arguments, w(inst.dest)));
             }
@@ -4110,8 +6254,76 @@ fn lower_return(in low: L, result: u64, block: u64, inout m: Function) -> bool {
     if value == NO_VALUE {
         return false;
     }
+    if let Option::Some(route) = m.handler {
+        if !route.propagating {
+            let kind = m.result;
+            let argument = if aggregate {
+                m.handler_result_pointer(route)
+            } else {
+                value
+            };
+            let returned = clause_value(
+                route.normal,
+                route.returned_captures,
+                route.bind_normal,
+                false,
+                argument,
+                kind,
+                route.result_kind,
+                inout m
+            );
+            return machine_return(returned, inout m);
+        }
+    }
+    if m.continuation_return != NO_VALUE {
+        let mut arguments = CallArguments::new();
+        let kind = m.result;
+        arguments.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+        let target = m.continuation_return;
+        let returned = arguments.call(target, kind, false, inout m);
+        return machine_return(returned, inout m);
+    }
+    machine_return(value, inout m)
+}
+
+fn clause_value(
+    target: u64,
+    captures: ClauseCaptures,
+    bind: bool,
+    unused_resume: bool,
+    value: u64,
+    kind: u8,
+    result_kind: u8,
+    inout m: Function
+) -> u64 {
+    let mut arguments = CallArguments::new();
+    if is_aggregate(result_kind) {
+        let route = match m.handler {
+            Option::Some(route) => route,
+            Option::None => return NO_VALUE,
+        };
+        let destination = m.handler_result_pointer(route);
+        arguments.push(destination, 0, inout m);
+    }
+    push_captures(captures, inout arguments, inout m);
+    if bind {
+        arguments.push(value, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
+    }
+    if unused_resume {
+        let unused = m.record(CONSTANT, 0, 0, 0);
+        arguments.push(unused, 0, inout m);
+    }
+    let call = arguments.call(target, result_kind, false, inout m);
+    if result_kind == ScalarKind::Unit || is_aggregate(result_kind) {
+        m.record(CONSTANT, 0, 0, 0)
+    } else {
+        call
+    }
+}
+
+fn machine_return(value: u64, inout m: Function) -> bool {
     if !m.labeled() {
-        if is_float(m.result) {
+        if is_float(m.machine_result()) {
             let _ = m.record(FLOAT_RETURN, 0, 0, 0);
         }
         return m.words.try_set(RETURN_VALUE, value);
@@ -4184,7 +6396,7 @@ fn lower_enum_match(
     let count = low.program.op(add(b.ta, MATCH_ARM_COUNT));
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
     for arm in 0..count {
-        let shape = match_arm(in low, pattern, end);
+        let shape = match_arm(in low, pattern, end, true);
         if shape.target == NO_VALUE {
             return false;
         }
@@ -4225,7 +6437,17 @@ fn lower_enum_match(
                 Option::Some(field) => field,
                 Option::None => return false,
             };
-            if low.program.op(field.pattern) != Pat::Literal {
+            let pat = low.program.op(field.pattern);
+            if pat == Pat::Range {
+                let raw = match_value(inout m, field.value, arm, block);
+                let test = range_mismatch(in low, field.pattern, field.kind, raw, inout m);
+                if test == NO_VALUE {
+                    return false;
+                }
+                condition = m.record(OR, condition, test, BYTE_BITS);
+                continue;
+            }
+            if pat != Pat::Literal {
                 continue;
             }
             let bits = match literal_bits(
@@ -4262,7 +6484,7 @@ fn lower_tuple_match(
     let end = add(b.ta, b.tn);
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
     for arm in 0..count {
-        let shape = match_arm(in low, pattern, end);
+        let shape = match_arm(in low, pattern, end, false);
         if shape.target == NO_VALUE {
             return false;
         }
@@ -4284,14 +6506,21 @@ fn lower_tuple_match(
                 Option::Some(leaf) => leaf,
                 Option::None => return false,
             };
-            if leaf.kind != Pat::Literal {
+            if !is_test_pattern(widen_u64(leaf.kind)) {
                 continue;
             }
             let value = match_value(inout m, leaf.value, arm, block);
             if value == NO_VALUE {
                 return false;
             }
-            let test = if leaf.operand == 0 {
+            let test = if leaf.kind == Pat::Range {
+                let kind = m.value_kind(leaf.value);
+                let outside = range_mismatch(in low, leaf.operand, kind, value, inout m);
+                if outside == NO_VALUE {
+                    return false;
+                }
+                outside
+            } else if leaf.operand == 0 {
                 value
             } else if shape.tests == 1 {
                 let kind = m.value_kind(leaf.value);
@@ -4327,6 +6556,33 @@ fn lower_tuple_match(
     false
 }
 
+fn range_mismatch(in low: L, pattern: u64, kind: u8, value: u64, inout m: Function) -> u64 {
+    if value == NO_VALUE || !is_integer(kind) {
+        return NO_VALUE;
+    }
+    let first = add(add(pattern, PATTERN_HEADER_WORDS), PATTERN_HEADER_WORDS);
+    let last = add(first, LITERAL_PATTERN_WORDS);
+    let lower = match literal_bits(in low, first, kind) {
+        Option::Some(bits) => bits,
+        Option::None => return NO_VALUE,
+    };
+    let upper = match literal_bits(in low, last, kind) {
+        Option::Some(bits) => bits,
+        Option::None => return NO_VALUE,
+    };
+    let lo = m.record(CONSTANT, lower, 0, 0);
+    let hi = m.record(CONSTANT, upper, 0, 0);
+    let less = if is_signed(kind) {
+        SIGNED_LESS
+    } else {
+        UNSIGNED_LESS
+    };
+    let compare = comparison_operation(kind);
+    let below = m.record(compare, value, lo, less);
+    let above = m.record(compare, hi, value, less);
+    m.record(OR, below, above, BYTE_BITS)
+}
+
 fn lower_match(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Function) -> bool {
     let id = low.program.op(b.ta);
     let kind = m.kind(id);
@@ -4334,7 +6590,7 @@ fn lower_match(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Function
     if kind == ScalarKind::Enum {
         return lower_enum_match(in low, row, b, source, block, inout m);
     }
-    if kind == ScalarKind::Tuple || kind == ScalarKind::Unit {
+    if kind == ScalarKind::Tuple || kind == ScalarKind::Struct || kind == ScalarKind::Unit {
         return lower_tuple_match(in low, row, b, source, block, inout m);
     }
     if abi_width(kind) == 0 || is_float(kind) {
@@ -4345,7 +6601,7 @@ fn lower_match(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Function
     let mut seen_bools: u64 = 0;
     let mut pattern = add(b.ta, MATCH_FIRST_ARM);
     for arm in 0..count {
-        let target = match_arm(in low, pattern, end).target;
+        let target = match_arm(in low, pattern, end, false).target;
         if target == NO_VALUE {
             return false;
         }
@@ -4357,6 +6613,16 @@ fn lower_match(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Function
         if pat == Pat::Wild || pat == Pat::Bind {
             let _ = m.record(JUMP_LABEL, label, 0, 0);
             return true;
+        }
+        if pat == Pat::Range && is_integer(kind) && inc(arm) < count {
+            let raw = match_value(inout m, source, arm, block);
+            let outside = range_mismatch(in low, pattern, kind, raw, inout m);
+            if outside == NO_VALUE {
+                return false;
+            }
+            match_branch(outside, label, inout m);
+            pattern = inc(target);
+            continue;
         }
         if pat != Pat::Literal {
             return false;
@@ -4540,6 +6806,14 @@ fn enum_join_is_bypassed(
 fn lower_terminator(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Function) -> bool {
     if b.term == Term::Return && b.tn == 1 {
         return lower_return(in low, low.program.op(b.ta), block, inout m);
+    } else if b.term == Term::Unreachable && b.ic == 0 && b.tn == 0 {
+        // Exhaustive matches can still have a synthetic failure successor.
+        if m.labeled() {
+            let _ = m.record(BLOCK_RETURN, TRAP_VALUE, 0, 0);
+        } else {
+            let _ = m.record(TRAP, 0, 0, 0);
+        }
+        return true;
     } else if b.term == Term::Unreachable && b.ic != 0 {
         // The block lowerer verifies the exit belongs to this function.
         let last = low.program.inst(wrapping_sub(add(b.i0, b.ic), 1));
@@ -4598,6 +6872,15 @@ fn lower_terminator(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Fun
         if m.kind(id) != ScalarKind::Bool {
             return false;
         }
+        let known = literal_successor(in low, b);
+        if known != NO_VALUE {
+            let label = m.label(known);
+            if label == NO_VALUE {
+                return false;
+            }
+            let _ = m.record(JUMP_LABEL, label, 0, 0);
+            return true;
+        }
         let condition = m.read(add(m.arguments, id), block);
         let yes = low.program.op(add(b.ta, BRANCH_TRUE));
         let no = low.program.op(add(b.ta, BRANCH_FALSE));
@@ -4623,7 +6906,7 @@ fn lower_terminator(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Fun
     true
 }
 
-fn load_product_parameter(in low: L, arg: u64, address: u64, inout m: Function) -> bool {
+fn load_product(in low: L, arg: u64, address: u64, block: u64, inout m: Function) -> bool {
     let mut fields = ChunkSeq::new[u64]();
     if !product_cells(in low, arg, in m, inout fields) {
         return false;
@@ -4634,7 +6917,7 @@ fn load_product_parameter(in low: L, arg: u64, address: u64, inout m: Function) 
         if field != NO_VALUE && kind != ScalarKind::Unit {
             let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
             let value = m.record(op, address, wrapping_mul(i, HOME_BYTES), abi_width(kind));
-            if !m.define(field, 0, value) {
+            if !m.define(field, block, value) {
                 return false;
             }
         }
@@ -4648,7 +6931,7 @@ fn lower_entry(in low: L, inout m: Function) -> bool {
     let mut fp: u64 = 0;
     for arg in 0..m.arguments {
         let kind = m.value_kind(arg);
-        if !m.is_inout(arg) && is_float(kind) {
+        if fp < XMM_ARGUMENTS && !m.is_inout(arg) && is_float(kind) {
             let value = m.record(FLOAT_ARGUMENT, fp, 0, abi_width(kind));
             if fp == 0 {
                 float_start = value;
@@ -4656,44 +6939,86 @@ fn lower_entry(in low: L, inout m: Function) -> bool {
             fp = inc(fp);
         }
     }
+    // AAPCS64 stack loads belong to the same entry prefix as FP arguments.
+    let mut stack_start = NO_VALUE;
+    for slot in 0..m.incoming_stack_arguments {
+        let value = m.record(STACK_ARGUMENT, wrapping_mul(slot, HOME_BYTES), 0, QWORD_BITS);
+        if slot == 0 {
+            stack_start = value;
+        }
+    }
     let mut gp: u64 = 0;
-    if is_aggregate(m.result) {
-        if m.blocks.len() > 1 {
+    if is_aggregate(m.machine_result()) {
+        if m.saves_result_pointer() {
             let home = m.result_home();
             m.store_cell(RESULT_ADDRESS, home, ScalarKind::U64);
         }
         gp = inc(gp);
     }
-    let mut float_value = float_start;
+    if m.operation_environment {
+        let offset = m.environment_home();
+        m.store_cell(gp, offset, ScalarKind::U64);
+        gp = inc(gp);
+    }
+    if let Option::Some(route) = m.handler {
+        if needs_environment(route) {
+            let offset = m.environment_home();
+            m.store_cell(gp, offset, ScalarKind::U64);
+            gp = inc(gp);
+        }
+        if route.propagating {
+            let home = m.abort_pointer_home();
+            m.store_cell(gp, home, ScalarKind::U64);
+            gp = inc(gp);
+        }
+    }
+    let mut float_index: u64 = 0;
+    let mut stack = m.integer_registers;
     for arg in 0..m.arguments {
         let kind = m.value_kind(arg);
-        if is_aggregate(kind) {
-            // Snapshot by-value fields before calls or writes through an aliased result pointer.
-            if !load_product_parameter(in low, arg, gp, inout m) {
-                return false;
-            }
+        let inout_arg = m.is_inout(arg);
+        let floating = !inout_arg && is_float(kind);
+        let cell = if floating && float_index < XMM_ARGUMENTS {
+            let cell = add(float_start, float_index);
+            float_index = inc(float_index);
+            cell
+        } else if !floating && gp < m.integer_registers {
+            let cell = gp;
             gp = inc(gp);
+            cell
+        } else {
+            let cell = if m.aarch64 {
+                add(stack_start, wrapping_sub(stack, m.integer_registers))
+            } else {
+                stack
+            };
+            stack = inc(stack);
+            if floating {
+                m.record(BITS_TO_FLOAT, cell, 0, abi_width(kind))
+            } else {
+                cell
+            }
+        };
+        if kind == ScalarKind::Unit {
             continue;
         }
-        let inout_arg = m.is_inout(arg);
+        if is_aggregate(kind) && !inout_arg {
+            // Snapshot by-value fields before calls or writes through an aliased result pointer.
+            if !load_product(in low, arg, cell, 0, inout m) {
+                return false;
+            }
+            continue;
+        }
         let width = if inout_arg {
             QWORD_BITS
         } else {
             abi_width(kind)
         };
-        let value = if !inout_arg && is_float(kind) {
-            let value = float_value;
-            float_value = inc(float_value);
-            value
+        // SysV leaves unused bits of narrow integer arguments unspecified.
+        let value = if !floating && width < QWORD_BITS {
+            m.record(TRUNCATE, cell, QWORD_BITS, width)
         } else {
-            // SysV leaves unused bits of narrow integer arguments unspecified.
-            let value = if width < QWORD_BITS {
-                m.record(TRUNCATE, gp, QWORD_BITS, width)
-            } else {
-                gp
-            };
-            gp = inc(gp);
-            value
+            cell
         };
         if !m.define(arg, 0, value) {
             return false;
@@ -4706,6 +7031,10 @@ fn lower_function(
     in low: L,
     f: FnR,
     row: FnRow,
+    handler: Option[FailExit],
+    operation: Option[TailOperation],
+    continuation_return: u64,
+    aarch64: bool,
     inout graph: CallGraph,
     inout calls: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
@@ -4713,11 +7042,28 @@ fn lower_function(
         return ChunkSeq::new[u8]();
     }
     let result = scalar_kind(in low, f.result);
-    let aggregate = is_aggregate(result);
+    let operation_environment = match operation {
+        Option::Some(op) =>
+            (op.captures.count != 0 || op.state_kind != ScalarKind::Unsupported)
+                && f.name != low.ast.function(op.clause).name,
+        Option::None => false,
+    };
     let mut m = Function {
+        aarch64: aarch64,
+        integer_registers: if aarch64 {
+            AARCH64_ARGUMENTS
+        } else {
+            ARGUMENTS
+        },
         arguments: f.param_count,
-        gp_arguments: if aggregate { 1 } else { 0 },
+        gp_arguments: 0,
+        incoming_stack_arguments: 0,
         result: result,
+        handler: handler,
+        operation: operation,
+        operation_environment: operation_environment,
+        continuation_return: continuation_return,
+        exited: false,
         words: ChunkSeq::new[u64](),
         values: ChunkSeq::new[Value](),
         kinds: ChunkSeq::new[u8](),
@@ -4731,6 +7077,7 @@ fn lower_function(
         products: ChunkSeq::new[Product](),
         call_result_bytes: 0,
         call_argument_bytes: 0,
+        capture_bytes: 0,
         forwards_call_result: false,
         mutable_slots: ChunkSeq::new[u32](),
         mutable_values: ChunkSeq::new[LocalValue](),
@@ -4738,6 +7085,24 @@ fn lower_function(
         mutable_bytes: 0,
         home_bytes: 0
     };
+    if is_aggregate(m.machine_result()) {
+        m.gp_arguments = inc(m.gp_arguments);
+    }
+    if operation_environment {
+        m.gp_arguments = inc(m.gp_arguments);
+    }
+    if continuation_return != NO_VALUE {
+        m.gp_arguments = inc(m.gp_arguments);
+    }
+    let mut floats: u64 = 0;
+    if let Option::Some(route) = handler {
+        if needs_environment(route) {
+            m.gp_arguments = inc(m.gp_arguments);
+        }
+        if route.propagating {
+            m.gp_arguments = inc(m.gp_arguments);
+        }
+    }
     for arg in 0..f.param_count {
         let param = low.ast.param(add(f.param_start, arg));
         let kind = scalar_kind(in low, param.ty);
@@ -4745,14 +7110,49 @@ fn lower_function(
         m.inout_parameters.push(param.pass == TyPass::Inout);
         if param.pass == TyPass::Inout || !is_float(kind) {
             m.gp_arguments = inc(m.gp_arguments);
+        } else {
+            floats = inc(floats);
         }
+    }
+    if aarch64 {
+        if m.gp_arguments > m.integer_registers {
+            m.incoming_stack_arguments = wrapping_sub(m.gp_arguments, m.integer_registers);
+            m.gp_arguments = m.integer_registers;
+        }
+        if floats > XMM_ARGUMENTS {
+            m.incoming_stack_arguments = add(
+                m.incoming_stack_arguments,
+                wrapping_sub(floats, XMM_ARGUMENTS)
+            );
+        }
+    } else if floats > XMM_ARGUMENTS {
+        if m.gp_arguments < m.integer_registers {
+            m.gp_arguments = m.integer_registers;
+        }
+        m.gp_arguments = add(m.gp_arguments, wrapping_sub(floats, XMM_ARGUMENTS));
     }
     if !plan_blocks(in low, row, inout m) || !plan_homes(in low, f, row, inout m) {
         return ChunkSeq::new[u8]();
     }
     m.words.push(m.gp_arguments);
     m.words.push(NO_VALUE);
-    let frame_bytes = add(m.call_argument_home(), m.call_argument_bytes);
+    let mut frame_bytes = if operation_environment {
+        add(m.environment_home(), HOME_BYTES)
+    } else {
+        m.error_home()
+    };
+    if let Option::Some(route) = handler {
+        frame_bytes = if needs_environment(route) || operation_environment {
+            add(m.environment_home(), HOME_BYTES)
+        } else if route.propagating {
+            add(m.abort_pointer_home(), HOME_BYTES)
+        } else {
+            add(m.abort_value_home(), HOME_BYTES)
+        };
+    }
+    if m.capture_bytes != 0 {
+        frame_bytes = add(m.capture_home(), m.capture_bytes);
+    }
     if frame_bytes != 0 {
         let _ = m.record(STACK_SLOT, frame_bytes, HOME_BYTES, 0);
     }
@@ -4776,8 +7176,13 @@ fn lower_function(
         if block == 0 && !lower_entry(in low, inout m) {
             return ChunkSeq::new[u8]();
         }
-        if !lower_block(in low, f, b, block, inout m, inout graph) {
+        let guarded = nonzero_argument(in low, f, row, b, block, in m);
+        m.exited = false;
+        if !lower_block(in low, f, row, b, block, guarded, inout m, inout graph) {
             return ChunkSeq::new[u8]();
+        }
+        if m.exited {
+            continue;
         }
         if b.term == Term::Branch || b.term == Term::Jump || b.term == Term::Match {
             m.flush_mutable(block);
@@ -4786,36 +7191,76 @@ fn lower_function(
             return ChunkSeq::new[u8]();
         }
     }
-    encode_block(in m.words.as_slice(), true, inout calls)
+    if aarch64 {
+        encode_aarch64(in m.words.as_slice(), true, inout calls)
+    } else {
+        encode_block(in m.words.as_slice(), true, inout calls)
+    }
 }
 
-// Emit the entry and its reachable effect-free SysV functions, exporting only
+// Emit the entry and its reachable SysV functions, exporting only
 // the requested entry. Keep the object private until every definition passes.
 pub fn compile_x86_64_elf(in low: L, entry: u32, in name: Slice[u8]) -> ChunkSeq[u8] {
+    compile_elf(in low, entry, in name, false)
+}
+
+pub fn compile_elf(in low: L, entry: u32, in name: Slice[u8], aarch64: bool) -> ChunkSeq[u8] {
+    compile_object(
+        in low,
+        entry,
+        in name,
+        if aarch64 {
+            NativeTarget::ArmElf
+        } else {
+            NativeTarget::X86Elf
+        }
+    )
+}
+
+pub enum NativeTarget: _ {
+    X86Elf = 0,
+    ArmElf = 1,
+    X86MachO = 2,
+}
+
+pub fn compile_object(
+    in low: L,
+    entry: u32,
+    in name: Slice[u8],
+    target_format: u8
+) -> ChunkSeq[u8] {
+    let aarch64 = target_format == NativeTarget::ArmElf;
     let entry_index = low.ast.fn_index(entry);
-    if entry_index >= low.ast.fns.len() || !sysv_signature(in low, low.ast.function(entry_index)) {
+    if entry_index >= low.ast.fns.len()
+        || !sysv_signature(in low, low.ast.function(entry_index), Option::None)
+    {
         return ChunkSeq::new[u8]();
     }
-    let mut rows = ChunkSeq::new[u64]();
-    rows.resize(low.ast.fns.len(), NO_VALUE);
+    // Lifted handler functions live in the same IR table as source functions.
+    // Their private names are absent from the source-level lookup table.
+    let mut rows = ChunkSeq::new[u32]();
     for row_index in 0..low.program.fns.len() {
         let row = low.program.function(row_index);
-        let index = low.ast.fn_index(row.name);
-        let _ = rows.try_set(index, row_index);
+        set_by_symbol(inout rows, row.name, n32(inc(row_index)));
     }
     let mut graph = CallGraph {
+        rows: rows,
         indices: ChunkSeq::new[u64](),
         imports: ChunkSeq::new[u64](),
         pending: ChunkSeq::new[CallTarget]()
     };
     graph.indices.resize(low.ast.fns.len(), NO_VALUE);
     let _ = graph.discover(entry_index);
-    let mut object = x86_text_object();
+    let mut object = text_object(aarch64);
     let mut symbol: u64 = 0;
     loop {
         let target = match graph.pending.try_get(symbol) {
             Option::Some(next) => next,
-            Option::None => return object.write(),
+            Option::None => return if target_format == NativeTarget::X86MachO {
+                write_x86_text(in object)
+            } else {
+                object.write()
+            },
         };
         if target.imported != NativeImport::None {
             let runtime = import_symbol(target.imported);
@@ -4829,20 +7274,37 @@ pub fn compile_x86_64_elf(in low: L, entry: u32, in name: Slice[u8]) -> ChunkSeq
             continue;
         }
         let index = target.function;
-        let row_index = rows.try_get(index).unwrap_or(NO_VALUE);
-        if row_index == NO_VALUE {
+        let f = low.ast.function(index);
+        let row_number = u32_at(in graph.rows, w(f.name));
+        if row_number == 0 {
             return ChunkSeq::new[u8]();
         }
-        let f = low.ast.function(index);
-        let row = low.program.function(row_index);
+        let row = low.program.function(wrapping_sub(w(row_number), 1));
         let mut calls = ChunkSeq::new[u64]();
-        let code = lower_function(in low, f, row, inout graph, inout calls);
+        let code = lower_function(
+            in low,
+            f,
+            row,
+            target.handler,
+            target.operation,
+            target.continuation_return,
+            aarch64,
+            inout graph,
+            inout calls
+        );
         let mut spelling = ChunkSeq::new[u8]();
         if symbol == 0 {
             spelling.extend(in name);
         } else {
             for i in 0..low.ctx.names.size(f.name) {
                 spelling.push(low.ctx.names.byte(f.name, i));
+            }
+            if target.handler.is_some()
+                || target.operation.is_some()
+                || target.continuation_return != NO_VALUE
+            {
+                spelling.extend(in "$handled$".as_bytes());
+                push_decimal(inout spelling, symbol);
             }
         }
         if !object.add_function(

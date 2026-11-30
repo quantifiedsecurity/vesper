@@ -21,13 +21,14 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-regions-seqs::regions::{box_label};
-use @vesper/check-data::types::{
-    Types, Vars, default_type, substitute, vars_new, TyKind, TyMode, TyPass
-};
+use @vesper/check-data::types::{Types, Vars, default_type, substitute, vars_new, TyKind, TyPass};
 use @vesper/check-data::world::{Adt, Variant, constructor, field_step, set_by_symbol};
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
-use self::ast::{Ast, Ex, FnR, Gn, Pm, Pt, ast_empty, hd_body_ty, hd_out_ty};
+use self::ast::{
+    Ast, Ex, FnR, Gn, Pm, Pt, ast_empty, handler_parameters, handler_return_input, hd_body_ty,
+    hd_out_ty
+};
 use self::ops::{
     SeqRes, TiledRes, VecRes, is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled,
     resolve_vector, seq_arg_pass
@@ -1132,7 +1133,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
 // write `a[i] = v`, as Rust's arrays lowering rewrites it.
 const ARRAY_SET_ARGS: u64 = 2;
 // The `.` between the fields of a written place's display path.
-const FIELD_PATH_SEPARATOR: u8 = 46;
+pub const FIELD_PATH_SEPARATOR: u8 = 46;
 const ARRAY_SET_VALUE_ARG: u64 = 1;
 const ARRAY_SET_METHOD: Str = "set";
 const ARRAY_WRITE_OP: Str = "[]=";
@@ -2823,14 +2824,7 @@ fn prepare_handler(inout l: L, ex: Ex) {
             state_type = state_expr_ty;
         }
     }
-    let ret_type = if handler_row.has_state {
-        let mut pair_tys: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        pair_tys.push(body_type);
-        pair_tys.push(state_type);
-        l.ctx.types.tuple(in pair_tys)
-    } else {
-        body_type
-    };
+    let ret_type = handler_return_input(inout l.ctx.types, handler_row, body_type, state_type);
     let mut ret_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
     let ret_known = clause_params(inout l, handler_row.return_clause, inout ret_params);
     let ret_clause = l.ast.clause(handler_row.return_clause);
@@ -2849,19 +2843,6 @@ fn prepare_handler(inout l: L, ex: Ex) {
         return;
     }
     let eff_decl = l.ast.effect_decl(eff_index);
-    let mut vars = vars_new();
-    for i in 0..min_u64(eff_decl.generic_count, handler_row.arg_ty_count) {
-        vars.set(
-            l.ast.egen(add(eff_decl.generic_start, i)),
-            n32(l.ast.x(add(handler_row.arg_ty_start, i)))
-        );
-    }
-    let effect_row = l.ctx.types.node(outgoing).r2;
-    let mode = if eff_decl.linear {
-        TyMode::Linear
-    } else {
-        TyMode::Affine
-    };
     for j in 0..handler_row.op_count {
         let clause_id = add(inc(handler_row.return_clause), j);
         let clause = l.ast.clause(clause_id);
@@ -2873,12 +2854,21 @@ fn prepare_handler(inout l: L, ex: Ex) {
         }
         if sig_index != NONE64 {
             let op_sig = l.ast.eop(sig_index);
+            let signature = handler_parameters(
+                in l.ast,
+                inout l.ctx.types,
+                handler_row,
+                eff_decl,
+                op_sig,
+                state_type,
+                output
+            );
             let mut op_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
             let op_known = clause_params(inout l, clause_id, inout op_params);
             for i in 0..min_u64(clause.pattern_count, op_sig.param_count) {
                 let pattern_id = l.ast.x(add(clause.pattern_start, i));
                 let sig_param = l.ast.param(add(op_sig.param_start, i));
-                let param_ty = substitute(inout l.ctx.types, sig_param.ty, in vars);
+                let param_ty = u32_at(in signature, i);
                 pattern_params(inout l, pattern_id, param_ty, sig_param.pass, inout op_params);
                 let pat = l.ast.pt(pattern_id);
                 if pat.kind == Pat::Bind {
@@ -2908,24 +2898,7 @@ fn prepare_handler(inout l: L, ex: Ex) {
                 }
                 pattern_index = inc(pattern_index);
             }
-            let mut resume_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let mut resume_passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            resume_args.push(substitute(inout l.ctx.types, op_sig.result, in vars));
-            resume_passes.push(TyPass::Sink);
-            if handler_row.has_state {
-                resume_args.push(state_type);
-                resume_passes.push(TyPass::Sink);
-            }
-            let resume_ty = l.ctx.types.mk_with(
-                TyKind::Fn,
-                mode,
-                0,
-                in resume_args,
-                in resume_passes,
-                output,
-                effect_row,
-                0
-            );
+            let resume_ty = u32_at(in signature, pattern_index);
             if pattern_index < clause.pattern_count {
                 pattern_params(
                     inout l,

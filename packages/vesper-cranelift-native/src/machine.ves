@@ -214,6 +214,7 @@ pub const OP_VECTOR_SHIFT_LEFT: u64 = 203;
 pub const OP_VECTOR_SHIFT_RIGHT_LOGICAL: u64 = 204;
 pub const OP_VECTOR_SHIFT_RIGHT_ARITHMETIC: u64 = 205;
 pub const OP_VECTOR_INTEGER_MIN_MAX: u64 = 206;
+pub const OP_VECTOR_SIGNED_DWORDS_TO_FLOAT: u64 = 209;
 
 // The request's layout.
 pub const ARGUMENT_COUNT: u64 = 0;
@@ -259,6 +260,7 @@ pub const MAX_LINEARIZED_BRANCHES: u64 = 32;
 pub const MIN_DUPLICATED_INSTRUCTIONS_FOR_CFG: u64 = 32;
 pub const LIBCALL_TARGET_BASE: u64 = 4294967296;
 pub const MEMMOVE_LIBCALL: u64 = 0;
+pub const MEMSET_LIBCALL: u64 = 2;
 pub const FUNCTION_NAMESPACE: u32 = 0;
 pub const DATA_NAMESPACE: u32 = 1;
 pub const U32_MAX: u64 = 4294967295;
@@ -734,24 +736,42 @@ pub fn call_conv_of(in f: Func, sig: u32) -> u32 {
 
 // `x86_argument_cells`: (cells, floats), or (ABSENT, 0).
 pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
-    let mut cells: u64 = 0;
+    let mut gp: u64 = 0;
+    let mut stack: u64 = 0;
     let mut floats: u64 = 0;
     for k in 0..param_count(in f, sig) {
         let p = param_of(in f, sig, n32(k));
-        if integer_width(p.ty) != 0 && plain(p) {
-            cells = wrapping_add(cells, 1);
-        } else if p.ty == TY_I128 && plain(p) {
-            cells = wrapping_add(cells, WIDE_INTEGER_CELLS);
-            if cells > GP_REGISTER_ARGUMENTS {
-                return (ABSENT, 0);
+        if !plain(p) {
+            return (ABSENT, 0);
+        }
+        if float_width(p.ty) != 0 {
+            if floats < XMM_REGISTER_ARGUMENTS {
+                floats = wrapping_add(floats, 1);
+            } else {
+                stack = wrapping_add(stack, 1);
             }
-        } else if float_width(p.ty) != 0 && plain(p) {
-            floats = wrapping_add(floats, 1);
+        } else if p.ty == TY_I128 || integer_width(p.ty) != 0 {
+            let width = if p.ty == TY_I128 {
+                WIDE_INTEGER_CELLS
+            } else {
+                1
+            };
+            if wrapping_add(gp, width) <= GP_REGISTER_ARGUMENTS {
+                gp = wrapping_add(gp, width);
+            } else {
+                gp = GP_REGISTER_ARGUMENTS;
+                stack = wrapping_add(wrapping_add(stack, stack & wrapping_sub(width, 1)), width);
+            }
         } else {
             return (ABSENT, 0);
         }
     }
-    if cells <= MAX_GP_ARGUMENTS && floats <= XMM_REGISTER_ARGUMENTS {
+    let cells = if stack == 0 {
+        gp
+    } else {
+        wrapping_add(GP_REGISTER_ARGUMENTS, stack)
+    };
+    if cells <= MAX_GP_ARGUMENTS {
         (cells, floats)
     } else {
         (ABSENT, 0)
@@ -865,7 +885,7 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
                     if index < WINDOWS_REGISTER_ARGUMENTS {
                         values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, index, 0, width));
                     }
-                } else {
+                } else if xmm < XMM_REGISTER_ARGUMENTS {
                     values.set_lo(value, m.append(OP_FLOAT_ARGUMENT, xmm, 0, width));
                     xmm = wrapping_add(xmm, 1);
                 }
@@ -873,6 +893,7 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
         }
     }
     let mut next: u64 = 0;
+    let mut stack = GP_REGISTER_ARGUMENTS;
     for index in 0..n {
         let value = f.param(block, n32(index));
         let ty = f.value_type(value);
@@ -893,6 +914,21 @@ pub fn entry_values(inout m: Machine, in f: Func, block: u32, inout values: Valu
             }
             continue;
         } else if float_width(ty) != 0 {
+            if values.lo(value) == ABSENT {
+                values.set_lo(value, m.append(OP_BITS_TO_FLOAT, stack, 0, float_width(ty)));
+                stack = wrapping_add(stack, 1);
+            }
+            continue;
+        } else if ty == TY_I128 && wrapping_add(next, WIDE_INTEGER_CELLS) > GP_REGISTER_ARGUMENTS {
+            next = GP_REGISTER_ARGUMENTS;
+            stack = wrapping_add(stack, stack % WIDE_INTEGER_CELLS);
+            values.set_lo(value, stack);
+            values.set_hi(value, wrapping_add(stack, 1));
+            stack = wrapping_add(stack, WIDE_INTEGER_CELLS);
+            continue;
+        } else if next >= GP_REGISTER_ARGUMENTS {
+            values.set_lo(value, m.normalize(stack, ty));
+            stack = wrapping_add(stack, 1);
             continue;
         }
         values.set_lo(value, m.normalize(next, ty));

@@ -39,7 +39,7 @@ use std::cell::RefCell;
 
 /// Symbols under which Vesper code calls these functions. The DetFloat
 /// auditor accepts calls to them (see
-/// [`crate::detfloat::DetFloatPolicy::with_correctly_rounded_math`]).
+/// `crate::detfloat::DetFloatPolicy::with_correctly_rounded_math`).
 pub const SYMBOLS: &[&str] = &[
     "vesper_crmath_sin",
     "vesper_crmath_cos",

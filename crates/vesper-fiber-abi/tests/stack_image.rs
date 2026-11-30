@@ -1,3 +1,5 @@
+#![cfg(feature = "codegen")]
+
 //! Byte images of parked fibers on every direct-fiber target (Linux
 //! x86_64/AArch64, macOS AArch64, Windows x86_64): capture the stack bytes
 //! and register frame, restore onto a fixed-address template after the

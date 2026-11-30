@@ -4,12 +4,12 @@ use cranelift_codegen::{
     settings,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 use std::sync::{
     Barrier,
     atomic::{AtomicU64, Ordering},
 };
+use vesper_native_link::module::Jit;
 
 #[test]
 fn compare_exchange_preserves_live_registers_and_narrow_memory() {
@@ -19,10 +19,7 @@ fn compare_exchange_preserves_live_registers_and_narrow_memory() {
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
     for ty in [types::I8, types::I16, types::I32, types::I64] {
         for keep_old in [false, true] {
             let mut context = module.make_context();
@@ -80,7 +77,7 @@ fn compare_exchange_preserves_live_registers_and_narrow_memory() {
                 .define_function_bytes(candidate, alignment, &code, &[])
                 .unwrap();
             module.define_function(reference, &mut context).unwrap();
-            module.finalize_definitions().unwrap();
+            module.finalize().unwrap();
             let initial = 0xa55a_3cf0_88aa_eec3u64;
             let replacement = 0x8170_caba_7000_febau64;
             let mask = u64::MAX >> (u64::BITS - ty.bits());
@@ -94,7 +91,7 @@ fn compare_exchange_preserves_live_registers_and_narrow_memory() {
                 let output =
                     expected.wrapping_mul(MARKER_FACTOR as u64) ^ if keep_old { old } else { 0 };
                 for id in [reference, candidate] {
-                    let entry = module.get_finalized_function(id);
+                    let entry = module.function(id).unwrap();
                     let run = unsafe { std::mem::transmute::<*const u8, Entry>(entry) };
                     let mut memory = initial;
                     let result = unsafe { run(&mut memory, expected, replacement) };
@@ -103,7 +100,7 @@ fn compare_exchange_preserves_live_registers_and_narrow_memory() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }
 
 #[test]
@@ -115,10 +112,7 @@ fn atomic_read_modify_write_matches_cranelift_and_retries_under_contention() {
         .unwrap()
         .finish(settings::Flags::new(settings::builder()))
         .unwrap();
-    let mut module = JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    ));
+    let mut module = Jit::new(isa, Default::default());
     for ty in [types::I8, types::I16, types::I32, types::I64] {
         for op in [And, Nand, Or, Xor, Umin, Umax, Smin, Smax] {
             let mut context = module.make_context();
@@ -170,9 +164,9 @@ fn atomic_read_modify_write_matches_cranelift_and_retries_under_contention() {
                 .define_function_bytes(candidate, alignment, &code, &[])
                 .unwrap();
             module.define_function(reference, &mut context).unwrap();
-            module.finalize_definitions().unwrap();
+            module.finalize().unwrap();
             let functions = [reference, candidate].map(|id| unsafe {
-                std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id))
+                std::mem::transmute::<*const u8, Entry>(module.function(id).unwrap())
             });
             let mask = u64::MAX >> (u64::BITS - ty.bits());
             let sign = 1u64 << (ty.bits() - 1);
@@ -231,5 +225,5 @@ fn atomic_read_modify_write_matches_cranelift_and_retries_under_contention() {
             }
         }
     }
-    unsafe { module.free_memory() };
+    drop(module);
 }

@@ -17,11 +17,11 @@
 use std::any::Any;
 use std::process::Command;
 use std::rc::Rc;
+use vesper_fiber_abi::abi::{EFFECT_ASYNC, OP_YIELD};
 use vesper_fiber_abi::abi::{FiberContext, FiberState, ParkRequest, ResumeSignal, exit};
 use vesper_fiber_abi::evidence::{EvidenceRegistry, EvidenceVector, Installation};
 use vesper_fiber_abi::fiber::vesper_fiber_park;
 use vesper_fiber_abi::fpenv::{self, Rounding};
-use vesper_fiber_abi::prototype::{EFFECT_ASYNC, OP_YIELD};
 use vesper_fiber_abi::stack::{DEFAULT_STACK_SIZE, FiberStack, OVERFLOW_RESERVE, TebLimits};
 use vesper_fiber_abi::switch::{current_fiber_context, current_teb_limits};
 use vesper_fiber_abi::{Fiber, FiberConfig, Outcome, Parked, Resumption, fault};
