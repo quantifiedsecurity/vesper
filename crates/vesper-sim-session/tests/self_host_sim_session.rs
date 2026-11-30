@@ -5,9 +5,10 @@
 //! except the execution identity (whose executable digest differs between
 //! any two builds): the SimPulse journal, the source and model traces, the
 //! outputs, the durable bytes, the lost tasks and the virtual time. The
-//! digests in `fixtures/transcripts.txt` were blessed from the Rust build;
-//! `cargo test --features vesper-port` must reproduce every one of them.
-//! Rebless (Rust build only) with `VESPER_SIM_TRANSCRIPTS_BLESS=1`.
+//! digests in `fixtures/transcripts.txt` were blessed from the Rust build
+//! before it was deleted; `cargo test` must reproduce every one of them.
+//! Rebless only for a deliberate behavior change, with
+//! `VESPER_SIM_TRANSCRIPTS_BLESS=1`.
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use vesper_sim_session::{CheckedProgram, RunResult, Scenario, Session};
@@ -407,10 +408,7 @@ fn transcripts_match_the_rust_build() {
             expected => differences.push(format!("{name}: {current}, expected {expected:?}")),
         }
     }
-    // Only the Rust build blesses; the port build always compares.
-    if !cfg!(feature = "vesper-port")
-        && std::env::var("VESPER_SIM_TRANSCRIPTS_BLESS").as_deref() == Ok("1")
-    {
+    if std::env::var("VESPER_SIM_TRANSCRIPTS_BLESS").as_deref() == Ok("1") {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/transcripts.txt");
         std::fs::write(path, blessed).unwrap();
         return;
@@ -426,7 +424,7 @@ fn transcripts_match_the_rust_build() {
 /// The link model alone: 10^6 transmissions over a Gilbert–Elliott chain,
 /// independent loss, reordering and a queue that sometimes overflows.
 /// `cargo test --release --test self_host_sim_session -- --ignored
-/// --nocapture`, with and without `--features vesper-port`.
+/// --nocapture`.
 #[test]
 #[ignore = "timing; run by hand in release"]
 fn link_throughput() {
@@ -524,7 +522,7 @@ fn wal_throughput() {
 
 /// net-v1 alone: 10^6 operations of the `net` transcript's mix.
 /// `cargo test --release --test self_host_sim_session -- --ignored
-/// --nocapture`, with and without `--features vesper-port`.
+/// --nocapture`.
 #[test]
 #[ignore = "timing; run by hand in release"]
 fn net_throughput() {
@@ -545,7 +543,7 @@ fn net_throughput() {
 
 /// The WAL state machine alone: 10^5 operations of the `wal_ops` mix.
 /// `cargo test --release --test self_host_sim_session -- --ignored
-/// --nocapture`, with and without `--features vesper-port`.
+/// --nocapture`.
 #[test]
 #[ignore = "timing; run by hand in release"]
 fn wal_ops_throughput() {
@@ -566,7 +564,7 @@ fn wal_ops_throughput() {
 
 /// The QUIC wire codec alone: encode and parse 10^5 ACK datagrams of 1 to 8
 /// ranges. `cargo test --release --test self_host_sim_session -- --ignored
-/// --nocapture`, with and without `--features vesper-port`.
+/// --nocapture`.
 #[test]
 #[ignore = "timing; run by hand in release"]
 fn quic_throughput() {

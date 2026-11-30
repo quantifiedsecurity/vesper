@@ -438,13 +438,6 @@ pub(crate) struct ModelPlan {
     pub failures: BTreeMap<(String, FailOp, u64), u32>,
 }
 
-#[cfg(not(feature = "vesper-port"))]
-#[derive(Debug, Clone)]
-pub(crate) struct ProcessState {
-    pub name: String,
-    pub epoch: u32,
-    pub up: bool,
-}
 #[derive(Debug, Clone)]
 pub(crate) struct LogState {
     pub wal: Wal,
@@ -460,11 +453,9 @@ pub(crate) struct NetState {
     pub owners: BTreeMap<u64, usize>,
 }
 
-#[cfg(feature = "vesper-port")]
 #[derive(Debug)]
 pub(crate) struct PortProcessTable(crate::port::ProcessTable);
 
-#[cfg(feature = "vesper-port")]
 impl Clone for PortProcessTable {
     fn clone(&self) -> Self {
         Self(crate::port::sim_process_table_clone(&self.0))
@@ -492,18 +483,12 @@ fn fail_op_code(op: FailOp) -> u64 {
 /// on a copy, checked against budgets and the expected trace, then committed.
 #[derive(Debug, Clone)]
 pub(crate) struct ModelState {
-    #[cfg(not(feature = "vesper-port"))]
-    pub processes: Vec<ProcessState>,
-    #[cfg(feature = "vesper-port")]
     pub process_names: Vec<String>,
-    #[cfg(feature = "vesper-port")]
     pub process_table: PortProcessTable,
     pub logs: BTreeMap<String, LogState>,
     pub networks: BTreeMap<String, NetState>,
     pub failure_targets: BTreeMap<String, u64>,
     pub failure_table: PortFailureTable,
-    #[cfg(not(feature = "vesper-port"))]
-    pub crashes: u32,
     pub warp: Option<warp::WarpState>,
 }
 
@@ -515,18 +500,10 @@ pub(crate) enum ProcessCrashError {
 
 impl ModelState {
     pub fn process_up(&self, p: usize) -> bool {
-        #[cfg(feature = "vesper-port")]
-        {
-            crate::port::sim_process_table_is_up(&self.process_table.0, p as u64)
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            self.processes[p].up
-        }
+        crate::port::sim_process_table_is_up(&self.process_table.0, p as u64)
     }
 
     pub fn crash_process(&mut self, p: usize, max_epochs: u32) -> Result<u32, ProcessCrashError> {
-        #[cfg(feature = "vesper-port")]
         {
             let _ = max_epochs;
             let (code, epoch) =
@@ -537,37 +514,13 @@ impl ModelState {
                 _ => Err(ProcessCrashError::EpochLimit),
             }
         }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            if !self.processes[p].up {
-                return Err(ProcessCrashError::AlreadyDown);
-            }
-            if self.crashes >= max_epochs {
-                return Err(ProcessCrashError::EpochLimit);
-            }
-            self.crashes += 1;
-            let epoch = self.processes[p].epoch;
-            self.processes[p].up = false;
-            Ok(epoch)
-        }
     }
 
     pub fn restart_process(&mut self, p: usize) -> Result<u32, ()> {
-        #[cfg(feature = "vesper-port")]
         {
             let (code, epoch) =
                 crate::port::sim_process_table_restart(&mut self.process_table.0, p as u64);
             if code == 0 { Ok(epoch as u32) } else { Err(()) }
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            if self.processes[p].up {
-                return Err(());
-            }
-            let epoch = self.processes[p].epoch + 1;
-            self.processes[p].epoch = epoch;
-            self.processes[p].up = true;
-            Ok(epoch)
         }
     }
 
@@ -589,19 +542,7 @@ impl ModelState {
 
     pub fn new(plan: &ModelPlan, seed: u64) -> Self {
         let spec = &plan.spec;
-        #[cfg(not(feature = "vesper-port"))]
-        let processes = spec
-            .processes
-            .iter()
-            .map(|p| ProcessState {
-                name: p.name.clone(),
-                epoch: 0,
-                up: true,
-            })
-            .collect();
-        #[cfg(feature = "vesper-port")]
         let process_names: Vec<String> = spec.processes.iter().map(|p| p.name.clone()).collect();
-        #[cfg(feature = "vesper-port")]
         let process_table = PortProcessTable(crate::port::sim_process_table_new(
             spec.processes.len() as u64,
             u64::from(spec.limits.max_epochs),
@@ -673,18 +614,12 @@ impl ModelState {
             PortFailureTable(crate::port::sim_failure_table_new(&rules))
         };
         Self {
-            #[cfg(not(feature = "vesper-port"))]
-            processes,
-            #[cfg(feature = "vesper-port")]
             process_names,
-            #[cfg(feature = "vesper-port")]
             process_table,
             logs,
             networks,
             failure_targets,
             failure_table,
-            #[cfg(not(feature = "vesper-port"))]
-            crashes: 0,
             warp: spec
                 .warp
                 .as_ref()
@@ -709,7 +644,6 @@ impl ModelState {
     }
 
     pub fn snapshot(&self, at_ns: u64) -> ModelSnapshot {
-        #[cfg(feature = "vesper-port")]
         let processes: Vec<ProcessSnapshot> = self
             .process_names
             .iter()
@@ -720,20 +654,7 @@ impl ModelState {
                 up: crate::port::sim_process_table_is_up(&self.process_table.0, i as u64),
             })
             .collect();
-        #[cfg(not(feature = "vesper-port"))]
-        let processes: Vec<ProcessSnapshot> = self
-            .processes
-            .iter()
-            .map(|p| ProcessSnapshot {
-                name: p.name.clone(),
-                epoch: p.epoch,
-                up: p.up,
-            })
-            .collect();
-        #[cfg(feature = "vesper-port")]
         let process_name = |i: usize| self.process_names[i].clone();
-        #[cfg(not(feature = "vesper-port"))]
-        let process_name = |i: usize| self.processes[i].name.clone();
         ModelSnapshot {
             at_ns,
             processes,
@@ -778,10 +699,7 @@ impl ModelState {
                 })
                 .collect(),
             warp: self.warp.as_ref().map(|w| {
-                #[cfg(feature = "vesper-port")]
                 let names = self.process_names.clone();
-                #[cfg(not(feature = "vesper-port"))]
-                let names: Vec<String> = self.processes.iter().map(|p| p.name.clone()).collect();
                 w.snapshot(&names)
             }),
         }
@@ -800,7 +718,6 @@ pub(crate) fn validate(
     max_virtual_ns: u64,
 ) -> Result<ModelPlan, String> {
     let limits = &spec.limits;
-    #[cfg(feature = "vesper-port")]
     match crate::port::sim_validate_model_bounds(
         limits.max_events,
         u64::from(limits.max_epochs),
@@ -820,28 +737,6 @@ pub(crate) fn validate(
             ));
         }
         _ => return fail("model exceeds its process/log/network/fault/failure count bounds"),
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    {
-        if limits.max_events == 0 || limits.max_events > MAX_EVENTS {
-            return fail(format!("model max_events must be in 1..={MAX_EVENTS}"));
-        }
-        if limits.max_epochs > MAX_EPOCHS {
-            return fail(format!("model max_epochs must be at most {MAX_EPOCHS}"));
-        }
-        if limits.max_instances == 0 || limits.max_instances > MAX_INSTANCES {
-            return fail(format!(
-                "model max_instances must be in 1..={MAX_INSTANCES}"
-            ));
-        }
-        if spec.processes.len() > MAX_PROCESSES
-            || spec.logs.len() > MAX_LOGS
-            || spec.networks.len() > MAX_NETWORKS
-            || spec.faults.len() > MAX_FAULTS
-            || spec.failures.len() > MAX_FAILURES
-        {
-            return fail("model exceeds its process/log/network/fault/failure count bounds");
-        }
     }
     let networks: BTreeSet<&str> = spec.networks.iter().map(|n| n.name.as_str()).collect();
     if networks.len() != spec.networks.len() {
@@ -888,16 +783,8 @@ pub(crate) fn validate(
             ));
         }
         let l = &log.limits;
-        #[cfg(feature = "vesper-port")]
         let log_ok =
             crate::port::sim_validate_log_bounds(l.max_records, l.max_bytes, l.max_record_bytes);
-        #[cfg(not(feature = "vesper-port"))]
-        let log_ok = !(l.max_records == 0
-            || l.max_records > MAX_LOG_RECORDS
-            || l.max_bytes == 0
-            || l.max_bytes > MAX_LOG_BYTES
-            || l.max_record_bytes == 0
-            || l.max_record_bytes > l.max_bytes);
         if !log_ok {
             return fail(format!(
                 "log {} limits must be positive, records <= {MAX_LOG_RECORDS}, bytes <= {MAX_LOG_BYTES}, record bytes <= bytes",
@@ -906,7 +793,6 @@ pub(crate) fn validate(
         }
     }
     for network in &spec.networks {
-        #[cfg(feature = "vesper-port")]
         match crate::port::sim_validate_network_bounds(
             network.max_in_flight,
             network.max_inbox,
@@ -922,25 +808,6 @@ pub(crate) fn validate(
                 ));
             }
             _ => return fail(format!("network {} error codes exceed i32", network.name)),
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            if network.max_in_flight == 0
-                || network.max_in_flight > MAX_QUEUE
-                || network.max_inbox == 0
-                || network.max_inbox > MAX_QUEUE
-                || network.max_message_bytes == 0
-                || network.max_message_bytes > MAX_MESSAGE_BYTES
-            {
-                return fail(format!(
-                    "network {} bounds must be positive, queues <= {MAX_QUEUE}, messages <= {MAX_MESSAGE_BYTES} bytes",
-                    network.name
-                ));
-            }
-            if network.timeout_code > i32::MAX as u32 || network.unreachable_code > i32::MAX as u32
-            {
-                return fail(format!("network {} error codes exceed i32", network.name));
-            }
         }
         let known = addresses.get(network.name.as_str());
         for link in &network.links {
@@ -1011,7 +878,6 @@ pub(crate) fn validate(
     }
     let mut instances = initial_tasks;
     for (process, events) in timeline {
-        #[cfg(feature = "vesper-port")]
         {
             let mut words = Vec::with_capacity(events.len() * 2);
             for (at, crash) in events {
@@ -1025,25 +891,6 @@ pub(crate) fn validate(
                 ));
             }
             instances += restarts * spec.processes[process_index[process]].restart.len() as u64;
-        }
-        #[cfg(not(feature = "vesper-port"))]
-        {
-            let mut events = events;
-            events.sort();
-            let mut expect_crash = true;
-            let mut last = None;
-            for (at, crash) in events {
-                if last == Some(at) || crash != expect_crash {
-                    return fail(format!(
-                        "process {process} faults must alternate crash, restart at distinct times"
-                    ));
-                }
-                if !crash {
-                    instances += spec.processes[process_index[process]].restart.len() as u64;
-                }
-                expect_crash = !expect_crash;
-                last = Some(at);
-            }
         }
     }
     if instances > limits.max_instances {

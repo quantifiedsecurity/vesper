@@ -17,8 +17,6 @@
 //! everything after it is discarded and truncated from the medium. Nothing
 //! here touches a real file, clock or random source.
 use serde::{Deserialize, Serialize};
-#[cfg(not(feature = "vesper-port"))]
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 pub const FRAME_HEADER_BYTES: usize = 20;
@@ -31,34 +29,12 @@ pub struct WalRecord {
     pub payload: String,
 }
 impl WalRecord {
-    #[cfg(feature = "vesper-port")]
     pub fn frame(&self) -> Vec<u8> {
         crate::port::wal_frame(self.lsn, &self.payload)
-    }
-    #[cfg(not(feature = "vesper-port"))]
-    pub fn frame(&self) -> Vec<u8> {
-        let payload = self.payload.as_bytes();
-        let mut out = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.lsn.to_le_bytes());
-        out.extend_from_slice(&check(self.lsn, payload));
-        out.extend_from_slice(payload);
-        out
     }
     pub fn frame_len(&self) -> usize {
         FRAME_HEADER_BYTES + self.payload.len()
     }
-}
-
-#[cfg(not(feature = "vesper-port"))]
-fn check(lsn: u64, payload: &[u8]) -> [u8; 8] {
-    let mut hasher = Sha256::new();
-    hasher.update(lsn.to_le_bytes());
-    hasher.update(payload);
-    let digest = hasher.finalize();
-    let mut out = [0; 8];
-    out.copy_from_slice(&digest[..8]);
-    out
 }
 
 /// Why recovery stopped before the end of the medium.
@@ -86,7 +62,6 @@ pub struct Recovery {
 }
 
 /// The port's damage code, expected LSN and found LSN.
-#[cfg(feature = "vesper-port")]
 fn damage(code: (u8, u64, u64)) -> Option<TailDamage> {
     match code {
         (0, _, _) => None,
@@ -101,7 +76,6 @@ fn damage(code: (u8, u64, u64)) -> Option<TailDamage> {
 
 /// Scan a medium with the `wal-frame-v1` policy. This never fails: damage is
 /// reported and the valid prefix is returned.
-#[cfg(feature = "vesper-port")]
 pub fn scan(bytes: &[u8]) -> Recovery {
     let result = crate::port::wal_scan(bytes);
     let records = crate::port::scan_result_records(&result)
@@ -130,53 +104,6 @@ pub fn scan(bytes: &[u8]) -> Recovery {
 
 /// Scan a medium with the `wal-frame-v1` policy. This never fails: damage is
 /// reported and the valid prefix is returned.
-#[cfg(not(feature = "vesper-port"))]
-pub fn scan(bytes: &[u8]) -> Recovery {
-    let mut records = vec![];
-    let mut offset = 0;
-    let mut damage = None;
-    while offset < bytes.len() {
-        let rest = &bytes[offset..];
-        if rest.len() < FRAME_HEADER_BYTES {
-            damage = Some(TailDamage::TornHeader);
-            break;
-        }
-        let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
-        let lsn = u64::from_le_bytes(rest[4..12].try_into().unwrap());
-        if rest.len() - FRAME_HEADER_BYTES < len {
-            damage = Some(TailDamage::TornPayload);
-            break;
-        }
-        let payload = &rest[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len];
-        if rest[12..20] != check(lsn, payload) {
-            damage = Some(TailDamage::BadCheck);
-            break;
-        }
-        let expected = records.len() as u64 + 1;
-        if lsn != expected {
-            damage = Some(TailDamage::OutOfOrder {
-                expected,
-                found: lsn,
-            });
-            break;
-        }
-        let Ok(payload) = std::str::from_utf8(payload) else {
-            damage = Some(TailDamage::BadPayload);
-            break;
-        };
-        records.push(WalRecord {
-            lsn,
-            payload: payload.into(),
-        });
-        offset += FRAME_HEADER_BYTES + len;
-    }
-    Recovery {
-        records,
-        valid_bytes: offset,
-        discarded_bytes: bytes.len() - offset,
-        damage,
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,197 +151,14 @@ pub struct CrashApplied {
     pub torn_bytes: u64,
 }
 
-#[cfg(not(feature = "vesper-port"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wal {
-    limits: WalLimits,
-    durable: Vec<u8>,
-    /// Durable records parsed by this epoch's recovery plus later flushes.
-    view: Vec<WalRecord>,
-    volatile: Vec<WalRecord>,
-    in_flight: Option<Batch>,
-    next_lsn: u64,
-    recovered: bool,
-    /// Bumped by every crash, so completions scheduled before it are stale.
-    generation: u64,
-}
-
-#[cfg(not(feature = "vesper-port"))]
-impl Wal {
-    pub fn new(limits: WalLimits) -> Self {
-        Self {
-            limits,
-            durable: vec![],
-            view: vec![],
-            volatile: vec![],
-            in_flight: None,
-            next_lsn: 1,
-            recovered: false,
-            generation: 0,
-        }
-    }
-    pub fn durable_bytes(&self) -> Cow<'_, [u8]> {
-        Cow::Borrowed(&self.durable)
-    }
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-    pub fn is_recovered(&self) -> bool {
-        self.recovered
-    }
-    pub fn volatile(&self) -> Vec<WalRecord> {
-        self.volatile.clone()
-    }
-    pub fn in_flight(&self) -> Option<Batch> {
-        self.in_flight.clone()
-    }
-    /// The `index`th durable record visible to this epoch (none before
-    /// recovery).
-    pub fn record(&self, index: usize) -> Option<WalRecord> {
-        self.view.get(index).cloned()
-    }
-    /// Highest durable LSN visible to this epoch, or 0.
-    pub fn durable_lsn(&self) -> u64 {
-        self.view.last().map_or(0, |r| r.lsn)
-    }
-
-    /// Open the log for this epoch: scan, truncate damage, and continue LSNs
-    /// after the last valid record.
-    pub fn recover(&mut self) -> Result<Recovery, WalError> {
-        if self.recovered {
-            return Err(WalError::AlreadyRecovered);
-        }
-        let recovery = scan(&self.durable);
-        self.durable.truncate(recovery.valid_bytes);
-        self.view = recovery.records.clone();
-        self.next_lsn = self.durable_lsn() + 1;
-        self.recovered = true;
-        Ok(recovery)
-    }
-
-    fn usage(&self) -> (u64, u64) {
-        let pending = self
-            .volatile
-            .iter()
-            .chain(self.in_flight.iter().flat_map(|b| &b.records));
-        let (mut records, mut bytes) = (self.view.len() as u64, self.durable.len() as u64);
-        for record in pending {
-            records += 1;
-            bytes += record.frame_len() as u64;
-        }
-        (records, bytes)
-    }
-
-    /// Check that `payload` can be appended without exceeding any bound.
-    pub fn check_append(&self, payload: &str) -> Result<(), WalError> {
-        if !self.recovered {
-            return Err(WalError::NotRecovered);
-        }
-        let len = payload.len() as u64;
-        if len > self.limits.max_record_bytes || len > u64::from(u32::MAX) {
-            return Err(WalError::RecordTooLarge {
-                bytes: len,
-                limit: self.limits.max_record_bytes,
-            });
-        }
-        let (records, bytes) = self.usage();
-        let records = records + 1;
-        let bytes = bytes + FRAME_HEADER_BYTES as u64 + len;
-        if records > self.limits.max_records || bytes > self.limits.max_bytes {
-            return Err(WalError::LogFull { records, bytes });
-        }
-        Ok(())
-    }
-
-    /// Append to the volatile region and return the assigned LSN.
-    pub fn append(&mut self, payload: String) -> Result<u64, WalError> {
-        self.check_append(&payload)?;
-        let lsn = self.next_lsn;
-        self.next_lsn += 1;
-        self.volatile.push(WalRecord { lsn, payload });
-        Ok(lsn)
-    }
-
-    pub fn check_flush(&self) -> Result<(), WalError> {
-        if !self.recovered {
-            return Err(WalError::NotRecovered);
-        }
-        if self.in_flight.is_some() {
-            return Err(WalError::FlushInFlight);
-        }
-        Ok(())
-    }
-
-    /// Move every volatile record into the in-flight batch.
-    pub fn begin_flush(&mut self, request: u64) -> Result<Batch, WalError> {
-        self.check_flush()?;
-        let records = std::mem::take(&mut self.volatile);
-        Ok(self.in_flight.insert(Batch { request, records }).clone())
-    }
-
-    /// The device acknowledged the flush: the batch becomes durable.
-    pub fn complete_flush(&mut self) -> Result<Batch, WalError> {
-        let batch = self.in_flight.take().ok_or(WalError::NoFlushInFlight)?;
-        for record in &batch.records {
-            self.durable.extend_from_slice(&record.frame());
-            self.view.push(record.clone());
-        }
-        Ok(batch)
-    }
-
-    /// The device reported failure: nothing in the batch became durable and
-    /// its records return, oldest first, to the volatile region.
-    pub fn fail_flush(&mut self) -> Result<Batch, WalError> {
-        let batch = self.in_flight.take().ok_or(WalError::NoFlushInFlight)?;
-        let mut records = batch.records.clone();
-        records.append(&mut self.volatile);
-        self.volatile = records;
-        Ok(batch)
-    }
-
-    /// Process crash: volatile records vanish; the first `persisted` in-flight
-    /// records reach the medium whole and, if a further record exists,
-    /// `torn` bytes of its frame (clamped below the full frame) follow.
-    pub fn crash(&mut self, persisted: u64, torn: u64) -> CrashApplied {
-        let batch = self.in_flight.take().map(|b| b.records).unwrap_or_default();
-        let in_flight_records = batch.len() as u64;
-        let persisted = persisted.min(in_flight_records);
-        for record in &batch[..persisted as usize] {
-            self.durable.extend_from_slice(&record.frame());
-        }
-        let torn = match batch.get(persisted as usize) {
-            Some(next) if torn > 0 => {
-                let frame = next.frame();
-                let torn = torn.min(frame.len() as u64 - 1);
-                self.durable.extend_from_slice(&frame[..torn as usize]);
-                torn
-            }
-            _ => 0,
-        };
-        let volatile_lost = self.volatile.len() as u64;
-        self.volatile.clear();
-        self.view.clear();
-        self.recovered = false;
-        self.generation += 1;
-        CrashApplied {
-            volatile_lost,
-            in_flight_records,
-            persisted_records: persisted,
-            torn_bytes: torn,
-        }
-    }
-}
-
-/// Under `vesper-port` the Vesper state (port/src/lib.ves) owns the medium,
+/// The Vesper state (port/src/lib.ves) owns the medium,
 /// the regions, the bounds and the crash rules; this wrapper keeps each live
 /// record's payload, keyed by LSN.
-#[cfg(feature = "vesper-port")]
 pub struct Wal {
     state: crate::port::WalState,
     payloads: std::collections::BTreeMap<u64, String>,
 }
 
-#[cfg(feature = "vesper-port")]
 impl Clone for Wal {
     fn clone(&self) -> Self {
         Self {
@@ -424,17 +168,14 @@ impl Clone for Wal {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 impl PartialEq for Wal {
     fn eq(&self, other: &Self) -> bool {
         self.payloads == other.payloads && crate::port::WalState::same(&self.state, &other.state)
     }
 }
 
-#[cfg(feature = "vesper-port")]
 impl Eq for Wal {}
 
-#[cfg(feature = "vesper-port")]
 impl std::fmt::Debug for Wal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Wal")
@@ -446,7 +187,6 @@ impl std::fmt::Debug for Wal {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 fn wal_result(r: crate::port::WalResult) -> Result<u64, WalError> {
     use crate::port::WalResult as R;
     match r {
@@ -460,7 +200,6 @@ fn wal_result(r: crate::port::WalResult) -> Result<u64, WalError> {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 impl Wal {
     pub fn new(limits: WalLimits) -> Self {
         Self {

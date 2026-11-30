@@ -28,9 +28,6 @@
 pub mod identity;
 pub mod machine;
 pub mod model;
-// The WAL, SHA-256, process and failure parts of the port are used only
-// under `vesper-port`.
-#[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 pub(crate) mod port;
 pub mod program;
 pub mod scenario;

@@ -2,8 +2,6 @@
 use crate::machine::{Connection, Host};
 use crate::world::World;
 use serde_json::json;
-#[cfg(not(feature = "vesper-port"))]
-use sha2::{Digest, Sha256};
 
 /// A source module accepted by the parser and the full checker, loaded in its
 /// own `vesper sim-host` process. Sessions borrow this program, so the host
@@ -78,17 +76,8 @@ impl CheckedProgram {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     crate::port::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-#[cfg(not(feature = "vesper-port"))]
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

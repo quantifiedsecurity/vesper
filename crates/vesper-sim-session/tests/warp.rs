@@ -641,7 +641,7 @@ fn stale_view() -> u64 eff [XdpNic, Wire, RxWait] {
         None => 0,
         Some(frame) => {
             let view = XdpNic::view_frame_bytes(frame);
-            XdpNic::recycle_to_fill_ring(frame);
+            XdpNic::recycle_to_fill_ring(sink frame);
             match Wire::split_short_header(view) { Ok(h) => 1, Err(code) => 2 }
         },
     }
@@ -655,9 +655,9 @@ fn bad_len() -> u64 eff [XdpNic, RxWait] {
     match XdpNic::harvest_rx_single() {
         None => 0,
         Some(frame) => {
-            let tx = XdpNic::turn_around_tx_in_place(frame, 4000);
-            let lease = XdpNic::submit_paced_tx(tx, 1, 0);
-            XdpNic::park_for_ack_or_pto(lease);
+            let tx = XdpNic::turn_around_tx_in_place(sink frame, 4000);
+            let lease = XdpNic::submit_paced_tx(sink tx, 1, 0);
+            XdpNic::park_for_ack_or_pto(sink lease);
             1
         },
     }
@@ -727,15 +727,15 @@ fn the_checker_rejects_unsound_frame_handling() {
         ),
         (
             "E0402",
-            "fn early(r: Result[u64, QuicError]) -> Result[bool, QuicError] eff [XdpNic, Fail[QuicError]] { match XdpNic::harvest_rx_single() { None => Ok(false), Some(frame) => { let x = r?; XdpNic::recycle_to_fill_ring(frame); Ok(true) } } }",
+            "fn early(r: Result[u64, QuicError]) -> Result[bool, QuicError] eff [XdpNic, Fail[QuicError]] { match XdpNic::harvest_rx_single() { None => Ok(false), Some(frame) => { let x = r?; XdpNic::recycle_to_fill_ring(sink frame); Ok(true) } } }",
         ),
         (
             "E0303",
-            "fn twice() -> bool eff [XdpNic] { match XdpNic::harvest_rx_single() { None => false, Some(frame) => { XdpNic::recycle_to_fill_ring(frame); XdpNic::recycle_to_fill_ring(frame); true } } }",
+            "fn twice() -> bool eff [XdpNic] { match XdpNic::harvest_rx_single() { None => false, Some(frame) => { XdpNic::recycle_to_fill_ring(sink frame); XdpNic::recycle_to_fill_ring(sink frame); true } } }",
         ),
         (
             "E0309",
-            "fn some_paths(c: bool) -> bool eff [XdpNic] { match XdpNic::harvest_rx_single() { None => false, Some(frame) => { if c { XdpNic::recycle_to_fill_ring(frame); true } else { false } } } }",
+            "fn some_paths(c: bool) -> bool eff [XdpNic] { match XdpNic::harvest_rx_single() { None => false, Some(frame) => { if c { XdpNic::recycle_to_fill_ring(sink frame); true } else { false } } } }",
         ),
     ];
     // The §35.3 signature with `inout conns` and `Fail` may use `?`: an
@@ -865,16 +865,16 @@ fn paced(late_ns: u64) -> u64 eff [XdpNic, RxWait, Clock] {
         None => 0,
         Some(first) => {
             let now = Clock::now();
-            let tx = XdpNic::turn_around_tx_in_place(first, 64);
-            let late = XdpNic::submit_paced_tx(tx, 1, wrapping_add(now, late_ns));
-            XdpNic::park_for_ack_or_pto(late);
+            let tx = XdpNic::turn_around_tx_in_place(sink first, 64);
+            let late = XdpNic::submit_paced_tx(sink tx, 1, wrapping_add(now, late_ns));
+            XdpNic::park_for_ack_or_pto(sink late);
             let more = RxWait::wait_rx(10000000);
             match XdpNic::harvest_rx_single() {
                 None => 1,
                 Some(second) => {
-                    let tx2 = XdpNic::turn_around_tx_in_place(second, 64);
-                    let soon = XdpNic::submit_paced_tx(tx2, 2, Clock::now());
-                    XdpNic::park_for_ack_or_pto(soon);
+                    let tx2 = XdpNic::turn_around_tx_in_place(sink second, 64);
+                    let soon = XdpNic::submit_paced_tx(sink tx2, 2, Clock::now());
+                    XdpNic::park_for_ack_or_pto(sink soon);
                     2
                 },
             }
