@@ -321,6 +321,34 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_result_propagation_prefers_the_local_fail_handler() {
+    with_large_stack(|| {
+        let dir = fresh("local-fail-propagation");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn wrapped() -> Result[u64, u8] {
+    let value = handle Fail[u64] in {
+        let unreachable: u64 = Result::Err(42)?;
+        unreachable
+    } with {
+        raise(error, _) => error,
+    };
+    Result::Ok(value)
+}
+fn main() -> u64 {
+    let Result::Ok(value) = wrapped() else { return 0; };
+    value
+}
+"#;
+        let component = build(&compiler, &dir, "local-fail", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn stage2_option_try_returns_to_its_owner() {
     with_large_stack(|| {
         let dir = fresh("option-propagation");
