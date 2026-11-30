@@ -86,6 +86,9 @@ const MAX_CAUSE_WORK: usize = 65_536;
 const MAX_CAUSE_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_CAUSE_NAME_BYTES: usize = 1024;
 const MAX_RELATED: usize = 3;
+// Dataflow block visits allowed per block (at least `MIN_DATAFLOW_VISITS`).
+const DATAFLOW_VISITS_PER_BLOCK: usize = 128;
+const MIN_DATAFLOW_VISITS: usize = 32;
 #[derive(Clone)]
 struct SlotOrigin {
     span: Span,
@@ -1232,7 +1235,12 @@ impl<'a> Flow<'a> {
         while let Some(block) = queue.pop_front() {
             queued[block] = false;
             visits += 1;
-            if visits > f.blocks.len().saturating_mul(32).max(32) {
+            if visits
+                > f.blocks
+                    .len()
+                    .saturating_mul(DATAFLOW_VISITS_PER_BLOCK)
+                    .max(MIN_DATAFLOW_VISITS)
+            {
                 self.error("IR ownership dataflow did not converge", 0..0);
                 break;
             }
