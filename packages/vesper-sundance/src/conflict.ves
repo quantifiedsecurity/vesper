@@ -1,0 +1,333 @@
+// First-UIP conflict analysis for a validated assignment trail. This is an
+// untrusted search: every returned learned clause has a kernel-checked RUP
+// witness against exactly the caller's supplied clause database.
+use @vesper/cert::check_rup;
+use self::dpll::{FIRST_LITERAL, LITERAL_RADIX};
+use self::trail::{Trail, level, len, literal, reason, assignment_level, value};
+
+pub struct Learned {
+    pub clause: ChunkSeq[u64],
+    pub hints: ChunkSeq[u64],
+    pub backtrack: u64,
+}
+
+fn at(in xs: ChunkSeq[u64], index: u64) -> u64 {
+    xs.try_get(index).unwrap_or(0)
+}
+
+fn negate(lit: u64) -> u64 {
+    if lit % LITERAL_RADIX == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+
+fn contains(in xs: ChunkSeq[u64], lit: u64) -> bool {
+    for i in 0..xs.len() {
+        if at(in xs, i) == lit {
+            return true;
+        }
+    }
+    false
+}
+
+fn valid_database(in literals: ChunkSeq[u64], in offsets: ChunkSeq[u64]) -> bool {
+    if offsets.len() == 0 || at(in offsets, 0) != 0 {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..offsets.len() {
+        let end = at(in offsets, i);
+        if end < previous || end > literals.len() {
+            return false;
+        }
+        previous = end;
+    }
+    if previous != literals.len() {
+        return false;
+    }
+    for i in 0..literals.len() {
+        if at(in literals, i) < FIRST_LITERAL {
+            return false;
+        }
+    }
+    true
+}
+
+// Locate the assignment that falsifies this literal. Unassigned or true
+// literals are rejected rather than being treated as conflict evidence.
+fn assignment(in trail: Trail, lit: u64) -> Option[u64] {
+    let actual = match value(in trail, lit / LITERAL_RADIX) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if actual == (lit % LITERAL_RADIX == 0) {
+        return Option::None;
+    }
+    for i in 0..len(in trail) {
+        if literal(in trail, i).unwrap_or(0) == negate(lit) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// Discover a deterministic RUP hint chain, checking it in the certificate
+// kernel before returning. Each scan spends budget even if it makes no step.
+fn rup_hints(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in candidate: ChunkSeq[u64],
+    inout budget: u64
+) -> Option[ChunkSeq[u64]] {
+    let mut assigned = ChunkSeq::new[u64]();
+    for i in 0..candidate.len() {
+        assigned.push(negate(at(in candidate, i)));
+    }
+    let mut hints = ChunkSeq::new[u64]();
+    loop {
+        let mut progressed = false;
+        for clause in 0..wrapping_sub(offsets.len(), 1) {
+            if budget == 0 {
+                return Option::None;
+            }
+            budget = wrapping_sub(budget, 1);
+            let mut satisfied = false;
+            let mut multiple = false;
+            let mut unit: u64 = 0;
+            for i in at(in offsets, clause)..at(in offsets, wrapping_add(clause, 1)) {
+                let lit = at(in literals, i);
+                if contains(in assigned, lit) {
+                    satisfied = true;
+                } else if !contains(in assigned, negate(lit)) {
+                    if unit != 0 && unit != lit {
+                        multiple = true;
+                    }
+                    unit = lit;
+                }
+            }
+            if !satisfied && !multiple {
+                hints.push(clause);
+                if unit == 0 {
+                    if check_rup(in literals, in offsets, in candidate, in hints) {
+                        return Option::Some(hints);
+                    }
+                    return Option::None;
+                }
+                assigned.push(unit);
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            return Option::None;
+        }
+    }
+}
+
+// Return a non-tautological clause with exactly one literal at the current
+// decision level and its second-highest level as the backtrack target.
+// Malformed trails/reasons, root conflicts, and exhausted budgets fail closed.
+pub fn analyze(
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in trail: Trail,
+    conflict: u64,
+    budget: u64
+) -> Option[Learned] {
+    if !valid_database(in literals, in offsets)
+        || level(in trail) == 0
+        || conflict >= wrapping_sub(offsets.len(), 1)
+    {
+        return Option::None;
+    }
+    let mut remaining = budget;
+    let mut clause = ChunkSeq::new[u64]();
+    for i in at(in offsets, conflict)..at(in offsets, wrapping_add(conflict, 1)) {
+        let lit = at(in literals, i);
+        if assignment(in trail, lit) == Option::None {
+            return Option::None;
+        }
+        if !contains(in clause, lit) {
+            clause.push(lit);
+        }
+    }
+    loop {
+        let mut current: u64 = 0;
+        let mut latest = len(in trail);
+        let mut backtrack: u64 = 0;
+        for i in 0..clause.len() {
+            let index = match assignment(in trail, at(in clause, i)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let assigned_level = assignment_level(in trail, index).unwrap_or(0);
+            if assigned_level == level(in trail) {
+                current = wrapping_add(current, 1);
+                if latest == len(in trail) || index > latest {
+                    latest = index;
+                }
+            } else if assigned_level > backtrack {
+                backtrack = assigned_level;
+            }
+        }
+        if current == 1 {
+            let hints = match rup_hints(in literals, in offsets, in clause, inout remaining) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            return Option::Some(Learned { clause: clause, hints: hints, backtrack: backtrack });
+        }
+        if current == 0 || remaining == 0 {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, 1);
+        let assigned = literal(in trail, latest).unwrap_or(0);
+        let source = match reason(in trail, latest) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if source >= wrapping_sub(offsets.len(), 1) {
+            return Option::None;
+        }
+        let mut next = ChunkSeq::new[u64]();
+        for i in 0..clause.len() {
+            let lit = at(in clause, i);
+            if lit != negate(assigned) {
+                next.push(lit);
+            }
+        }
+        let mut pivot_found = false;
+        for i in at(in offsets, source)..at(in offsets, wrapping_add(source, 1)) {
+            let lit = at(in literals, i);
+            if lit == assigned {
+                pivot_found = true;
+            } else {
+                let earlier = match assignment(in trail, lit) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if earlier >= latest || contains(in next, negate(lit)) {
+                    return Option::None;
+                }
+                if !contains(in next, lit) {
+                    next.push(lit);
+                }
+            }
+        }
+        if !pivot_found {
+            return Option::None;
+        }
+        clause = next;
+    }
+}
+
+test {
+    fn test_learned_clause_backtracks_to_other_level() -> bool {
+        // x at level one; z and its consequence w at level two.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(5);
+        literals.push(6);
+        literals.push(7);
+        literals.push(5);
+        literals.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(5);
+        let mut trail = match self::trail::new(3) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !self::trail::decide(inout trail, 2)
+            || !self::trail::decide(inout trail, 4)
+            || !self::trail::imply(inout trail, 6, 0)
+        {
+            return false;
+        }
+        let learned = match analyze(in literals, in offsets, in trail, 1, 32) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        learned.backtrack == 1
+            && contains(in learned.clause, 3)
+            && contains(in learned.clause, 5)
+            && learned.clause.len() == 2
+            && check_rup(in literals, in offsets, in learned.clause, in learned.hints)
+    }
+
+    fn test_rejects_forged_reason() -> bool {
+        // x is a decision, y claims a nonexistent reason, and !x or !y
+        // conflicts. Analysis must not invent a proof for that reason.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(3);
+        literals.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut trail = match self::trail::new(2) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !self::trail::decide(inout trail, 2) || !self::trail::imply(inout trail, 4, 1) {
+            return false;
+        }
+        analyze(in literals, in offsets, in trail, 0, 64) == Option::None
+    }
+
+    fn test_learns_checked_uip_clause() -> bool {
+        // x -> y -> z; conflict !z or !x, all at level one.
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(3);
+        literals.push(4);
+        literals.push(5);
+        literals.push(6);
+        literals.push(7);
+        literals.push(3);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(6);
+        let mut trail = match self::trail::new(3) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        if !self::trail::decide(inout trail, 2)
+            || !self::trail::imply(inout trail, 4, 0)
+            || !self::trail::imply(inout trail, 6, 1)
+        {
+            return false;
+        }
+        let learned = match analyze(in literals, in offsets, in trail, 2, 64) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        learned.clause.len() == 1
+            && at(in learned.clause, 0) == 3
+            && learned.backtrack == 0
+            && check_rup(in literals, in offsets, in learned.clause, in learned.hints)
+    }
+
+    fn test_backtrack_level_and_budget() -> bool {
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(3);
+        literals.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut trail = match self::trail::new(2) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        if !self::trail::decide(inout trail, 2) || !self::trail::decide(inout trail, 4) {
+            return false;
+        }
+        let learned = match analyze(in literals, in offsets, in trail, 0, 8) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        learned.backtrack == 1 && analyze(in literals, in offsets, in trail, 0, 0) == Option::None
+    }
+}
