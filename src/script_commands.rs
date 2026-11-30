@@ -405,8 +405,8 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                     let caller = cache.caller_object(&script, &partition)?;
                     let dependencies = match cache.library_objects(&partition, checked.world())? {
                         Some(objects) => objects,
-                        None => vec![
-                            checked
+                        None => vec![LibraryObject {
+                            bytes: checked
                                 .with_lowering(None, |world| {
                                     vesper::native::export::object(
                                         world,
@@ -416,7 +416,8 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                                     )
                                 })
                                 .map_err(|error| error.to_string())?,
-                        ],
+                            offset: 0,
+                        }],
                     };
                     vsys_commands::link_objects(
                         &command,
@@ -424,20 +425,20 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                         &imports,
                         output,
                         &caller,
-                        &dependencies,
+                        dependencies.iter().map(LibraryObject::payload),
                     )
-                    .map(|_| ())
+                    .map(|_| BuiltArtifact::File)
                 } else {
-                    vsys_commands::build(&command, &checked, &imports).map(|_| ())
+                    vsys_commands::build(&command, &checked, &imports).map(|_| BuiltArtifact::File)
                 }
             })?;
             launch(&cached, path, &trailing)?
         }
         Tier::Sandbox => {
-            let cached = cache(&script, &source, tier, |output, _| {
+            let cached = cache(&script, &source, tier, |_, _| {
                 let artifact = vesper::wasm_backend::compile_script(checked.world(), "main")
                     .map_err(|e| e.to_string())?;
-                vesper::atomic_file::atomic_write(output, &artifact.component)
+                Ok(BuiltArtifact::Bytes(artifact.component))
             })?;
             let mut args = vec![
                 cached.into_os_string(),
@@ -614,6 +615,22 @@ struct ArtifactCache<'a> {
     host: &'a str,
 }
 
+struct LibraryObject {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl LibraryObject {
+    fn payload(&self) -> &[u8] {
+        &self.bytes[self.offset..]
+    }
+}
+
+enum BuiltArtifact {
+    File,
+    Bytes(Vec<u8>),
+}
+
 impl ArtifactCache<'_> {
     fn caller_object(
         &self,
@@ -640,14 +657,14 @@ impl ArtifactCache<'_> {
             };
             inputs = inputs.with_input(name, id);
         }
-        let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |output| {
-            let bytes = partition
+        let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |_| {
+            partition
                 .caller
                 .with_lowering(None, |world| {
                     vesper::native::script_caller_object(world, "main", None, &partition.imports)
                 })
-                .map_err(|error| error.to_string())?;
-            fs::write(output, bytes).map_err(|error| error.to_string())
+                .map(BuiltArtifact::Bytes)
+                .map_err(|error| error.to_string())
         })?;
         Ok(bytes)
     }
@@ -656,7 +673,7 @@ impl ArtifactCache<'_> {
         &self,
         partition: &script::AotPartition,
         context: &vesper::check::World,
-    ) -> Result<Option<Vec<Vec<u8>>>, String> {
+    ) -> Result<Option<Vec<LibraryObject>>, String> {
         use vesper::native::export;
         let Some(modules) = &partition.leaf_modules else {
             return Ok(None);
@@ -686,8 +703,7 @@ impl ArtifactCache<'_> {
             prefix.extend_from_slice(&(header.len() as u64).to_le_bytes());
             prefix.extend_from_slice(header);
             prefix.resize(prefix.len().next_multiple_of(align_of::<u64>()), 0);
-            let cached = self.artifact(&inputs, LIBRARY_SUFFIX, |output| {
-                use std::io::Write;
+            let cached = self.artifact(&inputs, LIBRARY_SUFFIX, |_| {
                 let checked = vesper::check::check(module);
                 if !checked.diagnostics.is_empty() {
                     return Err("cannot check the native leaf independently".into());
@@ -706,20 +722,22 @@ impl ArtifactCache<'_> {
                     return Err("independent native ABI differs from the linked program".into());
                 }
                 let object = export::object(&checked.world, &library, None, true)?;
-                let mut file = fs::File::create(output).map_err(|e| e.to_string())?;
-                file.write_all(&prefix)
-                    .and_then(|_| file.write_all(&object))
-                    .map_err(|e| e.to_string())
+                let mut bundle = Vec::with_capacity(prefix.len() + object.len());
+                bundle.extend_from_slice(&prefix);
+                bundle.extend_from_slice(&object);
+                Ok(BuiltArtifact::Bytes(bundle))
             });
             // Unsupported independent compilation still has the checked whole-program path.
-            let Ok((_, mut bundle)) = cached else {
+            let Ok((_, bundle)) = cached else {
                 return Ok(None);
             };
             if !bundle.starts_with(&prefix) {
                 return Err("invalid cached native library header".into());
             }
-            bundle.drain(..prefix.len());
-            objects.push(bundle);
+            objects.push(LibraryObject {
+                bytes: bundle,
+                offset: prefix.len(),
+            });
         }
         Ok(Some(objects))
     }
@@ -735,7 +753,7 @@ impl ArtifactCache<'_> {
         &self,
         inputs: &DerivationInputs,
         suffix: &str,
-        build: impl FnOnce(&Path) -> Result<(), String>,
+        build: impl FnOnce(&Path) -> Result<BuiltArtifact, String>,
     ) -> Result<(ObjectId, Vec<u8>), String> {
         let key = inputs.key().map_err(|error| error.to_string())?;
         let lock_path = self.root.join(format!("lock-{}", key.0.to_hex()));
@@ -762,18 +780,28 @@ impl ArtifactCache<'_> {
             ) => {
                 let scratch = Scratch::new(self.root)?;
                 let path = scratch.0.join(format!("script{suffix}"));
-                build(&path)?;
-                let output = self
-                    .cas
-                    .put_file(Domain::Artifact, &path)
-                    .map_err(|error| error.to_string())?
-                    .id;
+                let (output, bytes) = match build(&path)? {
+                    BuiltArtifact::Bytes(bytes) => {
+                        let object = self
+                            .cas
+                            .put_blob(Domain::Artifact, &bytes)
+                            .map_err(|error| error.to_string())?;
+                        (object.id, bytes)
+                    }
+                    BuiltArtifact::File => {
+                        let object = self
+                            .cas
+                            .put_file(Domain::Artifact, &path)
+                            .map_err(|error| error.to_string())?;
+                        let bytes = self
+                            .cas
+                            .read_blob(&object.id)
+                            .map_err(|error| error.to_string())?;
+                        (object.id, bytes)
+                    }
+                };
                 self.cas
                     .publish_derivation(inputs, output)
-                    .map_err(|error| error.to_string())?;
-                let bytes = self
-                    .cas
-                    .read_blob(&output)
                     .map_err(|error| error.to_string())?;
                 Ok((output, bytes))
             }
@@ -786,7 +814,7 @@ fn cache(
     script: &Script,
     source: &str,
     tier: Tier,
-    build: impl FnOnce(&Path, &ArtifactCache<'_>) -> Result<(), String>,
+    build: impl FnOnce(&Path, &ArtifactCache<'_>) -> Result<BuiltArtifact, String>,
 ) -> Result<PathBuf, String> {
     let root = cache_root()?;
     let filesystem = |error: io::Error| format!("{}: {error}", root.display());
