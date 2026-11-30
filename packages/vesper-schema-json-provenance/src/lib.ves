@@ -1,0 +1,157 @@
+use self::paths::{valid_guest_path};
+use @vesper-codegen/schema-contract::{valid_pointer_fragment};
+
+// VSJM/1 is distinct from the Protobuf-specific VSMP/1 format. Its records
+// contain generated start/length, source line/byte-column and a JSON Pointer.
+pub const MAGIC: Str = "VSJM\x01";
+pub const VARINT_PAYLOAD: u8 = 127;
+pub const VARINT_CONTINUATION: u8 = 128;
+pub const VARINT_BITS: u32 = 7;
+const VARINT_LAST_INDEX: u64 = 9;
+const VARINT_LAST_MAX: u8 = 1;
+pub const LOOM_RECORD_MAX_FIELDS: u64 = 256;
+pub const LOOM_RECORD_MAX_MAP_ENTRIES: u64 = LOOM_RECORD_MAX_FIELDS + 1;
+
+pub copy struct Entry {
+    pub generated_start: u64,
+    pub generated_end: u64,
+    pub source_line: u64,
+    pub source_byte_column: u64,
+    pub pointer_start: u64,
+    pub pointer_end: u64,
+}
+
+pub struct DecodedMap {
+    pub path_start: u64,
+    pub path_end: u64,
+    pub entries: ChunkSeq[Entry],
+}
+
+fn read_integer(in bytes: Slice[u8], inout pos: u64) -> Option[u64] {
+    let mut value: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if index > VARINT_LAST_INDEX {
+            return Option::None;
+        }
+        let byte = match bytes.try_get(pos) {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        let payload = byte & VARINT_PAYLOAD;
+        if index == VARINT_LAST_INDEX && payload > VARINT_LAST_MAX {
+            return Option::None;
+        }
+        value = value
+            | wrapping_shl_u64(widen_u64(payload), wrapping_mul(wrapping_u32(index), VARINT_BITS));
+        pos = wrapping_add(pos, 1);
+        if byte & VARINT_CONTINUATION == 0 {
+            if index > 0 && payload == 0 {
+                return Option::None;
+            }
+            return Option::Some(value);
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn decode(
+    in bytes: Slice[u8],
+    generated_len: u64,
+    max_bytes: u64,
+    max_entries: u64
+) -> Option[DecodedMap] {
+    if bytes.len() > max_bytes
+        || bytes.len() < MAGIC.len()
+        || !bytes[0..MAGIC.len()].eq(in MAGIC.as_bytes())
+    {
+        return Option::None;
+    }
+    let mut pos = MAGIC.len();
+    let path_len = match read_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if path_len == 0 || pos > bytes.len() || path_len > wrapping_sub(bytes.len(), pos) {
+        return Option::None;
+    }
+    let path_start = pos;
+    pos = wrapping_add(pos, path_len);
+    let path_end = pos;
+    if !valid_guest_path(in bytes[path_start..path_end]) {
+        return Option::None;
+    }
+    let count = match read_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if count == 0 || count > max_entries {
+        return Option::None;
+    }
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut previous_end: u64 = 0;
+    for _ in 0..count {
+        let start = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let length = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let line = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let column = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let pointer_len = match read_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        if start < previous_end
+            || length == 0
+            || start > generated_len
+            || length > wrapping_sub(generated_len, start)
+            || line == 0
+            || column == 0
+            || pos > bytes.len()
+            || pointer_len > wrapping_sub(bytes.len(), pos)
+        {
+            return Option::None;
+        }
+        let end = wrapping_add(start, length);
+        let pointer_end = wrapping_add(pos, pointer_len);
+        if !valid_pointer_fragment(in bytes[pos..pointer_end]) {
+            return Option::None;
+        }
+        entries.push(Entry {
+            generated_start: start,
+            generated_end: end,
+            source_line: line,
+            source_byte_column: column,
+            pointer_start: pos,
+            pointer_end: pointer_end
+        });
+        previous_end = end;
+        pos = pointer_end;
+    }
+    if pos != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(DecodedMap { path_start: path_start, path_end: path_end, entries: entries })
+}
+
+pub fn find(in map: DecodedMap, offset: u64) -> Option[Entry] {
+    for entry in map.entries.as_slice() {
+        if offset < entry.generated_start {
+            break;
+        }
+        if offset < entry.generated_end {
+            return Option::Some(entry);
+        }
+    }
+    Option::None
+}

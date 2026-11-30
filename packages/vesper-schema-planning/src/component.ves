@@ -1,5 +1,6 @@
 use self::keys::{artifact_blob_digest};
 use self::plan::{Plan, read_plan};
+use @vesper-std/fmt::{write_hex_u64};
 
 const WASM_MAGIC: Str = "\0asm";
 const HEADER_BYTES: u64 = 8;
@@ -9,6 +10,10 @@ const LAYER_FIRST_OFFSET: u64 = 6;
 const COMPONENT_LAYER: u8 = 1;
 const ARTIFACT_DOMAIN: u8 = 3;
 const BLOB_KIND: u8 = 1;
+const ARTIFACT_ID_PREFIX: Str = "b3v1:artifact:blob:";
+const DIGEST_OFFSET: u64 = 2;
+const BLAKE3_DIGEST_BYTES: u64 = 32;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
 
 // This classifies only the WebAssembly component header. It does not parse
 // sections, verify WIT exports, or establish that the component is runnable.
@@ -36,6 +41,26 @@ pub fn component_id(in bytes: Slice[u8], max_component_bytes: u64) -> Option[Chu
     id.push(BLOB_KIND);
     id.extend(in digest.as_slice());
     Option::Some(id)
+}
+
+// Compare the binary Artifact Blob identity with its canonical Loom spelling.
+pub fn component_id_matches_text(in id: Slice[u8], in expected: Slice[u8]) -> bool {
+    if id.len() != DIGEST_OFFSET + BLAKE3_DIGEST_BYTES
+        || id.try_get(0) != Option::Some(ARTIFACT_DOMAIN)
+        || id.try_get(1) != Option::Some(BLOB_KIND)
+    {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in ARTIFACT_ID_PREFIX.as_bytes());
+    for index in DIGEST_OFFSET..id.len() {
+        let byte = match id.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        write_hex_u64(inout text, widen_u64(byte), HEX_DIGITS_PER_BYTE);
+    }
+    text.as_slice().eq(in expected)
 }
 
 // Bind a step to an exact component Artifact Blob ID supplied by a trusted
@@ -67,6 +92,24 @@ pub fn matches_resolved_component(
 }
 
 test {
+    fn test_matches_canonical_artifact_blob_spelling() -> bool {
+        let fixture = "\0asm\x0d\0\x01\0";
+        let id = match component_id(in fixture.as_bytes(), fixture.len()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        component_id_matches_text(
+            in id.as_slice(),
+            in "b3v1:artifact:blob:d611b5b42407a4842b7a0c8ce6bdbebf650ee38b0f4b90ba5999969e894b6ae2"
+                .as_bytes()
+        )
+            && !component_id_matches_text(
+                in id.as_slice(),
+                in "b3v1:source:blob:d611b5b42407a4842b7a0c8ce6bdbebf650ee38b0f4b90ba5999969e894b6ae2"
+                    .as_bytes()
+            )
+    }
+
     fn test_resolved_component_binds_plugin_and_artifact() -> bool {
         let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"e\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n";
         let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {

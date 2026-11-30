@@ -1,0 +1,114 @@
+use @vesper-codegen/planning::component::{component_id, component_id_matches_text};
+use @vesper-codegen/scheduler::release::{AdmittedGenerator};
+use @vesper-std/fs::{IoError, read_nofollow_limit};
+use @vesper-std/toml::{Doc, parse};
+
+const LOCK_KEY: Str = "build_lock";
+const CACHE_KEY: Str = "cache";
+const RUNNER_KEY: Str = "runner";
+const RELEASES_KEY: Str = "release";
+const NAME_KEY: Str = "name";
+const VERSION_KEY: Str = "version";
+const COMPONENT_KEY: Str = "component";
+const ARTIFACT_KEY: Str = "artifact";
+const POSIX_ROOT: u8 = 47;
+
+pub copy struct ContextLimits {
+    pub manifest_bytes: u64,
+    pub lock_bytes: u64,
+    pub release_count: u64,
+    pub component_bytes: u64,
+    pub total_component_bytes: u64,
+}
+
+pub struct BuildContext {
+    pub lock: ChunkSeq[u8],
+    pub cache: String,
+    pub runner: String,
+    pub releases: ChunkSeq[AdmittedGenerator],
+}
+
+fn read_bounded(
+    in path: Slice[u8],
+    limit: u64
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let cap = wrapping_add(limit, 1);
+    if path.try_get(0) != Option::Some(POSIX_ROOT) || cap == 0 {
+        return Option::None;
+    }
+    let opened = read_nofollow_limit(in path, cap);
+    if !opened.id.regular || opened.id.size > limit || opened.bytes.len() != opened.id.size {
+        return Option::None;
+    }
+    Option::Some(opened.bytes)
+}
+
+fn field_string(in doc: Doc, row: u32, in key: Str) -> Option[String] {
+    let id = doc.field(row, in key)?;
+    let bytes = doc.string_bytes(id)?;
+    if bytes.len() == 0 {
+        return Option::None;
+    }
+    String::from_utf8(in bytes.as_slice())
+}
+
+fn release(
+    in doc: Doc,
+    row: u32,
+    max_bytes: u64
+) -> Option[AdmittedGenerator] eff [Ffi[StdFs], Fail[IoError]] {
+    let name = field_string(in doc, row, in NAME_KEY)?;
+    let version = field_string(in doc, row, in VERSION_KEY)?;
+    let path = field_string(in doc, row, in COMPONENT_KEY)?;
+    let expected = field_string(in doc, row, in ARTIFACT_KEY)?;
+    let component = read_bounded(in path.as_bytes(), max_bytes)?;
+    let id = component_id(in component.as_slice(), max_bytes)?;
+    if !component_id_matches_text(in id.as_slice(), in expected.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(AdmittedGenerator {
+        name: name,
+        version: version,
+        artifact_id: id,
+        component: component,
+    })
+}
+
+// The host supplies the absolute context path through its own configuration.
+// This file conveys an admission decision from that host. The project never
+// supplies it, and a digest match checks identity, not attestation validity.
+pub fn read_build_context(
+    in path: Slice[u8],
+    limits: ContextLimits
+) -> Option[BuildContext] eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = read_bounded(in path, limits.manifest_bytes)?;
+    let doc = parse(in bytes.as_slice());
+    let root = doc.root_id()?;
+    let lock_path = field_string(in doc, root, in LOCK_KEY)?;
+    let runner = field_string(in doc, root, in RUNNER_KEY)?;
+    let cache = field_string(in doc, root, in CACHE_KEY)?;
+    if runner.as_bytes().try_get(0) != Option::Some(POSIX_ROOT)
+        || cache.as_bytes().try_get(0) != Option::Some(POSIX_ROOT)
+    {
+        return Option::None;
+    }
+    let lock = read_bounded(in lock_path.as_bytes(), limits.lock_bytes)?;
+    let releases_id = doc.field(root, in RELEASES_KEY)?;
+    let rows = doc.array_of_tables_values(releases_id)?;
+    if rows.len() > limits.release_count {
+        return Option::None;
+    }
+    let mut remaining = limits.total_component_bytes;
+    let mut releases = ChunkSeq::new[AdmittedGenerator]();
+    for row in rows.as_slice() {
+        let cap = if remaining < limits.component_bytes {
+            remaining
+        } else {
+            limits.component_bytes
+        };
+        let generator = release(in doc, row, cap)?;
+        remaining = wrapping_sub(remaining, generator.component.len());
+        releases.push(sink generator);
+    }
+    Option::Some(BuildContext { lock: lock, cache: cache, runner: runner, releases: releases })
+}

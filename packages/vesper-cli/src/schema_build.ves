@@ -1,0 +1,160 @@
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper-codegen/build::{SchemaBuildError, lower_locked_schema_package};
+use @vesper-codegen/build::context::{ContextLimits, read_build_context};
+use @vesper-codegen/build::limits::{SchemaBuildLimits};
+use @vesper-codegen/locked-request::{RequestLimits};
+use @vesper-codegen/scheduler::{RunDirectories};
+use @vesper-codegen/stage2::{SchemaHandoffError};
+use @vesper/exe-builder::object::{park_front_error, park_lowered_request};
+use @vesper/export-build::{foreign_sources, target_os};
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/toml::{parse};
+
+const CONTEXT_ENV: Str = "VESPER_LOOM_BUILD_CONTEXT";
+const MANIFEST_SUFFIX: Str = "/Loom.toml";
+const WORKSPACE_SUFFIX: Str = ".codegen";
+const CODEGEN_KEY: Str = "codegen";
+const NO_HEAP_MARK: u64 = 0;
+
+const MAX_DOCUMENT_BYTES: u64 = 1048576;
+const MAX_STEP_COUNT: u64 = 64;
+const MAX_PLAN_ITEMS: u64 = 4096;
+const MAX_COMPONENT_BYTES: u64 = 16777216;
+const MAX_TOTAL_COMPONENT_BYTES: u64 = 67108864;
+
+const CONTEXT_MISSING: Str = "schema codegen requires the absolute VESPER_LOOM_BUILD_CONTEXT path";
+const CONTEXT_INVALID: Str = "could not read the trusted Loom build context or verify its components";
+const ROOT_INVALID: Str = "schema codegen requires UTF-8 package and output paths";
+const FOREIGN_INPUT_FAILED: Str = "foreign imports do not read";
+const PLAN_FAILED: Str = "could not read the package schema codegen plan";
+const SCHEDULE_FAILED: Str = "could not run the locked schema codegen plan";
+const LOWERING_FAILED: Str = "could not mount the generated schema modules";
+const CLEANUP_FAILED: Str = "could not remove the schema codegen workspace";
+
+// Ordinary package builds do not need a Loom artifact context. A malformed
+// codegen declaration still enters the locked path and is rejected by it.
+pub fn has_schema_steps(in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in root);
+    path.extend(in MANIFEST_SUFFIX.as_bytes());
+    let bytes = handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return value => value,
+        raise(_error, _resume) => ChunkSeq::new[u8](),
+    };
+    let doc = parse(in bytes.as_slice());
+    let id = match doc.root_id() {
+        Option::Some(root_id) => doc.field(root_id, in CODEGEN_KEY),
+        Option::None => Option::None,
+    };
+    match id {
+        Option::Some(value) => match doc.array_of_tables_values(value) {
+            Option::Some(rows) => rows.len() != 0,
+            Option::None => true,
+        },
+        Option::None => false,
+    }
+}
+
+// The host sets VESPER_LOOM_BUILD_CONTEXT to a TOML file with absolute
+// build_lock, runner and cache paths. Each [[release]] supplies name, version,
+// component (absolute path), and artifact (canonical Artifact Blob ID).
+// The context conveys the host's prior artifact admission decision.
+fn park_generated(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let context_path = match var(in CONTEXT_ENV) {
+        Option::Some(value) => value,
+        Option::None => return park_front_error(in object, in CONTEXT_MISSING.as_bytes()),
+    };
+    let context_limits = ContextLimits {
+        manifest_bytes: MAX_DOCUMENT_BYTES,
+        lock_bytes: MAX_DOCUMENT_BYTES,
+        release_count: MAX_STEP_COUNT,
+        component_bytes: MAX_COMPONENT_BYTES,
+        total_component_bytes: MAX_TOTAL_COMPONENT_BYTES,
+    };
+    let context = handle Fail[IoError] in {
+        read_build_context(in context_path.as_bytes(), context_limits)
+    } with {
+        return value => value,
+        raise(_error, _resume) => Option::None,
+    };
+    let context = match context {
+        Option::Some(value) => value,
+        Option::None => return park_front_error(in object, in CONTEXT_INVALID.as_bytes()),
+    };
+    let root_text = match String::from_utf8(in root) {
+        Option::Some(value) => value,
+        Option::None => return park_front_error(in object, in ROOT_INVALID.as_bytes()),
+    };
+    let mut workspace = match String::from_utf8(in object) {
+        Option::Some(value) => value,
+        Option::None => return park_front_error(in object, in ROOT_INVALID.as_bytes()),
+    };
+    workspace.push_str(in WORKSPACE_SUFFIX);
+    let os = target_os(in triple);
+    let foreign = match foreign_sources(in root, in os.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return park_front_error(in object, in FOREIGN_INPUT_FAILED.as_bytes()),
+    };
+    let directories = RunDirectories {
+        package_dir: root_text,
+        cache_dir: context.cache,
+        runner: context.runner,
+        workspace: workspace,
+    };
+    let limits = SchemaBuildLimits {
+        max_manifest_bytes: MAX_DOCUMENT_BYTES,
+        max_steps: MAX_STEP_COUNT,
+        max_plan_items: MAX_PLAN_ITEMS,
+        max_plan_text_bytes: MAX_DOCUMENT_BYTES,
+        request: RequestLimits {
+            lock_bytes: MAX_DOCUMENT_BYTES,
+            component_bytes: MAX_COMPONENT_BYTES,
+            request_bytes: MAX_DOCUMENT_BYTES,
+        },
+    };
+    match lower_locked_schema_package(
+        in directories,
+        in context.lock.as_slice(),
+        in context.releases.as_slice(),
+        in os.as_slice(),
+        in foreign,
+        limits
+    ) {
+        Result::Ok(lowered) => park_lowered_request(sink lowered.program, in triple, in object),
+        Result::Err(error) => match error {
+            SchemaBuildError::SchemaManifestRead(_) | SchemaBuildError::SchemaManifestPlan =>
+                park_front_error(in object, in PLAN_FAILED.as_bytes()),
+            SchemaBuildError::SchemaScheduleFailed(_) =>
+                park_front_error(in object, in SCHEDULE_FAILED.as_bytes()),
+            SchemaBuildError::SchemaLoweringFailed(
+                SchemaHandoffError::SchemaCompilerDiagnostic(text),
+                _
+            ) =>
+                park_front_error(in object, in text.as_slice()),
+            SchemaBuildError::SchemaLoweringFailed(_, _) =>
+                park_front_error(in object, in LOWERING_FAILED.as_bytes()),
+            SchemaBuildError::SchemaWorkspaceCleanup(_) =>
+                park_front_error(in object, in CLEANUP_FAILED.as_bytes()),
+        },
+    }
+}
+
+pub fn park_schema_request(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let scratch = stage2_heap_mark();
+    let result = park_generated(in root, in triple, in object);
+    if scratch != NO_HEAP_MARK {
+        stage2_heap_reset(scratch);
+    }
+    result
+}
