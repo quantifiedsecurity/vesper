@@ -5,8 +5,8 @@ use @vesper/cert::{check_model};
 use @vesper/cert::lrat_binary::check_rup;
 use @vesper/sundance::lrat::encode;
 use self::{Cnf, negate_to_cnf};
-use self::discharge::{COUNTEREXAMPLE, PROVED, UNKNOWN, INVALID, discharge};
-use self::receipt_key::{formula_key, key};
+use self::discharge::{COUNTEREXAMPLE, PROVED, UNKNOWN, INVALID, discharge, discharge_encoded};
+use self::receipt_key::{hash_formula, key};
 
 pub const MAX_RECEIPT_BYTES: u64 = 16777216;
 pub const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
@@ -78,7 +78,8 @@ pub fn file_key(in source: Slice[u8], budget: u64) -> Digest {
 pub fn begin(in source: Slice[u8], sink input: ChunkSeq[u8]) -> Receipts {
     let mut tape = disabled();
     tape.enabled = true;
-    digest_bytes(blake3(in source), inout tape.source);
+    // Preserve the historical whole-file key field.
+    digest_bytes(blake3(in source), inout tape.logic);
     if input.len() <= MAX_RECEIPT_BYTES {
         tape.input = input;
     }
@@ -190,53 +191,33 @@ pub fn resolve(
     }
     let mut config = ChunkSeq::new[u8]();
     word(inout config, budget);
-    let component = tape.logic.len() != 0;
+    let component = tape.trust.len() != 0;
     if component {
         config.extend(in COMPONENT_FORMAT.as_bytes());
         config.extend(in tape.source.as_slice());
     }
-    // Each branch lends its own sequence: a slice is a second-class
-    // borrow, so it cannot be the value of an `if`.
-    let keyed = if component {
-        formula_key(
-            in tags,
-            in a,
-            in b,
-            root,
-            in tape.program.as_slice(),
-            in tape.logic.as_slice(),
-            in tape.trust.as_slice(),
-            in config.as_slice(),
-            in KERNEL_VERSION.as_bytes()
-        )
-    } else {
-        formula_key(
-            in tags,
-            in a,
-            in b,
-            root,
-            in tape.program.as_slice(),
-            in tape.source.as_slice(),
-            in tape.trust.as_slice(),
-            in config.as_slice(),
-            in KERNEL_VERSION.as_bytes()
-        )
-    };
-    let digest = match keyed {
-        Option::Some(v) => v,
-        Option::None => return INVALID,
-    };
     let cnf = match negate_to_cnf(in tags, in a, in b, root) {
         Option::Some(v) => v,
         Option::None => return INVALID,
     };
+    let digest = hash_formula(
+        in tags,
+        in a,
+        in b,
+        root,
+        in tape.program.as_slice(),
+        in tape.logic.as_slice(),
+        in tape.trust.as_slice(),
+        in config.as_slice(),
+        in KERNEL_VERSION.as_bytes()
+    );
     let mut token = ChunkSeq::new[u8]();
     digest_bytes(digest, inout token);
     let hit = replay(inout tape, in token.as_slice(), in cnf);
     if hit != UNKNOWN {
         return hit;
     }
-    let result = discharge(in tags, in a, in b, root, budget);
+    let result = discharge_encoded(in tags, in a, in b, root, in cnf, budget, 0, true);
     let mut data = ChunkSeq::new[u8]();
     let tag = if result.status == PROVED {
         let proof = match result.proof {
@@ -270,4 +251,27 @@ pub fn resolve(
         tape.complete = false;
     }
     result.status
+}
+
+test {
+    use self::{ATOM, IMPLIES};
+
+    fn test_mutated_formula_cannot_reuse_checked_bytes() -> bool {
+        let mut tags = ChunkSeq::new[u64]();
+        tags.push(ATOM);
+        tags.push(IMPLIES);
+        let mut a = ChunkSeq::new[u64]();
+        a.resize(tags.len(), 0);
+        let mut b = ChunkSeq::new[u64]();
+        b.resize(tags.len(), 0);
+        let mut cold = begin(in "id".as_bytes(), ChunkSeq::new[u8]());
+        if resolve(in tags, in a, in b, 1, 128, inout cold) != PROVED || cold.output.len() == 0 {
+            return false;
+        }
+        let mut cached = begin(in "id".as_bytes(), sink cold.output);
+        let ok = b.try_set(1, 1);
+        resolve(in tags, in a, in b, 1, 128, inout cached) == INVALID
+            && cached.hits == 0
+            && cached.output.len() == 0
+    }
 }
