@@ -2117,12 +2117,29 @@ impl<'a> Parser<'a> {
         let mut out = vec![];
         while !self.at(end) && !self.at(K::Eof) {
             let start = self.start();
-            let (pass, _) = self.pass_in(Some(true));
+            let (outer_pass, outer_explicit) = self.pass_in(Some(true));
             let name = self.lower();
-            let projections = if self.eat(K::Dot) {
-                self.place_tree()
+            let leaves = if self.eat(K::Dot) {
+                self.place_tree(None)
             } else {
                 vec![]
+            };
+            let per_branch = leaves.iter().any(|(_, pass)| pass.is_some());
+            if per_branch && outer_explicit {
+                self.error("put pass modes on the parameter or its projection branches");
+            }
+            let (projections, projection_passes): (_, Vec<_>) = if per_branch {
+                leaves
+                    .into_iter()
+                    .map(|(path, pass)| (path, pass.unwrap_or_default()))
+                    .unzip()
+            } else {
+                (leaves.into_iter().map(|(path, _)| path).collect(), vec![])
+            };
+            let pass = if projection_passes.contains(&Pass::Inout) {
+                Pass::Inout
+            } else {
+                outer_pass
             };
             let ty = if self.eat(K::Colon) {
                 self.ty()
@@ -2133,6 +2150,7 @@ impl<'a> Parser<'a> {
                 name,
                 pass,
                 projections,
+                projection_passes,
                 ty,
                 span: start..self.end(),
             });
@@ -2142,20 +2160,25 @@ impl<'a> Parser<'a> {
         }
         out
     }
-    fn place_tree(&mut self) -> Vec<Vec<String>> {
+    fn place_tree(&mut self, inherited: Option<Pass>) -> Vec<(Vec<String>, Option<Pass>)> {
         let previous = self.depth;
         if !self.enter() {
             return vec![];
         }
-        let result = self.place_tree_inner();
+        let (pass, explicit) = self.pass_in(Some(true));
+        if explicit && pass == Pass::Sink {
+            self.error("a projection branch must use in or inout");
+        }
+        let mode = if explicit { Some(pass) } else { inherited };
+        let result = self.place_tree_inner(mode);
         self.depth = previous;
         result
     }
-    fn place_tree_inner(&mut self) -> Vec<Vec<String>> {
+    fn place_tree_inner(&mut self, mode: Option<Pass>) -> Vec<(Vec<String>, Option<Pass>)> {
         if self.eat(K::LBrace) {
             let mut out = vec![];
             while !self.at(K::RBrace) && !self.at(K::Eof) {
-                out.extend(self.place_tree());
+                out.extend(self.place_tree(mode));
                 if !self.eat(K::Comma) {
                     break;
                 }
@@ -2165,15 +2188,15 @@ impl<'a> Parser<'a> {
         } else {
             let name = self.lower();
             if self.eat(K::Dot) {
-                self.place_tree()
+                self.place_tree(mode)
                     .into_iter()
-                    .map(|mut p| {
-                        p.insert(0, name.clone());
-                        p
+                    .map(|(mut path, pass)| {
+                        path.insert(0, name.clone());
+                        (path, pass)
                     })
                     .collect()
             } else {
-                vec![vec![name]]
+                vec![(vec![name], mode)]
             }
         }
     }

@@ -140,6 +140,7 @@ pub fn closures_of(world: &World, f: &FunctionIr) -> Vec<Closure> {
                     ty: ty.clone(),
                     pass: Pass::Sink,
                     projections: vec![],
+                    projection_passes: vec![],
                     span: expr.span.clone(),
                 });
                 captures.push(slot.clone());

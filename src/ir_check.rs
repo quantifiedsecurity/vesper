@@ -17,6 +17,7 @@ struct SlotState {
     // join, and a deep copy of each type was most of that work.
     ty: Rc<Type>,
     pass: Pass,
+    projection_modes: Rc<[(Vec<String>, Pass)]>,
     // Snapshots share the path contents; moving or restoring a place only
     // changes membership in the current snapshot.
     moved: BTreeSet<MovedPath>,
@@ -50,7 +51,7 @@ struct ValueState {
     owned: bool,
     consumed: bool,
 }
-type Loan = (Rc<[Place]>, Pass);
+type Loan = Rc<[(Place, Pass)]>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State<'f> {
@@ -261,6 +262,7 @@ pub(crate) fn rust_validate_functions<'a>(
             origins: OnceCell::new(),
             local_consumes: BTreeMap::new(),
             reservable: BTreeSet::new(),
+            projected_calls: BTreeMap::new(),
             scrutinees: BTreeSet::new(),
             callees: BTreeSet::new(),
             views: BTreeMap::new(),
@@ -440,6 +442,7 @@ struct Flow<'a> {
     local_consumes: BTreeMap<ValueId, Span>,
     /// The `inout` loans that a call takes as an argument (two-phase borrows).
     reservable: BTreeSet<ValueId>,
+    projected_calls: BTreeMap<ValueId, &'a [Pass]>,
     /// The values that a `match` terminator inspects.
     scrutinees: BTreeSet<ValueId>,
     /// The function values called indirectly.
@@ -476,7 +479,27 @@ impl<'a> Flow<'a> {
                         }
                         args
                     }
-                    Op::Call { args, .. } | Op::Tiled { args, .. } | Op::Fip { args, .. } => args,
+                    Op::Call { callee, args, .. } => {
+                        let signature = self.world.functions.get(callee).or_else(|| {
+                            let (effect, op) = callee.rsplit_once("::")?;
+                            self.world
+                                .effects
+                                .get(effect)?
+                                .ops
+                                .iter()
+                                .find(|f| f.name == op)
+                        });
+                        if let Some(signature) = signature {
+                            for (argument, p) in args.iter().zip(&signature.params) {
+                                if !p.projection_passes.is_empty() {
+                                    self.projected_calls
+                                        .insert(argument.value, &p.projection_passes);
+                                }
+                            }
+                        }
+                        args
+                    }
+                    Op::Tiled { args, .. } | Op::Fip { args, .. } => args,
                     _ => continue,
                 };
                 self.reservable.extend(
@@ -605,16 +628,18 @@ impl<'a> Flow<'a> {
         // ([`Flow::activate`]), so while the call's arguments are evaluated
         // it admits shared reads of its place and conflicts only with
         // writes, moves and `inout` loans.
-        for (id, (loan, mode)) in &s.loans {
-            if loan.iter().any(|loan| self.graph.overlaps(p, loan))
-                && (exclusive || (*mode == Pass::Inout && !self.reservable.contains(id)))
-            {
+        for (id, loans) in &s.loans {
+            let conflicts = loans.iter().any(|(loan, mode)| {
+                self.graph.overlaps(p, loan)
+                    && (exclusive || (*mode == Pass::Inout && !self.reservable.contains(id)))
+            });
+            if conflicts {
                 self.caused(
                     format!(
                         "IR access to '{}' overlaps active loan '{}'",
                         p.display(),
-                        loan.iter()
-                            .map(Place::display)
+                        loans.iter()
+                            .map(|(place, _)| place.display())
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),
@@ -624,7 +649,25 @@ impl<'a> Flow<'a> {
                 );
             }
         }
-        if pass == Pass::Inout && slot.pass == Pass::In {
+        let declared_mode = if slot.projection_modes.is_empty() {
+            slot.pass
+        } else if let Some((_, mode)) = slot
+            .projection_modes
+            .iter()
+            .find(|(fields, _)| p.path.starts_with(fields))
+        {
+            *mode
+        } else {
+            self.error(
+                format!(
+                    "IR access to '{}' exceeds the declared projections",
+                    p.display()
+                ),
+                span.clone(),
+            );
+            return;
+        };
+        if pass == Pass::Inout && declared_mode == Pass::In {
             self.caused(
                 "IR mutates a shared parameter",
                 span.clone(),
@@ -633,7 +676,7 @@ impl<'a> Flow<'a> {
             );
         }
         if moves {
-            if slot.pass != Pass::Sink {
+            if declared_mode != Pass::Sink {
                 self.caused(
                     "IR moves from a borrowed parameter",
                     span.clone(),
@@ -664,11 +707,15 @@ impl<'a> Flow<'a> {
     /// loan taken after another is refused when it is taken, in `access`.)
     fn activate(&mut self, s: &State<'_>, args: &[ir::Argument], span: &Span) {
         for a in args {
-            let Some((places, Pass::Inout)) = s.loans.get(&a.value) else {
+            let Some(places) = s
+                .loans
+                .get(&a.value)
+                .filter(|ps| ps.iter().any(|(_, mode)| *mode == Pass::Inout))
+            else {
                 continue;
             };
             for b in args {
-                let Some((loans, Pass::In)) = s.loans.get(&b.value) else {
+                let Some(loans) = s.loans.get(&b.value) else {
                     continue;
                 };
                 // A scalar is read into its parameter's word before the call
@@ -678,16 +725,26 @@ impl<'a> Flow<'a> {
                 if b.pass != Pass::Inout && crate::check::is_scalar_type(&s.values[&b.value].ty) {
                     continue;
                 }
-                if let Some(q) = loans
-                    .iter()
-                    .find(|q| places.iter().any(|p| self.graph.overlaps(p, q)))
+                if a.value == b.value {
+                    continue;
+                }
+                if let Some((q, _)) =
+                    loans
+                        .iter()
+                        .filter(|(_, mode)| *mode == Pass::In)
+                        .find(|(q, _)| {
+                            places
+                                .iter()
+                                .any(|(p, mode)| *mode == Pass::Inout && self.graph.overlaps(p, q))
+                        })
                 {
                     self.caused(
                         format!(
                             "IR call activates inout loan '{}' while its argument loan '{}' is live",
                             places
                                 .iter()
-                                .map(Place::display)
+                                .filter(|(_, mode)| *mode == Pass::Inout)
+                                .map(|(place, _)| place.display())
                                 .collect::<Vec<_>>()
                                 .join(", "),
                             q.display()
@@ -717,6 +774,7 @@ impl<'a> Flow<'a> {
                     SlotState {
                         ty: t,
                         pass,
+                        projection_modes: Rc::from([]),
                         moved: BTreeSet::new(),
                     },
                 );
@@ -836,18 +894,6 @@ impl<'a> Flow<'a> {
                     root: root.clone(),
                     path: path.clone(),
                 };
-                let places: Rc<[Place]> = if projections.is_empty() {
-                    Rc::from([p])
-                } else {
-                    projections
-                        .iter()
-                        .map(|fields| {
-                            let mut p = p.clone();
-                            p.path.extend(fields.clone());
-                            p
-                        })
-                        .collect()
-                };
                 let read_pass = pass;
                 let mut pass = *pass;
                 if pass == Pass::Sink
@@ -869,9 +915,27 @@ impl<'a> Flow<'a> {
                 {
                     pass = Pass::In;
                 }
+                let declared = self
+                    .projected_calls
+                    .get(&i.dest)
+                    .copied()
+                    .unwrap_or_default();
+                let places: Loan = if projections.is_empty() {
+                    Rc::from([(p, pass)])
+                } else {
+                    projections
+                        .iter()
+                        .enumerate()
+                        .map(|(index, fields)| {
+                            let mut place = p.clone();
+                            place.path.extend(fields.clone());
+                            (place, declared.get(index).copied().unwrap_or(pass))
+                        })
+                        .collect()
+                };
                 if s.slots.contains_key(root.as_str()) || !self.world.functions.contains_key(root) {
-                    for p in places.iter() {
-                        self.access(s, p, pass, &i.span);
+                    for (p, mode) in places.iter() {
+                        self.access(s, p, *mode, &i.span);
                     }
                 }
                 if pass != Pass::Sink {
@@ -882,7 +946,7 @@ impl<'a> Flow<'a> {
                     if *read_pass != Pass::Sink
                         && (*read_pass != Pass::In || !self.scrutinees.contains(&i.dest))
                     {
-                        loan = Some((places, pass));
+                        loan = Some(places);
                     }
                 }
             }
@@ -1220,6 +1284,12 @@ impl<'a> Flow<'a> {
                 SlotState {
                     ty: Rc::new(p.ty.clone()),
                     pass: if borrowed { Pass::In } else { p.pass },
+                    projection_modes: p
+                        .projections
+                        .iter()
+                        .cloned()
+                        .zip(p.projection_passes.iter().copied())
+                        .collect(),
                     moved: BTreeSet::new(),
                 },
             );

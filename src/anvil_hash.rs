@@ -467,6 +467,13 @@ fn hash_params(h: &mut blake3::Hasher, params: &[Param]) {
                 hash_str(h, seg);
             }
         }
+        if !p.projection_passes.is_empty() {
+            hash_str(h, "projection-passes");
+            hash_u64(h, p.projection_passes.len() as u64);
+            for pass in &p.projection_passes {
+                hash_pass(h, *pass);
+            }
+        }
         hash_type(h, &p.ty);
     }
 }

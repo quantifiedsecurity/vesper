@@ -533,6 +533,49 @@ pub sugar twice : call {
 }
 
 #[test]
+fn stage2_checks_independent_projection_modes() {
+    with_large_stack(|| {
+        let dir = fresh("projected-pass-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"
+copy struct Limit { maximum: u64 }
+copy struct Budget { work: u64, cap: Limit }
+fn advance(budget.{inout work, cap}: Budget, same_cap: Limit) -> u64 {
+    budget.work = budget.work +% 1;
+    budget.work +% budget.cap.maximum +% same_cap.maximum
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: 1, cap: Limit { maximum: 20 } };
+    advance(inout budget, budget.cap)
+}
+"#;
+        let component = build(&compiler, &dir, "shared-overlap", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let write = source.replace("budget.work = budget.work +% 1", "budget.cap.maximum = 1");
+        let overlap = source.replace("inout work, cap", "inout work, inout cap");
+        let method = r#"struct Budget { work: u64, idle: ChunkSeq[u64] }
+fn illegal(p.{inout work, idle}: Budget) { p.idle.push(1); }
+fn main() -> u64 {
+    let mut p = Budget { work: 42, idle: ChunkSeq[u64]::new() };
+    illegal(inout p);
+    p.work
+}"#;
+        for (name, invalid, code) in [
+            ("shared-write", write.as_str(), "E0307"),
+            ("exclusive-overlap", overlap.as_str(), "E0301"),
+            ("shared-method", method, "E0307"),
+        ] {
+            let error = build(&compiler, &dir, name, invalid).unwrap_err();
+            assert!(error.contains(code), "{name}: {error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_checks_implicit_sequence_view_loans() {
     with_large_stack(|| {
         let dir = fresh("sequence-view-loans");

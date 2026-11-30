@@ -2197,12 +2197,31 @@ fn params(inout l: L, end: u8) -> u32 {
             break;
         }
         let start = cur_start(in l);
-        let ps = pass_in(inout l, 1) & 3;
+        let mut ps = pass_in(inout l, 1) & 3;
         let name = lower(inout l);
-        let projections = if eat(inout l, k_dot()) {
-            place_tree(inout l)
+        let (projections, projection_modes) = if eat(inout l, k_dot()) {
+            let branches = place_tree(inout l, 0);
+            let count = list_len(in l.ast, branches) / 2;
+            let paths = mark(in l);
+            for i in 0..count {
+                push(inout l, list_at(in l.ast, branches, wrapping_add(wrapping_mul(i, 2), 1)));
+            }
+            let path_list = list_from(inout l, paths);
+            let modes = mark(in l);
+            let mut marked = false;
+            for i in 0..count {
+                let branch = list_at(in l.ast, branches, wrapping_mul(i, 2));
+                marked = marked || branch != 0;
+                let mode = branch & 3;
+                if mode == 1 {
+                    ps = 1;
+                }
+                push(inout l, mode);
+            }
+            let mode_list = list_from(inout l, modes);
+            (path_list, if marked { mode_list } else { 0 })
         } else {
-            0
+            (0, 0)
         };
         let t = if eat(inout l, k_colon()) {
             ty(inout l)
@@ -2214,6 +2233,7 @@ fn params(inout l: L, end: u8) -> u32 {
             name: name,
             pass: ps,
             projections: projections,
+            projection_passes: projection_modes,
             ty: t,
             start: n32(start),
             end: n32(last)
@@ -2226,15 +2246,17 @@ fn params(inout l: L, end: u8) -> u32 {
     list_from(inout l, m)
 }
 
-// `Parser::place_tree`: a list of projections, each a list of names.
-fn place_tree(inout l: L) -> u32 {
+// Interleaved explicit mode and path, with the closest branch mode inherited.
+fn place_tree(inout l: L, inherited: u8) -> u32 {
+    let written = pass_in(inout l, 1);
+    let branch = if written != 0 { written } else { inherited };
     if eat(inout l, k_l_brace()) {
         let m = mark(in l);
         loop {
             if at(in l, k_r_brace()) || at(in l, k_eof()) {
                 break;
             }
-            let inner = place_tree(inout l);
+            let inner = place_tree(inout l, branch);
             for i in 0..list_len(in l.ast, inner) {
                 let v = list_at(in l.ast, inner, i);
                 push(inout l, v);
@@ -2248,10 +2270,12 @@ fn place_tree(inout l: L) -> u32 {
     } else {
         let name = lower(inout l);
         if eat(inout l, k_dot()) {
-            let inner = place_tree(inout l);
+            let inner = place_tree(inout l, branch);
             let m = mark(in l);
-            for i in 0..list_len(in l.ast, inner) {
-                let proj = list_at(in l.ast, inner, i);
+            for i in 0..(list_len(in l.ast, inner) / 2) {
+                let at = wrapping_mul(i, 2);
+                let branch_mode = list_at(in l.ast, inner, at);
+                let proj = list_at(in l.ast, inner, wrapping_add(at, 1));
                 let pm = mark(in l);
                 push(inout l, name);
                 for j in 0..list_len(in l.ast, proj) {
@@ -2260,6 +2284,7 @@ fn place_tree(inout l: L) -> u32 {
                 }
                 // Build the prefixed projection, then keep it on the stack.
                 let pl = list_from(inout l, pm);
+                push(inout l, branch_mode);
                 push(inout l, pl);
             }
             list_from(inout l, m)
@@ -2268,6 +2293,7 @@ fn place_tree(inout l: L) -> u32 {
             push(inout l, name);
             let one = list_from(inout l, pm);
             let m = mark(in l);
+            push(inout l, widen_u32(branch));
             push(inout l, one);
             list_from(inout l, m)
         }

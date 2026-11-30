@@ -302,11 +302,13 @@ impl Lowering<'_> {
                 name: "self".into(),
                 pass: receiver,
                 projections: vec![],
+                projection_passes: vec![],
                 ty: Type::Infer,
                 span: 0..0,
             }];
             for (i, (pass, t)) in params.iter().enumerate() {
                 ps.push(Param {
+                    projection_passes: vec![],
                     name: format!("a{i}"),
                     pass: *pass,
                     projections: vec![],
@@ -967,6 +969,7 @@ impl Lowering<'_> {
             name: "self".into(),
             pass: receiver,
             projections: vec![],
+            projection_passes: vec![],
             ty: Type::Infer,
             span: self.span(),
         }];
@@ -975,6 +978,7 @@ impl Lowering<'_> {
                 name: p.name.clone(),
                 pass: *pass,
                 projections: vec![],
+                projection_passes: vec![],
                 ty: t.clone(),
                 span: p.span.clone(),
             });

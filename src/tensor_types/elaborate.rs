@@ -154,6 +154,7 @@ impl Lower<'_> {
         for d in sig.dims() {
             let span = self.span(&f.span);
             params.push(Param {
+                projection_passes: vec![],
                 name: format!("{DIM_PARAM}{d}"),
                 pass: Pass::In,
                 projections: vec![],
@@ -165,6 +166,7 @@ impl Lower<'_> {
             name: p.name.clone(),
             pass: p.pass,
             projections: p.projections.clone(),
+            projection_passes: p.projection_passes.clone(),
             ty: self.ty(&p.ty),
             span: p.span.clone(),
         }));
@@ -380,6 +382,7 @@ impl Lower<'_> {
                 params: params
                     .iter()
                     .map(|p| Param {
+                        projection_passes: vec![],
                         ty: self.ty(&p.ty),
                         ..p.clone()
                     })

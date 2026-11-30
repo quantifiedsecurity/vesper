@@ -3618,6 +3618,7 @@ impl Generator<'_> {
                             ty: t.clone(),
                             pass: *p,
                             projections: vec![],
+                            projection_passes: vec![],
                             span: e.span.clone(),
                         },
                         &a.expr,

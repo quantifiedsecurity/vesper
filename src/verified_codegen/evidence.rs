@@ -989,6 +989,7 @@ fn specialize(
                 name: name.clone(),
                 pass: *pass,
                 projections: vec![],
+                projection_passes: vec![],
                 ty: ty.clone(),
                 span: Default::default(),
             });

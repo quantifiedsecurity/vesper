@@ -2075,6 +2075,7 @@ impl Dec<'_> {
                 let ty = self.ty();
                 let span = self.usize()..self.usize();
                 Param {
+                    projection_passes: vec![],
                     name,
                     pass,
                     projections,

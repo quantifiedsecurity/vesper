@@ -823,6 +823,7 @@ impl Generated {
                             name: p.name.clone(),
                             pass: p.pass,
                             projections: vec![],
+                            projection_passes: vec![],
                             ty: match &p.kind {
                                 ParamKind::Value(t) => t.clone(),
                                 // Pass 1: a type nothing is compatible with, so the

@@ -453,6 +453,7 @@ impl Lower<'_> {
                             (Pass::Sink, vec![])
                         };
                         Param {
+                            projection_passes: vec![],
                             name,
                             ty: ty.clone(),
                             pass,
@@ -627,7 +628,8 @@ impl Lower<'_> {
                             if let PatternKind::Bind(n) = &p.kind
                                 && let Some(p) = ps.iter_mut().find(|p| &p.name == n)
                             {
-                                p.projections = param.projections.clone();
+                                p.projections.clone_from(&param.projections);
+                                p.projection_passes.clone_from(&param.projection_passes);
                             }
                         }
                         let mut index = sig.params.len();
@@ -1739,6 +1741,7 @@ fn pattern_params(world: &World, p: &Pattern, ty: &Type, pass: Pass, out: &mut V
             ty: ty.clone(),
             pass,
             projections: vec![],
+            projection_passes: vec![],
             span: p.span.clone(),
         }),
         PatternKind::Tuple(ps) => {

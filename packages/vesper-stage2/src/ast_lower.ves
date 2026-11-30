@@ -20,7 +20,7 @@ use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT, MATCH_ROW_WORDS,
-    hd_lit_tys
+    hd_lit_tys, projected_path
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
 use @vesper-std/arena::{idx_from_raw};
@@ -1819,6 +1819,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         name: ast_none(),
                         pass: 0,
                         projections: 0,
+                        projection_passes: 0,
                         ty: ast_none(),
                         start: 0,
                         end: 0
@@ -2115,6 +2116,34 @@ pub fn build_ir_ast_for_entry(
     (ir, names, types, world)
 }
 
+// Collect the paths of a parameter whose branches have independent modes.
+fn lower_projected_paths(
+    inout lc: LowerCtx,
+    in surf: SurfAst,
+    mod_idx: u64,
+    pm: ParamNode
+) -> (u64, u64) {
+    let first = lc.ir.projs.len();
+    if pm.projection_passes == 0 {
+        return (first, 0);
+    }
+    let count = list_len(in surf, pm.projections);
+    for i in 0..count {
+        let branch = list_at(in surf, pm.projections, i);
+        let mode = wrapping_u8(list_at(in surf, pm.projection_passes, i));
+        let start = lc.ir.psyms.len();
+        let length = list_len(in surf, branch);
+        for j in 0..length {
+            let field = sym(inout lc, in surf, mod_idx, list_at(in surf, branch, j));
+            lc.ir.psyms.push(field);
+        }
+        let path = lc.ir.paths.len();
+        lc.ir.paths.push(PathR { a: start, n: length });
+        lc.ir.projs.push(projected_path(path, mode));
+    }
+    (first, count)
+}
+
 // `build_ir_ast_for_entry`, also returning the trait frontend's tables.
 pub fn build_ir_ast_traits(
     sink prog: CollectedProgram,
@@ -2263,11 +2292,30 @@ pub fn build_ir_ast_traits(
         for pi in 0..w(f.pn) {
             match prog_params.try_get(wrapping_add(w(f.pa), pi)) {
                 Option::Some(pm) => {
+                    let (start, count) = if pm.surface_index == NONE32 {
+                        (0, 0)
+                    } else {
+                        match mods.try_get(w(f.mod_idx)) {
+                            Option::Some(m) =>
+                                match m.ast.params.get(idx_from_raw[ParamNode](pm.surface_index))
+                            {
+                                Option::Some(surface) =>
+                                    lower_projected_paths(
+                                        inout lc,
+                                        in m.ast,
+                                        w(f.mod_idx),
+                                        surface
+                                    ),
+                                Option::None => (0, 0),
+                            },
+                            Option::None => (0, 0),
+                        }
+                    };
                     lc.ir.pms.push(Pm {
                         name: pm.name,
                         pass: pm.pass,
-                        proj_start: 0,
-                        proj_count: 0,
+                        proj_start: start,
+                        proj_count: count,
                         ty: pm.ty,
                         s0: widen_u64(pm.start),
                         s1: widen_u64(pm.end)

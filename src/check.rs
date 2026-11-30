@@ -690,6 +690,7 @@ struct Binding {
     ty: Type,
     pass: Pass,
     projections: Vec<Vec<String>>,
+    projection_passes: Vec<Pass>,
     moved: Vec<Vec<String>>,
     move_causes: Vec<MoveCause>,
     span: Span,
@@ -704,6 +705,19 @@ struct Binding {
     /// rejected (E0313).
     frozen: bool,
 }
+impl Binding {
+    fn pass_at(&self, fields: &[String]) -> Pass {
+        if self.projection_passes.is_empty() {
+            return self.pass;
+        }
+        self.projections
+            .iter()
+            .position(|path| fields.starts_with(path))
+            .and_then(|index| self.projection_passes.get(index).copied())
+            .unwrap_or(self.pass)
+    }
+}
+
 fn remember_move(causes: &mut Vec<MoveCause>, path: &[String], span: Span) {
     if causes.len() >= MAX_MOVE_CAUSES
         || path.len() > 64
@@ -1637,6 +1651,7 @@ impl Checker<'_> {
                         ty: bind_signature_capabilities(&p.ty, f),
                         pass: p.pass,
                         projections: p.projections.clone(),
+                        projection_passes: p.projection_passes.clone(),
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
@@ -1897,7 +1912,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            Usage::Borrow(Pass::Inout) if b.pass == Pass::In => {
+            Usage::Borrow(Pass::Inout) if b.pass_at(&p.path) == Pass::In => {
                 let (role, declaration) = if b.frozen {
                     ("view", "shared view bound here")
                 } else {
@@ -3377,6 +3392,7 @@ impl Checker<'_> {
                         pass: *pass,
                         ty: ty.clone(),
                         projections: vec![],
+                        projection_passes: vec![],
                         span: span.clone(),
                     })
                     .collect(),
@@ -3907,15 +3923,16 @@ impl Checker<'_> {
             }
             if let Some(p) = &place {
                 let paths = if param.projections.is_empty() {
-                    vec![p.clone()]
+                    vec![(p.clone(), param.pass)]
                 } else {
                     param
                         .projections
                         .iter()
-                        .map(|path| {
+                        .enumerate()
+                        .map(|(index, path)| {
                             let mut p = p.clone();
                             p.path.extend(path.clone());
-                            p
+                            (p, param.projection_pass(index))
                         })
                         .collect()
                 };
@@ -3926,14 +3943,12 @@ impl Checker<'_> {
                 let copied = param.pass != Pass::Inout
                     && param.projections.is_empty()
                     && is_scalar_type(&self.peek_type(expr, env));
-                for p in paths {
+                for (p, pass) in paths {
                     for (old, mode, origin) in &loans {
                         let reserved = *mode == Pass::Inout
                             && copied
                             && self.reserved_loans.contains(&(origin.start, origin.end));
-                        if p.overlaps(old)
-                            && !reserved
-                            && !(param.pass == Pass::In && *mode == Pass::In)
+                        if p.overlaps(old) && !reserved && !(pass == Pass::In && *mode == Pass::In)
                         {
                             self.error("E0301",format!("overlapping arguments '{}' and '{}' violate alias XOR mutability",old.display(),p.display()),expr.span.clone());
                             self.related(
@@ -3944,7 +3959,7 @@ impl Checker<'_> {
                                     "earlier overlapping argument evaluated here"
                                 },
                             );
-                            if (param.pass == Pass::In || *mode == Pass::In)
+                            if (pass == Pass::In || *mode == Pass::In)
                                 && p.path.len() != old.path.len()
                                 && !p.through_element()
                                 && !old.through_element()
@@ -3966,7 +3981,7 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    loans.push((p, param.pass, expr.span.clone()));
+                    loans.push((p, pass, expr.span.clone()));
                 }
             }
             let usage = if param.pass == Pass::Sink {
@@ -4011,10 +4026,16 @@ impl Checker<'_> {
                 .is_some_and(|sites| sites.contains(&(param.span.start, param.span.end)));
             let mut actual = if !param.projections.is_empty() {
                 if let Some(p) = &place {
-                    for path in &param.projections {
+                    for (index, path) in param.projections.iter().enumerate() {
                         let mut q = p.clone();
                         q.path.extend(path.clone());
-                        self.place(&q, env, usage, expr.span.clone());
+                        let pass = param.projection_pass(index);
+                        let projected_usage = if pass == Pass::Sink {
+                            Usage::Own
+                        } else {
+                            Usage::Borrow(pass)
+                        };
+                        self.place(&q, env, projected_usage, expr.span.clone());
                     }
                     self.peek_type(expr, env)
                 } else {
@@ -5155,6 +5176,7 @@ impl Checker<'_> {
                         ty: ty.clone(),
                         pass,
                         projections: vec![],
+                        projection_passes: vec![],
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
@@ -5384,7 +5406,8 @@ impl Checker<'_> {
                     let mut inner = b;
                     if inner.pass != Pass::In {
                         inner.pass = Pass::In;
-                        inner.projections = vec![];
+                        inner.projections.clear();
+                        inner.projection_passes.clear();
                     }
                     self.lent_bodies
                         .entry(crate::ir::nested_name("closure", &body.span))
@@ -5443,6 +5466,7 @@ impl Checker<'_> {
                     ty: ty.clone(),
                     pass: p.pass,
                     projections: p.projections.clone(),
+                    projection_passes: p.projection_passes.clone(),
                     moved: vec![],
                     move_causes: vec![],
                     span: p.span.clone(),
@@ -5759,7 +5783,8 @@ impl Checker<'_> {
                 if let Some(param) = sig.params.get(i) {
                     if let PatternKind::Bind(name) = &p.kind {
                         if let Some(b) = local.bindings.get_mut(name) {
-                            b.projections = param.projections.clone();
+                            b.projections.clone_from(&param.projections);
+                            b.projection_passes.clone_from(&param.projection_passes);
                         }
                     } else if !param.projections.is_empty() {
                         self.error("E0300", "bind a projected operation argument before destructuring its accessible fields", p.span.clone());

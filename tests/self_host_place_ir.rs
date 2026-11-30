@@ -598,6 +598,7 @@ fn vesper_json_covers_edge_cases() {
             name: "p".into(),
             pass: Pass::Inout,
             projections: vec![vec!["x".into(), "y".into()]],
+            projection_passes: vec![],
             ty: fn_ty,
             span: 0..10,
         }],

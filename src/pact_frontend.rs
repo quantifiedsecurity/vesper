@@ -1802,11 +1802,14 @@ impl Frontend {
                     &actual.span,
                 ));
             }
-            if expected.projections != actual.projections {
+            if expected.projections != actual.projections
+                || (0..expected.projections.len())
+                    .any(|i| expected.projection_pass(i) != actual.projection_pass(i))
+            {
                 self.diagnostics.push(d(
                     "E0603",
                     format!(
-                        "parameter '{}' of '{}' changes the trait's place projections",
+                        "parameter '{}' of '{}' changes the trait's place projections or branch modes",
                         actual.name, m.name
                     ),
                     &actual.span,

@@ -354,6 +354,7 @@ fn mutants(m: &Module, k: usize) -> Vec<(&'static str, Module)> {
                 name: "y".into(),
                 pass: Pass::In,
                 projections: vec![],
+                projection_passes: vec![],
                 ty: named("i64"),
                 span: f.span.clone(),
             });

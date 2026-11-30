@@ -490,10 +490,16 @@ impl<'a> Ast<'a> {
     }
 
     fn param(&self, p: u64) -> Param {
+        const PASS_WORD_BITS: u32 = u8::BITS;
         let r = self.params.row(u(p));
         Param {
             name: self.name(r[0]),
-            pass: pass(r[1]),
+            pass: pass(r[1] & u64::from(u8::MAX)),
+            projection_passes: self
+                .list(r[1] >> PASS_WORD_BITS)
+                .iter()
+                .map(|&mode| pass(mode))
+                .collect(),
             projections: self
                 .list(r[2])
                 .iter()

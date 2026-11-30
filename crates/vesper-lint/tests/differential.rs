@@ -180,6 +180,7 @@ fn gen_path(rng: &mut Rng) -> Vec<String> {
 
 fn gen_param(rng: &mut Rng, name: &str) -> Param {
     Param {
+        projection_passes: vec![],
         name: name.into(),
         pass: *rng.pick(&[Pass::In, Pass::Inout, Pass::Inout, Pass::Sink]),
         projections: if rng.chance(10) {

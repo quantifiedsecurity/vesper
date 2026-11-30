@@ -392,8 +392,9 @@ Param          ::= GhostMod? PassMode? 'self' ( '.' PlaceTree )?
 
 PassMode       ::= 'in' | 'inout' | 'out' | 'sink' ;   (* omitted defaults to 'in' *)
 
-PlaceTree      ::= LowerIdent ( '.' PlaceTree )?
+PlaceTree      ::= BorrowMode? LowerIdent ( '.' PlaceTree )?
                  | '{' PlaceTree ( ',' PlaceTree )* ','? '}' ;
+BorrowMode     ::= 'in' | 'inout' ;
 IndexSel       ::= Expr ( ',' Expr )* | Expr? '..' Expr? ;
 
 WhereClause    ::= 'where' Constraint ( ',' Constraint )* ','? ;
@@ -665,7 +666,7 @@ The following additions and migrations are design proposals. They describe how t
 
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Require receiver markers when a method exclusively borrows or consumes a place. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
 
-Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions.
+Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Allow per-branch passing modes at projected call sites.
 
 ==== Control flow, patterns and updates
 
@@ -906,6 +907,8 @@ This is a contract schema: the existing place calculus proves disjoint mutable/s
 *Explicit method receivers.* Write `(inout point).update(dx)` or `(sink transaction).commit()` to show how a method uses its receiver. The marker must agree with the resolved method’s receiver parameter. The existing place, loan and consumption rules apply to the indicated receiver. A plain dotted call takes its receiver mode from the method signature.
 
 *Two-phase argument loans.* Every `inout` loan a call takes, of its receiver (`s.push(v)`, `s.try_set(i, v)`, or a method `p.bump(v)` whose `self` is `inout`) or of a plain argument (`f(inout s, v)`), is _reserved_ while the call's other arguments are evaluated and _activated_ only when the callee is entered. A reserved loan admits shared reads of its place: an argument may read it through `in` in a nested call or by copying a scalar (an integer, float, `bool` or `Unit`), and sees the value from before the call, as in `s.try_set(i, wrapping_add(s.get(i), 1))`, `s.push(s.len())`, `f(inout c, g(in c))` or `f(inout s, s.n)`. Writes, moves and `inout` loans of an overlapping place in the arguments are still refused (`E0301`, and `E0410` in the Place IR check), including the inner call of `w(inout o, w(inout o, 0))`, and an argument loan that is still live when the call is entered may not overlap the activated loan (`s.extend(in s[..])`, `f(inout p, in p)`, or a copy aggregate `f(inout q, q.p)`, which a backend may lend by address). The evaluator, native code and the Lean extraction evaluate the arguments before the call, so they agree. _Current implementation:_ the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not reserve these loans, so it stays stricter and refuses these programs.
+
+*Mixed field borrows.* A parameter can declare separate shared and exclusive branches with `budget.{inout work, max_work}: Budget`. An unmarked branch defaults to `in`. A marked branch passes its mode down to descendants that do not specify a mode. A declaration chooses a mode before the parameter name or on its branches. The caller lends the aggregate with `inout budget` when any branch is exclusive. The checker compares only the declared paths and permits overlap between two shared leaves.
 
 *Borrowed matching.* A `match` whose scrutinee is a place of an `in` or `inout` binding (a borrowed parameter, or a name an enclosing borrowed match bound) and whose type is not copy _borrows_ the place instead of moving it. Every name its patterns bind is an `in` borrow of the payload it names, `Box(p)` patterns included, so a `Box` tree passed `in` can be walked any number of times: in `fn eval(in e: Expr) -> u64 { match e { Expr::Add(l, r) => match l { Box(a) => .. eval(in a) .. } } }` neither `l`, `a` nor the boxes are moved or freed, and the tree's owner frees them once. While the arms run the matched place is frozen: writing it, lending it `inout` or moving it is `E0301`, and a binding cannot be moved (`E0305`) or written (`E0307`); the bindings of an `inout` scrutinee are `in` borrows too. A wildcard discards nothing, and a scrutinee of copy type is copied as before. A match of an owned value moves it, as before. _Current implementation:_ the checker, the evaluator, the JIT and objects (§16.6 libraries included); `inout` bindings that write through a box into the matched tree need place projections through `Box` in the Place IR and are not yet accepted. (SH1 lane 6, #1149.)
 

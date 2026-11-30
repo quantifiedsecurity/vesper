@@ -235,6 +235,8 @@ pub fn active(world: &crate::check::World) -> bool {
                     && oa.params.iter().zip(&ob.params).all(|(pa, pb)| {
                         pa.pass == pb.pass
                             && pa.projections == pb.projections
+                            && (0..pa.projections.len())
+                                .all(|i| pa.projection_pass(i) == pb.projection_pass(i))
                             && same_type(&pa.ty, &pb.ty)
                     })
                     && same_type(&oa.result, &ob.result)

@@ -212,8 +212,18 @@ pub struct Param {
     pub name: String,
     pub pass: Pass,
     pub projections: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projection_passes: Vec<Pass>,
     pub ty: Type,
     pub span: Span,
+}
+impl Param {
+    pub fn projection_pass(&self, index: usize) -> Pass {
+        self.projection_passes
+            .get(index)
+            .copied()
+            .unwrap_or(self.pass)
+    }
 }
 fn is_false(v: &bool) -> bool {
     !*v

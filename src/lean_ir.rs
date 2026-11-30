@@ -298,6 +298,7 @@ fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declarat
                         ty: f.locals[slot].clone(),
                         pass: Pass::Sink,
                         projections: vec![],
+                        projection_passes: vec![],
                         span: expr.span.clone(),
                     });
                     captures.push(slot.clone());

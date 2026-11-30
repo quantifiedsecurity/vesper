@@ -150,6 +150,31 @@ fn projection_disjoint() {
     );
 }
 #[test]
+fn projected_branches_borrow_with_independent_modes() {
+    let source = r#"
+copy struct Limit { maximum: u64 }
+copy struct Budget { work: u64, cap: Limit }
+fn advance(budget.{inout work, cap}: Budget, same_cap: Limit) -> u64 {
+    budget.work = budget.work +% 1;
+    budget.work +% budget.cap.maximum +% same_cap.maximum
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: 1, cap: Limit { maximum: 20 } };
+    advance(inout budget, budget.cap)
+}
+"#;
+    assert_eq!(run(source), "42");
+    rejects(
+        &source.replace("budget.work = budget.work +% 1", "budget.cap.maximum = 1"),
+        "E0307",
+    );
+    rejects(
+        &source.replace("inout work, cap", "inout work, inout cap"),
+        "E0301",
+    );
+}
+
+#[test]
 fn projection_overlap() {
     rejects(
         // A scalar copy of `p.left` may read the reserved loan (two-phase

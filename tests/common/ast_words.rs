@@ -317,10 +317,12 @@ impl<'m> Writer<'m> {
             projections.push(self.list(&ids));
         }
         let projections = self.list(&projections);
+        let modes: Vec<_> = p.projection_passes.iter().copied().map(pass).collect();
+        let mode_list = self.list(&modes);
         let ty = self.ty(&p.ty);
         self.params.push([
             name,
-            pass(p.pass),
+            pass(p.pass) | (mode_list << u8::BITS),
             projections,
             ty,
             p.span.start as u64,

@@ -366,6 +366,7 @@ fn provenance_budget_failure_discards_all_optional_origins_and_keeps_primary_err
         name: "x".repeat(1025),
         pass: Pass::In,
         projections: vec![],
+        projection_passes: vec![],
         ty: Type::named("u64"),
         span: 0..0,
     });
