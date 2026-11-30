@@ -30,6 +30,11 @@ const DEFAULT_FUEL: u64 = 200_000_000;
 /// The stack of the thread a Stage 2 build runs on.
 const STAGE2_STACK_BYTES: usize = 16 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
+/// The environment variable that sizes a built program's heap, and the
+/// 64-bit heap (16 GiB) that BUILD.bazel's STAGE2_WIDE_HEAP_PAGES gives
+/// `//:stage2_compiler`.
+const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
+pub const WIDE_HEAP_PAGES: &str = "262144";
 const WASM_PAGE_BYTES: usize = 65536;
 
 /// The repository root: the nearest ancestor that holds `packages/` and the
@@ -546,18 +551,35 @@ impl Compiler {
         out: &Path,
         output: Output,
     ) -> Result<Vec<u8>, String> {
+        self.build_with_heap(dir, args, out, output, None)
+    }
+
+    /// `build_as`, giving the built program a heap of `heap_pages` Wasm
+    /// pages (`VESPER_STAGE2_HEAP_PAGES`).
+    fn build_with_heap(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+        output: Output,
+        heap_pages: Option<&'static str>,
+    ) -> Result<Vec<u8>, String> {
         remove_stage2_sidecars(out);
         let mut argv = vec!["stage2"];
         argv.extend_from_slice(args);
         argv.push("main");
+        let mut env = vec![("VESPER_STAGE2_SYMS", "1")];
+        if matches!(output, Output::Core) {
+            env.push(("VESPER_STAGE2_CORE", "1"));
+        }
+        if let Some(pages) = heap_pages {
+            env.push((HEAP_PAGES_ENV, pages));
+        }
         let code = self
             .prepared
             .run(&Ctx {
                 args: argv,
-                env: match output {
-                    Output::Component => vec![("VESPER_STAGE2_SYMS", "1")],
-                    Output::Core => vec![("VESPER_STAGE2_SYMS", "1"), ("VESPER_STAGE2_CORE", "1")],
-                },
+                env,
                 dirs: vec![
                     (repo(), ".".into()),
                     (repo(), "/repo".into()),
@@ -584,6 +606,25 @@ impl Compiler {
             ));
         }
         Ok(bytes)
+    }
+
+    /// Like `next`, with the next compiler's heap widened to
+    /// [`WIDE_HEAP_PAGES`] pages: a build of `@vesper/cli` needs more than
+    /// 4 GiB of its compiler's heap (Bazel's `//:stage2_compiler` has the
+    /// same heap).
+    pub fn next_wide(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
+        let out = dir.join(name);
+        let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
+        let bytes = self
+            .build_with_heap(
+                dir,
+                &[STAGE2_PACKAGE, guest],
+                &out,
+                Output::Component,
+                Some(WIDE_HEAP_PAGES),
+            )
+            .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
+        Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
     }
 
     /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the

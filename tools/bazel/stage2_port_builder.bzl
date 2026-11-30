@@ -79,8 +79,9 @@ def _stage2_bootstrap_impl(ctx):
     stage_a = ctx.actions.declare_file(ctx.label.name + "_stage2.wasm")
     stage_b = ctx.actions.declare_file(ctx.label.name + "_stage2b.wasm")
     precompiled = ctx.actions.declare_file(ctx.label.name + "_stage2b.cwasm")
-    _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed")
-    _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself")
+    heap_pages = ctx.attr.heap_pages
+    _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed", heap_pages = heap_pages)
+    _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself", heap_pages = heap_pages)
     _stage2_precompile(ctx, stage_b, precompiled)
     return [DefaultInfo(files = depset([stage_b])), Stage2CompilerInfo(precompiled = precompiled)]
 
@@ -88,6 +89,10 @@ stage2_bootstrap = rule(
     implementation = _stage2_bootstrap_impl,
     doc = "Rebuild Stage 2 with the committed seed, then build it again with that compiler.",
     attrs = {
+        "heap_pages": attr.int(
+            doc = "Wasm pages for the compiler's own heap (VESPER_STAGE2_HEAP_PAGES); " +
+                  "above 65536 a 64-bit heap, for programs whose build outgrows 4 GiB.",
+        ),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "seed": attr.label(allow_single_file = [".wasm"], mandatory = True),
         "_port_tool": attr.label(
