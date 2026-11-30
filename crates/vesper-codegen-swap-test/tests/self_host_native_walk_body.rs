@@ -9092,3 +9092,52 @@ fn vesper_aggregate_equality_matches() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `try_get` reads matched in place on both sides of an inlined handler's
+/// nested graphs: planning a nested graph must not drop the enclosing
+/// graph's fused reads (ebpf's `local_value`: a `udiv` after `local_field`'s
+/// reads).
+const FUSED_READS_AROUND_HANDLER: &str = "
+fn udiv(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    handle Fail[RuntimeError] in {
+        a / b
+    } with {
+        return v => v,
+        raise(e, k) => 0,
+    }
+}
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+fn around(in s: Slice[u64], a: u64, b: u64) -> u64 {
+    let x = word(in s, 0);
+    let q = udiv(wrapping_add(a, x), b);
+    let y = word(in s, wrapping_add(q, 1));
+    let z = word(in s, 2);
+    wrapping_add(wrapping_add(x, y), wrapping_add(z, q))
+}
+fn main() -> u64 {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in [3, 1, 4, 1, 5] { w.push(k); }
+    wrapping_add(around(in w.as_slice(), 7, 2), around(in w.as_slice(), 9, 0))
+}
+";
+
+#[test]
+fn vesper_fused_reads_around_handler_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FUSED_READS_AROUND_HANDLER);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("fused_reads_around_handler", &checked.world, true);
+        eprintln!("fused_reads_around_handler: {}", total.summary());
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
