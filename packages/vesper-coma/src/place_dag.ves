@@ -1,0 +1,533 @@
+// Symbolic Boolean execution over a validated acyclic Place IR CFG. Root
+// bindings are supplied by a typed caller. Only operations accepted by
+// place_bool are supported; effects, cycles and malformed SSA fail closed.
+use @vesper/place-ir::{Program, Term};
+use @vesper/check-data::names::Names;
+use self::{ATOM, NOT, AND, OR, IMPLIES};
+use self::recipe::{Formula, branch};
+use self::cfg::{analyse, dominates};
+
+const HEADER_PREFIX: u64 = 2;
+const INCOMING_WORDS: u64 = 2;
+const JUMP_HEADER_WORDS: u64 = 2;
+const BRANCH_YES_OFFSET: u64 = 1;
+const MAX_VALUES: u64 = 4096;
+
+fn at(in values: ChunkSeq[u64], index: u64) -> u64 {
+    values.try_get(index).unwrap_or(0)
+}
+
+fn find(in values: ChunkSeq[u64], value: u64) -> u64 {
+    for i in 0..values.len() {
+        if at(in values, i) == value {
+            return i;
+        }
+    }
+    values.len()
+}
+
+fn append(inout formula: Formula, tag: u64, a: u64, b: u64) -> u64 {
+    let id = formula.tags.len();
+    formula.tags.push(tag);
+    formula.a.push(a);
+    formula.b.push(b);
+    id
+}
+
+fn copy(in values: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    out.extend(in values.as_slice());
+    out
+}
+
+// Canonicalize only syntactically evident Boolean constants. This preserves
+// semantics while keeping repeated literal-producing blocks small.
+fn constant(in formula: Formula, node: u64, truth: u64, falsity: u64) -> u64 {
+    if at(in formula.tags, node) == IMPLIES && at(in formula.a, node) == at(in formula.b, node) {
+        return truth;
+    }
+    if at(in formula.tags, node) == NOT {
+        let inner = at(in formula.a, node);
+        if at(in formula.tags, inner) == IMPLIES
+            && at(in formula.a, inner) == at(in formula.b, inner)
+        {
+            return falsity;
+        }
+    }
+    node
+}
+
+fn negate(inout formula: Formula, node: u64) -> u64 {
+    if at(in formula.tags, node) == NOT {
+        at(in formula.a, node)
+    } else {
+        append(inout formula, NOT, node, 0)
+    }
+}
+
+fn select(
+    inout formula: Formula,
+    condition: u64,
+    yes: u64,
+    no: u64,
+    truth: u64,
+    falsity: u64
+) -> Option[u64] {
+    if yes == no {
+        return Option::Some(yes);
+    }
+    if yes == truth && no == falsity {
+        return Option::Some(condition);
+    }
+    if yes == falsity && no == truth {
+        return Option::Some(negate(inout formula, condition));
+    }
+    if no == falsity {
+        return Option::Some(append(inout formula, AND, condition, yes));
+    }
+    if yes == truth {
+        return Option::Some(append(inout formula, OR, condition, no));
+    }
+    branch(inout formula, condition, yes, no)
+}
+
+// The complete graph, branch conditions, phi operands and return values are
+// checked before a result is returned. Formula nodes are shared across joins;
+// no execution paths are expanded. Unsupported constructs return INVALID.
+pub fn check(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in root_names: ChunkSeq[u64],
+    in root_nodes: ChunkSeq[u64],
+    precondition: u64,
+    expected: u64,
+    budget: u64
+) -> u64 {
+    if function >= p.fn_count()
+        || precondition >= formula.tags.len()
+        || expected >= formula.tags.len()
+    {
+        return self::contract::INVALID;
+    }
+    let graph = match analyse(in p, function) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let f = p.function(function);
+    let mut work = Formula {
+        tags: copy(in formula.tags),
+        a: copy(in formula.a),
+        b: copy(in formula.b)
+    };
+    let fresh = append(inout work, ATOM, 0, 0);
+    let truth = append(inout work, IMPLIES, fresh, fresh);
+    let falsity = append(inout work, NOT, truth, 0);
+    let mut goals = truth;
+    let mut returns: u64 = 0;
+    let mut guards = ChunkSeq::new[u64]();
+    guards.resize(graph.from.len(), 0);
+    let mut exit_start = ChunkSeq::new[u64]();
+    let mut exit_count = ChunkSeq::new[u64]();
+    exit_start.resize(graph.blocks, 0);
+    exit_count.resize(graph.blocks, 0);
+    let mut exit_values = ChunkSeq::new[u64]();
+    let mut exit_nodes = ChunkSeq::new[u64]();
+    let mut all_values = ChunkSeq::new[u64]();
+    let mut all_nodes = ChunkSeq::new[u64]();
+    let mut definitions = ChunkSeq::new[u64]();
+    for step in 0..graph.order.len() {
+        let block_id = at(in graph.order, step);
+        let block = p.block(wrapping_add(f.b0, block_id));
+        let mut reach = falsity;
+        if block_id == 0 {
+            reach = truth;
+        } else {
+            let mut first = true;
+            for edge in 0..graph.from.len() {
+                if at(in graph.to, edge) == block_id {
+                    if first {
+                        reach = at(in guards, edge);
+                        first = false;
+                    } else {
+                        reach = append(inout work, OR, reach, at(in guards, edge));
+                    }
+                }
+            }
+        }
+        let incoming = p.op(wrapping_add(block.ha, 1));
+        let suffix = wrapping_add(
+            wrapping_add(block.ha, HEADER_PREFIX),
+            wrapping_mul(incoming, INCOMING_WORDS)
+        );
+        let param_count = p.op(wrapping_add(suffix, 1));
+        for parameter in 0..param_count {
+            let id = p.op(wrapping_add(wrapping_add(suffix, HEADER_PREFIX), parameter));
+            if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
+                return self::contract::INVALID;
+            }
+            let mut phi = falsity;
+            let mut first = true;
+            for edge in 0..graph.from.len() {
+                if at(in graph.to, edge) != block_id {
+                    continue;
+                }
+                let pred_id = at(in graph.from, edge);
+                let pred = p.block(wrapping_add(f.b0, pred_id));
+                if pred.term != Term::Jump {
+                    return self::contract::INVALID;
+                }
+                let value = p.op(wrapping_add(wrapping_add(pred.ta, JUMP_HEADER_WORDS), parameter));
+                let start = at(in exit_start, pred_id);
+                let end = wrapping_add(start, at(in exit_count, pred_id));
+                let mut found = exit_values.len();
+                for j in start..end {
+                    if at(in exit_values, j) == value {
+                        found = j;
+                        break;
+                    }
+                }
+                if found == exit_values.len() {
+                    return self::contract::INVALID;
+                }
+                if first {
+                    phi = at(in exit_nodes, found);
+                    first = false;
+                } else {
+                    phi = match select(
+                        inout work,
+                        at(in guards, edge),
+                        at(in exit_nodes, found),
+                        phi,
+                        truth,
+                        falsity
+                    ) {
+                        Option::Some(value) => value,
+                        Option::None => return self::contract::INVALID,
+                    };
+                }
+            }
+            all_values.push(id);
+            all_nodes.push(phi);
+            definitions.push(block_id);
+        }
+        let mut values = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        for i in 0..all_values.len() {
+            if dominates(in graph, at(in definitions, i), block_id) {
+                values.push(at(in all_values, i));
+                nodes.push(at(in all_nodes, i));
+            }
+        }
+        let seed_count = values.len();
+        let mut evaluated = match self::place_bool::block_with_roots(
+            in p,
+            function,
+            block_id,
+            in names,
+            in work,
+            in values,
+            in nodes,
+            in root_names,
+            in root_nodes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return self::contract::INVALID,
+        };
+        for i in 0..evaluated.nodes.len() {
+            let node = constant(in evaluated.formula, at(in evaluated.nodes, i), truth, falsity);
+            let ok = evaluated.nodes.try_set(i, node);
+        }
+        for i in seed_count..evaluated.values.len() {
+            let id = at(in evaluated.values, i);
+            if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
+                return self::contract::INVALID;
+            }
+            all_values.push(id);
+            all_nodes.push(at(in evaluated.nodes, i));
+            definitions.push(block_id);
+        }
+        let start = exit_values.len();
+        exit_values.extend(in evaluated.values.as_slice());
+        exit_nodes.extend(in evaluated.nodes.as_slice());
+        let ok = exit_start.try_set(block_id, start);
+        let ok = exit_count.try_set(block_id, evaluated.values.len());
+        work = evaluated.formula;
+        if block.term == Term::Return {
+            let index = find(in evaluated.values, p.op(block.ta));
+            if index == evaluated.values.len() {
+                return self::contract::INVALID;
+            }
+            let actual = at(in evaluated.nodes, index);
+            let equal = if actual == expected {
+                truth
+            } else {
+                let forward = append(inout work, IMPLIES, actual, expected);
+                let backward = append(inout work, IMPLIES, expected, actual);
+                append(inout work, AND, forward, backward)
+            };
+            let obligation = if equal == truth {
+                truth
+            } else {
+                append(inout work, IMPLIES, reach, equal)
+            };
+            goals = if returns == 0 {
+                obligation
+            } else {
+                append(inout work, AND, goals, obligation)
+            };
+            returns = wrapping_add(returns, 1);
+        }
+        let mut condition: u64 = 0;
+        if block.term == Term::Branch {
+            let index = find(in evaluated.values, p.op(block.ta));
+            if index == evaluated.values.len() {
+                return self::contract::INVALID;
+            }
+            condition = at(in evaluated.nodes, index);
+        }
+        for edge in 0..graph.from.len() {
+            if at(in graph.from, edge) != block_id {
+                continue;
+            }
+            let guard = if block.term == Term::Branch {
+                let branch_condition = if at(in graph.to, edge)
+                    == p.op(wrapping_add(block.ta, BRANCH_YES_OFFSET))
+                {
+                    condition
+                } else {
+                    negate(inout work, condition)
+                };
+                if reach == truth {
+                    branch_condition
+                } else {
+                    append(inout work, AND, reach, branch_condition)
+                }
+            } else {
+                reach
+            };
+            let ok = guards.try_set(edge, guard);
+        }
+    }
+    if returns == 0 {
+        return self::contract::INVALID;
+    }
+    let status = self::contract::check(
+        in work.tags,
+        in work.a,
+        in work.b,
+        precondition,
+        goals,
+        budget
+    );
+    formula.tags = work.tags;
+    formula.a = work.a;
+    formula.b = work.b;
+    status
+}
+
+test {
+    use @vesper/place-ir::{program_new, FnRow, BlockRow, InstRow, PathRow, Op, Lit, Tag};
+    use @vesper/check-data::names::names_new;
+    use self::recipe::{formula_new, atom};
+    use self::contract::{VERIFIED, REFUTED, UNKNOWN, INVALID};
+
+    fn add_arm(inout p: Program, id: u64, value: bool, dest: u32) {
+        let ha = p.ops.len();
+        p.put(id, Tag::Raw);
+        p.put(1, Tag::Raw);
+        p.put(0, Tag::Block);
+        p.put(0, Tag::Raw);
+        p.put(id, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let operand = p.ops.len();
+        p.put(Lit::Bool, Tag::Raw);
+        p.put(if value { 1 } else { 0 }, Tag::Raw);
+        p.put(0, Tag::Raw);
+        let index = p.insts.len();
+        p.insts.push(InstRow {
+            dest: dest,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 0,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Const,
+            a: operand,
+            n: 3
+        });
+        let ta = p.ops.len();
+        p.put(3, Tag::Block);
+        p.put(1, Tag::Raw);
+        p.put(widen_u64(dest), Tag::Value);
+        p.blocks
+            .push(BlockRow { ha: ha, hn: 6, i0: index, ic: 1, term: Term::Jump, ta: ta, tn: 3 });
+    }
+
+    fn diamond(inout names: Names, inout root: u64) -> Program {
+        let mut p = program_new();
+        root = widen_u64(names.intern(in "x".as_bytes()));
+        p.paths.push(PathRow { a: 0, n: 0 });
+        let ha = p.ops.len();
+        for i in 0..4 {
+            p.put(0, Tag::Raw);
+        }
+        let operand = p.ops.len();
+        p.put(root, Tag::Name);
+        p.put(0, Tag::Path);
+        p.put(2, Tag::Raw);
+        p.put(0, Tag::Raw);
+        p.insts.push(InstRow {
+            dest: 0,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 1,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Read,
+            a: operand,
+            n: 4
+        });
+        let ta = p.ops.len();
+        p.put(0, Tag::Value);
+        p.put(1, Tag::Block);
+        p.put(2, Tag::Block);
+        p.blocks.push(BlockRow { ha: ha, hn: 4, i0: 0, ic: 1, term: Term::Branch, ta: ta, tn: 3 });
+        add_arm(inout p, 1, true, 2);
+        add_arm(inout p, 2, false, 3);
+        let join = p.ops.len();
+        p.put(3, Tag::Raw);
+        p.put(2, Tag::Raw);
+        p.put(1, Tag::Block);
+        p.put(1, Tag::Raw);
+        p.put(2, Tag::Block);
+        p.put(2, Tag::Raw);
+        p.put(3, Tag::Raw);
+        p.put(1, Tag::Raw);
+        p.put(1, Tag::Value);
+        let ret = p.ops.len();
+        p.put(1, Tag::Value);
+        p.blocks
+            .push(BlockRow { ha: join, hn: 9, i0: 3, ic: 0, term: Term::Return, ta: ret, tn: 1 });
+        let trailer = p.ops.len();
+        for i in 0..5 {
+            p.put(0, Tag::Raw);
+        }
+        p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 4, ta: trailer, tn: 5 });
+        p
+    }
+
+    fn test_reject_phi_from_sibling() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let mut p = diamond(inout names, inout root);
+        let yes = p.block(1);
+        let ok = p.ops.try_set(wrapping_add(yes.ta, JUMP_HEADER_WORDS), 3);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        let before = formula.tags.len();
+        check(in p, 0, in names, inout formula, in roots, in nodes, x, x, 128) == INVALID
+            && formula.tags.len() == before
+    }
+
+    fn test_reject_non_dominating_return() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let mut p = diamond(inout names, inout root);
+        let join = p.block(3);
+        let ok = p.ops.try_set(join.ta, 2);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        let before = formula.tags.len();
+        check(in p, 0, in names, inout formula, in roots, in nodes, x, x, 128) == INVALID
+            && formula.tags.len() == before
+    }
+
+    fn test_diamond_does_not_prove_false_result() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let p = diamond(inout names, inout root);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let wrong = append(inout formula, NOT, x, 0);
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        let before = formula.tags.len();
+        let status = check(in p, 0, in names, inout formula, in roots, in nodes, x, wrong, 0);
+        (status == REFUTED || status == UNKNOWN) && formula.tags.len() > before
+    }
+
+    fn test_diamond_verifies_on_true_branch() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let p = diamond(inout names, inout root);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        check(in p, 0, in names, inout formula, in roots, in nodes, x, x, 128) == VERIFIED
+    }
+
+    fn test_diamond_verifies_on_false_branch() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let p = diamond(inout names, inout root);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let not_x = append(inout formula, NOT, x, 0);
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        check(in p, 0, in names, inout formula, in roots, in nodes, not_x, x, 128) == VERIFIED
+    }
+
+    fn test_diamond_wrong_result_has_counterexample() -> bool {
+        let mut names = names_new();
+        let mut root: u64 = 0;
+        let p = diamond(inout names, inout root);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let wrong = append(inout formula, NOT, x, 0);
+        let mut roots = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        roots.push(root);
+        nodes.push(x);
+        check(in p, 0, in names, inout formula, in roots, in nodes, x, wrong, 128) == REFUTED
+    }
+}

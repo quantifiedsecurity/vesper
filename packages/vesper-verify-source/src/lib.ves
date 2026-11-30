@@ -6,13 +6,14 @@
 use @vesper/check-lower-input::lowered_from_source;
 use @vesper/place-ir::Tag;
 use @vesper/check-data::types::{TyKind, TyPass};
-use @vesper/coma::{ATOM, NOT, IMPLIES};
+use @vesper/coma::{ATOM, NOT, AND, OR, IMPLIES};
 use @vesper/coma::recipe::formula_new;
 use @vesper/coma::contract::INVALID;
 use @vesper/coma::place_control::check_boolean_result;
 use @vesper/coma::place_control::check_boolean_result_with_roots;
 use @vesper/coma::place_diamond::check as check_diamond;
 use @vesper/coma::place_diamond::check_general as check_general_diamond;
+use @vesper/coma::place_dag::check as check_dag;
 use @vesper/coma::recipe::branch;
 
 const MAX_BOOLEAN_PARAMETERS: u64 = 5;
@@ -194,14 +195,28 @@ pub fn check_boolean_table(
             let right = choices
                 .try_get(wrapping_add(wrapping_mul(j, BOOLEAN_VALUES), 1))
                 .unwrap_or(0);
-            let node = match branch(
-                inout formula,
-                root_nodes.try_get(i).unwrap_or(0),
-                right,
+            let condition = root_nodes.try_get(i).unwrap_or(0);
+            let node = if left == right {
                 left
-            ) {
-                Option::Some(value) => value,
-                Option::None => return INVALID,
+            } else if left == falsity && right == truth {
+                condition
+            } else if left == truth && right == falsity {
+                let id = formula.tags.len();
+                formula.tags.push(NOT);
+                formula.a.push(condition);
+                formula.b.push(0);
+                id
+            } else if left == falsity || right == truth {
+                let id = formula.tags.len();
+                formula.tags.push(if left == falsity { AND } else { OR });
+                formula.a.push(condition);
+                formula.b.push(if left == falsity { right } else { left });
+                id
+            } else {
+                match branch(inout formula, condition, right, left) {
+                    Option::Some(value) => value,
+                    Option::None => return INVALID,
+                }
             };
             next.push(node);
         }
@@ -240,7 +255,21 @@ pub fn check_boolean_table(
     if status != INVALID {
         return status;
     }
-    check_general_diamond(
+    let status = check_general_diamond(
+        in lowered.program,
+        found,
+        in lowered.ctx.names,
+        inout formula,
+        in roots,
+        in root_nodes,
+        truth,
+        expected,
+        budget
+    );
+    if status != INVALID {
+        return status;
+    }
+    check_dag(
         in lowered.program,
         found,
         in lowered.ctx.names,
