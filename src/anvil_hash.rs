@@ -1,7 +1,7 @@
 //! Per-function canonical BLAKE3 hashing, reverse call-graph slicing, and
 //! content-addressed test verdict caching for Vesper Anvil.
 //!
-//! - [`FunctionGraph`] extracts direct call edges across top-level functions
+//! - [`FunctionGraph`] extracts potential call edges across top-level functions
 //!   and `impl` methods in a [`vesper_core::ast::Module`], computes
 //!   span-insensitive per-function digests (`fn_blake3`), computes
 //!   deterministic Merkle digests over transitive call closures
@@ -32,9 +32,9 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct FunctionGraph {
     /// Canonical per-function BLAKE3 hex digest (ignoring source byte spans).
     pub fn_blake3: BTreeMap<String, String>,
-    /// Direct call edges: caller -> set of known callees in the module.
+    /// Potential call edges: caller -> set of known callees in the module.
     pub callees: BTreeMap<String, BTreeSet<String>>,
-    /// Reverse direct call edges: callee -> set of direct callers in the module.
+    /// Reverse edges: callee -> set of potential callers in the module.
     pub callers: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -288,7 +288,14 @@ fn collect_expr_calls(
     out: &mut BTreeSet<String>,
 ) {
     match &expr.kind {
-        ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Continue => {}
+        ExprKind::Literal(_) | ExprKind::Continue => {}
+        ExprKind::Name(name) => {
+            // A named function can be saved or passed before it is called.
+            // Matching a shadowed name conservatively adds a dependency.
+            if known_fns.contains(name) {
+                out.insert(name.clone());
+            }
+        }
         ExprKind::Tuple(elems) => {
             for e in elems {
                 collect_expr_calls(e, known_fns, method_index, out);
@@ -316,11 +323,6 @@ fn collect_expr_calls(
         }
         ExprKind::Call { callee, args, .. } => {
             match &callee.kind {
-                ExprKind::Name(name) => {
-                    if known_fns.contains(name) {
-                        out.insert(name.clone());
-                    }
-                }
                 ExprKind::Field(recv, method) => {
                     collect_expr_calls(recv, known_fns, method_index, out);
                     if let Some(targets) = method_index.get(method) {
