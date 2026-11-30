@@ -1,22 +1,22 @@
 # 8 How the compiler sees a program
 
-The parser identifies the tokens in a field assignment. The type checker resolves the field and its type, and the place checker verifies that the caller may write there.
+Vesper lowers `.ves` modules and `Loom.toml` packages through five deterministic stages—from lossless syntax trees and Pact/Forge elaboration through Place Capability Graphs and witness-emitting optimizers to native, WebAssembly, eBPF, and Lean 4 backends. In the shipped hybrid compiler (`//:vesper_shipped`), the CLI driver and 40 flip-gated passes execute directly in Vesper.
 
 <!-- technical-detail -->
 
-Vesper compiles `.ves` source modules through a five-stage pipeline that resolves syntax, ownership modes, disjoint field projections, and lexical effects before emitting native machine code or pure Lean 4 verification models. Each stage narrows what later passes must trust by turning surface notation into explicit capability, control-flow, and rewrite representations.
+Vesper compiles `.ves` source modules through a five-stage pipeline that resolves syntax, ownership modes, disjoint field projections, and lexical effects before emitting native machine code, WASI components, eBPF bytecode, or pure Lean 4.35 verification models. Each stage narrows what downstream passes must trust by lowering surface notation into explicit capability, control-flow, and witness-checked representations.
 
-In the repository checkout, the active batch compiler lives primarily in the root `vesper` crate under `src/` (`src/check.rs`, `src/ir.rs`, `src/ir_check.rs`, `src/optimize.rs`, `src/native.rs`, `src/lean.rs`, and `src/verified_codegen/`), supported by extracted workspace crates under `crates/` and 40 self-hosted Vesper compiler packages under `packages/vesper-*`. As documented in `REVIEW-STATUS.md` (`REPO-03`, `COMP-01`, and `TYPE-03` through `TYPE-10`), manuscript crate names such as `vesper-hir` and `vesper-mir-pcg` describe architectural boundaries rather than standalone Cargo crates, and the separate Lean metatheory developments do not yet establish end-to-end soundness of the combined compiler.
+In the repository checkout, the default shipped compiler (`bazel build //:vesper_shipped` or `cargo build --locked -p vesper-hybrid --features gated-default`) is `crates/vesper-hybrid`: its CLI and driver (`@vesper/cli`, `@vesper/driver`) execute in Vesper alongside 40 flip-gated PASS module swaps (out of 58 hooks) drawn from 109 top-level Vesper package directories under `packages/` and 38 hybrid bridge modules, while remaining world-collection and lowering hooks fall back to `src/` across the 118-member Cargo workspace. Twelve former Rust subsystem crates (45,950 lines, including `vesper-pact`, `vesper-chorus`, `vesper-prism`, `vesper-aura`, `vesper-simpulse`, `vesper-warp-{crypto,tcp}`, and `vesper-loom-{cas,solver,trust,audit,calculus}`) have already retired their active Rust implementations into pure Vesper packages. Per `REVIEW-STATUS.md` (`REPO-03`, `COMP-01`, `TYPE-03`..`TYPE-10`), manuscript crate labels such as `vesper-hir` and `vesper-mir-pcg` denote architectural stages, and the 154 Lean 4.35 modules under `lean/` verify their stated fragments rather than end-to-end whole-compiler soundness.
 
 ## 8.1 Follow the five stages
 
-The proposed pipeline parses a lossless syntax tree, expands notation and resolves types, then checks places and refinements over control flow. Optimization searches for equivalent expressions while preserving effects. The last stage can lower supported operations to native instructions or translate them into a Lean model. A theorem about the Lean model covers the operations the translation represents.
+Stage 1 builds a lossless `PhraseSkeleton` syntax tree; Stage 2 expands `sugar` and Forge macros and resolves modes, Pact traits, and effect rows; Stage 3 verifies disjoint projections, linear exhaustion, and LIFO guards over basic-block `PlaceIr`; Stage 4 optimizes with equational rewrite witnesses; and Stage 5 emits native/Wasm/eBPF code or extracts pure Lean 4.35 definitions.
 
 <!-- technical-detail -->
 
 Compilation lowers `.ves` files and `Loom.toml` packages through five deterministic stages targeting native execution and formal verification from a shared front end. Stage 1 runs zero-copy SIMD tokenization (`logos`) into an import-free LL(2) recursive-descent parser (`crates/vesper-syntax` and `crates/vesper-span`), producing a lossless `rowan` Red-Green Concrete Syntax Tree with open `PhraseSkeleton` clause, operator, and tagged-literal nodes memoized in `salsa` queries (`src/database/`) for `ariadne` diagnostics (`crates/vesper-diagnostics`). Stage 2 enforests stratified `sugar` rules under `[WF-SugarPass]`, expands hygienic `macro` declarations and fuel-metered `wasm32-wasip2` `#[wasm_macro]` components under `[T-MacroConfinement]` (`crates/vesper-forge` and `src/forge_frontend/`), resolves tabled trait and named `model` goals (`crates/vesper-pact` and `src/pact_frontend.rs`), and performs bidirectional modal elaboration (`src/check.rs`) with mode crossing (`[T-Cross]`) and lexical effect-row unification.
 
-Stage 3 lowers typed AST/HIR into basic-block `PlaceIr` (`src/ir.rs`) and builds a `petgraph` Place Capability Graph (`src/ir_check.rs`) over field trees and slice intervals to enforce alias-XOR-mutability (`[T-CallProj]`, `[T-CallSliceProj]`) alongside exact-once `linear` consumption, complete `out`-slot initialization, and stack-ordered `lifo` release across every branch and `Fail` unwind edge (`[T-Let]`, `[T-Match]`). Per `REVIEW-STATUS.md` (`COMP-01` and `TYPE-09`), Bitwuzla integration is confined to supported `QF_UFBV` bit-vector obligations rather than an unconstrained source-level Horn or general refinement solver. Stage 4 runs effectful equality saturation (`egg` and `egglog` in `src/optimize.rs` and `src/ir_opt.rs`), threading state and capability tokens to fuse tail-resumptive handlers (`Fail`, lexical `Region` bumps), rewrite tail-modulo-cons (TMC) recursion into `out`-slot loops, honor `@fip` in-place constructor reuse (`src/fip.rs`), hoist bounds checks (`src/bounds_hoist.rs`), and emit checkable `EgglogRewriteWitness` certificates. Stage 5 splits into Stage 5A, which erases `@0` ghost bindings, clocks, and refinements to emit Cranelift IR (`src/native.rs`), `wasm32-wasip2` (`src/wasm_backend.rs`), Linux `eBPF` (`src/ebpf_backend.rs`), or direct scalar machine code (`src/verified_codegen/`), and Stage 5B, which translates checked `PlaceIr` with `@0` ghost witnesses intact into pure state-passing Lean 4 definitions (`src/lean.rs`).
+Stage 3 lowers typed AST/HIR into basic-block `PlaceIr` (`src/ir.rs`) and builds a `petgraph` Place Capability Graph (`src/ir_check.rs`) over field trees and slice intervals to enforce alias-XOR-mutability (`[T-CallProj]`, `[T-CallSliceProj]`) alongside exact-once `linear` consumption, complete `out`-slot initialization, and stack-ordered `lifo` release across every branch and `Fail` unwind edge (`[T-Let]`, `[T-Match]`). Per `REVIEW-STATUS.md` (`COMP-01` and `TYPE-09`), Bitwuzla integration is confined to supported `QF_UFBV` bit-vector obligations rather than an unconstrained source-level Horn or general refinement solver. Stage 4 runs effectful equality saturation (`egg` and `egglog` in `src/optimize.rs` and `src/ir_opt.rs`), threading state and capability tokens to fuse tail-resumptive handlers (`Fail`, lexical `Region` bumps), rewrite tail-modulo-cons (TMC) recursion into `out`-slot loops, honor `@fip` in-place constructor reuse (`src/fip.rs`), hoist bounds checks (`src/bounds_hoist.rs`), and emit checkable `EgglogRewriteWitness` certificates. Stage 5 splits into Stage 5A, which erases `@0` ghost bindings, clocks, and refinements to emit Cranelift IR (`src/native.rs`), `wasm32-wasip2` (`src/wasm_backend.rs`), Linux `eBPF` (`src/ebpf_backend.rs`), self-hosted native ELF machine code (`native_backend` / `native_elf`), or five-target verified machine code (`@vesper/verified-codegen` across `x86_64`, `AArch64`, and `RV64` for ELF, Mach-O, and COFF), and Stage 5B, which translates checked `PlaceIr` with `@0` ghost witnesses intact into pure state-passing Lean 4.35 definitions (`@vesper/lean-extract` and `src/lean.rs`).
 
     ┌────────────────────────────────────────────────────────────────────────────┐
     │ .ves Source  ──▶  Stage 1: logos SIMD + LL(2) rowan PhraseSkeleton CST     │
@@ -41,7 +41,7 @@ Stage 3 lowers typed AST/HIR into basic-block `PlaceIr` (`src/ir.rs`) and builds
     ┌─────────────────────────────────────────┐  └───────────────────────────────┘
     │ Stage 5A: Erase @0 ghost + refinements  │
     │ Cranelift (x64/A64/RV64/Wasm/eBPF)      │
-    │ or --codegen verified scalar emitter    │
+    │ or @vesper/verified-codegen (5 targets) │
     └─────────────────────────────────────────┘
 
     $ vesper emit file.ves --emit cst
@@ -54,26 +54,26 @@ Stage 3 lowers typed AST/HIR into basic-block `PlaceIr` (`src/ir.rs`) and builds
 
 ## 8.2 Find the implementation of a stage
 
-Several compiler stages can share a Rust crate. The checkout implements the checker, Place IR, optimizer and code generation under `src/` and uses self-hosted code in `packages/vesper-*` through `crates/vesper-hybrid`. Names like `vesper-hir`, `vesper-mir-pcg`, `vesper-codegen-clif` and `vesper-verify-lean` describe roles in the proposed decomposition. Run `cargo metadata --no-deps --format-version 1` in the repository to find the actual workspace members before looking for an illustrative crate name.
+Manuscript crate names such as `vesper-hir` and `vesper-mir-pcg` describe logical pipeline boundaries. In the repository, 109 Vesper packages under `packages/` (plus Vesper ports under `crates/*/vesper` and 38 hybrid modules) pair with `crates/vesper-hybrid` so 40 flip-gated passes run in Vesper by default, while 28 frozen `crates/*/seed` crates remain solely for Stage 0 Rust bootstrap.
 
 <!-- technical-detail -->
 
-Manuscript chapters use illustrative subsystem crate names (`vesper-hir`, `vesper-refine`, `vesper-mir-pcg`, `vesper-opt-egglog`, `vesper-codegen-clif`, `vesper-verify-lean`) to separate conceptual responsibilities, whereas the repository (`REPO-03`) keeps tightly coupled passes inside the root `src/` facade until their shared `World` tables are decoupled. Always run `cargo metadata --no-deps --format-version 1` to inspect live Rust workspace members. Alongside the Rust host compiler, `docs/maintenance/self-hosting-plan.md` tracks 40 self-hosted Vesper compiler packages in `packages/vesper-*` (such as `packages/vesper-front`, `packages/vesper-ast`, `packages/vesper-check-*`, `packages/vesper-place-ir`, `packages/vesper-ir-check`, `packages/vesper-ir-opt`, `packages/vesper-optimize`, `packages/vesper-egraph`, `packages/vesper-codegen-*`, `packages/vesper-wasm-backend`, `packages/vesper-ebpf-backend`, and `packages/vesper-lean-extract`) that swap incrementally into the differential hybrid driver via `crates/vesper-hybrid`, `src/ir_swap.rs`, and `src/codegen_swap.rs`. Because the Rust compiler cannot directly link a Vesper library artifact that requires the compiler itself to build, the workspace also carries 18 frozen `*/seed` Rust crates (`crates/vesper-*/seed`, such as `vesper-pact/seed`, `vesper-loom-calculus/seed`, and `vesper-semver/seed`) until Stage 2 self-hosting retires the Rust seed path.
+Manuscript chapters use conceptual subsystem names (`vesper-hir`, `vesper-refine`, `vesper-mir-pcg`, `vesper-opt-egglog`, `vesper-codegen-clif`, `vesper-verify-lean`) to separate pipeline responsibilities, whereas the live repository (`cargo metadata --no-deps --format-version 1`, 118 workspace members) pairs the shipped hybrid binary (`crates/vesper-hybrid`) with 109 Vesper package directories under `packages/` (164 `Loom.toml` manifests under `packages/`, plus Vesper subsystem ports under `crates/*/vesper` and 38 swap wrappers under `crates/vesper-hybrid/modules/`). Forty of 58 hybrid swaps have passed `scripts/ci/flip_gate.py` and run in Vesper by default in `//:vesper_shipped` (`parse`, `sugar`, `effects`, `dyn_fn`, `dyn_trait`, `fip`, `declaration_pass`, `pact_session`, `builtin_wanted`, `deps_pass`, `tensor_check`, `ir_check`, `ir_opt`, `inline`, `hoist`, `optimize`, `component`, `ebpf`, `verified_codegen`, `native_backend`, `native_elf`, `lean_extract`, `run`, `freestanding`, `stack_bound`, `verifiers`, `doc`, `doctest_*`, `test_discovery`, `test_mutants`, `test_report`, `ffi`, `call`, `export`, `entry_plans`, `export_plans`, and `block_plan`), joined by `@vesper/sundance` (`packages/vesper-sundance`, native CDCL/EUF/LIA/NIA/BitVec/Datatype/Horn SMT & LRAT refutation engine) and `@vesper/stage2` (`packages/vesper-stage2`). Twenty-eight frozen `crates/*/seed` Rust crates remain strictly for Stage 0 Cargo bootstrap until full Rust exit completes.
 
-    Stage / Subsystem   Manuscript Label          Active Rust Path                        Self-Hosted packages/vesper-*            Frozen */seed Crates
+    Stage / Subsystem   Manuscript Label          Host / Hybrid Path                      Self-Hosted Vesper Packages              Frozen */seed Crates
     ----                ----                      ----                                    ----                                     ----
-    1. Lex / CST / IDE  vesper-span, -syntax      crates/vesper-{span,syntax,lsp}         vesper-front, -ast, -memo, -lsp*         span/seed, diagnostics/seed
-    2. Sugar / Elab     vesper-hir, -pact, -forge src/{check,packages,pact_frontend}.rs   vesper-check-{data,core-typing,pact,*}   forge/seed, pact/seed
-    3. Place IR / PCG   vesper-mir-pcg, -refine   src/{ir,ir_check}.rs, crates/vesper-core vesper-place-ir, -place-ir-lower, -ir-check alloc/seed, tensor/seed
-    4. E-Graph Opt      vesper-opt-egglog         src/{optimize,ir_opt,bounds_hoist}.rs   vesper-egraph, -optimize, -ir-opt, -bounds-hoist (none)
-    5A. Native / eBPF   vesper-codegen-clif       src/{native,wasm_backend,ebpf_backend}.rs vesper-codegen-*, -wasm-backend, -ebpf-backend ebpf/seed, silicon/seed
-    5A. Direct Verified vesper-codegen-verified   src/verified_codegen*, crates/vesper-codegen-verified (stays Rust as diverse oracle) (none)
-    5B. Lean 4 Extract  vesper-verify-lean        src/{lean,verify_commands,proof_commands}.rs vesper-lean-extract                 lean-syntax/seed
-    Hybrid Swap Bridge  @vesper-lang/compiler     crates/vesper-hybrid, src/{ir,codegen}_swap.rs vesper-compiler (Stage 1 seed)    18 crates/vesper-*/seed
+    1. Lex / CST / IDE  vesper-span, -syntax      crates/vesper-{span,syntax,lsp}         vesper-front (PASS), -ast, -memo, -lsp*  span/seed, diagnostics/seed
+    2. Sugar / Elab     vesper-hir, -pact, -forge src/check.rs, crates/vesper-forge-runner vesper-sugar, -check-{pact,effects,dyn}  forge/seed, pact/seed
+    3. Place IR / SMT   vesper-mir-pcg, -refine   src/ir.rs, crates/vesper-core           vesper-place-ir*, -ir-check, -sundance   alloc/seed, tensor/seed
+    4. E-Graph & IR Opt vesper-opt-egglog         src/{optimize,ir_opt,bounds_hoist}.rs   vesper-optimize, -ir-opt, -inline, -hoist (none)
+    5A. Native / Wasm   vesper-codegen-clif       src/{native,wasm_backend}.rs            native_backend, native_elf, -wit-component ebpf/seed, silicon/seed
+    5A. Direct Verified vesper-codegen-verified   crates/vesper-codegen-verified          vesper-verified-codegen (PASS, 5 targets) (none)
+    5B. Lean 4 Extract  vesper-verify-lean        src/{lean,verify_commands,proof_commands}.rs vesper-lean-extract (PASS), -proof-audit lean-syntax/seed
+    Stage 2 WASI Seed   @vesper-lang/compiler     bootstrap/stage2-seed/stage2.wasm       vesper-stage2, -stage2-native (49 pkgs)  28 crates/vesper-*/seed
 
 ## 8.3 Represent an operation in high-level IR
 
-High-level intermediate representation (HIR) retains resolved names, ownership modes, and effect rows. A field tree groups projections by their parent. Two leaves under the same broker can denote two writable fields. A lexical effect label identifies the handler scope an operation depends on.
+High-level IR pairs resolved symbols with usage modes (`Copy < Affine < Linear`), continuation resumption guarantees (`Affine` vs `Linear`), trie-structured `FieldTree` selectors (`is_disjoint`, `is_subset_of`), and open lexical effect rows.
 
 <!-- technical-detail -->
 
@@ -123,7 +123,7 @@ High-level IR (HIR) pairs resolved declarations with substructural usage modes, 
 
 ## 8.4 Check modes, ordered obligations, and costs
 
-One helper combines field modes. Another tracks the stack of ordered guards. Others track initialization and resource intervals. For example, exit from both arms of a branch must agree on which guard is topmost. A bound on stack cost uses different composition rules from a bound on allocated bytes.
+Dedicated modal and budget verifiers combine four-axis `ModeVec` floors, validate `Capsule` isolation premises, enforce strict LIFO guard stacks, track constant `out`-slice initialization intervals, and separate additive nested call-stack depths from reusable sequential region ceilings.
 
 <!-- technical-detail -->
 
@@ -153,7 +153,7 @@ Rather than a monolithic `vesper-refine` Horn solver crate, the repository curre
 
 ## 8.5 Follow place permissions across control flow
 
-Place IR divides execution into basic blocks joined by branches. A place capability graph records which locations are owned, lent, initialized, or moved at each point. Joining branches exposes a ticket consumed on only one path. At a possible suspension, check which live values the continuation would carry.
+Basic-block `PlaceIr` tracks whether every local is `LiveOwned`, `UninitializedOutSlot`, or `Consumed`. At each call, branch join, and effect perform, the Place Capability Graph checks pairwise projection disjointness, requires symmetric linear consumption across branches, and rejects abortable unwinds across live linear values.
 
 <!-- technical-detail -->
 
@@ -211,17 +211,17 @@ After elaboration, `PlaceIr` organizes each function into basic blocks of `State
 
 # 9 What a Lean proof verifies
 
-Extraction translates supported Vesper operations into definitions in the Lean proof assistant. A theorem establishes a property of those definitions. To apply it to a native binary, you also need evidence that the compiler preserved the modeled behavior.
+Prophecy-free verification translates supported sequential `PlaceIr` functions into pure state-passing Lean 4.35 definitions (`vesper emit --emit lean` and `vesper verify --extract`). Proving a theorem certifies the extracted functional model under explicit kernel-replay and axiom-hygiene checks.
 
 <!-- technical-detail -->
 
 Proof extraction translates a checked sequential subset of `PlaceIr` into pure, prophecy-free Lean 4 definitions so engineers can prove functional invariants over storage transactions, protocol state machines, and arithmetic kernels. Because Vesper restricts mutable loans to second-class call projections and enforces linear cleanup statically, extracted models avoid backward prophecy variables and heap-separation framing while remaining subject to explicit kernel replay and axiom-hygiene gates.
 
-In the repository, model extraction and proof auditing are implemented in `src/lean.rs`, `src/verify_commands.rs`, `src/proof_commands.rs`, and `tools/proof-audit/Audit.lean`, with mechanized place and ghost bridges in `lean/StrongUpdate.lean`, `lean/RefinementPlaces.lean`, `lean/GhostErasure.lean`, and `lean/OperationalGhostBridge.lean`. Per `REVIEW-STATUS.md` (`COMP-01` through `COMP-05`, `TYPE-03`, and `REPO-02`), these artifacts verify theorems about the extracted functional representation only: full extraction soundness, general loop termination, macro-provenance completeness, and semantic preservation down to Cranelift or hardware execution remain separate obligations.
+In the repository, model extraction and proof auditing are implemented across flip-gated `@vesper/lean-extract` (`packages/vesper-lean-extract`), `@vesper/proof-audit` (`packages/vesper-proof-audit`), `src/lean.rs`, `src/verify_commands.rs`, `src/proof_commands.rs`, `tools/proof-audit/Audit.lean`, and the external Logos kernel checker (`tools/logos42`), with mechanized place and ghost bridges in `lean/StrongUpdate.lean`, `lean/RefinementPlaces.lean`, `lean/GhostErasure.lean`, and `lean/OperationalGhostBridge.lean`. Per `REVIEW-STATUS.md` (`COMP-01` through `COMP-05`, `TYPE-03`, and `REPO-02`), these artifacts verify theorems about the extracted functional representation only: full extraction soundness, general loop termination, macro-provenance completeness, and semantic preservation down to Cranelift or hardware execution remain separate obligations.
 
 ## 9.1 Choose a verification boundary
 
-Specify inputs, assumptions, and an observable result. For a buffer update you might require an in-bounds index and promise that other elements retain their values. Ask which allocation, scheduling, and failure behavior the extracted model includes before applying that result to a running service.
+Because Vesper's `inout` and `out` borrows end strictly at call return and never alias, extracted Lean functions return updated state tuples directly—avoiding separation-logic heap framing and Aeneas-style backward prophecy variables while keeping concurrency, hardware floats, and physical I/O outside the sequential model.
 
 <!-- technical-detail -->
 
@@ -237,9 +237,7 @@ Before applying a Lean theorem to a production service, inspect what the extract
 
 ## 9.2 Turn mutation into a returned value
 
-A lens pairs a getter with an operation that rebuilds a larger value after changing one part. Extraction can represent a write to a record field by returning the updated record. Mutable parameters become additional outputs. Effects need an explicit model, and a recursive translation of a loop needs a termination argument for a total function. The manuscript sketches a `Notations.lean` layer to preserve the shape of source expressions. That layer is a proposal.
-
-Suppose a pair starts as (4, 9) and the callee writes 7 to its first field. The functional result is (7, 9). Reading back the changed field gives 7, and the sibling stays 9. The bounded loan ends at the call, so the caller receives the actual new pair. The chapter calls this translation “prophecy-free” because the model can compute the final value at the call boundary.
+Each mutated `inout x.pi` projection lowers to a returned value paired with getter/setter lenses (`set_get`, `get_set`, and sibling preservation). Pure functions emit total Lean definitions, `Fail[E]` functions emit `Except` (with `$sync` callbacks when stationary `inout` state precedes an abort), and general one-shot effects lower to Freer Interaction-Tree monads (`EffM`).
 
 <!-- technical-detail -->
 
@@ -263,7 +261,7 @@ Every call takes initialized `in`, `inout`, and `sink` inputs by value and retur
     │ Lean 4.35.0 Bundle (Types/Funs/Specs.lean; Notations.lean unimplemented)   │
     │ Fresh .olean byte check ──▶ Audit.lean Replay (0 sorryAx, no _native)      │
     │                         ──▶ Vesper.f$contract + Vesper.f$admissible        │
-    │                         ──▶ Nightly logos42 replay (158 Lean modules)      │
+    │                         ──▶ Logos external check (154 Lean 4.35 files)      │
     └────────────────────────────────────────────────────────────────────────────┘
 
     -- Lawful record lens obligations (rfl on plain structs; prisms/obligations on enums, slices, quotients):
@@ -282,7 +280,7 @@ Every call takes initialized `in`, `inout`, and `sink` inputs by value and retur
 
 ## 9.3 Specify what a batch append changes
 
-The `KrabkaWal.appendBatch` illustration models `walSlot`, `dirtyPages` and `batchesWritten`. Its `appendBatch_crc_err_aborts_cleanly` theorem states that a failed CRC takes the abort path and preserves the original modeled state. Device durability still depends on the storage implementation.
+In the `KrabkaWal.appendBatch` showcase, Lean extraction produces pure record lenses over `Broker.{index, metrics}` alongside an `EffM` transaction body, allowing `omega` and `simp` to prove that a CRC validation failure rolls back the linear `WriteTxn` and restores prior WAL slot and buffer-pin state.
 
 <!-- technical-detail -->
 
@@ -325,19 +323,17 @@ In the `KrabkaWal` write-ahead log showcase (`content.typ:2775–2855`), extract
 
 ## 9.4 Admit a compiled proof artifact
 
-A compiled Lean module has the extension `.olean`. The gate replays artifacts and inspects the axioms their declarations depend on, including indirect dependencies. For a cached extraction, it compares against a fresh compilation. Checking a contract also requires the expected theorem signature and an admissible input. Checking the expected signature rules out a valid proof about an unrelated function.
+A surface `0 sorryAx` grep is never sufficient for admission: `tools/proof-audit/Audit.lean` replays `.olean` artifacts in a fresh Lean 4.35 kernel with plugins disabled, rejects `sorryAx`, compiler-trust axioms, and `_native` axioms, checks closed `$contract` and `$admissible` witnesses, and pairs with the pinned `logos42` external kernel checker.
 
 <!-- technical-detail -->
 
 A textual `0 sorryAx` scan cannot secure proof admission against user `axiom` declarations, `opaque`/`unsafe` substitutions, `Lean.ofReduceBool`, `Lean.trustCompiler`, or cached `.olean` swapping. In `src/proof_commands.rs` and `tools/proof-audit/Audit.lean`, Vesper snapshots bounded `.olean` inputs (up to 128 MiB / 4,096 files), imports package modules with environment extensions and initializers disabled, and replays every declaration in a fresh kernel environment via `Lean.Replay`. The default axiom allowlist is empty, and `forbidden_axiom` unconditionally rejects `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and any Lean 4.35 generated axiom containing a `_native` namespace component (`Meta.nativeEqTrue`), even if explicitly passed to `--allow-axiom`; theorems touching `$macro_provenance` definitions additionally require `--macro-provenance`. On extraction cache hits, `vesper verify --extract` compiles the current bundle freshly and demands byte-for-byte `.olean` equality before replaying the fresh artifact closure, blocking cache-key substitution attacks.
 
-When binding proofs to source contracts via `--contract-proof Function=Theorem`, the gate requires a companion `--contract-witness Function=Theorem` for every emitted contract. Each proof wrapper must match the generated `Vesper.<Function>$contract` constant with zero extra hypotheses or implicit section instances (`checked_contracts`), and each witness must prove the closed existential precondition `Vesper.<Function>$admissible` (`checked_preconditions`) using at most standard mathematical axioms (`propext`, `Classical.choice`, `Quot.sound`), ruling out vacuous contracts with contradictory `where` clauses. Beyond Lean's own kernel, CI runs the independent pinned Logos kernel checker (`tools/logos42` via `tools/logos-sweep`) nightly and on Lean/extractor PRs across all 158 repository Lean modules and extraction fixtures with zero rejections; Logos currently declines the RV64 and AArch64 `decode_encode` encoding theorems due to its fixed recursion depth ceiling, leaving those two theorems and their dependents verified by Lean's kernel alone (`REVIEW-STATUS.md:43`).
+When binding proofs to source contracts via `--contract-proof Function=Theorem`, the gate requires a companion `--contract-witness Function=Theorem` for every emitted contract. Each proof wrapper must match the generated `Vesper.<Function>$contract` constant with zero extra hypotheses or implicit section instances (`checked_contracts`), and each witness must prove the closed existential precondition `Vesper.<Function>$admissible` (`checked_preconditions`) using at most standard mathematical axioms (`propext`, `Classical.choice`, `Quot.sound`), ruling out vacuous contracts with contradictory `where` clauses. Beyond Lean 4.35.0's own kernel, `tools/logos42` (pinned to `logicaffeine` commit `8ce95bd31f92a75670cc6e003c48a664b795e433` and `lean4export` `df81913eee5519d5a88ae5b0fd701b5298cc29ab`, replacing archived `tools/lean4lean42`) freshly compiles and externally rechecks the complete eligible import closures of `RewriteWitness`, `ArithmeticOracle`, and `ResourceModel42` (`tools/logos-sweep` across the repository's 154 `.lean` files and extraction fixtures), declining only the RV64 and AArch64 `decode_encode` bit-encoding theorems at its fixed recursion-depth limit (`REVIEW-STATUS.md`).
 
 ## 9.5 Distinguish extraction, audit, and publication
 
-Extraction starts from a checked source module and produces a Lean bundle. An artifact audit starts from compiled proof evidence. Publication can apply an admission policy to evidence attached to a release. Follow the artifact and identify which gate checked it before treating a proof report as evidence for a particular source contract.
-
-For an existing module called `Model`, an explicit `vesper proof-audit` request names the theorem, such as `Example.correct`, and the directory holding its artifacts. In contrast, `vesper verify --extract` starts with the Vesper file. Both paths need the pinned Lean toolchain. The default axiom policy is empty. Explicitly allowed mathematical axioms remain assumptions. Compiler and proof escape axioms are rejected.
+Vesper separates source extraction (`vesper verify --extract`), compiled artifact replay (`vesper proof-audit`), and release gating (`vesper publish`). Both audit commands require the pinned Lean 4.35.0 toolchain and apply an empty default axiom allowlist unless standard mathematical axioms are explicitly declared:
 
 ~~~sh
 vesper proof-audit Model --root ./artifacts \
@@ -360,36 +356,33 @@ Vesper separates three verification entry points across `src/verify_commands.rs`
 
 # 10 Bootstrapping a compiler
 
-Building a compiler with itself tests whether successive builds agree. Independent builds help check where the binary came from. Rewrite witnesses record how to check that an optimization preserved behavior.
+Toolchain verification combines a committed WebAssembly Stage 2 self-hosting seed (`@vesper/stage2`), a self-hosted five-target verified backend (`@vesper/verified-codegen`), linear-time optimization rewrite witnesses, Lean 4.35 instruction and flow-certificate models, and diverse double-compiling (DDC) gates.
 
 <!-- technical-detail -->
 
-Self-hosting and diverse double-compiling (DDC) test whether a compiler can reproduce its own binary deterministically and agree with an independently implemented translation path. Combined with proof-producing optimization witnesses and a small non-Cranelift backend, multi-stage bootstrap narrows where miscompilation or seed-binary trust can hide.
+Self-hosting and diverse double-compiling (DDC) test whether a compiler can reproduce its own binary deterministically without a host bootstrap toolchain and agree with an independently implemented translation path. Combined with proof-producing optimization witnesses and a non-Cranelift verified emitter, multi-stage bootstrap narrows where miscompilation or seed-binary trust can hide.
 
-In the repository, the Stage 0 Rust compiler (`src/`), the direct scalar verified backend (`src/verified_codegen.rs` and `src/verified_codegen/`), the Stage 1 Vesper front-end seed (`packages/vesper-compiler`), the committed lockfiles (`bootstrap/stage0_seed.lock` and `bootstrap/stage1.lock`), and the offline quorum auditor (`crates/vesper-codegen-verified`) are active and tested. As recorded in `REVIEW-STATUS.md` (`COMP-01` through `COMP-05`) and `docs/maintenance/self-hosting-plan.md`, full Stage 2/3 self-hosting is still progressing across hybrid waves SH0–SH6, rewrite witnesses are not yet wired into `vesper-codegen-verified`, and neither the Lean codegen models nor the DDC lock schema eliminate host OS, linker, hardware, or C-runtime trust.
+In the repository, four major self-hosting milestones are live: (1) `bootstrap/stage2-seed/stage2.wasm` commits `@vesper/stage2` (`packages/vesper-stage2`) as a WASI 0.2 component executed under pinned hermetic Wasmtime `v50.0.1` (`@wasmtime//:wasmtime` via `aspect bootstrap stage2`), rebuilding itself bit-for-bit (`stage2.wasm == stage3.wasm`) without a Rust compiler and compiling 49 pure-Vesper compiler packages byte-identically across boot, `stage2.wasm`, and precompiled `stage2.cwasm` (`crates/vesper-stage2-gate`), while `bootstrap/seed/runner/vwasm.c` stays frozen for Stage 1 core-differential corpus checks (`bootstrap/stage0_seed.lock` and `bootstrap/stage1.lock`); (2) `@vesper/verified-codegen` (`packages/vesper-verified-codegen`) has been ported to Vesper and passed the hybrid flip gate (`1.02x`), emitting deterministic `x86_64`, `AArch64`, and `RV64` machine code across ELF, Mach-O, and COFF containers; (3) the self-hosted native ELF backend (`native_backend` and `native_elf`, paired with `@vesper/stage2-native`) is likewise flip-gated ON in `//:vesper_shipped`; and (4) `crates/vesper-codegen-verified` enforces offline bootstrap lock and builder-quorum checks. Full whole-compiler Lean refinement and CompCert DDC remain open goals (`REVIEW-STATUS.md`).
 
 ## 10.1 Identify the trusted components
 
-The design combines an executable reference model, replayable rewrite evidence, backend validation, a confined self-hosted build, and diverse double-compiling. A reference run can catch a disagreement on a particular input. A simulation theorem relates steps in two models under stated assumptions. For a simulation result, record the assumptions. For a reference run, record the inputs.
+Five mechanisms narrow compiler trust: differential fuzzing against Appendix A's executable Lean oracle, proof-checked `EgglogRewriteWitness` optimization steps, Cranelift Stage-5 verifiers paired with `--codegen verified` (`@vesper/verified-codegen`), capability-confined self-hosted compiler packages, and multi-seed DDC quorum checks.
 
 <!-- technical-detail -->
 
-Toolchain assurance rests on five complementary mechanisms with explicit scope limits. First, Appendix A's computable Lean 4 reference typechecker (`checkExpr`) and fuel-stepped evaluator (`evalSteps`) pair with Crucible (`vesper fuzz`) to run differential diagnostic and resource-trace lockstep tests. Second, Stage 4 equality saturation targets linear-time `EgglogRewriteWitness` checking (`src/optimize.rs` and `lean/RewriteWitness.lean`) rather than trusting e-graph search. Third, Stage 5 contrasts the high-throughput Cranelift backend (`src/native.rs`, paired with `--verify=const-time,stack,realtime,detfloat` Stage-5 verifiers) against `vesper build --codegen verified` (`src/verified_codegen.rs` and `src/verified_codegen/`), which lowers a scalar and flat-aggregate subset (`u8`, `u32`, `u64`, `i64`, `f64`, `bool`, `Unit`, monomorphized structs/tuples/non-recursive enums, checked and wrapping arithmetic, abort-only `Fail[E]`, direct/tail recursion, and copy-in/copy-out `inout` parameters) directly to `x86_64`, `AArch64`, and `RV64` machine code without Cranelift, explicitly refusing heap allocation, closures, strings, sequences, atomics, and resuming handlers via `VerifiedError::Unsupported`.
+Toolchain assurance rests on five complementary mechanisms with explicit scope limits. First, Appendix A's computable Lean 4.35 reference typechecker (`checkExpr`) and fuel-stepped evaluator (`evalSteps`) pair with Crucible (`vesper fuzz`) to run differential diagnostic and resource-trace lockstep tests. Second, Stage 4 equality saturation targets linear-time `EgglogRewriteWitness` checking (`@vesper/optimize`, `src/optimize.rs`, and `lean/RewriteWitness.lean`) rather than trusting e-graph search. Third, Stage 5 pairs the high-throughput Cranelift backend (`src/native.rs`, audited by flip-gated Vesper `--verify=const-time,stack,realtime,detfloat` Stage-5 verifiers) with `vesper build --codegen verified`, now served by flip-gated `@vesper/verified-codegen` (`packages/vesper-verified-codegen`) across five native targets (`x86_64`, `AArch64`, and `RV64` over ELF, Mach-O, and COFF) supporting monomorphized structs/tuples/enums, closures, lexical regions, `handle Fail[E]` evidence passing, checked/wrapping arithmetic, recursion, and `inout` projections.
 
-Inside the verified backend's proof stack (`REVIEW-STATUS.md:45–47`), `lean/VerifiedCodegen.lean` proves single-row forward simulation, `lean/CodegenComposition.lean` composes straight-line row streams and arithmetic aborts under reachable operand bounds, `lean/CodegenControlFlow.lean` extends simulation to abstract branches, jumps, halts, and loop divergence under an inductive invariant, and `lean/CodegenValidation.lean` plus `lean/CodegenFlowValidation.lean` provide executable validators (`validateProgram` and `widened_validation_sound`) establishing those operand and control invariants. At compile time, `src/verified_codegen/certificate.rs` synthesizes per-row range certificates and checks them with a differentially tested Rust mirror of `validateProgram`; `Options::require_certificate` can reject uncertified builds (currently off by default until variant-sensitive enum payload and `Fail` status word facts land), while rules for `Enter`, `Call`, `Return`, trap-scope handler edges, physical branch offsets, and binary encodings remain conservative Rust checks rather than Lean theorems. Fourth, self-hosted compiler packages run inside bounded regions under `capability_ceiling = ["Fail"]`. Fifth, prospective CompCert DDC (`content.typ:2896`) faces an open runtime boundary: Lean-emitted C relies on Lean's C runtime headers and extensions, which do not yet have an independently validated CompCert compilation path.
+Inside the verified backend's Lean 4.35 proof stack, `lean/VerifiedCodegen.lean` proves single-row forward simulation, `lean/CodegenComposition.lean` composes straight-line row streams and arithmetic aborts, `lean/CodegenControlFlow.lean` extends simulation to branches, jumps, halts, and loop divergence, `lean/CodegenValidation.lean` and `lean/CodegenFlowValidation.lean` establish executable per-row range-certificate soundness (`validateProgram` and `widened_validation_sound`), and `lean/Codegen{X64,A64,Rv64}Encoding.lean`, `lean/CodegenRv64Semantics.lean`, and `lean/CodegenFailScope.lean` model instruction encodings and fail-scope unwinding. At compile time, `certificate.rs` / `@vesper/cert` synthesizes per-row range certificates differentially tested against `validateProgram`. Fourth, self-hosted compiler packages run under explicit `capability_ceiling` declarations (`["Fail"]` or `["Fail", "Alloc"]`) in `Loom.toml`. Fifth, prospective CompCert DDC faces an open C-runtime boundary because Lean-emitted C relies on Lean's runtime headers.
 
 ## 10.2 Compare compiler generations
 
-Stage 0 is a seed compiler. It builds a compiler from source to produce stage 1. Stage 1 compiles the same source to produce stage 2. Diverse double-compiling repeats the chain from a sufficiently independent compiler and compares the resulting artifacts under reproducible build conditions. Two matching builds from one seed establish a narrower result.
+Following Zig's bootstrap architecture, `bootstrap/stage2-seed/stage2.wasm` commits `@vesper/stage2` as a WASI 0.2 component executed under pinned hermetic Wasmtime `v50.0.1` (`aspect bootstrap stage2`), rebuilding itself bit-for-bit without a Rust compiler and compiling 49 pure-Vesper compiler packages identically across boot, `stage2.wasm`, and `stage2.cwasm`.
 
-    Seed A + source → compiler A1      Independent seed B + source → compiler B1
-    A1 + same source → compiler A2     B1 + same source → compiler B2
-
-Compare A2 with B2 under the same build recipe. The first-stage binaries can differ because the two seeds generated them differently. A second-stage mismatch points to a difference worth tracing through the inputs, compilers, and environment.
+    stage2.wasm (committed seed) + today's source ──▶ stage A ──▶ stage B ──▶ stage C (B == C fixed point)
 
 <!-- technical-detail -->
 
-Bootstrap progresses from Stage 0 (`vesperc-rs` host Rust seed differentially tested against Lean semantics) to Stage 1 (`packages/vesper-compiler` compiled by Stage 0), Stage 2 (self-compiled inside `vesper-loom-sandbox` with epoch-zero clocks and no network), and Stage 3 (fixed-point verification where Stage 2 rebuilds an identical Stage 3 binary). Today, `bootstrap/stage0_seed.lock` records deterministic Stage 0 Rust seed builds (`seed_binary_a == seed_binary_b`) and semantic agreement across 10 corpus programs against Lean-extracted GCC binaries (`ddc_semantic`), while `bootstrap/stage1.lock` freezes `packages/vesper-compiler` (an 8.4k-line byte-scanning lexer, parser, and partial checker) across 10 corpus digests (`ackermann`, `collatz`, `divide_by_zero`, `factorial_overflow`, `fib`, `gcd`, `lets_negative`, `lexer-byte-classes`, `max3`, `pow_mod`, `sum_squares`) built by both Cranelift and `--codegen verified`. Because two matching builds from a single seed cannot rule out a self-propagating seed trojan, diverse double-compiling requires an independent compiler `compileRef` to build `stage1_B = compileRef(compilerSrc)` and `stage2_B = exec(stage1_B, compilerSrc)` so `stage2_B` can be compared byte-for-byte against `stage2_A`; the `bootstrap/stage3_ddc.lock` manifest below is an illustrative target schema (`content.typ:2904–2921`) audited by `crates/vesper-codegen-verified` rather than a live attestation.
+Bootstrap progresses from Stage 0 (`vesperc-rs` host Rust seed differentially tested against Lean semantics) to Stage 1 (`packages/vesper-compiler` compiled by Stage 0), Stage 2 (self-compiled inside `vesper-loom-sandbox` with epoch-zero clocks and no network), and Stage 3 (fixed-point verification where Stage 2 rebuilds an identical Stage 3 binary). Today, `bootstrap/stage2-seed/stage2.wasm` (Git LFS, verified by `crates/vesper-stage2-gate` under pinned Wasmtime `v50.0.1` via `aspect bootstrap stage2`) starts directly from `@vesper/stage2` with zero Rust dependency—rebuilding Stage A -> B -> C to a byte-for-byte fixed point (`aspect bootstrap stage2 -- refresh-seed`) and compiling 49 pure-Vesper compiler packages plus `@vesper/tour` (`packages/vesper-tour`) identically across boot, `.wasm`, and `.cwasm`. Alongside Stage 2, `bootstrap/stage0_seed.lock` records Stage 0 determinism and 10-program Lean-extracted GCC semantic parity, while `bootstrap/stage1.lock` and frozen `bootstrap/seed/runner/vwasm.c` preserve Stage 1 front-end differential checks on `packages/vesper-compiler` (an 8.4k-line byte-scanning lexer, parser, and partial checker) across 10 corpus digests (`ackermann`, `collatz`, `divide_by_zero`, `factorial_overflow`, `fib`, `gcd`, `lets_negative`, `lexer-byte-classes`, `max3`, `pow_mod`, `sum_squares`) built by both Cranelift and `--codegen verified`. Because two matching builds from a single seed cannot rule out a self-propagating seed trojan, diverse double-compiling requires an independent compiler `compileRef` to build `stage1_B = compileRef(compilerSrc)` and `stage2_B = exec(stage1_B, compilerSrc)` so `stage2_B` can be compared byte-for-byte against `stage2_A`; the `bootstrap/stage3_ddc.lock` manifest below is an illustrative target schema (`content.typ:2904–2921`) audited by `crates/vesper-codegen-verified` rather than a live attestation.
 
     ┌──────────────────────────────┐        ┌──────────────────────────────────┐
     │ Path A: Stage 0 Seed         │        │ Path B: Diverse Reference Seed   │
@@ -433,7 +426,7 @@ Bootstrap progresses from Stage 0 (`vesperc-rs` host Rust seed differentially te
 
 ## 10.3 Make the driver’s inputs explicit
 
-A hermetic compiler driver reads only the source, tools, and capabilities supplied to the build. Pinning inputs makes a mismatch between generations easier to investigate. For example, embedding the current time can make two builds of the same program produce different bytes.
+Self-hosted compiler packages declare explicit capability ceilings (`capability_ceiling = ["Fail", "Alloc"]` or `["Fail"]`) in `Loom.toml`, keeping network sockets, wall clocks, and ambient host process authority statically absent from compilation passes.
 
 <!-- technical-detail -->
 
@@ -472,7 +465,7 @@ pub fn compile_unit_verified[P: IsaProfile](
 
 ## 10.4 Relate source steps to target steps
 
-Forward simulation asks whether the target can match an observable source transition. An instruction-selection proof may assume particular operand ranges or a well-formed control-flow edge. A bootstrap fixed point is a statement about repeated compilation under given assumptions. It does not by itself establish instruction correctness.
+Forward simulation composes validated optimization rewrites with backend instruction selection so target execution matches source `PlaceIr` outcomes on certified inputs; concrete row, branch, loop, and binary-encoding lemmas live across `lean/VerifiedCodegen.lean` through `lean/CodegenFlowValidation.lean` and `lean/Codegen{X64,A64,Rv64}Encoding.lean`.
 
 <!-- technical-detail -->
 
@@ -495,7 +488,7 @@ Connecting source semantics across optimization and code generation relies on tr
 
 ## 10.5 Replay an optimization witness
 
-A rewrite witness identifies the rule, the matched expression, and evidence for its side conditions. A validator can reject a claimed rewrite that changes overflow behavior or loses an effect. Keep that validation result alongside the output comparison when evaluating a bootstrap claim.
+Rewrite witnesses record rule IDs, matched terms, and side-condition evidence so a small linear-time checker can reject unsound algebraic or handler-fusion steps independently of e-graph search, while `crates/vesper-codegen-verified` audits bootstrap lockfiles and Ed25519 builder quorums.
 
 <!-- technical-detail -->
 
@@ -527,17 +520,17 @@ A rewrite witness identifies the rule, the matched expression, and evidence for 
 
 # 11 Packages, authority, and reproducible builds
 
-A package dependency may need permission to allocate, call foreign code, or run a build step. Loom’s package contract records allowed effects alongside version constraints, build inputs, and the identity of the resulting artifacts.
+Vesper Loom unifies deterministic dependency resolution, static `capability_ceiling` enforcement, content-addressed `BLAKE3` storage, fuel-metered `wasm32-wasip2` build steps, cross-platform single-file `.ves` scripting, and proposed `[[codegen]]` schema pipelines.
 
 <!-- technical-detail -->
 
 Vesper Loom integrates version solving, static effect-capability ceilings, deterministic WebAssembly build sandboxes, Merkle interface early cutoff, and content-addressed storage into a single package contract. Rather than granting dependencies or build scripts ambient host authority, `Loom.toml` and `Loom.lock` bind versions alongside permitted lexical effects, foreign library manifests, and artifact digests.
 
-In the repository, local multi-module and path-dependency compilation is implemented in `src/packages.rs` and `src/package_graph.rs`, backed by nine specialized `crates/vesper-loom-*` workspace crates and CLI subcommands in `crates/vesper-tools`. Per `REVIEW-STATUS.md` (`REPO-04` and `COMP-04`), offline catalog resolution, capability-ceiling auditing, Wasmtime `wasm32-wasip2` build execution, filesystem `BLAKE3` CAS storage, offline TUF target checks, and configured-key Ed25519 builder quorums are implemented today, whereas live Sigstore OIDC registry publishing, `vesper add`, remote registry fetching, and `redb` index tables remain unimplemented design proposals.
+In the repository, local multi-module and path-dependency compilation is implemented in `src/packages.rs` and `src/package_graph.rs`, backed by nine `crates/vesper-loom-*` packages—five of which (`vesper-loom-cas`, `vesper-loom-solver`, `vesper-loom-trust`, `vesper-loom-audit`, and `vesper-loom-calculus`) have already retired their active Rust crates into pure Vesper implementations (`crates/*/vesper`, keeping `*/seed` only for Stage 0 bootstrap)—alongside `vesper-loom-build`, `vesper-loom-sandbox`, `vesper-loom-admission`, `vesper-loom-tuf`, and CLI subcommands in `crates/vesper-tools`. Per `REVIEW-STATUS.md` (`REPO-04` and `COMP-04`), offline catalog resolution, capability-ceiling auditing, Wasmtime `wasm32-wasip2` build execution, filesystem `BLAKE3` CAS storage, offline TUF target checks, and configured-key Ed25519 builder quorums are implemented today, whereas live Sigstore OIDC registry publishing, `vesper add`, remote registry fetching, and `redb` index tables remain unimplemented design proposals.
 
 ## 11.1 Solve for versions and policies
 
-A resolver chooses versions satisfying all dependency constraints. A policy can add constraints on authority or provenance. If one package needs a newer interface and another pins an incompatible version, a useful explanation identifies the two requirements that conflict.
+Loom lowers `Loom.toml` manifests, additive features, and `.vsys` bindings into a mechanized package calculus (`vesper-loom-calculus`), pairing sub-50 ms PubGrub/CDCL conflict explanation with policy-driven optimization (`vesper-loom-solver`) that rejects any transitive capability escalation.
 
 <!-- technical-detail -->
 
@@ -545,11 +538,7 @@ Loom lowers package manifests, strictly monotonic additive `[features]`, and dec
 
 ## 11.2 Follow authority through the build
 
-Capability ceilings limit what a package may request. Sandboxed generators get explicit inputs. An interface fingerprint can spare consumers a rebuild when a private implementation changes. A fast solver handles ordinary dependency constraints. A policy solver can compare several valid choices. Loom's design reserves `std/*` for the standard platform and gives third-party packages names such as `@acme/parser`. A publisher identity answers who controls `@acme`. A package URL would instead tell a client where to fetch the code. They answer different questions.
-
-The proposed name check can quarantine a name close to one already in use. It considers how similar the names are, how long the namespace has existed, and what the trust policy requires. A close match is a reason to review a package before installing it.
-
-Cached binaries have a separate check. Independent builders sign statements naming the digest of the bytes they produced, and the policy can require more than one builder to agree. The manuscript names this part of the design after Lila, a reproducible-builds project. The current offline verifier checks signatures and the configured quorum.
+Six invariants govern supply-chain authority: per-package `capability_ceiling` checks across dependency edges, zero-network `wasm32-wasip2` build sandboxes, `mif:blake3` interface early cutoff, `@org/pkg` namespace and slopsquatting quarantine (`VESPER_AGENT_MODE=1`), multi-builder Ed25519 binary quorums, and copy-on-write CAS materialization.
 
 <!-- technical-detail -->
 
@@ -578,9 +567,7 @@ Fourth, namespace governance reserves unscoped `std/*` identifiers for the stand
 
 ## 11.3 Read a manifest and trace an import
 
-`Loom.toml` describes the package, dependencies, and declared foreign bindings. A path dependency resolves relative to that manifest. A lockfile records resolved decisions so a later build can use the same inputs. Inspect both when a build works locally but selects different code elsewhere.
-
-Source modules expose public items. `use` brings a name into scope, a qualified path identifies the item explicitly, and `pub use` exposes it through another module. Types and values have distinct namespaces. This is how a library can reorganize implementation modules while keeping a stable public entry point.
+`Loom.toml` declares metadata, capability ceilings, `.vsys` bindings, and relative `path` dependencies, while `Loom.lock` pins source, interface (`mif:blake3`), capability, and provenance digests. Inside a package, `use` imports named public items (`@org::pkg::mod::Item` or `@org/pkg::mod as alias`) across separate type and value namespaces.
 
 <!-- technical-detail -->
 
@@ -633,13 +620,13 @@ pub fn decode_clamped(in raw: u64) -> u64 eff [Ffi[Liburing]] {
 
 ## 11.4 Find the command for a package operation
 
-Use the checkout’s `vesper --help` and the relevant subcommand help for available flags. Distinguish resolving source dependencies, building artifacts, auditing evidence, and publishing a release. For a failed release, identify whether the resolver rejected a dependency, the build failed, or the publication gate rejected the evidence.
+`vesper --help` exposes 32 subcommands partitioned between core compiler commands and standalone `vesper-<tool>` executables (`crates/vesper-tools`), plus direct `.ves` script execution—keeping heavy fuzzing, CAS, benchmarking, and TUF libraries out of the core compiler binary.
 
 <!-- technical-detail -->
 
-`src/main.rs` exposes 33 subcommands in `vesper --help` (the 32 commands listed in `content.typ:3188` plus `publish` from `crates/vesper-tools/src/publish.rs`), split between 15 in-process compiler commands (`COMPILER_COMMANDS`) and 18 standalone `vesper-<tool>` binaries (`tool_commands::TOOLS`) so tool dependencies stay out of the core compiler closure. Lifecycle commands assumed by online ecosystems—such as `vesper add`, `vesper init`, or remote registry login—are unimplemented proposals; always check `vesper <subcommand> --help` to distinguish offline local catalog commands from proposed network workflows.
+`src/main.rs` exposes 32 documented subcommands in `vesper --help` (plus internal `sim-host` and `tool-facts` plumbing and direct `vesper SCRIPT.ves` script dispatch), split between in-process compiler commands (`COMPILER_COMMANDS`, driven by `@vesper/cli` and `@vesper/driver` in the shipped hybrid binary) and 18 standalone `vesper-<tool>` binaries (`tool_commands::TOOLS`) so tool dependencies stay out of the core compiler closure. Lifecycle commands assumed by online ecosystems—such as `vesper add`, `vesper init`, or remote registry login—are unimplemented proposals; always check `vesper <subcommand> --help` to distinguish offline local catalog commands from proposed network workflows.
 
-    Category              Implemented Subcommands (33 in src/main.rs; 32 in content.typ:3188 + publish)
+    Category              Documented Subcommands in vesper --help (plus direct SCRIPT.ves execution)
     ----                  ----
     Core Compile & Exec   check, run, jit, build (--codegen verified, --lib, --tee), emit (cst|hir|ir|clif|object|lean|interface)
     Loom Graph & Supply   resolve (--catalog, --locked), graph, sbom, audit, cas, attest, semver, publish (--initial|--baseline)
@@ -653,11 +640,11 @@ Use the checkout’s `vesper --help` and the relevant subcommand help for availa
 
 ## 11.5 Retrieve an artifact by content
 
-The checkout’s `vesper-loom-cas` stores bytes on the filesystem under domain-separated BLAKE3 digests. Loom splits this work from package trust and resolution across the `vesper-loom-*` crates. A sandbox controls what a generator can read and produce, while a store index helps locate the resulting artifact. A matching digest establishes identity with the requested bytes. Check who published the artifact and whether your policy permits the capabilities it requests.
+`vesper-loom-cas` stores source trees, `.vhir` interfaces, and build artifacts on the filesystem under domain-separated `BLAKE3` Merkle digests with mandatory rehash-on-read and APFS/Btrfs/XFS reflinks, while `vesper-loom-build` and `vesper-loom-sandbox` execute WASI build components hermetically.
 
 <!-- technical-detail -->
 
-While `content.typ:3193` sketches five Loom crates backed by a `redb` database (`~/.vesper/store/index.redb` with tables `DERIVATIONS`, `MIF_CACHE`, `OLEAN_CERTS`, and `LILA_QUORUM`), the repository actually partitions Loom across nine Rust crates (plus three frozen `*/seed` crates for `calculus`, `solver`, and `audit`): `vesper-loom-calculus` (manifests, `Solution`, `CapabilityCeiling`), `vesper-loom-solver` (offline CDCL + `optimize`), `vesper-loom-sandbox` (fuel-metered Wasmtime `wasm32-wasip2` host), `vesper-loom-build` (two-pass input snapshotting and WASI build-step runner), `vesper-loom-cas` (immutable filesystem CAS), `vesper-loom-trust` (Ed25519 builder quorum and `slopsquat` checks), `vesper-loom-admission` (bounded 64 MiB blob quorum admission), `vesper-loom-audit` (offline license/policy/CVE graph audits), and `vesper-loom-tuf` (offline `tough`-based TUF target verification). Specifically, `crates/vesper-loom-cas` does not use `redb`: it implements a traversal-free filesystem store with explicit hash-domain separation (`Domain::Source`, `Domain::Interface`, `Domain::Artifact`), canonical Merkle `Tree` objects, atomic concurrent-safe `DerivationKey` publication, mandatory rehash-on-read with corruption quarantine, and `Store::materialize` workspace creation using OS reflinks (`CopyStrategy`). Content digests prove byte identity only; authority confinement (`CapabilityCeiling::verify_edge`) and provenance (`vesper-loom-trust`) are checked independently.
+While `content.typ:3193` sketches five Loom crates backed by a `redb` database (`~/.vesper/store/index.redb` with tables `DERIVATIONS`, `MIF_CACHE`, `OLEAN_CERTS`, and `LILA_QUORUM`), the repository partitions Loom across five Vesper-only packages (`vesper-loom-calculus`, `vesper-loom-solver`, `vesper-loom-cas`, `vesper-loom-trust`, and `vesper-loom-audit`, with five frozen `*/seed` crates retained strictly for Stage 0 bootstrap) and four host/Wasmtime crates (`vesper-loom-sandbox`, `vesper-loom-build`, `vesper-loom-admission`, and `vesper-loom-tuf`): `vesper-loom-calculus` (manifests, `Solution`, `CapabilityCeiling`), `vesper-loom-solver` (offline CDCL + `optimize`), `vesper-loom-sandbox` (fuel-metered Wasmtime `wasm32-wasip2` host), `vesper-loom-build` (two-pass input snapshotting and WASI build-step runner), `vesper-loom-cas` (immutable filesystem CAS), `vesper-loom-trust` (Ed25519 builder quorum and `slopsquat` checks), `vesper-loom-admission` (bounded 64 MiB blob quorum admission), `vesper-loom-audit` (offline license/policy/CVE graph audits), and `vesper-loom-tuf` (offline `tough`-based TUF target verification). Specifically, `crates/vesper-loom-cas` does not use `redb`: it implements a traversal-free filesystem store with explicit hash-domain separation (`Domain::Source`, `Domain::Interface`, `Domain::Artifact`), canonical Merkle `Tree` objects, atomic concurrent-safe `DerivationKey` publication, mandatory rehash-on-read with corruption quarantine, and `Store::materialize` workspace creation using OS reflinks (`CopyStrategy`). Content digests prove byte identity only; authority confinement (`CapabilityCeiling::verify_edge`) and provenance (`vesper-loom-trust`) are checked independently.
 
     // 1. crates/vesper-loom-calculus: No Authority Amplification across dependency edges
     impl CapabilityCeiling {
@@ -683,12 +670,9 @@ While `content.typ:3193` sketches five Loom crates backed by a `redb` database (
     // 3. crates/vesper-loom-sandbox: zero-network, fuel-metered wasm32-wasip2 build.ves execution
     pub fn run_hermetic_build_step(cfg: &HermeticBuildConfig<'_>) -> anyhow::Result<()>;
 
-
 ## 11.6 Launch a single-file script on Linux, macOS, or Windows
 
-Run a script with `vesper SCRIPT.ves [ARGS...]`. On POSIX, an executable file can use `#!/usr/bin/env vesper` at byte zero. Where `env -S` is available, `#!/usr/bin/env -S vesper --sandbox` selects the sandbox. Explicit Vesper invocation also accepts a BOM and CRLF. `vesper fmt` preserves the header bytes.
-
-On Windows, run `vesper.exe SCRIPT.ves` at a console or `vesperw.exe SCRIPT.ves` for an unattended task. Ctrl+C and Ctrl+Break terminate the script's Job Object. The optional `scripts/windows/register-vesper-scripts.ps1` entry point registers the current user's `.ves` association.
+Run standalone scripts directly via `vesper SCRIPT.ves [ARGS...]`, POSIX `#!/usr/bin/env vesper` (or `env -S vesper --sandbox`), or Windows `vesper.exe` / consoleless `vesperw.exe` backed by Job Objects. Leading `//!` comments may embed a single `loom` TOML manifest locked via `vesper resolve --embed SCRIPT.ves`.
 
 <!-- technical-detail -->
 
@@ -702,7 +686,7 @@ C_cli |- S : ConfinedScript(tau, eps)
 
 ## 11.7 Cache compiled scripts or confine them in WASI
 
-Vesper caches native executables and WASI components in the per-user Loom store. The derivation includes normalized script source, host target, compiler identity, execution tier, effective capability ceiling, and resolved dependency implementation digests.
+Script derivations hash normalized source (ignoring UTF-8 BOMs and `#!` lines) alongside target, compiler, capability ceiling, and dependency digests in the user Loom store across three tiers: `--aot` (default cached native binary with `mif:blake3` leaf reuse), `--jit` (in-process Cranelift), and `--sandbox` (`wasm32-wasip2`, default under `VESPER_AGENT_MODE=1`).
 
 <!-- technical-detail -->
 
@@ -718,7 +702,7 @@ Set `VESPER_STD_PATH` if the installation keeps the standard packages outside th
 
 ## 11.8 Handle paths, encodings, atomic files, and child processes
 
-Use `@vesper-std/env` for OS argument and environment bytes, `@vesper-std/fs` for directory traversal and atomic file replacement, and `@vesper-std/process` for building commands and managing child handles.
+`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process` provide WTF-8/wide-Win32 path handling, zero-copy `in OsStrView` borrows, crash-safe staging-file atomic replacement, and `linear` `ProcCommand` / `ProcChild` handles tied to POSIX process groups or Windows Job Objects.
 
 <!-- technical-detail -->
 
@@ -730,7 +714,7 @@ Declare an `in OsStrView` parameter to borrow native path bytes. Calls can lend 
 
 ## 11.9 Run external commands without shell injection
 
-Build a `ProcCommand` with `command` and append each argument with `arg` or `arg_bytes`. `spawn` rejects `.bat` and `.cmd` targets on Windows. For a drive-absolute batch path, `win_cmd_batch` selects the system interpreter and validates the arguments before launch.
+Compile-time tokenized `cmd"..."` literals pass `{val}` and `*{slice}` arguments directly to OS process vectors without `/bin/sh` or `cmd.exe` word splitting (blocking `.bat`/`.cmd` `BatBadBut` injection unless routed through `win_cmd_batch`), chain kernel pipes with `|`, and pair with `@cli` struct option derivation.
 
 <!-- technical-detail -->
 
@@ -750,25 +734,53 @@ Gamma |- cmd"p_0 ... {e_j}" :_(1, linear) ProcCommand ! (eps_0 U ... U eps_k U {
 
 ## 11.10 Generate modules from interface schemas
 
-The manuscript proposes `[[codegen]]` entries in `Loom.toml` for Protocol Buffers, OpenAPI 3.1, and AsyncAPI 3.0. Each entry names a pinned WASI generator, declares its schema inputs and output limits, and gives the generated modules a path under `self::gen`. Schema-origin maps would connect diagnostics in generated code to the source field or endpoint.
+Section 11.10 specifies declarative `[[codegen]]` pipelines in `Loom.toml` for Protocol Buffers (`proto2`/`proto3`/Editions), OpenAPI 3.1, and AsyncAPI 3.0—running pinned `wasm32-wasip2` compilers (`packages/vesper-schema-*`) with zero network access, mounting lifetime-free region types at `self::gen::*`, and mapping IDE spans back to schema definitions via `.ves.map` sidecars.
 
 <!-- technical-detail -->
 
-Loom already provides an offline WASI step runner with content-addressed inputs. The proposed integration would reuse it, check the generated modules' effects against both the step declaration and package capability ceiling, and apply linear ownership rules to response handles, stream endpoints, and delivery acknowledgments. The manifest entries, module mounting, and schema generators are under review.
+The repository already ships the offline WASI build-step runner (`crates/vesper-loom-build`), `wasm32-wasip2` component sandbox (`crates/vesper-loom-sandbox`, `vesper:sandbox/step@0.1.0`), two-pass content-addressed input snapshotting (`vesper-loom-cas`), explicit-presence Protobuf wire codec (`crates/vesper-grammar`, profile `vesper.protobuf.explicit-presence/1`), and fourteen pure-Vesper schema compiler and planning packages (`packages/vesper-schema-{codegen,contract,manifest,planning,scheduler,outputs,build,locked-request,protobuf,protobuf-contract,openapi,asyncapi,json,json-guest,json-provenance,stage2}`). Top-level `[[codegen]]` mounting in `src/packages.rs` (`self::gen::*`) and Lens `.ves.map` virtual-document routing remain under specification review (`content.typ` §11.10).
+
+| Dimension | `prost-build` / `build.rs` | Checked-In External CLI | Vesper Loom `[[codegen]]` (`wasm32-wasip2`) |
+| --- | --- | --- | --- |
+| Execution Confinement | Unsandboxed host `build.rs` + `protoc` | External binary outside build graph | Fuel-metered `vesper:sandbox/step@0.1.0` (`network = "denied"`, epoch `0`) |
+| Cache & Early Cutoff | Timestamp `rerun-if-changed` | Manual regen and stale diffs | `drv:b3v1` CAS derivation + `mif:blake3` early cutoff on unchanged `.vhir` |
+| Memory & Lifetimes | `GlobalAlloc` `String`/`Vec` or `'a` cascades | Heap DTOs and `Cow` wrappers | Lifetime-free `RegionStr[r]`, `RegionSlice[r, u8]`, `PackedSeq[r, T]`, `TiledSeq` |
+| Protocol Obligations | Droppable futures and untyped statuses | Unacknowledged broker callbacks | Linear `Responder` typestates, `Chorus` `Session` streams, linear `DeliveryLease` acks |
+| Authority Bound | Inherits full crate ambient OS/FFI | Unchecked runtime socket calls | `[T-CodegenConfinement]`: `caps(d) <= emits_effects(G) /\ capability_ceiling(P)` |
+
+~~~toml
+[[codegen]]
+name = "ledger_proto"
+plugin = "@vesper-codegen/protobuf"
+entry = "compile-proto"
+inputs = [{ host = "schemas/proto", guest = "/in/proto" }]
+sources = ["/in/proto/acme/ledger/v1/ledger.proto"]
+mount_module = "gen::ledger_v1"
+emits_effects = ["LedgerRpc", "Fail"]
+fuel_limit = 50_000_000
+max_output_bytes = 4_194_304
+options = { profile = "explicit-presence/1", emit = "types,chorus-client" }
+~~~
+
+~~~rule [T-CodegenConfinement]
+G = codegen_step(P, m)    M_gen = parse_cst(out_tree(G))    no_ffi_or_vsys(M_gen)    forall d in decls(M_gen), caps(d) <= emits_effects(G) /\ capability_ceiling(P)
+---
+P |- mount(m, M_gen) : ConfinedGenModule(emits_effects(G))
+~~~
 
 # 12 Will a library change break its callers?
 
-An upgrade is source-compatible if an existing caller can still supply the same inputs, rely on the same results, and stay within its permissions and resource budgets.
+Mathematical SemVer (`vesper semver`, implemented in Vesper under `crates/vesper-semver/vesper`) checks whether a new `.vhir` package interface safely substitutes for an earlier version across modes, projections, effects, refinements, and resource grades.
 
 <!-- technical-detail -->
 
 Mathematical SemVer in Vesper reduces library upgrade compatibility to decidable subtyping checks across ownership modes, lexical effect rows, disjoint field-tree footprints, value refinements, and resource budgets. An interface evolution from `I_old` to `I_new` is Minor-compatible only when every well-typed caller compiled against `I_old` remains well-typed against `I_new` without source edits or broken resource invariants.
 
-In the repository, interface export and comparison are implemented in `src/interface.rs` (`vesper emit --emit interface`), `crates/vesper-semver` (with a self-hosted Vesper port alongside `crates/vesper-semver/seed`), and `crates/vesper-tools/src/semver.rs` (`vesper semver`). Per `REVIEW-STATUS.md` (`TYPE-09` and `TYPE-10`), `crates/vesper-semver` (`SCHEMA_VERSION = 1`, `SEMANTICS_VERSION = 2` for checked integer arithmetic) conservatively compares resolved JSON interface DTOs for source-level compatibility only: it does not certify C/native ABI layout stability (struct sizes, alignments, field offsets, or calling conventions), caller-side layout-sensitive stack/arena bounds, dynamic/wire `model` brand transport, or automatic `.olean` proof transport.
+In the repository, interface export and comparison are implemented in `src/interface.rs` (`vesper emit --emit interface`), `crates/vesper-semver/vesper` (active Vesper implementation alongside frozen `crates/vesper-semver/seed`), and `crates/vesper-tools/src/semver.rs` (`vesper semver`). Per `REVIEW-STATUS.md` (`TYPE-09` and `TYPE-10`), `crates/vesper-semver` (`SCHEMA_VERSION = 1`, `SEMANTICS_VERSION = 2` for checked integer arithmetic) conservatively compares resolved JSON interface DTOs for source-level compatibility only: it does not certify C/native ABI layout stability (struct sizes, alignments, field offsets, or calling conventions), caller-side layout-sensitive stack/arena bounds, dynamic/wire `model` brand transport, or automatic `.olean` proof transport.
 
 ## 12.1 Compare modes, effects, and field footprints
 
-Narrowing a helper’s writes from the whole broker to its index can free other fields for the caller. Introducing a new effect can make an existing caller lack a handler. Changing a consuming parameter into a borrow also changes who must finish a linear resource. Compare passing modes as well as the types printed next to them.
+Minor-compatible upgrades may relax return or closed-struct usage modes (`linear -> affine -> copy`), shrink `inout` field-tree projections (`self.{index, metrics} -> self.index`), or drop abortable `Fail` effects, whereas adding effects, widening mutable projections, or changing parameter passing modes (`sink` vs `in`) is Major-breaking.
 
 <!-- technical-detail -->
 
@@ -800,7 +812,7 @@ Source signature subtyping (`I_new <=_pub I_old`) checks four substructural dime
 
 ## 12.2 Check promises in the right direction
 
-A compatible precondition can admit more inputs. A compatible postcondition must still imply what earlier callers relied on. Lowering an upper memory bound can satisfy the old budget. Changing an exact cost can invalidate the contract in either direction. Extending an open enum also requires checking whether the new payload changes the ownership of the whole value.
+Input preconditions and generic bounds vary contravariantly (accepting more inputs is Minor-compatible), output postconditions vary covariantly, upper-bound budgets (`<=`) may decrease, and exact constant-time or cycle grades (`==`) must remain invariant.
 
 <!-- technical-detail -->
 
@@ -818,7 +830,7 @@ Refinements and resource grades follow the same variance discipline (`REVIEW-STA
 
 ## 12.3 Find a witness for a breaking change
 
-A witness is a caller or input admitted by the old interface that the new one rejects or handles outside its promise. For example, changing a minimum buffer size from eight to sixteen breaks a caller passing eight bytes. Source substitutability, binary layout compatibility, and transport of proofs each require their own comparison.
+Comparing `old.vhir` and `new.vhir` yields `Patch` when `mif:blake3` fingerprints match (triggering build early cutoff), `Minor` when every subtyping obligation holds, or `Major` with a structured JSON diagnostic identifying the broken caller contract.
 
 <!-- technical-detail -->
 

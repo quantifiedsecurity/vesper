@@ -1,16 +1,16 @@
 # 1 Why Vesper tracks obligations
 
-An open transaction needs an owner on the error path as well as the success path. If a call can fail before the transaction commits, Vesper checks who will finish it.
+An open write transaction or kernel buffer needs an explicit owner on the failure path as well as the normal return path. Vesper encodes resource consumption, mutable field footprints, and failure or suspension effects directly in call signatures so the compiler checks every exit.
 
 <!-- technical-detail -->
 
 An open write transaction or device buffer needs a clear owner on the failure path as well as the normal path. Vesper combines substructural ownership modes, second-class place projections, lexical effect handlers, and proof extraction so call signatures state who holds each obligation, which fields may change, and how an operation may unwind.
 
-Per `content.typ` (lines 55 and 128) and `REVIEW-STATUS.md`, this specification is an active design draft mixing implemented components (`crates/vesper-core`, `crates/vesper-syntax`, `packages/vesper-compiler`, and the host checker in `src/`) with proposed language extensions and non-repository `illustrative/` listings. Memory safety without garbage collection, data-race freedom, and machine-checked functional correctness are architectural goals; the mechanized Lean 4 models under `lean/` verify isolated fragments and do not establish all three properties together for the complete native implementation.
+Per the 29 November 2026 edition of `docs/manuscript/content.typ` and `REVIEW-STATUS.md`, this specification is an active design draft combining shipped components—the hybrid Vesper/Rust compiler (`//:vesper_shipped` / `crates/vesper-hybrid` with 40 flip-gated Vesper passes across 109 `packages/` directories, `crates/vesper-core`, `crates/vesper-syntax`, and `src/`) and 154 Lean 4.35.0 modules under `lean/`—with proposed language extensions and non-repository `illustrative/` sketches. Memory safety without garbage collection, data-race freedom, and machine-checked functional correctness remain architectural goals; each mechanized Lean model verifies its stated fragment rather than establishing all three properties end-to-end across the native implementation.
 
 ## 1.1 Four research ideas behind a call
 
-Substructural types count uses of a value. Mutable value semantics lends a caller’s storage to a function for the duration of a call. One-shot effects let a handler decide how a suspended operation finishes. Liquid refinements attach facts such as an index bound to a type. In a buffer write, ownership identifies who must keep the storage live. The loan identifies the writable bytes, an index bound constrains the write, and an effect tells the caller how it can fail.
+Four language ideas meet at a Vesper call boundary: substructural modalities count how many times a binding may be used, mutable value semantics lends caller storage without lifetime variables, one-shot lexical effects let local handlers resume or abort operations safely, and liquid refinements attach arithmetic predicates to types. Two toolchain ideas complete the design: prophecy-free functional extraction to Lean 4 and capability-threaded equality saturation.
 
 <!-- technical-detail -->
 
@@ -27,9 +27,7 @@ At a single call site, four type-level mechanisms meet: substructural modalities
 
 ## 1.2 When automatic cleanup leaves a choice open
 
-An affine owner can drop a resource when it goes out of scope. That works for releasing memory, but committing and rolling back a transaction have different meanings. Making the transaction linear forces every path to choose an outcome. Projected loans let two helpers work on disjoint fields of the same record.
-
-Async code raises the same ownership question at suspension. A pinned stack or future may still have pointers into its storage. Dropping a pending operation can skip its ordinary cleanup path. The manuscript explores lexical effects to expose these decisions at calls. At build time, a dependency or macro could inherit the compiler’s access to files and network services. The design lets a package limit that access.
+Implicit `Drop` destructors work when cleanup has only one synchronous meaning, such as freeing heap memory, but committing and rolling back a transaction have distinct effects and error modes. Declaring a handle `linear` forces every branch to choose an explicit terminal operation, while projected borrows let helpers mutate disjoint fields without locking the whole record or coloring async callers with `Pin`.
 
 <!-- technical-detail -->
 
@@ -39,7 +37,7 @@ Third, reifying borrows as first-class pointer types (`&'a T` and `&'a mut T`) t
 
 ## 1.3 Read a contract at a function boundary
 
-Read the parameter modes to find who can read, change, initialize, or consume the arguments. Read the effect row to see which operations need an enclosing handler. A refinement can state what must be true on entry or return. Proof extraction translates supported operations into a mathematical model where such claims can be checked.
+Every function signature states four contracts from left to right: parameter modes (`in`, `inout`, `out`, `sink`) identify read, mutable, destination, or consuming access; return types carry modal guarantees; refinement clauses constrain values; and `eff [...]` lists operations an enclosing handler must satisfy. Proof extraction translates a sequential subset of checked code into pure state-passing Lean 4 definitions.
 
 <!-- technical-detail -->
 
@@ -56,7 +54,7 @@ Every Vesper function signature states parameter passing modes, return modalitie
 
 ## 1.4 Follow a transaction through a broker
 
-The caller owns the transaction until a consuming method takes it. Both branches transfer ownership. The success path returns the receipt from §1.3's ownership contract. The rollback path consumes the same transaction and returns zero. The runnable example uses a slot number as the receipt.
+In the runnable broker example below, `WriteTxn` is `linear`, so `finish` must consume `tx` on both branches—returning the committed WAL slot on `true` and explicitly calling `tx.abort()` before returning `0` on `false`.
 
 ~~~vesper
 linear struct WriteTxn {
@@ -94,7 +92,7 @@ fn main() -> u64 {
 }
 ~~~
 
-There is a separate loan contract on the broker. A helper that mutates `broker.{index, metrics}` may also read `broker.config`. Two arguments asking for exclusive access to the same projected field produce `E0301`. [Try repairing a conflicting loan](../tour/find-a-conflicting-loan.html).
+A separate projection contract governs mutable records: borrowing `inout broker.{index, metrics}` leaves `broker.config` free for concurrent `in` reads in the same call, while two exclusive loans over overlapping fields fail with `E0301`. [Repair an overlapping loan in the tour](../tour/find-a-conflicting-loan.html).
 
 <!-- technical-detail -->
 
@@ -140,17 +138,17 @@ For a compiler-checked example of an abortable effect crossing a live linear bin
 
 # 2 Reading and parsing Vesper source
 
-Read a function signature from left to right. Square brackets hold type parameters, parentheses hold the arguments, and an effect row after the return type lists operations the caller must handle or pass on. These delimiters also help an editor recognize an incomplete declaration.
+Vesper declarations read left to right: square brackets introduce generic type, row, and index parameters; parentheses bind moded value parameters; `->` names the return type; and `eff [...]` lists unhandled lexical effects. Keeping type and expression delimiters distinct lets formatters, highlighters, and language servers recover structure even on incomplete edits.
 
 <!-- technical-detail -->
 
 Vesper declarations read left to right from square-bracket generic parameters through moded value parameters, return types, and lexical effect rows. Separating uppercase nominal identifiers, lowercase value identifiers, and explicit refinement sigils lets editors, formatters, and syntax highlighters recover declaration and phrase structure before resolving imports.
 
-Source modules use the `.ves` extension and declarative foreign-system bindings use `.vsys` (`REPO-01`). Per `REVIEW-STATUS.md` (`GRAM-01`–`GRAM-06`), the manuscript EBNF is an incomplete design sketch rather than a normative grammar for `crates/vesper-syntax`, `crates/vesper-fmt`, or the self-hosted Stage 1 front end in `packages/vesper-front` and `packages/vesper-compiler`: `f[k](x)` remains ambiguous between generic instantiation and indexing an array of functions, and lexical case alone does not disambiguate lowercase effect-row or clock arguments from index expressions.
+Source modules use the `.ves` extension and declarative foreign-system bindings use `.vsys` (`REPO-01`). Per `REVIEW-STATUS.md` (`GRAM-01`–`GRAM-06`), the manuscript EBNF is an incomplete design sketch rather than a normative grammar for `crates/vesper-syntax`, `crates/vesper-fmt`, or the self-hosted front end in `packages/vesper-front` and `@vesper/stage2` (`packages/vesper-stage2`): `f[k](x)` remains ambiguous between generic instantiation and indexing an array of functions, and lexical case alone does not disambiguate lowercase effect-row or clock arguments from index expressions.
 
 ## 2.1 Recognize syntax before resolving names
 
-The proposed parser uses short lookahead so an editor can recognize the shape of a file before loading its imports. Uppercase and lowercase names give clues to type and value positions. Square brackets distinguish generic arguments from comparisons. An `@` introduces an index or annotation where the surrounding grammar expects one. The draft still has ambiguous cases.
+The surface parser targets bounded local lookahead so tools can build a lossless concrete syntax tree before resolving imports. Uppercase type names, lowercase value names, square-bracket generics, and `@` index sigils separate most declarations and custom `sugar` skeletons syntactically, while known lookahead ambiguities in the draft EBNF remain tracked in the review notes.
 
 <!-- technical-detail -->
 
@@ -167,37 +165,11 @@ Six lexical and delimiter conventions aim to keep surface parsing local and impo
 
 ## 2.2 Read the grammar and its everyday consequences
 
-In the grammar, alternatives describe choices and repeated elements describe lists. Read a production such as a function declaration from its leading keyword through parameters, result, effects, and body. Keywords depend on their position. For example, `state` can name a local even though a stateful handler uses it as syntax. Braces can start a block or a record. Parenthesizing a record literal in a loop or condition makes the boundary clear.
+Control flow combines expression-oriented blocks with ownership-checked early exits. `for` iterates half-open (`a..b`) and inclusive (`a..=b`) integer ranges as well as arrays, `ChunkSeq[T]`, and `Slice[T]`; `while` and `while let` repeat conditionally; and `loop { ... }` yields the join of its `break` values. Pattern matching covers exhaustive `match` arms (including top-level `|` alternatives and `..` field rests), scoped `if let`, and diverging `let pat = expr else { ... };` guards, while `@derive(Eq, Ord, Hash)` synthesizes structural comparisons on nominal types.
 
-A `loop` can yield its `break` value. A range `a..b` excludes the upper bound and `a..=b` includes it. A `for` can also visit collection elements. A `return` exits the enclosing function or closure, so an early exit must account for its live owners. In an optional result, `?` can return `None` early. On `Result[T, E]` it uses a matching `Fail[E]` capability when one is available. Otherwise it returns `Err` early from a function or closure returning `Result[U, E]`. In `match`, alternatives joined by `|` share an arm and must bind the same names at the same types.
+Arithmetic makes overflow and width changes explicit across twelve integer types (`u8`..`u128`, `i8`..`i128`, `usize`, `isize`) and IEEE-754 `f32`/`f64`. Standard `+`, `-`, `*`, and `/` perform checked arithmetic under `Fail` (elided when range analysis proves safety), paired with wrapping (`+%`, `-%`, `*%`, `<<%`, `>>%`), saturating (`+|`, `-|`, `*|`), bitwise (`~`, `&=`, `|=`, `^=`, `<<=`, `>>=`), and explicit cast (`:>`, `as%`, `as?`, `as|`) operators, plus `to_bits`/`from_bits` float reinterpretation.
 
-Integer kinds have distinct widths and signs. Choose an explicit widening, narrowing, saturating, or wrapping operation to say what an out-of-range value means. A fixed array `[T; N]` stores its elements inline. A module constant names a compile-time value. A scalar-valued enum groups constants, while a data-carrying variant selects a shape to match.
-
-An adjacent suffix fixes a numeric literal's type, as in `0xff_u8`, `-128i8`, and `1.0f32`. Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`. Write a Unicode scalar of type `u32` as `'λ'` or `'\u{1F642}'`. Write a byte of type `u8` as `b'/'` or `b'\xFF'`.
-
-Write `b"A\xFF\0"` for a read-only `Slice[u8]` containing the three bytes 65, 255, and 0. Byte strings accept ASCII characters and byte escapes. Bind one with an immutable `let` or borrow it as an `in` argument.
-
-Use a raw string such as `r#"C:\new"#` to keep backslashes and line breaks verbatim. The closing quote must be followed by the same number of `#` characters as the opening quote. Use triple quotes for cooked multiline text. The indentation before the closing triple quote is stripped from each nonblank content line. Cooked strings accept `\0`, `\xNN`, and `\u{H}` for NUL and Unicode scalars.
-
-Use `|=`, `&=`, `^=`, `<<=` or `>>=` to update a mutable integer place. Shift assignments check the amount under the same rules as `<<` and `>>` before storing the result. Use `!` for Boolean negation and `~` for integer complement.
-
-A handler can omit its `return` clause to forward its body's normal result. A handler that owns linear state still needs an explicit clause to account for that state.
-
-Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block. With `let pat = value else { ... };`, a successful match binds names for the rest of the enclosing block. The failure block must leave that continuation.
-
-Use `option ?? fallback` to take the payload of `Some` or evaluate a fallback on `None`. Use `option !? error` to take the payload or evaluate and propagate an error on `None`.
-
-Use `bytes[?i] ?? 0u8` to read a byte with a default for an out-of-bounds index. A checked write such as `out[?i] = next_byte()` returns a Boolean and calls `next_byte()` only when the index is in bounds.
-
-In source, `use @demo::geometry::shapes::Shape;` imports `Shape` from the dependency named `@demo/geometry` in `Loom.toml`. The slash spelling also works in source.
-
-Use `use @demo::geometry::shapes as geom;` to refer to public items in the module through `geom::`, such as `geom::Shape`.
-
-Usage qualifiers lead their declarations, as in `copy struct Scratch`, `copy id: u32`, and `linear fn()`. A type parameter can combine a usage bound with trait bounds, as in `T: copy + Ord`.
-
-A call expecting `in Slice[T]` can borrow a `ChunkSeq[T]` binding directly. The borrow lasts for the call, so the sequence can be changed again after the call returns.
-
-Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Use `x.to_bits()` to read an `f32` as `u32` or an `f64` as `u64`. Use `f32::from_bits(bits)` or `f64::from_bits(bits)` to reinterpret the corresponding unsigned kind. These operations preserve every bit, including the sign of zero and NaN payloads. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
+Literals cover binary (`0b`), octal (`0o`), hex (`0x`), and suffixed numbers (`0xff_u8`, `1.0f32`), Unicode scalars (`'λ'`), bytes (`b'/'`), byte slices (`b"A\xFF\0"`), raw strings (`r#"..."#`), and indentation-stripped triple-quoted strings (`"""..."""`). Fallible shorthands include `?` propagation, `opt ?? fallback`, `opt !? err`, checked indexing `buf[?i]`, omitted stateless handler `return` clauses, `@org::pkg::mod` and `as` module aliases, leading usage qualifiers (`copy struct`), implicit `ChunkSeq[T]`-to-`in Slice[T]` borrows, and `#!/usr/bin/env vesper` script headers. Start with the [language guide](../language.html) for runnable examples.
 
 <!-- technical-detail -->
 
@@ -264,17 +236,23 @@ fn decode_scaled(code: u8, step: u64) -> Option[u64] {
 }
 ~~~
 
+Single-file scripts (`ScriptFile ::= UTF8BOM? ShebangLine? InnerDocLine* UseDecl* Item*`) record leading UTF-8 BOMs and `#!` lines as lossless trivia preserved by `vesper fmt`, parse a single leading `//!` `loom` TOML fence before imports (`E0115` on duplicate or misplaced blocks), accept `@org::pkg::module` and `as` module aliases, support delim-matched raw strings (`r#"..."#`), indentation-stripped multiline strings (`"""..."""`), Unicode scalar (`'λ'`), byte (`b'/'`), and byte-slice (`b"..."`) literals, checked indexing (`buf[?i]`), `Option` fallback/propagation (`??`, `!?`), `if let`, `while let`, diverging `let pat = expr else { ... };`, omitted stateless handler `return` clauses, `@derive(Eq, Ord, Hash)`, and implicit `ChunkSeq[T]`-to-`in Slice[T]` call borrows.
+
 ## 2.3 Read the proposed surface revision
 
-The syntax proposal adds character, byte, raw and multiline literals and specifies total arithmetic spellings alongside the existing checked operators. It makes mutations and moves visible in arguments and method receivers while allowing shared view conversions at calls. It also proposes `let-else`, match guards, and a way to return `Result::Err` from pure functions with `?`.
+Section 2.3 of the manuscript specifies pending surface revisions and migration tools across call-site mode markers, interval syntax, constant tables, hygienic call sugar, parameterized `@case(...)` test attributes, and structured `@export(...)` FFI directives.
 
 <!-- technical-detail -->
 
-The manuscript specifies how these forms interact with ownership and lexical effects. It also covers explicit generic argument starts, compile-time constants and type aliases, module-scoped traits and models, hygienic call sugar, and shared conventions for Vesper and FFI declarations. These changes await implementation and review.
+Section 2.3 of `content.typ` specifies targeted surface migrations and compiler-supported attributes across three areas:
+
+- Parameter modes, projections, and effects: unmarked parameters and shared arguments default to `in`, while both the host checker and `@vesper/stage2` require explicit `inout` on mutating arguments and `sink` on moves from non-`copy` places in ordinary calls (plus `sink` on Stage 2 region `box`, `take`, `commit`, and `rewind`). Running `vesper migrate --call-modes FILE` (`--write` to apply in place) inserts missing `inout` and `sink` call markers from resolved signatures and re-checks the edited file. Leading modal qualifiers and `+`-joined bounds extend across portability, contention, and LIFO axes.
+- Control flow, patterns, and updates: integer interval refinements gain half-open `..` alongside `..=`, and the checked `field_shorthand` lint (`L0104` in `vesper lint`) rewrites `{ field: field }` to `{ field }` whenever no comment intervenes.
+- Names, generics, macros, tests, and FFI: scoped constant tables fold integer initializers for patterns and array lengths; `vesper forge migrate` converts legacy `macro`/`quote` declarations to hygienic call sugar; `@case(label(args...))` attributes join `// @case` comments in `vesper test` (type-checked in source order with unique labels); and root libraries accept structured `@export(instance max_u64 = max[u64])` and `@export(vsys Lib direct rust=crate::shim)` attributes alongside legacy `// @export` comments.
 
 # 3 Ownership, movement, and erased evidence
 
-A value’s usage mode determines whether you may copy it, drop it, or must consume it exactly once. Vesper tracks other restrictions independently, including whether you may move the value to another thread, whether a worker can change it, and whether you must release it in a particular order.
+Every Vesper binding pairs a runtime presence bit with four independent modal axes: how many times the value may be used (`copy`, `affine`, `linear`), whether it may cross worker threads (`portable`, `pinned`), whether concurrent observers can mutate it (`uncontended`, `contended`), and whether guards must release in stack order (`unordered`, `lifo`).
 
 <!-- technical-detail -->
 
@@ -284,14 +262,14 @@ The four-axis `ModeVec` representation and generic `mode_cross` kinding are impl
 
 ## 3.1 Read the four axes and presence
 
-Usage tracks whether a value can be copied, dropped, or must be consumed. Portability distinguishes transferable and pinned values. Contention records whether another participant can interfere. Exchange order distinguishes freely ordered values from last-in, first-out obligations. A separate presence index distinguishes runtime values from erased proof material.
+The four modal axes form a product lattice so each restriction varies independently, while a separate presence flag distinguishes runtime values (`@1`) from erased proof witnesses (`@0`).
 
-| Axis | Less restricted | More restricted | Example |
+| Axis | Less restricted | More restricted | Typical systems invariant |
 | --- | --- | --- | --- |
-| Usage | `copy` | `affine`, `linear` | A transaction must finish exactly once. |
-| Portability | `portable` | `pinned` | A pinned handle stays with its worker. |
-| Contention | `uncontended` | `contended` | Another participant can invalidate a fact about shared state. |
-| Exchange order | `unordered` | `lifo` | Release the last acquired guard first. |
+| Usage | `copy` | `affine`, `linear` | A `WriteTxn` or `ContainerLease` must finish on every path. |
+| Portability | `portable` | `pinned` | Thread-affine UI or TLS state stays on its owning worker. |
+| Contention | `uncontended` | `contended` | Concurrent atomic writes invalidate unstable value refinements. |
+| Exchange order | `unordered` | `lifo` | Nested `IrqGuard`s and region watermarks release last-in, first-out. |
 
 <!-- technical-detail -->
 
@@ -310,7 +288,7 @@ Each binding carries `(rho, m)` with quantitative runtime presence `rho in {0, 1
 
 ## 3.2 Derive a record’s mode from its fields
 
-A record containing a linear ticket must protect the ticket even if its other fields are copyable. A field annotation can impose a stricter floor. The record combines the field requirements with its declared mode. Keep the fields of a linear type module-private if callers must use consuming methods to commit or roll back. Public fields can let a caller discharge the linear obligation by destructuring. Conversely, after consuming the record, a plain integer field can be used at its own intrinsic kind. This recovery of a known type’s permissions is called mode crossing.
+A struct or enum inherits the join of its fields' modal requirements, optionally strengthened by a declaration floor (`linear struct`) or per-field `@@` floor (`fd: i32 @@ linear`). Generic containers such as `Option[T]` cross modes automatically from `T` without separate copyable and linear container hierarchies.
 
 <!-- technical-detail -->
 
@@ -343,7 +321,7 @@ fn unwrap_or_close(sink maybe_fd: Option[Fd]) -> i32 {
 
 ## 3.3 Seal a capsule or release a guard
 
-A `Capsule[T]` packages an isolated owner for transfer. Sealing needs evidence that no outside alias, borrowed capability, or thread-affine handle ties the contents to the sender. Last-in, first-out guards restrict release order. If you acquire A then B, release B before A. Two branches must agree on the guard stack when they rejoin.
+Sealing a uniquely owned, alias-free subgraph inside `Capsule[T]` restores `portable` and `uncontended` transfer across worker fibers without deep-copying its contents. Conversely, attaching `@ lifo` to a guard pushes it onto a compile-time stack so out-of-order release fails with `E0306`.
 
 <!-- technical-detail -->
 
@@ -360,7 +338,7 @@ Cyclic or region-indexed graphs (`SlotArena`) carry `pinned + uncontended` while
 
 ## 3.4 Erase a proof without changing the run
 
-In the proposed ghost calculus, a value marked `@0` exists only during checking. The production AST has no ghost-binding representation. A proof can consume a ghost permission to justify an operation. Runtime control flow cannot depend on that permission. The erasure argument checks termination, freedom from runtime effects, and discharge of ghost obligations. The operational model proves erasure for ghost computations that satisfy these conditions and capture no outside resources.
+Ghost `@0` bindings obey the same four-axis linearity rules during type checking and Lean 4 extraction so protocols can pass zero-bit state tokens, then erase completely before native or WebAssembly code emission so runtime code pays zero register or memory cost.
 
 <!-- technical-detail -->
 
@@ -370,7 +348,7 @@ In the mechanized models, the upstream ghost-context helper (`TYPE-05`) demotes 
 
 # 4 Borrowing parts of a value
 
-You can lend one field of a record to a writer while another operation reads a different field. Vesper tracks the storage each loan covers, down to a field path or a range of array elements.
+Instead of reifying borrows as lifetime-parameterized reference types (`&'a T`, `&'a mut T`), Vesper scopes borrows to call boundaries through four parameter modes (`in`, `inout`, `out`, `sink`) over named field trees and slice intervals.
 
 <!-- technical-detail -->
 
@@ -380,7 +358,7 @@ Field-tree loans, borrowed `match` arms, and two-phase argument loans are implem
 
 ## 4.1 Read a typing judgment as an inventory
 
-The context to the left of a judgment lists the bindings available at that point. Splitting the context gives each subexpression its permissions. Shared views can be lent to both sides. An exclusive loan or a linear owner has a single destination. Ordered guards have their own stack. At a scope exit the checker asks which entries can be discarded and which still need an action.
+Read a typing judgment as a resource ledger: type, capability, and arithmetic contexts supply ambient facts, while the place context splits linear and mutable bindings across subexpressions so no obligation is silently duplicated or dropped.
 
 <!-- technical-detail -->
 
@@ -399,7 +377,7 @@ Expressions in `lambda_Vesper` check against `Delta`, `Sigma`, `Phi`, and `Gamma
 
 ## 4.2 Carry ownership through closures and branches
 
-A closure that captures a linear ticket by ownership inherits an obligation to use it. A borrowed parameter is valid only within its loan. A closure may itself be lent for a call. A sequence must preserve the resources needed after its first expression. Each branch has to leave compatible permissions for the code after the branch.
+Closures inherit a usage mode from the strongest binding they capture, branches must discharge the exact same set of live linear bindings before joining, and `let` sequencing forbids abortable `Fail` or `Cancel` effects while any `linear` value sits live on the frame.
 
 <!-- technical-detail -->
 
@@ -426,7 +404,7 @@ fn find_matching_slot(in table: SlotTable, in target: Key) -> bool {
 
 ## 4.3 Choose a parameter mode and a footprint
 
-Use field loans to lend selected parts of a record. `in` lends shared access, `inout` lends initialized storage for mutation, `out` lends a destination for initialization, and `sink` transfers ownership. Two writers can receive the left and right halves of an array if their intervals are disjoint. A two-phase loan reserves the receiver while other arguments are evaluated, then activates exclusive access for the call. Matching a borrowed noncopy record can lend its fields without consuming it.
+Choose `in` to lend read-only views, `inout` to mutate named field subtrees (`inout broker.{index, metrics}`), `out` to initialize caller-allocated storage, and `sink` to transfer ownership. Disjoint field paths and non-overlapping slice ranges let callers lend sibling parts of one aggregate simultaneously.
 
 <!-- technical-detail -->
 
@@ -465,9 +443,7 @@ fn push_index(inout xs: ChunkSeq[u64], inout broker: Broker) {
 
 ## 4.4 Initialize a destination exactly once
 
-An `out` slot starts without a readable value. A callee must fill it on normal return before the caller reads it. Splitting a destination into slices requires both disjointness and complete coverage. Tail-modulo-cons construction uses the unfinished tail of a result as the destination for the next step, so recursive construction can fill the final structure directly.
-
-For eight output slots, `[0..3]` and `[3..8]` cover the destination exactly. Moving the second start to four leaves slot three uninitialized. Moving it to two gives both writers access to slot two. Checking only the sum of the lengths would miss a gap paired with an overlap.
+An `out` parameter represents uninitialized caller backing storage that the callee must populate on every normal return path, eliminating dummy default values and large return copies. Splitting an `out` slice across `0..mid` and `mid..len` lets parallel workers initialize disjoint halves in place.
 
 <!-- technical-detail -->
 
@@ -482,7 +458,7 @@ In the proposed destination calculus, `out p: T` (`OutSlot[T]`) denotes uninitia
 
 ## 4.5 Update facts when their values change
 
-A refinement adds a predicate such as “length is within capacity.” A strong update replaces the old facts about the location a program writes. Snapshot its old value first if a postcondition relates the new and old lengths. Other names for the same location need the update too. Across interference, keep only facts that every allowed change preserves. The manuscript’s proofs cover particular scalar stores and typed place operations.
+Exclusive `inout` and `out` places admit strong refinement updates (`~>`) because no alias can observe intermediate states, whereas crossing a `contended` boundary strips value-dependent predicates that concurrent writers might invalidate.
 
 <!-- technical-detail -->
 
@@ -502,7 +478,7 @@ In `[T-StrongUpdate]`, logical snapshot `x_old` substitutes across `Phi` and sib
 
 ## 4.6 Stage two DMA transfers
 
-For direct memory access (DMA), split a staging buffer into nonoverlapping ranges, give each producer a destination, and use proof-only permissions to account for the ranges. Reading the whole buffer requires both destinations to be initialized. Keep the buffer live through device completion because the device may still use memory after the submitting function gives up control.
+Splitting an uninitialized buffer across two non-overlapping slice intervals (`out buf[0..mid]` and `out buf[mid..len]`) lets two helpers or fibers fill disjoint regions concurrently without heap bounce buffers or runtime borrow flags.
 
 <!-- technical-detail -->
 
@@ -532,7 +508,7 @@ eff [Scope, Isa[P], Stack @ <= 384] where count <= 32 {
 
 # 5 Effects, budgets, and equality
 
-An effect names an operation a function asks its caller to provide. A grade can bound the operation’s resource cost. Refinements and proofs describe which values a caller may supply and what it can expect back.
+Lexical effect rows (`eff [...]`) unify error handling, state injection, arena budgets, and fiber suspension under ordinary colorless function syntax, typing continuations in the same substructural lattice as values.
 
 <!-- technical-detail -->
 
@@ -542,7 +518,7 @@ Handler typing and native handler specialization run in `src/check/` and `src/na
 
 ## 5.1 Handle an operation and thread its state
 
-Performing an effect transfers control to its lexical handler. The handler receives a continuation representing the rest of the computation. A linear continuation must be resumed exactly once. An affine continuation may be abandoned. For a counter, pass the updated counter as handler state on each resumption so later operations see the new value.
+An effect declares operations that `handle` blocks interpret locally. Marking an effect `linear` requires every handler arm to invoke `resume` once, protecting linear stack frames, while `affine` effects such as `Fail[E]` may discard the continuation when no linear obligations remain live. Stateful handlers (`handle E state s = init`) thread state across resumptions without heap cells.
 
 <!-- technical-detail -->
 
@@ -582,7 +558,7 @@ fn run_counted() -> u64 {
 
 ## 5.2 Trace the error edge of a question mark
 
-Consider opening a transaction and then applying `?` to validation. On success execution reaches the commit. On failure the handler can abandon the continuation, leaving nobody to consume the transaction. Validate first, or explicitly consume the transaction on both branches. The resumption frame condition rejects the first version because the abandoned continuation would still own the transaction.
+Applying `?` to `Result[T, E]` unwraps `Ok(v)` or performs `Fail[E]` (or returns `Err(e)` early from a `Result`-returning function). Before admitting that unwind edge, the place checker verifies that every live local in the frame is safely discardable (`copy` or `affine`).
 
 <!-- technical-detail -->
 
@@ -604,9 +580,7 @@ fn stage_checked(inout tx: WriteTxn, in batch: RecordBatch) -> Unit eff [Storage
 
 ## 5.3 Compose resource grades
 
-A grade describes how much of a resource an operation needs. An ordered monoid supplies a zero, a way to combine costs, and an order for comparing them with a budget. Two allocations may add their byte counts. Two sequential calls can reuse stack space so their peak is the larger requirement. Nested calls need space for both active frames. An exact timing contract also needs both branches to agree on cost.
-
-For example, if two children need 24 and 40 bytes of stack and finish one after the other, the children’s peak is 40 bytes. If the parent keeps its own 16-byte frame throughout, the combined peak is 56 bytes. A bounded loop can reuse that stack on each iteration even when allocations retained in a region accumulate.
+Resource grades attach ordered algebraic bounds (`@ <= B` or exact `@ == C`) to capabilities so sequential region allocations, nested call-stack frames, and constant-time execution windows compose according to each resource's cost algebra.
 
 <!-- technical-detail -->
 
@@ -622,7 +596,7 @@ For example, if two children need 24 and 40 bytes of stack and finish one after 
 
 ## 5.4 Delay recursion and hide representations
 
-A clock-indexed `Later` delays a recursive observation by one logical step. A clock controls when the observation can be forced and what a recursive definition may capture. A quotient treats multiple representations as one abstract value. For example, two representations of the same key must give the same observable lookup result. Each exported operation needs evidence that it respects the equivalence.
+Guarded clock variables and `Later[k, T]` modalities ensure productive stream and reactive fixpoints without unbounded lookahead, while `quotient Q = repr R modulo eq` hides physical layout choices (such as uncompacted DBSP Z-set runs) behind a checked equivalence relation.
 
 <!-- technical-detail -->
 
@@ -637,7 +611,7 @@ Clock-indexed `Later[k: clock, T]` and substructural `quotient` declarations (`T
 
 ## 5.5 Read the scope of a soundness claim
 
-Progress says a well-typed program in the model is finished or can step. Preservation says a step maintains its typing. Conservation accounts for resource identities across steps. To use one of these results, identify the modeled operations and the assumptions on effects, recursion, and stores. Appendix A identifies which features have been proved together.
+Appendix A mechanizes core progress, preservation, linear exhaustion, second-class borrow exclusivity, zero-`Pin` relative-slot relocation, and operational ghost erasure in separate Lean 4.35 calculi; consult each module's scope table before extending theorem claims to unmodeled compiler passes or hardware.
 
 <!-- technical-detail -->
 
@@ -652,7 +626,7 @@ Appendix A and `REVIEW-STATUS.md` distinguish proved per-fragment models (`Metat
 
 # 6 What happens to an outstanding operation on cancellation?
 
-A service can cancel a read while the device is still writing to its buffer. Continuation fission is a proposal for giving that buffer an owner on either exit, whether the read finishes normally or the service cancels it.
+Cancelling a fiber while an NVMe controller or RDMA NIC is still writing into its stack buffer risks corrupting recycled memory. Chapter 6 proposes continuation fission, `escrow` custody, and `reap` clauses—an unimplemented design extension—to give cancelled operations deterministic cleanup and DMA quarantine.
 
 <!-- technical-detail -->
 
@@ -662,7 +636,7 @@ Per `REVIEW-STATUS.md` (lines 62–64), Continuation Fission is an unimplemented
 
 ## 6.1 Separate normal completion from cancellation
 
-On the normal path a linear write transaction still needs a terminal operation. At an abort edge, the proposal would let a dedicated cleanup action take responsibility. Some actions finish locally. Others must retain storage until an external completion arrives. Giving a value a cleanup rule would preserve the original obligation on ordinary returns.
+Standard `[T-Let]` blocks cancellation or `?` unwinding across any live `linear` obligation (`E0402`). Continuation fission proposes typing a suspended continuation as an additive choice between normal `resume` and an abort-only `reap` path so linear types with explicit reapers can unwind safely.
 
 <!-- technical-detail -->
 
@@ -679,7 +653,7 @@ Monolithic effect systems (`Affect` POPL 2025, Leijen 2018) assign one mode `q` 
 
 ## 6.2 Express custody with escrow and reap
 
-`escrow` marks the place temporarily entrusted to an external operation. A ticket records which storage it protects. A `reap` declaration describes how to discharge that type’s obligation during unwind. For a read into a buffer, the ticket protects the bytes even after the caller loses interest in the result.
+In the proposed syntax, `escrow` lends a buffer to asynchronous hardware I/O under a linear ticket, while a `reap(sink self, ...)` clause inside a `linear struct` specifies infallible cleanup or quarantine steps executed only when an enclosing handler aborts.
 
 <!-- technical-detail -->
 
@@ -692,7 +666,7 @@ The proposal adds `'escrow'` to `PassMode`, `ReapDecl` inside `linear struct` de
 
 ## 6.3 Check both exits at a suspension
 
-A well-formed reaper must account for the fields it consumes and declare its cleanup effects. While an escrow ticket is live, conflicting access to its place stays suspended. At a possible abort, fissioned sequencing computes which owners the cleanup branch must receive. The handler chooses either the resume continuation or the reap continuation. Executing both would give two consumers the same resource.
+Fissioned typing checks that every `reap` body is infallible (`res = linear`), freezes CPU access to `escrow` places until either normal claim or terminal device completion, and consumes the suspended continuation through `.resume(...)` or `.reap()`—never both.
 
 <!-- technical-detail -->
 
@@ -717,7 +691,7 @@ A well-formed reaper must account for the fields it consumes and declare its cle
 
 ## 6.4 Budget for detached storage
 
-`EscrowMem` counts memory that may remain quarantined. `IoReap` accounts for external cleanup work. A service that admits many concurrent reads needs a bound on the sum of buffers that might remain live after cancellations. If another cancellation would exceed the byte budget, the service must wait for storage to return before admitting more work.
+Proposed `EscrowMem` and `IoReap` grades take the maximum across sequentially claimed transfers and the sum across simultaneously in-flight escrows, letting shard admission gates cap total quarantined memory under cancellation storms.
 
 <!-- technical-detail -->
 
@@ -729,7 +703,7 @@ A well-formed reaper must account for the fields it consumes and declare its cle
 
 ## 6.5 Distinguish rollback from external completion
 
-A write-ahead log transaction may roll back its local state immediately. A submitted kernel read needs the original request’s terminal completion. A remote memory transfer may need confirmation from the network interface before the registration can be released.
+Different obligations unwind differently: a local WAL transaction rolls back staged metadata inline (`eff []`), whereas an in-flight `io_uring` read or RDMA memory window detaches an `EscrowCell` until the kernel or NIC posts terminal completion.
 
 <!-- technical-detail -->
 
@@ -771,7 +745,7 @@ eff [Io, IoReap @ <= 1, EscrowMem @ <= 4096, Fail[ReplError], Cancel] {
 
 ## 6.6 Model a choice of continuations
 
-The proposed extraction gives Lean a normal branch and a cleanup branch that share a resource budget. A proof would need to account for every owner on whichever branch actually executes. The chapter’s Lean listing illustrates the intended theorem. External device behavior and completion still need an operational model.
+Under fissioned Lean extraction, each fallible bind lowers to a two-arm state reducer covering both `.ok` continuation and `.error` reaper transitions; `illustrative/ContinuationFission.lean` sketches abstract ticket and place safety lemmas.
 
 <!-- technical-detail -->
 
@@ -790,7 +764,7 @@ Proposed Stage 5B extraction lowers `[T-Let-Fission]` to a two-branch pure state
 
 ## 6.7 Lower the landing pads and preserve compatibility
 
-The proposed compiler walks backward from an abort edge to identify required reapers. An `EscrowCell` separates storage that may outlive the suspended stack. Separate landing pads transfer control to resume or cleanup. Removing cleanup support or raising a public quarantine requirement can break callers that already rely on it. Constant-time detachment and bounded reclamation remain design requirements.
+Proposed lowering places async `escrow` buffers in worker `EscrowCell` slab slots while keeping ordinary locals on 64 KiB Pulse fiber stacks, emitting dual `(resume_ip, reap_ip)` descriptors and treating `reap` removal or `EscrowMem` increases as SemVer-major changes.
 
 <!-- technical-detail -->
 
@@ -798,17 +772,17 @@ Proposed lowering slices live `linear` bindings backward from abort edges in Sta
 
 # 7 Traits, models, macros, and syntax extensions
 
-Pact lets a library define an operation for many types or choose between implementations for one type. Forge lets a library introduce new notation that expands into operations the compiler already checks.
+Vesper Pact provides colorless traits, orphan-checked canonical `impl`s, lexically scoped named `model`s, and stack-lent `dyn` objects, while Vesper Forge provides import-free `sugar` enforestation and sandboxed `wasm32-wasip2` macros.
 
 <!-- technical-detail -->
 
 Vesper Pact unifies synchronous, effectful, and substructural interfaces under a single colorless trait system that pairs orphan-checked canonical implementations with lexically scoped named models and stack-lent trait objects. Vesper Forge provides import-free skeletal enforestation for syntactic sugar alongside sandboxed WebAssembly macros that preserve hygiene and effect ceilings.
 
-Trait coherence, builtin derivations, monomorphization, `dyn` trait and function objects, declarative `macro` rules, and `sugar` expansion are implemented across `crates/vesper-pact`, `crates/vesper-forge`, `src/pact_frontend/`, `src/dyn_trait/`, `src/dyn_fn.rs`, and `src/forge_frontend/`. Per `REVIEW-STATUS.md` (`COMP-01`–`COMP-05`, `TYPE-10`), `wasm32-wasip2` macro provenance gates, `@lean_notation` unexpander synthesis, model-brand ABI transport, and the `std/*` sugar catalogs in §§7.6–7.8 remain design proposals rather than shipped standard-library modules.
+Trait coherence, `@derive(Eq, Ord, Hash)`, monomorphization, `dyn` trait and function objects, declarative `macro` rules, `sugar` enforestation, and `wasm32-wasip2` macro sandboxes are implemented across Vesper-only `crates/vesper-pact/vesper` (active Rust crate retired; `crates/vesper-pact/seed` retained for Stage 0 bootstrap), `crates/vesper-forge/vesper`, `crates/vesper-forge-runner`, and seven flip-gated Vesper passes in the shipped hybrid compiler (`declaration_pass`, `pact_session`, `builtin_wanted`, `deps_pass`, `dyn_fn`, `dyn_trait`, and `sugar`). Per `REVIEW-STATUS.md` (`COMP-01`–`COMP-05`, `TYPE-10`), `wasm32-wasip2` macro provenance gates, `@lean_notation` unexpander synthesis, model-brand ABI transport, and the `std/*` sugar catalogs in §§7.6–7.8 remain design proposals rather than shipped standard-library modules.
 
 ## 7.1 Extend a program without hiding its contracts
 
-An abstraction must preserve who consumes a value, which places change, and what effects occur. A library fold can abstract over a source’s effect row. A macro introducing a write still has to expose the corresponding permission. The caller can then read the access requirements from the signature or macro invocation.
+Abstraction in Vesper never hides ownership, mutation, or authority: traits parameterize over modes and effect rows (`r: eff = []`), named models stamp container types with their ordering brand, and macros cannot introduce ambient capabilities outside the caller's `Loom.toml` ceiling.
 
 <!-- technical-detail -->
 
@@ -816,7 +790,7 @@ Six invariants govern Pact and Forge: colorless `trait` declarations abstract ov
 
 ## 7.2 Abstract over a source and its effects
 
-A source trait can name the item it yields through an associated type. Reading a memory sequence might be pure while reading a socket can suspend. An effect variable stands for the operations needed by each source. A fold also accounts for the effects of its combining function, so the same loop can work with both sources.
+A single `Source[r: eff = []]` trait with `type Item: mod linear` spans pure in-memory slices (`r = []`) and suspending network streams (`r = [Net, Cancel]`), letting generic combinators inline pure loops and yield fibers on I/O without duplicating APIs.
 
 <!-- technical-detail -->
 
@@ -842,7 +816,7 @@ pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
 
 ## 7.3 Pick a canonical implementation or a named model
 
-Coherence gives an implicit trait call a unique implementation. The orphan and overlap rules limit where canonical implementations can be introduced. A named model lets a caller choose explicitly, such as ordering points by horizontal position. A type brand can remember that choice in a container so code cannot accidentally mix incompatible orderings.
+Each `(Trait, Type)` pair admits at most one canonical `impl` globally (`PACT0101` orphan rule, `PACT0102` overlap rejection). When alternate behaviors make sense—such as big-endian wire encoding or reverse key ordering—declare a named `model` and activate it locally with `use model`.
 
 <!-- technical-detail -->
 
@@ -872,7 +846,7 @@ First-class `Box[dyn Trait[args]]` (`affine`, 1-word pointer to `[vtable_ptr, va
 
 ## 7.4 Keep macro names and authority local
 
-Hygiene protects bindings in two directions. A temporary introduced by a macro must keep its own identity. A reference the macro author intended to resolve at definition time must keep that meaning at the call site. The proposed WebAssembly System Interface (WASI) macro boundary limits access to declared inputs, allowing expansion results to be cached by macro and input content.
+Forge macros preserve two-way scope-set hygiene so generated temporaries never collide with caller locals and template paths resolve in the macro's defining module. Procedural `#[wasm_macro]` components run inside fuel-metered `wasm32-wasip2` sandboxes keyed by content digest.
 
 <!-- technical-detail -->
 
@@ -884,7 +858,7 @@ CST identifiers carry `(Symbol, Span, ScopeSet, Option[PreResolvedDefId])`: `Sco
 
 ## 7.5 Parse an extension in two steps
 
-The first parse records a phrase skeleton, including its delimiters and argument positions. After imports resolve, an enforester groups those pieces using the selected sugar declaration. The expansion must honor passing modes and report its effects. If the caller lends a value for reading, the expansion cannot consume it.
+Stage 1 parses custom clauses, dotted operators, and tagged literals into lossless `PhraseSkeleton` CST nodes without consulting imports so Stylus and Lens work immediately; Stage 2 enforests them by precedence and checks `[WF-SugarPass]` so an `in` hole never mutates or consumes its argument.
 
 <!-- technical-detail -->
 
@@ -922,9 +896,7 @@ pub sugar defer : stmt {
 
 ## 7.6 Recognize the proposed standard sugar
 
-`errdefer` attaches cleanup to an error path. `ensure` checks a condition and raises the supplied error if the check fails. `guard let` binds a matching value and sends the unmatched case down an exit path. `emplace` initializes a destination, `swap` exchanges owners, and `scratch` scopes temporary storage. `par` groups concurrent work, `within` supplies a timeout and a recovery arm, and `holding` brackets acquisition and release of a guard.
-
-`bits{…}` describes a bit layout, `ghost calc` chains proof steps, and elementwise operators apply a scalar operation across lanes. The proposed library forms all expand into operations in the checked core.
+The manuscript's proposed `std/*` control and memory sugar catalog—including `errdefer`, `ensure`, `guard let`, `emplace`, `scratch`, `holding`, `par`, `within`, `bits{...}`, and `ghost calc`—desugars concisely into core handlers, regions, and projections.
 
 <!-- technical-detail -->
 
@@ -968,9 +940,7 @@ pub sugar par : expr emits eff [Scope] {
 
 ## 7.7 Read domain-specific sugar by its expansion
 
-`send` and `recv` advance a session endpoint to its next protocol state, and `close` consumes the final endpoint. `transact` proposes rollback for opted-in mutations. `morph` rewrites a uniquely owned tree node in place. `ct_if` expresses a secret-dependent selection subject to timing checks. `modify_reg` groups appropriate device register updates into a write.
-
-A loop invariant states what each iteration preserves. A decreases clause names a quantity that makes progress toward termination. A `zset` comprehension builds weighted stream records. Expanding the shorthand leaves those permission checks and proof obligations in place.
+Proposed domain sugar—such as session-typed `send`/`recv`, snapshot `transact`, constant-time `ct_if`, `@fip` enum `morph`, MMIO `modify_reg`, DBSP `zset{...}`, and verified `while ... invariant ... decreases` loops—expands into ordinary checked calls so no domain bypasses PCG or capability rules.
 
 <!-- technical-detail -->
 
@@ -1023,9 +993,7 @@ pub sugar while_verified : expr {
 
 ## 7.8 Decode shorthand for common tasks
 
-The readability proposals include tagged literals for bytes, durations, addresses, and regular expressions. Formatting and logging tags describe where values go. Pipeline placeholders show where the previous result becomes an argument. `race` chooses a completion, and `retry` carries a clock effect when it waits between attempts.
-
-Collection folds such as `sum` and `any` express accumulation. `lanes` handles a vector tail. `update` describes changes to a copyable record, and `transition` names a typestate change. An assertion can name its supporting lemma. Test and property declarations register examples or generators. The language guide shows the test syntax that runs in this checkout.
+Proposed readability shorthand covers compile-time validated tagged literals (`hex"..."`, `dur"..."`), `|>` pipe placeholders, `race` and `retry` clauses, zero-allocation `sum{...}` folds, SIMD `lanes` loops, functional `update`, and `assert ... because` proof hints.
 
 <!-- technical-detail -->
 
@@ -1062,11 +1030,11 @@ pub sugar sum : tag {
 
 ## 7.9 From a phrase to a resolved call
 
-The trait solver records goals so repeated or recursive lookups can share work. The enforester selects the syntax rule for a phrase. The hygiene engine preserves identifier identity through expansion. When debugging an unexpected call, inspect which rule expanded, which names it bound, and which implementation the resulting call selected.
+During compilation, Forge expands skeletons and enforces hygiene, pass-mode floors, and anti-smuggling capability bounds before Pact's tabled SLG solver resolves canonical `impl`s, lexical `model` brands, and `dyn` vtables.
 
 <!-- technical-detail -->
 
-`crates/vesper-forge` expands `PhraseSkeleton` nodes, checks `HolePassFloor` (`[WF-SugarPass]`), verifies Flatt subset hygiene (`HygienicIdent::can_bind_local`), and audits pre-resolved macro definitions against `macro_emits_effects` and `CapabilityCeiling` (`verify_macro_anti_smuggling`), before `crates/vesper-pact` memoizes canonicalized trait goals (`ModelBrand`, `CanonicalTraitGoal`) and enforces orphan/overlap coherence (`PACT0101`, `PACT0102`).
+`crates/vesper-forge/vesper` (with `crates/vesper-forge/seed` and `crates/vesper-forge-runner`) expands `PhraseSkeleton` nodes, checks `HolePassFloor` (`[WF-SugarPass]`), verifies Flatt subset hygiene (`HygienicIdent::can_bind_local`), and audits pre-resolved macro definitions against `macro_emits_effects` and `CapabilityCeiling` (`verify_macro_anti_smuggling`), before Vesper-only `crates/vesper-pact/vesper` (`@vesper/check-pact`) memoizes canonicalized SLG trait goals (`ModelBrand`, `CanonicalTraitGoal`) and enforces orphan/overlap coherence (`PACT0101`, `PACT0102`).
 
     // crates/vesper-pact: SLG tabled goal canonicalization and orphan/brand checking
     pub enum ModelBrand { Canonical { trait_id: TraitId }, Named { model_id: ModelId } }

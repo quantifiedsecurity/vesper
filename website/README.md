@@ -1,45 +1,55 @@
 # Vesper website
 
-The public language website at **https://vesper-lang.org/**. It compares Vesper with Rust using programs and rejection cases from the repository. The published specification describes the full language design.
+Source for the public language website at **https://vesper-lang.org/**. The site pairs runnable repository examples and rejected checker fixtures with interactive browser lessons, two-layer companion guides for all 44 chapters and 2 appendices of the specification manuscript, and the complete HTML and PDF editions of the specification.
 
-## Build
+## Build locally
 
-Use Node.js 22 or newer, Typst 0.15.1, and the repository’s Rust toolchain. Build the Vesper CLI and Chroma before building the site. Set `VESPER_BIN` or `TYPST_BIN` if either executable is in a different location.
+Use Node.js 22 or newer, Typst 0.15.1, and the repository’s pinned Rust toolchain. Build the shipped hybrid compiler (`vesper` / `vesper-hybrid`) and the Chroma highlighter (`vesper-highlight`) first, and point `VESPER_BIN` at the built compiler binary if it is not at `target/debug/vesper` (set `TYPST_BIN` if `typst` is not on `PATH`).
+
+With Cargo:
 
 ```sh
-cargo build --locked -p vesper -p vesper-tools --bin vesper --bin vesper-highlight
+cargo build --locked -p vesper-hybrid --features gated-default -p vesper-tools --bin vesper-hybrid --bin vesper-highlight
 rustup target add wasm32-unknown-unknown
 cd website
-npm run build:wasm
-npm run build
+VESPER_BIN=../target/debug/vesper-hybrid npm run build:wasm
+VESPER_BIN=../target/debug/vesper-hybrid npm run build
 npm run check
 ```
 
-Serve `website/dist` using any static HTTP server. The build keeps repository downloads byte-for-byte and runs Chroma on Vesper listings. To annotate an intentional failure, add the expected code to its fence (`~~~vesper E0302`) or listing (`data-error="E0302"`). The build checks the example and uses the reported span. The tabs and theme switch use `site.js`. Readers can see both tab panels with scripts disabled.
+Or with Bazel and Aspect (matching `.github/workflows/website.yml`, including the Stage 2 tour comparison):
 
-`index.html` holds the comparison, compiler overview and build guide. `site.css` defines the responsive layout and themes. `site.js` handles the theme switch and clipboard. The field table uses the starting values and updates in `examples/projections.ves`. The Vesper mark and favicon use Appendix B’s original geometry.
+```sh
+git lfs pull
+bazel build //:vesper_shipped //crates/vesper-tools:bin/vesper-highlight
+aspect bootstrap stage2 -- core packages/vesper-tour target/vesper-tour-stage2.wasm
+rustup target add wasm32-unknown-unknown
+cd website
+npm run build:wasm
+VESPER_BIN=../bazel-bin/shipped/vesper npm run build
+VESPER_TOUR_STAGE2=../target/vesper-tour-stage2.wasm npm run check
+```
 
-The [language guide](language.html) is a standalone HTML page. Its table of contents links directly to worked examples. Edit the guide in place and run the website checks to validate its links and section IDs.
+Serve `website/dist` with any static HTTP server. During `npm run build`, `scripts/build.mjs` copies `examples/{transaction,projections,checked_math}.ves` byte-for-byte, runs `vesper highlight --html` across every `<code data-lang="vesper">` listing, and invokes `vesper check --json` on intentional failure listings annotated with `~~~vesper EXXXX` or `data-error="EXXXX"` to render exact primary and secondary source spans. Tabs and the Dusk/Dawn theme toggle degrade cleanly when JavaScript is disabled.
 
-Edit the [guided tour](tour.md) to update the lessons at `/tour/`. Use a level-one heading for each subject and a level-two heading for each step. Fence listings with `~~~vesper` or `~~~sh`. The build generates a static page per step with a contents menu and previous and next links.
+## Site structure
 
-The documentation homepage is published at `/docs/`. Edit the lessons in [the eight documentation parts](docs/). Use a level-one heading for a chapter or appendix and a level-two heading for each numbered section. Keep the manuscript number before each plain-language heading. Blank lines separate paragraphs, backticks mark inline code, four spaces indent a trace, and `~~~vesper` fences enclose Vesper source.
+- `index.html`: Landing page featuring the interactive `Broker` field-projection figure, three-tab Rust comparison, repository source explorer, five-stage hybrid/Stage-2/Lean toolchain overview, and Bazel/Cargo quickstart.
+- `language.html`: Standalone single-page language guide covering functions, loops, patterns, modal ownership, parameter projections, lexical effects, closures, generics, Pact traits and named models, test sugar, Forge macros and `sugar`, numeric/string/array/sequence contracts, Strata regions and `@fip`, `ModeVec` axes, `dyn` objects, Loom packages and `.ves` scripts, Bridge `.vsys` FFI, and parallel/SIMD/tensor types.
+- `tour.md`: Authoring source for `/tour/`. Each `# Subject` groups `## Step Title` lessons compiled into static pages with progressive Wasm enhancement (`tour-editor.js`) and static fallback listings (`movedLessons` in `scripts/tour.mjs` preserves redirects for retired slugs).
+- `docs/part-1.md` .. `docs/part-8.md`: Two-layer companion guides (concise plain-language summary plus expandable `<!-- technical-detail -->` notes) for Parts I–VIII (Chapters 1–44 and Appendices A–B). Every manuscript heading and numbered section in `docs/manuscript/content.typ` must appear in order; `publishedId` in `scripts/docs.mjs` maps Chapters 25 and 26 to `chapter-tempest.html` and `chapter-anvil.html` while keeping existing URLs stable for subsequent chapters.
 
-The build produces static chapter guides, a search index for the guides and tour, and a sitemap without retired tour URLs. It uses printed numbers and Typst labels to link each chapter or section to both the HTML and PDF editions. Docs search requires JavaScript. Contents, listings, and reference links work without it.
+## Browser tour Wasm (`vesper-tour.wasm`)
 
-## Browser compiler
+`npm run build:wasm` compiles `website/wasm` (`wasm32-unknown-unknown`) into `dist/vesper-tour.wasm`. The browser Web Worker (`tour-worker.js`) runs Vesper’s lossless parser, bounded checker, one-shot effect evaluator, Stylus formatter, Forge macro/sugar expander, Lean 4 model extractor, and table-driven test runner with bounded source size, evaluation fuel, and wall-clock timeouts—importing zero host clock, filesystem, or network APIs.
 
-Install the browser target with `rustup target add wasm32-unknown-unknown`, then run `npm run build:wasm` from `website` before `npm run build`. The site copies the Wasm module into `dist`. Serve the directory with a static HTTP server and open `/tour/`.
+In CI (`website.yml`), `@vesper/tour` (`packages/vesper-tour`) is also compiled by the self-hosted Stage 2 WebAssembly seed (`aspect bootstrap stage2`) and compared against `vesper-tour.wasm` across every tour lesson via `scripts/compare-tour.mjs`.
 
-The worker uses Vesper’s parser, bounded checker, evaluator, Forge, Lean extractor, and formatter. Chroma adds semantic highlighting when the original source checks and falls back to syntax highlighting for incomplete source. Repair lessons show one starting program and disclose the solution separately. Unit tests and selected table rows run through Vesper’s test discovery and evaluator. The worker has a source size limit, evaluation fuel, and a time limit. It has no host clock, filesystem, or native JIT imports.
+## Deployment and custom domain
 
-## Publish
+`.github/workflows/website.yml` builds the shipped compiler, rebuilds `vesper-specification.pdf` with Typst 0.15.1, verifies the Stage 2 tour module, runs `npm run check`, and deploys `website/dist` to GitHub Pages on pushes to `main` via OIDC.
 
-`.github/workflows/website.yml` builds and checks the site on relevant pull requests. Pushes to `main` publish the built artifact to GitHub Pages, with the `github-pages` environment and OIDC. Changes to the included compiler examples also rebuild the site. The workflow can be run manually.
-
-GitHub Pages uses the custom domain `vesper-lang.org`; `CNAME`, canonical URLs, the sitemap and share metadata all use that domain.
-
-Cloudflare DNS (DNS only, proxy disabled):
+GitHub Pages serves **https://vesper-lang.org/** (`CNAME`, canonical links, `sitemap.xml`, and Open Graph metadata all target the apex domain). Cloudflare DNS records (DNS-only, proxy disabled):
 
 | Type | Name | Target |
 | --- | --- | --- |
@@ -53,10 +63,6 @@ Cloudflare DNS (DNS only, proxy disabled):
 | AAAA | @ | 2606:50c0:8003::153 |
 | CNAME | www | robot-head.github.io |
 
-GitHub Pages provisions the TLS certificate; HTTPS is enforced for the configured domain. The www hostname redirects to the canonical apex domain. See [GitHub's custom-domain documentation](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site).
+## Specification manuscript
 
-## Language manuscript
-
-The Specification and Read the design links open `/vesper-specification.pdf`. This is the complete, searchable Typst manuscript spanning Parts I–VIII (Chapters 1–44 and Appendices A and B), with linked contents, PDF bookmarks, and internal cross-references. Editable sources and provenance are in `docs/manuscript/`.
-
-GitHub Pages CI rebuilds the PDF with Typst 0.15.1 and the bundled fonts. Local builds use the checked-in PDF. The site build generates `/docs/reference.html` from the same source using `docs/manuscript/web.typ`. It validates the manuscript links, listings, and inference rules. See `docs/manuscript/README.md` for PDF verification.
+Navigation links labeled **Specification PDF** and **Read the design** open `/vesper-specification.pdf`, compiled from `docs/manuscript/main.typ` (29 November 2026 edition, 290 pages, Parts I–VIII, Chapters 1–44, Appendices A and B). `scripts/reference.mjs` exports `docs/manuscript/web.typ` to `/docs/reference.html` and verifies listing and inference-rule parity against `docs/manuscript/content.typ`. Run `aspect manuscript test` and `aspect manuscript verify` to execute the full PDF publication gates; never edit `docs/manuscript/` without owner review (`AGENTS.md`).

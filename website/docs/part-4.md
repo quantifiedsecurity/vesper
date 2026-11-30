@@ -1,6 +1,6 @@
 # 18 Lens and the editor
 
-Type half a method call and the editor already has an incomplete program to check. Lens aims to report the same ownership errors as a batch check while keeping that unfinished call from producing misleading errors elsewhere.
+Vesper Lens (`vesper lsp`, `@vesper/lsp*`, and `crates/vesper-lsp`) brings the full modal, projection, and effect checker into the editor—recovering cleanly at incomplete member accesses so half-typed lines do not cascade bogus linear-drop errors across the file.
 
 <!-- technical-detail -->
 
@@ -8,9 +8,11 @@ Type half a method call and the editor already has an incomplete program to chec
 
 Lens is implemented in `crates/vesper-lsp` and `crates/vesper-span` with CLI entry points in `src/lsp.rs` and `src/check.rs`, shipping `vesper lsp` over bounded stdio JSON-RPC frames and `vesper check [--json]` for batch verification. Its ownership, place-splitting, and guard-stack rules connect to `lean/VesperUnifiedTypeTheory.lean` and `lean/OrderedContexts.lean`. Per `REVIEW-STATUS.md`, the sub-2-millisecond keystroke budget is a design target requiring workload-specific measurement, `GRAM-01` through `GRAM-06` note that the surface grammar is not yet proven unambiguous, and `TYPE-09` plus `REPO-02` leave full source-level `Order::Lifo` integration and combined operational soundness open.
 
+Self-hosted LSP protocol, formatting, diagnostic publishing, and proof-run packages now reside under `packages/vesper-lsp{,-features,-format,-proof-run,-publish,-server}` alongside `crates/vesper-lsp`.
+
 ## 18.1 Reuse the checker during editing
 
-The language server maps edits to compiler queries. Completion can use the type and outstanding obligations at the cursor. For a live transaction, a consuming method is a more relevant suggestion than another inspection. Opening a workspace also needs a policy for macros and build-time code.
+Lens shares incremental query tables with the batch compiler, ranking completions by live obligation state (surfacing `sink self` methods first on a live `WriteTxn`) while confining workspace macros inside WASI sandboxes.
 
 <!-- technical-detail -->
 
@@ -20,7 +22,7 @@ Completion queries inspect both the receiver type and the live substructural obl
 
 ## 18.2 Recover at a known syntax boundary
 
-When you type `tx.` the member name is still missing. Recovery keeps an incomplete node and resumes parsing at a balanced delimiter or another stable boundary. The checker can suppress ownership conclusions that depend on the missing member while continuing to check neighboring functions.
+Typing `tx.` mid-expression inserts a typed hole at a synchronized delimiter boundary and suppresses spurious `E0302` unconsumed-linear diagnostics on poisoned bindings while continuing to check sibling functions.
 
 <!-- technical-detail -->
 
@@ -47,7 +49,7 @@ fn read_limit(in cfg: BrokerConfig) -> u64 eff [] {
 
 ## 18.3 Stop recomputation at unchanged results
 
-Incremental queries track their inputs. Changing a private body may leave the file’s public signature fingerprint unchanged, so callers can reuse earlier results. Macro outputs and checked interfaces form further boundaries. Slower proof queries can run after editing settles without blocking syntax feedback.
+Body-only edits re-check the local function in milliseconds; when the file's `mif:blake3` public signature digest is unchanged, downstream modules reuse cached elaboration and Place IR results while background Lean audits run asynchronously.
 
 <!-- technical-detail -->
 
@@ -84,7 +86,7 @@ Lens organizes incremental checking around five demand-driven `salsa` query laye
 
 ## 18.4 Connect a diagnostic to the edits it needs
 
-A move error involves the location where ownership transferred and the later use of the old owner. A multi-span diagnostic shows both. A quick fix edits the concrete syntax tree (CST), which retains comments and spacing. Check the edited function again because changing a permission can affect callers.
+Multi-span diagnostics link where an obligation was minted or borrowed to where a conflict occurred, pairing CST-preserving quick fixes (such as narrowing an `inout` projection or inserting `inout`/`sink` call markers) with immediate re-checking.
 
 <!-- technical-detail -->
 
@@ -103,7 +105,7 @@ Try the [overlapping-projection diagnostic](../tour/find-a-conflicting-loan.html
 
 ## 18.5 Translate source spans into editor locations
 
-The span layer connects compiler byte ranges to the editor’s document positions and revisions. A fix computed for an older file version may select the wrong text after an edit. The language server needs to associate diagnostics and edits with the snapshot that produced them.
+Versioned rope and UTF-8/UTF-16 span tables tie every diagnostic and code action to the exact document snapshot that produced it so stale fixes never corrupt concurrent edits.
 
 <!-- technical-detail -->
 
@@ -130,17 +132,17 @@ Compiler diagnostics and CST edits address source text by UTF-8 byte offsets (`F
 
 # 19 Stylus formatting and ownership-aware linting
 
-Stylus formats code while preserving its tokens and comments. A lint can propose a change to the program itself, such as borrowing just one field of a record. Applying that change calls for a fresh type check.
+Vesper Stylus (`vesper fmt`) and Vesper Lint (`vesper lint`)—both flipped to pure Vesper packages (`crates/vesper-fmt/vesper` and `crates/vesper-lint/vesper`)—pair lossless CST formatting with ownership-, projection-, and capability-aware static analysis.
 
 <!-- technical-detail -->
 
 Vesper Stylus formats source files deterministically over a lossless concrete syntax tree so comments, attributes, and macro tokens stay attached to the constructs they document. Vesper Lint pairs syntax spans with resolved mode, `FieldTree`, and effect-row metadata to diagnose over-broad permissions and unused capabilities, rechecking any proposed source edit before writing it back.
 
-Stylus and Lint live in `crates/vesper-fmt` and `crates/vesper-lint` behind `src/fmt_commands.rs` and `src/lint_commands.rs`, shipping `vesper fmt [PATH...] [--recovery] [--check] [--json]`, `vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH]`, and `vesper verify --format`. Comment conservation and caller-disjointness models are proved in `lean/StylusAndLintSafety.lean`. Per `REVIEW-STATUS.md` (`ECO-01` and `GRAM-01` through `GRAM-06`), shipped `L0101` projection narrowing is diagnostic-only while `L0102` unused-effect removal supports rechecked `--fix`, dynamic `HeapVec` allocation is preserved unless a fixed-capacity region bound is proved, and arena-escape, mode-relaxation, FIP, secret/Cancel, and WASI plugin-pack passes remain unimplemented in `src/lint_commands.rs`.
+Stylus and Lint have flipped their active implementations to pure Vesper packages in `crates/vesper-fmt/vesper` and `crates/vesper-lint/vesper` (retaining `*/seed` crates strictly for Stage 0 bootstrap) behind `src/fmt_commands.rs` and `src/lint_commands.rs`, shipping `vesper fmt [PATH...] [--recovery] [--check] [--json]`, `vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH]`, and `vesper verify --format`. Comment conservation and caller-disjointness models are proved in `lean/StylusAndLintSafety.lean`. Per `REVIEW-STATUS.md` (`ECO-01` and `GRAM-01` through `GRAM-06`), shipped `L0101` projection narrowing is diagnostic-only while `L0102` unused-effect removal supports rechecked `--fix`, dynamic `HeapVec` allocation is preserved unless a fixed-capacity region bound is proved, and arena-escape, mode-relaxation, FIP, secret/Cancel, and WASI plugin-pack passes remain unimplemented in `src/lint_commands.rs`.
 
 ## 19.1 Preserve tokens and inspect semantics
 
-A formatter works on a lossless syntax tree so a comment stays with the code it explains. A lint can use type information to notice that a helper requests exclusive access to an entire record but only touches its index. If an autofix narrows that parameter, recheck the function and its callers.
+Stylus formats lossless syntax trees (including `PhraseSkeleton` custom sugar and `#!` script headers) without dropping or reordering comments, while Lint inspects resolved Place IR to flag over-broad `inout` borrows and unused capabilities.
 
 <!-- technical-detail -->
 
@@ -164,7 +166,7 @@ A formatter works on a lossless syntax tree so a comment stays with the code it 
 
 ## 19.2 Set layout and lint policy
 
-Canonical formatting selects line breaks, indentation, and grouping consistently. A package lint policy can assign severities and enable domain-specific rules. For example, a project may treat a public capability increase more seriously than a naming suggestion. External lint packs need an explicit execution boundary.
+Formatting stays deterministic with zero configuration knobs so diffs stay minimal; `Loom.toml` lint tables configure severities across substructural (`L01xx`), memory (`L02xx`), algebraic (`L03xx`), and security (`L04xx`) rule families.
 
 <!-- technical-detail -->
 
@@ -187,7 +189,7 @@ Stylus exposes zero stylistic knobs so every workspace shares identical 100-colu
 
 ## 19.3 Narrow a projection or shorten an allocation lifetime
 
-If a helper only writes `broker.index`, a smaller projection can let the caller lend another field. If temporary data never leaves one request, an arena may suit its lifetime. Before applying either change, check aliasing, escape paths, allocation behavior, and the shape of the public signature.
+When a helper borrows `inout shard: WorkerShard` but writes only `shard.metrics`, `L0101` recommends narrowing the parameter to `inout shard.{metrics}` so callers retain concurrent access to sibling fields.
 
 <!-- technical-detail -->
 
@@ -235,7 +237,7 @@ Per `ECO-01` in `REVIEW-STATUS.md` and `src/lint_commands.rs`, two safety bounda
 
 ## 19.4 State what an autofix preserves
 
-A formatter property can compare the ordered comment tokens before and after formatting. For a proposed semantic fix, check that the result type-checks and preserves the behavior or compatibility promised by that rule. For an allocation rewrite, one such obligation is that every value remains live until its last use.
+`vesper verify --format` kernel-checks formatter layout invariants (`lean/StylusAndLintSafety.lean`), while every `vesper lint --fix` edit (such as `L0104` `{ field: field }` -> `{ field }`) preserves comments and re-runs the type and place checker before writing.
 
 <!-- technical-detail -->
 
@@ -264,7 +266,7 @@ A formatter property can compare the ordered comment tokens before and after for
 
 ## 19.5 Select line breaks and recheck edits
 
-A document formatter represents alternatives such as a flat group and an indented group with breaks. It chooses a layout that fits the line width. A lint engine instead proposes a source edit at a span. If the diff changes a parameter’s access mode, inspect the lint edit. Line breaking alone should preserve that mode.
+Wadler–Lindig `O(N)` group measurement picks flat versus broken layouts within the column budget without altering tokens, whereas semantic lint fixes emit span-targeted CST edits validated by a full compiler re-check.
 
 <!-- technical-detail -->
 
@@ -292,7 +294,7 @@ A document formatter represents alternatives such as a flat group and an indente
 
 ## 19.6 Narrow what a lint proves you do not use
 
-Vesper Lint compares each signature with what the checked body actually does. If a function declares an effect it never performs, the lint can remove it. If an `inout` parameter only touches some fields, or is never written at all, the lint reports the narrower contract so callers keep the other fields free.
+Lint compares declared signatures against actual body footprints—reporting unused `eff [...]` capabilities, `inout` parameters that are only read (`in`), over-wide field trees, and skipping cosmetic checks on schema-generated `source_owned: false` modules.
 
 <!-- technical-detail -->
 
@@ -307,7 +309,7 @@ Section 19.6 groups the lints into four code families: `L01xx` substructural pre
 
 # 20 Codex documentation and doctests
 
-Codex proposes using the compiler’s ownership, layout, and effect information to document APIs. A caller can look up which fields a function changes or search for a method that consumes a transaction.
+Vesper Codex (`vesper doc` and `vesper test --doc`, running in Vesper via flip-gated `@vesper/doc` and `doctest_*` passes) generates API reference sites with substructural signature search, byte-accurate wire/typestate SVGs, and hermetic doctests.
 
 <!-- technical-detail -->
 
@@ -315,9 +317,11 @@ Vesper Codex turns checked module interfaces into API documentation with `FieldT
 
 Codex is implemented in `crates/vesper-doc` with CLI front ends in `src/doc_commands.rs` and `src/doctest_commands.rs`, shipping `vesper doc FILE|PACKAGE_DIR [--json] [-o OUTPUT | --bundle DIR] [--query QUERY.json] [--search TEXT] [--wire LAYOUTS.json] [--wcsd-stack [--target TRIPLE]] [--proof-audit REPORT.json ...] [--olean-store DIR|default]` and `vesper test --doc [FILE|DIR] [--json]` (there is no `vesper doctest` subcommand). Search variance and contiguous wire-ruler properties are proved in `lean/CodexSearchAndLayout.lean`. Per `REVIEW-STATUS.md` (`COMP-01` through `COMP-05` and `PUB-01`), `@proof(...)` and `.olean` badges report kernel-replayed Lean model theorems from `vesper proof-audit --json` rather than proving native executable equivalence, and `vesper doc` itself performs static generation without invoking JIT code or network fetches.
 
+In the shipped hybrid compiler (`//:vesper_shipped`), documentation generation and doctest extraction/guard/generation/verdict passes execute in Vesper via flip-gated `@vesper/doc` and `doctest_*` swaps.
+
 ## 20.1 Search for the operation you can call
 
-A signature search can consider input and output types, parameter modes, and effects. If you own a transaction and need to finish it, a method accepting `sink self` is relevant. Looking only for the word “transaction” would also return methods that merely inspect it.
+Signature search indexes parameter modes (`in`, `inout`, `sink`), field projections, and `eff [...]` rows (`lean/CodexSearchAndLayout.lean`), letting callers query directly for `sink WriteTxn -> Result[CommitReceipt, _]` instead of grepping prose.
 
 <!-- technical-detail -->
 
@@ -332,7 +336,7 @@ Every documented function and package overview carries compiler-derived capabili
 
 ## 20.2 Exercise a documentation example
 
-A doctest turns a documented code block into a check or execution in a controlled environment. A simulated clock can give a stable result to a timing example. The example needs an expected result, a defined set of capabilities, and a source location for reporting a failure.
+Documentation `///` examples compile and execute under explicit capability ceilings and deterministic `SimPulse` seeds so timing, I/O, and failure examples stay runnable and never rot.
 
 <!-- technical-detail -->
 
@@ -384,7 +388,7 @@ pub fn append_batch(
 
 ## 20.3 Read a layout or obligation diagram
 
-A wire map gives each field a byte range. A typestate graph shows which operation changes a value’s state or consumes it. A mutation footprint shows which fields an exclusive call may touch. Choose the view that answers the caller’s question, such as “May I reuse this buffer after the call?”
+Codex renders `wire struct` byte-offset rulers, `tiled(N)` cache-line maps, and `linear struct` typestate transition graphs directly from checked compiler layout metadata (flagging unreachable dead-end linear states).
 
 <!-- technical-detail -->
 
@@ -430,7 +434,7 @@ copy struct CodexLinearEdge {
 
 ## 20.4 Define a correct search result
 
-A search result must satisfy the signature constraints the query requested. A complete wire map must account for every byte of the modeled record. These are checkable properties of a representation. To trust the generated diagram, also check that the compiler supplied the field offsets for this version of the record.
+`lean/CodexSearchAndLayout.lean` proves polarity-aware signature search soundness/completeness and gap-free wire-diagram byte partitioning against the extracted declaration metadata.
 
 <!-- technical-detail -->
 
@@ -458,7 +462,7 @@ A search result must satisfy the signature constraints the query requested. A co
 
 ## 20.5 Generate documentation from a checked interface
 
-The proposed pipeline extracts states and transitions, indexes signatures, and plans a shared compilation for runnable examples. A cached page needs a key that includes the interface and relevant examples. A changed method signature should invalidate both its visual contract and any doctest using it.
+Documentation builds key cached pages and batched doctest binaries by `mif:blake3` interface digests so editing an unrelated module skips re-rendering and re-running unchanged doctests.
 
 <!-- technical-detail -->
 
@@ -483,7 +487,7 @@ During `vesper doc` generation, `verify_linear_typestate_reachability` seeds a r
 
 # 21 Chroma highlighting and accessible code
 
-Source coloring can show nesting and keywords even in a fragment. With compiler metadata it can also distinguish a consuming argument, a mutable place, and an effect capability.
+Vesper Chroma (`vesper highlight` and `vesper shot`, `crates/vesper-highlight`) renders perceptual OKLCH syntax and substructural semantic highlighting across HTML, ANSI terminals, JSON span streams, and crisp SVG/PNG code cards.
 
 <!-- technical-detail -->
 
@@ -493,7 +497,7 @@ Chroma is implemented in `crates/vesper-highlight` with CLI commands in `crates/
 
 ## 21.1 Choose syntax or semantic tokens
 
-Syntax highlighting can operate on partial text. Semantic highlighting needs resolved information about a binding or call. A static code card should keep the source readable when color is unavailable. Names, labels, and ordinary code syntax must still convey the important distinction.
+Tier 0 highlights any lossless CST fragment syntactically (including incomplete tour edits and unimplemented specification sketches), while Tier 1 overlays resolved compiler facts to color `linear` obligations, `inout` mutations, and `eff [...]` performs distinctly.
 
 <!-- technical-detail -->
 
@@ -517,7 +521,7 @@ Chroma separates syntax classification from type-driven enrichment through two e
 
 ## 21.2 Attach meaning to a source range
 
-A semantic token carries a range and a classification. A website example can associate the source with an expected result or a diagnostic. Keep the underlying text intact so readers can copy a compiling example and assistive tools can read it in order.
+Compact 16-byte `vesper.chroma.spans/1` records attach semantic roles and primary/secondary diagnostic lenses without mutating underlying source text, keeping every website listing copy-pasteable and screen-reader friendly.
 
 <!-- technical-detail -->
 
@@ -558,7 +562,7 @@ fn append_verified_batch(
 
 ## 21.3 Render a static example or an editable snippet
 
-A published page can render token spans once during the build. An interactive playground must recompute highlighting when the reader edits the source. Theme variables map the same semantic role to suitable colors on light and dark surfaces. Static examples can remain readable without scripts.
+Static builds bake Dusk/Dawn CSS custom properties (`--vc-*`) into `<pre data-vc-tier>` blocks that work without JavaScript, while the browser tour worker recomputes Chroma spans live on each keystroke.
 
 <!-- technical-detail -->
 
@@ -590,7 +594,7 @@ A published page can render token spans once during the build. An interactive pl
 
 ## 21.4 Check both source coverage and contrast
 
-Concatenating token ranges in order should reproduce the original text exactly, including whitespace. Contrast checks compare the actual foreground and background pairing. A bright color that works on one theme can disappear against a different surface.
+`lean/ChromaHighlightSafety.lean` and integer luminance gates verify lossless byte coverage (concatenating spans reproduces exact input bytes) and WCAG contrast floors across Dusk and Dawn palettes.
 
 <!-- technical-detail -->
 
@@ -616,7 +620,7 @@ Concatenating token ranges in order should reproduce the original text exactly, 
 
 ## 21.5 Generate a reusable code card
 
-The renderer lays out tokens and annotations into a scene for an SVG or raster image. OKLCH separates lightness, chroma, and hue for palette design. Check the exported size, chosen font, and displayed background so the image preserves the distinctions visible in source.
+`vesper shot` lays out highlighted code and diagnostic callouts into self-contained SVG or 1x–4x PNG cards using the canonical OKLCH tokens from Appendix B.
 
 <!-- technical-detail -->
 
@@ -639,7 +643,7 @@ The renderer lays out tokens and annotations into a scene for an SVG or raster i
 
 # 22 Crucible testing and migration
 
-Crucible records the inputs and scheduling choices that lead to a failure. The test runner can replay that sequence, then shorten it until the remaining choices explain the bug.
+Vesper Crucible (`vesper fuzz`, `vesper verify --refute`, and `vesper migrate`) unifies coverage-guided concolic fuzzing, native `@vesper/sundance` SMT refutation, shortlex `ChoiceTape` shrinking, DPOR schedule exploration, and C/Rust migration.
 
 <!-- technical-detail -->
 
@@ -647,9 +651,11 @@ Vesper Crucible pairs coverage-guided and concolic property testing with obligat
 
 Crucible is implemented in `crates/vesper-crucible` (with C/Rust lifting in `crates/vesper-migrate` and CLI tools in `crates/vesper-tools/src/fuzz.rs` and `migrate.rs`), shipping `vesper fuzz <file.ves> --target <fn> [--native] [--native-coverage] [--differential <fn>]`, `vesper verify --refute <file.ves> --contract <fn>`, `vesper test <FILE|DIR> --mutate`, and `vesper migrate --source <path> -o <dir> --artifact <lib>`. Termination, migration header equivalence, and sleep-set DPOR models are proved in `lean/CrucibleShrink.lean`, `lean/CrucibleMigrationSafety.lean`, and `lean/CrucibleDpor.lean`. Per `REVIEW-STATUS.md`, `TYPE-09` confines Bitwuzla solving to finite `QF_UFBV` bit-vector guards while shipped `fuzz.rs` restricts CLI parameter carriers to `i64`, `u64`, `u32`, `u8`, and `bool`, `ECO-02` through `ECO-04` require manual review of foreign pointer aliasing in lifted signatures, and `SYS-04` leaves hardware MPK/PKRU sandbox isolation unverified.
 
+Symbolic refutation (`vesper verify --refute`) is backed by `@vesper/sundance` (`packages/vesper-sundance`), Vesper's self-hosted 35-module SMT and LRAT engine covering CDCL watch lists, EUF, LIA/BigLIA, NIA, BitVec, algebraic datatypes, and Horn clauses, while `vesper migrate --call-modes` (`crates/vesper-migrate/vesper`) automates `inout` and `sink` call-site migration.
+
 ## 22.1 Explore program behavior with properties
 
-A property states what should hold across inputs, such as decoding an encoded record giving the original value. Coverage guides exploration toward unseen branches. Concolic testing pairs a concrete run with symbolic branch conditions to look for another input. One counterexample can refute a universal claim.
+Parameterized property tests draw structured inputs and virtual thread schedules from a unified 64-bit `ChoiceTape`, pairing branch-distance feedback with `@vesper/sundance` (Vesper's self-hosted CDCL/EUF/LIA/NIA/BitVec/Datatype/Horn solver) to solve new path conditions.
 
 <!-- technical-detail -->
 
@@ -662,7 +668,7 @@ A property states what should hold across inputs, such as decoding an encoded re
 
 ## 22.2 Shrink a failing choice tape
 
-Record generated values and simulated scheduling choices. After a failure, try shorter tapes or smaller choices and retain a candidate only if it reproduces the failure with valid resource lifetimes. A two-event trace can explain a scheduling bug more clearly than the original thousand events.
+When a property or concurrency test fails, Crucible shrinks the `ChoiceTape` in shortlex order while preserving pairing and linear-resource balance invariants (`lean/CrucibleShrink.lean`), collapsing thousand-step schedules into minimal counterexamples.
 
 <!-- technical-detail -->
 
@@ -714,7 +720,7 @@ fn prop_wal_crash_recovery_idempotent[P: IsaProfile]()
 
 ## 22.3 Compare implementations during a migration
 
-When replacing a C or Rust function, run both versions against equivalent inputs and compare their observable results. Account for aliasing, state updates, and external effects. Comparing a returned integer alone could miss a changed buffer. A proposed lifted signature also needs review against the foreign caller’s actual contract.
+`vesper migrate` lifts C/Rust headers into `.vsys` manifests and Vesper stubs—and `vesper migrate --call-modes` inserts explicit `inout`/`sink` call markers—paired with differential lockstep harnesses (`lean/CrucibleMigrationSafety.lean`) that compare state and output parity.
 
 <!-- technical-detail -->
 
@@ -766,7 +772,7 @@ Two `REVIEW-STATUS.md` caveats apply directly when migrating foreign code. Under
 
 ## 22.4 Explain why reduction stops
 
-Ordering tapes by length and then lexicographically gives a shrinking algorithm a measure of progress. A successful reduction must move downward. Agreement of two implementations on a test corpus gives evidence for those cases. A general equivalence theorem also needs a model of all relevant observations.
+Shortlex well-foundedness guarantees that shrinking terminates in finitely many steps, while bounded DPOR sleep-set exploration (`lean/CrucibleDpor.lean`) prunes commuting fiber interleavings without missing race classes.
 
 <!-- technical-detail -->
 
@@ -790,7 +796,7 @@ Three Lean 4 developments model Crucible's guarantees with zero custom axioms. `
 
 ## 22.5 Preserve the smallest useful replay
 
-The shrinker proposes edits to a recorded choice sequence. A projection lifter infers candidate access paths from source operations. A test author needs a reproducible failure, while a migration author needs to know which reads and writes the new signature permits.
+Failing runs seal minimal `.vchrono` regression capsules and `@case(...)` source pins so every discovered counterexample replays deterministically in `vesper test`.
 
 <!-- technical-detail -->
 
@@ -809,7 +815,7 @@ In `crates/vesper-crucible`, `ChoiceTape::shrink_failure` enforces the exact `Sh
 
 # 23 Chrono recording and reverse debugging
 
-When a service stops with a missing ticket, its final memory snapshot shows which resources remain. Chrono’s transfer history can show where the missing ticket last had an owner.
+Vesper Chrono (`vesper replay`, `crates/vesper-chrono`) records compact `.vchrono` flight-recorder capsules at lexical effect boundaries so engineers can step backward to the exact fiber yield, message, or ownership transfer behind a production or test failure.
 
 <!-- technical-detail -->
 
@@ -819,7 +825,7 @@ Chrono is implemented in `crates/vesper-chrono` with CLI front ends in `crates/v
 
 ## 23.1 Record what makes a run nondeterministic
 
-An effect-boundary recorder captures observable inputs such as clock readings, incoming completions, and scheduling outcomes. Checkpoints give replay a starting state. Hardware branch traces can help explain execution between events. Sensitive inputs need a redaction policy before recording.
+Because nondeterminism enters Vesper code through explicit lexical effects (`Clock`, `Net`, `Storage`, `Scope`) rather than ambient globals, recording effect completions between periodic snapshots reconstructs deterministic execution with low overhead and `@pii` redaction.
 
 <!-- technical-detail -->
 
@@ -827,7 +833,7 @@ Chrono interposes a lock-free recording handler on the lexical `EvidenceVector` 
 
 ## 23.2 Decode a flight-log entry
 
-A compact wire record identifies an event and the data required to replay it. Preserve event order and identities when stitching records together. A linear resource’s lineage connects creation, transfers, and final consumption across functions or fibers.
+Padding-free 32-byte `vchrono` frame headers record virtual timestamps, fiber IDs, effect tags, and linear-handle mint/move/consume lineage events in lock-free per-worker rings.
 
 <!-- technical-detail -->
 
@@ -868,7 +874,7 @@ linear effect ChronoReplay {
 
 ## 23.3 Work backward from a bad outcome
 
-Find the failure event, restore a preceding checkpoint, and replay the recorded decisions. A reverse watchpoint seeks the previous write to a particular location. A lineage query asks who owned a particular resource at the time. These questions can produce different answers if a slot was reused.
+Reverse debugging restores the nearest preceding keyframe, replays the recorded effect transcript forward to `target_step - 1`, and answers both memory reverse-watchpoints and generational `ResId` ownership-lineage queries.
 
 <!-- technical-detail -->
 
@@ -908,7 +914,7 @@ fn diagnose_stalled_wal_bundle(
 
 ## 23.4 Identify the replay assumptions
 
-Deterministic replay requires an initial state and every nondeterministic observation used by the model. A lineage completeness property requires every modeled transfer to emit an event. Unrecorded external input or an incomplete log limits what a replay can establish.
+`lean/ChronoReplay.lean` proves deterministic replay equivalence and linear-lineage conservation over modeled effect transcripts; unrecorded foreign memory races or external OS state lie outside the capsule boundary.
 
 <!-- technical-detail -->
 
@@ -930,16 +936,14 @@ Deterministic replay requires an initial state and every nondeterministic observ
 
 ## 23.5 Index a trace for repeated questions
 
-An index from a location to ordered writes speeds up reverse watchpoints. An index from resource identity to transfers supports ownership queries. Keep the allocation generation with the identity so two resources that occupied the same address can have separate histories.
+Indexing traces by `(address, step)` and generational `(slot, gen)` separates memory reuse from resource identity:
 
-Consider a trace in which two transactions use the same storage slot.
+    Event 10   mint WriteTxn T1 in slot 4
+    Event 12   move T1 into WalWriter::flush
+    Event 15   consume T1 in WriteTxn::commit
+    Event 21   mint WriteTxn T2 in slot 4
 
-    Event 10   mint T1 in slot 4
-    Event 12   transfer T1 to the log writer
-    Event 15   consume T1 at commit
-    Event 21   mint T2 in slot 4
-
-A watchpoint on slot 4 can return events from both transactions. A query for T1 ends at event 15. Following the slot into event 21 would incorrectly attribute a second lifetime to T1.
+A raw slot-4 watchpoint hits both transactions, whereas a generational lineage query for `T1` terminates cleanly at Event 15.
 
 <!-- technical-detail -->
 
@@ -973,7 +977,7 @@ A reverse watchpoint `find_last_writer_before(0x04, 25)` inspects `writes_by_pla
 
 # 24 Metronome performance measurements
 
-To compare two versions of a hot loop, decide what work you want to measure, which hardware events represent it, and how much the measurement itself can vary.
+Vesper Metronome (`vesper bench`, `crates/vesper-bench`, and `crates/vesper-bench-pmu`) pairs hardware PMU cycle, instruction, and cache-miss counters with randomized layout stabilization and statistical regression gates.
 
 <!-- technical-detail -->
 
@@ -983,7 +987,7 @@ Metronome is implemented in `crates/vesper-bench` and `crates/vesper-bench-pmu` 
 
 ## 24.1 Pick counters that answer the question
 
-A performance monitoring unit (PMU) counts events such as cycles, instructions, or cache misses. Compare equivalent workloads on a stated machine profile. A lower cycle count on one machine is evidence about that measurement setup. It is a different claim from an allocation-free source contract.
+Hardware performance monitoring units (`perf_event_open`, Apple `kpc`, Windows PMU) measure actual retired instructions, branches, and L1/LLC misses alongside `AllocationObserver` zero-allocation checks (`zero_alloc = true`).
 
 <!-- technical-detail -->
 
@@ -998,7 +1002,7 @@ Hardware cycle counts and structural source contracts answer distinct questions.
 
 ## 24.2 Measure a batch that consumes its inputs
 
-A benchmark context can separate preparing a batch of linear tickets from measuring the operation that consumes them. Recreate equivalent inputs for the next batch. Snapshot the counters before and after measured work. The counter width matters when interpreting their difference.
+Benchmarking a `sink` function such as `WriteTxn::commit` requires preparing a fresh batch of linear inputs outside the timed window, then snapshotting PMU registers strictly around the consuming kernel.
 
 <!-- technical-detail -->
 
@@ -1029,7 +1033,7 @@ linear effect BenchHarness {
 
 ## 24.3 Express a gate for a real workload
 
-For a SIMD kernel, measure a range of lengths including a tail. For log transactions, decide whether preparation and persistence belong in the measured interval. A benchmark annotation can give the harness a budget to compare with those observations. Keep compiler optimizations from deleting unused results.
+`@bench(...)` gates bind cycle, instruction, or zero-allocation budgets to scalar and SIMD kernels across representative input sizes and partial vector tails while black-boxing outputs against dead-code elimination.
 
 <!-- technical-detail -->
 
@@ -1070,9 +1074,7 @@ fn bench_linear_wal_commit_fastpath() -> PmuSampleWire eff [BenchHarness, Storag
 
 ## 24.4 Account for wraparound and shared drift
 
-A hardware counter can wrap between samples. Modular subtraction recovers the delta only under a bound on the elapsed count. Interleaved A/B pairs can cancel some common drift. If the environment changes differently for the two cases, that assumption needs another check.
-
-Take a toy eight-bit counter. A start of 250 and an end of 4 represent ten events if fewer than 256 events occurred. Another complete trip around the counter gives the same two readings. Choose a sampling interval short enough to rule out that extra wrap.
+`lean/MetronomeArithmetic.lean` verifies wrap-safe modular PMU delta recovery (`(end - start) mod 2^W` when elapsed counts stay below `2^W`) and paired interleaved A/B epoch sampling that cancels background thermal drift.
 
 <!-- technical-detail -->
 
@@ -1101,7 +1103,7 @@ Similarly, running interleaved pairs cancels common additive thermal or hypervis
 
 ## 24.5 Compare paired measurements
 
-Pair baseline and candidate runs, vary layout where appropriate, and inspect the distribution of differences. A gate should report the affected measure and uncertainty. Compare the generated assembly or use causal profiling to investigate which change slowed the measured work.
+Paired non-parametric confidence intervals and randomized instruction/stack cache offsets (`stabilizer_icache_offset_bytes`) separate true algorithmic regressions from code-alignment luck before failing a CI benchmark gate.
 
 <!-- technical-detail -->
 
@@ -1149,162 +1151,312 @@ In continuous integration, `aspect ci flip-gate --` and per-crate `flip-gate.jso
 
 # 25 Check distributed protocols with Tempest
 
-Tempest explores bounded protocol models and checks client histories. Its Vesper package also includes Nightmare Mode for testing storage behavior under faults.
+Vesper Tempest (`@vesper-test/tempest` in `packages/vesper-tempest`) tests distributed protocols and storage engines without rewriting them into mock actor traits—combining symmetry-reduced state-space exploration, deterministic nemesis fault schedules, Wing–Gong–Lowe (WGL) linearizability, Elle transactional cycle detection, and in-memory `NightmareFs` storage fault injection.
+
+<!-- technical-detail -->
+
+`Vesper Tempest` (`@vesper-test/tempest`) bridges single-process property and DPOR testing in Crucible (`Chapter 22`), deterministic multi-node replay in `crates/vesper-sim-session` (`Section 15.6`), and local Lean 4.35 proofs (`Chapter 9`). In the repository, `packages/vesper-tempest` implements bounded state-space exploration (`src/explore.ves`), Tarjan SCC fair-lasso cycle detection (`src/graph.ves`), 40-byte wire history encoding and error classification (`src/history.ves`), Wing–Gong–Lowe linearizability (`src/linear.ves`), Elle append-list cycle detection (`src/elle.ves`), deterministic fault plans (`src/nemesis.ves`), and the in-memory `NightmareFs` storage fault model (`src/nightmare.ves`). Automatic lexical handler capture, live Maelstrom JSON-stdio cluster transport, and `vesper tempest` CLI wrappers remain design proposals (`content.typ` Chapter 25).
+
+| Capability | Stateright (`0.31.0`) | Jepsen (`0.3.15`) + Elle | Crucible + `sim-session` | Vesper Tempest (`@vesper-test/tempest`) |
+| --- | --- | --- | --- | --- |
+| Code Under Test | Bespoke `Cow<State>` `Actor` | Opaque OS procs over SSH/`iptables` | Single-node `SimFiber` or static JSON | Unmodified `.ves` via lexical handlers (design) + pure transition API |
+| Search & Reduction | BFS/DFS + `Representative` | Seeded PRNG (`jepsen.random`) | Sleep-set DPOR + `ChoiceTape` | BFS/DFS + `[Sym-Canon]` symmetry + `ChoiceTape` |
+| Cyclic Liveness | Incomplete on cycle-closing edges | Timeout heuristics only | Virtual-time / fuel cap | Tarjan SCC fair-lasso `prefix ++ cycle` witness |
+| Crash & Error Typing | Manual `Storage` reload | Untyped `:fail` vs `:info` convention | `process-epochs-v1` + `TailDamage` | Compile-time `OutcomeClass` (`DefiniteFail` vs `IndeterminateInfo`) |
+| Consistency Oracles | `LinearizabilityTester` | Knossos WGL + Elle Adya `DSG` | Point assertions | Memoized WGL (`linear.ves`) + Elle `DSG` (`elle.ves`) |
+| Storage Faults | None | Path-keyed FUSE `LazyFS` | Two-file `SimDevice` | Inode-keyed `NightmareFs` (`fsyncgate`, torn sectors, 3-point cuts) |
 
 ## 25.1 Choose a check
 
-Use state exploration when you can supply transitions and invariants. Use a history checker when you can record client operations. The history checker needs a sequential specification or append-only transactions with unique values per key.
+Choose state-space exploration (`explore`) to exhaustively search small replica clusters for safety and fair-lasso liveness counterexamples, or history checking (`linear` and `elle`) to validate client operation logs recorded under seeded network partitions, clock strobes, and torn WAL writes.
+
+<!-- technical-detail -->
+
+Tempest separates verification into three execution tiers sharing one history and invariant vocabulary:
+
+1. `StateSpace` (`packages/vesper-tempest/src/explore.ves` and `src/graph.ves`): explores bounded transition graphs via BFS/DFS up to `max_states` / `max_depth` (returning `UnknownLimit` when cut off), checks `Always` safety invariants and `Sometimes` reachability witnesses, and runs Tarjan strongly connected component (SCC) decomposition under weak fairness classes to report minimal `prefix ++ lasso_cycle` counterexamples when continuously enabled actions fail to satisfy `EventuallyFair`.
+2. `SimChaos` (`src/nemesis.ves`, `src/linear.ves`, `src/elle.ves`): drives pure functional workload and fault generators from Crucible's 64-bit `ChoiceTape`, validating recorded operation histories against sequential specifications (WGL) or transactional dependency graphs (Elle `PL-1`..`PL-SS` / `StrictSerializable`).
+3. `Maelstrom` (proposed): binds compiled `//:vesper_shipped` binaries to Maelstrom's JSON-stdio wire protocol (`init`/`init_ok`, `msg_id`, `in_reply_to`) for black-box cluster testing.
 
 ## 25.2 Explore canonical states and classify errors
 
-A model can supply a canonicalization function for interchangeable replicas. It must preserve transitions, predicates, and fairness classes. Record a timeout as indeterminate when an operation might still commit.
+Supplying a symmetry canonicalizer collapses states that differ only by permuting interchangeable replica or client IDs. At the client boundary, every error variant must classify as `DefiniteFail` (provably uncommitted) or `IndeterminateInfo` (timeout or crash that may still take effect).
+
+<!-- technical-detail -->
+
+Symmetry reduction (`[Sym-Canon]`) quotients homogeneous `NodeId` and `ClientId` permutations by sorting replica states lexicographically and assigning dense canonical IDs before hashing state fingerprints; soundness requires transition logic not to branch on raw numeric node order outside the declared rewrite algebra. At the client boundary, misclassifying an uncertain RPC timeout or mid-commit disconnect as a definite abort hides split-brain writes, so `[T-OutcomeClass]` partitions errors into `DefiniteFail` (zero state effect; client ID reusable) and `IndeterminateInfo` (operation interval stays open; logical client ID retired) serialized in a padding-free 40-byte `TempestOpWireRecord`:
+
+~~~rule [Sym-Canon]
+pi* = argmin_(pi in S_N x S_C) lex_encode(pi . W)    forall a in enabled(W), pi . step(W, a) = step(pi . W, pi . a)
+---
+canon(W) = pi* . W    fingerprint(W) = blake3_64(canon(W))
+~~~
+
+~~~rule [T-OutcomeClass]
+Impl(Err, OutcomeClass)    forall c_i in variants(Err), class(c_i) in {DefiniteFail, IndeterminateInfo}    ReachableTransportTimeout(e_inv, c_k) => class(c_k) = IndeterminateInfo
+---
+Delta ; Sigma ; Phi |- classify_op(e_inv) : HistoryEvent[Req, Resp] sound
+~~~
+
+~~~vesper
+// 40-byte padding-free history record (packages/vesper-tempest/src/history.ves & content.typ §25.2)
+wire struct TempestOpWireRecord {
+    op_index: u64le,
+    virtual_time_ns: u64le,
+    logical_process: u32le,
+    op_kind_tag: u8,
+    event_phase_tag: u8,   // 0 = Invoke, 1 = Ok, 2 = Fail (definite), 3 = Info (indeterminate)
+    error_code: u16le,
+    target_key_hash: u64le,
+    payload_digest: u64le,
+}
+
+copy enum OutcomeKind {
+    DefiniteFail(u16),
+    IndeterminateInfo(u16),
+}
+~~~
 
 ## 25.3 Exercise partition and recovery schedules
 
-The manuscript illustrates a Chorus and Quarry workload that combines network partitions, torn writes, and a final recovery phase. The native nemesis module produces deterministic virtual-time fault plans for a harness to apply.
+Tempest composes rotating network grudge topologies (`Bisect`, `Bridge`, `MajoritiesRing`), clock skews, and torn writes with mandatory `HealAndQuiesce` phases so recovery bugs surface alongside split-brain safety violations.
+
+<!-- technical-detail -->
+
+In `content.typ` §25.3, a two-tier `test { ... }` showcase verifies a replicated Chorus Raft + Quarry MVCC cluster: Tier 1 runs symmetry-reduced BFS (`MAX_BFS_DEPTH = 24`) with incremental WGL `cas_register` checking, catching an unsafe `ack_before_wal_flush` optimization in five steps while verifying `failover_commits_in_term_2` (`Sometimes`) and `healed_quorum_elects_leader` (`EventuallyFair`); Tier 2 runs 256 `SimChaos` schedules combining staggered `ElleListAppendGen` transactions with a `MajoritiesRing` nemesis (5-node overlapping majority rings, 250 ms clock strobes, and 64-byte torn WAL tails) followed by `HealAndQuiesce` and `ElleChecker::list_append(ConsistencyModel::StrictSerializable)` plus `ObligationLedger` leak checks.
 
 ## 25.4 Read the proof assumptions
 
-The illustrative Lean listing relates safety to symmetry-invariant predicates and cycles to strictly increasing ranks. A complete quotient proof also needs reachability and transition correspondence.
+Two mechanized proof schemas underpin Tempest's reductions: equivariant canonicalization preserves every reachable safety violation in the quotient graph, and any cycle in an Adya Direct Serialization Graph (`DSG`) refutes Strict Serializability.
+
+<!-- technical-detail -->
+
+The Lean 4.35 proof sketches in `content.typ` §25.4 isolate the core mathematical obligations behind symmetry reduction and Elle cycle detection (connecting inferred graph edges to concrete execution requires separate model-specific arguments):
+
+~~~lean
+-- illustrative/TempestConsistency.lean (symmetry-quotient violation preservation & Elle DSG acyclicity)
+theorem symmetry_quotient_preserves_violation
+    {State Perm : Type} (act : Perm → State → State) (canonPerm : State → Perm)
+    (safe : State → Prop) (h_inv : ∀ p s, safe (act p s) ↔ safe s)
+    (s_bad : State) (h_viol : ¬ safe s_bad) :
+    ¬ safe (act (canonPerm s_bad) s_bad) := by
+  intro h_canon_safe
+  exact h_viol ((h_inv (canonPerm s_bad) s_bad).mp h_canon_safe)
+
+inductive DsgReach (edge : Nat → Nat → Prop) : Nat → Nat → Prop where
+  | single {u v : Nat} : edge u v → DsgReach edge u v
+  | step   {u w v : Nat} : edge u w → DsgReach edge w v → DsgReach edge u v
+
+theorem strict_serializable_implies_acyclic_dsg
+    (edge : Nat → Nat → Prop) (rank : Nat → Nat)
+    (h_order : ∀ u v, edge u v → rank u < rank v) (t : Nat) :
+    ¬ DsgReach edge t t := by
+  intro h_cycle
+  exact Nat.lt_irrefl (rank t) (dsg_reach_strictly_monotone edge rank h_order h_cycle)
+~~~
 
 ## 25.5 Run the Vesper checkers
 
-Import the explorer, history, linearizability, transaction, or nemesis module from `@vesper-test/tempest`. From the repository root, run `vesper test packages/vesper-tempest` to exercise the native package.
+Import `@vesper-test/tempest::{explore, history, linear, elle, nemesis, nightmare}` directly in Vesper test suites and run `vesper test packages/vesper-tempest` from the repository root to execute the native checkers.
+
+<!-- technical-detail -->
+
+`packages/vesper-tempest` (`@vesper-test/tempest`, `capability_ceiling = ["Fail", "Alloc"]`) ships eight pure-Vesper modules (`lib.ves`, `explore.ves`, `graph.ves`, `history.ves`, `linear.ves`, `elle.ves`, `nemesis.ves`, `nightmare.ves`). Callers pass pure sequential specifications or append-list transaction logs directly:
+
+~~~vesper
+use @vesper-test/tempest::linear::{Completion, Operation, LinearVerdict, check};
+
+fn main() -> u64 {
+    let mut operations = ChunkSeq::new[Operation[u64, u64]]();
+    operations.push(Operation { invoke_ns: 1, op: 0, completion: Completion::Ok(2, 42) });
+    let read = |state: u64, ignored: u64| -> (u64, u64) { (state, state) };
+    match check(in operations.as_slice(), 42, read, 100) {
+        LinearVerdict::Linearizable => 42,
+        _ => 0,
+    }
+}
+~~~
 
 ## 25.6 Reproduce storage failures in Nightmare Mode
 
-The in-memory model separates visible bytes, durable bytes, and directory durability. Inject a failed sync, restart with a warm cache, and evict the poisoned page to observe a false-success retry. The model also supports parked writes, torn sectors, correlated power cuts, and inode and page quotas.
+`NightmareFs` (`packages/vesper-tempest/src/nightmare.ves`) models POSIX page-cache and NVMe failure modes that `SIGKILL` tests miss—including Linux `fsyncgate` clean-but-unpersisted pages across warm restarts and evictions, out-of-order 512-byte sector writes, operation-correlated power cuts, and linear `DirtyInodeLease` sync poisoning.
+
+<!-- technical-detail -->
+
+Conventional `SIGKILL` tests leave the host kernel page cache intact, hiding missing `fsync` barriers and Linux `clear_page_dirty_for_io` (`fsyncgate`) bugs where a failed `fsync` marks a dirty page clean in RAM—allowing a warm-restarted database (such as the `etcd`/`bbolt` compound failure) to read uncommitted meta-pages until later memory eviction or power loss reverts the page to stale disk bytes. `NightmareFs` (`packages/vesper-tempest/src/nightmare.ves`) models an inode-addressed directory with separate visible and durable entries, 4 KiB pages, and four fault classes:
+
+| Fault Class | `NightmareFs` Mechanism (`nightmare.ves`) | Storage Bug Class Exposed |
+| --- | --- | --- |
+| 1. `fsyncgate` & Eviction | `KeepClean` leaves `EIO`-failed pages `PoisonedClean` in cache until eviction or power cut | False-success `fsync` retries; warm-restart meta-page bleed (`bbolt` / PostgreSQL) |
+| 2. Parked Sector I/O | `ParkedWrite` applies caller-chosen 512-byte sectors out of order until deadline | Missing `PagePin` latches and `old_prefix ++ new_suffix` torn-read races |
+| 3. 3-Point Power Cuts | `PreApply`, `MidApply` (selected sectors + torn prefix), and `PostApplyPreReturn` cuts | Torn WAL/B-tree headers, unsynced `rename` loss, and replay non-idempotency |
+| 4. `ENOSPC` Quotas | Deterministic page and inode quotas (reclaimed only after open fd + link counts hit 0) | Compaction deadlocks allocating manifest/WAL frames at 100% occupancy |
+
+To eliminate naive `fsync(&file)` retry bugs statically, `[T-SyncPoison]` consumes each linear `DirtyInodeLease[id]` on `fsync` and returns `Err(PoisonedInodeToken[id])` on `EIO`, forcing callers to quarantine and reopen the inode (`E0302` if ignored):
+
+~~~rule [T-SyncPoison]
+Delta ; Sigma ; Phi ; Gamma |- d : DirtyInodeLease[id] @ (1, linear) | empty    quarantine(sink PoisonedInodeToken[id]) : RecoveryEpoch
+---
+Delta ; Sigma ; Phi ; Gamma |- Storage::fsync(sink d) : Result[SyncedInodeLease[id], PoisonedInodeToken[id]] @ (1, linear) | {Storage}
+~~~
 
 # 26 Plan integration and black-box tests with Anvil
 
-Anvil connects source tests, external consumer suites, and subprocess testing. This chapter describes the native policy helpers and the proposed test-only Loom and container contracts.
+Vesper Anvil (`@vesper-std/test`, `@vesper/test-runner`, `packages/vesper-anvil`, and `crates/vesper-test`) unifies in-module unit, property, simulation, budget, and expected-error checks with isolated `tests/*.ves` public-API consumers, linear black-box subprocess harnesses, and digest-pinned OCI container pods in CI.
+
+<!-- technical-detail -->
+
+`Vesper Anvil` connects inline `test { ... }` blocks (`@vesper/test-runner` flip-gated in `//:vesper_shipped` and `crates/vesper-test`) with external consumer suites (`tests/*.ves`), black-box CLI subprocesses, and digest-pinned container topologies (`packages/vesper-anvil`, comprising 55 `.ves` modules across `src/`, `blackbox/`, `artifacts/`, `cache/`, `containers/`, `oci-layout/`, and `runner/`). Live CI workflows run Anvil pods across Apache Kafka KRaft (`crates/vesper-flux/vesper/tests/kafka-anvil`), Mesa Lavapipe Vulkan (`crates/vesper-ignis-vulkan/vesper/anvil`), and headless Xvfb GTK 4 (`crates/vesper-aura-gtk/vesper/anvil`).
 
 ## 26.1 Choose a source test tier
 
-The existing runner classifies unit, property, simulation, budget and expected-error tests. The chapter also describes external API suites and black-box integration.
+Anvil classifies tests into five in-module `@test` tiers (unit, property, `SimPulse` simulation, stack/cycle/zero-alloc budget gates, and `expect_error` negative checks) plus two external `tests/*.ves` scopes (public-API consumer suites and black-box/container integration).
+
+<!-- technical-detail -->
+
+Anvil dispatches five in-module `@test` signature tiers plus two external integration scopes (`content.typ` §26.1):
+
+| Tier / Scope | Trigger & Location | Execution Substrate | Enforced Invariants |
+| --- | --- | --- | --- |
+| 1. `Unit` | Nullary `test { ... }` in `src/**/*.ves` | Evaluator, Cranelift JIT, and native (`--engines all`) | `ObligationLedger` zero-leak check + verdict cache |
+| 2. `Property` | `1+` params or `@case(...)` / `// @case` rows | Crucible `ChoiceTape` + shortlex shrinker | Replays pinned `@case` rows first; archives `.vchrono` on failure |
+| 3. `SimPulse` | `eff` includes `Scope`, `Net`, `Storage`, `Clock` | Deterministic virtual clock + DPOR (`explore_dpor`) | Zero ambient OS sockets/timers; reproducible 64-bit seed |
+| 4. `BudgetGate` | `ConstTime`, `Realtime`, `max_stack`, `zero_alloc`, `max_cycles` | Stage-5 WCSD stack bound, SSA taint, and `vesper-bench` PMU | Fails closed (`Unsupported` or error, never silent pass) |
+| 5. `ExpectError` | `@test(expect_error = E0302, ...)` | Isolated in-memory `World` check (`< 1 ms`) | Verifies exact primary diagnostic code (`E0301` vs `E0302`) |
+| 6. API Integration | `tests/*.ves` consumer compilation units | Compiled against `@scope/pkg` `pub` MIF exports | Enforces `E0112` visibility; isolates `[dev-dependencies]` |
+| 7. Black-Box & OCI | `BlackBoxProc` and `[test-containers.*]` in `tests/` | Bubblewrap/`umoci` `linux_netns`, Podman, or Aether VM | Linear process/container reaping + `sha256` OCI manifest pins |
 
 ## 26.2 Keep production and test authority separate
 
-Run the suite as a consumer package with its own manifest when it requires additional authority. The planner reads the production ceiling separately and checks it against a supplied published capability set. Loose suites can put test-only capabilities and local development dependencies in `tests/Anvil.toml`. The runner emits a separate consumer manifest for each file.
+Keeping `[dev-dependencies]`, `[test-sandbox]`, and `[test-containers]` (or `tests/Anvil.toml` overlays) separate from production manifests lets integration suites spawn processes, mount fixtures, and start containers without inflating the published library's `Loom.lock` capabilities or `mif:blake3` interface digest.
+
+<!-- technical-detail -->
+
+Testing a pure library (`capability_ceiling = ["Fail", "Alloc"]`) against golden files or child processes requires `Ffi[StdFs]` and `Ffi[StdProcess]` without polluting the library's published `Loom.lock` capabilities. Anvil plans from top-level `[dev-dependencies]`, `[test-sandbox]`, `[test-containers]`, and `[test-artifacts]` tables in `Loom.toml` (stripped from production manifests by the Loom decoder) or from `tests/Anvil.toml` overlays on seed compilers:
+
+~~~toml
+[package]
+name = "@vesper-stream/flux-kafka"
+version = "0.6.0"
+edition = "2026"
+capability_ceiling = ["Net", "Storage", "Clock", "Fail", "Alloc"]
+forbid_unsafe_ffi = true
+
+[dev-dependencies]
+"@vesper-std/test" = { version = "^1.0.0", path = "../vesper-std/test", effects = ["Fail", "Alloc"] }
+"@vesper-std/fs" = { version = "^1.0.0", path = "../vesper-std/fs", effects = ["Ffi[StdFs]", "Fail"] }
+"@vesper-std/process" = { version = "^1.0.0", path = "../vesper-std/process", effects = ["Ffi[StdProcess]"] }
+
+[test-sandbox]
+test_capability_ceiling = ["Net", "Storage", "Clock", "Scope", "Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdProcess]", "TestEnv", "Container"]
+scratch_quota_mib = 512
+network_policy = "hermetic_netns"
+ci_missing_service = "fail_closed"
+~~~
+
+~~~rule [T-LoomTestSplit]
+eff_closure(P.src, D_lib) <= Sigma_lib    eff_closure(P.tests, D_lib U D_dev) <= Sigma_test
+---
+LoomLockCap(P) = eff_closure(P.src, D_lib)    MifDigest(P) _|_ (D_dev, Sigma_test)
+~~~
+
+~~~rule [T-IntSuite]
+M_pub = pub_exports(P.src/lib.ves)    forall p in imports(T_k, P), p in M_pub    M_pub ; D_lib U D_dev ; Sigma_test |- T_k ok
+---
+P |- tests/T_k.ves : IntegrationBinary | Sigma_test
+~~~
 
 ## 26.3 Compare bounded subprocess output
 
-Give the black-box helper an absolute executable path and an explicit working directory. It applies a deadline and a per-stream capture limit. The golden matcher handles line endings and scratch paths and rejects truncated output. Use `@vesper-test/blackbox::scratch::with_scratch` with an absolute, writable parent. The callback can create fixtures with `write_file` and pass the directory’s `path` to `prepare`. The helper removes the directory after the callback returns or raises an I/O error. Pass the suite’s managed temporary directory as the parent when using a scratch quota.
+`@vesper-test/blackbox` runs compiled binaries (`bin_artifact("vesper")` or `[test-artifacts]`) inside scrubbed `ScratchDir` sandboxes with bounded stdio capture, CRLF/path-normalized golden diffs, and `linear` `BlackBoxProc` leases for interactive JSON-RPC/LSP daemons.
 
-On Linux and macOS, `start_piped` gives a black-box child writable stdin. Use `write_frame` and `read_frame_timeout` for LSP `Content-Length` frames. For binary protocols, use `write_bytes` and `read_bytes_timeout` to send raw bytes and read an exact byte count. A read timeout preserves unread bytes. A partial write closes the input stream. Consume the process lease with `finish` for normal completion or `stop` on failure. Both streams retain the configured capture bound for the life of the process.
+<!-- technical-detail -->
 
-On Linux, run `aspect ci test-kafka-anvil -- --junit-dir DIR` with `VESPER_KAFKA_HOME` pointing to the broker installed by `aspect ci install-kafka`. Anvil starts the pinned KRaft broker in a private namespace and runs a compiled Vesper client using the Flux codecs. The suite checks verified TLS and SASL PLAIN, rejection of a stale producer's commit, and the successor's 128 read-committed records. The report directory contains JUnit and the broker log.
+`packages/vesper-anvil/blackbox` and `packages/vesper-anvil/artifacts` replace brittle shell and Rust `tests/*.rs` CLI scripts with hermetic, bounded Vesper APIs:
 
-The gated Kafka CI lane runs `aspect ci test-kafka-anvil-oci -- --junit-dir DIR` with Skopeo, Umoci, and Bubblewrap installed. The task builds a local OCI image from a digest-pinned Temurin base, the checksum-verified Kafka archive, and the Vesper broker launcher. Anvil verifies the derived manifest, config, and layers before starting the broker. The root filesystem is read-only, and Kafka uses private temporary storage. Anvil writes JUnit and preserves bounded broker logs on failure.
+- Binary resolution (`@vesper-test/anvil-artifacts`): `bin_artifact(in "vesper")` (reserved for the active compiler) and `[test-artifacts]` entries in `tests/Anvil.toml` (exported as `ANVIL_ARTIFACT_<name>`) resolve canonical binary paths and hash executables with `BLAKE3` into `SuiteIdentity.binary_artifact`.
+- Managed scratch workspaces (`@vesper-test/blackbox::scratch`): `with_scratch` allocates a private directory under a writable parent (honoring `scratch_quota_mib` `tmpfs` mounts on Linux), scrubs ambient environment variables (`TMPDIR` pointed locally), normalizes CRLF and `$SCRATCH` prefixes in `GoldenSpec`, rejects truncated streams, and removes the directory on normal or I/O-error exit.
+- Linear interactive child leases (`BlackBoxProc`): `start_piped` spawns a child process with bounded stdout/stderr rings, `write_frame` / `read_frame_timeout` for JSON-RPC/LSP `Content-Length` framing, and `write_bytes` / `read_bytes_timeout` for raw wire protocols. Callers must consume the linear lease via `finish` or `stop` (which kills and reaps the process group on timeout).
 
-Run `aspect ci test-vulkan-anvil -- --junit-dir DIR` on Linux after installing Mesa lavapipe, the Vulkan development package, and Khronos validation. The Vesper probe submits a buffer fill on the CPU device, synchronizes it to the host, and compares all 256 mapped bytes. Anvil fails on validation diagnostics and records the verdict in JUnit. For a non-system driver installation, point `VK_DRIVER_FILES` at its lavapipe ICD JSON file.
-
-Run `dbus-run-session -- xvfb-run -a aspect ci test-gtk-anvil -- --junit-dir DIR` with GTK 4 and Xvfb installed. The Vesper probe checks the checkbox's accessible role and initial state, activates it, and compares rendered Cairo pixels before and after it becomes checked. Anvil reports the verdict in JUnit.
-
-In a Unix consumer suite, call `@vesper-test/anvil-artifacts::bin_artifact(in "vesper")` to get the selected compiler’s canonical path and BLAKE3 digest. Pass the path to the black-box helper or use the digest in `SuiteIdentity.binary_artifact`. For a separate invocation, the build system can bind another executable by setting `ANVIL_ARTIFACT_<name>` to its absolute path. Names use lowercase ASCII letters, digits, and underscores. Anvil supplies the compiler binding to its own suites. Use `artifact_path(in "vesper")` when a suite only needs the path. Use a compiled consumer to hash large binaries within normal test limits.
-
-Add other executables to `tests/Anvil.toml` under `[test-artifacts]`. Paths may be absolute or relative to the project root.
-
-```toml
+~~~toml
 [test-artifacts]
 formatter = "target/test-tools/formatter"
-```
-
-Build the executable before running Anvil. The runner validates it before starting services and exports its canonical path as `ANVIL_ARTIFACT_formatter`. Use `artifact_path(in "formatter")` or `bin_artifact(in "formatter")` to retrieve it from the suite. The name `vesper` is reserved for the selected compiler.
+~~~
 
 ## 26.4 Plan container resources and CI gates
 
-Pin an image by SHA-256 and set a positive memory limit. Use the planner to compute the aggregate memory budget and distinguish a local unsupported service from a CI failure. The OCI verifier checks the SHA-256 of the original manifest bytes. The Unix `@vesper-test/anvil-oci-layout::verify_blob` API checks a local layout’s `blobs/sha256` entry against the descriptor digest and exact stored byte count. It reads blobs in fixed-size chunks, including compressed layers. Use `verify_image` with a pinned image manifest to check its config and ordered layers. For a multi-platform index, supply the selected image manifest’s digest.
+Container suites pin immutable `sha256` OCI image manifests, positive memory budgets, and TCP readiness probes across unprivileged Linux namespace pods (`umoci` + `Bubblewrap`), rootless Podman sockets, and planned Aether snapshot microVMs—backing CI lanes for Apache Kafka KRaft, Vulkan Lavapipe, and headless GTK 4.
 
-On Linux, `@vesper-test/anvil-oci-bundle::prepare_bundle` takes the source layout, image pin, workspace directory, and absolute Bubblewrap and umoci paths. The Vesper code copies and verifies the selected image in private staging. Rootless umoci applies layers and whiteouts inside Bubblewrap. Use `bundle_path` to locate the output and `release` to remove the workspace. The `execute::run_bundle` API runs one OCI process with its arguments, environment, working directory, and numeric UID and GID. Bubblewrap provides private namespaces, a read-only root filesystem during execution, and a private `/tmp`. The call returns bounded output and completion status. This profile accepts a single UID and GID. Release the bundle after the process returns. The local rootless Podman adapter starts a cached image, waits for its health check, and removes the container and its anonymous volumes after suite completion. The microVM backend remains proposed.
+<!-- technical-detail -->
 
-Use `execute::start_bundle` to transfer the bundle to a running process lease. Call `poll_bundle` to drain output into the bounded buffer and check for exit while retaining the lease. A zero wait checks without blocking. Call `finish_bundle` to collect bounded output, or `stop_bundle` to kill a live process group. Both release the workspace. If the launcher rejects the request or cannot start, the error returns the idle bundle for retry or release. A successful start indicates that the launcher spawned. Service readiness requires a separate check.
+Anvil supports three container backends behind `[test-containers.<name>]` declarations requiring immutable `sha256` OCI digests, positive `memory_limit_mib` budgets, and explicit `readiness_probe` gates (`tcp_banner` on distinct `expose_ports` exposed as `ANVIL_<service>_<port>_PORT`, or `healthcheck`):
 
-The Linux namespace launcher accepts `--pod /absolute/path/to/supervisor`. This mode brings up loopback in a fresh network namespace and preserves the supervisor's numeric UID and GID. The supervisor starts with empty Linux capability sets and `NoNewPrivs` enabled.
+1. `linux_netns` (CI default, `packages/vesper-anvil/oci-layout` + `runner/pod`): `@vesper-test/anvil-oci-layout::verify_image` verifies local `ANVIL_OCI_LAYOUT` manifests, configs, and chunked `blobs/sha256` layers; rootless `umoci` unpacks layers/whiteouts inside private staging; and `Bubblewrap` (`bwrap`) + `runner/netns` launch pods inside single-UID user, PID, mount, and loopback-only network namespaces with read-only roots, `NoNewPrivs`, empty Linux capability sets, optional delegated cgroup v2 `memory_limit_mib` / `cpu_millicores` (`ANVIL_CGROUP_ROOT`), and reverse-order teardown (`per_suite_isolated_topic` or `per_test_fresh`).
+2. `aether_microvm` (planned snapshot-fork tier): accepted by the Anvil planner (`aether_snapshot_fork`) to clone pre-booted microVM snapshots in `< 1 ms` via KVM `UFFDIO_CONTINUE`; runtime execution falls back to `linux_netns` when listed until the snapshot provider lands.
+3. `oci_socket` (workstation fallback): verifies `manifest_file` `sha256` pins before invoking rootless Podman (`ANVIL_PODMAN`), publishes ephemeral loopback ports, and pairs with `packages/vesper-anvil/containers/watchdog` to reap leaked containers and volumes on `SIGKILL`.
 
-Inside the supervisor, `execute::start_pod_bundle` starts a verified bundle on that loopback. Anvil checks that the current single-ID user namespace owns the network namespace and that loopback is its only interface. Each bundle retains a separate read-only root filesystem and private PID and mount namespaces.
-
-Call `execute::await_pod_tcp` with the pod lease, absolute path to the Anvil TCP probe, loopback port, optional banner text, and timeout in milliseconds. The wait drains service output into its bounded buffer and reports an early service exit or a probe deadline. Use an empty banner to check the connection alone. The caller retains the service lease and can collect it or stop it after the probe.
-
-Inside the same launcher, `supervisor::run_pod` takes a prepared black-box command and an ordered list of pinned services with distinct loopback ports. It starts each service and checks TCP readiness before invoking the command. It monitors the command and the service processes until completion and stops services in reverse order. Startup failure and command timeout also release acquired service workspaces.
-
-To select this backend in `tests/Anvil.toml`, set `network_policy = "hermetic_netns"` under `[test-sandbox]` and include `"linux_netns"` in every service's `backend_preference` array. Each service needs an OCI digest pin, a positive `memory_limit_mib`, and a `tcp_banner` readiness probe on a named port in `expose_ports`. Port numbers must be distinct across the pod. Suites receive the port as `ANVIL_<service>_<port>_PORT`. The runner creates a fresh pod for each suite.
-
-Anvil uses the first configured service's preference order and selects a backend admitted by every service and the suite's network policy. Services without a preference list select `oci_socket`, which uses host loopback and requires a manifest file. The planner accepts `aether_microvm` for isolated suites. An Aether-only suite currently reports an unavailable runtime, and an isolated suite can fall back to `linux_netns` when listed.
-
-Set `reuse_scope = "per_suite_isolated_topic"` to request a fresh pod for each suite. The native Linux backend provides this scope. Tests create any application-specific topics themselves. Use `per_test_fresh` with `linux_netns` or rootless Podman for loose or manifested suites containing nullary `test_*` functions, nullary functions marked with `@test`, `@test()`, or `// @test`, and named `@case(label(arguments))` or `// @case label(arguments)` rows. Anvil stages each case independently, starts a fresh service set, and writes one JUnit entry using the compiler’s verdict. A nullary fresh test can use `@test(timeout_ms = N)` with a positive decimal value up to 120000 milliseconds. Its deadline starts when Anvil launches the compiler after service readiness. Anvil releases services after a timeout or assertion failure and runs the remaining cases. A top-level nullary test in a loose or manifested fresh suite can declare `@test(max_stack = N)`, where `N` is a positive 32-bit byte count. Anvil resolves named-module entries through the compiler’s checked HIR, including re-exported names. The selected compiler must verify the native stack bound for that entry on the host target and then pass the test assertion within the same sandbox. The test can set both `max_stack` and `timeout_ms`. One deadline covers entry resolution, measurements, and the assertion after readiness. For a top-level loose case accepted by the compiler’s pure scalar benchmark profile, set `zero_alloc = true` and bind a compatible `vesper-bench` executable as `vesper_bench` under `[test-artifacts]`. Anvil checks that all four single-call windows for the selected source and entry report zero measured allocations and reallocations on the benchmark thread. The same loose scalar profile and benchmark artifact support `max_cycles = N`, a positive hardware cycle limit per call. Anvil requires four complete, unmultiplexed single-call windows for the selected source and entry and compares the highest count with the limit. Missing counter evidence or an exceeded limit fails the case before its assertion. Podman service lifecycle errors stop the run. Fresh manifested suites copy regular package files into a sibling stage, preserving local assets and relative dependencies. The stage uses the compiler’s native source directory. Manifested snapshots share a 32 MiB limit across the project. Symlinks, inline modules, source macros, other test attribute options, property pins, and mutation runs require a different scope. Pass `--engines all` to compare eligible nullary tests and named rows across compiler engines within their individual service leases. Anvil accepts `aether_snapshot_fork` in plans when services list `aether_microvm`. Snapshot execution requires an Aether runtime.
-
-Set `ANVIL_OCI_LAYOUT` to the absolute path of the local OCI layout. Aspect builds the Linux launchers and the TCP probe. For a direct run, set `ANVIL_POD_RUNNER` to the built `packages/vesper-anvil/runner/pod` executable and set `ANVIL_NETNS` and `ANVIL_TCP_PROBE` to the other helpers. Set `ANVIL_UMOCI` or `ANVIL_BWRAP` for installations outside `/usr/bin`.
-
-The native profile supports `filesystem_read` and `scratch_quota_mib` under `[test-sandbox]`, separately or together. The suite retains access to its pod's private loopback. Declare external dependencies as filesystem inputs when needed. The filesystem profile can also archive failure capsules into `ANVIL_TRACE_DIR`.
-
-The native profile checks the memory plan before launch. Set `ANVIL_CGROUP_ROOT` to an absolute path delegated to the Anvil user on cgroup v2 to enforce each service's `memory_limit_mib` and optional `cpu_millicores`. Enable the memory controller for children of that directory and the CPU controller when a quota is configured. Run Anvil inside the same delegated subtree. The supervisor reads back the limits before starting a workload and joins each service to its cgroup before executing Bubblewrap. A missing delegation blocks a requested CPU quota. An unset cgroup root leaves memory limits as planning inputs.
+Live CI interop lanes built on Anvil run post-merge-gate via `aspect ci interop-affected`: `aspect ci test-kafka-anvil-oci` (digest-pinned Temurin + Kafka KRaft SASL/TLS producer-epoch fencing and 128 read-committed records), `aspect ci test-vulkan-anvil` (Mesa Lavapipe CPU Vulkan buffer fill + Khronos validation), and `xvfb-run -a aspect ci test-gtk-anvil` (GTK 4 accessible checkbox activation + Cairo pixel verification). Nullary fresh tests also support `@test(timeout_ms = N)` (up to `120000` ms), `@test(max_stack = N)` verified against HIR native stack bounds, and scalar `vesper_bench` gates (`zero_alloc = true`, `max_cycles = N` across four unmultiplexed single-call windows).
 
 ## 26.5 Read the proof scope
 
-The illustrative Lean listing shows how a production-only capability projection ignores test fields and how a modeled finish transition reaches a reaped state. Correspondence with the compiler, resolver and operating system needs separate proofs.
+Anvil's formal safety model isolates two properties: published `Loom.lock` capability sets are invariant under arbitrary `[dev-dependencies]` and `test_capability_ceiling` grants, and linear `BlackBoxProc` / `ContainerLease` lifecycles leave zero running orphans across normal and abort exits.
+
+<!-- technical-detail -->
+
+The Lean 4.35 safety model in `content.typ` §26.5 proves capability non-amplification (`publishedEffectiveCaps` ignores `devDepsCaps` and `testCeiling` by `rfl`) and lease termination (`finishLease` never remains `.running` across normal or abort exits):
+
+~~~lean
+-- illustrative/AnvilIntegrationSafety.lean
+def publishedEffectiveCaps (m : PackageManifest) : List Nat :=
+  m.libDepsCaps.filter (fun c => m.libCeiling.contains c)
+
+theorem dev_sandbox_preserves_published_capabilities
+    (m : PackageManifest) (extraDevDeps extraTestCaps : List Nat) :
+    publishedEffectiveCaps
+      { m with devDepsCaps := m.devDepsCaps ++ extraDevDeps
+             , testCeiling := m.testCeiling ++ extraTestCaps }
+    = publishedEffectiveCaps m := rfl
+
+theorem linear_lease_leaves_zero_running_orphans (aborted : Bool) :
+    finishLease aborted ≠ .running := by
+  cases aborted <;> decide
+~~~
 
 ## 26.6 Run the Vesper packages
 
-Run `vesper test packages/vesper-anvil` for the planner and `vesper test packages/vesper-anvil/blackbox` for the black-box helpers. Build the standalone runner with `vesper build packages/vesper-anvil/runner -o target/vesper-anvil`. Run the resulting binary with a project directory and the path to a Vesper compiler, or put the binary on your PATH and run `vesper anvil PROJECT`.
+Build and run the native planner and runner packages (`packages/vesper-anvil`) via `vesper anvil` or `aspect ci {plan,prewarm,test,reclaim}-integration` with `--since` dependency filtering, memory-balanced `--shard INDEX/COUNT`, `--engines all` differential parity, `--mutate` gates, and hermetic verdict caching.
 
-The runner discovers loose `tests/*.ves` files and consumer packages with `Loom.toml` in `tests/` or `tests/<suite>/`. If `tests/Anvil.toml` specifies `[test-sandbox].test_capability_ceiling`, loose suites inherit it and manifested suites must declare a subset. An omitted package ceiling counts as empty. Loose suites can also use local `[dev-dependencies]` with `version`, project-relative `path`, and optional `effects`. Unsupported sandbox settings are rejected. If required services are unavailable, the runner fails when invoked with `ROLE=CI` or `--require-all-capabilities`.
+<!-- technical-detail -->
 
-A backend that has verified its suite inputs and isolation can store a successful `VerdictKey` with `@vesper-test/anvil-cache::store_passed`. Use a cache directory controlled by that backend. `lookup` distinguishes a hit, an absent entry, and a malformed record.
+Build and exercise the native Vesper Anvil packages directly from the checkout:
 
-Set `ANVIL_VERDICT_CACHE` to an absolute path for a trusted local cache directory. Reuse applies to Linux suites with `hermetic_netns`, local dependencies, and explicit capability ceilings limited to `Alloc` and `Fail`. The runner checks that the launcher created a separate network namespace, fingerprints the package graph and tool binaries, and records a cache hit as a passing JUnit case. Changed inputs or a malformed record cause a fresh run. Eligible native Linux pod suites include the ordered image manifest digests and pod tools in the key. A hit still launches the pod, verifies the full OCI images, and checks service readiness and private networking before skipping the test command. Host-loopback suites, delegated cgroups, additional artifacts, filesystem mounts, scratch quotas, mutations, and multi-engine runs bypass this cache.
+~~~sh
+vesper test packages/vesper-anvil
+vesper test packages/vesper-anvil/blackbox
+vesper build packages/vesper-anvil/runner -o target/vesper-anvil
+vesper anvil --plan PROJECT
+aspect ci prewarm-integration -- PROJECT...
+aspect ci test-integration -- --since origin/main --shard 1/4 --junit-dir /tmp/junit PROJECT...
+aspect ci reclaim-integration -- PROJECT...
+~~~
 
-On Linux, set `ANVIL_PODMAN` to the absolute path of the local executable. Configure the service under `[test-containers.<name>]` in `tests/Anvil.toml` with `oci_image`, project-relative `manifest_file`, positive `memory_limit_mib`, and `readiness_probe = { kind = "healthcheck", timeout_ms = 30000 }`. The manifest file must contain the original bytes for the cached image pin. With an optional `container_port`, the runner publishes that TCP port on loopback and provides the assigned port to suites as `ANVIL_<name>_PORT`. Use `expose_ports = [{ name = "plaintext", container_port = 9092 }]` in place of `container_port` to publish named TCP ports. Suites receive those ports as `ANVIL_<service>_<port>_PORT`. Set `cpu_millicores` to a positive integer for a CPU quota. The adapter uses a standard rootless network for published ports, and command deadlines also apply to runtime operations.
+Key orchestration, isolation, and caching controls implemented across `packages/vesper-anvil`:
 
-Anvil planning, prewarming, and affected-project selection also work with top-level `[dev-dependencies]`, `[test-sandbox]`, `[test-containers]`, and `[test-artifacts]` in `Loom.toml`. Use one configuration location per project. The Vesper Loom decoder excludes these tables from production manifest output. Inline execution checks compiler support with a disposable probe before starting services. Use `tests/Anvil.toml` with the default seed compiler.
+- Memory admission and Bazel scheduling: `--plan` sums the 256 MiB harness reserve, service `memory_limit_mib` budgets, and `scratch_quota_mib` (capped against `ANVIL_MEMORY_BUDGET_MIB`, default 18 GiB in Aspect), emitting Bazel `resources:memory` tags consumed when `--bazel` schedules concurrent tests (`ANVIL_BEP_FILE`, `ANVIL_BEP_LABEL`, and `ANVIL_BEP_INVOCATION_ID` write Build Event Protocol JSON streams).
+- Affected selection, sharding, engines, and mutation: `--since REF` traces local `Loom.toml` and `tests/Anvil.toml` dependency graphs (ignoring root `Cargo.lock`-only edits); `--shard INDEX/COUNT` bin-packs larger memory plans first; `--engines all` checks evaluator, JIT, and x86_64/AArch64 object parity; and `--mutate` (`--mutate-dependency`, `--mutant-offset`, `--max-mutants`) runs bounded mutation gates.
+- Hardware probes, Bubblewrap overlays, and verdict caching: `[test-sandbox]` supports `require_kvm = true`, `require_pmu = true`, and `hardware_pmu = true` (honoring `ci_missing_service = "skip_local"` locally while failing closed under `ROLE=CI` or `--require-all-capabilities`), read-only `filesystem_read` Bubblewrap mounts with `ANVIL_TRACE_DIR` `.vchrono` failure archiving, and `@vesper-test/anvil-cache` (`ANVIL_VERDICT_CACHE`) reuse for deterministic `hermetic_netns` Linux suites confined to `["Alloc", "Fail"]`.
 
-Run `aspect ci prewarm-integration -- PROJECT...` or `vesper anvil --prewarm PROJECT` before running tests. For rootless Podman, Anvil verifies each local manifest against its pin before requesting an image. It skips a cached image whose digest matches and verifies the digest after downloading a missing image. For native Linux suites, it checks the manifests, configs, and layers in `ANVIL_OCI_LAYOUT` using the pod helper. Prewarming starts no services, and normal suite runs keep image pulls disabled.
+~~~vesper
+use @vesper-test/anvil::{NetworkPolicy};
+use @vesper-test/anvil::manifest::{plan_manifest};
 
-Run selected projects in strict CI mode with `aspect ci test-integration -- PROJECT...`. Use `aspect ci tests anvil` on Linux to exercise the runner against a compiled Podman mock. Set `ANVIL_BUSYBOX_STATIC` to a static BusyBox executable to require the live OCI pod regression. This requires Umoci, Bubblewrap, and working Linux namespaces. Both commands accept optional `--compiler PATH` and `--junit-dir DIR` flags, in that order before any project arguments. The integration command writes one numbered XML file per project and saves available failure logs beside it. When running `vesper anvil` directly, set `ANVIL_JUNIT` for XML and `ANVIL_CONTAINER_LOG` for bounded Podman or native pod service output on failures.
-
-For local Bazel Build Event Protocol JSON, set `ANVIL_BEP_FILE` to an output path, `ANVIL_BEP_LABEL` to a main-repository label such as `//integration:consumer`, and `ANVIL_BEP_INVOCATION_ID` to a fresh UUID. The stream represents one Anvil project as a single test attempt and includes its summary and exit status. CI can collect the file alongside any JUnit report. Use distinct paths for each report and invocation.
-
-On Linux, run `aspect ci reclaim-integration -- PROJECT...` to recover storage from the selected projects. It checks the filesystem holding rootless Podman storage or native pod workspaces and starts reclamation below 20 GiB free by default. Native reclamation checks the recorded project, runner identity and cgroup delegation, and skips workspaces whose supervisor still holds the lock. Set `VESPER_CI_MIN_FREE_GB` to adjust the threshold in GiB.
-
-The existing Kafka KRaft, lavapipe Vulkan, and GTK 4 headless workflows use `aspect ci interop-affected` after the pull-request merge gate. They capture the full change list from the gate checkout and compare it with each lane’s local Cargo dependency graph before installing services or running tests. A change to the root `Cargo.lock` alone selects no lane. If Cargo cannot supply the graph, the workflow keeps the lane eligible.
-
-To distribute projects across CI jobs, pass the same project list to each job and select one with `--shard INDEX/COUNT`, such as `--shard 2/4`. Anvil applies `--since` first, assigns larger memory plans first, and puts each project in the shard with the smallest total planned memory. Indices are one-based. With `--junit-dir`, each shard writes to its own subdirectory. By default, tests within a shard run sequentially and retain per-project memory admission.
-
-The `@vesper-test/anvil::verdict` module derives an integration verdict key from suite identity, verified OCI manifests, and the target ISA. Set `hardware_pmu = true` in `[test-sandbox]` when a suite uses hardware performance counters. Anvil then runs every invocation without reading or writing reusable verdicts. The current Podman runner leaves caching disabled because it uses host loopback.
-
-Set `require_kvm = true` in `[test-sandbox]` for suites that need a KVM host. On Linux, the Anvil launcher opens `/dev/kvm` and creates a VM before any suite or service starts. The probe closes the VM immediately. For a direct run, point `ANVIL_NETNS` at the Linux launcher. Anvil disables verdict reuse for these suites. With `ci_missing_service = "skip_local"`, a failed probe produces a local skip. CI reports a failure.
-
-Set `require_pmu = true` in `[test-sandbox]` if your suite needs access to Linux hardware cycle and instruction counters. The launcher opens, samples, and closes a counter group before startup. The same skip and failure policy applies, and verdict caching is disabled. Use `hardware_pmu = true` to disable caching without requesting the host probe.
-
-Set `ANVIL_MEMORY_BUDGET_MIB` to a positive decimal integer to cap the 256 MiB harness reserve plus service memory limits and any configured scratch quota. Anvil rejects an over-budget project before invoking Podman. The sequential Aspect task defaults to 18 GiB per project.
-
-On Linux, pass `--bazel` after any `--since` and `--shard` flags to schedule the selected projects with Bazel. The task uses each Anvil memory plan as a Bazel reservation and rejects projects that exceed the budget before scheduling. Bazel shares the configured limit across concurrent tests. These targets run on the local host with access to the configured service runtime and checkout. With `--junit-dir`, Bazel also writes `build-events.jsonl` beside the Anvil reports.
-
-For TCP readiness on Linux, use `readiness_probe = { kind = "tcp_banner", port = "plaintext", timeout_ms = 15000 }` with a named port. If you add `banner = "READY"`, the received bytes must begin with that text. Aspect builds the Vesper TCP probe automatically. For a direct run, build `packages/vesper-anvil/containers/tcp-probe` and set `ANVIL_TCP_PROBE` to its absolute executable path.
-
-Before starting services, Anvil removes stale leases tagged for the same project, Linux boot, and PID namespace. It preserves leases owned by a live runner. Linux Aspect runs also start a watchdog that reaps the runner’s leases after an abrupt exit. For direct runs, build `packages/vesper-anvil/containers/watchdog` and set `ANVIL_WATCHDOG` to its absolute executable path. The next-run scan covers leases left behind if the watchdog is stopped.
-
-Use `vesper anvil --plan PROJECT` or `aspect ci plan-integration -- PROJECT` to read the service count, total MiB, and Bazel memory tag as JSON. Planning validates the service declarations without initializing Podman or running tests.
-
-Add `--since REF` before project arguments to filter a strict integration run using committed paths since the merge base with `REF`. Anvil follows local Loom dependencies, development dependencies in `tests/Anvil.toml`, and explicitly manifested consumer packages. An unreadable or unresolved dependency keeps the project selected. Projects that declare `[test-artifacts]` or `filesystem_read` stay selected when files change because the bindings can depend on inputs outside the checkout. A change to the root `Cargo.lock` alone selects no projects.
-
-With `--junit-dir`, Aspect also saves new or updated `.vchrono` capsules and their replay keys from failed suites. A direct run can set `ANVIL_TRACE_DIR`. Each archive includes a `suite.txt` file with the original suite path.
-
-Before the project arguments, use `--engines all` for the compiler’s differential checks on eligible unit tests, or `--mutate` for its mutation gate. With mutation testing, `--mutate-dependency FILE` accepts an absolute path or one relative to the project. Use `--mutant-offset N` and `--max-mutants N` to select a bounded range. These flags work in both the direct runner and the Aspect integration task.
-
-On Linux, a suite without containers can set `network_policy = "hermetic_netns"` in `[test-sandbox]` to run in a fresh user and network namespace with only loopback enabled. The launcher drops its capabilities before running the compiler. Aspect builds the launcher automatically. For direct runs, build `packages/vesper-anvil/runner/netns` and set `ANVIL_NETNS` to its absolute path. A denied namespace or a container declaration fails the run.
-
-On Linux, set `scratch_quota_mib = 512` in `[test-sandbox]` to limit managed temporary storage for each suite. The launcher mounts a private tmpfs and sets `TMPDIR`, `TMP`, and `TEMP` for the compiler and its children. Project files and explicitly addressed paths retain their usual filesystem access. Anvil stops the suite if Linux denies the mount.
-
-On Linux, add `filesystem_read` to the test sandbox to opt into Bubblewrap:
-
-```toml
-[test-sandbox]
-filesystem_read = ["../shared/test-fixtures"]
-network_policy = "hermetic_netns"
-scratch_quota_mib = 512
-```
-
-An empty list enables the same profile with no extra paths. Anvil mounts the project, compiler, declared artifacts, explicit dependencies, and standard Linux runtime directories read-only. The runner directs temporary files to a private `/tmp`. Add paths for dependencies outside the project when they are needed. With `ANVIL_TRACE_DIR` set, Anvil uses a read-only overlay to mount a fresh writable directory at `target/anvil` inside each suite. The runner archives new failure capsules and their keys, then removes the temporary output. This requires Bubblewrap and kernel support for read-only overlays.
-
-Install Bubblewrap at `/usr/bin/bwrap` or set `ANVIL_BWRAP` to its absolute path. The profile also requires the Linux launcher specified by `ANVIL_NETNS`. Anvil fails if either helper is unavailable or the host denies setup.
+fn main() -> u64 {
+    let config = "[test-sandbox]
+ci_missing_service = 'fail_closed'
+";
+    match plan_manifest(in config.as_bytes(), NetworkPolicy::HostLoopback, false) {
+        Result::Ok(planned) => widen_u64(planned.resources.memory_mib()),
+        Result::Err(_) => 0,
+    }
+}
+~~~

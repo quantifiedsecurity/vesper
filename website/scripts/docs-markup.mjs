@@ -1,5 +1,13 @@
 import { escape } from './highlight.mjs';
 
+// Preserve existing guide URLs and section fragments when printed numbers move.
+export function publishedId(id) {
+  const [chapter, section] = id.toLowerCase().split('.');
+  const number = Number(chapter);
+  const route = number === 25 ? 'tempest' : number === 26 ? 'anvil' : number > 26 ? String(number - 2) : chapter;
+  return section === undefined ? route : route + '-' + section;
+}
+
 export function markdownBlocks(source) {
   const blocks = [];
   let paragraph = [];
@@ -33,8 +41,8 @@ export function inline(source) {
     return escape(part).replace(/\[([^\]]+)\]\(([^)\s]+)\)|§([\dAB]+\.\d+)/g, (match, title, url, id) => {
       if (id) {
         const chapter = id.split('.')[0];
-        const file = /^\d+$/.test(chapter) ? 'chapter-' + chapter.padStart(2, '0') : 'appendix-' + chapter.toLowerCase();
-        return `<a href="${file}.html#section-${id.toLowerCase().replace('.', '-')}">${match}</a>`;
+        const file = /^\d+$/.test(chapter) ? 'chapter-' + publishedId(chapter).padStart(2, '0') : 'appendix-' + chapter.toLowerCase();
+        return `<a href="${file}.html#section-${publishedId(id)}">${match}</a>`;
       }
       return /^(?:https?:\/\/|mailto:|[.#]|[\w-]+(?:\/|\.html))/.test(url)
         ? `<a href="${url}">${title}</a>` : match;

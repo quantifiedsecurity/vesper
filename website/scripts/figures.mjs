@@ -12,7 +12,7 @@ append(inout broker, in broker.config);</code></pre>
       <tr><th scope="row"><code>config</code></th><td><code>in</code><small>Read only</small></td><td data-config>41</td><td data-config>41</td></tr>
     </tbody>
   </table>
-  <p>Each call adds <code>config</code> to <code>index</code> and counts one append in <code>metrics</code>.</p>
+  <p><code>append</code> adds <code>config</code> into <code>index</code> and increments <code>metrics</code> while reading <code>broker.config</code> through a disjoint shared loan.</p>
   <label class="broker-control" hidden>Try a starting <code>config</code>
     <select><option>0</option><option>8</option><option selected>41</option></select>
   </label>
@@ -22,8 +22,8 @@ append(inout broker, in broker.config);</code></pre>
     <pre tabindex="0"><code data-lang="vesper">// Two exclusive parameters
 fn transfer(inout broker.{index}: Broker, inout other: u64)
 transfer(inout broker, inout broker.index);</code></pre>
-    <p><strong>E0301</strong> · Both arguments ask for exclusive access to <code>index</code>.
-    <a href="${prefix}tour/find-a-conflicting-loan.html">Try a repair in the tour</a>.</p>
+    <p><strong>E0301</strong> · Both arguments claim exclusive write authority over <code>broker.index</code>.
+    <a href="${prefix}tour/find-a-conflicting-loan.html">Repair the loan in the tour</a>.</p>
   </div>
   <details class="loan-map"><summary>Trace the two field loans</summary><!-- diagram:field-loans --></details>
 </figure>`;
@@ -35,7 +35,7 @@ function flow(caption, stages) {
 }
 
 function expansion(macro) {
-  return `<figure class="worked-figure"><figcaption>From macro call to result</figcaption>
+  return `<figure class="worked-figure"><figcaption>From macro call to evaluated result</figcaption>
     <ol class="value-flow expansion">
       <li><span>Written</span><pre tabindex="0"><code data-lang="vesper">${macro}!(41)</code></pre></li>
       <li><span>Expanded</span><pre tabindex="0"><code data-lang="vesper">wrapping_add(41, 1)</code></pre></li>
@@ -55,42 +55,42 @@ export const figures = {
         <tr><th scope="row"><code>linear</code></th><td>No</td><td>Yes</td><td>No</td></tr>
       </tbody>
     </table>
-    <p>Moving a linear value hands its obligation to a new owner. That owner must eventually consume it or move it again.</p>
+    <p>Moving a linear binding transfers its exact-once obligation to the new owner, which must consume it or transfer it onward on every path.</p>
   </figure>`,
   ownership: '<!-- diagram:linear-transaction -->',
-  exit: flow('One return value, seen at two boundaries', [
-    ['Vesper integer', '−1'], ['Low eight bits', '1111 1111'], ['Linux shell status', '255'],
+  exit: flow('One return value across evaluator and OS process exit', [
+    ['Vesper i64', '−1'], ['Low eight bits', '1111 1111'], ['POSIX exit status', '255'],
   ]),
-  'pulse-guide': '<p><a href="../docs/chapter-15.html#section-15-4">Read about fibers, worker threads, and nurseries</a>.</p>',
+  'pulse-guide': '<p><a href="../docs/chapter-15.html#section-15-4">Read how Pulse schedules fibers, worker threads, and structured nurseries</a>.</p>',
   resume: '<!-- diagram:effect-resumption -->',
-  'clock-test': flow('What the clock test supplies', [
-    ['Reservation asks', 'now()'], ['Test resumes with', '100'], ['At the deadline', 'true'],
+  'clock-test': flow('Deterministic clock injection via one-shot resumption', [
+    ['Callee performs', 'Clock::now()'], ['Handler resumes', '100'], ['Deadline reached', 'true'],
   ]),
   'guide-expansion': expansion('addone'),
   'tour-expansion': expansion('next_seat'),
 };
 
 const diagrams = {
-  'continuation-fission': ["Proposed continuation fission", "The normal continuation keeps the ownership obligation. The proposed failure continuation runs cleanup or transfers custody to a quarantine cell.", 324],
-  'compiler-pipeline': ["Five stages in the compiler design", "Source passes through syntax analysis, resolution, place checking, and optimization before native emission or Lean extraction.", 372],
-  'lean-extraction': ["Translate supported source to Lean", "An inout projection becomes a returned state update. The model represents selected effects explicitly. The proof audit checks the resulting artifact under its declared axiom policy.", 336],
-  'aosoa-tile-layout': ["Compare array and tile layouts", "Three layouts show interleaved records, separate field arrays, and contiguous field lanes inside an AoSoA tile.", 356],
-  'pulse-nursery-dma': ["Pulse nurseries and device ownership", "Child work joins before the scope exits. A submitted device buffer must remain owned until terminal completion. The escrow alternative is a design proposal.", 356],
-  'wire-struct-layout': ["Explicit wire layout and foreign-call boundary", "The example labels each byte of a 12-byte wire record. The separate MPK transition illustrates one host protection mechanism.", 344],
-  'lens-early-cutoff': ["Lens incremental checking design", "A body edit invalidates its check. If the public signature is stable, downstream queries can reuse prior results.", 336],
-  'chrono-flight-recorder': ["Chrono effect recording and transcript replay", "The design records effect completions between keyframes. Transcript replay does not reconstruct nondeterminism outside the captured events.", 340],
-  'silicon-lifo-mmio': ["Silicon ordered guards and DMA ownership", "The diagram illustrates last-in, first-out interrupt restoration and an owned buffer moving between CPU and device.", 356],
-  'aegis-bounce-grant': ["Aegis single-fetch design", "An illustrated copy from shared host memory into private guest memory. The copy limits double-fetch races during validation.", 336],
-  'warp-umem-rings': ["Warp AF_XDP buffer ownership", "An illustrated frame moves through the fill, receive, transmit, and completion rings. A live linear frame must be returned or consumed.", 348],
-  'flux-dbsp-circuit': ["Flux incremental join and frontier", "Input changes join with retained state. The circuit consolidates weights and emits output deltas under a frontier ticket.", 336],
-  'ignis-render-graph': ["Ignis render-graph design", "Passes describe which attachments they read, initialize, or change. The design uses those edges to derive barriers for the selected backend.", 340],
-  'tensor-kv-paged': ["Tensor grouped-query attention and page ownership", "Query heads map to key and value head groups. The illustrated page table maps logical blocks to physical pages held by linear leases.", 352],
-  'metatheory-map': ["Lean models and their boundaries", "Separate models cover closures, polymorphism, places, and finite executable correspondence. Their results apply to the fragments and assumptions stated in each model.", 368],
-  'prism-cad-grid': ["Geometry of the Vesper prism", "Construction grid showing the outer rays, the three blades, and the channels that separate them.", 356],
-  'field-loans': ['Two loans into one record', 'The inout loan reaches index and metrics. A separate in loan reads config.', 260],
-  'linear-transaction': ['Three ways to leave a transaction', 'Commit and abort both consume the transaction. Returning while it is still live produces E0302.', 296],
-  'effect-resumption': ['Follow the request and its reply', 'The computation asks for a value. The handler resumes with 20, receives 21, then doubles it to 42.', 340],
-  'macro-substitution': ['Where the two operands come from', 'The call supplies 41 through the expression slot. The template supplies the constant 1. The resulting addition gives 42.', 312],
+  'continuation-fission': ["Proposed continuation fission", "Normal execution preserves linear obligations on the stack, while the proposed abort continuation runs explicit reaper clauses or seals DMA buffers into quarantine escrow.", 324],
+  'compiler-pipeline': ["Five-stage hybrid compiler and verification pipeline", "Source lowers through lossless CST parsing, Forge/Pact elaboration, Place IR capability checking, and witness-emitting optimization into native/Wasm codegen and Lean 4.35 extraction.", 372],
+  'lean-extraction': ["Prophecy-free Lean 4 model extraction", "Second-class inout projections translate to pure state-returning functions and EffM trees, replayed in a fresh kernel by Audit.lean and externally checked by Logos.", 336],
+  'aosoa-tile-layout': ["AoS, SoA, and tiled(N) AoSoA memory layouts", "Contrasts interleaved AoS records, split SoA arrays, and SIMD-aligned hot-field tiles paired with separate cold metadata planes.", 356],
+  'pulse-nursery-dma': ["Pulse structured nurseries and DMA buffer custody", "Child fibers join before lexical nursery exit so stack loans stay valid without Pin; kernel DMA buffers stay owned until completion.", 356],
+  'wire-struct-layout': ["Padding-free wire struct layout and FFI boundary", "Byte-exact 12-byte wire header with explicit endianness alongside optional MPK/POE protection-domain transitions.", 344],
+  'lens-early-cutoff': ["Lens MIF early-cutoff incremental checking", "Body-only edits re-check the local function while unchanged mif:blake3 interface digests prevent downstream package invalidation.", 336],
+  'chrono-flight-recorder': ["Chrono effect-boundary flight recording", "Compact .vchrono capsules log non-deterministic effect completions between periodic snapshots for deterministic reverse-step replay.", 340],
+  'silicon-lifo-mmio': ["Silicon LIFO interrupt guards and typestate DMA", "Stack-ordered lifo IrqGuard restoration and linear ownership transfer of a DMA buffer across CPU and peripheral states.", 356],
+  'aegis-bounce-grant': ["Aegis single-fetch bounce copy across enclave memory", "Host-shared untrusted ring bytes copy once into private encrypted guest pages before validation, eliminating double-fetch TOCTOU windows.", 336],
+  'warp-umem-rings': ["Warp AF_XDP UMEM linear frame lifecycle", "A linear UMEM frame token circulates across Fill, Rx, Tx, and Completion rings without drop or double-free.", 348],
+  'flux-dbsp-circuit': ["Flux incremental DBSP join and frontier compaction", "Delta Z-Set batches join against indexed state, consolidate canceling weights, and advance compaction frontiers.", 336],
+  'ignis-render-graph': ["Ignis substructural render-graph barrier synthesis", "Pass signatures declare in, inout, and out attachment projections from which backend D3D12, Vulkan 1.4, and Metal 4 barriers are derived.", 340],
+  'tensor-kv-paged': ["Tensor grouped-query attention and Paged-KV leases", "Symbolic head-group ratios check at compile time while linear KvPageLease tokens govern physical KV-cache blocks.", 352],
+  'metatheory-map': ["Lean 4.35 metatheory and codegen proof modules", "Map of mechanized calculi spanning closures, polymorphism, mutable places, ghost erasure, verified codegen flow validation, and Logos external replay.", 368],
+  'prism-cad-grid': ["CAD construction geometry of the Vesper prism", "Exact geometric construction grid showing outer rays, three modal blades, and monochrome-safe separation channels.", 356],
+  'field-loans': ['Disjoint field-tree loans on one Broker record', 'An exclusive inout projection covers index and metrics while a concurrent shared in loan reads config.', 260],
+  'linear-transaction': ['Exact-once exits of a linear WriteTxn', 'Both commit and abort consume sink self; exiting scope with a live transaction fails with E0302.', 296],
+  'effect-resumption': ['One-shot lexical effect request and resumption', 'Ask::ask() suspends to the enclosing handler, which resumes once with 20, receives 21 at return, and doubles the final result to 42.', 340],
+  'macro-substitution': ['Hygienic Forge macro expansion', 'The call passes 41 into $x:expr, expanding addone!(41) into wrapping_add(41, 1) and evaluating to 42.', 312],
 };
 
 export function insertFigures(html, prefix = '') {

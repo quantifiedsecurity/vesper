@@ -1,4 +1,4 @@
-import { inline, markdownBlocks, renderBlocks } from './docs-markup.mjs';
+import { inline, markdownBlocks, publishedId, renderBlocks } from './docs-markup.mjs';
 import { escape } from './highlight.mjs';
 import { siteChrome } from './chrome.mjs';
 import { insertFigures } from './figures.mjs';
@@ -10,14 +10,6 @@ const parts = [
   'Developer tools', 'Operating systems and security', 'Data and distributed systems',
   'Interfaces and compute', 'Proof models and visual identity',
 ];
-// Preserve existing guide URLs and section fragments when printed numbers move.
-function publishedId(id) {
-  const [chapter, section] = id.toLowerCase().split('.');
-  const number = Number(chapter);
-  const route = number === 25 ? 'tempest' : number === 26 ? 'anvil' : number > 26 ? String(number - 2) : chapter;
-  return section === undefined ? route : route + '-' + section;
-}
-
 const filename = id => /^\d+$/.test(id) ? `chapter-${publishedId(id).padStart(2, '0')}.html` : `appendix-${id.toLowerCase()}.html`;
 const label = id => /^\d+$/.test(id) ? `Chapter ${id}` : `Appendix ${id}`;
 const pdf = anchor => `../vesper-specification.pdf#nameddest=${anchor}`;
@@ -131,7 +123,7 @@ const figures = {
   '5.1': '<!-- diagram:effect-resumption -->',
   '7.4': '<!-- diagram:macro-substitution -->',
   '4.3': '<!-- figure:broker -->',
-  'B.1': `<figure class="concept-figure prism"><img data-brand-mark src="../brand/vesper-mark-dusk.svg" width="256" height="256" loading="lazy" alt="A V-shaped prism with an upper chevron and open channels between three blades."><figcaption>The blades mark consumption, exclusive access, and shared access or an effect. The gaps keep the three visible in monochrome.</figcaption></figure>`,
+  'B.1': `<figure class="concept-figure prism"><img data-brand-mark src="../brand/vesper-mark-dusk.svg" width="256" height="256" loading="lazy" alt="A V-shaped prism with an upper chevron and open channels between three blades."><figcaption>The three blades represent consumption (sink), exclusive mutation (inout), and shared projection or lexical capability (in / eff), separated by open channels that remain legible in monochrome.</figcaption></figure>`,
 };
 
 function renderEntry(blocks, figure = '') {
@@ -139,7 +131,7 @@ function renderEntry(blocks, figure = '') {
   if (detail < 0) return renderBlocks(blocks) + figure;
   return renderBlocks(blocks.slice(0, detail)) + figure + `<details class="technical-detail">
     <summary>Technical details</summary>
-    <p class="scope-note">These notes describe the manuscript design. Code listings are illustrative unless linked to a checked example.</p>
+    <p class="scope-note">These notes follow the 29 November 2026 specification manuscript and repository implementation. Unlinked code listings are design illustrations.</p>
     ${renderBlocks(blocks.slice(detail + 1))}
   </details>`;
 }
@@ -153,38 +145,42 @@ const search = `<div class="docs-search" hidden>
 
 const review = 'https://github.com/robot-head/vesper/blob/main/docs/manuscript/REVIEW-STATUS.md';
 const chapterStatus = {
-  2: ['Compiler and proposed grammar', 'The source parser supports the guide’s checked examples. The short-lookahead grammar in the manuscript remains a design sketch.'],
-  3: ['Compiler and mechanized fragments', 'The checker implements source modes and field floors. Ghost source elaboration remains open.'],
-  4: ['Compiler and mechanized fragments', 'Field and slice loans are implemented. General dependent heap typing and unrestricted refinement solving remain open.'],
-  5: ['Compiler and mechanized fragments', 'The checker supports lexical handlers. The graded, guarded-clock, and quotient models have separate premises.'],
-  6: ['Design proposal', 'Continuation fission is unimplemented. The illustrative/ContinuationFission.lean path in the manuscript is an exposition sketch.'],
-  9: ['Compiler and proof tools', 'Extraction and proof audit are implemented for supported inputs. The proofs cover their modeled fragments.'],
-  10: ['Compiler and design proposal', 'The restricted verified backend is implemented. Verified self-hosting and the whole executable correspondence argument remain open.'],
-  12: ['Source compatibility', 'The variance checks cover source contracts. Binary layout and proof transport need additional checks.'],
-  13: ['Compiler and host runtime', 'The region runtime checks stale allocation handles dynamically. The model does not establish static liveness across a rewind.'],
-  15: ['Compiler and host runtime', 'Scoped workers and atomics have source checks. Device DMA ownership and cancellation have a separate hardware boundary.'],
-  16: ['Compiler and host runtime', 'Check the selected ABI and host implementation. Hardware protection keys alone do not isolate adversarial native code.'],
-  17: ['Host prototype and mechanized fragment', 'Handle models and tenant checks cover specific operations. They are not an end-to-end plugin-isolation proof.'],
-  22: ['Host tooling and mechanized fragments', 'The concolic path covers scalar operations. The shrink model does not establish alias safety for lifted programs.'],
-  23: ['Host tooling', 'Replay consumes a recorded transcript. Full treatment of external nondeterminism remains open.'],
-  25: ['Native Vesper package', 'The model and history checkers and Nightmare storage model run in Vesper. Live cluster and compiler integrations remain proposed.'],
-  26: ['Vesper packages and proposed CI integration', 'The planner and subprocess helpers are available as Vesper packages. Test-only Loom tables and OCI adapters remain proposed.'],
-  29: ['Host runtime and design notes', 'Close active network sessions before cloning a VM. Memory snapshots do not independently transfer peer protocol state.'],
-  30: ['Host tooling and design notes', 'The compiler checks selected constant-time properties. Hardware setup, load taint, and spills have separate limits.'],
-  31: ['Host runtime and design notes', 'The binding policy checks full digests, with separate hardware and deployment assumptions.'],
-  37: ['Host prototype and mechanized fragments', 'The quorum model does not establish liveness during a network partition or completion of physical RDMA revocation.'],
-  38: ['Host prototype and mechanized fragments', 'Storage proofs cover modeled operations. Page latching and suspension boundaries depend on runtime enforcement.'],
-  39: ['Host prototype and mechanized fragments', 'The stream model and in-memory operators do not extend their bounds to arbitrary spill effects.'],
-  40: ['Host prototype and design notes', 'UI backend support and foreign view lifetimes vary across targets.'],
-  41: ['Host prototype and mechanized fragments', 'Backend equivalence results cover stated fragments. Work-graph support and resource barriers differ by target.'],
-  42: ['Host prototype and mechanized fragments', 'Deterministic numerical contracts cover selected operations. Cross-ISA simulation needs separate validation.'],
-  43: ['Host prototype and mechanized fragments', 'Rational DSP stability lemmas do not establish floating-point stability for every input.'],
-  A: ['Mechanized fragments', 'Each Lean model states its own assumptions and theorem scope. A proof for the combined language remains open.'],
+  2: ['Shipped parser and proposed EBNF', 'The hybrid and Stage 2 front ends support the surface syntax in the language guide; the short-lookahead EBNF and Section 2.3 revisions remain under grammar review.'],
+  3: ['Compiler and mechanized fragments', 'Four-axis ModeVec kinding and field floors run in the checker and Lean 4.35 models; source @0 ghost elaboration remains open.'],
+  4: ['Compiler and mechanized fragments', 'Disjoint field and slice projections and flow-sensitive range checks are implemented; full dependent heap typing and unrestricted Horn solving remain open.'],
+  5: ['Compiler and mechanized fragments', 'One-shot and stateful lexical handlers are implemented; pomonoid resource grades, guarded clocks, and quotients have separate model premises.'],
+  6: ['Design proposal', 'Continuation fission, escrow custody, and reaper clauses are unimplemented specifications; illustrative/ContinuationFission.lean is an exposition sketch.'],
+  7: ['Vesper-only Pact and Forge packages', 'Trait coherence, named models, dyn dispatch, sugar enforestation, and WASI macro sandboxes run in Vesper; residual macro-hygiene limits are tracked in review notes.'],
+  8: ['Hybrid Vesper/Rust compiler', 'The shipped vesper binary runs its CLI driver and 40 flip-gated passes in Vesper alongside remaining Rust world-collection and lowering modules.'],
+  9: ['Extractor, Audit.lean, and Logos replay', 'Lean 4.35 extraction, fresh kernel replay, and Logos external checking run on supported inputs; end-to-end source-to-binary refinement remains open.'],
+  10: ['Stage 2 Wasm seed and verified backend', '@vesper/stage2 self-compiles under pinned Wasmtime v50.0.1 and @vesper/verified-codegen runs in Vesper across five targets; full DDC and whole-compiler simulation remain open.'],
+  11: ['Loom governance, scripts, and schema design', 'Offline CAS/TUF governance and cross-platform .ves scripting are implemented; declarative [[codegen]] schema mounts in Section 11.10 are proposed specifications.'],
+  12: ['Vesper-only SemVer checker', 'Interface subtyping checks run in Vesper over MIF exports; ABI layout stability and automatic proof transport across upgrades require separate checks.'],
+  13: ['Strata runtime and 20 @vesper-std packages', 'Lexical regions, @fip reuse, tiled AoSoA layouts, and twenty @vesper-std/* modules are implemented; region handle staleness across explicit rewind is checked dynamically.'],
+  15: ['Pulse runtime and Vesper-only SimPulse', 'Scoped nurseries, atomics, and deterministic SimPulse schedules run today; hardware io_uring DMA cancellation boundaries require separate target validation.'],
+  16: ['Bridge wire layouts and .vsys FFI', 'Compile-time wire struct layout checks, .vsys bindings, and @export C-ABI libraries are implemented; MPK/POE keys do not by themselves isolate adversarial native code.'],
+  17: ['Nexus host runtime and Lean handle models', 'WIT component packaging and fuel-metered Wasmtime execution are implemented; handle proofs model bounded tables rather than full WasmFX isolation.'],
+  19: ['Vesper-only Stylus and Lint', 'Lossless CST formatting and static lints have flipped to pure Vesper packages; proof-checked formatter rules cover modeled layout fragments.'],
+  22: ['Crucible concolic engine and Sundance solver', 'ChoiceTape fuzzing, shortlex shrinking, C/Rust signature lifting, and @vesper/sundance SMT refutation are implemented for bounded scalar and ADT domains.'],
+  23: ['Chrono capsule recorder and replay', '.vchrono bundle integrity and deterministic effect-transcript replay are implemented; unrecorded external OS nondeterminism remains outside the replay boundary.'],
+  25: ['Native @vesper-test/tempest package', 'State-space exploration, symmetry reduction, WGL linearizability, Elle DSG cycle checks, and NightmareFs storage faults run in Vesper; live Maelstrom cluster adapters remain proposed.'],
+  26: ['Native @vesper-test/anvil packages and CI pods', 'Integration planning, bounded black-box subprocess leases, and rootless Linux OCI pods run in Vesper and CI; inline Loom test tables and Aether microVM forks remain proposed.'],
+  29: ['Aether unikernel and KVM snapshot runtime', 'Quiesce active network sessions before snapshot cloning; memory forks reseed entropy but cannot duplicate remote peer protocol state.'],
+  30: ['Vault primitives and Stage-5 taint verifier', 'Constant-time SSA taint checks and post-quantum primitives are implemented; microarchitectural hardware flags and cache-line load addresses have separate boundaries.'],
+  31: ['Aegis attestation and bounce-buffer runtime', 'Full SHA-384/SHA-256 collateral binding and single-fetch bounce copies are implemented under explicit hardware TCB and firmware assumptions.'],
+  37: ['Vesper-only Chorus consensus package', 'Choreographic projection and quorum safety models run in Vesper and Lean; asynchronous partition liveness and physical RDMA rkey completion remain separate obligations.'],
+  38: ['Quarry SQL engine and WAL models', 'Buffer-pool pins, WAL recovery lemmas, and vectorized execution cover modeled fragments; runtime page latching and physical device durability require hardware validation.'],
+  39: ['Flux DBSP operators and Z-Set models', 'Incremental stream circuits and consolidated Z-Set proofs cover in-memory execution; external spill backends carry separate bounds.'],
+  40: ['Vesper-only Aura UI core and GTK host', 'Substructural widget trees and accessibility contracts run in Vesper with a Linux GTK 4 host adapter; WinUI 3 and SwiftUI parity vary by platform.'],
+  41: ['Ignis render-graph core and Vulkan lane', 'Render-graph barrier derivation and tri-backend equivalence lemmas cover modeled passes; hardware work-graph support varies across D3D12, Vulkan 1.4, and Metal 4.'],
+  42: ['Kinetic deterministic XPBD engine', 'Cross-platform determinism relies on DetFloat software math and canonical coloring order; cross-ISA bit parity requires target validation.'],
+  43: ['Resonance realtime audio and control core', 'Zero-allocation Realtime graph checks and SPSC ring proofs are implemented; rational Q-pole stability lemmas do not bound all IEEE-754 limit cycles.'],
+  A: ['154 Lean 4.35 modules and Logos external replay', 'Each mechanized calculus states its own fragment and assumptions; unifying all features into one end-to-end compiler refinement proof remains open.'],
 };
 
 function article(chapter, previous, next, models) {
   const { id, title, part, sections } = chapter;
-  const status = chapterStatus[id] ?? ['Implementation and design notes', 'See the manuscript and review notes for the scope of each implementation, illustration, and proof.'];
+  const status = chapterStatus[id] ?? ['Implementation and design notes', 'See the 29 November 2026 manuscript and review notes for the exact boundary between shipped code, illustrations, and Lean 4.35 models.'];
   const neighbor = (other, direction) => other ? `<a href="${filename(other.id)}"><small>${direction} · ${label(other.id)}</small>${escape(other.title)}</a>` : '';
   const body = `<main class="wrap reader docs-reader" id="main">
     <div class="reader-intro">
@@ -222,8 +218,8 @@ async function modelIndex(root) {
     return `<li><a href="https://github.com/robot-head/vesper/blob/main/lean/${encodeURI(path)}">${escape(path)}</a>${
       names.length ? `<div><code>${escape(names.join(', '))}</code></div>` : ''}</li>`;
   }));
-  return `<details class="model-index"><summary>Browse Lean modules and declarations</summary>
-    <p>This inventory lists repository files and their named declarations. Read each statement and its assumptions to determine which property it proves.</p><ul>${list.join('')}</ul></details>`;
+  return `<details class="model-index"><summary>Browse all ${files.length} Lean 4.35 modules and theorems</summary>
+    <p>Repository proof files audited against Lean 4.35.0 (with critical closures externally rechecked by Logos). Inspect each theorem’s statement and premises for its exact modeled scope.</p><ul>${list.join('')}</ul></details>`;
 }
 
 function chapterTopics(chapters, referenceSections) {
@@ -238,7 +234,7 @@ function chapterTopics(chapters, referenceSections) {
 function homepage(chapters, architecture) {
   const body = `<main class="wrap docs-index" id="main">
     <header class="docs-intro"><h1>Vesper documentation</h1>
-      <p class="lead">Start with the tour and language guide to write Vesper. For the type theory and proof scope, read <a href="chapter-01.html">Chapters 1–5</a>, then <a href="chapter-09.html">Chapters 9–10</a> and <a href="appendix-a.html">Appendix A</a>. <a href="chapter-06.html">Chapter 6</a> proposes continuation fission, which the compiler does not implement.</p>
+      <p class="lead">Companion guides to all eight parts (Chapters 1–44 and Appendices A–B) of the 29 November 2026 Vesper specification. Start with the language guide and interactive tour, read <a href="chapter-01.html">Chapters 1–5</a> for core ownership and effects, and consult <a href="chapter-08.html">Chapters 8–10</a> and <a href="appendix-a.html">Appendix A</a> for the hybrid compiler, Stage 2 Wasm seed, and Lean 4.35 proof boundaries.</p>
       <div class="actions"><a class="button primary" href="../language.html">Start the language guide</a><a class="button" href="../tour/index.html">Take the guided tour</a><a class="button" href="reference.html">Read the specification online</a><a class="button" href="../vesper-specification.pdf">Download PDF</a></div>
     </header>
     <div class="catalog"><nav class="contents" aria-label="Browse by subject"><h2>Browse by subject</h2>
@@ -246,9 +242,9 @@ function homepage(chapters, architecture) {
       ${parts.map((name, i) => `<a href="#part-${i + 1}">${name}</a>`).join('')}
     </nav><div class="catalog-body">
       <section class="overview" id="overview"><h2>Design overview</h2>
-        <p>When a function appends to a log, who finishes the transaction if the write fails? <a href="chapter-03.html">Ownership modes</a> identify who holds that obligation. <a href="chapter-04.html">Field projections</a> limit which fields the writer can change. An <a href="chapter-05.html">effect row</a> declares the operations the caller must handle or pass on, including failures.</p>
-        <p>The manuscript applies these contracts to package permissions, device buffers, and network protocols. <a href="chapter-09.html">Proof extraction</a> translates supported operations into Lean definitions. Each theorem depends on the operations and assumptions of a particular model. <a href="appendix-a.html">Read about the proof models.</a></p>
-        <p class="scope-note">The chapter guides include proposed designs. Paths under <code>illustrative/</code> identify exposition sketches. <a href="reference.html#overview">Eight-part architecture map</a> · <a href="${pdf('overview')}">Specification overview (PDF)</a> · <a href="${review}">Manuscript review notes</a></p>
+        <p>When a storage engine appends a batch, who closes the write transaction if validation or WAL flushing fails? <a href="chapter-03.html">Four-axis modal ownership</a> makes that obligation explicit on every path. <a href="chapter-04.html">Second-class place projections</a> lend disjoint field trees and slice ranges without lifetime parameters. <a href="chapter-05.html">One-shot lexical effects</a> type failure, state, clocks, and suspension at call boundaries.</p>
+        <p>Parts II–VII carry those contracts across the self-hosted hybrid compiler, <a href="chapter-11.html">Loom package and script confinement</a>, lexical regions, colorless fibers, <a href="chapter-tempest.html">Tempest</a> distributed fault injection, <a href="chapter-anvil.html">Anvil</a> hermetic test suites, kernel/enclave substrates, consensus, SQL/DBSP engines, and GPU/tensor compute. <a href="chapter-09.html">Prophecy-free Lean 4 extraction</a> and <a href="appendix-a.html">Appendix A</a> document what is mechanically proved today versus open design goals.</p>
+        <p class="scope-note">Each chapter guide pairs a concise walkthrough with expandable technical details. Paths under <code>illustrative/</code> denote specification sketches rather than repository files. <a href="reference.html#overview">Eight-part architecture map</a> · <a href="${pdf('overview')}">Specification overview (PDF)</a> · <a href="${review}">Manuscript review notes</a></p>
         <details><summary>Browse the eight-part architecture map</summary>
           <div class="reference-table">${architecture}</div>
         </details>
@@ -256,7 +252,7 @@ function homepage(chapters, architecture) {
       ${parts.map((name, i) => `<section id="part-${i + 1}"><h2>${name}</h2><ul>${chapters.filter(c => c.part === i + 1).map(c => `<li><a href="${filename(c.id)}"><small>${label(c.id)}</small><strong>${escape(c.title)}</strong></a><p>${inline(c.blocks[0])}</p></li>`).join('')}</ul></section>`).join('')}
     </div></div>
     </main>`;
-  return page('index.html', 'Explore the manuscript', 'A practical guide to all eight parts of the Vesper language and platform manuscript.', body);
+  return page('index.html', 'Explore the manuscript', 'Companion guides to all 44 chapters and 2 appendices of the Vesper language and platform specification.', body);
 }
 
 export async function buildDocs(root, out, architecture, referenceSections) {

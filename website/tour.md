@@ -2,7 +2,7 @@
 
 ## Require a decision at scope exit
 
-A linear value must be consumed on every path. The editor creates a ticket and returns with it still live. Look for `E0302`, then destructure `t` with `let Ticket { seat } = t;` and return the seat number. Select Run to see `3`.
+A `linear struct` cannot drop implicitly when a block returns. Below, `main` opens a `Ticket` and exits with `0` while `t` is still live, triggering `E0302`. Unpack the linear binding with `let Ticket { seat } = t;` and return `seat`, then select Run to observe `3`.
 
 ~~~vesper E0302
 linear struct Ticket {
@@ -34,7 +34,7 @@ fn main() -> u64 {
 
 ## Finish on both paths
 
-When the customer attends, `redeem` consumes the ticket and returns the seat. The other branch leaves it live. Destructure `ticket` in the `else` branch so both branches account for it. Run with `true` to get `3` and with `false` to get `0`.
+Every control-flow branch must agree on discharging a linear obligation. When `attended` is true, `ticket.redeem()` takes `sink self` and consumes `ticket`, but the `else` branch leaves `ticket` live (`E0309`). Destructure `let Ticket { seat } = ticket;` before returning `0` in `else`, then run with `true` (`3`) and `false` (`0`).
 
 ~~~vesper
 linear struct Ticket {
@@ -106,7 +106,7 @@ fn main() -> u64 {
 
 ## Limit a helper to one field
 
-A field projection in the signature names the part of the record a helper may change. The caller can lend `seats` for reading during the same call because the writable field is `used`.
+A projected parameter `inout room.{used}: Room` restricts exclusive write access to `used` without lifetime annotations. Because `room.seats` lies outside `{used}`, `main` can pass `inout room` and `in room.seats` in the same call. Select Run to verify that `room.used` updates to `8`.
 
 ~~~vesper
 copy struct Room {
@@ -128,7 +128,7 @@ fn main() -> u64 {
 
 ## Find a conflicting loan
 
-The first argument lends only `room.used`, because that is the projection named in `transfer`. The second argument asks for exclusive access to the same field. Hover over the underlined argument to see `E0301` and where the earlier loan began. Change the second argument to `inout room.seats` to give the call two disjoint loans.
+`transfer` borrows `room.{used}` exclusively through its first parameter, and the call also passes `inout room.used` as the second argument. Hover over the highlighted argument to inspect `E0301` and the earlier overlapping loan on `room`. Change the second argument to `inout room.seats` so the two mutable projections are disjoint, then run the program.
 
 ~~~vesper E0301
 copy struct Room {
@@ -176,7 +176,7 @@ fn main() -> u64 {
 
 ## Isolate one failing row
 
-Vesper expands each `// @case` row into a named test. The rows share one assertion. Run `test_reserve::over` to see its failure. It expects three seats when the function correctly returns two. Fix the expected value, then change the test name to `test_reserve::exact` and run the other row.
+Parameterized test rows declared with `// @case` (or `@case(...)` attributes) expand into individually addressable test cases sharing one body. Run `test_reserve::over` to see the failing row: `reserve(3, 2)` clamps to `2` free seats, whereas the row expects `3`. Change `over(3, 2, 3)` to `over(3, 2, 2)`, re-run, and switch the selector to `test_reserve::exact` to verify the sibling case.
 
 ~~~vesper
 fn reserve(wanted: u64, free: u64) -> u64 {
@@ -199,7 +199,7 @@ test {
 
 ## Pass an effect to the caller
 
-The editor calls `next` from `advance`. Since addition can overflow, the call performs `Fail[ArithOverflow]`. Add `eff [Fail[ArithOverflow]]` to `advance` to let it pass the effect to its caller.
+Checked integer addition `+` performs `Fail[ArithOverflow]` whenever overflow is not statically ruled out. Calling `next(n)` inside `advance` without handling or declaring that effect triggers `E0401`. Add `eff [Fail[ArithOverflow]]` after `-> i64` on `advance` and select Check.
 
 ~~~vesper E0401
 fn next(n: i64) -> i64 eff [Fail[ArithOverflow]] {
@@ -223,7 +223,7 @@ fn advance(n: i64) -> i64 eff [Fail[ArithOverflow]] {
 
 ## Exercise the failure path
 
-Adding one to `MAX_I64` triggers overflow. The editor calls `next` with no handler. Wrap the call in `handle Fail[ArithOverflow] in { … } with { … }`. Use `return value => value` for success and `raise(error, _) => 0` for overflow. Once the checker accepts the program, run it to see the handler return `0`.
+Incrementing `MAX_I64` overflows a signed 64-bit integer. Right now `main` calls `next(MAX_I64)` without a handler (`E0401`). Wrap the call in `handle Fail[ArithOverflow] in { next(MAX_I64) } with { return value => value, raise(error, _) => 0, }` so `main` discharges the effect and returns `0` on overflow.
 
 ~~~vesper E0401
 fn next(n: i64) -> i64 eff [Fail[ArithOverflow]] {
@@ -256,9 +256,9 @@ fn main() -> i64 {
 
 ## Use the resumed result
 
-A reservation expires at time `100`. Testing that boundary against the wall clock can produce different results from one run to the next. Here `eff [Clock]` declares that `expired` asks for the time. A local handler supplies the readings.
+Deadline logic written against wall-clock syscalls is hard to test deterministically. Declaring `linear effect Clock` lets `expired` call `Clock::now()` with ordinary function syntax while tests inject a stateful one-shot handler.
 
-The `now` arm calls `resume` with two values. The first is the current reading, which becomes the result of `Clock::now()`. The second is the handler state for the next operation. A starting tick of `99` produces `99` and then `100`. Change it to `98` and run the test again.
+In the `now(tick, resume)` clause, `resume` takes the value returned to `Clock::now()` followed by the updated handler state for subsequent operations. Starting at `tick = 99` yields `99` on the first call and `100` on the second. Change `tick = 99` to `tick = 98` and run the test to watch the post-deadline check fail.
 
 ~~~vesper
 linear effect Clock {
@@ -283,13 +283,13 @@ test {
 }
 ~~~
 
-The separation also applies to operations that may suspend. Callers of such an effect use an ordinary function call and declare or handle the effect. The clock test uses local handler state. When you need parallel work, Pulse uses fibers scheduled on worker threads. The runtime chapter shows how to launch work in a nursery, join the children, and lend disjoint fields to parallel workers.
+The same colorless call model extends to suspending I/O and concurrency: Pulse schedules fibers across worker threads inside lexical nurseries where child work joins before borrowed stack places expire.
 
 <!-- figure:pulse-guide -->
 
 ## Prove a divisor is nonzero
 
-The condition gives the checker a fact about `n` on the division path. Remove the condition and observe the missing failure effect.
+Flow-sensitive range analysis tracks numeric facts established by dominating conditions. Because `84 / n` executes only inside `if n > 0`, the checker proves `n != 0` and elides `Fail[RuntimeError]` from `divide`'s signature. Replace the `if` expression with `84 / n` directly to see `E0401` demand `Fail[RuntimeError]`.
 
 ~~~vesper
 fn divide(n: u64) -> u64 {
@@ -305,7 +305,7 @@ fn main() -> u64 {
 
 ## Allocate in a lexical region
 
-The box belongs to `scratch`. The checker rejects the attempt to let it outlive that region. Read it inside the block with `scratch.get(value)` so only the integer leaves the region.
+`region scratch(1024) { ... }` opens a bounded bump arena whose handles carry `scratch`'s lexical brand. Returning `value` directly tries to smuggle a region-allocated box past scope exit, raising `E0791`. Read the integer inside the region with `scratch.get(value)` so only the `copy` `i64` escapes, then run to see `42`.
 
 ~~~vesper E0791
 fn main() -> i64 {
@@ -329,7 +329,7 @@ fn main() -> i64 {
 
 ## Carry an existing allocation forward
 
-The `@fip` contract checks whether a function can reuse memory in place. The editor attempts to create a new box while it still owns the old one. Unpack `b` with a `Box(value)` pattern before constructing the replacement. Unpacking makes a reuse slot available to the checker.
+Marking a function `@fip` (functional-but-in-place) verifies that every heap constructor pairs with a matching deallocated input token so zero fresh heap allocations occur at runtime. Allocating `Box::new(41)` while `b` is still live fails with `E0804`. Destructure `b` via `match b { Box(value) => Box::new(wrapping_add(value, 1)), }` to recycle its storage slot in place.
 
 ~~~vesper E0804
 @fip fn replace(sink b: Box[i64]) -> Box[i64] {
@@ -347,7 +347,7 @@ The `@fip` contract checks whether a function can reuse memory in place. The edi
 
 ## Group hot fields into tiles
 
-The hot field is grouped across 16 points in a tile. The cold field stays out of that group. Remove the field annotations to see the layout diagnostic.
+`tiled(16) struct` arranges collections in an Array-of-Structures-of-Arrays (AoSoA) layout: sixteen `hot x` coordinates pack contiguously into one cache-aligned SIMD tile while `cold y` fields live in a separate cold plane. Delete the `hot` or `cold` tier modifier and select Check to inspect the layout diagnostic.
 
 ~~~vesper
 copy tiled(16) struct Point {
@@ -360,7 +360,7 @@ copy tiled(16) struct Point {
 
 ## Check a masked vector load
 
-Read up to 16 bytes at an offset using the baseline ISA profile. The masked load supplies zero for inactive lanes. Remove the capability from the effect row to see what the caller needs to supply.
+Hardware intrinsics and portable SIMD lanes declare target requirements explicitly in `eff [Isa[...]]` rather than relying on unchecked `cfg` branches. Here `Vec::load_masked[u8, 16]` reads up to 16 bytes under `Isa[Baseline128]`, zero-filling trailing lanes past the end of `src`. Delete `eff [Isa[Baseline128]]` to see the missing-capability error.
 
 ~~~vesper
 fn chunk(src: String, offset: u64) -> Vec[u8, 16] eff [Isa[Baseline128]] {
@@ -370,7 +370,7 @@ fn chunk(src: String, offset: u64) -> Vec[u8, 16] eff [Isa[Baseline128]] {
 
 ## Extract a Lean model
 
-Select Extract Lean and find the definition for `advance`. It expresses the update to `index` as a returned value in the model. Change what the function writes and extract again. The generated definitions describe the source behavior that a separate Lean theorem can reason about.
+Because second-class `inout` loans end strictly at call return and never alias, Vesper extracts supported mutable functions into pure state-passing Lean 4 definitions without heap separation logic or backward prophecy variables. Select Extract Lean to inspect how `advance` returns the updated `UInt64` directly, then edit the arithmetic and extract again.
 
 ~~~vesper
 fn advance(inout index: u64, in config: u64) {
@@ -388,7 +388,7 @@ fn main() -> u64 {
 
 ## Define a new expression form
 
-A Forge macro is invoked with `name!(...)`. A `sugar` declaration can add a grammar pattern. This rule looks for `twice`, an expression, and a block. It replaces the form with ordinary Vesper. Select Run to get `42`, then select Expand to see how Forge evaluates the captured expression once. Change the whitespace around the rule or call and select Format to see how Stylus lays out both.
+While `macro` rules expand `name!(...)` calls, a `sugar` declaration teaches the enforester a custom grammar form parsed via import-free `PhraseSkeleton` lookahead. Here `twice $x:expr $body:block` rewrites into hygiene-preserving `wrapping_add($x, $x)`. Select Run to get `42`, select Expand to inspect single-evaluation binding of `$x`, and select Format after editing spacing to see Stylus format custom syntax.
 
 ~~~vesper
 sugar twice: expr {
@@ -402,7 +402,7 @@ fn main() -> i64 {
 
 ## Define your own sugar
 
-This declaration adds `.+` as a left-associative operator with additive precedence. Its rule captures expressions on both sides and expands to wrapping addition. Change the template to multiplication, then select Run and Expand to check the new behavior.
+`sugar` also supports custom operators with explicit precedence and associativity. Here `plus_wrap` registers `.+` as a left-associative operator at `additive` precedence and lowers it to `wrapping_add($a, $b)`. Change `wrapping_add` to `wrapping_mul`, then use Run and Expand to verify the rewritten expression.
 
 ~~~vesper
 sugar plus_wrap: infix(`.+`, additive, left) {

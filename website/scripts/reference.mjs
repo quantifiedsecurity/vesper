@@ -30,12 +30,12 @@ export async function manuscriptReference(root) {
     (_, attrs, lang, code) => `<pre${attrs}><code data-lang="${lang}">${escape(unescape(code))}</code></pre>`);
   const intro = `<main class="wrap reader-body manuscript-reference" id="main">
     <h1>Vesper language and platform specification</h1>
-    <p class="scope-note">This reference contains implemented features, proposed designs, and models of specific fragments. The listings include illustrations. Check the chapter guides and review notes before relying on a claim.
-      <a href="index.html">Browse chapter guides</a> · <a href="../vesper-specification.pdf">Read the PDF</a> ·
+    <p class="scope-note">Complete HTML edition of the 29 November 2026 specification manuscript (Parts I–VIII, Chapters 1–44, and Appendices A–B). This draft combines shipped compiler and library features, proposed extensions, <code>illustrative/</code> exposition listings, and fragment-scoped Lean 4.35 models; consult the chapter guides and review notes before relying on unverified claims.
+      <a href="index.html">Browse chapter guides</a> · <a href="../vesper-specification.pdf">Download PDF</a> ·
       <a href="https://github.com/robot-head/vesper/blob/main/docs/manuscript/REVIEW-STATUS.md">Read review notes</a></p>
     ${body}</main>`;
   const html = page('reference.html', 'Language and platform specification',
-    'The complete Vesper manuscript with equations, tables, code listings, and formal inference rules.', intro)
+    'Complete HTML edition of the Vesper specification manuscript: Parts I–VIII (Chapters 1–44 and Appendices A–B), inference rules, equations, tables, and listings.', intro)
     .replace('</head>', () => mathStyle + '\n</head>');
   const overview = body.slice(body.indexOf('<h2 id="overview">'), body.indexOf('<h2 id="part-1">'));
   const architecture = overview.match(/<table>[\s\S]*?<\/table>/)?.[0];

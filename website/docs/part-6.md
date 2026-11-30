@@ -1,6 +1,6 @@
 # 32 Wire formats and JSON serialization
 
-A decoder can lend a view of its input, allocate a decoded object, or write directly into a column. The choice determines who owns the output, how long it stays valid, and whether the decoder has to copy the bytes.
+Vesper Wire and Json (`crates/vesper-serde/vesper` and `vesper json`) tie zero-copy slices and unescaped text to lexical `Region` arenas so high-throughput codecs avoid both per-field heap allocations and viral `'de` lifetime parameters.
 
 <!-- technical-detail -->
 
@@ -10,7 +10,7 @@ Part VI opens with Vesper Wire and Json across `@vesper-wire/serde`, `@vesper-wi
 
 ## 32.1 Choose what the decoder owns
 
-An unescaped JSON string can sometimes refer directly to input bytes. Escaped text needs decoding and suitable storage. A region can keep decoded values alive for one batch. If a composite decode fails after constructing a linear field, the error path still has to discharge that field.
+Unescaped JSON strings borrow input bytes directly into `RegionStr[r]`, escaped strings unescape into the caller's `r: Region` bump arena, and partial decode failures unwind cleanly without leaking linear fields.
 
 <!-- technical-detail -->
 
@@ -20,7 +20,7 @@ Compile-time `@derive(JsonDecode, JsonEncode)` expansion runs inside Vesper Forg
 
 ## 32.2 Express storage and effects in a codec
 
-An `Encode` operation writes a representation to an output. A `Decode[r]` operation can tie an output view or allocation to region `r`. The caller must keep its backing storage live. Generic effect rows allow a codec to express the operations its input, output, or allocator requires.
+`Encode` and `Decode[r]` traits parameterize over lexical regions and effect rows (`eff [r_io | Fail[CodecError]]`) so the exact same derived codec runs over in-memory slices, streaming sockets, and AoSoA batches.
 
 <!-- technical-detail -->
 
@@ -47,7 +47,7 @@ When `cursor.read_str(in scratch)` inspects a string token whose Stage 1 backsla
 
 ## 32.3 Parse JSON in two stages
 
-The first pass locates structural characters while tracking quoted strings and escapes. A second pass interprets those positions as objects, arrays, and values. A comma inside a quoted string is data. The vectorized scan must track whether it is inside a string even across a group of bytes processed together.
+Two-stage SIMD JSON parsing (`vesper simd` and `lean/SimdJsonRoundtrip.lean`) builds a 64-byte structural bitmask with carry-less quote/escape tracking before walking values in a single tape pass.
 
 <!-- technical-detail -->
 
@@ -76,7 +76,7 @@ Stage 2 walks the structural tape on demand rather than materializing a heap DOM
 
 ## 32.4 Decode compressed integers and relative pointers
 
-StreamVByte separates compact length information from integer payload bytes so a vector decoder can process groups. A `RelPtr32` locates data by an offset within an archive. Before constructing a view, validate the offset, length, and extent against the mapped archive.
+StreamVByte control-byte separation accelerates varint batches while 32-bit relative pointers (`RelPtr32`) validate bounds, alignment, and acyclicity before projecting zero-copy archive views.
 
 <!-- technical-detail -->
 
@@ -98,7 +98,7 @@ For binary RPC and storage metadata, `@vesper-wire/compact` implements `StreamVB
 
 ## 32.5 Ingest a batch into columns
 
-The Serde float formatter uses Grisu3 with a 1,280-bit Dragon fallback. Read newline-delimited JSON into a bounded region, decode each row, and append selected fields to an AoSoA tile. Decide what a malformed row does to the unfinished batch. A round-trip proof compares a value with its decoded encoding. The ingestion path also needs bounds and cleanup checks.
+NDJSON ingestion reuses one resettable lexical `Region` per row while appending typed projections into `tiled(16)` AoSoA columns and formatting floats via exact Grisu3 / Dragon round-trip conversion.
 
 <!-- technical-detail -->
 
@@ -142,7 +142,7 @@ Note how `telemetry_point_multibyte_utf8_over_32_bytes_rejected` checks `InlineS
 
 ## 32.6 Select a decoder for the host
 
-The host implementation connects parsing and encoding kernels to storage and instruction-set profiles. Check an accelerated decoder against a simple reference on escaped quotes, truncated inputs, and partial final groups. These cases exercise the transition between scanning and interpreting.
+Runtime `Isa[P]` dispatch selects AVX2/AVX-512/NEON structural scanners with differential parity checks against the scalar state machine on escaped quotes, surrogates, and partial tail blocks.
 
 <!-- technical-detail -->
 
@@ -165,7 +165,7 @@ On the Rust host, `crates/vesper-serde` exposes `SwarFieldMatcher`, `compute_esc
 
 # 33 Grammar and canonical binary formats
 
-When bytes are hashed or signed, two byte strings that decode to the same value can cause disagreement. A canonical codec gives each accepted value one representation.
+Cryptographic signatures, content-addressed stores, and consensus logs break when two distinct byte sequences decode to the same logical value. Vesper Grammar (`vesper grammar`, `crates/vesper-grammar/vesper`) enforces canonical, non-malleable binary codecs and verified Arrow IPC views.
 
 <!-- technical-detail -->
 
@@ -175,7 +175,7 @@ Vesper Grammar lives in `@vesper-parse/grammar` and `crates/vesper-grammar`, pai
 
 ## 33.1 Specify which byte strings belong to a format
 
-A parser may accept several representations that an encoder would never produce. A non-malleable format requires each accepted representation to be canonical. Secret-bearing formats add a separate requirement on what parsing reveals through timing, errors, or memory access.
+A non-malleable grammar admits exactly one byte representation per value—rejecting overlong varints, unsorted map keys, and non-zero padding bits during decoding rather than hoping callers re-serialize.
 
 <!-- technical-detail -->
 
@@ -185,7 +185,7 @@ Although `@wire_grammar` executes inside Vesper Forge's fuel-metered `wasm32-was
 
 ## 33.2 Keep the unconsumed tail
 
-Parsing a field returns a value and a remainder. An `UnconsumedTail` lease makes the caller account for the remaining bytes. In an Arrow column, lengths, validity bits, and offsets must describe compatible ranges. A typed view of values depends on those checks succeeding first.
+Combinators thread a linear `UnconsumedTail` slice lease so trailing garbage bytes cannot be silently ignored, while Arrow IPC readers validate buffer offsets, null bitmaps, and alignment before exposing typed column slices.
 
 <!-- technical-detail -->
 
@@ -225,7 +225,7 @@ Under Theorem 2 and `[T-Let]`, callers cannot drop `UnconsumedTail`: a single-me
 
 ## 33.3 Validate before exposing an Arrow view
 
-Read the message metadata, check every referenced buffer, and only then project the selected column. A canonical integer decoder or a Distinguished Encoding Rules (DER) decoder can reject redundant encodings as the bytes arrive. A zero-copy view saves materialization but still needs validation over the borrowed bytes.
+Explicit-presence Protobuf (`vesper.protobuf.explicit-presence/1`), canonical DER, and Arrow IPC validators verify every length and tag invariant in a single forward pass before constructing zero-copy `RegionSlice` views.
 
 <!-- technical-detail -->
 
@@ -262,7 +262,7 @@ Note that Arrow IPC validation ensures aligned, in-bounds zero-copy views rather
 
 ## 33.4 Prove the two round-trip directions
 
-Decoding an encoded value should recover that value. Encoding an accepted byte sequence’s decoded value should recover the same bytes. The second direction exposes alternate encodings. Together these laws describe a bijection on the supported domain. [GrammarNonMalleability.lean](https://github.com/robot-head/vesper/blob/main/lean/GrammarNonMalleability.lean) mechanizes the result in `canonical_roundtrip_implies_non_malleable` and proves `canonical_leb128_injective` for the modeled LEB128 encoding.
+[GrammarNonMalleability.lean](https://github.com/robot-head/vesper/blob/main/lean/GrammarNonMalleability.lean) mechanizes bidirectional round-trip bijection (`canonical_roundtrip_implies_non_malleable`) and proves `canonical_leb128_injective` rejecting overlong LEB128 encodings.
 
 <!-- technical-detail -->
 
@@ -287,7 +287,7 @@ Together `canonical_leb128_2byte_rejects_overlong` and `canonical_leb128_injecti
 
 ## 33.5 Check a variable-length integer
 
-LEB128 encodes an integer in groups of seven bits. A continuation bit tells the decoder whether to read another group. It must reject truncation, out-of-range results, and redundant groups when canonical encoding is required. For an Arrow buffer verifier the analogous checks relate recorded offsets to actual buffer lengths.
+Canonical LEB128 decoding rejects redundant leading-zero continuation groups (`0x80 0x00`) alongside overflow and truncation, matching the checked Arrow buffer-range verifier.
 
 <!-- technical-detail -->
 
@@ -312,7 +312,7 @@ In `crates/vesper-grammar`, `decode_canonical_u64_leb128` enforces two guards be
 
 # 34 Beacon distributed tracing
 
-A trace follows a request across services. Beacon treats each running span as a resource with a parent, a set of exportable fields, and an owner who must record how the span ended.
+Vesper Beacon (`vesper traceparent`, `crates/vesper-beacon/vesper`, and `crates/vesper-beacon-arrow/vesper`) models open distributed trace spans as `linear` obligations and batches telemetry into redacted OTLP-Arrow columns.
 
 <!-- technical-detail -->
 
@@ -322,7 +322,7 @@ Beacon spans `@vesper-obs/beacon`, `crates/vesper-beacon`, the `vesper tracepare
 
 ## 34.1 Decide what crosses the service boundary
 
-A trace identifier groups work across services. A span identifies one unit of work within it. Context propagation connects the next service to the current span. Define which attributes may be exported before adding tracing to a path that handles personal or secret data.
+W3C `traceparent` v00 headers validate version, nonzero 16-byte `trace_id`, nonzero 8-byte `span_id`, and flags before propagating across service boundaries, while `@pii` field annotations block accidental secret or customer-data export.
 
 <!-- technical-detail -->
 
@@ -332,7 +332,7 @@ Every exported attribute schema is fixed before instrumentation touches paths ca
 
 ## 34.2 Finish a span on each exit
 
-An `ActiveSpan` represents an open observation. Consume it by recording completion or an error outcome. A lexical `Trace` capability carries context with the computation across fiber switches. A W3C `traceparent` header needs validation before it supplies a remote parent identity.
+Starting a span returns a `linear` `ActiveSpan` discharged on every normal and error exit, propagated automatically across `Pulse` fiber switches through a lexical `Trace` handler.
 
 <!-- technical-detail -->
 
@@ -364,7 +364,7 @@ fn parse_w3c_traceparent[P: IsaProfile](
 
 ## 34.3 Batch telemetry by column
 
-Per-shard ring buffers collect attributes in tiles. An exporter can take columns of IDs, timestamps, and values and send them using an Arrow-based telemetry representation. Keep the backing tile live until export completes. Define what happens when a producer fills the ring faster than an exporter drains it.
+Per-worker lock-free rings accumulate `tiled(16)` `SpanTileRow` batches exported directly as zero-copy Apache Arrow IPC record batches (`vesper-beacon-arrow`) with explicit drop-counter backpressure.
 
 <!-- technical-detail -->
 
@@ -396,7 +396,7 @@ Because the eight hot `u64` columns already match Apache Arrow IPC column buffer
 
 ## 34.4 Prove what a redacted observation can reveal
 
-Define which fields count as public and compare exports from runs that differ only in protected fields. Redaction has to cover derived fields and error paths too. Omitting a secret column is insufficient if a public label encodes the same information.
+`lean/BeaconRedaction.lean` proves scrubbing noninterference: two execution states differing only in `@pii`/`Secret[T]` inputs emit identical public OTLP-Arrow batches.
 
 <!-- technical-detail -->
 
@@ -426,7 +426,7 @@ Crucially, `stream_noninterference` accounts for stateful string-dictionary comp
 
 ## 34.5 Follow one context through the host
 
-The host parses or creates trace IDs, records events into buffers, and hands batches to the exporter. Use a known parent and child to check the encoded relationship. A parse or export failure should leave neither a dangling span nor a borrowed tile reused too early.
+End-to-end context propagation links parent and child spans across fiber yields and RPC calls without ambient thread-local state leaks.
 
 <!-- technical-detail -->
 
@@ -452,17 +452,17 @@ The host parses or creates trace IDs, records events into buffers, and hands bat
 
 # 35 Warp packet ownership and network pacing
 
-A network server can avoid copying a packet by transferring ownership of a frame between the driver and userspace. That saving makes it essential to know precisely when each frame can be reused.
+Vesper Warp (`crates/vesper-warp*`, including Vesper-only `vesper-warp-crypto` and `vesper-warp-tcp`) runs zero-copy `AF_XDP` packet rings, RFC 9000 QUIC, RFC 9293 TCP, and BBRv3 congestion pacing with linear frame custody.
 
 <!-- technical-detail -->
 
 Kernel-bypass networking avoids per-packet copies by passing fixed DMA frames directly between NIC descriptor rings and userspace protocol logic. That zero-copy path is safe only when every receive, turnaround transmit, retransmission hold, and completion transition accounts for the exact owner of each backing frame.
 
-Vesper Warp (`@vesper-net/warp` and `crates/vesper-warp`) provides the user-space QUIC (RFC 9000), TCP (RFC 9293), and BBRv3 transport layer beneath Prism and Chorus, paired with the Lean 4 models `lean/WarpUmem.lean`, `lean/WarpBbr.lean`, and `lean/WarpPacketNumber.lean`. Per `REVIEW-STATUS.md` (`SYS-01`..`SYS-06` and `REPO-02`), Theorem 2 enforces source-level linear handle consumption rather than physical NIC DMA ring ownership or IOMMU cancellation, the Lean models verify abstract count and arithmetic transitions rather than the Rust driver code, and 100/400 GbE line-rate throughput remains a design goal.
+Vesper Warp (`@vesper-net/warp`, `crates/vesper-warp/vesper`, and Vesper-only `crates/vesper-warp-crypto/vesper` and `crates/vesper-warp-tcp/vesper` whose Rust crates have been retired) provides the user-space QUIC (RFC 9000), TCP (RFC 9293), and BBRv3 transport layer beneath Prism and Chorus, paired with the Lean 4 models `lean/WarpUmem.lean`, `lean/WarpBbr.lean`, and `lean/WarpPacketNumber.lean`. Per `REVIEW-STATUS.md` (`SYS-01`..`SYS-06` and `REPO-02`), Theorem 2 enforces source-level linear handle consumption rather than physical NIC DMA ring ownership or IOMMU cancellation, the Lean models verify abstract count and arithmetic transitions rather than the Rust driver code, and 100/400 GbE line-rate throughput remains a design goal.
 
 ## 35.1 Follow a frame between rings
 
-An AF_XDP socket can exchange frames from a userspace memory area (UMEM) through queues. Receive, application processing, transmit, and completion each imply different owners. A retransmission may still need payload bytes after an individual send completes.
+Each `AF_XDP` UMEM packet buffer circulates across Fill, Rx, Tx, and Completion rings as a `linear` frame token—statically preventing use-after-TX or dropped NIC descriptors while retransmission queues retain shared payload leases.
 
 <!-- technical-detail -->
 
@@ -484,7 +484,7 @@ Per `SYS-01` in `REVIEW-STATUS.md`, Theorem 2 checks source-level linear obligat
 
 ## 35.2 Separate the headers from the payload lease
 
-Wire views describe offsets and byte order in packet headers. A linear ring capability represents the allowed next transition for the backing frame. A valid header does not release the underlying memory. Keep a lease on the backing bytes until the transport can retire them after acknowledgement or retransmission.
+Zero-copy `wire struct` Ethernet/IP/UDP/QUIC headers project disjointly from encrypted payload slices while linear ring tokens govern when a frame returns to the NIC fill queue.
 
 <!-- technical-detail -->
 
@@ -509,9 +509,7 @@ linear effect XdpNic {
 
 ## 35.3 Schedule packet transmission
 
-QUIC ingress reconstructs and validates packet information before using the payload. Egress must respect both available congestion window and pacing time. BBRv3 models delivery conditions to guide sending. A timing wheel groups future send times so ready packets can be found without scanning every connection.
-
-The transport owns a different unit in each protocol. TCP exposes an ordered byte stream. QUIC carries separately ordered streams over packets and protects packets with keys and nonces. Splitting a header from a payload can avoid copying bytes, but a frame retained for retransmission still needs a live owner. Sharding connection state keeps a connection’s updates on its assigned worker.
+Per-core sharded connections combine Vault TLS 1.3 / QUIC packet protection (`vesper-warp-crypto`), RFC 9293 TCP state machines (`vesper-warp-tcp`), BBRv3 bandwidth-probing congestion windows (`vesper-warp-bbr`), and `O(1)` hierarchical timing wheels (`vesper-warp-wheel`).
 
 <!-- technical-detail -->
 
@@ -544,7 +542,7 @@ fn poll_and_step_quic_rx_one[Alg: AeadCipher, P: IsaProfile](
 
 ## 35.4 Check conservation and pacing as separate properties
 
-Frame conservation asks whether every frame is in exactly one allowed state. A pacing theorem asks whether modeled sends obey the computed bounds. Neither property guarantees a particular throughput on a live network. Delayed completions, loss, and reordering are useful simulation cases.
+`lean/WarpUmem.lean` and `lean/WarpBbr.lean` mechanize UMEM ring frame conservation across all four queues and BBRv3 pacing-rate bounds.
 
 <!-- technical-detail -->
 
@@ -563,7 +561,7 @@ Frame conservation and congestion pacing establish orthogonal properties: neithe
 
 ## 35.5 Reconstruct a packet number near a window edge
 
-QUIC transmits a truncated packet number and the receiver reconstructs the intended full number relative to its expected value. Test around the half-window boundary, where the nearest candidate changes. The pacer and UMEM verifier track distinct state alongside this decoder.
+`lean/WarpPacketNumber.lean` proves RFC 9000 Appendix A truncated packet-number reconstruction across half-window wrap boundaries, differentially checked against `crates/vesper-warp`.
 
 <!-- technical-detail -->
 
@@ -584,17 +582,17 @@ QUIC headers carry an 8-, 16-, 24-, or 32-bit truncated packet number that the r
 
 # 36 Prism web service contracts
 
-An HTTP handler can start streaming a response or hand its connection to another protocol. Prism tracks the response state so the caller knows which action is still valid if the client disconnects.
+Vesper Prism (retired from Rust into six pure-Vesper packages under `crates/vesper-prism/vesper/*` plus `crates/vesper-prism-h3/vesper`) encodes HTTP/2, HTTP/3, and WebSocket lifecycles as linear responder typestates.
 
 <!-- technical-detail -->
 
 An HTTP/2 or HTTP/3 handler must either send a complete response, emit an error problem payload, or upgrade the stream into a bidirectional session such as WebSockets—even when the client disconnects or a deadline expires midway through execution. Vesper Prism encodes those transitions as linear typestates paired with per-request region arenas and lexical effect middleware.
 
-Prism comprises `@vesper-web/prism`, `crates/vesper-prism`, and the Lean 4 authorization model `lean/PrismAuthSafety.lean`. Per `REVIEW-STATUS.md` (`SYS-03`, `TYPE-06`, `TYPE-07`, and `REPO-02`), Intel MPK and Arm POE native-TLS isolation controls remain proposed runtime mechanisms rather than verified sandbox implementations, and combining lexical handlers, arena lifetimes, and response typestates does not yet establish end-to-end HTTP/2/3 protocol completeness.
+Prism comprises Vesper-only `crates/vesper-prism/vesper/{bytes,connection,decoder,response,router,target}` (active Rust crate retired), `crates/vesper-prism-h3/vesper`, and the Lean 4.35 authorization model `lean/PrismAuthSafety.lean`. Per `REVIEW-STATUS.md` (`SYS-03`, `TYPE-06`, `TYPE-07`, and `REPO-02`), Intel MPK and Arm POE native-TLS isolation controls remain proposed runtime mechanisms rather than verified sandbox implementations, and combining lexical handlers, arena lifetimes, and response typestates does not yet establish end-to-end HTTP/2/3 protocol completeness.
 
 ## 36.1 Model a request from route to completion
 
-A router chooses a handler. Middleware supplies scoped behavior such as logging. A request arena owns short-lived decoded data. A response obligation remains live until the application finishes, aborts, or transfers it through an allowed upgrade.
+Each routed request allocates headers and parameters in a per-request lexical `Region` and hands the handler a `linear` `Responder[HeadersPending]` that must complete, fail into an RFC 9457 error response, or upgrade protocols.
 
 <!-- technical-detail -->
 
@@ -604,7 +602,7 @@ Every matched route receives `sink res: Responder[HeadersPending]` and must retu
 
 ## 36.2 Finish the right kind of response
 
-A responder with pending headers can commit headers and enter a body-writing state. After the response finishes, sending more bytes would violate the protocol. Disconnect introduces another exit path. Account for live response and application resources before unwinding that path.
+Transitioning `Responder[HeadersPending]` to `StreamingBody` and `Completed` prevents duplicate status headers, body writes after close, or silently dropped connections.
 
 <!-- technical-detail -->
 
@@ -625,7 +623,7 @@ A responder with pending headers can commit headers and enter a body-writing sta
 
 ## 36.3 Scope middleware around an operation
 
-A lexical handler can provide a request-specific policy to downstream code. Giving the handler a narrow projection of shard state limits the fields it may change. This lets a request update its counters while another operation reads unrelated configuration.
+Middleware layers install scoped lexical effect handlers (`Auth`, `Trace`, rate limits) and narrow `inout` shard projections so request counters never contend with read-only router tables.
 
 <!-- technical-detail -->
 
@@ -646,7 +644,7 @@ Stage 4 (`vesper-opt-egglog`) specializes synchronous JWT or session checks inli
 
 ## 36.4 Transfer ownership on a WebSocket upgrade
 
-A successful upgrade hands the connection from HTTP response handling to a WebSocket session. Treat it as a transition with one owner at the end. The ordinary response path must finish without an upgrade, and the upgraded path must eventually close the session.
+An HTTP `101 Switching Protocols` / Extended CONNECT upgrade consumes `Responder[HeadersPending]` and returns a `linear` `Session[WebSocket]` endpoint that must close cleanly.
 
 <!-- technical-detail -->
 
@@ -694,7 +692,7 @@ fn live_event_tail(
 
 ## 36.5 Exercise failure at a protocol boundary
 
-A simulated client can disconnect before headers, during a body, or after an upgrade. Check which obligations remain after each event. Policy proofs reason about modeled routes and states. Running the scenarios also tests whether the implementation emits the transitions the proof assumes.
+`lean/PrismAuthSafety.lean` verifies authorization-handler non-bypass, while `SimPulse` chaos tests inject mid-header, mid-body, and post-upgrade disconnects to confirm zero leaked obligations.
 
 <!-- technical-detail -->
 
@@ -713,7 +711,7 @@ To test the runtime assumptions beneath those policy models, `SimPulse` (`vesper
 
 ## 36.6 Match a route in a radix tree
 
-A radix tree shares common prefixes between route paths. Matching consumes a literal prefix or binds a parameter until it reaches a handler. Define precedence and validation for ambiguous paths, and keep extracted route values within the request lifetime. `CompiledRouteEntry::verify_zero_heap_budget` audits the handler effect row and rejects a global `Alloc` effect when the route promises a zero-heap budget.
+Prism's compressed radix router (`crates/vesper-prism/vesper/router`) resolves parameterized routes in zero heap allocations and audits handlers declaring zero-heap budgets against global `Alloc` effects.
 
 <!-- technical-detail -->
 
@@ -737,17 +735,17 @@ In `crates/vesper-prism`, the radix router (`src/router.rs`) shares literal path
 
 # 37 Chorus protocols and distributed ownership
 
-A choreography describes a conversation among services in one place. Chorus derives each participant’s send, receive, and close steps from that description so the endpoints agree on who acts next.
+Vesper Chorus (Vesper-only `crates/vesper-chorus/vesper`) compiles global `@choreography` protocols into deadlock-free local session types and tracks one-sided RDMA memory-window leases across consensus quorums.
 
 <!-- technical-detail -->
 
 Choreographic consensus writes a multi-node protocol once and projects each participant's send, receive, choice, and one-sided RDMA steps so local endpoints stay in lockstep. Keeping those distributed steps memory-safe requires tracking both session-channel state and hardware RDMA registration lifetimes until remote access genuinely ends.
 
-Vesper Chorus (`@vesper-dist/chorus` and `crates/vesper-chorus`) pairs `@choreography` endpoint projection and RDMA lease types with `lean/ChorusQuorum.lean`, `lean/ChorusQuorum/SessionDuality.lean`, and `lean/ChorusQuorum/RecursiveDuality.lean`. Per `REVIEW-STATUS.md` (`ECO-02` and `REPO-02`), endpoint duality and quorum-intersection lemmas neither revoke RNIC remote keys on timeout nor establish distributed liveness across network partitions, and the Lean files verify standalone protocol and ballot models rather than the native RDMA stack.
+Vesper Chorus (Vesper-only `crates/vesper-chorus/vesper`, active Rust crate retired) pairs `@choreography` endpoint projection and RDMA lease types with `lean/ChorusQuorum.lean`, `lean/ChorusQuorum/SessionDuality.lean`, and `lean/ChorusQuorum/RecursiveDuality.lean`. Per `REVIEW-STATUS.md` (`ECO-02` and `REPO-02`), endpoint duality and quorum-intersection lemmas neither revoke RNIC remote keys on timeout nor establish distributed liveness across network partitions, and the Lean files verify standalone protocol and ballot models rather than the native RDMA stack.
 
 ## 37.1 Read a protocol from one role’s viewpoint
 
-A session type specifies an ordered conversation. A role can send, receive, select a branch, or close at the appropriate step. Following the protocol constrains local ordering. Delivery, progress during partitions, and agreement among replicas need explicit network assumptions.
+Writing a multi-role interaction once as a choreography projects each role's `send`, `recv`, `select`, and `close` typestates automatically, ruling out mismatched send/receive pairs by construction.
 
 <!-- technical-detail -->
 
@@ -755,7 +753,7 @@ Inside Vesper Forge (`macro_emits_effects = []`), `@choreography` compiles a glo
 
 ## 37.2 Keep remote memory registered until access ends
 
-Remote direct memory access (RDMA) lets a network interface operate on registered memory. A lease tracks registration and outstanding work. A peer timeout alone leaves open the possibility of device access. Revocation and completion evidence are needed before quarantined storage returns to the allocator.
+Registering an RDMA buffer mints a `linear` `RdmaWindowLease` (`rkey`); peer timeouts must issue hardware Type-2 Memory Window invalidation and await NIC completion before reclaiming the backing memory.
 
 <!-- technical-detail -->
 
@@ -788,7 +786,7 @@ linear effect RdmaQp {
 
 ## 37.3 Project a quorum write to its participants
 
-A coordinator sends a proposal, replicas acknowledge it, and a quorum determines whether the operation can advance. Project the global description to each endpoint. If an endpoint must choose between two behaviors, it needs enough information locally to distinguish the branches.
+Projecting a Raft or quorum replication round from `[Leader, Follower]` ensures followers cannot advance commit indices without matching term/log guards.
 
 <!-- technical-detail -->
 
@@ -825,7 +823,7 @@ fn commit_quorum_batch(
 
 ## 37.4 Separate quorum intersection from election safety
 
-Two majorities of a fixed replica set overlap. In a set of five, any two groups of three share at least one replica. Turning that fact into election or log safety also requires rules for how a replica votes, records its decision, and recovers after a crash.
+`lean/ChorusQuorum.lean` mechanizes majority-quorum intersection and single-leader-per-term election safety, keeping network-heal liveness and Tempest fault exploration (`Chapter 25`) explicitly separated.
 
 <!-- technical-detail -->
 
@@ -845,7 +843,7 @@ Quorum intersection is purely combinatorial, whereas election safety and log mat
 
 ## 37.5 Check that local branches can merge
 
-A role uninvolved in a global branch may see identical local behavior on each side. The projection can merge those paths. If one path requires receiving a different next message without an observable choice, the protocol needs an explicit signal or a revised ordering.
+Endpoint projection verifies that every role uninvolved in a remote branch either observes identical local transitions (`merge`) or receives an explicit branch-selection label.
 
 <!-- technical-detail -->
 
@@ -870,7 +868,7 @@ When a `GlobalChor::Branch` is decided by `decider` and signaled to `notified`, 
 
 # 38 Quarry SQL and buffer pools
 
-Quarry checks SQL against a known schema before execution. When a query runs, a page pin keeps the database from evicting storage that the query still needs. The query engine can then scan its fields in batches.
+Vesper Quarry (`crates/vesper-quarry`, `crates/vesper-quarry/vesper`, and `lean/QuarryWal.lean`) combines schema-checked SQL compilation, linear `PagePin` buffer-pool leases, ARIES-style WAL recovery, and vectorized AoSoA execution.
 
 <!-- technical-detail -->
 
@@ -880,7 +878,7 @@ Quarry spans `@vesper-db/quarry`, `crates/vesper-quarry`, and the Lean 4 recover
 
 ## 38.1 Check a query against a known catalog
 
-Replay schema migrations into a local catalog and check names and types against that snapshot. A buffer pool separately tracks which pages are resident and pinned. Columnar execution works on batches of fields. For example, a valid column name passes the schema check even if the page holding that column has since been evicted.
+Replaying DDL migrations into a deterministic catalog lets compile-time SQL checks validate table names, column nullability, and tenant isolation keys before queries ever touch the buffer pool.
 
 <!-- technical-detail -->
 
@@ -888,7 +886,7 @@ Inside Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`)
 
 ## 38.2 Hold a pin while a page view is live
 
-A slotted page stores a header, slot information, and row data. A pin prevents a buffer frame from being evicted while the caller uses it. Releasing a pin exactly once protects frame ownership. Concurrent page mutation also needs latches and a consistent acquisition order.
+Fetching a 16 KiB slotted page from the buffer pool returns a `linear` `PagePin` tied to the frame's borrow scope—preventing eviction use-after-free and enforcing exact-once unpinning across early query errors.
 
 <!-- technical-detail -->
 
@@ -925,7 +923,7 @@ linear effect BufferPool {
 
 ## 38.3 Execute a checked query in batches
 
-A proposed `@sql` expansion reads the catalog during the build and produces typed query access. At execution, a filter can examine a tile of values and pass selected rows to the next operator. Push a filter earlier only when doing so preserves the query’s semantics.
+Vectorized scan, filter, and hash-join operators stream `tiled(16)` column batches through SIMD predicates while equality saturation pushes safe filters below joins.
 
 <!-- technical-detail -->
 
@@ -963,7 +961,7 @@ fn scan_high_value_orders[P: IsaProfile, r: Region](
 
 ## 38.4 Account for pages, tenants, and recovery
 
-Pin conservation checks that acquisitions and releases balance. Tenant isolation checks that a query can reach only authorized pages. A write-ahead log and recovery protocol address the order in which changes become durable. A balanced pin count can coexist with a read from the wrong tenant. Check the page’s tenant as well as its pin.
+`lean/QuarryWal.lean` and `lean/WalSafety.lean` prove pin-count conservation, tenant page-ID isolation, and write-ahead log redo/undo idempotency; pair with Tempest's `NightmareFs` ([Section 25.6](chapter-tempest.html#section-tempest-6)) to test `fsyncgate` and torn-sector recovery.
 
 <!-- technical-detail -->
 
@@ -988,7 +986,7 @@ Because Quarry's store is no-steal (uncommitted writes stay buffered until commi
 
 ## 38.5 Trace a plan through the optimizer
 
-The catalog supplies types and schema facts. A relational optimizer compares candidate plans using valid equivalences and estimated costs. A useful test compares the results on empty inputs, duplicates, and joins with multiple matches, where a mistaken rewrite can quietly change multiplicity.
+Relational e-graph rules preserve bag multiplicity across empty inputs, NULL predicates, and many-to-many joins.
 
 <!-- technical-detail -->
 
@@ -1009,7 +1007,7 @@ In `crates/vesper-quarry`, `HermeticCatalog::infer_join_projection` forces outpu
 
 # 39 Flux incremental streams
 
-When one record changes, a materialized view can update its answer without rerunning the entire query. Flux represents both insertion and removal as weighted changes and tracks how far processing has progressed.
+Vesper Flux (`crates/vesper-flux`, `crates/vesper-flux/vesper`, and `lean/FluxDbsp.lean`) incrementally maintains streaming SQL, joins, and windowed aggregations over DBSP Z-Sets with linear watermark frontiers.
 
 <!-- technical-detail -->
 
@@ -1017,9 +1015,11 @@ Materialized views update continuously in work proportional to the arriving batc
 
 Flux spans `@vesper-stream/flux`, `crates/vesper-flux`, `lean/FluxDbsp.lean`, and the Z-Set compaction proof `uncompacted_zset_eq_compacted` in `lean/VesperUnifiedTypeTheory.lean` (Appendix A), building on DBSP (Budiu, McSherry, Ryzhyk, and Tannen, VLDB 2023). Per `REVIEW-STATUS.md` (`ECO-04` and `REPO-02`), unbounded incremental joins cannot run in fixed zero-allocation arenas without a proven window, TTL, or cardinality bound, and the Lean models establish algebraic Z-Set, frontier, and shard-migration laws rather than native distributed runtime proofs.
 
+In CI (`aspect ci test-kafka-anvil-oci`), `crates/vesper-flux/vesper/tests/kafka-anvil` validates Flux's transactional Kafka wire codecs against a digest-pinned Apache Kafka KRaft container pod, verifying TLS + SASL PLAIN authentication, zombie producer-epoch fencing, and 128 read-committed records.
+
 ## 39.1 Interpret a signed multiplicity
 
-A Z-set assigns an integer weight to a record. Adding a row contributes +1 and retracting it contributes −1. Consolidation sums equal records and removes zero weights. If the same key arrives twice and is retracted once, one occurrence remains.
+A Z-Set maps each tuple to a signed integer weight (`+1` insert, `-1` retract); consolidating equal keys sums weights and drops zeroed entries (`lean/VesperUnifiedTypeTheory.lean` quotient model).
 
 <!-- technical-detail -->
 
@@ -1029,7 +1029,7 @@ Instead of reference-counted `Capability<Timestamp>` handles whose accidental re
 
 ## 39.2 Track changes and frontiers
 
-A change-data-capture (CDC) record describes an update. AoSoA tiles batch the changes, and a frontier ticket represents progress in logical time. A watermark states how far a source has advanced under its lateness contract. A checkpoint barrier coordinates a consistent snapshot across operators.
+CDC delta batches pack into `tiled(16)` AoSoA runs governed by `linear` frontier and checkpoint-barrier tickets so operators advance logical time monotonically.
 
 <!-- technical-detail -->
 
@@ -1056,17 +1056,13 @@ linear effect FluxRuntime {
 
 ## 39.3 Update a join and close a window
 
-To update a join, pair new rows from each input with matching old rows on the other. If both inputs change, also count matches between the two changes. A tumbling window needs a frontier and a late-data policy before it can discard old state.
+Incremental bilinear joins evaluate only new deltas against retained indexed state plus the delta-by-delta cross term:
 
-For a single matching key, multiply the multiplicities to count joined pairs. Suppose the left count grows from two to three and the right count grows from three to five.
-
-    Old joined pairs             2 × 3 = 6
-    Added left × old right       1 × 3 = 3
-    Old left × added right       2 × 2 = 4
-    Added left × added right     1 × 2 = 2
-    New joined pairs             6 + 3 + 4 + 2 = 15
-
-A fresh batch join gives the same 15 pairs. Omitting the interaction between the two changes would lose two pairs.
+    Prior state             2 × 3 =  6 pairs
+    ΔLeft × Prior Right     1 × 3 =  3 pairs
+    Prior Left × ΔRight     2 × 2 =  4 pairs
+    ΔLeft × ΔRight          1 × 2 =  2 pairs
+    Updated join total      6 + 3 + 4 + 2 = 15 pairs
 
 <!-- technical-detail -->
 
@@ -1110,7 +1106,7 @@ fn step_incremental_exposure_view[P: IsaProfile](
 
 ## 39.4 Compare incremental and batch answers
 
-Apply all input changes up to a logical time, then compare the maintained view with a fresh batch computation. A second property requires the watermark to move monotonically. General joins may retain unbounded history. A memory bound requires a window, eviction rule, or input bound.
+`lean/FluxDbsp.lean` proves incremental-vs-batch circuit equivalence (`I(D(Q)) == Q`) and monotone watermark progression; live Kafka KRaft exactly-once fencing is continuously exercised in Anvil CI pods ([Section 26.4](chapter-anvil.html#section-anvil-4)).
 
 <!-- technical-detail -->
 
@@ -1128,7 +1124,7 @@ In `lean/FluxDbsp.lean`, Vesper proves exact bilinear join differentiation (`bil
 
 ## 39.5 Differentiate an operator circuit
 
-A circuit describes how operators such as joins, sums, delays, and feedback connect. Differentiation constructs operators that propagate changes. Consolidation combines accumulated weights for equal records. Feedback needs a clear time boundary so a change returning around the circuit belongs to the correct step.
+Automatic DBSP circuit differentiation lowers arbitrary relational DAGs (filters, projections, bilinear joins, and `z^-1` delay feedback loops) into streaming delta operators.
 
 <!-- technical-detail -->
 

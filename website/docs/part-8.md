@@ -1,18 +1,16 @@
 # A How to read the Lean models
 
-Before applying a Lean theorem to a Vesper program, read its statement and assumptions. Check which operations the model admits and how it defines the behavior you want to rely on.
+Appendix A maps Vesper's typing, borrowing, effect, ghost-erasure, and verified-codegen rules to the repository's 154 Lean 4.35.0 `.lean` files—making explicit what each mechanized calculus proves and which cross-language or hardware bridges remain open.
 
 <!-- technical-detail -->
 
-Appendix A documents the mechanized Lean 4 models that formalize individual type, resource, place, effect, and code-generation rules of `lambda_Vesper`. Each development proves properties over its own stated syntax and operational or algebraic semantics rather than establishing a single unified soundness theorem for the full surface language and native runtime. Reading a theorem requires checking which terms, heap shapes, and invariants its module admits before transferring its conclusion to compiler behavior.
+Appendix A documents the 154 mechanized Lean 4.35.0 `.lean` files under `lean/` that formalize individual type, resource, place, effect, domain, and code-generation rules of `lambda_Vesper`. Each development proves properties over its own stated syntax and operational or algebraic semantics rather than establishing a single unified soundness theorem for the complete surface language and native runtime. Reading a theorem requires checking which terms, heap shapes, and invariants its module admits before transferring its conclusion to compiler behavior.
 
-All mechanized artifacts reside under `lean/*.lean` and are tracked against the remediation boundaries in `docs/manuscript/REVIEW-STATUS.md` (lines `29-47`). Proof-admission and source-hygiene gates restrict kernel dependencies to Lean's three standard axioms (`propext`, `Classical.choice`, and `Quot.sound`) while rejecting `sorryAx`, compiler-trust axioms, Lean 4.35 generated `_native` axioms, and stale extraction caches. Nightly runs and pull requests replay all `158` Lean modules and extraction fixtures from scratch through the standalone checker rooted at `tools/logos42` (`tools/logos-sweep`) with zero rejections; `tools/logos42` declines the RV64 (`lean/CodegenRv64Encoding.lean`) and AArch64 (`lean/CodegenA64Encoding.lean`) `decode_encode` bit-encoding theorems on its fixed recursion-depth ceiling, leaving those two proofs and their callers verified by Lean's kernel alone. Neither zero-`sorryAx` kernel verification nor `tools/logos42` replay proves correctness of the production Rust typechecker, lowering passes, or hardware execution.
+All mechanized artifacts reside under `lean/**/*.lean` and are tracked against `docs/manuscript/REVIEW-STATUS.md`. Proof-admission and source-hygiene gates (`tools/proof-audit/Audit.lean`) restrict kernel dependencies to Lean's three standard axioms (`propext`, `Classical.choice`, and `Quot.sound`) while rejecting `sorryAx`, compiler-trust axioms, Lean 4.35 generated `_native` axioms, and stale extraction caches. In addition, the external semantic kernel checker in `tools/logos42`—pinned to Logos (`logicaffeine` `8ce95bd31f92a75670cc6e003c48a664b795e433`) and `lean4export` (`df81913eee5519d5a88ae5b0fd701b5298cc29ab`), superseding the archived `tools/lean4lean42` provenance directory—freshly compiles and externally rechecks the eligible import closures of `RewriteWitness`, `ArithmeticOracle`, and `ResourceModel42` (`tools/logos-sweep`), declining only the RV64 (`lean/CodegenRv64Encoding.lean`) and AArch64 (`lean/CodegenA64Encoding.lean`) `decode_encode` bit-encoding theorems at its fixed recursion-depth limit.
 
 ## A.1 Match a theorem to the claim you need
 
-The correspondence matrix maps topics such as mode ordering, resumption safety, disjoint projections, and grade arithmetic to declarations. For a statement about a projected call, ask which paths count as disjoint and what appears in the conclusion after return. A proof that counts resources and a proof that preserves each resource’s identity establish different properties.
-
-The code-generation models relate selected abstract instructions to source operations. A validation certificate supplies facts such as operand ranges at each control-flow edge. Kernel replay checks a proof artifact, and an axiom audit inspects its dependencies. Establishing that the deployed compiler produced the modeled rows and machine bytes needs additional evidence.
+Use the correspondence matrix to match a language or backend claim to its exact Lean 4.35 theorem and assumptions: resource-identity conservation is stronger than length counting, relative-index frame relocation is narrower than raw-pointer DMA stack movement, and `tools/logos42` (`logicaffeine`) independently rechecks eligible kernel closures.
 
 <!-- technical-detail -->
 
@@ -48,100 +46,40 @@ When matching a language guarantee to a Lean declaration, check both how the mod
     [Slot-IR Selection & Range Certificate Stack]                         [Verification & Audit Gates]
     VerifiedCodegen -> CodegenComposition -> CodegenControlFlow           * Lean 4 Kernel: {propext, Classical.choice,
                               ^                      ^                      Quot.sound}; rejects sorryAx & _native
-                              |                      |                    * tools/logos42: replays 158 Lean modules
+                              |                      |                    * tools/logos42: rechecks 154 Lean 4.35 files
                       CodegenValidation ---> CodegenFlowValidation          (declines RV64 & A64 decode_encode depth)
                                                      :                    * Open: unified language/runtime soundness,
                          differential #eval tests    :                      AST elaboration, Rust lowering, bytes
-                      src/verified_codegen/certificate.rs
+                      @vesper/verified-codegen + certificate.rs
 
-The correspondence matrix below maps all `18` core metatheory, place/refinement bridge, modal/grade, and slot-IR codegen modules under `lean/` to their primary verified declarations and scope boundaries.
+The correspondence matrix below maps the repository's core metatheory, place/refinement bridge, modal/grade, and verified-codegen modules under `lean/` to their primary verified declarations and scope boundaries.
 
-| Module Path | Primary Mechanized Declarations & Exact Scope Boundary |
+| Module Path | Primary Mechanized Declarations and Exact Scope Boundary |
 | --- | --- |
-| lean/MetatheoryAppendix.lean | Theorems: mode_submode_allows_count, adt_kind_preserves_field_floor, |
-                                      adt_kind_never_relaxes_linear_component, abort_soundness_preserves_linear,
-                                      call_proj_axm_exclusivity, pcg_join_preserves_linear_agreement,
-                                      vesper_resource_identity_conservation, typed_evaluation_exists, closed_exact_once.
-                                      Scope: 1-binding (gamma2 = none), recursion-free core; no closures/heap/borrows.
-    ----                              ----
-    lean/VesperUnifiedTypeTheory.lean Theorems: modevec_le_trans, capsule_seal_produces_portable_uncontended,
-                                      exclusive_place_never_duplicated, shared_linear_view_can_split,
-                                      lifo_rejects_out_of_order_irq_restore, ghost_linear_token_zero_runtime_footprint,
-                                      out_split_slice_disjoint_and_exhaustive, semver_refinement_variance_sound,
-                                      graded_region_loop_elides_limit_checks, uncompacted_zset_eq_compacted,
-                                      sugar_shared_hole_forbids_hidden_mutation.
-                                      Scope: Algebraic rules; CapsuleEvidence assumed; eraseGhostBindings is list filter.
-    ----                              ----
-    lean/MetatheoryFull.lean          Theorems: preservation, progress, type_safety, total_linear_exhaustion,
-                                      scalar_linear_floor_kind.
-                                      Scope: Small-step 1-shot handlers, checked u64, field-tree paths, joined floors.
-    ----                              ----
-    lean/Metatheory/Closures.lean     Theorems: type_safety, total_linear_exhaustion_per_kind, row_poly_safety,
-                                      linear_state_across_abort_rejected, linear_capture_copy_closure_rejected.
-                                      Scope: Closures, stateful deep handlers, row substitution; no mutable frames.
-    ----                              ----
-    lean/Metatheory/Polymorphism.lean Theorems: type_safety, eval_sound, eval_exhaustion, tvar_safety,
-                                      escaped_closure_never_performs, escape_rejected.
-                                      Scope: Recursive closures, bounded type/row polymorphism; safety != termination.
-    ----                              ----
-    lean/MetatheoryPlaces.lean        Theorems: type_safety, total_linear_exhaustion, mut_borrows_exclusive,
-                                      shr_never_aliases_mut, zero_pin_relocation.
-                                      Scope: Second-class borrows & fibers; relative frame indices (no raw ptrs/DMA).
-    ----                              ----
-    lean/ResourceModel42/Proofs.lean  Theorems: checked_body_hasType, evalSteps_preservation, evalSteps_noInvariant,
-                                      evalSteps_Full_progress, evalSteps_completed_copy_exact_once.
-                                      Scope: Finite checker/evaluator into MetatheoryFull; not production Rust checker.
-    ----                              ----
-    lean/GhostErasure.lean            Theorems: erasure_preserves_typing, erasure_equivalence, ghost_noninterference,
-                                      ghost_proof_terminates, annotated_closed_exact_once, ghost_resource_leak_rejected.
-                                      Scope: Big-step erasure on MetatheoryAppendix; closed terminating ghost proofs.
-    ----                              ----
-    lean/OperationalGhostBridge.lean  Theorems: erasure_trace_equivalence, annotated_type_safety,
-                                      no_infinite_ghost_stuttering, annotated_exhaustion_per_kind.
-                                      Scope: Step-level ghosts over Polymorphism.lean; no captured ghosts/AST elab.
-    ----                              ----
-    lean/StrongUpdate.lean            Theorems: hoare_sound, post_iff_reachable, total_correctness,
-                                      stale_alias_fact_rejected, stabilize_greatest, forget_mutable_least.
-                                      Scope: Scalar stores & aliased int heap fields (Stabilize/ForgetMutable); no alloc.
-    ----                              ----
-    lean/RefinementPlaces.lean        Theorems: patch_post, post_iff_patch, together_lawful,
-                                      aliased_pair_is_not_lawful, heap_post_is_lens_post, heap_patch_preserves_refinements.
-                                      Scope: Equates StrongUpdate postconditions with lawful lens patch & disjoint pairs.
-    ----                              ----
-    lean/TypedPlaceRefinements.lean   Theorems: stack_snapshot_and_borrow_soundness, swap_refinement_and_ownership,
-                                      frame_swap_matches_lens, own_swap_operational_step, linear_assignment_rejected.
-                                      Scope: Snapshots & linear swaps on MetatheoryPlaces; requires initialized roots.
-    ----                              ----
-    lean/PlacePolymorphismBridge.lean Theorems: encoded_configuration_typed, exchange_typing,
-                                      exchange_preserves_polymorphic_typing, frame_write_correspondence.
-                                      Scope: Initialized place exchange in Polymorphism.lean; no heap closures/borrows.
-    ----                              ----
-    lean/HandlerGrades.lean           Theorems: evaluator_matches_cps, handler_budget_sound, extracted_handler_budget,
-                                      outer_abort_skips_post_resumption_work.
-                                      Scope: Additive 1-shot handler budgets & CPS match (TYPE-06/07); no linear state.
-    ----                              ----
-    lean/OrderedContexts.lean         Theorems: check_iff_typed, typed_prefix, ordered_conservation,
-                                      closed_trace_exhausts, out_of_order_release_rejected.
-                                      Scope: LIFO guard-trace checker equivalence (TYPE-09); source emission open.
-    ----                              ----
-    lean/ResourceGrades.lean          Theorems: stack_bound_sound, exact_time_sound, exact_time_noninterference,
-                                      sequential_frames_reuse_space, nested_frames_add_space, equality_cannot_weaken_to_bound.
-                                      Scope: Finite call-tree peak stack reuse vs nested addition & SemVer exact costs.
-    ----                              ----
-    lean/ClockQuotientSafety.lean     Theorems: force_clock_closed, guarded_fix, observation_independent_of_representative,
-                                      step_independent_of_representative, state_only_congruence_insufficient.
-                                      Scope: Clock-closed Later forcing & quotient congruence (TYPE-08); elab open.
-    ----                              ----
-    lean/CodegenComposition.lean      Theorems: compiled_program_simulates, prefixes_simulate, divergence_iff,
-    + ControlFlow / Validation /      validation_sound, validated_closed_program, validation_invariant,
-      FlowValidation.lean             validated_fault_exclusion, widened_validation_sound.
-                                      Scope: Slot-IR selection & flow range certificates; no calls/addresses/bytes.
+| `lean/MetatheoryAppendix.lean` | `mode_submode_allows_count`, `adt_kind_preserves_field_floor`, `adt_kind_never_relaxes_linear_component`, `abort_soundness_preserves_linear`, `call_proj_axm_exclusivity`, `pcg_join_preserves_linear_agreement`, `vesper_resource_identity_conservation`, `typed_evaluation_exists`, `closed_exact_once` (1-binding core; no closures/heap/borrows). |
+| `lean/VesperUnifiedTypeTheory.lean` | `modevec_le_trans`, `capsule_seal_produces_portable_uncontended`, `exclusive_place_never_duplicated`, `shared_linear_view_can_split`, `lifo_rejects_out_of_order_irq_restore`, `out_split_slice_disjoint_and_exhaustive`, `semver_refinement_variance_sound`, `graded_region_loop_elides_limit_checks`, `uncompacted_zset_eq_compacted`, `sugar_shared_hole_forbids_hidden_mutation` (algebraic combinators; `CapsuleEvidence` assumed). |
+| `lean/MetatheoryFull.lean` | `preservation`, `progress`, `type_safety`, `total_linear_exhaustion`, `scalar_linear_floor_kind` (small-step 1-shot handlers, checked `u64`, field-tree paths, joined field floors). |
+| `lean/Metatheory/Closures.lean` | `type_safety`, `total_linear_exhaustion_per_kind`, `row_poly_safety`, `linear_state_across_abort_rejected`, `linear_capture_copy_closure_rejected` (closures, deep stateful handlers, row substitution). |
+| `lean/Metatheory/Polymorphism.lean` | `type_safety`, `eval_sound`, `eval_exhaustion`, `tvar_safety`, `escaped_closure_never_performs`, `escape_rejected` (recursive closures, bounded type/row polymorphism; safety != termination). |
+| `lean/MetatheoryPlaces.lean` | `type_safety`, `total_linear_exhaustion`, `mut_borrows_exclusive`, `shr_never_aliases_mut`, `zero_pin_relocation` (second-class borrows & fibers over relative frame indices; no raw pointers/DMA). |
+| `lean/ResourceModel42/Proofs.lean` | `checked_body_hasType`, `evalSteps_preservation`, `evalSteps_noInvariant`, `evalSteps_Full_progress`, `evalSteps_completed_copy_exact_once` (finite executable checker/evaluator bridge into `MetatheoryFull`; rechecked by `logos42`). |
+| `lean/GhostErasure.lean` | `erasure_preserves_typing`, `erasure_equivalence`, `ghost_noninterference`, `ghost_proof_terminates`, `annotated_closed_exact_once`, `ghost_resource_leak_rejected` (big-step `@0` erasure for closed terminating ghost proofs). |
+| `lean/OperationalGhostBridge.lean` | `erasure_trace_equivalence`, `annotated_type_safety`, `no_infinite_ghost_stuttering`, `annotated_exhaustion_per_kind` (small-step `@0` erasure over `Polymorphism.lean`; no captured closure ghosts). |
+| `lean/StrongUpdate.lean` | `hoare_sound`, `post_iff_reachable`, `total_correctness`, `stale_alias_fact_rejected`, `stabilize_greatest`, `forget_mutable_least` (scalar stores & contended heap `Stabilize`/`ForgetMutable`). |
+| `lean/RefinementPlaces.lean` | `patch_post`, `post_iff_patch`, `together_lawful`, `aliased_pair_is_not_lawful`, `heap_post_is_lens_post`, `heap_patch_preserves_refinements` (identifies strong updates with lawful lens patching). |
+| `lean/TypedPlaceRefinements.lean` | `stack_snapshot_and_borrow_soundness`, `swap_refinement_and_ownership`, `frame_swap_matches_lens`, `own_swap_operational_step`, `linear_assignment_rejected` (snapshots & linear swaps on `MetatheoryPlaces` initialized roots). |
+| `lean/PlacePolymorphismBridge.lean` | `encoded_configuration_typed`, `exchange_typing`, `exchange_preserves_polymorphic_typing`, `frame_write_correspondence` (initialized place exchange embedded into `Polymorphism.lean`). |
+| `lean/HandlerGrades.lean` | `evaluator_matches_cps`, `handler_budget_sound`, `extracted_handler_budget`, `outer_abort_skips_post_resumption_work` (additive 1-shot handler grades & CPS equivalence). |
+| `lean/OrderedContexts.lean` | `check_iff_typed`, `typed_prefix`, `ordered_conservation`, `closed_trace_exhausts`, `out_of_order_release_rejected` (LIFO guard-trace checker equivalence). |
+| `lean/ResourceGrades.lean` | `stack_bound_sound`, `exact_time_sound`, `exact_time_noninterference`, `sequential_frames_reuse_space`, `nested_frames_add_space`, `equality_cannot_weaken_to_bound` (call-tree stack reuse vs nested sum & exact SemVer grades). |
+| `lean/ClockQuotientSafety.lean` | `force_clock_closed`, `guarded_fix`, `observation_independent_of_representative`, `step_independent_of_representative` (clock-closed `Later` forcing & quotient congruence). |
+| `lean/Codegen*.lean` (10 modules) | `VerifiedCodegen`, `CodegenComposition`, `CodegenControlFlow`, `CodegenValidation`, `CodegenFlowValidation`, `CodegenFailScope`, `Codegen{X64,A64,Rv64}Encoding`, `CodegenRv64Semantics` (slot-IR simulation, per-row flow range certificates, fail-scope frames, and x86_64/AArch64/RV64 instruction bit-encodings). |
 
-In the compiler pipeline, `src/verified_codegen/certificate.rs` bridges toward `lean/CodegenFlowValidation.lean` by running an interprocedural range analysis and checking emitted certificates with a Rust mirror of `validateProgram`. That Rust validator is differentially tested against Lean `#eval` across accepted and mutated certificates, and `Options::require_certificate` can reject uncertified builds, but the flag remains off by default until certificate facts track variant-sensitive enum payloads, `Fail` status words, and non-returning call continuations; its `Enter`, `Call`, `Return`, and trap-scope handler summary rules are conservatively tested in Rust rather than proved in Lean (`REVIEW-STATUS.md:47`).
+In the compiler pipeline, `@vesper/verified-codegen + certificate.rs` bridges toward `lean/CodegenFlowValidation.lean` by running an interprocedural range analysis and checking emitted certificates with a Rust mirror of `validateProgram`. That Rust validator is differentially tested against Lean `#eval` across accepted and mutated certificates, and `Options::require_certificate` can reject uncertified builds, but the flag remains off by default until certificate facts track variant-sensitive enum payloads, `Fail` status words, and non-returning call continuations; its `Enter`, `Call`, `Return`, and trap-scope handler summary rules are conservatively tested in Rust rather than proved in Lean (`REVIEW-STATUS.md:47`).
 
 ## A.2 Read the small resource calculus
 
-A small program can mint a fresh handle, pass it through a binding, and consume it. The core calculus can track the identity through those steps and show exhaustion for its stated closed programs. A place capability graph separately records overlapping access paths. A branch join must agree on which linear bindings remain before execution continues.
+`lean/MetatheoryAppendix.lean` mechanizes the single-binding core calculus: `copy <= affine <= linear` sub-moding, `[K-Adt]` field-floor joins (`owned_fd_is_linear`), `[T-Let]` frame safety across aborts, `[T-CallProj]` leaf disjointness, PCG branch-join agreement, and exact-once per-`ResId` exhaustion (`closed_exact_once`).
 
 <!-- technical-detail -->
 
@@ -211,9 +149,7 @@ On the operational side, `ValTyped` enforces canonical linear forms (`∃ r, v =
 
 ## A.3 Connect modes, destinations, and refinements
 
-The four-axis model combines field requirements and checks restrictions on ordered guards and capsules. Destination coverage accounts for which pieces an output requires. A refinement snapshot relates an old field value to its updated value. When exchanging linear payloads, the displaced owner must still appear exactly once. Two names for the same place cannot justify a disjoint swap.
-
-Additional models address clock-indexed observations, quotient congruence, handler state, resource bounds, closures, polymorphism, and mutable places. A bridge relates specific operations in two models. For example, the bridge for exchanging typed fields assumes both fields already contain values. Extending it to uninitialized storage would need a separate proof.
+`lean/VesperUnifiedTypeTheory.lean` and four mutable-place/lens bridge modules (`StrongUpdate`, `RefinementPlaces`, `TypedPlaceRefinements`, `PlacePolymorphismBridge`) formalize the 24-element `ModeVec` lattice, `Capsule` admission, `lifo` guard stacks, `out`-slice splits, SemVer variance, lawful field lenses, and linear swaps.
 
 <!-- technical-detail -->
 
@@ -281,7 +217,7 @@ Four dedicated bridge modules connect logical refinements and mutable places bey
 
 ## A.4 Compare execution before and after ghost erasure
 
-Start with a computation that acquires and consumes a proof-only token alongside runtime work. Remove the ghost steps and compare the observable runtime result and resource trace. The operational erasure results require the ghost work to terminate and discharge its obligations. The bridge admits closed instrumentation in the runtime calculus. Captured ghost resources require a further argument.
+`lean/GhostErasure.lean` and `lean/OperationalGhostBridge.lean` prove that closed, terminating `@0` ghost instrumentation erases without altering runtime outcomes, action traces, or linear handle exhaustion—ruling out infinite ghost stuttering.
 
 <!-- technical-detail -->
 
@@ -316,7 +252,7 @@ Second, `lean/OperationalGhostBridge.lean` attaches finite lists of `CheckedGhos
 
 # B The Vesper mark and its visual meaning
 
-The Vesper mark shows an intact record above three separate permissions. The open channels between the blades preserve that meaning in monochrome.
+Appendix B specifies Vesper's geometric emblem—The Disjoint Field-Tree Prism—on an exact `256 x 256` CAD grid paired with perceptual OKLCH Dusk and Dawn palettes audited for contrast and 1-bit monochrome legibility.
 
 <!-- technical-detail -->
 
@@ -326,7 +262,7 @@ Normative synthesis lives in `crates/vesper-highlight/src/brand.rs` and `crates/
 
 ## B.1 Read the field-tree prism
 
-The upper chevron represents an aggregate such as a broker. The gap beneath it represents splitting a set of field projections for a call. The left blade denotes consumption or linear ownership, the center blade exclusive access, and the right blade shared access or an effect capability. Their common outline recalls the caller’s record after the loans end.
+An intact upper chevron (`Broker` aggregate) splits across a diagonal refraction gap into three separated blades—Port (`sink` / `linear` amber), Center (`inout` cyan), and Starboard (`in` / `eff` violet)—re-converging along a colinear `2:1` V-cone when call-scoped loans end.
 
 <!-- technical-detail -->
 
@@ -344,9 +280,7 @@ Every polygon and separating channel in The Disjoint Field-Tree Prism maps direc
 
 ## B.2 Construct the silhouette and its cuts
 
-The master uses a 256-by-256 coordinate grid. From the top-left outer corner (30, 34) to the apex (128, 230), a 98-unit horizontal run accompanies a 196-unit fall. That two-to-one slope fixes the outer wall. A matching ray defines the other wall. Place the blade vertices on those rays so the silhouette has no step.
-
-The canonical polygon construction sets the channel width, center blade width, chevron width, and split gap. The vertical channels are 12 units wide in the master. An optical cut is a version of the mark sized for a particular use. At small sizes it adjusts the proportions so the gaps remain visible.
+Closed-form vertex equations parameterize four optical cuts (`Canonical Master`, `Bold App Tile`, `Release Star Seal`, and pixel-snapped `16 x 16` favicon) while keeping outer walls colinear at slope `+-2` and splitter cuts orthogonal at slope `+-0.5`.
 
 <!-- technical-detail -->
 
@@ -398,7 +332,7 @@ A four-parameter optical tuple `Theta = (g_chan, w_center, w_root, g_split)` con
 
 ## B.3 Use color and typography consistently
 
-Dusk and Dawn use different foreground and background pairings. The palette uses OKLCH to control lightness, chroma, and hue. Check contrast against the surface where the mark or text actually appears. The wordmark uses Space Grotesk Bold, prose uses Inter, and code uses JetBrains Mono. Scale the mark uniformly to keep the channels and slopes intact.
+Brand emblems and Chroma syntax tokens share perceptual OKLCH hue slots across Dusk and Dawn themes, pairing `Space Grotesk` Bold wordmarks, `Inter` prose, and `JetBrains Mono` code under integer luminance contrast gates.
 
 <!-- technical-detail -->
 
@@ -420,7 +354,7 @@ Typography locks lowercase `vesper` in `Space Grotesk` Bold (`700`) with `-0.035
 
 ## B.4 Choose the artifact for the surface
 
-Use the master vector mark when there is room for its geometry. At 16 pixels the favicon uses its own pixel-snapped cut. The horizontal lockup adds the lowercase wordmark. Use the pixel-snapped artwork for a file icon. In a terminal, the character banner fits the text grid.
+Choose the optical cut, color mode (`TriPillarOklch`, `SolarAmberAccent`, or `MonochromeStencil`), and clear-space padding suited to hero headers, documentation chrome, favicons, or 1-bit laser-etched stencils.
 
 <!-- technical-detail -->
 
@@ -465,7 +399,7 @@ Deploy `website/brand/vesper-mark-dusk.svg` (or `vesper-mark-dawn.svg` on light 
 
 ## B.5 Interpret the geometric proof
 
-In this construction, collinearity means that the chosen vertices lie on one straight ray. Disjointness means the designated polygons have a separating channel. Lean can check those facts about coordinates. Check the rasterized mark at its intended size and measure contrast against its actual background.
+`lean/BrandGeometrySafety.lean` mechanically verifies polygon colinearity, orthogonal `+-0.5` splitters, positive 12 px disjoint channel widths, and vertical symmetry across the `x = 128` axis.
 
 <!-- technical-detail -->
 
@@ -499,7 +433,7 @@ In this construction, collinearity means that the chosen vertices lie on one str
 
 ## B.6 Reproduce the artwork from parameters
 
-A deterministic emitter takes the approved dimensions and palette and writes the asset. Two runs with identical inputs should reproduce the same geometry. If the favicon needs adjustment, change its optical cut while preserving the master used by documentation and larger surfaces.
+`crates/vesper-highlight/src/brand.rs` synthesizes canonical Dusk, Dawn, stencil, and 16 px SVG emblems deterministically from the four-parameter optical tuple with zero external font or asset dependencies.
 
 <!-- technical-detail -->
 

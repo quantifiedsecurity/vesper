@@ -1,6 +1,6 @@
 # 13 Strata regions and memory layout
 
-A parser may allocate thousands of nodes that all expire at the end of one request. A region gives them a common lifetime. Their layout determines how much unrelated data the processor has to load when it scans them.
+A request parser or query stage often allocates thousands of nodes that all die together when the step finishes. Vesper Strata groups short-lived allocations into lexical regions, verifies zero-allocation `@fip` constructor reuse, and packs hot fields into SIMD-aligned AoSoA tiles.
 
 <!-- technical-detail -->
 
@@ -10,7 +10,7 @@ Built-in sequences (`ChunkSeq[T]`, `Slice[T]`), UTF-8 strings (`String`, `Str`),
 
 ## 13.1 Decide who can allocate
 
-An allocation capability makes allocation visible in a function’s effects. A region groups objects that can be reclaimed together. A general heap allocation has a different lifetime and cost. Consider both the longest-lived reference and the fields the program repeatedly visits when selecting a layout.
+Making `Alloc` and lexical `Region` capabilities explicit in `eff [...]` shows at every signature whether a routine allocates globally, bumps a caller-supplied arena, or runs in fixed memory.
 
 <!-- technical-detail -->
 
@@ -34,7 +34,7 @@ Strata pairs explicit allocation effects with three structural layout mechanisms
 
 ## 13.2 Keep a region reference within its scope
 
-A region introduces a fresh lifetime and an allocation capability. Objects within it can refer to each other, even cyclically, if no reference survives reclamation. To rewind to a checkpoint, first establish that every reference into the reclaimed portion has expired. Returning an owned scalar summary can be simpler than returning the temporary parse tree.
+Opening `region r(bytes) { ... }` mints a fresh lexical region brand: handles allocated in `r` can reference one another freely inside the block, while returning any handle carrying `r` fails compile-time escape checking (`E0791`).
 
 <!-- technical-detail -->
 
@@ -88,7 +88,7 @@ Mandatory `SYS-02` review limitation (`content.typ` line 3419 and `REVIEW-STATUS
 
 ## 13.3 Match the allocator to the request
 
-A sharded slab serves repeated small allocations from size classes, keeping common operations local. A virtual arena reserves address space and advances a cursor as callers request storage. Reclaiming a whole arena is cheap when lifetimes align. Consider stranded capacity and peak resident memory as well as the cost of one allocation.
+Strata pairs per-worker `ShardSlab` size classes for mixed-lifetime objects with contiguous `VirtualArena` bump cursors for phase-scoped workloads, reclaiming entire arenas in `O(1)` at scope exit or watermark rewind.
 
 <!-- technical-detail -->
 
@@ -107,7 +107,7 @@ In the full multi-threaded design, each Pulse worker shard owns private `ShardSl
 
 ## 13.4 Reuse a consumed constructor
 
-Functional-but-in-place (`@fip`) rewriting consumes an old data constructor and reuses suitable storage for its replacement. For a tree transformation, the visible result can be a new tree even when individual nodes occupy their old addresses. Reuse depends on ownership and layout compatibility.
+Marking a function `@fip` (checked by the flip-gated `@vesper/check-fip` pass) verifies that destructuring an owned `Box[T]` or enum node supplies an exact-size reuse token for the replacement constructor (`E0804` otherwise), turning functional tree rewrites into zero-allocation in-place updates.
 
 <!-- technical-detail -->
 
@@ -144,9 +144,7 @@ Here `Box::new_in_caller` writes the root constructor directly into caller-provi
 
 ## 13.5 Store frequently scanned fields together
 
-An array of structures keeps each record together. A structure of arrays puts each field in a separate run. An array of structures of arrays (AoSoA) groups records into tiles and stores each field contiguously within a tile. Updating positions for eight objects can then load one tile’s positions without loading all eight objects’ metadata.
-
-A hot/cold split takes infrequently accessed fields out of the scan path. A chunked sequence grows by adding chunks. A transient collection lets a unique owner perform a series of changes before publishing a stable value. Choose based on how often the workload scans, grows, or shares the collection.
+`tiled(N) struct` arranges records in Array-of-Structures-of-Arrays (AoSoA) tiles: `hot` fields pack into contiguous SIMD lanes for cache-dense scans while `cold` metadata sits in a separate plane alongside growable `ChunkSeq[T]` buffers and `Slice[T]` views.
 
 <!-- technical-detail -->
 
@@ -215,7 +213,7 @@ For non-`copy` elements (which cannot be copied out by `s[i]` or `get`, `E1522`)
 
 ## 13.6 Follow a region operation into the runtime
 
-The allocator supplies the storage behind region operations. Check where a cursor advances, which alignment a request needs, and when pages can be reused. A fast cursor update does not establish escape safety. The allocator checks that the request fits. The language check determines whether any surviving value could still refer to the reclaimed storage.
+At runtime, region allocation advances an aligned cursor against the arena ceiling while generational epoch checks guard dynamic watermarks; compile-time brand checking prevents references from surviving block exit.
 
 <!-- technical-detail -->
 
@@ -257,7 +255,7 @@ In the target native ABI (`content.typ` §13.6), the active region's 64-byte-ali
 
 # 14 Vector instructions and portable SIMD
 
-Single instruction, multiple data (SIMD) applies one operation to several lanes. A portable vector loop must choose an instruction set available on the machine and handle a final group shorter than a full vector.
+Vesper Vector exposes fixed-width `Vec[T, N]` and scalable `VVec` operations gated by explicit `eff [Isa[Profile]]` capabilities, keeping inactive tail lanes masked in both arithmetic and memory accesses.
 
 <!-- technical-detail -->
 
@@ -267,7 +265,7 @@ Fixed-width `Vec[T, N]`, `Mask[T, N]`, and `eff [Isa[P]]` capability checking wi
 
 ## 14.1 Keep inactive lanes out of the computation
 
-A lane mask identifies the elements that participate in an operation. For a ten-element input and a width of four, only two lanes are active in the third group. Masked memory operations must also honor the mask when accessing memory. Ignoring the unused results would come too late for an out-of-bounds load.
+Predicated loads and stores suppress memory faults on inactive tail lanes—essential when the final chunk of a slice is shorter than the vector register width rather than merely discarding lanes after an out-of-bounds read.
 
 <!-- technical-detail -->
 
@@ -277,7 +275,7 @@ At call boundaries, `[T-CallProj]` statically guarantees that `inout dst` and `i
 
 ## 14.2 Require an instruction-set profile
 
-An `Isa[P]` capability records which instruction-set architecture profile a block may use. Dispatch selects a suitable implementation after establishing hardware support. Keep a fallback for a machine with a narrower profile. For example, select a narrower implementation when the CPU lacks an instruction required by the wider one.
+Hardware SIMD profiles such as `Isa[Baseline128]`, `Avx2`, `Avx512`, `Neon`, and `Rvv` appear in `eff [...]` and are discharged only through runtime CPU feature detection or target-pinned entrypoints, keeping scalar fallbacks explicit.
 
 <!-- technical-detail -->
 
@@ -303,7 +301,7 @@ fn sum_u32_auto(in xs: Slice[u32]) -> u32 {
 
 ## 14.3 Choose fixed or scalable vectors
 
-`Vec[T, N]` has a fixed lane count. A scalable `VVec` loop processes a runtime-sized strip each time, with a predicate for the remaining elements. Structure the computation around active elements so the answer stays the same when a target chooses a different vector length.
+Choose fixed `Vec[T, N]` when an algorithm depends on exact lane geometry (such as 64-byte JSON block masks) and width-agnostic `VVec` strip-mining when one kernel should scale across 128-bit NEON, 256/512-bit x86, and RISC-V Vector targets.
 
 <!-- technical-detail -->
 
@@ -360,7 +358,7 @@ fn scan_record_delimiters[P: IsaProfile](
 
 ## 14.4 Validate a vector rewrite
 
-An optimizer can explore several equivalent-looking implementations and choose a cheaper one. Equality saturation retains candidate expressions together. A bit-vector proof can check a proposed rewrite at a specified width. Overflow, signedness, masks, and floating-point semantics determine which equalities actually hold.
+Equality saturation explores candidate SIMD lowerings in e-graphs while `QF_BV` bit-vector checks verify lane-mask, signedness, wrapping, and canonical-NaN equivalence before accepting a vector rewrite.
 
 <!-- technical-detail -->
 
@@ -377,7 +375,7 @@ To check branchless SIMD kernels against subtle lane-shift, sign-extension, or m
 
 ## 14.5 Lower an operation for a target
 
-The lowering engine selects instructions or a fallback according to the active profile. Use the same scalar input as a reference, including an empty input and a partial tail. Agreement on those examples provides a concrete check against accidentally processing an inactive lane.
+Target lowering maps checked vector intrinsics onto Cranelift and native ISA instructions, differentially tested against scalar reference loops across empty slices, unaligned offsets, and partial final tiles.
 
 <!-- technical-detail -->
 
@@ -406,7 +404,7 @@ When emitting native code, the compiler maps active `IsaProfileKind` profiles an
 
 # 15 Pulse fibers, completion, and cancellation
 
-While a fiber waits for I/O, another fiber can run on the same thread. The runtime must keep the waiting fiber’s stack and any buffer still in use by the device alive until it can safely reclaim them.
+Vesper Pulse schedules suspending I/O and parallel tasks on lightweight fibers without `async`/`await` function coloring or `Pin` wrappers, pairing structured nurseries with deterministic `SimPulse` replay.
 
 <!-- technical-detail -->
 
@@ -416,13 +414,11 @@ Source-level `Atomic[T]`, `MemoryOrder`, and `parallel_for` are implemented in t
 
 ## 15.1 Separate submission from completion
 
-Submitting I/O creates outstanding work. A later completion tells the runtime what happened. Pulse’s design schedules lightweight fibers around those boundaries. A completion token must retain enough identity to wake the right fiber and return the right storage to its owner.
+Asynchronous I/O splits submission from terminal completion: once a buffer is handed to `io_uring` or Winsock/kqueue, hardware may touch those bytes until the original request posts its final completion queue entry (CQE).
 
-    Submit read       → device may write the buffer
-    Request cancel    → original read may still be in flight
-    Terminal read CQE → runtime may retire the read and recover its buffer
-
-CQE means completion queue entry. If the event you just received belongs to the cancellation request, look up the original read before returning its storage to the pool.
+    Submit read SQE   ──▶ kernel/device may write into buffer
+    Submit cancel SQE ──▶ cancel CQE may arrive BEFORE the read terminates
+    Terminal read CQE ──▶ safe to reclaim buffer and wake or retire owner
 
 <!-- technical-detail -->
 
@@ -439,7 +435,7 @@ Completion-based kernel rings (`io_uring`, IOCP) decouple submitting an operatio
 
 ## 15.2 Identify cancellation points
 
-Network, storage, clocks, scopes, and cancellation appear as lexical capabilities. A suspension can promise to resume a continuation. An explicit cancellation point can abandon it. Before adding a cancellation point, identify who will consume each linear resource if the task stops there.
+Network, storage, timers, nurseries (`Scope`), and `Cancel` are ordinary lexical effects: non-aborting suspensions preserve linear stack bindings across yields, whereas cancellation points require every live resource in the frame to have a sound cleanup path.
 
 <!-- technical-detail -->
 
@@ -466,7 +462,7 @@ Under `[T-Let]` (`forall z in Gamma_2, m_z <= res(eps_1)`), a fiber holding an u
 
 ## 15.3 Keep device buffers live through the terminal completion
 
-Pipelining lets a fiber submit several requests before awaiting their results. With direct memory access (DMA), the device can still touch a submitted buffer. The cancellation request can finish before the original I/O request. Keep the buffer live until the original request’s terminal completion. A multishot operation can report several completions before its final one.
+Pipelined and multishot `io_uring` submissions keep linear ticket and buffer custody live until the kernel signals terminal completion (`IORING_CQE_F_MORE` cleared), preventing premature stack or slab reuse after a timeout.
 
 <!-- technical-detail -->
 
@@ -506,17 +502,15 @@ Mandatory `SYS-01` review limitation (`content.typ` line 3882 and `REVIEW-STATUS
 
 ## 15.4 Join children and share state deliberately
 
-A nursery bounds the lifetime of child fibers. A join handle represents the obligation to collect a child. Siblings can receive disjoint writable projections or communicate through a linear channel. Portable work can move between workers, while a pinned shard stays attached to its thread.
+Structured `Pulse::scope` nurseries guarantee that every spawned child fiber joins before the scope exits, allowing children to borrow caller stack slices (`out buf[0..mid]`, `out buf[mid..len]`) safely without `'static` heap cloning.
 
 ### Source atomics {#ch-14-4-atomics}
 
-`Atomic[T]` provides operations with explicit memory orders. For example, a relaxed load observes the atomic cell without synchronizing access to other storage. The checker rejects invalid order combinations. [Read the source atomic rules](reference.html#ch-14-4-atomics).
+`Atomic[T]` is the sole source type mutable through a shared `in` borrow, requiring explicit `Ordering` (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`) and rejecting invalid load/store orderings at compile time. [Read the source atomic specification](reference.html#ch-14-4-atomics).
 
 ### Scoped host workers {#ch-14-4-workers}
 
-A `parallel_for` body gets shared data and its iteration index. Use an atomic cell for a shared reduction. The call joins the workers before returning, so a temporary shared loan stays inside the scope. [Read the worker rules](reference.html#ch-14-4-workers).
-
-An `Atomic[T]` has one owner and can be shared through reads of the cell. Atomic loads, stores, swaps, and compare-exchange specify a memory order. The order determines what other memory accesses become visible between workers. `parallel_for` joins scoped workers before the data loan ends. The worker body and available execution backend constrain which programs can use this operation.
+`parallel_for` partitions an iteration range across scoped host worker threads that borrow shared inputs and update `Atomic[T]` accumulators or disjoint output slices, joining all workers before the lexical loan ends. [Read the scoped worker specification](reference.html#ch-14-4-workers).
 
 <!-- technical-detail -->
 
@@ -583,7 +577,7 @@ fn total(in job: Job) -> u64 {
 
 ## 15.5 Suspend with a stack and handler evidence
 
-A fiber’s saved machine state records where execution can resume. An evidence vector locates the current lexical handlers. A synchronously completed, tail-resumed operation may avoid a stack switch. If the request is still pending, the runtime must keep its continuation and stack live until completion.
+Tail-resumptive handlers pass lexical evidence pointers in registers and execute inline without switching stacks; true suspensions save registers onto pooled fiber stacks without `Pin` self-reference wrappers.
 
 <!-- technical-detail -->
 
@@ -593,7 +587,7 @@ When an `io_uring` SQE or channel suspends, the fiber runs on a pooled 64 KiB vi
 
 ## 15.6 Reproduce a schedule in SimPulse
 
-SimPulse substitutes simulated clocks, completions, and scheduling decisions for live ones. A seed can reproduce the same sequence for a failing scenario. Live telemetry instead observes fibers in a running system. Use the event history to distinguish a fiber waiting for a completion from one waiting to run.
+Swapping the live OS reactor handler for Vesper-only `SimPulse` (`crates/vesper-simpulse/vesper`) runs the exact same concurrent code under a deterministic virtual clock and 64-bit PRNG seed, while `vesper top` inspects live fiber queues and linear obligations.
 
 <!-- technical-detail -->
 
@@ -607,7 +601,7 @@ Without `#[instrument]` attributes or recompilation, `vesper top` interposes a l
 
 ## 15.7 Trace the runtime bookkeeping
 
-Follow a request through registration, completion delivery, wakeup, and retirement. The runtime must associate each event with the correct generation of the task. Reusing a stack or slot too early would give a delayed completion access to somebody else’s work.
+Generational task and completion slots tag every in-flight submission so a delayed completion from an earlier epoch can never wake a recycled fiber or alias a reused buffer.
 
 <!-- technical-detail -->
 
@@ -642,7 +636,7 @@ At runtime, each `PulseWorkerShard` pairs a cache-hot `lifo_slot` with a `VecDeq
 
 # 16 Bridge wire layouts and foreign calls
 
-Before Vesper can read a foreign value, it needs to know how the bytes are laid out, which bit patterns are valid, and how long the backing storage will live. Bridge describes that contract for device data and calls into other languages.
+Vesper Bridge separates safe `.ves` modules from foreign ABIs using compile-time verified `wire struct` byte layouts, declarative `.vsys` C/OS import manifests, `ForeignVal[T]` validation wrappers, and `@export` C-ABI library targets.
 
 <!-- technical-detail -->
 
@@ -652,7 +646,7 @@ Declarative `.vsys` package imports, `ForeignVal[T]` validation, `CStr`, `errno`
 
 ## 16.1 Ask what the foreign boundary guarantees
 
-Check size, alignment, byte order, valid bit patterns, and ownership separately. A foreign integer that encodes a Boolean may contain a value outside the accepted representation. An opaque handle may need exactly one close even if its machine representation fits in one word.
+Crossing an FFI boundary requires separate checks for byte size, alignment, explicit endianness, inhabited bit patterns (such as non-boolean bytes in a C `bool`), and whether a foreign pointer is borrowed only for the call or retained afterward.
 
 <!-- technical-detail -->
 
@@ -660,7 +654,7 @@ Calling across `extern "C"` in conventional systems languages conflates five ind
 
 ## 16.2 Read a wire record without copying it
 
-A `wire struct` lays out fields at explicit byte offsets and uses endian-aware scalars. Explicit padding makes every byte accountable. A view must cover enough bytes for the entire record. A packed field may be unaligned, so reading it must use an access appropriate to that layout.
+`wire struct` enforces zero implicit padding and explicit endianness (`u16be`, `u32le`, `u64le`) at compile time so zero-copy network, WAL, and IPC headers map directly onto validated byte slices without host-endianness bugs.
 
 <!-- technical-detail -->
 
@@ -702,7 +696,7 @@ fn stamp_batch_header(
 
 ## 16.3 Describe an import and validate its result
 
-A package can declare `.vsys` imports in its manifest. A signature can describe a noncaptured string or slice argument, an opaque handle, or a foreign result requiring validation through `ForeignVal[T]`. Lending a slice saves a copy only for the agreed duration. A callee that retains the pointer needs a different ownership contract.
+External C and OS functions live in `.vsys` files (supporting `@cfg(...)` predicates and `@link_name(...)` symbol overrides), automatically surfacing `eff [Ffi[Lib]]` on callers and wrapping unchecked scalar returns in `ForeignVal[T]`.
 
 <!-- technical-detail -->
 
@@ -740,9 +734,11 @@ In the `.vsys` contract, `linear extern type H;` and `affine extern type H;` rep
                                         Apple arm64 zeros unused integer arg regs so variadic args start at sp for va_arg
     nocapture in/inout CSlice[T]        Passes caller (data + start * stride, len) zero-copy for u8, u32, u64, i64, usize
 
+Declarative `.vsys` items also accept `@cfg(...)` target/OS predicates and `@link_name("...")` symbol overrides, while library roots configure imported shims with `@export(vsys Lib direct rust=crate::shim)`.
+
 ## 16.4 Choose an isolation boundary
 
-A direct call shares the process and relies on the foreign library. Hardware protection keys or permission overlays can limit accidental cross-domain access. A threat model involving hostile native code requires stronger confinement. Decide which party is trusted before choosing the boundary.
+Direct `.vsys` calls run in-process at zero marshalling cost; optional Intel MPK/PKRU and Arm POE domain keys catch accidental cross-domain writes, whereas untrusted or adversarial native libraries require separate process, microVM, or WASI sandboxing.
 
 <!-- technical-detail -->
 
@@ -764,7 +760,7 @@ Mandatory `SYS-04` security limitation (`content.typ` line 4187 and `REVIEW-STAT
 
 ## 16.5 Validate the layout before creating a view
 
-A layout verifier computes each field offset and inspects gaps and valid bit patterns. To interpret arbitrary bytes as a value without checking their contents, every bit pattern must be valid for that type. To expose a value as bytes, check that every byte you expose is initialized. Checking a format definition once still leaves a length check for each input buffer.
+The Bridge layout verifier (`crates/vesper-ffi` and flip-gated `@vesper/ffi-lowering`) checks exact field offsets, explicit padding bytes, and all-bit-valid (`FromBytes` / `IntoBytes`) invariants before allowing zero-copy casts.
 
 <!-- technical-detail -->
 
@@ -807,7 +803,7 @@ Before projecting a byte slice onto a `wire struct`, `crates/vesper-ffi` statica
 
 ## 16.6 Export a function to C or Rust
 
-`vesper build --lib` produces an object for supported public functions. The export rules define an application binary interface (ABI). It specifies symbol names, word layouts, and how a caller receives failures. A caller must use the agreed result storage and failure convention. Consult the current export rules for unsupported parameter modes, generic functions, and effects.
+`vesper build --lib` (backed by flip-gated `@vesper/codegen-export`) compiles root `pub` functions and `@export(...)` generic instances into C-ABI static/shared objects alongside generated `.vhir` interfaces and optional Rust binding shims.
 
 <!-- technical-detail -->
 
@@ -833,9 +829,11 @@ In the reverse direction (`content.typ` lines 4270–4282), `vesper build --lib`
 
 Under `export-abi/3`, dropping an opaque handle from Rust drops every owned `ChunkSeq` element and invokes the vtable drop word for any `Box[dyn Trait]` slot while keeping non-copy sequences opaque. Under `export-abi/4`, Vesper walks encoded `<Type>Tree` values via `in` borrowed matching without copying, Rust traverses Vesper handle sequences in place via `<Elem>Seq`/`<Elem>Ref`, and `H::lend(&value)` lets Vesper pass borrowed Rust context pointers solely back into the linking crate's own `.vsys` callbacks without reading, storing, or freeing them.
 
+In addition to legacy `// @export` directives, root library modules support formatted `@export(abi 3)` and `@export(instance max_u64 = max[u64])` attributes lowered by the flip-gated `@vesper/codegen-export` pass.
+
 # 17 Nexus WebAssembly plugins
 
-A plugin that filters messages needs access to a message and a budget for the work. Nexus describes how a host can lend a resource to a guest, meter execution, and recover the resource when the invocation ends.
+Vesper Nexus hosts untrusted extensions as fuel-metered `wasm32-wasip2` components (`@vesper/wit-component` and `crates/vesper-loom-sandbox`), mapping WIT `own<T>` and `borrow<T>` handles onto generational linear resource tables.
 
 <!-- technical-detail -->
 
@@ -843,9 +841,11 @@ A multi-tenant broker or query engine running user-defined filters must lend mes
 
 In the repository, `crates/vesper-nexus` (`#![forbid(unsafe_code)]`) implements the `O(1)` generational `WitResourceTable` (`table`), a Wasmtime component host (`host`), `FuelAccountant` and `QuantumScheduler` preemption (`fuel`, `pulse` on `SimPulse`), `SharedPluginRing` (`ring`), isolated per-tenant `TenantRings` (`tenant_ring`), `.wit` trait/binding generation (`wit_gen`), and a gated WasmFX stack-switching probe (`wasmfx`). Per `REVIEW-STATUS.md` (`SYS-06`, `REPO-02`), linear handle tracking in `vesper-nexus` is currently enforced by Rust host-library discipline (`#[must_use]` non-`Clone` `WitOwn` and `WitBorrow` wrappers audited by `LeakAuditor`) rather than Vesper compiler `Mode::Linear` lowering, `illustrative/NexusWitSafety.lean` is an illustrative formalization rather than a wired `vesper verify` pass, and mutually distrusting tenants require per-tenant rings and stores (`crates/vesper-nexus::tenant_ring`) rather than a single shared linear memory.
 
+WIT component packaging in the shipped hybrid compiler runs in Vesper via the flip-gated `@vesper/wit-component` (`packages/vesper-wit-component`) swap.
+
 ## 17.1 Separate suspension, ownership, and scheduling
 
-The chapter proposes mapping one-shot suspensions to WebAssembly stack switching. Component resources represent owned or borrowed handles. A host also needs a scheduling budget so one tenant cannot occupy a worker indefinitely. Suspending a guest preserves its unfinished resource obligations.
+Nexus separates guest stack switching (WasmFX one-shot continuations), substructural handle ownership, and deterministic instruction-fuel accounting so a multi-tenant UDF can suspend on host I/O without starving sibling fibers or leaking host descriptors.
 
 <!-- technical-detail -->
 
@@ -866,7 +866,7 @@ Compiling async guest plugins to WebAssembly ordinarily requires poll-state-mach
 
 ## 17.2 Interpret a WIT resource handle
 
-WebAssembly Interface Types (WIT) describes a component’s imports and exports. An owned handle carries responsibility for release. A borrowed handle permits limited use while the owner remains live. A shared buffer view also needs a range, a tenant identity, and a bounded lifetime.
+WIT `own<T>` lowers to `Mode::Linear` ownership transfer and `borrow<T>` lowers to a call-scoped loan counter, paired with tenant-tagged zero-copy byte grants over shared linear memory.
 
 <!-- technical-detail -->
 
@@ -896,7 +896,7 @@ linear effect PluginHost {
 
 ## 17.3 Walk a message through a tenant filter
 
-The host lends a message view, gives the plugin fuel, and collects its decision. On success, trap, or exhaustion, the host must end the loan and release invocation resources before recycling the buffer. Keeping the bytes in place saves copying only if the host and guest honor that interval.
+When a host pipeline invokes a tenant filter, it lends a bounded message slice, charges Wasmtime fuel, and forces loan retirement and table cleanup across normal return, guest trap, and fuel exhaustion alike.
 
 <!-- technical-detail -->
 
@@ -937,7 +937,7 @@ fn apply_tenant_wasm_udf(
 
 ## 17.4 State the isolation property precisely
 
-A table lookup should resolve a handle only for its tenant, at the right generation, while the entry is live. Dropping an owner requires the outstanding loan count to reach zero. A proof about this table transition supports those checks. Other parts of a WebAssembly runtime need separate isolation arguments.
+`lean/NexusHandles.lean` mechanizes generational handle-table isolation: lookups succeed only for matching `(slot, generation, tenant_id)` triples, and an owner cannot drop while any `borrow<T>` loan count remains nonzero.
 
 <!-- technical-detail -->
 
@@ -959,7 +959,7 @@ At the handle-table boundary, guest code holds a plain integer pair `(idx, gener
 
 ## 17.5 Reject a stale slot and charge for work
 
-A generational table pairs a slot number with a generation. Recycling slot 4 increments its generation, so an older handle for slot 4 fails lookup. A separate fuel counter limits how much work the guest can do, including while its handles are valid.
+Incrementing a slot's generation counter on reclamation immediately invalidates stale guest integers (`ABA` defense), while per-call fuel ceilings bound guest CPU work deterministically.
 
 <!-- technical-detail -->
 
