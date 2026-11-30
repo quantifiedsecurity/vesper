@@ -266,6 +266,7 @@ pub(crate) use codegen_walk::{
     DRIVER_NATIVE_FALLBACKS, DRIVER_NATIVE_REQUESTS, driver_exe_request,
 };
 
+pub(crate) use ast_words::hir_module_input;
 pub(crate) use optimize::driver_optimize_module;
 /// The Vesper driver's `run` (#2053) evaluates through the run swap.
 pub(crate) use run::driver_run;
