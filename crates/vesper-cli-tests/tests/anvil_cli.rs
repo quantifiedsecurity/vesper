@@ -142,9 +142,13 @@ fn property_cache_tracks_reachable_functions_in_packages() {
     let source = r#"
 type Count = i64;
 copy struct Entry { n: Count }
+copy struct Enabled {}
+copy struct Unused {}
+impl Enabled { fn value(in self) -> bool { true } }
+impl Unused { fn value(in self) -> bool { true } }
 linear effect Ask { fn ask() -> i64; }
 fn unused() -> bool { true }
-fn helper() -> bool { true }
+fn helper() -> bool { let e = Enabled {}; e.value() }
 test {
     @test(cases = 4)
     fn prop_cache(x: i64) -> bool { helper() }
@@ -162,7 +166,12 @@ test {
         report["files"][0]["tests"][0].clone()
     };
     assert_eq!(run()["engine"], "crucible");
-    let edited = source.replace("unused() -> bool { true", "unused() -> bool { false");
+    let edited = source
+        .replace("unused() -> bool { true", "unused() -> bool { false")
+        .replace(
+            "impl Unused { fn value(in self) -> bool { true",
+            "impl Unused { fn value(in self) -> bool { false",
+        );
     fs::write(temp.path("src/lib.ves"), &edited).unwrap();
     assert_eq!(run()["engine"], "cache");
     // Source offsets move, while the declarations keep their meaning.
@@ -180,7 +189,10 @@ test {
     }
     fs::write(
         temp.path("src/lib.ves"),
-        edited.replace("helper() -> bool { true", "helper() -> bool { false"),
+        edited.replace(
+            "impl Enabled { fn value(in self) -> bool { true",
+            "impl Enabled { fn value(in self) -> bool { false",
+        ),
     )
     .unwrap();
     let changed = run();

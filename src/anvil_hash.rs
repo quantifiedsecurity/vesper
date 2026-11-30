@@ -41,6 +41,15 @@ pub struct FunctionGraph {
 impl FunctionGraph {
     /// Builds a [`FunctionGraph`] from a parsed or checked [`Module`].
     pub fn from_module(module: &Module) -> Self {
+        Self::build(module, None)
+    }
+
+    /// Resolve inherent calls on typed receivers in the checked module.
+    pub fn from_checked_module(module: &Module, world: &crate::check::World) -> Self {
+        Self::build(module, Some(world))
+    }
+
+    fn build(module: &Module, world: Option<&crate::check::World>) -> Self {
         let mut graph = Self::default();
         let mut functions: Vec<(String, &Function)> = Vec::new();
         let mut method_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -80,7 +89,15 @@ impl FunctionGraph {
         for (caller_name, func) in functions {
             let mut direct = BTreeSet::new();
             if let Some(body) = &func.body {
-                collect_expr_calls(body, &known_fns, &method_index, &mut direct);
+                // Generic bodies may dispatch differently after specialization.
+                let types = world.and_then(|w| {
+                    w.functions
+                        .get(&caller_name)?
+                        .generics
+                        .is_empty()
+                        .then_some(&w.types)
+                });
+                collect_expr_calls(body, &known_fns, &method_index, types, &mut direct);
             }
             for callee in &direct {
                 graph
@@ -193,6 +210,15 @@ pub fn property_declarations_hash(module: &Module) -> Option<blake3::Hash> {
     for item in &module.items {
         match item {
             Item::Function(_) => {}
+            Item::Impl {
+                ty: ty @ Type::Named(..),
+                generics,
+                ..
+            } => {
+                hash_str(&mut h, "impl");
+                hash_type(&mut h, ty);
+                hash_generics(&mut h, generics);
+            }
             Item::Adt(adt) => {
                 hash_str(&mut h, "adt");
                 let crate::ast::Adt {
@@ -346,121 +372,36 @@ fn collect_expr_calls(
     expr: &Expr,
     known_fns: &BTreeSet<String>,
     method_index: &BTreeMap<String, Vec<String>>,
+    types: Option<&crate::ast::TypeMap>,
     out: &mut BTreeSet<String>,
 ) {
-    match &expr.kind {
-        ExprKind::Literal(_) | ExprKind::Continue => {}
-        ExprKind::Name(name) => {
-            // A named function can be saved or passed before it is called.
-            // Matching a shadowed name conservatively adds a dependency.
-            if known_fns.contains(name) {
-                out.insert(name.clone());
-            }
+    crate::regions::visit_expr(expr, &mut |e| match &e.kind {
+        // A named function can be saved or passed before it is called.
+        ExprKind::Name(name) if known_fns.contains(name) => {
+            out.insert(name.clone());
         }
-        ExprKind::Tuple(elems) => {
-            for e in elems {
-                collect_expr_calls(e, known_fns, method_index, out);
+        ExprKind::Call { callee, .. } => {
+            let ExprKind::Field(recv, method) = &callee.kind else {
+                return;
+            };
+            if known_fns.contains(method) {
+                out.insert(method.clone());
             }
-        }
-        ExprKind::Struct { fields, .. } => {
-            for (_, e) in fields {
-                collect_expr_calls(e, known_fns, method_index, out);
-            }
-        }
-        ExprKind::Block { statements, tail } => {
-            for stmt in statements {
-                match stmt {
-                    Statement::Let { value, .. } => {
-                        collect_expr_calls(value, known_fns, method_index, out);
-                    }
-                    Statement::Expr(e) => {
-                        collect_expr_calls(e, known_fns, method_index, out);
-                    }
+            if let Some(targets) = method_index.get(method) {
+                let receiver = types.and_then(|types| types.get(&(recv.span.start, recv.span.end)));
+                let selected = receiver.and_then(|ty| match ty {
+                    Type::Named(owner, _) => known_fns.get(&format!("{owner}::{method}")),
+                    _ => None,
+                });
+                if let Some(target) = selected {
+                    out.insert(target.clone());
+                } else {
+                    out.extend(targets.iter().cloned());
                 }
             }
-            if let Some(t) = tail {
-                collect_expr_calls(t, known_fns, method_index, out);
-            }
         }
-        ExprKind::Call { callee, args, .. } => {
-            match &callee.kind {
-                ExprKind::Field(recv, method) => {
-                    collect_expr_calls(recv, known_fns, method_index, out);
-                    if let Some(targets) = method_index.get(method) {
-                        for target in targets {
-                            out.insert(target.clone());
-                        }
-                    }
-                    if known_fns.contains(method) {
-                        out.insert(method.clone());
-                    }
-                }
-                _ => {
-                    collect_expr_calls(callee, known_fns, method_index, out);
-                }
-            }
-            for arg in args {
-                collect_expr_calls(&arg.expr, known_fns, method_index, out);
-            }
-        }
-        ExprKind::Field(recv, _) | ExprKind::Try(recv) | ExprKind::Unary(_, recv) => {
-            collect_expr_calls(recv, known_fns, method_index, out);
-        }
-        ExprKind::Index(a, b)
-        | ExprKind::Binary(_, a, b)
-        | ExprKind::Assign(_, a, b)
-        | ExprKind::Range {
-            start: a, end: b, ..
-        } => {
-            collect_expr_calls(a, known_fns, method_index, out);
-            collect_expr_calls(b, known_fns, method_index, out);
-        }
-        ExprKind::If {
-            condition,
-            then,
-            otherwise,
-        } => {
-            collect_expr_calls(condition, known_fns, method_index, out);
-            collect_expr_calls(then, known_fns, method_index, out);
-            if let Some(other) = otherwise {
-                collect_expr_calls(other, known_fns, method_index, out);
-            }
-        }
-        ExprKind::Match { value, arms } => {
-            collect_expr_calls(value, known_fns, method_index, out);
-            for (_, body) in arms {
-                collect_expr_calls(body, known_fns, method_index, out);
-            }
-        }
-        ExprKind::Closure { body, .. } | ExprKind::Loop(body) => {
-            collect_expr_calls(body, known_fns, method_index, out);
-        }
-        ExprKind::For { iter, body, .. } => {
-            collect_expr_calls(iter, known_fns, method_index, out);
-            collect_expr_calls(body, known_fns, method_index, out);
-        }
-        ExprKind::Handle {
-            state,
-            body,
-            ret,
-            ops,
-            ..
-        } => {
-            if let Some((_, init)) = state {
-                collect_expr_calls(init, known_fns, method_index, out);
-            }
-            collect_expr_calls(body, known_fns, method_index, out);
-            collect_expr_calls(&ret.body, known_fns, method_index, out);
-            for op in ops {
-                collect_expr_calls(&op.body, known_fns, method_index, out);
-            }
-        }
-        ExprKind::Break(val) | ExprKind::Return(val) => {
-            if let Some(e) = val {
-                collect_expr_calls(e, known_fns, method_index, out);
-            }
-        }
-    }
+        _ => {}
+    });
 }
 
 // ---------------------------------------------------------------------------
