@@ -7,6 +7,7 @@ use self::{
 
 const ROOT: u64 = 0;
 const REFERENCE_OBJECT_TOKENS: u64 = 3;
+const REFERENCE_KEY: Str = "$ref";
 
 fn same_name(in input: Slice[u8], existing: SourceRange, in decoded: Slice[u8]) -> bool {
     string_equals(
@@ -44,13 +45,33 @@ pub copy struct ChannelMessage {
 }
 
 // Read inline channel message entries and optional schemaFormat strings.
-// References are rejected until reference resolution is wired into message
-// lowering. The payload and protocol bindings are not validated here.
+// Callers that resolve references can use channel_message_entries.
 pub fn channel_messages(
     in input: Slice[u8],
     channel: SourceRange,
     budget: JsonBudget,
     max_messages: u64
+) -> Option[ChunkSeq[ChannelMessage]] {
+    read_channel_messages(in input, channel, budget, max_messages, false)
+}
+
+// Retain local-reference entries at their original spans so operation-level
+// selections can identify them before payload resolution.
+pub fn channel_message_entries(
+    in input: Slice[u8],
+    channel: SourceRange,
+    budget: JsonBudget,
+    max_messages: u64
+) -> Option[ChunkSeq[ChannelMessage]] {
+    read_channel_messages(in input, channel, budget, max_messages, true)
+}
+
+fn read_channel_messages(
+    in input: Slice[u8],
+    channel: SourceRange,
+    budget: JsonBudget,
+    max_messages: u64,
+    allow_references: bool
 ) -> Option[ChunkSeq[ChannelMessage]] {
     if channel.start > channel.end || channel.end > input.len() {
         return Option::None;
@@ -124,11 +145,25 @@ pub fn channel_messages(
             in doc,
             in input[channel.start..channel.end],
             value_index,
-            in "$ref".as_bytes(),
+            in REFERENCE_KEY.as_bytes(),
             budget.max_work
         );
-        if !ref_ok || reference != Option::None {
+        if !ref_ok {
             return Option::None;
+        }
+        match reference {
+            Option::Some(found) => {
+                if !allow_references
+                    || value.next != wrapping_add(value_index, REFERENCE_OBJECT_TOKENS)
+                {
+                    return Option::None;
+                }
+                match tok(in doc.tokens, found).kind {
+                    Kind::String => {},
+                    _ => return Option::None,
+                }
+            },
+            Option::None => (),
         }
         let (format_ok, format_index) = lookup_checked(
             in doc,
@@ -220,7 +255,7 @@ fn read_channels(
             in doc,
             in input,
             value_index,
-            in "$ref".as_bytes(),
+            in REFERENCE_KEY.as_bytes(),
             budget.max_work
         );
         if !checked || reference != Option::None {
@@ -423,7 +458,7 @@ pub fn operations(
             in doc,
             in input,
             channel_ref_index,
-            in "$ref".as_bytes(),
+            in REFERENCE_KEY.as_bytes(),
             budget.max_work
         ) {
             Option::Some(value) => value,

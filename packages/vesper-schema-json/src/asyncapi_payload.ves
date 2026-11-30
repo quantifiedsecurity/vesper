@@ -1,15 +1,17 @@
-use @vesper/serde::{Kind, Limits, doc_new, string_equals, string_decode};
+use @vesper/serde::{Kind, Limits, doc_new, string_decode};
 use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
-use self::asyncapi::{operations, channel_messages, ChannelMessage, AsyncAction};
+use self::asyncapi::{operations, channel_message_entries, ChannelMessage, AsyncAction};
 use self::schema_emit::{emit_record, identifier};
 use self::typed_emit::{emit_typed_decoder};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
+const REFERENCE_KEY: Str = "$ref";
+const SCHEMA_FORMAT_KEY: Str = "schemaFormat";
 const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
 
 copy enum SettlementChoice {
@@ -178,7 +180,7 @@ fn message_selected(
             in doc,
             in input[selection.start..selection.end],
             index,
-            in "$ref".as_bytes(),
+            in REFERENCE_KEY.as_bytes(),
             budget.max_work
         ) {
             Option::Some(value) => value,
@@ -226,27 +228,16 @@ fn message_selected(
     selected
 }
 
-// Resolve a message payload schema or one local reference. The message was
-// parsed by channel_messages; schemaFormat must explicitly identify the
-// supported JSON Schema dialect. Sibling and chained refs fail closed.
+// Resolve the selected channel entry and then its JSON Schema payload.
+// Each level follows at most one local reference.
 fn payload_schema(
     in input: Slice[u8],
     message: SourceRange,
-    format: Option[SourceRange],
     budget: JsonBudget,
     max_reference_bytes: u64,
-    max_pointer_steps: u64
+    max_pointer_steps: u64,
+    allow_message_reference: bool
 ) -> Option[SourceRange] {
-    let format = match format {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    if !string_equals(
-        in input[wrapping_add(format.start, 1)..wrapping_sub(format.end, 1)],
-        in JSON_SCHEMA_2020.as_bytes()
-    ) {
-        return Option::None;
-    }
     let limits = Limits {
         max_input_bytes: budget.max_input_bytes,
         max_depth: budget.max_depth,
@@ -260,9 +251,71 @@ fn payload_schema(
     if !parsed(inout doc, in input[message.start..message.end], limits) {
         return Option::None;
     }
-    match tok(in doc.tokens, ROOT).kind {
+    let root = tok(in doc.tokens, ROOT);
+    match root.kind {
         Kind::Object => {},
         _ => return Option::None,
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in input[message.start..message.end],
+        ROOT,
+        in REFERENCE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reference {
+        Option::Some(index) => {
+            if !allow_message_reference || root.next != REF_OBJECT_TOKENS {
+                return Option::None;
+            }
+            let reference = match decoded_string(
+                in doc,
+                in input[message.start..message.end],
+                index
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let target = match resolve_fragment(
+                in input,
+                in reference.as_slice(),
+                budget,
+                max_reference_bytes,
+                max_pointer_steps
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            return payload_schema(
+                in input,
+                target,
+                budget,
+                max_reference_bytes,
+                max_pointer_steps,
+                false
+            );
+        },
+        Option::None => (),
+    }
+    let format_index = match lookup(
+        in doc,
+        in input[message.start..message.end],
+        ROOT,
+        in SCHEMA_FORMAT_KEY.as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let format = match decoded_string(in doc, in input[message.start..message.end], format_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !format.as_slice().eq(in JSON_SCHEMA_2020.as_bytes()) {
+        return Option::None;
     }
     let payload = match lookup(
         in doc,
@@ -283,7 +336,7 @@ fn payload_schema(
         in doc,
         in input[message.start..message.end],
         payload,
-        in "$ref".as_bytes(),
+        in REFERENCE_KEY.as_bytes(),
         budget.max_work
     );
     if !checked {
@@ -314,8 +367,7 @@ fn payload_schema(
     }
 }
 
-// End-to-end declaration generation for a selected inline channel message.
-// This is not a delivery lease, payload decoder, or full AsyncAPI compiler.
+// Generate a declaration for a selected channel message.
 pub fn emit_message_record(
     in input: Slice[u8],
     in record_name: Slice[u8],
@@ -345,7 +397,12 @@ pub fn emit_message_record(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let messages = match channel_messages(in input, operation.channel, budget, max_messages) {
+    let messages = match channel_message_entries(
+        in input,
+        operation.channel,
+        budget,
+        max_messages
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -373,10 +430,10 @@ pub fn emit_message_record(
     let schema = match payload_schema(
         in input,
         message.object,
-        message.schema_format,
         budget,
         max_reference_bytes,
-        max_pointer_steps
+        max_pointer_steps,
+        true
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -479,7 +536,12 @@ fn emit_message_typed(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let messages = match channel_messages(in input, operation.channel, budget, max_messages) {
+    let messages = match channel_message_entries(
+        in input,
+        operation.channel,
+        budget,
+        max_messages
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -507,10 +569,10 @@ fn emit_message_typed(
     let schema = match payload_schema(
         in input,
         message.object,
-        message.schema_format,
         budget,
         max_reference_bytes,
-        max_pointer_steps
+        max_pointer_steps,
+        true
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -918,7 +980,7 @@ test {
         }
     }
 
-    fn test_explicit_message_selection() -> bool {
+    fn test_explicit_message_selection_preserves_component_aliases() -> bool {
         handle Fail[Error] in {
             let message = json {
                 "schemaFormat": "application/schema+json;version=2020-12",
@@ -927,11 +989,14 @@ test {
                     "properties": {}
                 }
             };
+            let reference = json {
+                "$ref": "#/components/messages/Reusable"
+            };
             let channels = json {
                 "c": {
                     "messages": {
-                        "a": message,
-                        "b": message
+                        "a": reference,
+                        "b": reference
                     }
                 }
             };
@@ -952,6 +1017,11 @@ test {
             let document = json {
                 "asyncapi": "3.0.0",
                 "channels": channels,
+                "components": {
+                    "messages": {
+                        "Reusable": message
+                    }
+                },
                 "operations": {
                     "x": operation
                 }
@@ -973,7 +1043,7 @@ test {
                 256
             )
                 == Option::None
-                && emit_message_record(
+                && emit_message_codec(
                     in input.as_slice(),
                     in "B".as_bytes(),
                     budget(),
@@ -985,7 +1055,7 @@ test {
                     1,
                     64,
                     6,
-                    256
+                    8192
                 )
                     != Option::None
         } with {
