@@ -1,0 +1,302 @@
+// Universal integer polynomial equality by exact evaluation on a degree grid.
+// A polynomial with variable degree d that vanishes at 0..=d is identically
+// zero in that variable. Repeating this argument in each variable proves
+// equality for all integer assignments. A mismatch is a concrete witness.
+use @vesper-std/verify::{
+    Int, from_u64, copy_int, add, subtract, multiply, compare, limb_count, zero
+};
+use self::big_farkas::{MAX_INPUT_LIMBS, MAX_COLUMNS};
+pub enum Step {
+    Literal(Int),
+    Variable(u64),
+    Plus,
+    Minus,
+    Times
+}
+pub enum Verdict {
+    Identity,
+    Different,
+    Inconclusive
+}
+pub const MAX_STEPS: u64 = 256;
+const MAX_POINTS: u64 = 4096;
+const MAX_DEGREE: u64 = 128;
+fn degree(in formula: ChunkSeq[Step], variable: u64, columns: u64) -> Option[u64] {
+    let mut stack = ChunkSeq::new[u64]();
+    for step in formula {
+        match step {
+            Step::Literal(v) => {
+                if limb_count(in v) > MAX_INPUT_LIMBS {
+                    return Option::None;
+                }
+                stack.push(0);
+            },
+            Step::Variable(v) => {
+                if v >= columns {
+                    return Option::None;
+                }
+                stack.push(if v == variable { 1 } else { 0 });
+            },
+            _ => {
+                let rhs = match stack.pop() {
+                    Option::Some(n) => n,
+                    Option::None => return Option::None,
+                };
+                let lhs = match stack.pop() {
+                    Option::Some(n) => n,
+                    Option::None => return Option::None,
+                };
+                let d = match step {
+                    Step::Times => wrapping_add(lhs, rhs),
+                    _ => if lhs > rhs { lhs } else { rhs },
+                };
+                if d > MAX_DEGREE {
+                    return Option::None;
+                }
+                stack.push(d);
+            },
+        }
+    }
+    if stack.len() == 1 {
+        stack.pop()
+    } else {
+        Option::None
+    }
+}
+fn evaluate(in formula: ChunkSeq[Step], in point: ChunkSeq[u64]) -> Option[Int] {
+    let mut stack = ChunkSeq::new[Int]();
+    for step in formula {
+        match step {
+            Step::Literal(v) => stack.push(copy_int(in v)),
+            Step::Variable(i) => match point.try_get(i) {
+                Option::Some(v) => stack.push(from_u64(v)),
+                Option::None => return Option::None,
+            },
+            _ => {
+                let rhs = match stack.pop() {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let lhs = match stack.pop() {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let result = match step {
+                    Step::Plus => add(in lhs, in rhs),
+                    Step::Minus => subtract(in lhs, in rhs),
+                    Step::Times => multiply(in lhs, in rhs),
+                    _ => return Option::None,
+                };
+                if limb_count(in result) > MAX_INPUT_LIMBS {
+                    return Option::None;
+                }
+                stack.push(sink result);
+            },
+        }
+    }
+    if stack.len() == 1 {
+        stack.pop()
+    } else {
+        Option::None
+    }
+}
+pub fn check_zero(in formula: ChunkSeq[Step], columns: u64, budget: u64) -> Verdict {
+    if columns == 0
+        || columns > MAX_COLUMNS
+        || formula.len() == 0
+        || formula.len() > MAX_STEPS
+        || budget < formula.len()
+    {
+        return Verdict::Inconclusive;
+    }
+    let mut radices = ChunkSeq::new[u64]();
+    let mut points = 1u64;
+    for i in 0..columns {
+        let d = match degree(in formula, i, columns) {
+            Option::Some(v) => v,
+            Option::None => return Verdict::Inconclusive,
+        };
+        let radix = wrapping_add(d, 1);
+        radices.push(radix);
+        if points <= MAX_POINTS {
+            points = wrapping_mul(points, radix);
+        }
+    }
+    let mut point = ChunkSeq::new[u64]();
+    point.resize(columns, 0);
+    let mut left = budget;
+    for i in 0..points {
+        if i >= MAX_POINTS || left < formula.len() {
+            return Verdict::Inconclusive;
+        }
+        left = wrapping_sub(left, formula.len());
+        match evaluate(in formula, in point) {
+            Option::Some(v) => if compare(in v, in zero()) != 0 {
+                return Verdict::Different;
+            },
+            Option::None => return Verdict::Inconclusive,
+        }
+        for j in 0..columns {
+            let next = wrapping_add(point.try_get(j).unwrap_or(0), 1);
+            if next < radices.try_get(j).unwrap_or(1) {
+                let set = point.try_set(j, next);
+                break;
+            }
+            let reset = point.try_set(j, 0);
+        }
+    }
+    Verdict::Identity
+}
+
+// Check the untrusted e-graph's proposed representatives. Each referenced
+// representative is an earlier node with the same operator and equivalent
+// children. Addition and multiplication may exchange their two children.
+copy enum Children {
+    Leaf,
+    Ordered,
+    Commutative
+}
+fn compatible(in x: Step, in y: Step, columns: u64) -> Option[Children] {
+    match x {
+        Step::Literal(v) => match y {
+            Step::Literal(w) =>
+                if limb_count(in v) <= MAX_INPUT_LIMBS
+                    && limb_count(in w) <= MAX_INPUT_LIMBS
+                    && compare(in v, in w) == 0
+            {
+                Option::Some(Children::Leaf)
+            } else {
+                Option::None
+            },
+            _ => Option::None,
+        },
+        Step::Variable(v) => match y {
+            Step::Variable(w) => if v < columns && v == w {
+                Option::Some(Children::Leaf)
+            } else {
+                Option::None
+            },
+            _ => Option::None,
+        },
+        Step::Plus => match y {
+            Step::Plus => Option::Some(Children::Commutative),
+            _ => Option::None,
+        },
+        Step::Times => match y {
+            Step::Times => Option::Some(Children::Commutative),
+            _ => Option::None,
+        },
+        Step::Minus => match y {
+            Step::Minus => Option::Some(Children::Ordered),
+            _ => Option::None,
+        },
+    }
+}
+pub fn check_congruence(
+    in steps: ChunkSeq[Step],
+    in reps: ChunkSeq[u64],
+    columns: u64,
+    budget: u64
+) -> bool {
+    if reps.len() != steps.len()
+        || steps.len() == 0
+        || steps.len() > MAX_STEPS
+        || steps.len() > budget
+        || columns == 0
+        || columns > MAX_COLUMNS
+    {
+        return false;
+    }
+    let mut left = ChunkSeq::new[u64]();
+    let mut right = ChunkSeq::new[u64]();
+    let mut stack = ChunkSeq::new[u64]();
+    for i in 0..steps.len() {
+        let target = reps.try_get(i).unwrap_or(steps.len());
+        if target > i || reps.try_get(target) != Option::Some(target) {
+            return false;
+        }
+        let shape = match steps.try_get(i) {
+            Option::Some(x) => match steps.try_get(target) {
+                Option::Some(y) => match compatible(in x, in y, columns) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                },
+                Option::None => return false,
+            },
+            Option::None => return false,
+        };
+        let mut a = 0u64;
+        let mut b = 0u64;
+        match shape {
+            Children::Leaf => {},
+            _ => {
+                b = match stack.pop() {
+                    Option::Some(x) => x,
+                    Option::None => return false,
+                };
+                a = match stack.pop() {
+                    Option::Some(x) => x,
+                    Option::None => return false,
+                };
+                let commutes = match shape {
+                    Children::Commutative => true,
+                    _ => false,
+                };
+                if commutes && a > b {
+                    let tmp = a;
+                    a = b;
+                    b = tmp;
+                }
+                if target != i
+                    && (left.try_get(target) != Option::Some(a)
+                        || right.try_get(target) != Option::Some(b))
+                {
+                    return false;
+                }
+            }
+        }
+        left.push(a);
+        right.push(b);
+        stack.push(target);
+    }
+    let root = wrapping_sub(steps.len(), 1);
+    match steps.try_get(root) {
+        Option::Some(v) => match v {
+            Step::Minus => stack.len() == 1 && left.try_get(root) == right.try_get(root),
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+test {
+    fn test_forged_variable_merge() -> bool {
+        let mut s = ChunkSeq::new[Step]();
+        s.push(Step::Variable(0));
+        s.push(Step::Variable(1));
+        s.push(Step::Minus);
+        let mut r = ChunkSeq::new[u64]();
+        r.push(0);
+        r.push(0);
+        r.push(2);
+        !check_congruence(in s, in r, 2, 64)
+    }
+    fn test_forged_subtraction_commutation() -> bool {
+        let mut s = ChunkSeq::new[Step]();
+        s.push(Step::Variable(0));
+        s.push(Step::Variable(1));
+        s.push(Step::Minus);
+        s.push(Step::Variable(1));
+        s.push(Step::Variable(0));
+        s.push(Step::Minus);
+        s.push(Step::Minus);
+        let mut r = ChunkSeq::new[u64]();
+        r.push(0);
+        r.push(1);
+        r.push(2);
+        r.push(1);
+        r.push(0);
+        r.push(2);
+        r.push(6);
+        !check_congruence(in s, in r, 2, 64)
+    }
+}

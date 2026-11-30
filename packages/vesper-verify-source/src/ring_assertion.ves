@@ -1,0 +1,192 @@
+use @vesper/cert::ring::{Step, Verdict};
+use @vesper-std/verify::{zero, from_decimal};
+use @vesper/front::util::w32;
+use @vesper/front::lex::{token_sym, token_end};
+use @vesper/front::kinds::{k_int, k_lower, k_l_paren, k_r_paren, k_minus, k_plus, k_star, k_eq_eq};
+use self::boolean_contract::{Parser, kind, take, advance};
+use self::scalar_view::ScalarDomain;
+use @vesper/coma::contract::{VERIFIED, REFUTED, UNKNOWN};
+const MAX_DEPTH: u64 = 32;
+const SUM: u64 = 1;
+const PRODUCT: u64 = 2;
+const MAX_DIGITS: u64 = 1234;
+fn read(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout ops: ChunkSeq[Step],
+    minimum: u64,
+    depth: u64
+) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let deeper = wrapping_add(depth, 1);
+    if take(inout p, k_minus()) {
+        ops.push(Step::Literal(zero()));
+        if !read(inout p, in src, inout ops, wrapping_add(PRODUCT, 1), deeper) {
+            return false;
+        }
+        ops.push(Step::Minus);
+    } else if take(inout p, k_l_paren()) {
+        if !read(inout p, in src, inout ops, SUM, deeper) || !take(inout p, k_r_paren()) {
+            return false;
+        }
+    } else if kind(in p) == k_int() {
+        let start = w32(in p.tokens.start, p.pos);
+        let end = token_end(in p.tokens, p.pos);
+        if wrapping_sub(end, start) > MAX_DIGITS {
+            return false;
+        }
+        match from_decimal(in src[start..end]) {
+            Option::Some(v) => ops.push(Step::Literal(v)),
+            Option::None => return false,
+        }
+        advance(inout p);
+    } else if kind(in p) == k_lower() {
+        let sym = token_sym(in p.tokens, p.pos);
+        let mut found = false;
+        for i in 0..p.params.len() {
+            if p.params.try_get(i) == Option::Some(sym) {
+                if p.sequence_params.try_get(i).unwrap_or(true) {
+                    return false;
+                }
+                match p.integer_domains.try_get(i) {
+                    Option::Some(d) => match d {
+                        ScalarDomain::MathematicalInteger => {},
+                        _ => return false,
+                    },
+                    Option::None => return false,
+                }
+                ops.push(Step::Variable(i));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        advance(inout p);
+    } else {
+        return false;
+    }
+    loop {
+        let k = kind(in p);
+        let prec = if k == k_star() {
+            PRODUCT
+        } else if k == k_minus() || k == k_plus() {
+            SUM
+        } else {
+            0
+        };
+        if prec < minimum {
+            break;
+        }
+        advance(inout p);
+        if !read(inout p, in src, inout ops, wrapping_add(prec, 1), deeper) {
+            return false;
+        }
+        if k == k_star() {
+            ops.push(Step::Times);
+        } else if k == k_plus() {
+            ops.push(Step::Plus);
+        } else {
+            ops.push(Step::Minus);
+        }
+    }
+    true
+}
+// On a non-polynomial comparison restore the parser for the NIA solver.
+pub fn equality(inout p: Parser, in src: Slice[u8], budget: u64) -> Option[u64] {
+    let start = p.pos;
+    let end = p.last_end;
+    let mut ops = ChunkSeq::new[Step]();
+    if !read(inout p, in src, inout ops, SUM, 0)
+        || !take(inout p, k_eq_eq())
+        || !read(inout p, in src, inout ops, SUM, 0)
+    {
+        p.pos = start;
+        p.last_end = end;
+        return Option::None;
+    }
+    ops.push(Step::Minus);
+    match @vesper/sundance::ring::identity(in ops, p.params.len(), budget) {
+        Verdict::Identity => Option::Some(VERIFIED),
+        Verdict::Different => Option::Some(REFUTED),
+        Verdict::Inconclusive => Option::Some(UNKNOWN),
+    }
+}
+
+// Each link is checked in a fresh source scope. read() admits only integer
+// ring expressions, so neither endpoint can inject a premise or declaration.
+pub fn calc(
+    inout p: Parser,
+    in src: Slice[u8],
+    in signature: Slice[u8],
+    budget: u64,
+    inout checked: u64,
+    limit: u64
+) -> self::boolean_contract::Report {
+    let invalid = self::boolean_contract::unlocated(@vesper/coma::contract::INVALID);
+    if !self::boolean_contract::take_word(inout p, in src, in "calc")
+        || !take(inout p, @vesper/front::kinds::k_l_brace())
+    {
+        return invalid;
+    }
+    let mut prev = w32(in p.tokens.start, p.pos);
+    let mut scratch = ChunkSeq::new[Step]();
+    if !read(inout p, in src, inout scratch, SUM, 0) {
+        return invalid;
+    }
+    let mut prev_end = p.last_end;
+    loop {
+        let op = kind(in p);
+        if checked >= limit
+            || (op != k_eq_eq()
+                && op != @vesper/front::kinds::k_le()
+                && op != @vesper/front::kinds::k_lt()
+                && op != @vesper/front::kinds::k_ge()
+                && op != @vesper/front::kinds::k_gt())
+        {
+            return invalid;
+        }
+        let at = w32(in p.tokens.start, p.pos);
+        advance(inout p);
+        let rhs = w32(in p.tokens.start, p.pos);
+        scratch.truncate(0);
+        if !read(inout p, in src, inout scratch, SUM, 0) {
+            return invalid;
+        }
+        let end = p.last_end;
+        if !take(inout p, @vesper/front::kinds::k_semi()) {
+            return invalid;
+        }
+        let mut subquery = ChunkSeq::new[u8]();
+        subquery.extend(in "@proof ".as_bytes());
+        subquery.extend(in signature);
+        subquery.extend(in " {assert(".as_bytes());
+        subquery.extend(in src[prev..prev_end]);
+        subquery.extend(in " ".as_bytes());
+        subquery.extend(in src[at..end]);
+        subquery.extend(in ") by (nonlinear_arith);}".as_bytes());
+        let text = match String::from_utf8(in subquery.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return invalid,
+        };
+        let result = self::boolean_contract::file_report(in text.as_str(), budget);
+        if result.status != VERIFIED {
+            return self::boolean_contract::Report {
+                status: result.status,
+                start: at,
+                end: p.last_end
+            };
+        }
+        checked = wrapping_add(checked, 1);
+        prev = rhs;
+        prev_end = end;
+        if take(inout p, @vesper/front::kinds::k_r_brace()) {
+            break;
+        }
+    }
+    let semicolon = take(inout p, @vesper/front::kinds::k_semi());
+    self::boolean_contract::unlocated(VERIFIED)
+}

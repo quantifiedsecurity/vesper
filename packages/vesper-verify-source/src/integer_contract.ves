@@ -603,12 +603,98 @@ fn obligation(
     required.truncate(count);
     status
 }
+fn scoped_assertions(
+    inout p: Parser,
+    in src: Slice[u8],
+    in signature_bytes: Slice[u8],
+    budget: u64,
+    inout checked: u64
+) -> Report {
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        if take_word(inout p, in src, in self::scoped_assertion::GHOST) {
+            let report = self::ring_assertion::calc(
+                inout p,
+                in src,
+                in signature_bytes,
+                budget,
+                inout checked,
+                MAX_CONSTRAINTS
+            );
+            if report.status != VERIFIED {
+                return report;
+            }
+            continue;
+        }
+        if !take_word(inout p, in src, in self::scoped_assertion::ASSERT) {
+            break;
+        }
+        if checked >= MAX_CONSTRAINTS || !take(inout p, k_l_paren()) {
+            return unlocated(INVALID);
+        }
+        // The integer subquery accepts scalar parameters. Sequence observations
+        // and trigger assumptions from the enclosing lemma cannot enter it.
+        for sequence in p.sequence_params {
+            if sequence {
+                return unlocated(INVALID);
+            }
+        }
+        let mut products = ChunkSeq::new[Product]();
+        let mut goals = ChunkSeq::new[Edge]();
+        let mut guards = ChunkSeq::new[Edge]();
+        let mut ring_status = VERIFIED;
+        loop {
+            match self::ring_assertion::equality(inout p, in src, budget) {
+                Option::Some(v) => if v != VERIFIED {
+                    ring_status = v;
+                },
+                Option::None => {
+                    if !comparison(inout p, in src, inout guards, inout goals, inout products)
+                        || guards.len() != 0
+                        || goals.len() > MAX_CONSTRAINTS
+                    {
+                        return unlocated(INVALID);
+                    }
+                },
+            }
+            if !take(inout p, k_and()) {
+                break;
+            }
+        }
+        if !self::scoped_assertion::finish(
+            inout p,
+            in src,
+            in self::scoped_assertion::NONLINEAR_ARITH
+        ) {
+            return unlocated(INVALID);
+        }
+        if ring_status != VERIFIED {
+            return Report { status: ring_status, start: start, end: p.last_end };
+        }
+        let mut local = ChunkSeq::new[Edge]();
+        bounds(in p.integer_domains, p.integer_origin, inout local);
+        for e in goals {
+            let status = if budget == 0 {
+                UNKNOWN
+            } else {
+                obligation(in p, in products, inout local, in e, budget)
+            };
+            if status != VERIFIED {
+                return Report { status: status, start: start, end: p.last_end };
+            }
+        }
+        checked = wrapping_add(checked, 1);
+    }
+    unlocated(VERIFIED)
+}
 pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report) {
     let invalid = unlocated(INVALID);
+    let signature_start = w32(in p.tokens.start, p.pos);
     let name = match signature(inout p, in src, true, true) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
+    let signature_end = p.last_end;
     p.integer_origin = self::integer_binders::columns(in p);
     if p.integer_origin >= MAX_COLUMNS {
         return (name, invalid);
@@ -794,7 +880,21 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             }
         }
     }
-    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+    if !take(inout p, k_l_brace()) {
+        return (name, invalid);
+    }
+    let mut scoped = 0u64;
+    let outcome = scoped_assertions(
+        inout p,
+        in src,
+        in src[signature_start..signature_end],
+        budget,
+        inout scoped
+    );
+    if outcome.status != VERIFIED {
+        return (name, outcome);
+    }
+    if (scoped == 0 && goals.len() == 0) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
     element_bounds(in p.observed_reads, p.integer_origin, inout required);

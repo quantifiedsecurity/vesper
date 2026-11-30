@@ -423,6 +423,91 @@ pub copy struct Goal {
     start: u64,
     end: u64
 }
+fn fresh_graph(width: u64, bits: u64) -> Option[WordGraph] {
+    if bits == 0 || bits > MAX_WORD_INPUT_BITS {
+        return Option::None;
+    }
+    let mut g = match new(bits) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let first = input_bit(0);
+    let falsity = match conjunction(inout g, first, opposite(first)) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some(WordGraph {
+        memory: self::word_memory::empty(bits, opposite(falsity)),
+        bounds: ChunkSeq::new[Goal](),
+        g: g,
+        width: width,
+        falsity: falsity,
+        result_bits: ChunkSeq::new[u64](),
+        bound_index: bits,
+        payload_name: Option::None,
+        bound_guard: opposite(falsity),
+        allow_result: false
+    })
+}
+fn scoped_assertions(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    bits: u64,
+    budget: u64,
+    inout checked: u64
+) -> Report {
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        if !take_word(inout p, in src, in self::scoped_assertion::ASSERT) {
+            break;
+        }
+        if !take(inout p, k_l_paren()) || checked >= MAX_CLAUSES {
+            return unlocated(INVALID);
+        }
+        let mut local = match fresh_graph(width, bits) {
+            Option::Some(v) => v,
+            Option::None => return unlocated(INVALID),
+        };
+        let mut predicate = opposite(local.falsity);
+        loop {
+            let wire = match comparison(inout p, in src, inout local) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(INVALID),
+            };
+            predicate = match conjunction(inout local.g, predicate, wire) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(UNKNOWN),
+            };
+            if !take(inout p, k_and()) {
+                break;
+            }
+        }
+        if !self::scoped_assertion::finish(inout p, in src, in self::scoped_assertion::BIT_VECTOR)
+            || local.bounds.len() != 0
+        {
+            return unlocated(INVALID);
+        }
+        let result = if budget == 0 {
+            UNKNOWN
+        } else {
+            satisfiable(in local.g, opposite(predicate), budget)
+        };
+        if budget == 0 || result != UNSAT {
+            return Report {
+                status: if budget > 0 && result == SAT {
+                    REFUTED
+                } else {
+                    UNKNOWN
+                },
+                start: start,
+                end: p.last_end
+            };
+        }
+        checked = wrapping_add(checked, 1);
+    }
+    unlocated(VERIFIED)
+}
 pub fn check(inout p: Parser, in src: Slice[u8], width: u64, budget: u64) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     verify(inout p, in src, width, budget, true, inout unused)
@@ -442,33 +527,16 @@ pub fn verify(
         Option::None => return (String::new(), invalid),
     };
     let bits = wrapping_mul(width, p.params.len());
-    if bits == 0 || bits > MAX_WORD_INPUT_BITS {
-        return (name, invalid);
-    }
-    let mut g = match new(bits) {
+    let mut w = match fresh_graph(width, bits) {
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
     let first = input_bit(0);
-    let mut falsity = match conjunction(inout g, first, opposite(first)) {
-        Option::Some(v) => v,
-        Option::None => return (name, invalid),
-    };
-    let mut w = WordGraph {
-        memory: self::word_memory::empty(bits, opposite(falsity)),
-        bounds: ChunkSeq::new[Goal](),
-        g: g,
-        width: width,
-        falsity: falsity,
-        result_bits: ChunkSeq::new[u64](),
-        bound_index: bits,
-        payload_name: Option::None,
-        bound_guard: opposite(falsity),
-        allow_result: false
-    };
+    let mut falsity = w.falsity;
     let mut after_body = p.pos;
     let mut end_byte = p.last_end;
     let mut goals = ChunkSeq::new[Goal]();
+    let mut scoped = 0u64;
     let mut outcomes = ChunkSeq::new[self::place_word::ReturnPath]();
     if proof {
         outcomes.push(
@@ -529,6 +597,22 @@ pub fn verify(
         let body_byte = w32(in p.tokens.start, p.pos);
         if !take(inout p, k_l_brace()) {
             return (name, invalid);
+        }
+        let beginning = w32(in p.tokens.start, p.pos);
+        while take_word(inout p, in src, in self::scoped_assertion::GHOST) {
+            let before = scoped;
+            if !take(inout p, k_l_brace()) {
+                return (name, invalid);
+            }
+            let report = scoped_assertions(inout p, in src, width, bits, budget, inout scoped);
+            if report.status != VERIFIED {
+                return (name, report);
+            }
+            if before == scoped || !take(inout p, k_r_brace()) {
+                return (name, invalid);
+            }
+            let trailing = take(inout p, @vesper/front::kinds::k_semi());
+            self::boolean_contract::erase_span(inout erased, beginning, p.last_end);
         }
         let mut depth: u64 = 1;
         let mut mutable_bindings = ChunkSeq::new[u64]();
@@ -739,10 +823,19 @@ pub fn verify(
             }
         }
     }
-    if goals.len() == safety_count
-        || !take(inout p, k_l_brace())
-        || (proof && !take(inout p, k_r_brace()))
-    {
+    if !take(inout p, k_l_brace()) {
+        return (name, invalid);
+    }
+    if proof {
+        let outcome = scoped_assertions(inout p, in src, width, bits, budget, inout scoped);
+        if outcome.status != VERIFIED {
+            return (name, outcome);
+        }
+        if !take(inout p, k_r_brace()) {
+            return (name, invalid);
+        }
+    }
+    if goals.len() == safety_count && scoped == 0 {
         return (name, invalid);
     }
     if !proof {
