@@ -1,0 +1,203 @@
+use self::plan::{Span};
+use self::paths::{normalized_relative};
+
+const VESPER_SUFFIX: Str = ".ves";
+const MAP_SUFFIX: Str = ".ves.map";
+const MAP_TRAILER: Str = ".map";
+const SLASH: u8 = 47;
+const ASCII_SPACE: u8 = 32;
+const ASCII_DELETE: u8 = 127;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+
+pub copy struct OutputFile {
+    // Span indexes the caller's path buffer; byte_len is the declared size.
+    pub path: Span,
+    pub byte_len: u64,
+}
+
+copy enum OutputKind {
+    VesperSource,
+    SourceMap
+}
+
+fn kind(in path: Slice[u8]) -> Option[OutputKind] {
+    let mut component: u64 = 0;
+    for index in 0..path.len() {
+        let byte = match path.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        if byte <= ASCII_SPACE || byte >= ASCII_DELETE {
+            return Option::None;
+        }
+        if byte == SLASH {
+            component = wrapping_add(index, 1);
+        }
+    }
+    let length = wrapping_sub(path.len(), component);
+    if length > MAP_SUFFIX.len()
+        && path[wrapping_sub(path.len(), MAP_SUFFIX.len())..path.len()].eq(in MAP_SUFFIX.as_bytes())
+    {
+        Option::Some(OutputKind::SourceMap)
+    } else if length > VESPER_SUFFIX.len()
+        && path[wrapping_sub(path.len(), VESPER_SUFFIX.len())..path.len()]
+            .eq(in VESPER_SUFFIX.as_bytes())
+    {
+        Option::Some(OutputKind::VesperSource)
+    } else {
+        Option::None
+    }
+}
+
+fn file_tree_collision(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let shared = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for index in 0..shared {
+        let mut a = match left.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let mut b = match right.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if a >= UPPER_A && a <= UPPER_Z {
+            a = wrapping_add(a, CASE_OFFSET);
+        }
+        if b >= UPPER_A && b <= UPPER_Z {
+            b = wrapping_add(b, CASE_OFFSET);
+        }
+        if a != b {
+            return false;
+        }
+    }
+    left.len() == right.len()
+        || (left.len() < right.len() && right.try_get(shared) == Option::Some(SLASH))
+        || (right.len() < left.len() && left.try_get(shared) == Option::Some(SLASH))
+}
+
+// Validate a conservative inventory of regular .ves files and optional
+// .ves.map sidecars under /out. This does not inspect file contents, verify
+// hashes or ownership, resolve filesystem paths, or type-check generated code.
+pub fn valid_output_files(
+    in paths: Slice[u8],
+    in files: Slice[OutputFile],
+    max_path_bytes: u64,
+    max_files: u64,
+    max_output_bytes: u64
+) -> bool {
+    if paths.len() > max_path_bytes || files.len() > max_files {
+        return false;
+    }
+    let mut total: u64 = 0;
+    for index in 0..files.len() {
+        let item = match files.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if item.path.start > item.path.end || item.path.end > paths.len() {
+            return false;
+        }
+        let path = paths[item.path.start..item.path.end];
+        if !normalized_relative(in path)
+            || kind(in path) == Option::None
+            || total > max_output_bytes
+            || item.byte_len > wrapping_sub(max_output_bytes, total)
+        {
+            return false;
+        }
+        total = wrapping_add(total, item.byte_len);
+        for prior_index in 0..index {
+            let prior = match files.try_get(prior_index) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            if prior.path.start > prior.path.end || prior.path.end > paths.len() {
+                return false;
+            }
+            if file_tree_collision(in path, in paths[prior.path.start..prior.path.end]) {
+                return false;
+            }
+        }
+        if kind(in path) == Option::Some(OutputKind::SourceMap) {
+            let source_end = wrapping_sub(path.len(), MAP_TRAILER.len());
+            let mut found = false;
+            for candidate in files {
+                if candidate.path.start > candidate.path.end || candidate.path.end > paths.len() {
+                    return false;
+                }
+                if paths[candidate.path.start..candidate.path.end].eq(in path[0..source_end]) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+test {
+    fn add(
+        inout paths: ChunkSeq[u8],
+        inout files: ChunkSeq[OutputFile],
+        in name: Slice[u8],
+        size: u64
+    ) {
+        let start = paths.len();
+        paths.extend(in name);
+        files.push(OutputFile { path: Span { start: start, end: paths.len() }, byte_len: size });
+    }
+
+    fn test_accepts_source_and_matching_map() -> bool {
+        let mut paths = ChunkSeq::new[u8]();
+        let mut files = ChunkSeq::new[OutputFile]();
+        add(inout paths, inout files, in "mod.ves.map".as_bytes(), 2);
+        add(inout paths, inout files, in "mod.ves".as_bytes(), 3);
+        add(inout paths, inout files, in "nested/types.ves".as_bytes(), 1);
+        valid_output_files(in paths.as_slice(), in files.as_slice(), 64, 3, 6)
+            && !valid_output_files(in paths.as_slice(), in files.as_slice(), 64, 3, 5)
+            && !valid_output_files(in paths.as_slice(), in files.as_slice(), 64, 2, 6)
+    }
+
+    fn test_rejects_duplicate_and_tree_conflicts() -> bool {
+        let mut paths = ChunkSeq::new[u8]();
+        let mut files = ChunkSeq::new[OutputFile]();
+        add(inout paths, inout files, in "A.ves".as_bytes(), 1);
+        add(inout paths, inout files, in "a.ves".as_bytes(), 1);
+        if valid_output_files(in paths.as_slice(), in files.as_slice(), 32, 2, 2) {
+            return false;
+        }
+        paths.clear();
+        files.clear();
+        add(inout paths, inout files, in "a.ves".as_bytes(), 1);
+        add(inout paths, inout files, in "a.ves/b.ves".as_bytes(), 1);
+        !valid_output_files(in paths.as_slice(), in files.as_slice(), 32, 2, 2)
+    }
+
+    fn test_rejects_orphan_maps_unsafe_paths_and_other_files() -> bool {
+        let mut paths = ChunkSeq::new[u8]();
+        let mut files = ChunkSeq::new[OutputFile]();
+        add(inout paths, inout files, in "mod.ves.map".as_bytes(), 1);
+        if valid_output_files(in paths.as_slice(), in files.as_slice(), 32, 1, 1) {
+            return false;
+        }
+        paths.clear();
+        files.clear();
+        add(inout paths, inout files, in "../x.ves".as_bytes(), 1);
+        if valid_output_files(in paths.as_slice(), in files.as_slice(), 32, 1, 1) {
+            return false;
+        }
+        paths.clear();
+        files.clear();
+        add(inout paths, inout files, in "x.vsys".as_bytes(), 1);
+        !valid_output_files(in paths.as_slice(), in files.as_slice(), 32, 1, 1)
+    }
+}
