@@ -1132,6 +1132,10 @@ fn wasm_build_matches_the_rust_pass() {
             "effect Ping { fn ping(); } fn main() eff [Ping] { Ping::ping(); }",
         ),
         (
+            "inout-effect-argument.ves",
+            "effect Inc { fn inc(inout x: i64); } fn main() -> i64 { let mut x = 40; handle Inc in { Inc::inc(inout x); x } with { return n => n, inc(n, k) => { n = 1; 7 }, } }",
+        ),
+        (
             "invalid-host-capability.ves",
             "effect Clock { fn now_ns() -> u64; } fn main() -> u64 eff [Clock] { Clock::now_ns() }",
         ),
@@ -1183,6 +1187,7 @@ fn wasm_build_matches_the_rust_pass() {
                 (rust_pass("r.wasm"), v)
             };
             if v.output.status.success()
+                || relative.ends_with("/inout-effect-argument.ves")
                 || matches!(
                     relative.as_str(),
                     "tests/fixtures/integer_widths/kinds.ves"
