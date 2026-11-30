@@ -97,10 +97,12 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// and self_host_check/linear_temporary.ves (all under tests/fixtures). It is
 /// 5150 since error-free programs answer `check` (#3934) and `emit hir
 /// --no-ast-opt`, and 7141 since `emit --emit ir` answers (#4084). The AST
-/// 7272 since the package load answers its manifest and I/O errors (#4224). The AST
+/// 7272 since the package load answers its manifest and I/O errors (#4224), and
+/// 7672 since the wasm build reads packages at all (an OS, a lexical
+/// `canonicalize`, #4321). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084).
-const MIN_ANSWERED: usize = 7272;
+const MIN_ANSWERED: usize = 7672;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
