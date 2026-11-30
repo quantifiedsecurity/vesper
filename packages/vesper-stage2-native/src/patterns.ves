@@ -1,10 +1,12 @@
 use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::world::{Variant};
 use @vesper/hybrid-native-backend::scalar::{NO_VALUE};
 use @vesper/place-ir::{Pat, Tag};
 use @vesper/place-ir-lower::lower::{L};
 use self::abi::{
     ENUM_TAG_CELLS, ScalarKind, enum_cells, product_adt, enum_field_cells, enum_variant,
-    instantiated_field_type, scalar_kind
+    instantiated_field_type, is_aggregate, product_count, product_field_type, scalar_kind,
+    struct_variant
 };
 
 pub const LITERAL_WORDS: u64 = 3;
@@ -109,17 +111,127 @@ pub copy struct EnumPatternField {
     pattern: u64,
 }
 
-fn enum_field_offset(in low: L, ty: u32, first: u64, position: u64) -> u64 {
-    let mut offset = ENUM_TAG_CELLS;
-    for i in 0..position {
-        let field = low.ctx.world.field(add(first, i));
-        let cells = enum_field_cells(in low, instantiated_field_type(in low, ty, field.ty));
-        if cells == 0 {
+fn constructor_fields(
+    in low: L,
+    ty: u32,
+    variant: Variant,
+    first_cell: u64,
+    pattern: u64,
+    end: u64,
+    inout children: ChunkSeq[EnumPatternField]
+) -> u64 {
+    let mut at = pattern_payload(in low, pattern, end);
+    if at == NO_VALUE {
+        return NO_VALUE;
+    }
+    let count = low.program.op(add(pattern, CONSTRUCTOR_PATTERN_COUNT));
+    if count > w(variant.fc) {
+        return NO_VALUE;
+    }
+    let first = w(variant.fa);
+    for _ in 0..count {
+        if at >= end || low.program.tag(at) != Tag::Name {
             return NO_VALUE;
         }
-        offset = add(offset, cells);
+        let field = w(low.ctx.world.find_field(variant, n32(low.program.op(at))));
+        let position = wrapping_sub(field, first);
+        if position >= w(variant.fc) {
+            return NO_VALUE;
+        }
+        let mut cell = first_cell;
+        for i in 0..position {
+            let previous = low.ctx.world.field(add(first, i));
+            let width = enum_field_cells(in low, instantiated_field_type(in low, ty, previous.ty));
+            if width == 0 {
+                return NO_VALUE;
+            }
+            cell = add(cell, width);
+        }
+        let field_ty = instantiated_field_type(in low, ty, low.ctx.world.field(field).ty);
+        at = payload_pattern(in low, field_ty, cell, inc(at), end, inout children);
+        if at == NO_VALUE {
+            return NO_VALUE;
+        }
     }
-    offset
+    at
+}
+
+fn tuple_fields(
+    in low: L,
+    ty: u32,
+    first_cell: u64,
+    pattern: u64,
+    end: u64,
+    inout children: ChunkSeq[EnumPatternField]
+) -> u64 {
+    let count = low.program.op(add(pattern, PATTERN_HEADER_WORDS));
+    let mut at = pattern_payload(in low, pattern, end);
+    if at == NO_VALUE || count != product_count(in low, ty) {
+        return NO_VALUE;
+    }
+    let mut cell = first_cell;
+    for i in 0..count {
+        let field = product_field_type(in low, ty, i);
+        let width = enum_field_cells(in low, field);
+        if width == 0 {
+            return NO_VALUE;
+        }
+        at = payload_pattern(in low, field, cell, at, end, inout children);
+        if at == NO_VALUE {
+            return NO_VALUE;
+        }
+        cell = add(cell, width);
+    }
+    at
+}
+
+fn payload_pattern(
+    in low: L,
+    ty: u32,
+    cell: u64,
+    pattern: u64,
+    end: u64,
+    inout children: ChunkSeq[EnumPatternField]
+) -> u64 {
+    let next = pattern_payload(in low, pattern, end);
+    if next == NO_VALUE {
+        return NO_VALUE;
+    }
+    let kind = scalar_kind(in low, ty);
+    let pat = low.program.op(pattern);
+    if pat == Pat::Tuple && kind == ScalarKind::Tuple {
+        return tuple_fields(in low, ty, cell, pattern, end, inout children);
+    }
+    if pat == Pat::Constructor {
+        let name = n32(low.program.op(add(pattern, CONSTRUCTOR_PATTERN_NAME)));
+        if kind == ScalarKind::Struct && name == product_adt(in low, ty).name {
+            return constructor_fields(
+                in low,
+                ty,
+                struct_variant(in low, ty),
+                cell,
+                pattern,
+                end,
+                inout children
+            );
+        }
+        if kind != ScalarKind::Enum {
+            return NO_VALUE;
+        }
+        children.push(EnumPatternField { value: cell, kind: kind, ty: ty, pattern: pattern });
+        return match enum_pattern(in low, ty, cell, pattern, end, inout children) {
+            Option::Some((after, _)) => after,
+            Option::None => NO_VALUE,
+        };
+    }
+    if (pat == Pat::Tuple
+        && (kind != ScalarKind::Unit || low.program.op(add(pattern, PATTERN_HEADER_WORDS)) != 0))
+        || (is_aggregate(kind) && is_test_pattern(pat))
+    {
+        return NO_VALUE;
+    }
+    children.push(EnumPatternField { value: cell, kind: kind, ty: ty, pattern: pattern });
+    next
 }
 
 fn enum_pattern(
@@ -130,8 +242,7 @@ fn enum_pattern(
     end: u64,
     inout children: ChunkSeq[EnumPatternField]
 ) -> Option[(u64, u64)] {
-    let mut at = pattern_payload(in low, pattern, end);
-    if at == NO_VALUE || low.program.op(pattern) != Pat::Constructor {
+    if pattern >= end || low.program.op(pattern) != Pat::Constructor {
         return Option::None;
     }
     let name = n32(low.program.op(add(pattern, CONSTRUCTOR_PATTERN_NAME)));
@@ -139,54 +250,20 @@ fn enum_pattern(
         Option::Some(shape) => shape,
         Option::None => return Option::None,
     };
-    let count = low.program.op(add(pattern, CONSTRUCTOR_PATTERN_COUNT));
-    if count > w(shape.variant.fc) {
-        return Option::None;
+    let next = constructor_fields(
+        in low,
+        ty,
+        shape.variant,
+        add(first_child, ENUM_TAG_CELLS),
+        pattern,
+        end,
+        inout children
+    );
+    if next == NO_VALUE {
+        Option::None
+    } else {
+        Option::Some((next, shape.ordinal))
     }
-    for _ in 0..count {
-        if at >= end || low.program.tag(at) != Tag::Name {
-            return Option::None;
-        }
-        let first = w(shape.variant.fa);
-        let index = low.ctx.world.find_field(shape.variant, n32(low.program.op(at)));
-        let position = wrapping_sub(w(index), first);
-        if position >= w(shape.variant.fc) {
-            return Option::None;
-        }
-        let offset = enum_field_offset(in low, ty, first, position);
-        if offset == NO_VALUE {
-            return Option::None;
-        }
-        let field_ty = instantiated_field_type(in low, ty, low.ctx.world.field(w(index)).ty);
-        let kind = scalar_kind(in low, field_ty);
-        let child = inc(at);
-        let next = pattern_payload(in low, child, end);
-        if next == NO_VALUE {
-            return Option::None;
-        }
-        let value = add(first_child, offset);
-        let pat = low.program.op(child);
-        children.push(EnumPatternField { value: value, kind: kind, ty: field_ty, pattern: child });
-        if pat == Pat::Constructor {
-            if kind != ScalarKind::Enum {
-                return Option::None;
-            }
-            match enum_pattern(in low, field_ty, value, child, end, inout children) {
-                Option::Some((after, _)) => at = after,
-                Option::None => return Option::None,
-            };
-        } else {
-            if (pat == Pat::Tuple
-                && (kind != ScalarKind::Unit
-                    || low.program.op(add(child, PATTERN_HEADER_WORDS)) != 0))
-                || (kind == ScalarKind::Enum && is_test_pattern(pat))
-            {
-                return Option::None;
-            }
-            at = next;
-        }
-    }
-    Option::Some((at, shape.ordinal))
 }
 
 pub fn enum_pattern_fields(
@@ -275,8 +352,29 @@ fn cover_variants(
         Option::Some(slot) => slot,
         Option::None => return covers_tags(in tags, in arms, in tests),
     };
-    let adt = product_adt(in low, slot.ty);
     let saved = queue.len();
+    if scalar_kind(in low, slot.ty) != ScalarKind::Enum {
+        let mut cell = slot.cell;
+        for i in 0..product_count(in low, slot.ty) {
+            let ty = product_field_type(in low, slot.ty, i);
+            if is_aggregate(scalar_kind(in low, ty)) {
+                queue.push(TagSlot { ty: ty, cell: cell });
+            }
+            cell = add(cell, enum_field_cells(in low, ty));
+        }
+        let covered = cover_variants(
+            in low,
+            inc(index),
+            inout queue,
+            inout tags,
+            in arms,
+            in tests,
+            inout budget
+        );
+        queue.resize(saved, slot);
+        return covered;
+    }
+    let adt = product_adt(in low, slot.ty);
     for ordinal in 0..w(adt.vn) {
         if !tags.try_set(slot.cell, ordinal) {
             return false;
@@ -286,7 +384,7 @@ fn cover_variants(
         for i in 0..w(variant.fc) {
             let field = low.ctx.world.field(add(w(variant.fa), i));
             let ty = instantiated_field_type(in low, slot.ty, field.ty);
-            if scalar_kind(in low, ty) == ScalarKind::Enum {
+            if is_aggregate(scalar_kind(in low, ty)) {
                 queue.push(TagSlot { ty: ty, cell: cell });
             }
             cell = add(cell, enum_field_cells(in low, ty));

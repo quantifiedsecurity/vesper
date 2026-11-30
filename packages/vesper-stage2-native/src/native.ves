@@ -18,8 +18,8 @@ use self::call_graph::{
 };
 use self::abi::{ScalarKind, abi_width, is_aggregate, is_float, is_integer, is_signed, scalar_kind};
 use self::abi::{
-    ENUM_TAG_CELLS, EnumVariant, enum_cells, enum_variant, instantiated_field_type, product_adt,
-    product_count, product_field_type, struct_variant
+    ENUM_TAG_CELLS, EnumVariant, enum_cells, enum_field_cells, enum_variant,
+    instantiated_field_type, product_adt, product_count, product_field_type, struct_variant
 };
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
@@ -806,7 +806,7 @@ fn enum_data_variant(in low: L, inst: InstRow, in m: Function) -> Option[EnumVar
         if value == NO_VALUE || m.kind(value) != kind {
             return Option::None;
         }
-        if kind == ScalarKind::Enum {
+        if is_aggregate(kind) {
             match m.product(add(m.arguments, value)) {
                 Option::Some(product) => if product.ty != ty {
                     return Option::None;
@@ -2491,7 +2491,7 @@ fn plan_enum_binding(
             let name = n32(low.program.op(at));
             if !record_binding(name, m.values.len(), inout m) {
                 let old = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
-                if !matched || field.kind == ScalarKind::Enum || m.value_kind(old) != field.kind {
+                if !matched || is_aggregate(field.kind) || m.value_kind(old) != field.kind {
                     return false;
                 }
                 if field.kind != ScalarKind::Unit {
@@ -2509,7 +2509,14 @@ fn plan_enum_binding(
                     first_child: field.value
                 });
             } else {
+                let dest = m.product_indices.len();
                 m.product_indices.push(NO_VALUE);
+                if is_aggregate(field.kind) {
+                    let root = PendingProduct { value: dest, ty: field.ty };
+                    if plan_product(in low, root, block, NO_VALUE, inout m) == 0 {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -2534,6 +2541,12 @@ fn lower_enum_binding(in low: L, inst: InstRow, block: u64, inout m: Function) -
         }
         let name = n32(low.program.op(add(field.pattern, PATTERN_HEADER_WORDS)));
         let dest = wrapping_sub(w(u32_at(in m.bindings, w(name))), 1);
+        if is_aggregate(field.kind) {
+            if !load_enum_product(in low, dest, field.value, block, inout m) {
+                return false;
+            }
+            continue;
+        }
         let raw = m.read(field.value, block);
         if dest == NO_VALUE || raw == NO_VALUE {
             return false;
@@ -2543,6 +2556,29 @@ fn lower_enum_binding(in low: L, inst: InstRow, block: u64, inout m: Function) -
         if offset != NO_VALUE {
             m.store_cell(value, offset, field.kind);
         } else if !m.define(dest, block, value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn load_enum_product(in low: L, dest: u64, first: u64, block: u64, inout m: Function) -> bool {
+    let mut leaves = ChunkSeq::new[u64]();
+    if !product_cells(in low, dest, in m, inout leaves) {
+        return false;
+    }
+    for i in 0..leaves.len() {
+        let leaf = leaves.try_get(i).unwrap_or(NO_VALUE);
+        let kind = m.value_kind(leaf);
+        if leaf == NO_VALUE || kind == ScalarKind::Unit {
+            continue;
+        }
+        let raw = m.read(add(first, i), block);
+        if raw == NO_VALUE {
+            return false;
+        }
+        let value = enum_payload_value(raw, kind, inout m);
+        if !m.define(leaf, block, value) {
             return false;
         }
     }
@@ -3240,12 +3276,20 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                         Option::Some(field) => field,
                         Option::None => return false,
                     };
-                    if low.program.op(field.pattern) == Pat::Bind
-                        && field.kind != ScalarKind::Unit
-                        && field.kind != ScalarKind::Enum
-                        && !m.use_in(field.value, block)
+                    if low.program.op(field.pattern) != Pat::Bind
+                        || field.kind == ScalarKind::Unit
+                        || field.kind == ScalarKind::Enum
                     {
+                        continue;
+                    }
+                    let count = enum_field_cells(in low, field.ty);
+                    if count == 0 {
                         return false;
+                    }
+                    for cell in 0..count {
+                        if !m.use_in(add(field.value, cell), block) {
+                            return false;
+                        }
                     }
                 }
             } else if inst.op == Op::Bind
@@ -4473,35 +4517,23 @@ fn lower_enum_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
         let source = struct_member(in low, inst, field.name);
         let kind = m.kind(source);
         let value = add(m.arguments, source);
-        if kind == ScalarKind::Enum {
+        if is_aggregate(kind) {
             let mut fields = ChunkSeq::new[u64]();
             if !product_cells(in low, value, in m, inout fields) {
                 return false;
             }
             for i in 0..fields.len() {
-                let raw = m.read(fields.try_get(i).unwrap_or(NO_VALUE), block);
+                let raw = enum_payload_word(fields.try_get(i).unwrap_or(NO_VALUE), block, inout m);
                 if raw == NO_VALUE || !m.define(add(product.first_child, cell), block, raw) {
                     return false;
                 }
                 cell = inc(cell);
             }
         } else {
-            let raw = if kind == ScalarKind::Unit {
-                m.record(CONSTANT, 0, 0, 0)
-            } else {
-                let value = m.read(value, block);
-                if value == NO_VALUE {
-                    return false;
-                }
-                let width = abi_width(kind);
-                if is_float(kind) {
-                    m.float_bits(value, width)
-                } else if is_signed(kind) && width < QWORD_BITS {
-                    m.extend_signed(value, width, QWORD_BITS)
-                } else {
-                    value
-                }
-            };
+            let raw = enum_payload_word(value, block, inout m);
+            if raw == NO_VALUE {
+                return false;
+            }
             if !m.define(add(product.first_child, cell), block, raw) {
                 return false;
             }
@@ -4515,6 +4547,25 @@ fn lower_enum_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
         }
     }
     true
+}
+
+fn enum_payload_word(value: u64, block: u64, inout m: Function) -> u64 {
+    let kind = m.value_kind(value);
+    if value == NO_VALUE || kind == ScalarKind::Unit {
+        return m.record(CONSTANT, 0, 0, 0);
+    }
+    let raw = m.read(value, block);
+    if raw == NO_VALUE {
+        return NO_VALUE;
+    }
+    let width = abi_width(kind);
+    if is_float(kind) {
+        m.float_bits(raw, width)
+    } else if is_signed(kind) && width < QWORD_BITS {
+        m.extend_signed(raw, width, QWORD_BITS)
+    } else {
+        raw
+    }
 }
 
 const HANDLE_POOL: u64 = 2;
@@ -6262,6 +6313,7 @@ fn lower_enum_match(
             Option::Some(ordinal) => ordinal,
             Option::None => return false,
         };
+        nested = nested || shape.tests > 1;
         if coverage.excludes_rest(ordinal, shape.tests) {
             let _ = m.record(JUMP_LABEL, label, 0, 0);
             return true;
@@ -6289,7 +6341,6 @@ fn lower_enum_match(
                 }
                 let test = m.record(COMPARE_IMMEDIATE, raw, shape.ordinal, NOT_EQUAL);
                 condition = m.record(OR, condition, test, BYTE_BITS);
-                nested = true;
                 continue;
             }
             if pat == Pat::Range {

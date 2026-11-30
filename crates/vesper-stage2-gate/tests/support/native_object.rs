@@ -691,8 +691,30 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              (enum_direct_route(tag), enum_plain_route(present, tag),\n\
               enum_literal_route(present, tag), enum_observed_route(inout seen, present, tag))\n\
          }\n\
+         copy struct NumericPayload { signed: i16, factor: f32 }\n\
+         fn payload_option(signed: i16) -> Option[(NumericPayload, i8)] {\n\
+             let offset: i8 = -3;\n\
+             Some((NumericPayload { factor: 1.5, signed }, offset))\n\
+         }\n\
+         pub fn product_payload(signed: i16) -> i64 {\n\
+             match payload_option(signed) {\n\
+                 Some((NumericPayload { signed: value, factor }, offset)) => {\n\
+                     if factor == 1.5 { wrapping_add(widen_i64(value), widen_i64(offset)) } else { 7 }\n\
+                 },\n\
+                 None => 0,\n\
+             }\n\
+         }\n\
+         pub fn bound_product_payload(signed: i16) -> i64 {\n\
+             match payload_option(signed) {\n\
+                 Some(pair) => {\n\
+                     let (record, offset) = pair;\n\
+                     if record.factor == 1.5 { wrapping_add(widen_i64(record.signed), widen_i64(offset)) } else { 7 }\n\
+                 },\n\
+                 None => 0,\n\
+             }\n\
+         }\n\
          fn unsupported(x: u64) -> u64 {\n\
-             let value: Option[(u64, u64)] = Option::Some((x, x));\n\
+             let value: Option[(u64, String)] = Option::Some((x, \"payload\"));\n\
              match value { Option::Some(_) => 7, _ => 9 }\n\
          }\n\
          pub fn decline(x: u64) -> u64 { unsupported(x) }\n",
@@ -1006,6 +1028,8 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "borrowed_fields",
         "handle_product",
         "nested_payloads",
+        "product_payload",
+        "bound_product_payload",
     ] {
         assert_eq!(
             compile(entry),
@@ -1358,6 +1382,8 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern void borrowed_fields(int64_t *, int64_t *, bool);\n\
          extern int64_t handle_product(int64_t, int64_t);\n\
          extern void nested_payloads(int64_t *, int64_t);\n\
+         extern int64_t product_payload(int16_t);\n\
+         extern int64_t bound_product_payload(int16_t);\n\
          extern uint64_t enum_pipeline(uint64_t, int8_t, float, bool);\n\
          extern uint64_t forwarded_results(uint64_t *, int8_t, float);\n\
          extern uint64_t generic_enum_pipeline(bool, float, int8_t);\n\
@@ -1583,6 +1609,8 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              if (nested_cells[1] != 1 || nested_cells[2] != 1 || nested_cells[3] != 7 || nested_cells[4] != 19\n\
                  || nested_cells[5] != 27 || nested_cells[6] != -1) return 72;\n\
              nested_payloads(nested_cells + 1, 3);\n\
+             if (product_payload(45) != 42 || product_payload(-39) != -42) return 72;\n\
+             if (bound_product_payload(45) != 42 || bound_product_payload(-39) != -42) return 72;\n\
              if (nested_cells[0] != 77 || nested_cells[3] != 3 || nested_cells[4] != -3 || nested_cells[5] != 23\n\
                  || nested_cells[7] != 99) return 72;\n\
              if (labeled_failure(42, false) != 42 || labeled_failure(42, true) != 49) return 72;\n\
