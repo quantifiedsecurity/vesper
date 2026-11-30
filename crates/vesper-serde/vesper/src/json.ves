@@ -1,0 +1,492 @@
+// An owned, validated document. Keeping the source with its tape makes
+// arbitrary-precision number lexemes available without a float round trip.
+use self::{Doc, Error, ErrorKind, Kind, Limits, Token, doc_new, doc_parse};
+use self::ascii::Ascii;
+use self::index::{next_decoded, raise, tok};
+
+use self::json_float::{F64, json_f64};
+
+pub struct Value {
+    bytes: ChunkSeq[u8],
+    doc: Doc,
+}
+
+pub fn parse_owned(sink bytes: ChunkSeq[u8], limits: Limits) -> Value eff [Fail[Error]] {
+    let mut doc = doc_new();
+    doc_parse(inout doc, in bytes.as_slice(), limits);
+    Value { bytes: bytes, doc: doc }
+}
+
+pub fn parse_json(in input: Slice[u8], limits: Limits) -> Value eff [Fail[Error]] {
+    let mut doc = doc_new();
+    doc_parse(inout doc, in input, limits);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in input);
+    Value { bytes: bytes, doc: doc }
+}
+
+pub trait JsonWrite {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]];
+}
+
+impl JsonWrite for Value {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        out.extend(in self.bytes.as_slice());
+    }
+}
+
+fn digit_hex(n: u8) -> u8 {
+    if n < 10 {
+        wrapping_add(Ascii::Zero, n)
+    } else {
+        wrapping_add(Ascii::LowerA, wrapping_sub(n, 10))
+    }
+}
+
+pub fn quote_json(inout out: ChunkSeq[u8], in s: Slice[u8]) {
+    out.push(Ascii::Quote);
+    for i in 0..s.len() {
+        let b = s.try_get(i).unwrap_or(0);
+        if b == Ascii::Quote || b == Ascii::Backslash {
+            out.push(Ascii::Backslash);
+            out.push(b);
+        } else if b < Ascii::Space {
+            out.extend(in "\\u00".as_bytes());
+            out.push(digit_hex(b >> 4));
+            out.push(digit_hex(b & 15));
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(Ascii::Quote);
+}
+
+impl JsonWrite for Str {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        quote_json(inout out, in self.as_bytes());
+    }
+}
+
+impl JsonWrite for String {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        quote_json(inout out, in self.as_bytes());
+    }
+}
+
+impl JsonWrite for bool {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        if self {
+            out.extend(in "true".as_bytes());
+        } else {
+            out.extend(in "false".as_bytes());
+        }
+    }
+}
+
+pub copy struct JsonNull {}
+
+impl JsonWrite for JsonNull {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        out.extend(in "null".as_bytes());
+    }
+}
+
+fn decimal(inout out: ChunkSeq[u8], n: u64) {
+    if n >= 10 {
+        decimal(inout out, n / 10);
+    }
+    out.push(wrapping_add(Ascii::Zero, wrapping_u8(n % 10)));
+}
+
+impl JsonWrite for u64 {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        decimal(inout out, self);
+    }
+}
+
+impl JsonWrite for u8 {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        decimal(inout out, widen_u64(self));
+    }
+}
+
+impl JsonWrite for u32 {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        decimal(inout out, widen_u64(self));
+    }
+}
+
+impl JsonWrite for i64 {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        if self < 0 {
+            out.push(Ascii::Minus);
+            decimal(inout out, wrapping_sub(0, wrapping_u64(self)));
+        } else {
+            decimal(inout out, wrapping_u64(self));
+        }
+    }
+}
+
+impl JsonWrite for f64 {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        let bits = to_bits_f64(self);
+        if (bits >> F64::SignificandBits) & F64::ExponentMask == F64::ExponentMask {
+            raise(ErrorKind::Number, out.len());
+        }
+        let rendered = json_f64(bits);
+        out.extend(in rendered.as_slice());
+    }
+}
+
+pub fn json_limits() -> Limits {
+    Limits {
+        max_input_bytes: 1048576,
+        max_depth: 128,
+        max_tokens: 65536,
+        max_string_bytes: 1048576,
+        max_total_string_bytes: 1048576,
+        max_work: 16777216,
+        max_index_bytes: 8388608
+    }
+}
+
+pub fn json_item[T: JsonWrite](inout out: ChunkSeq[u8], in value: T) eff [Fail[Error]] {
+    value.write_json(inout out);
+}
+
+pub struct JsonObject {
+    bytes: ChunkSeq[u8]
+}
+pub struct JsonArray {
+    bytes: ChunkSeq[u8]
+}
+
+// A builder can be nested without parsing each intermediate container.
+// The enclosing finish validates the complete document, including duplicate
+// keys in nested objects.
+impl JsonWrite for JsonObject {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        out.extend(in self.bytes.as_slice());
+        out.push(Ascii::Rbrace);
+    }
+}
+
+impl JsonWrite for JsonArray {
+    fn write_json(in self, inout out: ChunkSeq[u8]) eff [Fail[Error]] {
+        out.extend(in self.bytes.as_slice());
+        out.push(Ascii::Rbracket);
+    }
+}
+
+pub fn json_object() -> JsonObject {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(Ascii::Lbrace);
+    JsonObject { bytes: bytes }
+}
+
+pub fn json_array() -> JsonArray {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(Ascii::Lbracket);
+    JsonArray { bytes: bytes }
+}
+
+fn separator(inout bytes: ChunkSeq[u8]) {
+    if bytes.len() > 1 {
+        bytes.push(Ascii::Comma);
+    }
+}
+
+pub fn json_field[T: JsonWrite](inout obj: JsonObject, in key: Str, in v: T) eff [Fail[Error]] {
+    let mut encoded = ChunkSeq::new[u8]();
+    json_item(inout encoded, in v);
+    separator(inout obj.bytes);
+    quote_json(inout obj.bytes, in key.as_bytes());
+    obj.bytes.push(Ascii::Colon);
+    obj.bytes.extend(in encoded.as_slice());
+}
+
+pub fn json_push[T: JsonWrite](inout arr: JsonArray, in v: T) eff [Fail[Error]] {
+    let mut encoded = ChunkSeq::new[u8]();
+    json_item(inout encoded, in v);
+    separator(inout arr.bytes);
+    arr.bytes.extend(in encoded.as_slice());
+}
+
+pub fn finish_object(sink obj: JsonObject, limits: Limits) -> Value eff [Fail[Error]] {
+    let JsonObject { bytes } = obj;
+    let mut out = bytes;
+    out.push(Ascii::Rbrace);
+    parse_owned(out, limits)
+}
+
+pub fn finish_array(sink arr: JsonArray, limits: Limits) -> Value eff [Fail[Error]] {
+    let JsonArray { bytes } = arr;
+    let mut out = bytes;
+    out.push(Ascii::Rbracket);
+    parse_owned(out, limits)
+}
+
+pub sugar json: tag emits eff [Fail] {
+    rule (json{ [$($v:expr),*] }) => {
+        {
+            let mut arr = json_array();
+            $(json_push(inout arr, in $v);)* finish_array(arr, json_limits())
+        }
+    }
+    rule (json{ $($key:expr: $v:expr),* }) => {
+        {
+            let mut obj = json_object();
+            $(json_field(inout obj, in $key, in $v);)* finish_object(obj, json_limits())
+        }
+    }
+    rule (json{ $v:expr }) => {
+        {
+            let mut out = ChunkSeq::new[u8]();
+            json_item(inout out, in $v);
+            parse_owned(out, json_limits())
+        }
+    }
+}
+
+fn same_string(in a: Value, x: Token, in b: Value, y: Token) -> bool {
+    if x.decoded_len != y.decoded_len {
+        return false;
+    }
+    let mut i = wrapping_add(x.start, 1);
+    let mut j = wrapping_add(y.start, 1);
+    let end = wrapping_sub(x.end, 1);
+    let other_end = wrapping_sub(y.end, 1);
+    loop {
+        if i >= end || j >= other_end {
+            return i == end && j == other_end;
+        }
+        let (left, ni) = next_decoded(in a.bytes.as_slice(), i, end);
+        let (right, nj) = next_decoded(in b.bytes.as_slice(), j, other_end);
+        if left != right {
+            return false;
+        }
+        i = ni;
+        j = nj;
+    }
+    false
+}
+
+fn compare(in a: Value, ai: u64, in b: Value, bi: u64, exact: bool) -> bool {
+    let x = tok(in a.doc.tokens, ai);
+    let y = tok(in b.doc.tokens, bi);
+    // Extra fields or elements contribute at least one tape entry.
+    if x.kind != y.kind || (exact && wrapping_sub(x.next, ai) != wrapping_sub(y.next, bi)) {
+        return false;
+    }
+    let mut i = wrapping_add(ai, 1);
+    let mut j = wrapping_add(bi, 1);
+    match x.kind {
+        Kind::Object => {
+            loop {
+                if j >= y.next {
+                    break;
+                }
+                let key = tok(in b.doc.tokens, j);
+                let value = wrapping_add(j, 1);
+                i = wrapping_add(ai, 1);
+                loop {
+                    if i >= x.next {
+                        return false;
+                    }
+                    let candidate = wrapping_add(i, 1);
+                    if same_string(in a, tok(in a.doc.tokens, i), in b, key) {
+                        if !compare(in a, candidate, in b, value, exact) {
+                            return false;
+                        }
+                        break;
+                    }
+                    i = tok(in a.doc.tokens, candidate).next;
+                }
+                j = tok(in b.doc.tokens, value).next;
+            }
+            true
+        },
+        Kind::Array => {
+            loop {
+                if i >= x.next || j >= y.next {
+                    break;
+                }
+                if !compare(in a, i, in b, j, exact) {
+                    return false;
+                }
+                i = tok(in a.doc.tokens, i).next;
+                j = tok(in b.doc.tokens, j).next;
+            }
+            i == x.next && j == y.next
+        },
+        Kind::String => same_string(in a, x, in b, y),
+        _ => a.bytes[x.start..x.end].eq(in b.bytes[y.start..y.end]),
+    }
+}
+
+// Each expected object key is compared with actual keys until found. This
+// can take actual_fields * expected_fields string comparisons and is not
+// independently work-metered. Bound untrusted documents with parse limits.
+pub fn expect_json_exact(in actual: Value, in expected: Value) -> bool {
+    compare(in actual, 0, in expected, 0, true)
+}
+
+pub fn expect_json_includes(in actual: Value, in expected: Value) -> bool {
+    compare(in actual, 0, in expected, 0, false)
+}
+
+test {
+    fn test_nested_builder_validation() -> bool {
+        handle Fail[Error] in {
+            let mut inner = json_object();
+            json_field(inout inner, in "key", in 1);
+            json_field(inout inner, in "key", in 2);
+            let mut array = json_array();
+            json_push(inout array, in inner);
+            let mut outer = json_object();
+            json_field(inout outer, in "nested", in array);
+            let invalid = finish_object(outer, json_limits());
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) => error.kind == ErrorKind::DuplicateKey,
+        }
+    }
+
+    fn test_failed_element_leaves_builder_unchanged() -> bool {
+        let mut array = json_array();
+        let mut object = json_object();
+        let failed = handle Fail[Error] in {
+            json_push(inout array, in from_bits_f64(0x7ff0000000000000));
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) => error.kind == ErrorKind::Number,
+        };
+        let field_failed = handle Fail[Error] in {
+            json_field(inout object, in "bad", in from_bits_f64(0x7ff0000000000000));
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) => error.kind == ErrorKind::Number,
+        };
+        handle Fail[Error] in {
+            json_push(inout array, in 42);
+            let actual = finish_array(array, json_limits());
+            let expected = json{ [42] };
+            json_field(inout object, in "good", in 42);
+            let object_value = finish_object(object, json_limits());
+            let object_expected = json{ "good": 42 };
+            failed
+                && field_failed
+                && expect_json_exact(in actual, in expected)
+                && expect_json_exact(in object_value, in object_expected)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_narrow_numeric_values() -> bool {
+        handle Fail[Error] in {
+            let a: u8 = 255;
+            let c: u32 = 4294967295;
+            let actual = json{ [a, c] };
+            let expected = parse_json(
+                in "[255,4294967295]"
+                // json-literal-allow: independent parser input
+                .as_bytes(),
+                json_limits()
+            ); // json-literal-allow: independent parser input
+            expect_json_exact(in actual, in expected)
+        } with {
+            return value => value,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn advance(inout count: u64) -> u64 {
+        count = wrapping_add(count, 1);
+        count
+    }
+
+    fn test_array_order_and_expression_evaluation() -> bool {
+        handle Fail[Error] in {
+            let mut count: u64 = 0;
+            let actual = json{ [advance(inout count), advance(inout count)] };
+            let expected = parse_json(
+                in "[1, 2]"
+                // json-literal-allow: independent parser input
+                .as_bytes(),
+                json_limits()
+            ); // json-literal-allow: independent parser input
+            let reversed = parse_json(
+                in "[2, 1]"
+                // json-literal-allow: independent parser input
+                .as_bytes(),
+                json_limits()
+            ); // json-literal-allow: independent parser input
+            let prefix = parse_json(
+                in "[1]"
+                // json-literal-allow: independent parser input
+                .as_bytes(),
+                json_limits()
+            ); // json-literal-allow: independent parser input
+            count == 2
+                && expect_json_exact(in actual, in expected)
+                && !expect_json_includes(in actual, in reversed)
+                && !expect_json_includes(in actual, in prefix)
+        } with {
+            return value => value,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_duplicate_keys_raise() -> bool {
+        handle Fail[Error] in {
+            let key = "k";
+            let value = json{ key: true, "k": false };
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) => error.kind == ErrorKind::DuplicateKey,
+        }
+    }
+
+    fn test_nonfinite_raises() -> bool {
+        handle Fail[Error] in {
+            let value = json{ from_bits_f64(0x7ff0000000000000) };
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) => error.kind == ErrorKind::Number,
+        }
+    }
+    fn test_nested_exact_and_subset() -> bool {
+        handle Fail[Error] in {
+            let n: u64 = 18446744073709551615;
+            let row = json{ "id": n, "ok": true };
+            let actual = json{ "rows": json{ [row, JsonNull {}] }, "title": "a\nb" };
+            let expected = parse_json(
+                in "{\"title\":\"a\\nb\",\"rows\":[{\"ok\":true,\"\\u0069d\":18446744073709551615},null]}"
+                // json-literal-allow: verifies escaped object keys
+                .as_bytes(),
+                json_limits()
+            );
+            let subset = parse_json(
+                in "{\"rows\":[{\"ok\":true},null]}"
+                // json-literal-allow: independent parser input
+                .as_bytes(),
+                json_limits()
+            ); // json-literal-allow: independent parser input
+            let absent = json{ "missing": JsonNull {} };
+            expect_json_exact(in actual, in expected)
+                && expect_json_includes(in actual, in subset)
+                && !expect_json_exact(in actual, in subset)
+                && !expect_json_includes(in actual, in absent)
+        } with {
+            return value => value,
+            raise(_error, _continuation) => false,
+        }
+    }
+}

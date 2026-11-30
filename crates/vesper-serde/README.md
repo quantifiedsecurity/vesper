@@ -1,5 +1,7 @@
 # vesper-serde
 
+For Vesper callers, see [building and comparing JSON values with `@vesper/serde::json`](../../docs/rfcs/json-construction.md).
+
 Bounded Rust host JSON and binary codec slices from [manuscript §29](../../docs/manuscript/README.md). It has no
 runtime dependencies. `unsafe` is denied except in one gated module of
 `std::arch` stage 1 kernels (see "Two-stage SIMD parsing" below). It does not

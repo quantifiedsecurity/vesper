@@ -266,65 +266,96 @@ pub fn verify(
 }
 
 test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{
+        JsonWrite, finish_object, json_array, json_field, json_limits, json_object, json_push
+    };
+
     fn synthetic_pmu(in last_running_ns: Str, windows: u64) -> ChunkSeq[u8] {
-        let mut out = ChunkSeq::new[u8]();
-        out.extend(
-            in "{\"schema\":\"vesper.bench/1\",\"status\":\"measured\",\"candidate\":{\"entry\":\"checked\",\"source_blake3\":\"fixture-digest\"},\"baseline\":{\"entry\":\"checked\",\"source_blake3\":\"fixture-digest\"},\"config\":{\"epochs\":1,\"warmup_epochs\":0,\"operations_per_window\":1},\"body_calls\":4,"
-                .as_bytes()
-        );
-        out.extend(
-            in "\"metric\":\"cycles\",\"unit\":\"cycles\",\"pmu\":{\"status\":\"measured\",\"provider\":\"linux.perf_event_open.group_read\",\"cycles_unit\":\"cycles\",\"windows\":["
-                .as_bytes()
-        );
-        for index in 0..windows {
-            if index != 0 {
-                out.extend(in ",".as_bytes());
+        handle Fail[Error] in {
+            let mut samples = json_array();
+            for index in 0..windows {
+                let arm = if index == 0 || index == 3 {
+                    "baseline"
+                } else {
+                    "candidate"
+                };
+                let mut call = json_object();
+                json_field(inout call, in "arm", in arm);
+                json_field(inout call, in "warmup", in false);
+                json_field(inout call, in "epoch", in 0);
+                json_field(inout call, in "operation", in 0);
+                json_field(inout call, in "window", in index);
+                let mut completion = json_object();
+                json_field(inout completion, in "body", in "Completed");
+                json_field(inout completion, in "planned_operations", in 1);
+                json_field(inout completion, in "attempted_operations", in 1);
+                json_field(inout completion, in "successful_operations", in 1);
+                json_field(inout completion, in "invocation", in call);
+                let mut sample = json_object();
+                json_field(inout sample, in "invocation", in call);
+                json_field(inout sample, in "completion", in completion);
+                json_field(inout sample, in "instructions", in "33");
+                let cycles = if index == 2 { "70" } else { "11" };
+                json_field(inout sample, in "cycles", in cycles);
+                json_field(inout sample, in "enabled_ns", in "80");
+                if index == 3 {
+                    json_field(inout sample, in "running_ns", in last_running_ns);
+                } else {
+                    json_field(inout sample, in "running_ns", in "80");
+                }
+                json_push(inout samples, in sample);
             }
-            let arm = if index == 0 || index == 3 {
-                "baseline"
-            } else {
-                "candidate"
-            };
-            let mut call = ChunkSeq::new[u8]();
-            call.extend(in "{\"arm\":\"".as_bytes());
-            call.extend(in arm.as_bytes());
-            call.extend(
-                in "\",\"warmup\":false,\"epoch\":0,\"operation\":0,\"window\":".as_bytes()
-            );
-            put_u64(inout call, index);
-            call.extend(in "}".as_bytes());
-            out.extend(in "{\"invocation\":".as_bytes());
-            out.extend(in call.as_slice());
-            out.extend(
-                in ",\"completion\":{\"body\":\"Completed\",\"planned_operations\":1,\"attempted_operations\":1,\"successful_operations\":1,\"invocation\":"
-                    .as_bytes()
-            );
-            out.extend(in call.as_slice());
-            out.extend(in "},\"instructions\":\"33\",\"cycles\":\"".as_bytes());
-            put_u64(inout out, if index == 2 { 70 } else { 11 });
-            out.extend(in "\",\"enabled_ns\":\"80\",\"running_ns\":\"".as_bytes());
-            if index == 3 {
-                out.extend(in last_running_ns.as_bytes());
-            } else {
-                out.extend(in "80".as_bytes());
-            }
-            out.extend(in "\"}".as_bytes());
+            let mut pmu = json_object();
+            json_field(inout pmu, in "status", in "measured");
+            json_field(inout pmu, in "provider", in "linux.perf_event_open.group_read");
+            json_field(inout pmu, in "cycles_unit", in "cycles");
+            json_field(inout pmu, in "windows", in samples);
+            let mut candidate = json_object();
+            json_field(inout candidate, in "entry", in "checked");
+            json_field(inout candidate, in "source_blake3", in "fixture-digest");
+            let mut config = json_object();
+            json_field(inout config, in "epochs", in 1);
+            json_field(inout config, in "warmup_epochs", in 0);
+            json_field(inout config, in "operations_per_window", in 1);
+            let mut report = json_object();
+            json_field(inout report, in "schema", in "vesper.bench/1");
+            json_field(inout report, in "status", in "measured");
+            json_field(inout report, in "candidate", in candidate);
+            json_field(inout report, in "baseline", in candidate);
+            json_field(inout report, in "config", in config);
+            json_field(inout report, in "body_calls", in 4);
+            json_field(inout report, in "metric", in "cycles");
+            json_field(inout report, in "unit", in "cycles");
+            json_field(inout report, in "pmu", in pmu);
+            let value = finish_object(report, json_limits());
+            let mut out = ChunkSeq::new[u8]();
+            value.write_json(inout out);
+            out
+        } with {
+            return result => result,
+            raise(_error, _continuation) => ChunkSeq::new[u8](),
         }
-        out.extend(in "]}}".as_bytes());
-        out
     }
 
-    fn test_cycle_windows_require_complete_unmultiplexed_samples() -> bool {
+    fn test_cycle_windows_accept_complete_samples() -> bool {
         let complete = synthetic_pmu(in "80", 4);
-        let multiplexed = synthetic_pmu(in "40", 4);
-        let missing = synthetic_pmu(in "80", 3);
         let cycles = BenchLimits { zero_alloc: false, max_cycles: 75 };
         evidence(in complete.as_slice(), in "checked", in "fixture-digest", cycles)
             == Option::Some(70)
-            && evidence(in multiplexed.as_slice(), in "checked", in "fixture-digest", cycles)
-                == Option::None
-            && evidence(in missing.as_slice(), in "checked", in "fixture-digest", cycles)
-                == Option::None
+    }
+
+    fn test_cycle_windows_reject_multiplexed_samples() -> bool {
+        let multiplexed = synthetic_pmu(in "40", 4);
+        let cycles = BenchLimits { zero_alloc: false, max_cycles: 75 };
+        evidence(in multiplexed.as_slice(), in "checked", in "fixture-digest", cycles)
+            == Option::None
+    }
+
+    fn test_cycle_windows_reject_missing_samples() -> bool {
+        let missing = synthetic_pmu(in "80", 3);
+        let cycles = BenchLimits { zero_alloc: false, max_cycles: 75 };
+        evidence(in missing.as_slice(), in "checked", in "fixture-digest", cycles) == Option::None
     }
 
     fn test_cycle_evidence_requires_identity_and_requested_allocation_observation() -> bool {

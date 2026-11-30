@@ -1,0 +1,238 @@
+"""Discourage newly introduced structured JSON strings in Vesper tests.
+
+Use `json{...}` and the JSON assertion helpers for values. A test that needs
+the exact input bytes may put `// json-literal-allow: reason` on the literal's
+line. The reason must be nonempty. Scalar JSON and JSON fragments are checked
+only when their surrounding source identifies JSON or compares text. Fixture
+programs under tests/fixtures are scanned in full.
+"""
+
+load("./lib/process.axl", "capture", "scratch_dir")
+
+_ALLOW = "json-literal-allow:"
+_USAGE = "aspect ci check-json-test-policy -- --base REF [--head REF]"
+
+def _json_fragment(text):
+    # A quoted member name followed by a colon is a recognizable JSON
+    # fragment. Bare words, numbers, brackets and ordinary source text are
+    # intentionally not classified as JSON on their own.
+    value = text.strip()
+    if value.startswith("{") or value.startswith(","):
+        value = value[1:].lstrip()
+    if not value.startswith('"'):
+        return False
+    escaped = False
+    for index in range(1, len(value)):
+        char = value[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            return bool(value[index + 1:].lstrip().startswith(":"))
+    return False
+
+def _findings(source, fixture = False):
+    # Count literal spellings so moving an existing fixture does not make it
+    # new. Braces inside strings and comments do not affect the test scope.
+    findings = {}
+    depth = 0
+    test_depth = -1
+    pending_test = False
+    block_comment = False
+    in_string = False
+    escaped = False
+    literal = ""
+    literal_context = ""
+    lines = source.splitlines()
+    for line_index in range(len(lines)):
+        line = lines[line_index]
+        stripped = line.strip()
+        if not in_string and not block_comment and (stripped.startswith("@test") or stripped.startswith("// @test")):
+            pending_test = True
+        declaration = stripped.removeprefix("pub ").removeprefix("@test ")
+        inline_test = stripped.startswith("@test") and "fn " in stripped
+        starts_test = test_depth < 0 and not in_string and not block_comment and (declaration.startswith("test {") or declaration.startswith("test{") or declaration.startswith("fn test_") or (pending_test and declaration.startswith("fn ")) or inline_test)
+        if starts_test:
+            pending_test = True
+        active = fixture or test_depth >= 0 or pending_test
+        literals = []
+        comment = ""
+        opened = False
+        skip = False
+        for index in range(len(line)):
+            if skip:
+                skip = False
+                continue
+            c = line[index]
+            if block_comment:
+                if line[index:index + 2] == "*/":
+                    block_comment = False
+                    skip = True
+                continue
+            if in_string:
+                literal += c
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_string = False
+                    literals.append((literal, literal_context))
+                continue
+            if line[index:index + 2] == "//":
+                comment = line[index + 2:]
+                break
+            if line[index:index + 2] == "/*":
+                block_comment = True
+                skip = True
+                continue
+            if c == '"':
+                in_string = True
+                literal = '"'
+                literal_context = line[:index].lower()
+            elif c == "{":
+                depth += 1
+                if pending_test and test_depth < 0 and not opened:
+                    test_depth = depth
+                    pending_test = False
+                    opened = True
+            elif c == "}":
+                depth = max(0, depth - 1)
+        if active:
+            # The Vesper formatter can place a trailing comment on the next
+            # line when a method call follows the literal.
+            if not comment and line_index + 1 < len(lines):
+                following = lines[line_index + 1].strip()
+                if following.startswith("// " + _ALLOW):
+                    comment = following[3:]
+            allow = _ALLOW in comment
+            reason = comment.split(_ALLOW, 1)[1].strip() if allow else ""
+            if allow and not reason:
+                findings["empty json-literal-allow reason: " + stripped] = findings.get("empty json-literal-allow reason: " + stripped, 0) + 1
+            if not allow:
+                for literal, context in literals:
+                    # Vesper accepts a literal newline within a string.
+                    text = json.try_decode(literal.replace("\n", "\\n"))
+                    if type(text) != "string":
+                        continue
+                    value = json.try_decode(text.strip())
+                    structured = type(value) in ["dict", "list"]
+                    json_context = "json" in context
+                    comparison = any([word in context for word in [".eq(", ".contains(", "contains(", ".starts_with("]])
+                    scalar_context = ("parse_json(" in context or "expected_json =" in context)
+                    scalar = scalar_context and (value != None or text.strip() == "null")
+                    fragment = (json_context or comparison) and _json_fragment(text)
+                    if structured or scalar or fragment:
+                        findings[literal] = findings.get(literal, 0) + 1
+        if test_depth >= 0 and depth < test_depth:
+            test_depth = -1
+        if in_string:
+            literal += "\n"
+    return findings
+
+def _inspect(ctx, root, base, head):
+    raw = capture(ctx, "git", ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--diff-filter=AMT", base, head, "--"], root)
+    fields = raw.split("\x00")[:-1]
+    failures = []
+    for index in range(0, len(fields), 2):
+        old_mode, mode, old, new, _change = fields[index].removeprefix(":").split()
+        path = fields[index + 1]
+        if not path.endswith(".ves") or mode not in ["100644", "100755"]:
+            continue
+        fixture = path.startswith("tests/fixtures/")
+        before = _findings(capture(ctx, "git", ["cat-file", "blob", old], root), fixture) if old_mode in ["100644", "100755"] else {}
+        after = _findings(capture(ctx, "git", ["cat-file", "blob", new], root), fixture)
+        for literal, count in after.items():
+            if count > before.get(literal, 0):
+                failures.append((path, literal))
+    return failures
+
+def _run(ctx):
+    base = ctx.std.env.var("BASE_SHA")
+    head = ctx.std.env.var("HEAD_SHA") or "HEAD"
+    options = ctx.args.tool_args
+    for i in range(0, len(options), 2):
+        if i + 1 >= len(options) or options[i] not in ["--base", "--head"]:
+            ctx.std.process.exit(2, _USAGE)
+        if options[i] == "--base":
+            base = options[i + 1]
+        else:
+            head = options[i + 1]
+    if not base:
+        ctx.std.process.exit(2, _USAGE)
+    root = ctx.std.env.aspect_root_dir()
+    base = capture(ctx, "git", ["merge-base", base, head], root).strip()
+    failures = _inspect(ctx, root, base, head)
+    for path, literal in failures:
+        ctx.std.io.stderr.write("%s: use json/expect_json helpers or add // json-literal-allow: reason: %s\n" % (path, literal))
+    if failures:
+        return 1
+    ctx.std.io.stdout.write("No new structured JSON strings in Vesper tests\n")
+    return 0
+
+check_json_test_policy = task(
+    kind = "check-json-test-policy", group = ["ci"],
+    summary = "Check new Vesper test JSON literals",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
+
+def _test(ctx):
+    valid = 'test {\n fn test_value() -> bool {\n  let value = "{\\\"a\\\":1}";\n  true\n }\n}\n'
+    raw = 'test {\n fn test_value() -> bool {\n  let value = "{\\\"a\\\":1}"; // json-literal-allow: exact wire bytes\n  true\n }\n}\n'
+    formatted_allow = 'test {\n fn test_value() -> bool {\n  let value = "{\\\"a\\\":1}"\n  // json-literal-allow: exact wire bytes\n  .as_bytes();\n  true\n }\n}\n'
+    malformed = 'test {\n fn test_value() -> bool {\n  let value = "{\\\"a\\\":";\n  true\n }\n}\n'
+    outside = 'fn value() { let value = "{\\\"a\\\":1}"; }\n'
+    empty = raw.replace("exact wire bytes", " ")
+    if len(_findings(valid)) != 1 or _findings(raw) or _findings(formatted_allow) or _findings(malformed) or _findings(outside) or len(_findings(empty)) != 1:
+        fail("JSON test policy fixture failed")
+    multiline = 'test {\n /* comment {\n   "{\\\"a\\\":1}"\n } */\n fn test_value() { let value = "[1,2]"; }\n}\n'
+    if len(_findings(multiline)) != 1:
+        fail("block comment or one-line test was classified incorrectly")
+    two_tests = 'test {\n fn test_first() { true }\n fn test_second() { let v = "[1,2]"; }\n}\n'
+    multiline_string = 'test {\n fn test_json() {\n let v = "{\n\\"a\\":1\n}";\n }\n}\n'
+    attribute = '@test\npub fn check(\n) -> bool\n{\n let v = "[1]";\n true\n}\n'
+    for source in [two_tests, multiline_string, attribute]:
+        if len(_findings(source)) != 1:
+            fail("test scope or multiline literal was not detected")
+    scalar = 'test {\n fn test_scalar() { let expected_json = "null"; }\n}\n'
+    fragment = 'test {\n fn test_fragment() { out.contains(in "\\\"status\\\":\\\"ready\\\""); }\n}\n'
+    allowed_fragment = fragment.replace('); }', '); // json-literal-allow: exact protocol bytes\n }')
+    ordinary = 'test {\n fn test_words() { let expected = "true"; let number = "42"; }\n}\n'
+    constructed = 'test {\n fn test_value() { let v = json{ "200": "null" }; json_field(inout out, in "x", in "33"); }\n}\n'
+    if len(_findings(scalar)) != 1 or len(_findings(fragment)) != 1 or _findings(allowed_fragment) or _findings(ordinary) or _findings(constructed):
+        fail("scalar or fragment classification failed")
+    if len(_findings(outside, True)) != 1 or _findings(outside):
+        fail("standalone fixture scope was not respected")
+    root = scratch_dir(ctx, "vesper-json-test-policy-")
+    capture(ctx, "git", ["init", "--quiet"], root)
+    file = ctx.std.fs.create(root + "/fixture.ves")
+    file.write(bytes(valid))
+    file.close()
+    capture(ctx, "git", ["add", "fixture.ves"], root)
+    capture(ctx, "git", ["-c", "user.name=JSON Policy Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "base"], root)
+    base = capture(ctx, "git", ["rev-parse", "HEAD"], root).strip()
+    file = ctx.std.fs.create(root + "/fixture.ves")
+    file.write(bytes(valid + valid))
+    file.close()
+    capture(ctx, "git", ["add", "fixture.ves"], root)
+    capture(ctx, "git", ["-c", "user.name=JSON Policy Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "new fixture"], root)
+    if len(_inspect(ctx, root, base, "HEAD")) != 1:
+        fail("Git comparison did not detect an additional literal")
+    ctx.std.fs.create_dir_all(root + "/tests/fixtures")
+    file = ctx.std.fs.create(root + "/tests/fixtures/standalone.ves")
+    file.write(bytes(outside))
+    file.close()
+    capture(ctx, "git", ["add", "tests/fixtures/standalone.ves"], root)
+    capture(ctx, "git", ["-c", "user.name=JSON Policy Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "standalone fixture"], root)
+    if len(_inspect(ctx, root, base, "HEAD")) != 2:
+        fail("Git comparison did not inspect a standalone fixture")
+    ctx.std.io.stdout.write("JSON test policy fixtures passed\n")
+    return 0
+
+test_json_test_policy = task(
+    kind = "json-test-policy", group = ["ci", "tests"],
+    summary = "Test the Vesper test JSON policy",
+    implementation = _test,
+)

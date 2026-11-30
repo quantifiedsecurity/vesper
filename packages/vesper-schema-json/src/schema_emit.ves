@@ -691,30 +691,75 @@ fn emit_record_mode(
 }
 
 test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonNull, JsonWrite, Value, json};
+    fn bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut out = ChunkSeq::new[u8]();
+        value.write_json(inout out);
+        out
+    }
     fn test_nullable_record_types() -> bool {
-        let schema = "{\"type\":\"object\",\"properties\":{\"required\":{\"type\":[\"boolean\",\"null\"]},\"optional\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"required\"]}";
-        let range = SourceRange { start: 0, end: schema.len() };
-        let expected = "pub copy struct SchemaR {\n    pub field_required: Option[bool],\n    pub field_optional: Option[Option[bool]],\n}\n";
-        match emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 2, 512) {
-            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
-            Option::None => false,
+        handle Fail[Error] in {
+            let value = json{
+                "type": "object",
+                "properties": json{
+                    "required": json{ "type": json{ ["boolean", "null"] } },
+                    "optional": json{ "type": json{ ["null", "boolean"] } }
+                },
+                "required": json{ ["required"] }
+            };
+            let mut schema = ChunkSeq::new[u8]();
+            value.write_json(inout schema);
+            let range = SourceRange { start: 0, end: schema.len() };
+            let expected = "pub copy struct SchemaR {\n    pub field_required: Option[bool],\n    pub field_optional: Option[Option[bool]],\n}\n";
+            match emit_record(in schema.as_slice(), range, in "R".as_bytes(), budget(), 2, 512) {
+                Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+                Option::None => false,
+            }
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
         }
     }
 
     fn test_nullable_constraints_are_accepted() -> bool {
-        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":[\"boolean\",\"null\"],\"const\":true}}}";
-        let range = SourceRange { start: 0, end: schema.len() };
-        emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 1, 512)
-            != Option::None
+        handle Fail[Error] in {
+            let value = json{
+                "type": "object",
+                "properties": json{
+                    "flag": json{ "type": json{ ["boolean", "null"] }, "const": true }
+                }
+            };
+            let mut schema = ChunkSeq::new[u8]();
+            value.write_json(inout schema);
+            let range = SourceRange { start: 0, end: schema.len() };
+            emit_record(in schema.as_slice(), range, in "R".as_bytes(), budget(), 1, 512)
+                != Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
     fn test_additional_properties_rejects_invalid_and_duplicate_values() -> bool {
-        let duplicate = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true,\"additionalProperties\":false}";
-        let invalid = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":null}";
-        let a = SourceRange { start: 0, end: duplicate.len() };
-        let b = SourceRange { start: 0, end: invalid.len() };
-        emit_record(in duplicate.as_bytes(), a, in "R".as_bytes(), budget(), 1, 256) == Option::None
-            && emit_record(in invalid.as_bytes(), b, in "R".as_bytes(), budget(), 1, 256)
+        handle Fail[Error] in {
+            let duplicate = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true,\"additionalProperties\":false}";
+            let invalid = bytes(
+                in json{
+                    "type": "object",
+                    "properties": json{},
+                    "additionalProperties": JsonNull {}
+                }
+            );
+            let a = SourceRange { start: 0, end: duplicate.len() };
+            let b = SourceRange { start: 0, end: invalid.len() };
+            emit_record(in duplicate.as_bytes(), a, in "R".as_bytes(), budget(), 1, 256)
                 == Option::None
+                && emit_record(in invalid.as_slice(), b, in "R".as_bytes(), budget(), 1, 256)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
     fn budget() -> JsonBudget {
         JsonBudget {
@@ -729,76 +774,165 @@ test {
     }
 
     fn test_generates_required_and_optional_fields() -> bool {
-        let input = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"},\"ready\":{\"type\":\"boolean\"}},\"required\":[\"active\"]}";
-        let expected = "pub copy struct SchemaRequest {\n    pub field_active: bool,\n    pub field_ready: Option[bool],\n}\n";
-        let range = SourceRange { start: 0, end: input.len() };
-        match emit_record(in input.as_bytes(), range, in "Request".as_bytes(), budget(), 2, 256) {
-            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
-            Option::None => false,
+        handle Fail[Error] in {
+            let schema = json{
+                "type": "object",
+                "properties": json{
+                    "active": json{ "type": "boolean" },
+                    "ready": json{ "type": "boolean" }
+                },
+                "required": json{ ["active"] }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            schema.write_json(inout input);
+            let expected = "pub copy struct SchemaRequest {\n    pub field_active: bool,\n    pub field_ready: Option[bool],\n}\n";
+            let range = SourceRange { start: 0, end: input.len() };
+            match emit_record(
+                in input.as_slice(),
+                range,
+                in "Request".as_bytes(),
+                budget(),
+                2,
+                256
+            ) {
+                Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+                Option::None => false,
+            }
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
         }
     }
 
     fn test_rejects_constraints_unknown_required_and_output_limit() -> bool {
-        let constraint = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":1}}}";
-        let unknown = "{\"type\":\"object\",\"properties\":{},\"required\":[\"missing\"]}";
-        let valid = "{\"type\":\"object\",\"properties\":{}}";
-        let constraint_range = SourceRange { start: 0, end: constraint.len() };
-        let unknown_range = SourceRange { start: 0, end: unknown.len() };
-        let valid_range = SourceRange { start: 0, end: valid.len() };
-        emit_record(in constraint.as_bytes(), constraint_range, in "R".as_bytes(), budget(), 2, 256)
-            == Option::None
-            && emit_record(
-                in unknown.as_bytes(),
-                unknown_range,
+        handle Fail[Error] in {
+            let constraint = bytes(
+                in json{
+                    "type": "object",
+                    "properties": json{ "n": json{ "type": "integer", "minimum": 1 } }
+                }
+            );
+            let unknown = bytes(
+                in json{ "type": "object", "properties": json{}, "required": json{ ["missing"] } }
+            );
+            let valid = bytes(in json{ "type": "object", "properties": json{} });
+            let constraint_range = SourceRange { start: 0, end: constraint.len() };
+            let unknown_range = SourceRange { start: 0, end: unknown.len() };
+            let valid_range = SourceRange { start: 0, end: valid.len() };
+            emit_record(
+                in constraint.as_slice(),
+                constraint_range,
                 in "R".as_bytes(),
                 budget(),
                 2,
                 256
             )
                 == Option::None
-            && emit_record(in valid.as_bytes(), valid_range, in "R".as_bytes(), budget(), 2, 1)
-                == Option::None
+                && emit_record(
+                    in unknown.as_slice(),
+                    unknown_range,
+                    in "R".as_bytes(),
+                    budget(),
+                    2,
+                    256
+                )
+                    == Option::None
+                && emit_record(in valid.as_slice(), valid_range, in "R".as_bytes(), budget(), 2, 1)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_rejects_unbounded_numeric_types() -> bool {
-        let integer = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}";
-        let number = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"}}}";
-        let integer_range = SourceRange { start: 0, end: integer.len() };
-        let number_range = SourceRange { start: 0, end: number.len() };
-        emit_record(in integer.as_bytes(), integer_range, in "R".as_bytes(), budget(), 1, 256)
-            == Option::None
-            && emit_record(in number.as_bytes(), number_range, in "R".as_bytes(), budget(), 1, 256)
+        handle Fail[Error] in {
+            let integer = bytes(
+                in json{ "type": "object", "properties": json{ "n": json{ "type": "integer" } } }
+            );
+            let number = bytes(
+                in json{ "type": "object", "properties": json{ "n": json{ "type": "number" } } }
+            );
+            let integer_range = SourceRange { start: 0, end: integer.len() };
+            let number_range = SourceRange { start: 0, end: number.len() };
+            emit_record(in integer.as_slice(), integer_range, in "R".as_bytes(), budget(), 1, 256)
                 == Option::None
+                && emit_record(
+                    in number.as_slice(),
+                    number_range,
+                    in "R".as_bytes(),
+                    budget(),
+                    1,
+                    256
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_nullable_patch_boolean_uses_three_states() -> bool {
-        let input = "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":[\"boolean\",\"null\"]}}}";
-        let expected = "use @vesper-codegen/schema-json::patch::{PatchField};\n\npub copy struct SchemaUpdate {\n    pub field_enabled: PatchField[bool],\n}\n";
-        let range = SourceRange { start: 0, end: input.len() };
-        let output = match emit_patch_record(
-            in input.as_bytes(),
-            range,
-            in "Update".as_bytes(),
-            budget(),
-            1,
-            256
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
-        output.as_slice().eq(in expected.as_bytes())
-            && emit_record(in input.as_bytes(), range, in "Update".as_bytes(), budget(), 1, 256)
-                != Option::None
+        handle Fail[Error] in {
+            let schema = json{
+                "type": "object",
+                "properties": json{ "enabled": json{ "type": json{ ["boolean", "null"] } } }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            schema.write_json(inout input);
+            let expected = "use @vesper-codegen/schema-json::patch::{PatchField};\n\npub copy struct SchemaUpdate {\n    pub field_enabled: PatchField[bool],\n}\n";
+            let range = SourceRange { start: 0, end: input.len() };
+            let output = match emit_patch_record(
+                in input.as_slice(),
+                range,
+                in "Update".as_bytes(),
+                budget(),
+                1,
+                256
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            output.as_slice().eq(in expected.as_bytes())
+                && emit_record(in input.as_slice(), range, in "Update".as_bytes(), budget(), 1, 256)
+                    != Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_patch_rejects_required_nullable_or_other_union() -> bool {
-        let required = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"x\"]}";
-        let unsupported = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"null\",\"integer\"]}}}";
-        let a = SourceRange { start: 0, end: required.len() };
-        let b = SourceRange { start: 0, end: unsupported.len() };
-        emit_patch_record(in required.as_bytes(), a, in "R".as_bytes(), budget(), 1, 256)
-            == Option::None
-            && emit_patch_record(in unsupported.as_bytes(), b, in "R".as_bytes(), budget(), 1, 256)
+        handle Fail[Error] in {
+            let required = bytes(
+                in json{
+                    "type": "object",
+                    "properties": json{ "x": json{ "type": json{ ["null", "boolean"] } } },
+                    "required": json{ ["x"] }
+                }
+            );
+            let unsupported = bytes(
+                in json{
+                    "type": "object",
+                    "properties": json{ "x": json{ "type": json{ ["null", "integer"] } } }
+                }
+            );
+            let a = SourceRange { start: 0, end: required.len() };
+            let b = SourceRange { start: 0, end: unsupported.len() };
+            emit_patch_record(in required.as_slice(), a, in "R".as_bytes(), budget(), 1, 256)
                 == Option::None
+                && emit_patch_record(
+                    in unsupported.as_slice(),
+                    b,
+                    in "R".as_bytes(),
+                    budget(),
+                    1,
+                    256
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 }

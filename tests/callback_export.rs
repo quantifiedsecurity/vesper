@@ -57,8 +57,11 @@ fn callback_handles_cross_as_one_word() {
         .collect();
     assert_eq!(fields[0], ("add", callback()));
     assert_eq!(fields[1], ("mul", callback()));
-    let json = serde_json::to_string(&f("call").params[0].ty).unwrap();
-    assert_eq!(json, r#"{"kind":"callback","name":"Binary"}"#);
+    let json = serde_json::to_value(&f("call").params[0].ty).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"kind": "callback", "name": "Binary"})
+    );
 }
 
 #[test]

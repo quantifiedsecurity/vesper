@@ -54,9 +54,19 @@ fn gauge_interface_marks_mirrors_and_in_place_parameters() {
     assert!(!f("span_width").params[0].in_place);
     assert!(f("gauge_new").result_in_place);
     assert!(!f("gauge_phase").result_in_place);
-    let json = export::interface_json(i).unwrap();
-    assert!(json.contains("\"kind\": \"repr_c\""), "{json}");
-    assert!(json.contains("\"in_place\": true"));
+    let json: serde_json::Value =
+        serde_json::from_str(&export::interface_json(i).unwrap()).unwrap();
+    assert_eq!(
+        json["types"]["Gauge"]["mirror"],
+        serde_json::json!({"kind": "repr_c"})
+    );
+    let record = json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "gauge_record")
+        .unwrap();
+    assert_eq!(record["params"][0]["in_place"], true);
 }
 
 #[test]
@@ -189,8 +199,9 @@ fn option_mirrors_lend_options_and_results_in_place() {
     assert!(f("check").params[0].in_place && f("check").result_in_place);
     assert!(f("bump").params[0].in_place);
     assert!(f("kind_size").params.iter().all(|p| p.in_place));
-    let json = export::interface_json(i).unwrap();
-    assert!(json.contains("\"option_mirrors\": true"), "{json}");
+    let json: serde_json::Value =
+        serde_json::from_str(&export::interface_json(i).unwrap()).unwrap();
+    assert_eq!(json["option_mirrors"], true);
     let text = binding(i, "crate::opts");
     for line in [
         "pub fn state_observe(s: &mut repr::State, rtt: &vesper_port_abi::OptionMirror<repr::Rtt>) -> u64",

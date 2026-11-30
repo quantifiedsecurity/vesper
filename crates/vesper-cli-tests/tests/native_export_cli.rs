@@ -2,6 +2,17 @@
 //! refuses flags it does not apply to libraries instead of ignoring them.
 mod support;
 
+use serde_json::Value;
+
+fn symbols(interface: &Value) -> Vec<&str> {
+    interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|function| function["symbol"].as_str().unwrap())
+        .collect()
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vesper-lib-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -32,8 +43,8 @@ fn library_build_writes_object_and_interface() {
     );
     let object = std::fs::read(dir.join("t.o")).unwrap();
     assert!(object.windows(12).any(|w| w == b"vesper_t_one"));
-    let json = std::fs::read_to_string(&interface).unwrap();
-    assert!(json.contains("\"symbol\": \"vesper_t_one\""), "{json}");
+    let json: Value = serde_json::from_slice(&std::fs::read(&interface).unwrap()).unwrap();
+    assert_eq!(symbols(&json), ["vesper_t_one"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -81,16 +92,11 @@ fn instance_flag_exports_a_generic_at_a_stable_symbol() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let json = std::fs::read_to_string(&interface).unwrap();
-    assert!(
-        json.contains("\"symbol\": \"vesper_t_pick__u64\""),
-        "{json}"
-    );
-    assert!(
-        json.contains("\"symbol\": \"vesper_t_pick_byte\""),
-        "{json}"
-    );
-    assert!(json.contains("vesper.native.export-abi/2"), "{json}");
+    let json: Value = serde_json::from_slice(&std::fs::read(&interface).unwrap()).unwrap();
+    let exported = symbols(&json);
+    assert!(exported.contains(&"vesper_t_pick__u64"));
+    assert!(exported.contains(&"vesper_t_pick_byte"));
+    assert_eq!(json["abi"], "vesper.native.export-abi/2");
     // Without an instance the generic is refused by name.
     let refused = build(&dir, &[]);
     assert!(!refused.status.success());
@@ -143,9 +149,8 @@ fn package_builds_read_directives_from_the_root_module_only() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let json = std::fs::read_to_string(&interface).unwrap();
-    assert!(json.contains("\"symbol\": \"vesper_app_four\""), "{json}");
-    assert!(!json.contains("id__u64"), "{json}");
+    let json: Value = serde_json::from_slice(&std::fs::read(&interface).unwrap()).unwrap();
+    assert_eq!(symbols(&json), ["vesper_app_four"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -191,7 +196,10 @@ fn the_abi_directive_is_read_from_lib_ves_when_another_file_sorts_first() {
     let (out, json) = build_package(&dir, "order");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    assert!(json.contains("vesper.native.export-abi/3"), "{json}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["abi"],
+        "vesper.native.export-abi/3"
+    );
     assert!(!stderr.contains("warning"), "{stderr}");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -204,7 +212,10 @@ fn the_abi_directive_outside_lib_ves_applies_with_a_warning() {
     let (out, json) = build_package(&dir, "order");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    assert!(json.contains("vesper.native.export-abi/3"), "{json}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["abi"],
+        "vesper.native.export-abi/3"
+    );
     assert!(
         stderr.contains("warning:") && stderr.contains("belongs in the root module"),
         "{stderr}"
@@ -225,7 +236,10 @@ fn the_abi_directive_in_every_file_is_read_once() {
     let (out, json) = build_package(&dir, "order");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    assert!(json.contains("vesper.native.export-abi/3"), "{json}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["abi"],
+        "vesper.native.export-abi/3"
+    );
     assert!(!stderr.contains("named twice"), "{stderr}");
     std::fs::remove_dir_all(&dir).ok();
 }

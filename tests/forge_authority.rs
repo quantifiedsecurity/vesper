@@ -170,8 +170,16 @@ fn generic_effect_instances_in_helpers_are_concrete_distinct_and_never_global_un
             .is_err()
     );
     let arg = a.keys().next().unwrap().args.first().unwrap();
-    assert!(
-        matches!(arg,AuthorityArg::Text(s) if s.contains("vesper.forge.authority-type/1") && s.contains("\"package\":1") && s.contains("\"A\""))
+    let AuthorityArg::Text(encoded) = arg else {
+        panic!("expected a serialized qualified type: {arg:?}");
+    };
+    let value: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!([
+            "vesper.forge.authority-type/1",
+            {"kind": "named", "package": 1, "name": "A", "args": []}
+        ])
     );
 }
 #[test]

@@ -104,8 +104,13 @@ fn handle_fields_hold_sequences_of_handles_and_boxed_objects() {
             "{ty}"
         );
     }
-    let json = export::interface_json(&i).unwrap();
-    assert!(json.contains("\"kind\": \"object\""), "{json}");
+    let json: serde_json::Value =
+        serde_json::from_str(&export::interface_json(&i).unwrap()).unwrap();
+    let field = &json["types"]["Graph"]["variants"][0]["fields"][0];
+    assert_eq!(
+        field["ty"]["elem"]["inner"],
+        serde_json::json!({"kind": "object", "name": "dyn Proc"})
+    );
     let text = binding(&i);
     for line in [
         "pub fn files(&self) -> vesper_port_abi::OpaqueSeq<'a> {",

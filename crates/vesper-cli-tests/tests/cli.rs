@@ -124,12 +124,26 @@ fn lsp_diagnostics_and_updates() {
     drop(input);
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
-    let s = String::from_utf8(result.stdout).unwrap();
-    assert!(s.contains("E0201"));
-    assert!(s.contains("\"diagnostics\":[]"));
-    assert!(s.contains("\"version\":2"));
-    assert!(s.contains("\"id\":2,\"result\":null"));
-    assert!(!s.contains("\"error\":"));
+    let mut frames = result.stdout.as_slice();
+    let mut messages = Vec::new();
+    while let Some(body) = vesper_lsp::read_frame(&mut frames, Default::default()).unwrap() {
+        messages.push(serde_json::from_slice::<Value>(&body).unwrap());
+    }
+    assert!(messages.iter().all(|m| m.get("error").is_none()));
+    assert!(messages.contains(&json!({"jsonrpc": "2.0", "id": 2, "result": null})));
+    let diagnostics = |version| {
+        let notification = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "textDocument/publishDiagnostics"
+                    && m["params"]["uri"] == "file:///test.ves"
+                    && m["params"]["version"] == json!(version)
+            })
+            .expect("diagnostics for this document version");
+        notification["params"]["diagnostics"].as_array().unwrap()
+    };
+    assert!(diagnostics(1).iter().any(|d| d["code"] == "E0201"));
+    assert!(diagnostics(2).is_empty());
 }
 
 #[test]
