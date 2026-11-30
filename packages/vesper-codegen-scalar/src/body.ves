@@ -487,6 +487,12 @@ pub const INST_F64CONST: u64 = 17;
 pub const INST_DATA: u64 = 32;
 pub const INST_PROJECT: u64 = 33;
 pub const INST_READ_FIELD: u64 = 34;
+// `INST_READ_FIELD` of an owning field moved out of a drop slot, which
+// zeroes the field's words (`seq_drop_field_moved`).
+pub const INST_READ_FIELD_MOVED: u64 = 130;
+// `INST_READ_FIELD_COPY` of an owning aggregate field moved out of a drop
+// slot.
+pub const INST_READ_FIELD_COPY_MOVED: u64 = 131;
 pub const INST_READ_COPY: u64 = 35;
 // A struct drop slot's copy out, which leaves the slot empty.
 pub const INST_READ_COPY_MOVED: u64 = 128;
@@ -3600,11 +3606,26 @@ impl Gen {
                     if size == 0 || size % WORD_BYTES != 0 {
                         return false;
                     }
-                    kind = INST_READ_FIELD_COPY;
+                    kind = if self.body_drop_bit(root) != 0
+                        && type_needs_drop(inout self.ctx, i.ty)
+                    {
+                        INST_READ_FIELD_COPY_MOVED
+                    } else {
+                        INST_READ_FIELD_COPY
+                    };
                     extra.push(k);
                     extra.push(size);
                 } else {
-                    kind = INST_READ_FIELD;
+                    // An owning sequence or string field moved out of a drop
+                    // slot leaves its words zeroed (`seq_drop_field_moved`).
+                    kind = if field_pass == PASS_SINK
+                        && self.body_drop_bit(root) != 0
+                        && type_needs_drop(inout self.ctx, i.ty)
+                    {
+                        INST_READ_FIELD_MOVED
+                    } else {
+                        INST_READ_FIELD
+                    };
                     extra.push(k);
                     extra.push(res_lane);
                 }
@@ -3935,7 +3956,9 @@ impl Gen {
                 && kind != INST_READ_COPY
                 && kind != INST_READ_COPY_MOVED
                 && kind != INST_READ_FIELD
+                && kind != INST_READ_FIELD_MOVED
                 && kind != INST_READ_FIELD_COPY
+                && kind != INST_READ_FIELD_COPY_MOVED
                 && kind != INST_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
@@ -5494,9 +5517,13 @@ impl Gen {
                     let fields = !self.body_seq_type(self.body_slot_type(in h, name));
                     if i.op == Op::Read && self.program.op(i.a) == name && fields {
                         let whole = self.program.path(self.program.op(inc(i.a))).n == 0;
+                        let handle = self.body_seq_type(i.ty) || self.body_string_type(i.ty);
+                        let copied = self.body_lane(i.ty) == LANE_PRODUCT;
                         if self.program.op(add(i.a, READ_PASS)) == PASS_SINK
                             && !whole
                             && type_needs_drop(inout self.ctx, i.ty)
+                            && !handle
+                            && !copied
                         {
                             return self.drop_refused(DROP_OWNED_AGGREGATE);
                         }

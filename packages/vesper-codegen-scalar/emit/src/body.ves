@@ -66,7 +66,8 @@ use @vesper/codegen-seq-emit::bytes::{
     compare_bytes, find_bytes, find_not_in_bytes, seq_fill_elems, seq_move_overlapping
 };
 use @vesper/codegen-seq-emit::common::{
-    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if
+    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
+    zero
 };
 use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
 use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary};
@@ -202,6 +203,11 @@ const EQ_NEGATED: u64 = 1;
 // A text comparison: the Cranelift condition code of its operator (the
 // planner's `STR_CMP_*`), applied to the operands' byte order.
 const INST_STR_CMP: u64 = 129;
+// `codegen_scalar::body::INST_READ_FIELD_MOVED`: a field read, then its
+// words zeroed.
+const INST_READ_FIELD_MOVED: u64 = 130;
+// `INST_READ_FIELD_COPY`, then the field's words zeroed.
+const INST_READ_FIELD_COPY_MOVED: u64 = 131;
 const SHAPE_WORD: u64 = 0;
 const SHAPE_WIDE: u64 = 1;
 const SHAPE_F32: u64 = 2;
@@ -5329,10 +5335,11 @@ impl Body {
         } else if kind == INST_PLACE {
             let k = w.next();
             self.place(inout b, inout w, k)
-        } else if kind == INST_READ_FIELD {
+        } else if kind == INST_READ_FIELD || kind == INST_READ_FIELD_MOVED {
             let k = w.next();
             let flane = w.next();
             let nsteps = w.next();
+            let steps_at = w.at;
             // A sequence field read at entry is its receiver (#2873).
             let receiver = self.entry_read(dest);
             if !is_invalid(receiver) {
@@ -5350,12 +5357,25 @@ impl Body {
                 // is `Codegen::expr` of the field, which coerces the load
                 // to the field's type (a narrow one, #2829) before the
                 // instruction's own coercion.
-                if flane == LANE_PRODUCT {
+                let value = if flane == LANE_PRODUCT {
                     ptr
                 } else {
                     let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
                     body_coerce(inout b, loaded, post, self.optimize)
+                };
+                if kind == INST_READ_FIELD_MOVED {
+                    // `seq_drop_field_moved`: the moved field's address again
+                    // (`Codegen::address`), its words zeroed.
+                    let mut at = self.use_local(inout b, k);
+                    let mut next = steps_at;
+                    for _ in 0..nsteps {
+                        at = ins_iadd_imm(inout b, at, wrapping_i64(w.arg(next)));
+                        next = wrapping_add(next, 1);
+                    }
+                    let z = zero(inout b);
+                    seq_set_word(inout b, at, 0, z);
                 }
+                value
             }
         } else if kind == INST_SPLIT_WORD {
             use_var(inout b, self.leaf(w.next()))
@@ -5440,13 +5460,14 @@ impl Body {
             def_var(inout b, leaf, word);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, w.next(), self.optimize)
-        } else if kind == INST_READ_FIELD_COPY {
+        } else if kind == INST_READ_FIELD_COPY || kind == INST_READ_FIELD_COPY_MOVED {
             // `Codegen::expr`'s `Field` arm: the field's address, then its
             // words copied into zeroed storage (`Codegen::alloc` on either
             // path).
             let k = w.next();
             let size = w.next();
             let nsteps = w.next();
+            let steps_at = w.at;
             let mut from = self.use_local(inout b, k);
             for _ in 0..nsteps {
                 let off = w.next();
@@ -5454,6 +5475,25 @@ impl Body {
             }
             let to = self.zeroed(inout b, in m, size);
             self.copy_words(inout b, from, to, size);
+            if kind == INST_READ_FIELD_COPY_MOVED {
+                // `seq_drop_field_moved`: the moved field's address again,
+                // its words zeroed.
+                let mut at = self.use_local(inout b, k);
+                let mut next = steps_at;
+                for _ in 0..nsteps {
+                    at = ins_iadd_imm(inout b, at, wrapping_i64(w.arg(next)));
+                    next = wrapping_add(next, 1);
+                }
+                let mut off: u64 = 0;
+                loop {
+                    if off >= size {
+                        break;
+                    }
+                    let z = zero(inout b);
+                    seq_set_word(inout b, at, wrapping_i32(off), z);
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+            }
             to
         } else if kind == INST_SEQ {
             let v = self.seq(inout b, inout m, inout w, in ops, x, y, z, dest);
