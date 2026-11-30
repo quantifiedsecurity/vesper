@@ -799,12 +799,16 @@ const WASM_STATS_COMPONENTS: &str = " wasm components ";
 const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
 
 #[test]
-fn wasm_driver_reports_output_paths_without_a_file_name() {
+fn wasm_driver_reports_output_path_and_rename_errors() {
     let scratch =
         std::env::temp_dir().join(format!("vesper-wasm-no-filename-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let input = scratch.join("main.ves");
     std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
+    let occupied = scratch.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    let marker = occupied.join("keep");
+    std::fs::write(&marker, "preserve me").unwrap();
     let default = default_compiler();
     let hybrid = hybrid();
     let run = |compiler: &Path, path, stats| {
@@ -817,7 +821,7 @@ fn wasm_driver_reports_output_paths_without_a_file_name() {
             .output()
             .unwrap()
     };
-    for path in ["", ".", "..", "/", "child/.."] {
+    for path in ["", ".", "..", "/", "child/..", "occupied"] {
         let rust = run(&default, path, "0");
         let vesper = run(&hybrid, path, "1");
         let report = String::from_utf8_lossy(&vesper.stderr);
@@ -834,6 +838,8 @@ fn wasm_driver_reports_output_paths_without_a_file_name() {
         assert_eq!(vesper.stdout, rust.stdout, "{path:?}");
         assert_eq!(stderr, rust.stderr, "{path:?}");
     }
+    assert_eq!(std::fs::read(&marker).unwrap(), b"preserve me");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 2);
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
