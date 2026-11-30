@@ -142,6 +142,77 @@ pub fn add_wrapping(
     Option::Some(r#out)
 }
 
+pub struct ProductCircuit {
+    pub bits: ChunkSeq[u64],
+    pub trace: ChunkSeq[u64]
+}
+
+pub fn wrapping_product(
+    inout graph: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64]
+) -> Option[ProductCircuit] {
+    let width = a.len();
+    let gates_per_column = wrapping_add(GATE_ALLOWANCE_PER_BIT, 1);
+    let needed = wrapping_mul(wrapping_mul(width, width), gates_per_column);
+    if width == 0
+        || width > MAX_WIDTH
+        || b.len() != width
+        || graph.left.len() > wrapping_sub(MAX_GATES, needed)
+    {
+        return Option::None;
+    }
+    for i in 0..width {
+        if !valid(in graph, a.try_get(i).unwrap_or(0))
+            || !valid(in graph, b.try_get(i).unwrap_or(0))
+        {
+            return Option::None;
+        }
+    }
+    let zero = match @vesper/cert::bitvec::false_wire(graph.inputs, in graph.left, in graph.right) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let one = negate(zero);
+    let mut prior = ChunkSeq::new[u64]();
+    prior.resize(width, zero);
+    let mut trace = ChunkSeq::new[u64]();
+    let mut started = false;
+    for row in 0..width {
+        let selector = b.try_get(row).unwrap_or(0);
+        if selector != zero {
+            let mut old_suffix = ChunkSeq::new[u64]();
+            let mut partial = ChunkSeq::new[u64]();
+            for i in row..width {
+                let x = a.try_get(wrapping_sub(i, row)).unwrap_or(0);
+                partial.push(
+                    if x == zero || selector == one {
+                        x
+                    } else if x == one {
+                        selector
+                    } else {
+                        gate(inout graph, x, selector)
+                    }
+                );
+                old_suffix.push(prior.try_get(i).unwrap_or(zero));
+            }
+            let sum = if started {
+                match add_wrapping(inout graph, in old_suffix, in partial) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                }
+            } else {
+                partial
+            };
+            prior.truncate(row);
+            prior.extend(in sum.as_slice());
+            started = true;
+        }
+        trace.extend(in prior.as_slice());
+    }
+    Option::Some(ProductCircuit { bits: prior, trace: trace })
+}
+
 // Build equality of two nonempty bit vectors with the same width.
 pub fn equal(inout graph: Builder, in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> Option[u64] {
     let width = a.len();
