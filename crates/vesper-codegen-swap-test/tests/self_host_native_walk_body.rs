@@ -6580,6 +6580,53 @@ fn vesper_fail_inout_result_calls_match() {
     });
 }
 
+/// A struct handed on `sink` to a direct call: the call lends the value's
+/// address and the callee owns it, as `call_function_into` passes it.
+const SINK_AGGREGATE_ARGS: &str = "
+struct Pair {
+    a: u64,
+    b: u64
+}
+fn eat(sink p: Pair, k: u64) -> u64 {
+    wrapping_add(wrapping_add(p.a, p.b), k)
+}
+fn feed(n: u64) -> u64 {
+    let p = Pair { a: n, b: 2 };
+    let q = Pair { a: 3, b: n };
+    wrapping_add(eat(sink p, 1), eat(sink q, 2))
+}
+fn main() -> u64 {
+    wrapping_add(feed(4), feed(9))
+}
+";
+
+/// Direct calls with a `sink` struct argument are emitted from Vesper.
+const MIN_SINK_AGGREGATE_ARGS_EMITTED: u64 = 3;
+
+#[test]
+fn vesper_sink_aggregate_arg_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SINK_AGGREGATE_ARGS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("sink_aggregate_args", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "sink_aggregate_args: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_SINK_AGGREGATE_ARGS_EMITTED,
+            "only {emitted} sink-aggregate call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Some(r)` arm over a sequence's struct element, where `r` is a split
 /// local whose fields are read one by one: its words load from the element.
 const SPLIT_ELEMENT_BIND: &str = "

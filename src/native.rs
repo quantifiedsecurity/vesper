@@ -4502,6 +4502,18 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && !crate::strings::is_text(&p.ty)
                 && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
         };
+        // A struct or enum handed on `sink` (a linear foreign handle such
+        // as `Builder`, or a plain-data struct): the call passes the
+        // address of the argument's value as an `in` aggregate is, and the
+        // callee owns it, as `call_function_into`'s `expr` of the argument.
+        let sink_aggregate = |p: &Param| {
+            p.pass == Pass::Sink
+                && !crate::seq::is_seq_type(&p.ty)
+                && !crate::seq::is_slice_type(&p.ty)
+                && !contains_function(self.world, &p.ty)
+                && !crate::strings::is_text(&p.ty)
+                && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
+        };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails
             || crate::fip::uses_caller_slot(self.world, &f)
@@ -4510,6 +4522,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             || !f.params.iter().all(|p| {
                 scalar_type(&p.ty)
                     || in_aggregate(p)
+                    || sink_aggregate(p)
                     || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
                     || (p.pass == Pass::Inout && lent_type(&p.ty))
                     // A `ChunkSeq` local lent `inout` (#2962) is lent as a

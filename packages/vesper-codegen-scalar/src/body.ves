@@ -748,11 +748,11 @@ pub const ARG_INOUT: u64 = 1;
 // slice header copied for it (0 for a struct), and its path's field
 // offsets, whose address the callee takes.
 pub const ARG_PLACE: u64 = 2;
-// A slice view with no place (`s[lo..hi]`, tensor's `attend`) lent
-// `inout` (#2653): its value joins `ops` as an `in` argument's does, then
-// the size of its header, copied into fresh storage (`expr` of its
-// `ir_temp`).
-pub const ARG_VIEW: u64 = 3;
+// An argument passed from a copy in fresh storage (`expr` of its
+// `ir_temp`): a slice view with no place (`s[lo..hi]`, tensor's `attend`)
+// lent `inout` (#2653), or a struct handed on `sink`. Its value joins
+// `ops` as an `in` argument's does, then the size copied.
+pub const ARG_COPY: u64 = 3;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -5044,7 +5044,7 @@ impl Gen {
     // Whether a foreign call of the function takes value `v` `inout`: a
     // `s[lo..hi]` view lent so is lowered from its place expression by the
     // Rust walk, which the plan does not follow. A direct call takes the
-    // view's value (`ARG_VIEW`).
+    // view's value (`ARG_COPY`).
     fn body_foreign_call_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
@@ -6603,10 +6603,20 @@ impl Gen {
                 if !self.body_operand(in h, inc(at), inout ops) {
                     return false;
                 }
-                let read = self.body_kind(n32(u64_at(
-                    in h.vty,
-                    u64_at(in ops, wrapping_sub(ops.len(), 1))
-                )));
+                let arg_ty = n32(u64_at(in h.vty, u64_at(in ops, wrapping_sub(ops.len(), 1))));
+                // A struct handed on `sink` is passed from a copy in fresh
+                // storage, as `call_function_into` reads the argument's
+                // `ir_temp` (`expr`).
+                if pass == PASS_SINK && self.body_lane(arg_ty) == LANE_PRODUCT {
+                    let copied = self.body_product_size(arg_ty);
+                    if copied == 0 || copied % WORD_BYTES != 0 {
+                        return false;
+                    }
+                    extra.push(ARG_COPY);
+                    extra.push(copied);
+                    continue;
+                }
+                let read = self.body_kind(arg_ty);
                 if read == NONE64 {
                     return false;
                 }
@@ -6625,7 +6635,7 @@ impl Gen {
                     if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
                         return false;
                     }
-                    extra.push(ARG_VIEW);
+                    extra.push(ARG_COPY);
                     extra.push(copied);
                     continue;
                 }
