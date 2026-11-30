@@ -393,6 +393,8 @@ impl World {
     pub fn check_isolated_item(&self, func: &Function) -> Vec<Diagnostic> {
         let mut world = self.clone();
         let mut func_norm = func.clone();
+        let mut receiver_modes = BTreeMap::new();
+        extract_receiver_modes(&mut func_norm, &mut receiver_modes);
         if crate::regions::active(&world) {
             let labels = func_norm
                 .effects
@@ -423,6 +425,7 @@ impl World {
         loop {
             iteration += 1;
             let mut c = Checker {
+                receiver_modes: &receiver_modes,
                 sugar: &sugar::Ceilings::default(),
                 world: &world,
                 diagnostics: vec![],
@@ -856,6 +859,22 @@ pub(crate) fn nominal_type_arity(world: &World, name: &str, generic: bool) -> Op
     })
 }
 
+fn extract_receiver_modes(function: &mut Function, modes: &mut BTreeMap<(usize, usize), Pass>) {
+    let Some(body) = &mut function.body else {
+        return;
+    };
+    crate::parser::walk_exprs(body, &mut |expr| {
+        if let ExprKind::Call { callee, .. } = &mut expr.kind
+            && let ExprKind::Field(base, _) = &mut callee.kind
+            && let ExprKind::Unary(marker, operand) = &base.kind
+            && let Some(pass) = Pass::from_receiver_marker(marker)
+        {
+            **base = (**operand).clone();
+            modes.insert((base.span.start, base.span.end), pass);
+        }
+    });
+}
+
 /// The core checker. With `traits`, unresolved trait calls are resolved
 /// through it and recorded by call span; the Place-IR validation is then
 /// skipped because the module still contains surface trait calls.
@@ -870,6 +889,10 @@ pub(crate) fn check_core(
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
     let (mut world, mut collection_errors) =
         World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    let mut receiver_modes = BTreeMap::new();
+    for function in world.functions.values_mut() {
+        extract_receiver_modes(function, &mut receiver_modes);
+    }
     crate::rest_patterns::expand(&mut world, &mut collection_errors);
     let mut resolved;
     let mut diagnostics = vec![];
@@ -882,6 +905,7 @@ pub(crate) fn check_core(
     loop {
         iteration += 1;
         let mut c = Checker {
+            receiver_modes: &receiver_modes,
             sugar: &ceilings,
             world: &world,
             diagnostics: collection_errors.clone(),
@@ -1103,6 +1127,7 @@ fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
 }
 #[derive(Clone)]
 struct Checker<'a> {
+    receiver_modes: &'a BTreeMap<(usize, usize), Pass>,
     sugar: &'a sugar::Ceilings<'a>,
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
@@ -2280,6 +2305,14 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, _) if Pass::from_receiver_marker(op).is_some() => {
+                self.error(
+                    "E0308",
+                    "a parenthesized pass mode needs a method call",
+                    e.span.clone(),
+                );
+                Type::Infer
+            }
             ExprKind::Unary(op, v) if op == "*" => self.region_deref(v, env, e.span.clone()),
             ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
                 self.conversion_expr(op, conversion, v, env, e.span.clone())
@@ -3238,6 +3271,7 @@ impl Checker<'_> {
                 && !env.bindings.contains_key(label)
                 && let Some(effect) = self.region_capability(label)
             {
+                self.check_receiver_mode(base, Pass::In);
                 return self.region_op(&effect, method, args, env, span, expected);
             }
             if let ExprKind::Name(label) = &base.kind
@@ -3254,6 +3288,7 @@ impl Checker<'_> {
                 && let Some(decl) = self.world.effects.get(&effect.name)
                 && let Some(f) = decl.ops.iter().find(|f| &f.name == method)
             {
+                self.check_receiver_mode(base, Pass::In);
                 let mut f = f.clone();
                 f.generics = decl.generics.clone();
                 let mut vars = BTreeMap::new();
@@ -3285,6 +3320,7 @@ impl Checker<'_> {
                 && (crate::numeric::FloatKind::from_type(&t).is_some()
                     || t == Type::Infer && Place::from_expr(base).is_none())
             {
+                self.check_receiver_mode(base, Pass::In);
                 self.by_value_operands("to_bits", types, args, 0, &span);
                 let ty = self.expr(base, env, Usage::Own);
                 if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
@@ -3801,7 +3837,12 @@ impl Checker<'_> {
         }
         let mut actuals = vec![];
         if let Some(e) = receiver {
-            actuals.push((e, None));
+            actuals.push((
+                e,
+                self.receiver_modes
+                    .get(&(e.span.start, e.span.end))
+                    .copied(),
+            ));
         }
         actuals.extend(
             args.iter()
@@ -4185,6 +4226,17 @@ impl Checker<'_> {
         self.calls.insert((span.start, span.end), vars.clone());
         self.generic_bounds(&f.generics, vars, span);
         substitute(&f.result, vars)
+    }
+    fn check_receiver_mode(&mut self, base: &Expr, expected: Pass) {
+        if let Some(&pass) = self.receiver_modes.get(&(base.span.start, base.span.end))
+            && pass != expected
+        {
+            self.error(
+                "E0308",
+                format!("receiver mode {pass:?} does not match {expected:?} parameter"),
+                base.span.clone(),
+            );
+        }
     }
     fn constrain_literals(&mut self, e: &Expr, target: &Type) {
         let key = (e.span.start, e.span.end);

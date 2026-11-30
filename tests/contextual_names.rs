@@ -32,6 +32,43 @@ fn both(source: &str) -> String {
     evaluated
 }
 
+#[test]
+fn explicit_receiver_modes_use_the_actual_method_modes() {
+    assert_eq!(
+        both(
+            "linear struct Ticket { n: u64 }
+impl Ticket {
+    fn bump(inout self, n: u64) { self.n = self.n +% n; }
+    fn finish(sink self) -> u64 { let Ticket { n } = self; n }
+}
+fn main() -> u64 {
+    let mut ticket = Ticket { n: 38 };
+    let mut values = ChunkSeq[u64]::new();
+    (inout values).push(3);
+    let sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (sink | 3));
+    (sink ticket).finish()
+}",
+        ),
+        "42",
+    );
+    for source in [
+        "copy struct Point { n: u64 }
+impl Point { fn read(in self) -> u64 { self.n } }
+fn main() -> u64 { let p = Point { n: 4 }; (sink p).read() }",
+        "fn main() -> u64 { let mut xs = ChunkSeq[u64]::new(); (in xs).push(4); xs.len() }",
+    ] {
+        let parsed = parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.iter().any(|d| d.code == "E0308"),
+            "{:?}",
+            checked.diagnostics,
+        );
+    }
+}
+
 /// The lane's repros: each was E0002 ("found the keyword ..., which cannot
 /// be a name").
 #[test]

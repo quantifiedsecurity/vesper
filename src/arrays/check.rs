@@ -180,6 +180,14 @@ impl Checker<'_> {
         }
         let array = self.array_receiver_type(base, env);
         let (element_ty, n) = element(&array).map(|(t, n)| (t.clone(), n))?;
+        self.check_receiver_mode(
+            base,
+            if method == "len" {
+                Pass::In
+            } else {
+                Pass::Inout
+            },
+        );
         let arity = if method == "len" { 0 } else { 2 };
         if args.len() != arity {
             self.error(

@@ -74,6 +74,7 @@ impl Checker<'_> {
             }
             return None;
         };
+        self.check_receiver_mode(base, if op.mutates() { Pass::Inout } else { Pass::In });
         if !types.is_empty() {
             self.error(
                 "E0207",

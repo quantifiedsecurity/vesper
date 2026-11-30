@@ -224,6 +224,9 @@ impl Checker<'_> {
         projected_col: Option<&str>,
         allow_metadata_projection: bool,
     ) {
+        if let Usage::Borrow(pass) = usage {
+            self.check_receiver_mode(base, pass);
+        }
         if let Some(p) = Place::from_expr(base) {
             if let Some(col) = projected_col {
                 let mut col_place = p;

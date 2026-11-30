@@ -69,6 +69,20 @@ pub enum Pass {
     Inout,
     Sink,
 }
+impl Pass {
+    pub fn receiver_marker(self) -> &'static str {
+        match self {
+            Self::In => "$receiver_in",
+            Self::Inout => "$receiver_inout",
+            Self::Sink => "$receiver_sink",
+        }
+    }
+    pub fn from_receiver_marker(marker: &str) -> Option<Self> {
+        [Self::In, Self::Inout, Self::Sink]
+            .into_iter()
+            .find(|pass| pass.receiver_marker() == marker)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     /// A numeric literal awaiting its contextual integer type.

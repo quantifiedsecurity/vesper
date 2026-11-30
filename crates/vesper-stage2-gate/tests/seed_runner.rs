@@ -430,6 +430,46 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_checks_explicit_method_receiver_modes() {
+    with_large_stack(|| {
+        let dir = fresh("method-receiver-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"linear struct Ticket { n: u64 }
+impl Ticket {
+    fn bump(inout self, n: u64) { self.n = self.n +% n; }
+    fn finish(sink self) -> u64 { let Ticket { n } = self; n }
+}
+fn main() -> u64 {
+    let mut ticket = Ticket { n: 38 };
+    let mut values = ChunkSeq[u64]::new();
+    (inout values).push(3);
+    let sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (sink | 3));
+    (sink ticket).finish()
+}
+"#;
+        let component = build(&compiler, &dir, "explicit-receivers", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (name, wrong) in [
+            (
+                "inherent-receiver",
+                source.replace("(sink ticket)", "(in ticket)"),
+            ),
+            (
+                "primitive-receiver",
+                source.replace("(inout values)", "(in values)"),
+            ),
+        ] {
+            let error = build(&compiler, &dir, name, &wrong).unwrap_err();
+            assert!(error.contains("E0308 receiver mode"), "{error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_checks_implicit_sequence_view_loans() {
     with_large_stack(|| {
         let dir = fresh("sequence-view-loans");

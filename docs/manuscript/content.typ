@@ -488,7 +488,9 @@ BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
 DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
-PostfixExpr    ::= PrimaryExpr PostfixOp* ;
+PostfixExpr    ::= ( PrimaryExpr | ReceiverCall ) PostfixOp* ;
+ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent ( '[' TypeArgs ']' )?
+                   '(' ArgList? ')' ;
 PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *)
                  | '[' TypeArgs ']' '(' ArgList? ')'   (* LL(2) generic instantiation *)
                  | '[' '?' Expr ']'                    (* total sequence index *)
@@ -655,7 +657,7 @@ The following additions and migrations are design proposals. They describe how t
 
 ==== Parameter modes, projections and effects
 
-Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
+Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Require receiver markers when a method exclusively borrows or consumes a place. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
 
 Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions.
 
@@ -896,6 +898,8 @@ _Current implementation:_ the production checker has no `~>` typestate transitio
 )
 
 This is a contract schema: the existing place calculus proves disjoint mutable/shared call safety, while the heap-field strong-update model proves havoc and its correspondence with lens patching. Allocation, linear heap payloads, and an integrated `out` semantics are still required to prove this entire rule.
+
+*Explicit method receivers.* Write `(inout point).update(dx)` or `(sink transaction).commit()` to show how a method uses its receiver. The marker must agree with the resolved method’s receiver parameter. The existing place, loan and consumption rules apply to the indicated receiver. A plain dotted call takes its receiver mode from the method signature.
 
 *Two-phase argument loans.* Every `inout` loan a call takes, of its receiver (`s.push(v)`, `s.try_set(i, v)`, or a method `p.bump(v)` whose `self` is `inout`) or of a plain argument (`f(inout s, v)`), is _reserved_ while the call's other arguments are evaluated and _activated_ only when the callee is entered. A reserved loan admits shared reads of its place: an argument may read it through `in` in a nested call or by copying a scalar (an integer, float, `bool` or `Unit`), and sees the value from before the call, as in `s.try_set(i, wrapping_add(s.get(i), 1))`, `s.push(s.len())`, `f(inout c, g(in c))` or `f(inout s, s.n)`. Writes, moves and `inout` loans of an overlapping place in the arguments are still refused (`E0301`, and `E0410` in the Place IR check), including the inner call of `w(inout o, w(inout o, 0))`, and an argument loan that is still live when the call is entered may not overlap the activated loan (`s.extend(in s[..])`, `f(inout p, in p)`, or a copy aggregate `f(inout q, q.p)`, which a backend may lend by address). The evaluator, native code and the Lean extraction evaluate the arguments before the call, so they agree. _Current implementation:_ the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not reserve these loans, so it stays stricter and refuses these programs.
 
