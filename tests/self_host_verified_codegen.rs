@@ -1302,12 +1302,21 @@ fn short_lived_frame_slots_match_rust() {
 
 #[test]
 fn lexical_region_capabilities_match_rust() {
-    let lower = package().entry("lowering_text", false);
-    for path in [
+    check_fixture_lowering(&[
         "tests/fixtures/regions/aggregates.ves",
         "tests/fixtures/verified_codegen/region_fail.ves",
         "tests/fixtures/verified_codegen/syntax_pages.ves",
-    ] {
+    ]);
+}
+
+#[test]
+fn caught_arithmetic_frames_match_rust() {
+    check_fixture_lowering(&["tests/fixtures/verified_codegen/fail_implicit.ves"]);
+}
+
+fn check_fixture_lowering(paths: &[&str]) {
+    let lower = package().entry("lowering_text", false);
+    for path in paths {
         let source = std::fs::read_to_string(repo().join(path)).unwrap();
         let parsed = vesper::parser::parse(&source);
         assert!(

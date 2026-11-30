@@ -317,6 +317,22 @@ pub enum Lir {
     },
 }
 
+impl Lir {
+    /// Possible transfers to the active overflow and division-by-zero handlers.
+    pub(super) fn catchable_traps(&self) -> (bool, bool) {
+        (
+            matches!(
+                self,
+                Self::Arith { .. } | Self::Neg { .. } | Self::Trap(TrapKind::Overflow)
+            ),
+            matches!(
+                self,
+                Self::Arith { .. } | Self::Trap(TrapKind::DivisionByZero)
+            ),
+        )
+    }
+}
+
 /// Scratch registers of the abstract machine. Values never live in
 /// registers across rows: every row loads its operands from frame words and
 /// stores its result, which is what makes the table row-local.

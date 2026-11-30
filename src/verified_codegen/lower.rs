@@ -2795,28 +2795,35 @@ struct SlotLifetime {
 /// At each row, record one past the latest source of a backedge targeting
 /// that row or an earlier one. A lexical lifetime intersects a backedge
 /// exactly when this number at its last use exceeds its first row.
-/// Local handlers can introduce implicit backedges, so keep their conservative
-/// allocation. Calls and the shared trap exits do not re-enter this frame.
-fn frame_backedges(rows: &[Lir]) -> Option<Vec<usize>> {
+/// Checked arithmetic and explicit traps can also transfer to local handlers.
+fn frame_backedges(rows: &[Lir]) -> Vec<usize> {
     let mut labels = BTreeMap::new();
     let mut ends = Vec::new();
+    let mut scope = (TrapKind::Overflow.label(), TrapKind::DivisionByZero.label());
     for (index, row) in rows.iter().enumerate() {
+        let mut record = |target: Label| {
+            if let Some(&start) = labels.get(&target) {
+                if ends.is_empty() {
+                    ends.resize(rows.len(), 0);
+                }
+                ends[start] = index + 1;
+            }
+        };
         match *row {
+            Lir::Jump(target) | Lir::BranchZero { target, .. } => record(target),
             Lir::Label(label) => {
                 labels.insert(label, index);
             }
-            Lir::Jump(target) | Lir::BranchZero { target, .. } => {
-                if let Some(&start) = labels.get(&target) {
-                    if ends.is_empty() {
-                        ends.resize(rows.len(), 0);
-                    }
-                    ends[start] = index + 1;
+            Lir::Scope { ovf, div0 } => scope = (ovf, div0),
+            _ => {
+                let (overflow, div_zero) = row.catchable_traps();
+                if overflow && scope.0 >= FIRST_FREE_LABEL {
+                    record(scope.0);
+                }
+                if div_zero && scope.1 >= FIRST_FREE_LABEL {
+                    record(scope.1);
                 }
             }
-            Lir::Scope { ovf, div0 } if ovf >= FIRST_FREE_LABEL || div0 >= FIRST_FREE_LABEL => {
-                return None;
-            }
-            _ => {}
         }
     }
     let mut latest = 0;
@@ -2824,7 +2831,7 @@ fn frame_backedges(rows: &[Lir]) -> Option<Vec<usize>> {
         latest = latest.max(*end);
         *end = latest;
     }
-    Some(ends)
+    ends
 }
 
 fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
@@ -2858,18 +2865,14 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
     let backedges = if has_cross_region_value {
         frame_backedges(rows)
     } else {
-        Some(Vec::new())
+        Vec::new()
     };
-    // Local handlers can re-enter the frame through implicit edges.
     let mut next = 0;
     for life in &mut lives {
         if !life.pinned && life.crosses_region {
             let first = life.first.expect("cross-block definition");
             let last = life.last.expect("cross-block use");
-            match &backedges {
-                None => life.pinned = true,
-                Some(ends) => life.loop_live = ends.get(last).is_some_and(|&end| end > first),
-            }
+            life.loop_live = backedges.get(last).is_some_and(|&end| end > first);
         }
         if life.pinned {
             life.home = next;
@@ -2911,12 +2914,7 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
                 life.last = None;
             }
         });
-        if !pending.is_empty()
-            && backedges
-                .as_ref()
-                .and_then(|ends| ends.get(index))
-                .is_some_and(|&end| end <= index + 1)
-        {
+        if !pending.is_empty() && backedges.get(index).is_some_and(|&end| end <= index + 1) {
             free_loop.append(&mut pending);
         }
     }
@@ -2962,6 +2960,9 @@ mod frame_tests {
             ovf: first_use,
             div0: TrapKind::DivisionByZero.label(),
         };
+        let mut forward_handler = handler_rows.clone();
+        assert_eq!(compact_frame(&mut forward_handler, 2), 1);
+        handler_rows[9] = Lir::Trap(TrapKind::Overflow);
         assert_eq!(compact_frame(&mut handler_rows, 2), 2);
     }
 

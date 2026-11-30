@@ -403,12 +403,12 @@ pub fn caught_targets(program: &[(String, Vec<Lir>)]) -> Vec<Vec<Vec<Label>>> {
             let (ovf, div0) = scope;
             let ovf = (ovf != ovf_exit).then_some(ovf);
             let div0 = (div0 != div0_exit).then_some(div0);
-            let targets: Vec<Label> = match *row {
-                Lir::Arith { .. } => ovf.into_iter().chain(div0).collect(),
-                Lir::Neg { .. } | Lir::Trap(TrapKind::Overflow) => ovf.into_iter().collect(),
-                Lir::Trap(TrapKind::DivisionByZero) => div0.into_iter().collect(),
-                _ => vec![],
-            };
+            let (may_overflow, may_divide_by_zero) = row.catchable_traps();
+            let targets = ovf
+                .filter(|_| may_overflow)
+                .into_iter()
+                .chain(div0.filter(|_| may_divide_by_zero))
+                .collect();
             per_row.push(targets);
             if let Lir::Scope { ovf, div0 } = *row {
                 scope = (ovf, div0);
