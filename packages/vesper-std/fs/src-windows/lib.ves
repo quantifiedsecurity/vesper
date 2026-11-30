@@ -245,7 +245,10 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
     // pointer here followed by a nullable pointer, so use a Win32 buffer.
     let mut capacity: u32 = 260;
     loop {
-        let (buffer, alloc_error) = StdFs::LocalAlloc(0, wrapping_mul(widen_u64(capacity), 2));
+        let (buffer, alloc_error) = StdFs::LocalAlloc(
+            0,
+            wrapping_mul(widen_u64(capacity), UTF16_UNIT_BYTES)
+        );
         if buffer == 0 {
             return raise_io(widen_u64(alloc_error));
         }
@@ -267,7 +270,7 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
         }
         let size = widen_u64(units);
         let mut bytes = ChunkSeq::new[u8]();
-        bytes.resize(wrapping_mul(size, 2), 0);
+        bytes.resize(wrapping_mul(size, UTF16_UNIT_BYTES), 0);
         // -1 is the current process pseudo-handle. The slice supplies the
         // destination byte count, and the optional byte-count output is null.
         let (copied, copy_error) = StdFs::ReadProcessMemory(
@@ -282,10 +285,10 @@ fn compiler_native_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[StdFs], Fa
         }
         let mut absolute = ChunkSeq::with_capacity[u16](size);
         for i in 0..size {
-            let offset = wrapping_mul(i, 2);
+            let offset = wrapping_mul(i, UTF16_UNIT_BYTES);
             let lo = widen_u32(bytes.try_get(offset).unwrap_or(0));
             let hi = widen_u32(bytes.try_get(wrapping_add(offset, 1)).unwrap_or(0));
-            absolute.push(wrapping_u16(lo | wrapping_shl_u32(hi, 8)));
+            absolute.push(wrapping_u16(lo | wrapping_shl_u32(hi, BITS_PER_BYTE)));
         }
         return compiler_prefix_absolute(sink absolute);
     }
@@ -740,11 +743,21 @@ pub fn replace_compiler_output(
     }
 }
 
+const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+const WIN32_ERROR_DIR_NOT_EMPTY: u32 = 145;
+const WIN32_DELETE_ACCESS: u32 = 65536;
+const WIN32_FILE_RENAME_INFO_EX: u32 = 22;
+const RENAME_REPLACE_IF_EXISTS: u8 = 1;
+const RENAME_POSIX_SEMANTICS: u8 = 2;
+const RENAME_NAME_LENGTH_OFFSET: u64 = 16;
+const RENAME_NAME_LENGTH_BYTES: u64 = 4;
+const RENAME_NAME_OFFSET: u64 = 20;
+const UTF16_UNIT_BYTES: u64 = 2;
+const BITS_PER_BYTE: u32 = 8;
+
 // Rust retries ACCESS_DENIED with FileRenameInfoEx, which can replace
 // a read-only file. This buffer uses the Win64 FILE_RENAME_INFO layout.
 fn rename_compiler_output(in old: Slice[u16], in new: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
-    let access_denied: u32 = 5;
-    let dir_not_empty: u32 = 145;
     let err = match StdFs::MoveFileExW(in old, in new, StdFs::MOVEFILE_REPLACE_EXISTING) {
         Result::Ok((ok, err)) => {
             if ok != 0 {
@@ -754,13 +767,12 @@ fn rename_compiler_output(in old: Slice[u16], in new: Slice[u16]) eff [Ffi[StdFs
         },
         Result::Err(_) => return raise_kind(invalid_input()),
     };
-    if err != access_denied {
+    if err != WIN32_ERROR_ACCESS_DENIED {
         return raise_io(widen_u64(err));
     }
-    let delete_access: u32 = 65536;
     let h = match StdFs::CreateFileW(
         in old,
-        delete_access,
+        WIN32_DELETE_ACCESS,
         StdFs::FILE_SHARE_ALL,
         0,
         StdFs::OPEN_EXISTING,
@@ -774,33 +786,39 @@ fn rename_compiler_output(in old: Slice[u16], in new: Slice[u16]) eff [Ffi[StdFs
         return raise_io(widen_u64(err));
     }
     // UTF-16 name after flags, the root handle and the byte length.
-    let name_offset: u64 = 20;
-    let name_bytes = wrapping_mul(new.len(), 2);
-    let size = wrapping_add(name_offset, wrapping_add(name_bytes, 2));
+    let name_bytes = wrapping_mul(new.len(), UTF16_UNIT_BYTES);
+    let size = wrapping_add(RENAME_NAME_OFFSET, wrapping_add(name_bytes, UTF16_UNIT_BYTES));
     let mut record = ChunkSeq::new[u8]();
     record.resize(size, 0);
-    let replace_and_posix: u8 = 3;
-    let _ = record.try_set(0, replace_and_posix);
-    for i in 0..4 {
-        let shift = wrapping_u32(wrapping_mul(i, 8));
-        let _ = record
-            .try_set(wrapping_add(16, i), wrapping_u8(wrapping_shr_u64(name_bytes, shift)));
+    let _ = record.try_set(0, RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS);
+    for i in 0..RENAME_NAME_LENGTH_BYTES {
+        let shift = wrapping_u32(wrapping_mul(i, widen_u64(BITS_PER_BYTE)));
+        let _ = record.try_set(
+            wrapping_add(RENAME_NAME_LENGTH_OFFSET, i),
+            wrapping_u8(wrapping_shr_u64(name_bytes, shift))
+        );
     }
     for i in 0..new.len() {
-        let offset = wrapping_add(name_offset, wrapping_mul(i, 2));
+        let offset = wrapping_add(RENAME_NAME_OFFSET, wrapping_mul(i, UTF16_UNIT_BYTES));
         let unit = widen_u32(path_unit(in new, i));
         let _ = record.try_set(offset, wrapping_u8(unit));
-        let _ = record.try_set(wrapping_add(offset, 1), wrapping_u8(wrapping_shr_u32(unit, 8)));
+        let _ = record
+            .try_set(wrapping_add(offset, 1), wrapping_u8(wrapping_shr_u32(unit, BITS_PER_BYTE)));
     }
-    let file_rename_info_ex: u32 = 22;
     let (ok, retry) = StdFs::SetFileInformationByHandle(
         h,
-        file_rename_info_ex,
+        WIN32_FILE_RENAME_INFO_EX,
         in record.as_slice()
     );
     let _ = StdFs::CloseHandle(h);
     if ok == 0 {
-        return raise_io(widen_u64(if retry == dir_not_empty { retry } else { err }));
+        return raise_io(widen_u64(
+            if retry == WIN32_ERROR_DIR_NOT_EMPTY {
+                retry
+            } else {
+                err
+            }
+        ));
     }
 }
 
