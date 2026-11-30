@@ -36,6 +36,49 @@ impl Drop for Temp {
     }
 }
 
+#[test]
+fn cached_helpers_keep_each_objects_relocations() {
+    const CACHE_ENV: &str = "VESPER_NATIVE_RUNTIME_CACHE";
+    const SOURCE: &str = "fn size(n: u64) -> u64 {
+        let mut values = ChunkSeq::new[u64](); values.push(n); values.len()
+    }";
+    let temp = Temp::new();
+    let store = temp.0.join("store");
+    let input = temp.0.join("main.ves");
+    let object = temp.0.join("main.o");
+    let emit = |cache: &std::path::Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesper"))
+            .env(CACHE_ENV, cache)
+            .arg("emit")
+            .arg(&input)
+            .args(["--emit", "object", "-o"])
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(&object).unwrap()
+    };
+    for entry in [
+        "fn main() -> u64 { size(1) }",
+        "fn extra() -> u64 { size(2) } fn main() -> u64 { wrapping_add(size(1), extra()) }",
+    ] {
+        fs::write(&input, format!("{SOURCE}\n{entry}")).unwrap();
+        let reference = emit(std::path::Path::new(""));
+        assert_eq!(emit(&store), reference);
+        assert_eq!(emit(&store), reference);
+    }
+    let report = vesper_loom_cas::Store::open(&store)
+        .unwrap()
+        .verify_all()
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(report.verified_derivations > 0);
+}
+
 fn accepted(source: &str) -> check::Checked {
     let p = parser::parse(source);
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);

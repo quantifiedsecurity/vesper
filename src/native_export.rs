@@ -1280,12 +1280,9 @@ pub fn object(
         })
         .map(|(bytes, _)| bytes);
     }
-    let mut builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    builder.per_function_section(true);
-    let mut m = ObjectModule::new(builder);
+    let mut m = elf::ObjectModule::new(isa, false, true)?;
     compile_exports(&mut m, world, interface, &exports, optimize)?;
-    m.finish().emit().map_err(|e| e.to_string())
+    m.emit().map_err(|e| e.to_string())
 }
 
 /// The program the walk defines a library build's instances from (the
