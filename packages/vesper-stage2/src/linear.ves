@@ -1,5 +1,6 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
-// that names a Cranelift handle or a region handle is
+// that names a Cranelift handle or a region handle, or lives in a function
+// with Option propagation, is
 // consumed exactly once on every returning path, as src/check.rs requires:
 //
 // - E0302: an owned linear binding is still live where its scope ends, at
@@ -27,6 +28,7 @@ use @vesper/place-ir::codes::{Pat};
 use @vesper/place-ir-lower::ast::{Ast, Ex, FnR};
 use @vesper/place-ir-lower::ops::{resolve_seq_call};
 use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
+use self::facts::{children};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
@@ -150,6 +152,7 @@ struct Lc {
     handles: ChunkSeq[u32],
     region_labels: ChunkSeq[u32],
     region_active: bool,
+    track_option_exits: bool,
     guard_limit: u64,
 }
 
@@ -165,8 +168,8 @@ fn report(inout lc: Lc, code: u8, b: Lb) {
 
 fn is_linear(inout c: Ctx, in lc: Lc, ty: u32) -> bool {
     ty != NONE32
-        && lc.handles.len() > 0
-        && mentions_handle(in c.types, in lc.handles, ty, 0)
+        && (lc.track_option_exits
+            || (lc.handles.len() > 0 && mentions_handle(in c.types, in lc.handles, ty, 0)))
         && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
 }
 
@@ -1104,12 +1107,38 @@ fn leave_loop(inout lc: Lc, to_exit: bool) {
     lc.dead = true;
 }
 
+fn option_exit(in c: Ctx, expr: Ex) -> bool {
+    if expr.kind != X_TRY || expr.b == 0 {
+        return false;
+    }
+    let result = n32(wrapping_sub(expr.b, 1));
+    c.names.spells(c.types.name(result), in "Option".as_bytes())
+}
+
+fn has_option_exit(in a: Ast, in c: Ctx, id: u64) -> bool {
+    let expr = a.ex(id);
+    if option_exit(in c, expr) {
+        return true;
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, expr, inout kids);
+    for i in 0..kids.len() {
+        if let Option::Some(child) = kids.try_get(i) {
+            if has_option_exit(in a, in c, child) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn check_fn(
     inout c: Ctx,
     in a: Ast,
     func: FnR,
     in handles: ChunkSeq[u32],
-    region_active: bool
+    region_active: bool,
+    track_option_exits: bool
 ) -> LinearFault {
     let mut bounds = bounds_new();
     for i in 0..func.generic_count {
@@ -1130,6 +1159,7 @@ fn check_fn(
         handles: copy_u32s(in handles),
         region_labels: ChunkSeq::new[u32](),
         region_active: region_active,
+        track_option_exits: track_option_exits,
         guard_limit: NONE64,
     };
     if region_active {
@@ -1172,6 +1202,13 @@ fn check_functions(
     in handles: ChunkSeq[u32],
     region_active: bool
 ) -> LinearFault {
+    let mut option_exits = false;
+    for i in 0..a.exs.len() {
+        if option_exit(in c, a.ex(i)) {
+            option_exits = true;
+            break;
+        }
+    }
     if handles.len() == 0 && !region_active {
         let mut guarded = false;
         for i in 0..a.exs.len() {
@@ -1180,7 +1217,7 @@ fn check_functions(
                 break;
             }
         }
-        if !guarded {
+        if !guarded && !option_exits {
             return no_fault();
         }
     }
@@ -1189,7 +1226,8 @@ fn check_functions(
         if !func.has_body || func.body == NONE64 {
             continue;
         }
-        let fault = check_fn(inout c, in a, func, in handles, region_active);
+        let track_option_exits = option_exits && has_option_exit(in a, in c, func.body);
+        let fault = check_fn(inout c, in a, func, in handles, region_active, track_option_exits);
         if fault.code != LinearCode::None {
             return fault;
         }

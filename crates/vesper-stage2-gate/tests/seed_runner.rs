@@ -314,6 +314,47 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_option_try_returns_to_its_owner() {
+    with_large_stack(|| {
+        let dir = fresh("option-propagation");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn source(flag: bool) -> Option[u64] {
+    if flag { Option::Some(41) } else { Option::None }
+}
+fn answer(flag: bool) -> Option[u32] {
+    let value = source(flag)?;
+    Option::Some((value +% 1) as% u32)
+}
+fn main() -> u64 {
+    match (answer(true), answer(false)) {
+        (Option::Some(value), Option::None) => value :> u64,
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "some-and-none", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = r#"
+linear struct Ticket { id: u64 }
+fn illegal(value: Option[u64], sink ticket: Ticket) -> Option[u64] {
+    let n = value?;
+    let Ticket { id } = ticket;
+    Option::Some(n +% id)
+}
+fn main() -> u64 {
+    illegal(Option::None, sink Ticket { id: 1 }).unwrap_or(0)
+}
+"#;
+        let error = build(&compiler, &dir, "live-linear", invalid).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_expands_transparent_type_aliases() {
     with_large_stack(|| {
         let dir = fresh("transparent-type-aliases");

@@ -1070,7 +1070,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_TRY {
         let value = expr(inout l, ex.a);
         if ex.b != 0 {
-            return lower_result_return(inout l, ex, value);
+            return lower_try_return(inout l, ex, value);
         }
         let ops_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
@@ -1206,10 +1206,21 @@ fn lower_if(
     output
 }
 
-// A match on an early-return Result has a single continuation, the Ok arm.
-fn lower_result_return(inout l: L, ex: Ex, value: u32) -> u32 {
-    let ok = intern(inout l.ctx, "Result::Ok");
-    let err = intern(inout l.ctx, "Result::Err");
+// Only the Some or Ok arm continues. None exits without an error payload.
+fn lower_try_return(inout l: L, ex: Ex, value: u32) -> u32 {
+    let result = n32(wrapping_sub(ex.b, 1));
+    let option = intern(inout l.ctx, "Option");
+    let has_error = l.ctx.types.name(result) != option;
+    let ok = if has_error {
+        intern(inout l.ctx, "Result::Ok")
+    } else {
+        intern(inout l.ctx, "Option::Some")
+    };
+    let err = if has_error {
+        intern(inout l.ctx, "Result::Err")
+    } else {
+        intern(inout l.ctx, "Option::None")
+    };
     let field = intern(inout l.ctx, "0");
     let ok_block = new_block(inout l);
     let err_block = new_block(inout l);
@@ -1218,19 +1229,24 @@ fn lower_result_return(inout l: L, ex: Ex, value: u32) -> u32 {
     put(inout l, 2, Tag::Raw);
     try_pattern(inout l, ex, ok, field, NONE32);
     put(inout l, ok_block, Tag::Block);
-    try_pattern(inout l, ex, err, field, NONE32);
+    try_pattern(inout l, ex, err, if has_error { field } else { NONE32 }, NONE32);
     put(inout l, err_block, Tag::Block);
     set_term(inout l, l.cur_block, Term::Match, ops_start);
 
     l.cur_block = err_block;
-    let result = n32(wrapping_sub(ex.b, 1));
-    let err_ty = l.ctx.types.arg(result, 1);
-    let payload = bind_try_payload(inout l, ex, value, err, field, err_ty);
+    let payload = if has_error {
+        let err_ty = l.ctx.types.arg(result, 1);
+        bind_try_payload(inout l, ex, value, err, field, err_ty)
+    } else {
+        NONE32
+    };
     let data_at = l.operands.len();
     put(inout l, w(err), Tag::Name);
-    put(inout l, 1, Tag::Raw);
-    put(inout l, w(field), Tag::Name);
-    put(inout l, w(payload), Tag::Value);
+    put(inout l, if has_error { 1 } else { 0 }, Tag::Raw);
+    if has_error {
+        put(inout l, w(field), Tag::Name);
+        put(inout l, w(payload), Tag::Value);
+    }
     let wrapped = emit_at(inout l, Op::Data, data_at, ex.s0, ex.s1, result);
     let exit_at = l.operands.len();
     put(inout l, w(wrapped), Tag::Value);
@@ -1249,8 +1265,12 @@ fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
     put(inout l, ex.s0, Tag::Raw);
     put(inout l, ex.s1, Tag::Raw);
     put(inout l, w(constructor), Tag::Name);
-    // Positional constructor with one payload.
+    // Positional constructor, with one payload when a field is present.
     put(inout l, 0, Tag::Raw);
+    if field == NONE32 {
+        put(inout l, 0, Tag::Raw);
+        return;
+    }
     put(inout l, 1, Tag::Raw);
     put(inout l, w(field), Tag::Name);
     let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
