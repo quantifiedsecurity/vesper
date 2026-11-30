@@ -3,7 +3,7 @@
 // variable; search exhaustion or an unavailable ground term is inconclusive.
 use @vesper/cert::quantified::{Schema, Instance, valid_schema, valid_terms, check_instance, check};
 use @vesper/cert::theory::{Terms, Refutation};
-use self::cdcl::{begin, solve, assume_clause, SAT, UNSAT};
+use self::cdcl::{Session, begin, solve, assume_batch_member, SAT, UNSAT};
 use self::dpll::LITERAL_RADIX;
 
 pub struct Witness {
@@ -162,20 +162,50 @@ fn violated_clause(
     Option::Some(clause)
 }
 
-fn next_instance(
+const DEFAULT_BATCH_SIZE: u64 = 85;
+
+fn same_clause(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if at(in left, i) != at(in right, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ordered_index(index: u64, count: u64, reverse: bool) -> u64 {
+    if reverse {
+        wrapping_sub(wrapping_sub(count, 1), index)
+    } else {
+        index
+    }
+}
+
+fn add_instances(
     in t: Terms,
     in sorts: ChunkSeq[u64],
     in axioms: ChunkSeq[Schema],
     in model: ChunkSeq[u64],
-    inout remaining: u64
-) -> Option[Instance] {
-    for i in 0..axioms.len() {
+    inout remaining: u64,
+    inout session: Session,
+    inout instances: ChunkSeq[Instance],
+    limit: u64,
+    batch_size: u64,
+    reverse: bool
+) -> bool {
+    let start = instances.len();
+    for k in 0..axioms.len() {
+        let i = ordered_index(k, axioms.len(), reverse);
         match axioms.try_get(i) {
             Option::Some(s) => {
-                for g in 0..sorts.len() {
+                for j in 0..sorts.len() {
                     if !spend(inout remaining) {
-                        return Option::None;
+                        return instances.len() > start;
                     }
+                    let g = ordered_index(j, sorts.len(), reverse);
                     let image = match ground_image(in t, in sorts, in s, g, inout remaining) {
                         Option::Some(v) => v,
                         Option::None => continue,
@@ -191,15 +221,36 @@ fn next_instance(
                         Option::None => continue,
                     };
                     let instance = Instance { axiom: i, image: image, clause: clause };
-                    if check_instance(in t, in sorts, in s, in instance) {
-                        return Option::Some(instance);
+                    let mut duplicate = false;
+                    for previous in start..instances.len() {
+                        if !spend(inout remaining) {
+                            return instances.len() > start;
+                        }
+                        match instances.try_get(previous) {
+                            Option::Some(v) => if same_clause(in v.clause, in instance.clause) {
+                                duplicate = true;
+                                break;
+                            },
+                            Option::None => return false,
+                        }
+                    }
+                    if !duplicate && check_instance(in t, in sorts, in s, in instance) {
+                        if !assume_batch_member(inout session, in instance.clause) {
+                            return false;
+                        }
+                        instances.push(sink instance);
+                        if instances.len() >= limit
+                            || wrapping_sub(instances.len(), start) >= batch_size
+                        {
+                            return true;
+                        }
                     }
                 }
             },
-            Option::None => return Option::None,
+            Option::None => return false,
         }
     }
-    Option::None
+    instances.len() > start
 }
 
 pub fn refute(
@@ -212,7 +263,33 @@ pub fn refute(
     match_budget: u64,
     search_budget: u64
 ) -> Option[Witness] {
-    if !valid_terms(in t, in sorts) {
+    refute_scheduled(
+        in input,
+        in offsets,
+        in t,
+        in sorts,
+        in axioms,
+        instance_limit,
+        match_budget,
+        search_budget,
+        DEFAULT_BATCH_SIZE,
+        false
+    )
+}
+
+pub fn refute_scheduled(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64,
+    batch_size: u64,
+    reverse: bool
+) -> Option[Witness] {
+    if batch_size == 0 || !valid_terms(in t, in sorts) {
         return Option::None;
     }
     for i in 0..axioms.len() {
@@ -250,20 +327,20 @@ pub fn refute(
         if r#out.status != SAT || instance_limit <= instances.len() {
             return Option::None;
         }
-        let instance = match next_instance(
+        if !add_instances(
             in t,
             in sorts,
             in axioms,
             in r#out.model,
-            inout remaining
+            inout remaining,
+            inout session,
+            inout instances,
+            instance_limit,
+            batch_size,
+            reverse
         ) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        if !assume_clause(inout session, in instance.clause) {
             return Option::None;
         }
-        instances.push(sink instance);
     }
 }
 
@@ -392,5 +469,64 @@ test {
         axioms.push(universal());
         refute(in one(3), in ends, in t, in sorts, in axioms, 1, 0, 128) == Option::None
             && refute(in one(2), in ends, in t, in sorts, in axioms, 1, 128, 128) == Option::None
+    }
+    fn test_batched_trigger_orders_replay_against_one_vc() -> bool {
+        let mut t = terms();
+        t.symbols.push(11);
+        t.symbols.push(20);
+        t.offsets.push(1);
+        t.offsets.push(2);
+        t.children.push(2);
+        t.atom_left.push(3);
+        t.atom_right.push(2);
+        let mut sorts = two(1, 1);
+        sorts.push(1);
+        sorts.push(1);
+        let mut axioms = ChunkSeq::new[Schema]();
+        axioms.push(universal());
+        axioms.push(universal());
+        let input = two(3, 5);
+        let mut ends = two(0, 1);
+        ends.push(2);
+        for direction in 0..2 {
+            let reverse = direction != 0;
+            let witness = match refute_scheduled(
+                in input,
+                in ends,
+                in t,
+                in sorts,
+                in axioms,
+                4,
+                1024,
+                128,
+                4,
+                reverse
+            ) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if witness.instances.len() != 2
+                || !check(
+                    in input,
+                    in ends,
+                    in t,
+                    in sorts,
+                    in axioms,
+                    in witness.instances,
+                    in witness.proof
+                )
+            {
+                return false;
+            }
+            match witness.instances.try_get(0) {
+                Option::Some(v) =>
+                    if v.axiom != direction || at(in v.clause, 0) != (if reverse { 4 } else { 2 })
+                {
+                    return false;
+                },
+                Option::None => return false,
+            }
+        }
+        true
     }
 }
