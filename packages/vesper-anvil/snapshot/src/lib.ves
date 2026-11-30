@@ -1,7 +1,13 @@
-use @vesper-std/hash::blake3::{Digest, blake3};
-use @vesper-std/fs::sys::{os_close, os_write};
+use @vesper-std/fmt::{write_u64};
+use @vesper-std/fs::{already_exists, remove_staged};
+use @vesper-std/hash::blake3::{Digest, blake3, blake3_new, digest_hex};
+use @vesper-std/fs::sys::{
+    os_close, os_create_private, os_file_id, os_open_nofollow, os_read, os_rename, os_sync,
+    os_sync_dir, os_unique, os_word_kind, os_write
+};
 
 const PAGE_BYTES: u64 = 4096;
+const LAST_TEMPORARY_SUFFIX: u64 = 4294967295;
 const MAX_SNAPSHOT_PAGES: u64 = 1048576;
 const MFD_CLOEXEC: u32 = 1;
 const MFD_ALLOW_SEALING: u32 = 2;
@@ -21,25 +27,33 @@ pub linear struct Snapshot {
     identity: Digest,
 }
 
+fn new_backing() -> i32 eff [Ffi[SnapshotMem]] {
+    match SnapshotMem::memfd_create(
+        in "anvil-snapshot".as_bytes(),
+        MFD_CLOEXEC | MFD_ALLOW_SEALING
+    ) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => -1,
+    }
+}
+
+fn seal_backing(fd: i32) -> bool eff [Ffi[SnapshotMem]] {
+    let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    SnapshotMem::fcntl(fd, F_ADD_SEALS, seals) == 0
+}
+
 /// Capture a page-aligned quiesced RAM image into an immutable Linux memfd.
 pub fn seal(in memory: Slice[u8]) -> Option[Snapshot] eff [Ffi[SnapshotMem], Ffi[StdFs]] {
     let pages = memory.len() / PAGE_BYTES;
     if pages == 0 || pages > MAX_SNAPSHOT_PAGES || memory.len() % PAGE_BYTES != 0 {
         return Option::None;
     }
-    let fd = match SnapshotMem::memfd_create(
-        in "anvil-snapshot".as_bytes(),
-        MFD_CLOEXEC | MFD_ALLOW_SEALING
-    ) {
-        Result::Ok(fd) => fd,
-        Result::Err(_) => return Option::None,
-    };
+    let fd = new_backing();
     if fd < 0 {
         return Option::None;
     }
     let mut err: u64 = 0;
-    let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-    if os_write(fd, in memory, inout err) != 0 || SnapshotMem::fcntl(fd, F_ADD_SEALS, seals) < 0 {
+    if os_write(fd, in memory, inout err) != 0 || !seal_backing(fd) {
         os_close(fd);
         return Option::None;
     }
@@ -48,6 +62,120 @@ pub fn seal(in memory: Slice[u8]) -> Option[Snapshot] eff [Ffi[SnapshotMem], Ffi
 
 pub fn image_digest(in snapshot: Snapshot) -> Digest {
     snapshot.identity
+}
+
+pub copy struct ImageKey {
+    pub digest: Digest,
+    pub pages: u64,
+}
+
+fn object_path(in directory: Str, identity: Digest) -> String {
+    let mut path = String::new();
+    path.push_str(in directory);
+    path.push_str(in "/");
+    digest_hex(identity, inout path);
+    path
+}
+
+/// Publish sealed guest RAM under its digest in an existing trusted store directory.
+pub fn persist(
+    in directory: Str,
+    in snapshot: Snapshot
+) -> Option[ImageKey] eff [Ffi[StdFs], Ffi[SnapshotMem]] {
+    if directory.as_bytes().len() == 0 {
+        return Option::None;
+    }
+    let path = object_path(in directory, snapshot.identity);
+    let mut err: u64 = 0;
+    let mut attempt: u64 = 0;
+    let mut temporary = ChunkSeq::new[u8]();
+    let mut fd: i32 = -1;
+    loop {
+        temporary = ChunkSeq::new[u8]();
+        temporary.extend(in directory.as_bytes());
+        temporary.extend(in "/.anvil-ram-".as_bytes());
+        write_u64(inout temporary, os_unique(attempt));
+        fd = os_create_private(in temporary.as_slice(), inout err);
+        if fd >= 0 {
+            break;
+        }
+        if os_word_kind(err) != already_exists() || attempt >= LAST_TEMPORARY_SUFFIX {
+            return Option::None;
+        }
+        attempt = wrapping_add(attempt, 1);
+    }
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE_BYTES, 0);
+    let mut saved = true;
+    for index in 0..snapshot.pages {
+        if !read_page(in snapshot, index, inout page[0..PAGE_BYTES])
+            || os_write(fd, in page.as_slice(), inout err) != 0
+        {
+            saved = false;
+            break;
+        }
+    }
+    saved = saved && os_sync(fd, inout err) == 0;
+    os_close(fd);
+    if !saved || os_rename(in temporary.as_slice(), in path.as_bytes(), inout err) != 0 {
+        remove_staged(in temporary.as_slice());
+        return Option::None;
+    }
+    saved = os_sync_dir(in directory.as_bytes(), inout err) == 0;
+    if saved {
+        Option::Some(ImageKey { digest: snapshot.identity, pages: snapshot.pages })
+    } else {
+        Option::None
+    }
+}
+
+/// Only release the restored snapshot after checking both its extent and digest.
+pub fn restore(
+    in directory: Str,
+    key: ImageKey
+) -> Option[Snapshot] eff [Ffi[StdFs], Ffi[SnapshotMem]] {
+    if directory.as_bytes().len() == 0 || key.pages == 0 || key.pages > MAX_SNAPSHOT_PAGES {
+        return Option::None;
+    }
+    let path = object_path(in directory, key.digest);
+    let length = wrapping_mul(key.pages, PAGE_BYTES);
+    let mut err: u64 = 0;
+    let source = os_open_nofollow(in path.as_bytes(), inout err);
+    if source < 0 {
+        return Option::None;
+    }
+    let id = os_file_id(source, inout err);
+    if err != 0 || !id.regular || id.size != length {
+        os_close(source);
+        return Option::None;
+    }
+    let fd = new_backing();
+    if fd < 0 {
+        os_close(source);
+        return Option::None;
+    }
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE_BYTES, 0);
+    let mut hash = blake3_new();
+    let mut valid = true;
+    for index in 0..key.pages {
+        if os_read(source, inout page, 0, inout err) != PAGE_BYTES
+            || err != 0
+            || os_write(fd, in page.as_slice(), inout err) != 0
+        {
+            valid = false;
+            break;
+        }
+        hash.update(in page.as_slice());
+    }
+    page.truncate(1);
+    valid = valid && os_read(source, inout page, 0, inout err) == 0 && err == 0;
+    os_close(source);
+    if !valid || hash.finalize() != key.digest || !seal_backing(fd) {
+        os_close(fd);
+        return Option::None;
+    }
+    Option::Some(Snapshot { fd: fd, pages: key.pages, identity: key.digest })
 }
 
 /// Restore exactly one page without moving a shared file cursor.

@@ -1,9 +1,32 @@
-use @vesper-test/anvil-snapshot::{seal, close, clone_memory, close_clone};
+use @vesper-std/env::{arg};
+use @vesper-std/hash::blake3::{digest_hex};
+use @vesper-std/fs::{IoError, replace};
+use @vesper-test/anvil-snapshot::{
+    seal, close, ImageKey, clone_memory, close_clone, persist, restore
+};
 
-fn sibling_isolation() -> bool eff [Ffi[SnapshotMem], Ffi[StdFs]] {
+fn sibling_isolation(in directory: Str) -> bool eff [Ffi[SnapshotMem], Ffi[StdFs]] {
     let mut source = ChunkSeq::new[u8]();
     source.resize(8192, 91);
     let snapshot = match seal(in source.as_slice()) {
+        Option::Some(snapshot) => snapshot,
+        Option::None => return false,
+    };
+    let key = persist(in directory, in snapshot);
+    close(sink snapshot);
+    let key = match key {
+        Option::Some(key) => key,
+        Option::None => return false,
+    };
+    let wrong_extent = ImageKey { digest: key.digest, pages: wrapping_add(key.pages, 1) };
+    match restore(in directory, wrong_extent) {
+        Option::Some(unexpected) => {
+            close(sink unexpected);
+            return false;
+        },
+        Option::None => {},
+    }
+    let snapshot = match restore(in directory, key) {
         Option::Some(snapshot) => snapshot,
         Option::None => return false,
     };
@@ -28,9 +51,40 @@ fn sibling_isolation() -> bool eff [Ffi[SnapshotMem], Ffi[StdFs]] {
         && second.data.as_slice().try_get(4096) == Option::Some(91);
     close_clone(sink first);
     close_clone(sink second);
-    changed && isolated
+    if !changed || !isolated {
+        return false;
+    }
+    let mut path = String::new();
+    path.push_str(in directory);
+    path.push_str(in "/");
+    digest_hex(key.digest, inout path);
+    source.try_set(0, 37);
+    let replaced = handle Fail[IoError] in {
+        replace(in path.as_str(), in source.as_slice());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !replaced {
+        return false;
+    }
+    match restore(in directory, key) {
+        Option::Some(snapshot) => {
+            close(sink snapshot);
+            false
+        },
+        Option::None => true,
+    }
 }
 
-fn main() -> i64 eff [Ffi[SnapshotMem], Ffi[StdFs]] {
-    if sibling_isolation() { 0 } else { 1 }
+fn main() -> i64 eff [Ffi[SnapshotMem], Ffi[StdFs], Ffi[StdEnv]] {
+    match arg(1) {
+        Option::Some(directory) => if sibling_isolation(in directory.as_str()) {
+            0
+        } else {
+            1
+        },
+        Option::None => 1,
+    }
 }
