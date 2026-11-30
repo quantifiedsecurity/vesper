@@ -1,12 +1,13 @@
 // Check a conjunction of difference inequalities over mathematical Int.
 // A distinguished variable represents zero. All constraints depend only
 // on differences, so any model can be translated to put this variable at zero.
+use self::scalar_view::{ScalarDomain, domain, bounds};
 use self::boolean_contract::{Parser, Report, signature, unlocated, advance, kind, take, take_word};
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
-    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon
+    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_dot, k_at
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
 use @vesper/sundance::difference::{Edge, copy_edge};
@@ -17,7 +18,18 @@ const MAX_NESTING: u64 = 32;
 const MAX_CONSTRAINTS: u64 = 256;
 // Bound decimal conversion before allocating a mathematical integer.
 const MAX_LITERAL_DIGITS: u64 = 1234;
-pub const INT_TYPE: Str = "Int";
+const VIEW: Str = "view";
+
+pub fn take_domain(inout p: Parser, in src: Slice[u8]) -> bool {
+    match domain(in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)]) {
+        Option::Some(value) => {
+            p.integer_domains.push(sink value);
+            advance(inout p);
+            true
+        },
+        Option::None => false,
+    }
+}
 
 pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
     let mut colon = false;
@@ -28,11 +40,11 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
             return false;
         }
         if !trivia_kind(k) {
-            if colon
-                && src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)]
-                    .eq(in INT_TYPE.as_bytes())
-            {
-                return true;
+            if colon {
+                match domain(in src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)]) {
+                    Option::Some(_) => return true,
+                    Option::None => {},
+                }
             }
             colon = k == k_colon();
         }
@@ -44,7 +56,7 @@ struct Affine {
     coeff: ChunkSeq[i64],
     value: Int
 }
-fn parameter(inout p: Parser) -> Option[u64] {
+fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if kind(in p) != k_lower() {
         return Option::None;
     }
@@ -52,6 +64,22 @@ fn parameter(inout p: Parser) -> Option[u64] {
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(sym) {
             advance(inout p);
+            let projected = match p.integer_domains.try_get(i) {
+                Option::Some(value) => match value {
+                    ScalarDomain::MachineInterval(_, _) => true,
+                    ScalarDomain::MathematicalInteger => false,
+                },
+                Option::None => return Option::None,
+            };
+            if projected
+                && (!take(inout p, k_dot())
+                    || !(take(inout p, k_at())
+                        || (take_word(inout p, in src, in VIEW)
+                            && take(inout p, k_l_paren())
+                            && take(inout p, k_r_paren()))))
+            {
+                return Option::None;
+            }
             return Option::Some(i);
         }
     }
@@ -80,12 +108,12 @@ fn add(
                 return false;
             }
         } else if kind(in p) == k_lower() {
-            let x = match parameter(inout p) {
+            let x = match parameter(inout p, in src) {
                 Option::Some(v) => v,
                 Option::None => return false,
             };
             let column = if take(inout p, k_star()) {
-                let y = match parameter(inout p) {
+                let y = match parameter(inout p, in src) {
                     Option::Some(v) => v,
                     Option::None => return false,
                 };
@@ -191,6 +219,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         Option::None => return (String::new(), invalid),
     };
     let mut required = ChunkSeq::new[Edge]();
+    bounds(in p.integer_domains, inout required);
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
     loop {
