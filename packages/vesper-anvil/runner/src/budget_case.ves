@@ -6,18 +6,19 @@ use @vesper-std/fs::{
 use @vesper-std/process::{ProcCommand, arg as process_arg, command, release, spawn, wait};
 use @vesper-std/toml::{put_u64};
 use @vesper-test/anvil::{
-    ALLOCATION_CASE_FLAG, MAX_STACK_BYTES, STACK_CASE_FLAG, STACK_CASE_PREFIX_ARGS
+    BENCHMARK_CASE_FLAG, BENCHMARK_CASE_PREFIX_ARGS, MAX_STACK_BYTES, STACK_CASE_FLAG,
+    STACK_CASE_PREFIX_ARGS
 };
 use @vesper-test/anvil::artifact::{COMPILER_BINDING};
 use @vesper-test/blackbox::{CommandSpec, add_arg, absolute_path};
 use @vesper-test/blackbox::scratch::{reserve_directory};
 use self::stack_entry::{symbol};
-use self::allocation_case::{verify as verify_allocation};
+use self::measurement_case::{BenchLimits, verify as verify_benchmark};
 
 const ENTRY_ARG: u64 = 2;
 const BUDGET_ARG: u64 = 3;
-const TEST_ARG: u64 = 4;
-const PACKAGE_ARG: u64 = 5;
+const ZERO_ALLOC_ARG: u64 = 4;
+const MAX_CYCLES_ARG: u64 = 5;
 const STACK_ERROR: Str = "Anvil native stack verification failed\n";
 const ENTRY_ERROR: Str = "Anvil could not identify a unique native entry for the selected test\n";
 const HIR_LIMIT_BYTES: u64 = 16777216;
@@ -37,6 +38,16 @@ pub struct CaseBudgets {
     pub entry: String,
     pub stack_bytes: u64,
     pub zero_alloc: bool,
+    pub max_cycles: u64,
+}
+
+fn append_number(inout spec: CommandSpec, number: u64) -> bool eff [Ffi[StdProcess]] {
+    let mut digits = ChunkSeq::new[u8]();
+    put_u64(inout digits, number);
+    match String::from_utf8(in digits.as_slice()) {
+        Option::Some(text) => add_arg(inout spec, in text.as_str()) == Result::Ok(()),
+        Option::None => false,
+    }
 }
 
 pub fn prepend(
@@ -46,20 +57,19 @@ pub fn prepend(
     match stack {
         Option::None => true,
         Option::Some(case) => {
-            let flag = if case.zero_alloc {
-                ALLOCATION_CASE_FLAG
+            let benchmark = case.zero_alloc || case.max_cycles != 0;
+            let flag = if benchmark {
+                BENCHMARK_CASE_FLAG
             } else {
                 STACK_CASE_FLAG
             };
-            let mut digits = ChunkSeq::new[u8]();
-            put_u64(inout digits, case.stack_bytes);
-            match String::from_utf8(in digits.as_slice()) {
-                Option::Some(text) =>
-                    add_arg(inout spec, in flag) == Result::Ok(())
-                        && add_arg(inout spec, in case.entry.as_str()) == Result::Ok(())
-                        && add_arg(inout spec, in text.as_str()) == Result::Ok(()),
-                Option::None => false,
-            }
+            let allocation = if case.zero_alloc { "1" } else { "0" };
+            add_arg(inout spec, in flag) == Result::Ok(())
+                && add_arg(inout spec, in case.entry.as_str()) == Result::Ok(())
+                && append_number(inout spec, case.stack_bytes)
+                && (!benchmark
+                    || (add_arg(inout spec, in allocation) == Result::Ok(())
+                        && append_number(inout spec, case.max_cycles)))
         },
     }
 }
@@ -170,15 +180,25 @@ fn verified(
 }
 
 pub fn run_case(
-    zero_alloc: bool
+    benchmark: bool
 ) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let options = match benchmark_limits(benchmark) {
+        Option::Some(options) => options,
+        Option::None => return 1,
+    };
+    let prefix = if benchmark {
+        BENCHMARK_CASE_PREFIX_ARGS
+    } else {
+        STACK_CASE_PREFIX_ARGS
+    };
+    let test_arg = wrapping_add(1, prefix);
     let (compiler, temp, entry, requested, verb, package) = match (
         var(in COMPILER_BINDING),
         var(in "TMPDIR"),
         arg(ENTRY_ARG),
         arg(BUDGET_ARG),
-        arg(TEST_ARG),
-        arg(PACKAGE_ARG)
+        arg(test_arg),
+        arg(wrapping_add(test_arg, 1))
     ) {
         (
             Option::Some(c),
@@ -195,7 +215,7 @@ pub fn run_case(
         Result::Ok(bytes) => bytes,
         Result::Err(_) => return 1,
     };
-    if (bytes == 0 && !zero_alloc)
+    if (bytes == 0 && !benchmark)
         || bytes > MAX_STACK_BYTES
         || !verb.as_bytes().eq(in "test".as_bytes())
         || !absolute_path(in compiler.as_bytes())
@@ -230,12 +250,13 @@ pub fn run_case(
                     write_stderr(in STACK_ERROR.as_bytes());
                     false
                 } else {
-                    !zero_alloc
-                        || verify_allocation(
+                    !benchmark
+                        || verify_benchmark(
                             in compiler.as_str(),
                             in package.as_str(),
                             in name.as_str(),
-                            in scratch.as_str()
+                            in scratch.as_str(),
+                            options
                         )
                 }
             },
@@ -253,10 +274,33 @@ pub fn run_case(
         return 1;
     }
     let mut test = command(in compiler.as_str());
-    for index in wrapping_add(1, STACK_CASE_PREFIX_ARGS)..arg_count() {
+    for index in test_arg..arg_count() {
         if let Option::Some(value) = arg(index) {
             process_arg(inout test, in value.as_str());
         }
     }
     child_status(sink test)
+}
+
+fn benchmark_limits(benchmark: bool) -> Option[BenchLimits] eff [Ffi[StdEnv]] {
+    if !benchmark {
+        return Option::Some(BenchLimits { zero_alloc: false, max_cycles: 0 });
+    }
+    match (arg(ZERO_ALLOC_ARG), arg(MAX_CYCLES_ARG)) {
+        (Option::Some(allocation), Option::Some(cycles)) => {
+            let zero_alloc = allocation.as_bytes().eq(in "1".as_bytes());
+            if !zero_alloc && !allocation.as_bytes().eq(in "0".as_bytes()) {
+                return Option::None;
+            }
+            match parse_u64_str(in cycles.as_str()) {
+                Result::Ok(limit) => if zero_alloc || limit != 0 {
+                    Option::Some(BenchLimits { zero_alloc: zero_alloc, max_cycles: limit })
+                } else {
+                    Option::None
+                },
+                Result::Err(_) => Option::None,
+            }
+        },
+        _ => Option::None,
+    }
 }
