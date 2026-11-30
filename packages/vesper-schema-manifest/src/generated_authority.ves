@@ -1,0 +1,109 @@
+use self::plan::{Plan, Span};
+
+fn contains_effect(
+    in text: Slice[u8],
+    in allowed: Slice[Span],
+    in name: Slice[u8],
+    inout remaining: u64
+) -> bool {
+    for candidate in allowed {
+        if name.len() > remaining
+            || candidate.start >= candidate.end
+            || candidate.end > text.len()
+        {
+            return false;
+        }
+        remaining = wrapping_sub(remaining, name.len());
+        if text[candidate.start..candidate.end].eq(in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Check the compiler's inferred capability names for one generated module.
+// Used spans index names and must contain canonical effect names supplied by
+// the semantic checker. Every effect must be allowed by both the selected
+// step and the package. The budget charges the effect-name length for each
+// comparison. This check also works for declarations with no effects.
+pub fn generated_effects_confined(
+    in plan: Plan,
+    step_index: u64,
+    in names: Slice[u8],
+    in used: Slice[Span],
+    max_compare_bytes: u64
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if step.effects_start > step.effects_end || step.effects_end > plan.effects.len() {
+        return false;
+    }
+    let declared = plan.effects[step.effects_start..step.effects_end];
+    let mut remaining = max_compare_bytes;
+    for effect in used {
+        if effect.start >= effect.end || effect.end > names.len() {
+            return false;
+        }
+        let name = names[effect.start.. effect.end];
+        if !contains_effect(in plan.text.as_slice(), in declared, in name, inout remaining)
+            || !contains_effect(
+                in plan.text.as_slice(),
+                in plan.capability_ceiling.as_slice(),
+                in name,
+                inout remaining
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    use self::plan::{read_plan};
+
+    fn manifest() -> Option[Plan] {
+        let source = "[package]\ncapability_ceiling=[\"Net\",\"Auth\",\"Fail\"]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"e\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[\"Auth\",\"Fail\"]\n";
+        read_plan(in source.as_bytes(), 512, 1, 8, 512)
+    }
+
+    fn test_requires_both_manifest_effect_bounds() -> bool {
+        let mut plan = match manifest() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let names = "AuthNetFail";
+        let mut used = ChunkSeq::new[Span]();
+        used.push(Span { start: 0, end: 4 });
+        if !generated_effects_confined(in plan, 0, in names.as_bytes(), in used.as_slice(), 12)
+            || generated_effects_confined(in plan, 0, in names.as_bytes(), in used.as_slice(), 11)
+        {
+            return false;
+        }
+        used.push(Span { start: 4, end: 7 });
+        if generated_effects_confined(in plan, 0, in names.as_bytes(), in used.as_slice(), 32) {
+            return false;
+        }
+        used.truncate(1);
+        plan.capability_ceiling.clear();
+        !generated_effects_confined(in plan, 0, in names.as_bytes(), in used.as_slice(), 32)
+    }
+
+    fn test_rejects_invalid_ranges_and_unknown_steps() -> bool {
+        let plan = match manifest() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let names = "Auth";
+        let mut used = ChunkSeq::new[Span]();
+        if !generated_effects_confined(in plan, 0, in names.as_bytes(), in used.as_slice(), 0)
+            || generated_effects_confined(in plan, 1, in names.as_bytes(), in used.as_slice(), 0)
+        {
+            return false;
+        }
+        used.push(Span { start: 0, end: 5 });
+        !generated_effects_confined(in plan, 0, in names.as_bytes(), in used.as_slice(), 32)
+    }
+}
