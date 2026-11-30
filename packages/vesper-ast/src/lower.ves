@@ -21,7 +21,7 @@
 
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
-    ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST, STRUCT_BASE
+    ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST, OR_PATTERN, STRUCT_BASE
 };
 use self::{
     Ast, ast_clone_in_heap, ast_new, none, ListRef, Lit, ExprNode, PatNode, TypeNode, StmtNode,
@@ -31,7 +31,7 @@ use self::{
     UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING,
     LIT_INT, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL,
     FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_BINARY,
-    PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME, DYN_TYPE_NAME
+    PAT_CONSTRUCTOR, PAT_RANGE, EX_TUPLE, EX_IF, PROJECTION_TYPE_NAME, DYN_TYPE_NAME
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
@@ -149,9 +149,7 @@ pub struct L {
     evpos: ChunkSeq[u32],
     evc: u64,
     desync: u64,
-    // Token weight of the or-pattern bodies copied so far
-    // (`Parser::expansion`, `OR_PATTERN_EXPANSION`).
-    expansion: u64,
+    allow_or_pattern: bool,
     // Whether the last `declaration` was `pub` (its tuple's `bool`).
     decl_public: bool,
     buf: String,
@@ -2544,12 +2542,6 @@ pub fn type_leaves(in a: Ast, t: u32) -> u64 {
     if sum == 0 { 1 } else { sum }
 }
 
-// `OR_PATTERN_EXPANSION`: the token weight or-pattern alternatives may
-// copy in one parse.
-fn or_pattern_expansion() -> u64 {
-    262144
-}
-
 pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
     let s = wrapping_add(a, b);
     if s < a { 18446744073709551615 } else { s }
@@ -3573,32 +3565,18 @@ fn match_expr(inout l: L) -> u32 {
             break;
         }
         let before = l.pos;
-        // `p | q => e`: one arm per alternative, sharing the body.
-        let alts = mark(in l);
-        let first = pattern(inout l);
-        push(inout l, first);
-        loop {
-            if !eat(inout l, k_pipe()) {
-                break;
-            }
-            let alt = pattern(inout l);
-            push(inout l, alt);
-        }
+        let previous = l.allow_or_pattern;
+        l.allow_or_pattern = true;
+        let arm = pattern(inout l);
+        l.allow_or_pattern = previous;
         let outer = vals_mark(in l);
-        for i in alts..l.stk.len() {
-            let pat = u32_at(in l.stk, i);
-            bind_pattern(inout l, pat);
-        }
-        let guard_start = l.pos;
-        let expanded = l.expansion;
+        bind_pattern(inout l, arm);
         let guard = if eat(inout l, k_if()) {
             restricted(inout l)
         } else {
             none()
         };
-        let guard_tokens = wrapping_sub(l.pos, guard_start);
         expect(inout l, k_fat_arrow());
-        let body_start = l.pos;
         let body = expr(inout l);
         let block_body = ex(in l, body).kind == EX_BLOCK;
         let body = if guard == none() {
@@ -3610,26 +3588,8 @@ fn match_expr(inout l: L) -> u32 {
             mk(inout l, EX_IF, start, end, guard, body, fallback)
         };
         vals_restore(inout l, outer);
-        let n = wrapping_sub(l.stk.len(), alts);
-        let weight = saturating_add_u64(
-            saturating_add_u64(guard_tokens, wrapping_sub(l.pos, body_start)),
-            wrapping_sub(l.expansion, expanded)
-        );
-        let copies = saturating_mul_u64(weight, wrapping_sub(n, 1));
-        l.expansion = saturating_add_u64(l.expansion, copies);
-        let mut keep = n;
-        if l.expansion > or_pattern_expansion() {
-            keep = 1;
-        }
-        let mut pats = ChunkSeq::new[u32]();
-        for i in alts..wrapping_add(alts, keep) {
-            pats.push(u32_at(in l.stk, i));
-        }
-        l.stk.truncate(alts);
-        for i in 0..pats.len() {
-            push(inout l, u32_at(in pats, i));
-            push(inout l, body);
-        }
+        push(inout l, arm);
+        push(inout l, body);
         if !eat(inout l, k_comma()) && !at(in l, k_r_brace()) && !(block_body && l.pos > before) {
             break;
         }
@@ -4574,6 +4534,29 @@ fn pattern_list(inout l: L, end: u8) -> u32 {
 }
 
 fn pattern(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    let first = pattern_range(inout l);
+    if !l.allow_or_pattern || !eat(inout l, k_pipe()) {
+        return first;
+    }
+    let entries = mark(in l);
+    let label = l.s.empty;
+    push(inout l, label);
+    push(inout l, first);
+    loop {
+        let child = pattern_range(inout l);
+        push(inout l, label);
+        push(inout l, child);
+        if !eat(inout l, k_pipe()) {
+            break;
+        }
+    }
+    let fields = list_from(inout l, entries);
+    let name = l.ast.names.intern(in OR_PATTERN).id();
+    mkp(inout l, PAT_CONSTRUCTOR, start, l.last, name, fields, 0)
+}
+
+fn pattern_range(inout l: L) -> u32 {
     let first = pattern_atom(inout l);
     if !eat(inout l, k_dot_dot_eq()) {
         return first;
@@ -5030,7 +5013,7 @@ pub fn lower_source_perm(
         evpos: ChunkSeq::new[u32](),
         evc: 0,
         desync: out_desync,
-        expansion: 0,
+        allow_or_pattern: false,
         decl_public: false,
         buf: String::new(),
         s: out_s,
@@ -5099,7 +5082,7 @@ fn lower_core_source(in source: Str, include_tests: bool, defer_constants: bool)
         evpos: ChunkSeq::new[u32](),
         evc: 0,
         desync: 0,
-        expansion: 0,
+        allow_or_pattern: false,
         decl_public: false,
         buf: String::new(),
         s: s,
@@ -5197,7 +5180,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         evpos: ChunkSeq::new[u32](),
         evc: 0,
         desync: 0,
-        expansion: 0,
+        allow_or_pattern: false,
         decl_public: false,
         buf: String::new(),
         s: s,

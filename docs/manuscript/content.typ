@@ -455,7 +455,7 @@ ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
 
 MatchExpr      ::= 'match' HeaderExpr '{' MatchArm* '}' ;
-MatchArm       ::= Pat ( '|' Pat )* ( 'if' HeaderExpr )? '=>' Expr ','? ;
+MatchArm       ::= Pat ( 'if' HeaderExpr )? '=>' Expr ','? ;
 IfExpr         ::= 'if' CondHead Block ( 'else' ( IfExpr | Block ) )? ;
 CondHead       ::= HeaderExpr | 'let' Pat '=' HeaderExpr ;
 LoopExpr       ::= 'loop' Block ;
@@ -513,7 +513,8 @@ PathRoot       ::= ( UseRoot | LowerIdent ) '::' ( LowerIdent '::' )* ;
 FloatBitPath   ::= ( 'f32' | 'f64' ) '::' 'from_bits' ;
 
 (* ==================== 7. PATTERNS & LEXICAL TOKENS ===================== *)
-Pat            ::= '_' | LowerIdent | Literal | '(' PatList? ')' | PatternSugar
+Pat            ::= PatAtom ( '|' PatAtom )* ;      (* alternatives only in match arms *)
+PatAtom        ::= '_' | LowerIdent | Literal | '(' PatList? ')' | PatternSugar
                  | Path ( '(' PatList? ')' | '{' FieldPatList? '}' )?
                  | RangeBound '..=' RangeBound ;
 RangeBound     ::= '-'? IntLit | CharacterLit | ByteLit | Path ;
@@ -595,7 +596,7 @@ during declaration collection and type checking.
 
 *Inclusive integer patterns.* A match pattern `LOW..=HIGH` includes both endpoints. Each endpoint is an integer, character or byte literal, or a visible folded integer constant. Explicit literal kinds must match the integer scrutinee type. Both endpoint values must fit that type, and the first must be no greater than the last. Intervals may occur inside a constructor or tuple pattern, as in `Some(b'0'..=b'9')`. A match still needs a fallback that covers the integer payload. The compiler compares the bounds directly.
 
-*Or-patterns.* A `match` arm `p1 | p2 | ... => e` has one or more alternatives: it means exactly the arms `p1 => e`, `p2 => e`, ... in that order, so the value takes the first alternative that matches, every alternative counts toward exhaustiveness, and the body is checked once per alternative, with that alternative's bindings. Every alternative must bind the same names at the same types (`E0214`); a diagnostic in the shared body is reported once. `|` separates alternatives only at the top of an arm's pattern: nested or-patterns (`Some(1 | 2)`), a leading `|` and guards are not part of the grammar. _Current implementation:_ backends see one arm per alternative, so the body's code is emitted once per alternative; the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not accept or-patterns.
+*Or-patterns.* A `match` pattern can use `p1 | p2` at the top level or inside a tuple or constructor, as in `Some(1 | 2)`. The first matching alternative supplies the arm's bindings. Children are tested in source order, with later children varying first when they have independent choices. All alternatives must bind the same names at the same types and modes (`E0214`). An unguarded arm contributes every alternative to exhaustiveness. A guarded arm evaluates its condition once after the first matching alternative. A false guard proceeds to the next arm and leaves the scrutinee available there. The compiler joins the successful alternatives into one guard and one body, checking and emitting each once. A pattern product whose expanded rows exceed the coverage limit is rejected with `E0214`.
 
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
@@ -662,7 +663,7 @@ A handler with a comma-separated head lists the effects it discharges in that sc
 
 ==== Control flow, patterns and updates
 
-Extend the integer interval syntax with an exclusive upper bound written `..`. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
+Extend the integer interval syntax with an exclusive upper bound written `..`.
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
 

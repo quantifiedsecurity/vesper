@@ -722,13 +722,19 @@ fn slot_name(inout l: L, in prefix: Str, number: u32, src: u32, in suffix: Str) 
 // The words of pattern `pattern_id`; with `rename`, `rename_pattern` at type
 // `ty` (bindings get fresh slots, recorded in `names` and `locals`).
 fn pattern(inout l: L, pattern_id: u64, ty: u32, rename: bool) {
+    pattern_with_slots(inout l, pattern_id, ty, rename, false);
+}
+
+fn pattern_with_slots(inout l: L, pattern_id: u64, ty: u32, rename: bool, reuse: bool) {
     let pat = l.ast.pt(pattern_id);
     put(inout l, widen_u64(pat.kind), Tag::Raw);
     put(inout l, pat.s0, Tag::Raw);
     put(inout l, pat.s1, Tag::Raw);
     if pat.kind == Pat::Bind {
         let src = n32(pat.a);
-        if rename {
+        if rename && reuse {
+            put(inout l, w(alias_of(in l, src)), Tag::Name);
+        } else if rename {
             let slot_id = fresh(inout l);
             let unique = slot_name(inout l, "$slot", slot_id, src, "");
             set_alias(inout l, src, unique);
@@ -751,7 +757,7 @@ fn pattern(inout l: L, pattern_id: u64, ty: u32, rename: bool) {
             let child_id = l.ast.px(add(pat.b, i));
             if i < ty_arity {
                 let elem_ty = l.ctx.types.arg(ty, i);
-                pattern(inout l, child_id, elem_ty, true);
+                pattern_with_slots(inout l, child_id, elem_ty, true, reuse);
             } else {
                 pattern(inout l, child_id, 0, false);
             }
@@ -788,7 +794,7 @@ fn pattern(inout l: L, pattern_id: u64, ty: u32, rename: bool) {
             } else {
                 let decl_ty = l.ctx.world.field(w(field_index)).ty;
                 let field_ty = substitute(inout l.ctx.types, decl_ty, in vars);
-                pattern(inout l, child_id, field_ty, true);
+                pattern_with_slots(inout l, child_id, field_ty, true, reuse);
             }
         }
     }
@@ -1282,11 +1288,39 @@ fn guard_match_read(inout l: L, slot: u32, value: u32, pass: u8, source: Ex) -> 
     }
 }
 
-fn guard_match_bind(inout l: L, pat: u64, value: u32, ty: u32, span: Ex) {
+fn guard_match_bind(inout l: L, pat: u64, value: u32, ty: u32, span: Ex, reuse: bool) {
     let ops = l.operands.len();
     put(inout l, w(value), Tag::Value);
-    pattern(inout l, pat, ty, true);
+    pattern_with_slots(inout l, pat, ty, true, reuse);
     let _bind = emit(inout l, Op::Bind, ops, span.s0, span.s1);
+}
+
+// Dispatch a contiguous group of pattern rows sharing the same source body.
+fn match_group_dispatch(
+    inout l: L,
+    ex: Ex,
+    start: u64,
+    end: u64,
+    value: u32,
+    fallback: u64
+) -> u64 {
+    let first = l.blocks.len();
+    for i in start..end {
+        let _arm = new_block(inout l);
+    }
+    let ops = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    put(inout l, inc(wrapping_sub(end, start)), Tag::Raw);
+    for i in start..end {
+        pattern(inout l, l.ast.match_pattern(ex, i), 0, false);
+        put(inout l, add(first, wrapping_sub(i, start)), Tag::Block);
+    }
+    put(inout l, w(Pat::Wild), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    put(inout l, fallback, Tag::Block);
+    set_term(inout l, l.cur_block, Term::Match, ops);
+    first
 }
 
 fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
@@ -1316,57 +1350,60 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
 
     let mut start: u64 = 0;
     while start < ex.n {
-        let first = l.ast.ex(l.ast.x(add(ex.b, inc(wrapping_mul(start, 2)))));
+        let body = l.ast.match_body(ex, start);
         let mut end = inc(start);
-        while end < ex.n {
-            let next = l.ast.ex(l.ast.x(add(ex.b, inc(wrapping_mul(end, 2)))));
-            if next.s0 != first.s0 || next.s1 != first.s1 {
-                break;
-            }
+        while end < ex.n && l.ast.match_body(ex, end) == body {
             end = inc(end);
         }
         let next_group = new_block(inout l);
         let probe = guard_match_read(inout l, slot, value, TyPass::In, source);
-        let first_arm = l.blocks.len();
-        for i in start..end {
-            let _arm = new_block(inout l);
-        }
-        let ops = l.operands.len();
-        put(inout l, w(probe), Tag::Value);
-        put(inout l, inc(wrapping_sub(end, start)), Tag::Raw);
-        for i in start..end {
-            pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), 0, false);
-            put(inout l, add(first_arm, wrapping_sub(i, start)), Tag::Block);
-        }
-        put(inout l, w(Pat::Wild), Tag::Raw);
-        put(inout l, ex.s0, Tag::Raw);
-        put(inout l, ex.s1, Tag::Raw);
-        put(inout l, next_group, Tag::Block);
-        set_term(inout l, l.cur_block, Term::Match, ops);
-
+        let mut first_arm = match_group_dispatch(inout l, ex, start, end, probe, next_group);
+        let body = if l.ast.guarded_arm(body) {
+            let guard = new_block(inout l);
+            let arm = l.ast.ex(body);
+            for i in start..end {
+                l.cur_block = add(first_arm, wrapping_sub(i, start));
+                guard_match_bind(
+                    inout l,
+                    l.ast.match_pattern(ex, i),
+                    probe,
+                    value_ty,
+                    arm,
+                    i != start
+                );
+                jump(inout l, l.cur_block, guard, NONE32);
+            }
+            l.cur_block = guard;
+            let condition = expr(inout l, arm.a);
+            let accepted = new_block(inout l);
+            branch(inout l, l.cur_block, condition, accepted, next_group);
+            l.cur_block = accepted;
+            restore(inout l, mark);
+            // The guard leaves the scrutinee unchanged. Select the same row
+            // before transferring ownership of its bindings.
+            first_arm = match_group_dispatch(inout l, ex, start, end, probe, next_group);
+            arm.b
+        } else {
+            body
+        };
+        let body_block = new_block(inout l);
+        let span = l.ast.ex(body);
         for i in start..end {
             l.cur_block = add(first_arm, wrapping_sub(i, start));
-            restore(inout l, mark);
-            let row = add(ex.b, wrapping_mul(i, 2));
-            let pat = l.ast.x(row);
-            let body = l.ast.x(inc(row));
-            let arm = l.ast.ex(body);
-            let body = if l.ast.guarded_arm(body) {
-                guard_match_bind(inout l, pat, probe, value_ty, arm);
-                let condition = expr(inout l, arm.a);
-                let accepted = new_block(inout l);
-                branch(inout l, l.cur_block, condition, accepted, next_group);
-                l.cur_block = accepted;
-                restore(inout l, mark);
-                arm.b
-            } else {
-                body
-            };
             let owned = guard_match_read(inout l, slot, value, TyPass::Sink, source);
-            guard_match_bind(inout l, pat, owned, value_ty, l.ast.ex(body));
-            let output = expr(inout l, body);
-            jump(inout l, l.cur_block, join, output);
+            guard_match_bind(
+                inout l,
+                l.ast.match_pattern(ex, i),
+                owned,
+                value_ty,
+                span,
+                i != start
+            );
+            jump(inout l, l.cur_block, body_block, NONE32);
         }
+        l.cur_block = body_block;
+        let output = expr(inout l, body);
+        jump(inout l, l.cur_block, join, output);
         l.cur_block = next_group;
         restore(inout l, mark);
         start = end;
@@ -1376,10 +1413,13 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
 }
 
 fn lower_match(inout l: L, ex: Ex) -> u32 {
+    let mut previous: u64 = NONE64;
     for i in 0..ex.n {
-        if l.ast.guarded_arm(l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))))) {
+        let body = l.ast.match_body(ex, i);
+        if body == previous || l.ast.guarded_arm(body) {
             return lower_guarded_match(inout l, ex);
         }
+        previous = body;
     }
     let value = expr(inout l, ex.a);
     let join = new_block(inout l);
@@ -2314,10 +2354,12 @@ fn free_walk(inout l: L, id: u64, inout out: ChunkSeq[u64]) {
     } else if kind == X_MATCH {
         free_walk(inout l, ex.a, inout out);
         for i in 0..ex.n {
-            let item_at = add(ex.b, wrapping_mul(i, 2));
+            if !l.ast.first_match_row(ex, i) {
+                continue;
+            }
             let mark = l.free_bound_trail.len();
-            free_pattern(inout l, l.ast.x(item_at));
-            free_walk(inout l, l.ast.x(inc(item_at)), inout out);
+            free_pattern(inout l, l.ast.match_pattern(ex, i));
+            free_walk(inout l, l.ast.match_body(ex, i), inout out);
             free_unbind(inout l, mark);
         }
     } else if kind == X_FOR {

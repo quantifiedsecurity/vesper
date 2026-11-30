@@ -55,7 +55,7 @@ fn parser<'a>(
         halted: false,
         halt_kind: None,
         expr_heights: Default::default(),
-        expansion: 0,
+        allow_or_pattern: false,
         editor: false,
         site_limit: 0,
         site_exhausted: false,

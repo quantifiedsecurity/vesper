@@ -743,6 +743,15 @@ impl Lower<'_> {
         Some(p)
     }
     fn rename_pattern(&mut self, p: &Pattern, ty: &Type) -> Pattern {
+        self.rename_pattern_with_slots(p, ty, None)
+    }
+
+    fn rename_pattern_with_slots(
+        &mut self,
+        p: &Pattern,
+        ty: &Type,
+        slots: Option<&BTreeMap<String, String>>,
+    ) -> Pattern {
         let mut p = p.clone();
         // Lower a checked constant to the same IR comparison as a literal.
         p.integer_kind = None;
@@ -750,7 +759,10 @@ impl Lower<'_> {
         match &mut p.kind {
             PatternKind::Bind(n) => {
                 let source = n.clone();
-                let unique = format!("$slot{}_{}", self.fresh(), source);
+                let unique = slots
+                    .and_then(|slots| slots.get(&source))
+                    .cloned()
+                    .unwrap_or_else(|| format!("$slot{}_{}", self.fresh(), source));
                 self.names.insert(source, unique.clone());
                 self.locals
                     .insert(unique.clone(), crate::numeric::default_type(ty));
@@ -759,7 +771,7 @@ impl Lower<'_> {
             PatternKind::Tuple(ps) => {
                 if let Type::Tuple(ts) = ty {
                     for (p, t) in ps.iter_mut().zip(ts) {
-                        *p = self.rename_pattern(p, t);
+                        *p = self.rename_pattern_with_slots(p, t, slots);
                     }
                 }
             }
@@ -778,7 +790,8 @@ impl Lower<'_> {
                         .collect();
                     for (n, p) in fields {
                         if let Some(f) = v.fields.iter().find(|f| &f.name == n) {
-                            *p = self.rename_pattern(p, &substitute(&f.ty, &vars));
+                            *p =
+                                self.rename_pattern_with_slots(p, &substitute(&f.ty, &vars), slots);
                         }
                     }
                 }
@@ -857,6 +870,7 @@ impl Lower<'_> {
         );
         self.blocks[join].params.push(out);
 
+        let arms = crate::check::or_patterns::arms(arms).expect("checked match rows");
         let mut start = 0;
         let mut unguarded = vec![];
         while start < arms.len() {
@@ -866,84 +880,71 @@ impl Lower<'_> {
                     .iter()
                     .take_while(|(_, body)| &body.span == body_span)
                     .count();
-            let guarded = arms[start].1.match_guard().is_some();
+            let group = &arms[start..end];
+            let arm = group[0].1;
+            let guarded = arm.match_guard().is_some();
             let next_group = (end != arms.len() || guarded).then(|| self.new_block());
             let value = self.read_match_slot(slot.as_deref(), scrutinee, source, Pass::In);
-            let selected = arms[start..end]
-                .iter()
-                .map(|(pattern, _)| (pattern.clone(), self.new_block()))
-                .collect::<Vec<_>>();
-            let match_arms = if let Some(next) = next_group {
-                let fallback = Pattern {
-                    kind: PatternKind::Wild,
-                    span: expression.span.clone(),
-                    integer_kind: None,
-                    float_kind: None,
-                };
-                selected.iter().cloned().chain([(fallback, next)]).collect()
-            } else {
-                let rows = selected
-                    .iter()
-                    .map(|(p, _)| vec![p.clone()])
-                    .collect::<Vec<_>>();
-                if crate::check::matrix_covered(self.world, &rows, std::slice::from_ref(&ty), 0) {
-                    selected.clone()
-                } else {
-                    // Earlier unguarded rows are impossible on this path, but
-                    // complete the matrix for a standalone match in Lean.
-                    unguarded.iter().chain(&selected).cloned().collect()
-                }
-            };
+            let mut selected =
+                self.dispatch_match_group(group, value, next_group, expression, &unguarded);
             if !guarded {
-                unguarded.extend(selected.iter().cloned());
+                unguarded.extend(
+                    group
+                        .iter()
+                        .zip(&selected)
+                        .map(|((p, _), &block)| (p.as_ref().clone(), block)),
+                );
             }
-            self.blocks[self.current].terminator = Terminator::Match {
-                value,
-                arms: match_arms,
+            let body = if let Some((condition, body)) = arm.match_guard() {
+                let guard = self.new_block();
+                let guard_names =
+                    self.bind_match_group(group, &selected, value, &ty, condition, &outer, guard);
+                self.current = guard;
+                self.names = guard_names;
+                let condition = self.expr(condition);
+                let accepted = self.new_block();
+                self.blocks[self.current].terminator = Terminator::Branch {
+                    condition,
+                    yes: accepted,
+                    no: next_group.expect("guarded arms have a fallthrough"),
+                };
+                self.current = accepted;
+                self.names = outer.clone();
+                selected = self.dispatch_match_group(group, value, next_group, expression, &[]);
+                body
+            } else {
+                arm
             };
-
-            for ((pattern, body), (_, block)) in arms[start..end].iter().zip(selected) {
+            let shared_body = self.new_block();
+            let mut shared_names = None;
+            for ((pattern, _), &block) in group.iter().zip(&selected) {
                 self.current = block;
                 self.names = outer.clone();
-                let body = if let Some((condition, then)) = body.match_guard() {
-                    let bindings = self.rename_pattern(pattern, &ty);
-                    self.emit(
-                        Op::Bind {
-                            pattern: bindings,
-                            value,
-                        },
-                        condition,
-                        false,
-                    );
-                    let condition = self.expr(condition);
-                    let take = self.new_block();
-                    self.blocks[self.current].terminator = Terminator::Branch {
-                        condition,
-                        yes: take,
-                        no: next_group.expect("guarded arms have a fallthrough"),
-                    };
-                    self.current = take;
-                    self.names = outer.clone();
-                    then
-                } else {
-                    body
-                };
                 let owned = self.read_match_slot(slot.as_deref(), scrutinee, source, Pass::Sink);
-                let bindings = self.rename_pattern(pattern, &ty);
+                let pattern = self.rename_pattern_with_slots(pattern, &ty, shared_names.as_ref());
+                if shared_names.is_none() {
+                    shared_names = Some(self.names.clone());
+                }
                 self.emit(
                     Op::Bind {
-                        pattern: bindings,
+                        pattern,
                         value: owned,
                     },
                     body,
                     false,
                 );
-                let value = self.expr(body);
                 self.blocks[self.current].terminator = Terminator::Jump {
-                    block: join,
-                    args: vec![value],
+                    block: shared_body,
+                    args: vec![],
                 };
             }
+            self.current = shared_body;
+            self.names = shared_names.expect("nonempty match group");
+            let result = self.expr(body);
+            self.blocks[self.current].terminator = Terminator::Jump {
+                block: join,
+                args: vec![result],
+            };
             if let Some(next) = next_group {
                 self.current = next;
                 if end == arms.len() {
@@ -960,6 +961,80 @@ impl Lower<'_> {
         self.current = join;
         self.names = outer;
         out
+    }
+
+    fn dispatch_match_group(
+        &mut self,
+        group: &[crate::check::or_patterns::Arm<'_>],
+        value: ValueId,
+        fallback: Option<usize>,
+        source: &Expr,
+        earlier: &[(Pattern, usize)],
+    ) -> Vec<usize> {
+        let selected = group.iter().map(|_| self.new_block()).collect::<Vec<_>>();
+        let mut arms = group
+            .iter()
+            .zip(&selected)
+            .map(|((p, _), &block)| (p.as_ref().clone(), block))
+            .collect::<Vec<_>>();
+        if let Some(fallback) = fallback {
+            arms.push((
+                Pattern {
+                    kind: PatternKind::Wild,
+                    span: source.span.clone(),
+                    integer_kind: None,
+                    float_kind: None,
+                },
+                fallback,
+            ));
+        } else {
+            let rows = arms
+                .iter()
+                .map(|(p, _)| vec![p.clone()])
+                .collect::<Vec<_>>();
+            if !crate::check::matrix_covered(
+                self.world,
+                &rows,
+                std::slice::from_ref(&self.values[&value]),
+                0,
+            ) {
+                // Earlier unguarded rows complete the standalone dispatch in Lean.
+                arms.splice(..0, earlier.iter().cloned());
+            }
+        }
+        self.blocks[self.current].terminator = Terminator::Match { value, arms };
+        selected
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One matched group shares one set of slots"
+    )]
+    fn bind_match_group(
+        &mut self,
+        group: &[crate::check::or_patterns::Arm<'_>],
+        selected: &[usize],
+        value: ValueId,
+        ty: &Type,
+        source: &Expr,
+        outer: &BTreeMap<String, String>,
+        join: usize,
+    ) -> BTreeMap<String, String> {
+        let mut bindings = None;
+        for ((pattern, _), &block) in group.iter().zip(selected) {
+            self.current = block;
+            self.names = outer.clone();
+            let pattern = self.rename_pattern_with_slots(pattern, ty, bindings.as_ref());
+            if bindings.is_none() {
+                bindings = Some(self.names.clone());
+            }
+            self.emit(Op::Bind { pattern, value }, source, false);
+            self.blocks[self.current].terminator = Terminator::Jump {
+                block: join,
+                args: vec![],
+            };
+        }
+        bindings.expect("nonempty match group")
     }
 
     fn read_match_slot(
@@ -1552,7 +1627,10 @@ impl Lower<'_> {
                 output
             }
             ExprKind::Match { value, arms } => {
-                if arms.iter().any(|(_, body)| body.match_guard().is_some()) {
+                if arms
+                    .iter()
+                    .any(|(p, body)| p.has_alternatives() || body.match_guard().is_some())
+                {
                     return self.guarded_match(e, value, arms);
                 }
                 let value = self.expr(value);

@@ -19,6 +19,9 @@ mod integer_widths_rules;
 #[path = "tiled/check.rs"]
 mod tiled_rules;
 
+#[path = "check/or_patterns.rs"]
+pub(crate) mod or_patterns;
+
 #[path = "check/struct_updates.rs"]
 mod struct_updates;
 
@@ -2634,19 +2637,31 @@ impl Checker<'_> {
                 // type is not copy borrows it: the pattern's bindings are
                 // `in` borrows of its payloads, `Box` contents included, so a
                 // borrowed tree can be walked any number of times (§4.3).
-                let view = self.element_view_scrutinee(value, arms, env);
+                let Some(rows) = or_patterns::arms(arms) else {
+                    self.error(
+                        "E0214",
+                        "or-pattern alternatives exceed the coverage limit",
+                        e.span.clone(),
+                    );
+                    return Type::Infer;
+                };
+                let view = self.element_view_scrutinee(value, &rows, env);
                 let borrowed = view
                     .as_ref()
                     .map(|(pass, _)| *pass)
                     .or_else(|| self.borrowed_scrutinee(value, env));
-                if borrowed.is_some() && arms.iter().any(|(_, body)| body.match_guard().is_some()) {
+                if borrowed.is_some()
+                    && arms.iter().any(|(pattern, body)| {
+                        pattern.has_alternatives() || body.match_guard().is_some()
+                    })
+                {
                     self.guarded_borrows.insert((e.span.start, e.span.end));
                 }
                 let usage = borrowed.map_or(Usage::Own, |_| Usage::Borrow(Pass::In));
                 self.element_view = view.as_ref().map(|(pass, _)| *pass);
                 let t = self.expr(value, env, usage);
                 self.element_view = None;
-                self.coverage(arms, &t, e.span.clone());
+                self.coverage(&rows, &t, e.span.clone());
                 let borrow_base = self.match_borrows.len();
                 match view {
                     // An element view (§13) borrows its sequence for the
@@ -2664,15 +2679,39 @@ impl Checker<'_> {
                 let original = env.clone();
                 let mut branches = vec![];
                 let mut result = Type::named("Never");
-                // An or-pattern arm `p | q => e` arrives as consecutive arms
-                // sharing one body expression (the same span). Each
-                // alternative must bind the same names at the same types.
-                let mut group: Option<(Span, Vec<(String, Type)>)> = None;
-                for (pat, body) in arms {
+                let bindings = |env: &Env| {
+                    env.bindings
+                        .iter()
+                        .filter(|(name, binding)| {
+                            original
+                                .bindings
+                                .get(*name)
+                                .is_none_or(|old| old.span != binding.span)
+                        })
+                        .map(|(name, binding)| (name.clone(), binding.ty.clone(), binding.pass))
+                        .collect::<Vec<_>>()
+                };
+                for group in rows.chunk_by(|a, b| a.1.span == b.1.span) {
+                    let (pat, body) = &group[0];
                     let mut arm = original.clone();
-                    self.bind_mode(pat, &t, &mut arm, borrowed.unwrap_or(Pass::Sink));
-                    let repeat = group.as_ref().is_some_and(|(s, _)| *s == body.span);
-                    let before = self.diagnostics.len();
+                    let pass = borrowed.unwrap_or(Pass::Sink);
+                    self.bind_mode(pat, &t, &mut arm, pass);
+                    let typed = bindings(&arm);
+                    for (alternative, _) in &group[1..] {
+                        let mut alt = original.clone();
+                        self.bind_mode(alternative, &t, &mut alt, pass);
+                        if bindings(&alt) != typed {
+                            self.error(
+                                "E0214",
+                                "every alternative of an or-pattern must bind the same names, types and modes",
+                                alternative.span.clone(),
+                            );
+                        }
+                    }
+                    let names = typed
+                        .into_iter()
+                        .map(|(name, _, _)| name)
+                        .collect::<Vec<_>>();
                     let arm_body = if let Some((condition, guarded)) = body.match_guard() {
                         let mut guard_env = arm.clone();
                         for (name, binding) in &mut guard_env.bindings {
@@ -2708,42 +2747,6 @@ impl Checker<'_> {
                         body
                     };
                     let arm_type = self.expr_expected(arm_body, &mut arm, Usage::Own, expected);
-                    let names = arm
-                        .bindings
-                        .iter()
-                        .filter(|(n, b)| {
-                            original
-                                .bindings
-                                .get(*n)
-                                .is_none_or(|old| old.span != b.span)
-                        })
-                        .map(|(n, _)| n.clone())
-                        .collect::<Vec<_>>();
-                    let typed = names
-                        .iter()
-                        .map(|n| (n.clone(), arm.bindings[n].ty.clone()))
-                        .collect::<Vec<_>>();
-                    if repeat {
-                        // The shared body was checked for an earlier
-                        // alternative: keep only diagnostics that are new.
-                        let fresh = self.diagnostics.split_off(before);
-                        for d in fresh {
-                            if !self.diagnostics[..before].iter().any(|o| {
-                                o.code == d.code && o.span == d.span && o.message == d.message
-                            }) {
-                                self.diagnostics.push(d);
-                            }
-                        }
-                        if group.as_ref().is_some_and(|(_, first)| *first != typed) {
-                            self.error(
-                                "E0214",
-                                "every alternative of an or-pattern must bind the same names at the same types",
-                                pat.span.clone(),
-                            );
-                        }
-                    } else {
-                        group = Some((body.span.clone(), typed));
-                    }
                     self.exhaust(&arm, names.clone(), body.span.clone());
                     for n in names {
                         arm.bindings.remove(&n);
@@ -5246,11 +5249,11 @@ impl Checker<'_> {
     fn irrefutable(&self, p: &Pattern, t: &Type) -> bool {
         matrix_covered(self.world, &[vec![p.clone()]], std::slice::from_ref(t), 0)
     }
-    fn coverage(&mut self, arms: &[(Pattern, Expr)], t: &Type, span: Span) {
+    fn coverage(&mut self, arms: &[or_patterns::Arm<'_>], t: &Type, span: Span) {
         let rows = arms
             .iter()
             .filter(|(_, body)| body.match_guard().is_none())
-            .map(|(p, _)| vec![p.clone()])
+            .map(|(p, _)| vec![p.as_ref().clone()])
             .collect::<Vec<_>>();
         if !matrix_covered(self.world, &rows, std::slice::from_ref(t), 0) {
             self.error(

@@ -631,6 +631,17 @@ impl<'a> Runtime<'a> {
             let mut consumes = Vec::new();
             let mut nodes = 0usize;
             while let Some((pattern, value, depth)) = pending.pop() {
+                let pattern = if let Some(choices) = pattern.alternatives() {
+                    let Some((_, selected)) = choices
+                        .iter()
+                        .find(|(_, candidate)| bind_pattern(candidate, value, &mut Env::new()))
+                    else {
+                        continue;
+                    };
+                    selected
+                } else {
+                    pattern
+                };
                 let Some(next_nodes) = nodes.checked_add(1) else {
                     if best_effort {
                         trace.mark_truncated();
@@ -2981,6 +2992,16 @@ fn place_slot(e: &Expr, env: &Env) -> Result<Slot, String> {
     }
 }
 fn bind_pattern(p: &Pattern, value: &Value, env: &mut Env) -> bool {
+    if let Some(choices) = p.alternatives() {
+        for (_, choice) in choices {
+            let mut bindings = Env::new();
+            if bind_pattern(choice, value, &mut bindings) {
+                env.extend(bindings);
+                return true;
+            }
+        }
+        return false;
+    }
     match &p.kind {
         PatternKind::Wild => true,
         PatternKind::Bind(n) => {
@@ -3038,6 +3059,16 @@ fn bind_pattern(p: &Pattern, value: &Value, env: &mut Env) -> bool {
     }
 }
 fn bind_pattern_slot(p: &Pattern, slot: &Slot, env: &mut Env) -> Result<bool, String> {
+    if let Some(choices) = p.alternatives() {
+        for (_, choice) in choices {
+            let mut bindings = Env::new();
+            if bind_pattern_slot(choice, slot, &mut bindings)? {
+                env.extend(bindings);
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     let value = slot.get()?;
     if !bind_pattern(p, &value, &mut Env::new()) {
         return Ok(false);

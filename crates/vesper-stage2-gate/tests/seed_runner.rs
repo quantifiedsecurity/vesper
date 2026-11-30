@@ -878,6 +878,73 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_shares_nested_or_pattern_arms() {
+    with_large_stack(|| {
+        let dir = fresh("nested-or-patterns");
+        let compiler = stage_a(&dir);
+        let source = r#"
+enum Shade { Light, Dark }
+fn classify(x: Option[(Shade, u64, u64)]) -> u64 {
+    match x {
+        Option::Some((Shade::Light | Shade::Dark, value, _))
+        | Option::Some((Shade::Light | Shade::Dark, _, value))
+            if value == 42 => 1,
+        Option::Some((_, _, second)) => second,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 { classify(Option::Some((Shade::Dark, 1, 42))) }
+"#;
+        let component = build(&compiler, &dir, "nested-guard", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let alternatives = (0..512)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let wide = format!(
+            "fn classify(x: u64) -> u64 {{ match x {{ {alternatives} => 42, _ => 0 }} }}
+             fn main() -> u64 {{ classify(511) }}"
+        );
+        let component = build(&compiler, &dir, "wide-alternatives", &wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let deep = format!(
+            "fn main() -> u64 {{ {}42{} }}",
+            "match true { true | false => ".repeat(35),
+            " }".repeat(35)
+        );
+        let component = build(&compiler, &dir, "nested-depth", &deep).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let parts = vec!["0 | 1"; 20].join(", ");
+        let values = vec!["0"; 20].join(", ");
+        let costly =
+            format!("fn main() -> u64 {{ match ({values}) {{ ({parts}) => 7, _ => 0 }} }}");
+        for (label, invalid) in [
+            ("branch-budget", costly.as_str()),
+            (
+                "binding-names",
+                "fn main() -> u64 { match (1u64, 2u64) { (x | y, _) => 1 } }",
+            ),
+            (
+                "binding-types",
+                "fn main() -> u64 { match (1u64, 2u8) { (x, _) | (_, x) => 1 } }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, invalid).unwrap_err();
+            assert!(error.contains("E0214"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_updates_structs_in_source_order() {
     with_large_stack(|| {
         let dir = fresh("struct-updates");
