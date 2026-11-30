@@ -6,7 +6,7 @@
 // effect modes. Non-tail handlers in StackSwitching mode use WasmFX.
 
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
-use @vesper/check-data::util::{add, inc, n32, u8_at, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, vt};
@@ -878,9 +878,10 @@ impl L {
 
     pub fn define_all(inout self) eff [Fail[WErr]] {
         self.define_init();
+        let mut refusal = ChunkSeq::new[u8]();
         for i in 0..self.plan.insts.len() {
             let inst = self.plan.inst(i);
-            let body = self.function(inst);
+            let body = self.function(inst, inout refusal);
             let func = self.func_of(inst.key);
             self.builder.define(func, in body);
         }
@@ -1494,7 +1495,11 @@ impl L {
     // ----- function bodies -------------------------------------------------
 
     // `Emit::function`.
-    pub fn function(inout self, inst: Inst) -> ChunkSeq[u8] eff [Fail[WErr]] {
+    pub fn function(
+        inout self,
+        inst: Inst,
+        inout refusal: ChunkSeq[u8]
+    ) -> ChunkSeq[u8] eff [Fail[WErr]] {
         let info = self.ctx.ir.info(inst.fn_index);
         self.cur_fn = em_new(inst, info, self.heap_wide());
         let vars = self.plan.vars(inst);
@@ -1565,7 +1570,7 @@ impl L {
                 self.cur_fn.names.push(NameSlot { name: name, local: slot, cell: false });
             }
         }
-        self.body();
+        self.body(inout refusal);
         if mode == M_CPS {
             self.cur_fn.cps.finish(
                 inout self.cur_fn.code,
@@ -1811,10 +1816,44 @@ impl L {
 
     // ----- the block graph ---------------------------------------------------
 
-    fn body(inout self) eff [Fail[WErr]] {
+    // With a single effect-free entry and a scalar export, Rust has the
+    // same plan and export boundary and reaches this body first. A prior
+    // function could otherwise fail in Rust on an operation we lower.
+    fn can_report_entry_block_limit(inout self) -> bool eff [Fail[WErr]] {
+        if self.plan.insts.len() != 1
+            || self.plan.handlers.len() != 0
+            || self.plan.host.len() != 0
+            || self.ctx.facts.plugin
+        {
+            return false;
+        }
+        let sig = self.ctx.sig(self.ctx.facts.entry);
+        if sig.eff_count != 0
+            || sig.tail != NONE32
+            || self.ctx.shape(sig.result).kind != SH_SCALAR
+        {
+            return false;
+        }
+        for i in 0..sig.pn {
+            let ty = self.ctx.facts.param(add(sig.p0, i)).ty;
+            if self.ctx.shape(ty).kind != SH_SCALAR {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn body(inout self, inout refusal: ChunkSeq[u8]) eff [Fail[WErr]] {
         let fn_index = self.cur_fn.inst.fn_index;
         let row = self.ctx.ir.program.function(fn_index);
         if row.bc > MAX_BLOCKS {
+            if self.can_report_entry_block_limit() {
+                refusal.extend(in "wasm32-wasip2: limit: ".as_bytes());
+                self.ctx.names.write(self.cur_fn.inst.key, inout refusal);
+                refusal.extend(in ": more than ".as_bytes());
+                push_decimal(inout refusal, MAX_BLOCKS);
+                refusal.extend(in " blocks".as_bytes());
+            }
             Fail::raise(werr(K_LIMIT, 0, 150));
         }
         let mut loops = false;
