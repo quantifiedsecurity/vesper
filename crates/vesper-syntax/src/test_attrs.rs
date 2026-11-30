@@ -642,7 +642,7 @@ impl<'a> AttrStream<'a> {
 }
 
 fn parse_int(raw: &str, negative: bool) -> Option<i128> {
-    let magnitude = i128::try_from(lexer::integer_magnitude(raw.to_owned()).ok()?).ok()?;
+    let magnitude = i128::try_from(lexer::integer_magnitude(raw).ok()?).ok()?;
     Some(if negative { -magnitude } else { magnitude })
 }
 
