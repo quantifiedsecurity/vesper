@@ -425,6 +425,24 @@ pub const N: u64 = seed +% 1;
 }
 
 #[test]
+fn negated_constants_preserve_intermediate_type_errors() {
+    rejects(
+        "const BAD: u8 = -{ -1 }; fn main() -> u64 { BAD :> u64 }",
+        "E0209",
+    );
+    rejects(
+        "const BAD: i8 = -{ -128 }; fn main() -> i8 { BAD }",
+        "E0401",
+    );
+    differential(
+        "negated-signed-constant",
+        "const VALUE: i8 = -{ -42 };
+         fn main() -> u64 { let n: i8 = 42; match n { VALUE => 42, _ => 0 } }",
+        42,
+    );
+}
+
+#[test]
 fn signed_constant_arithmetic_supplies_patterns() {
     differential(
         "signed-constants",

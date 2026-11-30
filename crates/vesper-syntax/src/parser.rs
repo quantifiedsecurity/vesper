@@ -5182,13 +5182,13 @@ fn const_literal_with(
     body: &Expr,
     lookup: &impl Fn(&str, &Span) -> Option<Literal>,
 ) -> Option<Literal> {
-    if let Some(n) = int_value(body) {
-        return Some(Literal::Int(n));
-    }
     if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(declared_type)
         && kind.signed()
     {
         return fold_signed_integer(body, kind, lookup).map(Literal::Int);
+    }
+    if let Some(n) = int_value(body) {
+        return Some(Literal::Int(n));
     }
     // Untyped enum expressions use the early enum fold's nonnegative
     // 64-bit arithmetic. Wrapping requires a declared representation.
@@ -5439,20 +5439,26 @@ pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
     else {
         return;
     };
-    if statements.is_empty() && computed_constant(tail) {
+    let signed =
+        vesper_core::numeric::IntegerKind::from_type(&f.result).is_some_and(|kind| kind.signed());
+    if statements.is_empty() && computed_constant(tail, signed) {
         tail.kind = ExprKind::Literal(literal.clone());
     }
 }
 
 // A literal or its fixed-kind wrapper must still be checked as written.
-fn computed_constant(expr: &Expr) -> bool {
+fn computed_constant(expr: &Expr, signed: bool) -> bool {
     match &expr.kind {
         ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Binary(..) => true,
-        ExprKind::Unary(operator, _) if matches!(operator.as_str(), "!" | "-" | "~") => true,
+        // Only the signed evaluator has validated the intermediate values
+        // of unary arithmetic. Keep the unsigned initializer for checking.
+        ExprKind::Unary(operator, _) => {
+            operator == "!" || (signed && matches!(operator.as_str(), "-" | "~"))
+        }
         ExprKind::Block {
             statements,
             tail: Some(tail),
-        } if statements.is_empty() => computed_constant(tail),
+        } if statements.is_empty() => computed_constant(tail, signed),
         _ => false,
     }
 }
