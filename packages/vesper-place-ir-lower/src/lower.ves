@@ -84,7 +84,7 @@ const I_FLOAT_NOT_UNARY: u64 = 32;
 // An `if` arm: an expression, a `bool` literal (`&&` and `||`), or none.
 const BR_EXPR: u8 = 0;
 const MATCH_ARM_WORDS: u64 = 2;
-const BOOL_MATCH_ARMS: u64 = 2;
+const SCALAR_MATCH_ARMS: u64 = 2;
 const BOOL_TRUE_WORD: u64 = 1;
 const BOOL_FALSE_WORD: u64 = 0;
 const BR_LIT: u8 = 1;
@@ -1296,6 +1296,19 @@ fn lower_if(
     s1: u64
 ) -> u32 {
     let condition = expr(inout l, cond_id);
+    lower_conditional(inout l, condition, then_kind, then_arm, else_kind, else_arm, s0, s1)
+}
+
+fn lower_conditional(
+    inout l: L,
+    condition: u32,
+    then_kind: u8,
+    then_arm: u64,
+    else_kind: u8,
+    else_arm: u64,
+    s0: u64,
+    s1: u64
+) -> u32 {
     let then_block = new_block(inout l);
     let else_block = new_block(inout l);
     let join = new_block(inout l);
@@ -1573,6 +1586,61 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     result
 }
 
+fn scalar_match(inout l: L, ex: Ex) -> Option[u32] {
+    let scrutinee = l.ast.ex(ex.a);
+    let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
+    let first = l.ast.pt(l.ast.x(ex.b));
+    let second_arm = wrapping_add(ex.b, MATCH_ARM_WORDS);
+    let second = l.ast.pt(l.ast.x(second_arm));
+    if first.kind != Pat::Literal || l.ctx.types.kind(ty) != TyKind::Named {
+        return Option::None;
+    }
+    let a = l.ast.match_body(ex, 0);
+    let b = l.ast.match_body(ex, 1);
+    let known = l.ctx.world.k;
+    let name = l.ctx.types.name(ty);
+    if name == known.bool_
+        && first.a == Lit::Bool
+        && first.c == 0
+        && (first.b == BOOL_TRUE_WORD || first.b == BOOL_FALSE_WORD)
+        && (
+            second.kind == Pat::Wild
+                || (
+                    second.kind == Pat::Literal
+                        && second.a == Lit::Bool
+                        && second.c == 0
+                        && second.b
+                            == (
+                                if first.b == BOOL_TRUE_WORD {
+                                    BOOL_FALSE_WORD
+                                } else {
+                                    BOOL_TRUE_WORD
+                                }
+                            )
+                )
+        )
+    {
+        let yes = if first.b == BOOL_TRUE_WORD { a } else { b };
+        let no = if first.b == BOOL_TRUE_WORD { b } else { a };
+        return Option::Some(lower_if(inout l, ex.a, BR_EXPR, yes, BR_EXPR, no, ex.s0, ex.s1));
+    }
+    let word = name == known.u8_
+        || name == known.u16_
+        || name == known.u32_
+        || name == known.u64_
+        || name == known.i64_;
+    if !word || (first.a != Lit::Int && first.a != Lit::WideInt) || second.kind != Pat::Wild {
+        return Option::None;
+    }
+    let actual = expr(inout l, ex.a);
+    let operands = l.operands.len();
+    put_literal(inout l, first.a, first.b, first.c);
+    let pattern = emit_at(inout l, Op::Const, operands, first.s0, first.s1, ty);
+    let bool_ = bool_type(inout l);
+    let equal = binary_at(inout l, l.eq_sym, actual, pattern, first.s0, bool_);
+    Option::Some(lower_conditional(inout l, equal, BR_EXPR, a, BR_EXPR, b, ex.s0, ex.s1))
+}
+
 fn lower_match(inout l: L, ex: Ex) -> u32 {
     let mut previous: u64 = NONE64;
     for i in 0..ex.n {
@@ -1582,31 +1650,10 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         }
         previous = body;
     }
-    if l.verification_matches && ex.n == BOOL_MATCH_ARMS {
-        let scrutinee = l.ast.ex(ex.a);
-        let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
-        let checked_bool = l.ctx.types.kind(ty) == TyKind::Named
-            && l.ctx.types.name(ty) == l.ctx.world.k.bool_;
-        let first = l.ast.pt(l.ast.x(ex.b));
-        let second_arm = wrapping_add(ex.b, MATCH_ARM_WORDS);
-        let second = l.ast.pt(l.ast.x(second_arm));
-        if checked_bool
-            && first.kind == Pat::Literal
-            && second.kind == Pat::Literal
-            && first.a == Lit::Bool
-            && second.a == Lit::Bool
-            && first.c == 0
-            && second.c == 0
-            && ((first.b == BOOL_TRUE_WORD && second.b == BOOL_FALSE_WORD)
-                || (first.b == BOOL_FALSE_WORD && second.b == BOOL_TRUE_WORD))
-        {
-            let a = l.ast.x(wrapping_add(ex.b, 1));
-            let b = l.ast.x(wrapping_add(second_arm, 1));
-            let yes = if first.b == BOOL_TRUE_WORD { a } else { b };
-            let no = if first.b == BOOL_TRUE_WORD { b } else { a };
-            // On a checked exhaustive Bool match, the literal patterns
-            // bind no names and the two arms share an ordinary continuation.
-            return lower_if(inout l, ex.a, BR_EXPR, yes, BR_EXPR, no, ex.s0, ex.s1);
+    if l.verification_matches && ex.n == SCALAR_MATCH_ARMS {
+        match scalar_match(inout l, ex) {
+            Option::Some(v) => return v,
+            Option::None => {},
         }
     }
     let value = expr(inout l, ex.a);
