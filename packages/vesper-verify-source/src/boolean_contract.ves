@@ -1,0 +1,443 @@
+// Parse Boolean function clauses, using the same token stream
+// as the self-hosted frontend. Only parsed contract tokens are erased from
+// the executable input to Place IR lowering. Byte offsets stay unchanged.
+use @vesper/front::Tokens;
+use @vesper/front::lex::{
+    lex_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end, token_sym,
+    trivia_kind
+};
+use @vesper/front::diag::diags_new;
+use @vesper/front::util::{byte, w32, shl as shift};
+use @vesper/front::kinds::{
+    k_lower, k_fn, k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_arrow, k_colon, k_comma, k_true,
+    k_false, k_eof, k_bang, k_eq_eq, k_ne, k_and, k_or
+};
+use @vesper/coma::contract::{INVALID, VERIFIED, VACUOUS, UNKNOWN, REFUTED};
+use self::{MAX_BOOLEAN_PARAMETERS, check_lowered_table};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/check-lower-input::lowered_from_source;
+
+const MAX_DEPTH: u64 = 64;
+const OR_PRECEDENCE: u64 = 1;
+const AND_PRECEDENCE: u64 = 2;
+const EQUALITY_PRECEDENCE: u64 = 3;
+const ALL: u64 = 18446744073709551615;
+const SPACE: u8 = 32;
+const REQUIRES: Str = "requires";
+const ENSURES: Str = "ensures";
+const RESULT: Str = "result";
+
+struct Parser {
+    tokens: Tokens,
+    pos: u64,
+    last_end: u64,
+    params: ChunkSeq[u32],
+    rows: u64,
+    domain: u64,
+}
+
+fn shl(value: u64, bits: u64) -> u64 {
+    shift(value, wrapping_u32(bits))
+}
+
+fn kind(in p: Parser) -> u8 {
+    p.tokens.kind.try_get(p.pos).unwrap_or(k_eof())
+}
+fn skip(inout p: Parser) {
+    while trivia_kind(kind(in p)) {
+        p.pos = wrapping_add(p.pos, 1);
+    }
+}
+fn advance(inout p: Parser) {
+    p.last_end = token_end(in p.tokens, p.pos);
+    p.pos = wrapping_add(p.pos, 1);
+    skip(inout p);
+}
+fn take(inout p: Parser, k: u8) -> bool {
+    if kind(in p) != k {
+        return false;
+    }
+    advance(inout p);
+    true
+}
+fn spells(in p: Parser, in src: Slice[u8], in word: Str) -> bool {
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    let bytes = word.as_bytes();
+    if end < start || wrapping_sub(end, start) != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if byte(in src, wrapping_add(start, i)) != byte(in bytes, i) {
+            return false;
+        }
+    }
+    true
+}
+fn take_word(inout p: Parser, in src: Slice[u8], in word: Str) -> bool {
+    if !spells(in p, in src, in word) {
+        return false;
+    }
+    advance(inout p);
+    true
+}
+fn precedence(k: u8) -> u64 {
+    if k == k_or() {
+        OR_PRECEDENCE
+    } else if k == k_and() {
+        AND_PRECEDENCE
+    } else if k == k_eq_eq() || k == k_ne() {
+        EQUALITY_PRECEDENCE
+    } else {
+        0
+    }
+}
+
+// The lower half of each table uses result=false, the upper half result=true.
+fn expression(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    minimum: u64,
+    depth: u64
+) -> Option[u64] {
+    if depth >= MAX_DEPTH {
+        return Option::None;
+    }
+    let next = wrapping_add(depth, 1);
+    let mut value = if take(inout p, k_true()) {
+        ALL
+    } else if take(inout p, k_false()) {
+        0
+    } else if take(inout p, k_bang()) {
+        match expression(inout p, in src, post, wrapping_add(EQUALITY_PRECEDENCE, 1), next) {
+            Option::Some(v) => v ^ ALL,
+            Option::None => return Option::None,
+        }
+    } else if take(inout p, k_l_paren()) {
+        let v = match expression(inout p, in src, post, OR_PRECEDENCE, next) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        v
+    } else if post && take_word(inout p, in src, in RESULT) {
+        shl(p.domain, p.rows)
+    } else {
+        if kind(in p) != k_lower() {
+            return Option::None;
+        }
+        let sym = token_sym(in p.tokens, p.pos);
+        let mut found = false;
+        let mut bits: u64 = 0;
+        for i in 0..p.params.len() {
+            if p.params.try_get(i).unwrap_or(0) == sym {
+                found = true;
+                for row in 0..p.rows {
+                    if row & shl(1, i) != 0 {
+                        bits = bits | shl(1, row);
+                    }
+                }
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+        advance(inout p);
+        bits | shl(bits, p.rows)
+    };
+    loop {
+        let op = kind(in p);
+        let rank = precedence(op);
+        if rank < minimum {
+            return Option::Some(value);
+        }
+        advance(inout p);
+        let right = match expression(inout p, in src, post, wrapping_add(rank, 1), next) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        value = if op == k_or() {
+            value | right
+        } else if op == k_and() {
+            value & right
+        } else if op == k_eq_eq() {
+            (value ^ right) ^ ALL
+        } else {
+            value ^ right
+        };
+    }
+}
+
+pub copy struct Report {
+    pub status: u64,
+    pub start: u64,
+    pub end: u64
+}
+
+copy struct Postcondition {
+    table: u64,
+    start: u64,
+    end: u64
+}
+
+fn unlocated(status: u64) -> Report {
+    Report { status: status, start: 0, end: 0 }
+}
+
+struct Contract {
+    name: String,
+    arity: u64,
+    rows: u64,
+    pre: u64,
+    posts: ChunkSeq[Postcondition],
+    start: u64,
+    end: u64
+}
+
+fn parse_contract(inout p: Parser, in src: Slice[u8]) -> Option[Contract] {
+    p.params.truncate(0);
+    let public = take_word(inout p, in src, in "pub");
+    if !take(inout p, k_fn()) || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos) {
+        bytes.push(byte(in src, i));
+    }
+    let name = match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    advance(inout p);
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    if kind(in p) != k_r_paren() {
+        loop {
+            let borrowed = take_word(inout p, in src, in "in");
+            if kind(in p) != k_lower()
+                || p.params.len() >= MAX_BOOLEAN_PARAMETERS
+                || spells(in p, in src, in RESULT)
+            {
+                return Option::None;
+            }
+            let sym = token_sym(in p.tokens, p.pos);
+            for i in 0..p.params.len() {
+                if p.params.try_get(i).unwrap_or(0) == sym {
+                    return Option::None;
+                }
+            }
+            p.params.push(sym);
+            advance(inout p);
+            if !take(inout p, k_colon()) || !take_word(inout p, in src, in "bool") {
+                return Option::None;
+            }
+            if !take(inout p, k_comma()) {
+                break;
+            }
+        }
+    }
+    if !take(inout p, k_r_paren())
+        || !take(inout p, k_arrow())
+        || !take_word(inout p, in src, in "bool")
+    {
+        return Option::None;
+    }
+    p.rows = shl(1, p.params.len());
+    p.domain = wrapping_sub(shl(1, p.rows), 1);
+    let start = w32(in p.tokens.start, p.pos);
+    let mut pre = p.domain;
+    let mut posts = ChunkSeq::new[Postcondition]();
+    loop {
+        let clause_start = w32(in p.tokens.start, p.pos);
+        let is_post = take_word(inout p, in src, in ENSURES);
+        if !is_post && !take_word(inout p, in src, in REQUIRES) {
+            break;
+        }
+        let value = match expression(inout p, in src, is_post, OR_PRECEDENCE, 0) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if is_post {
+            posts.push(Postcondition { table: value, start: clause_start, end: p.last_end });
+        } else {
+            pre = pre & value;
+        }
+    }
+    if posts.len() == 0 || kind(in p) != k_l_brace() {
+        return Option::None;
+    }
+    let end = w32(in p.tokens.start, p.pos);
+    // Bodies are parsed and type checked by the regular frontend after
+    // masking. Lexical braces in comments and strings are single tokens.
+    advance(inout p);
+    let mut braces: u64 = 1;
+    while braces != 0 {
+        let k = kind(in p);
+        if k == k_eof() {
+            return Option::None;
+        }
+        if k == k_l_brace() {
+            braces = wrapping_add(braces, 1);
+        }
+        if k == k_r_brace() {
+            braces = wrapping_sub(braces, 1);
+        }
+        advance(inout p);
+    }
+    Option::Some(Contract {
+        name: name,
+        arity: p.params.len(),
+        rows: p.rows,
+        pre: pre,
+        posts: posts,
+        start: start,
+        end: end
+    })
+}
+
+fn verify(in lowered: L, in contract: Contract, post: u64, budget: u64) -> u64 {
+    let pre = contract.pre;
+    let need_true = pre & (post ^ ALL);
+    let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
+    let required = need_true | need_false;
+    let primary = check_lowered_table(
+        in lowered,
+        in contract.name.as_str(),
+        contract.arity,
+        need_true,
+        required,
+        true,
+        budget
+    );
+    if pre == 0 || primary == REFUTED || primary == UNKNOWN || primary == INVALID {
+        return primary;
+    }
+    if required == 0 {
+        return if primary == VACUOUS {
+            VERIFIED
+        } else {
+            INVALID
+        };
+    }
+    if primary != VERIFIED {
+        return INVALID;
+    }
+    // Where both outcomes violate the postcondition, the second check must
+    // establish the opposite value for the same inputs.
+    let overlap = need_true & need_false;
+    if overlap == 0 {
+        return VERIFIED;
+    }
+    check_lowered_table(
+        in lowered,
+        in contract.name.as_str(),
+        contract.arity,
+        0,
+        overlap,
+        true,
+        budget
+    )
+}
+
+fn same_name(in left: Str, in right: Str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte(in a, i) != byte(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_file(in source: Str, in name: Str, all: bool, budget: u64) -> Report {
+    let src = source.as_bytes();
+    let mut d = diags_new();
+    let tokens = lex_with_limits(
+        in src,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+        return unlocated(INVALID);
+    }
+    let mut p = Parser {
+        tokens: tokens,
+        pos: 0,
+        last_end: 0,
+        params: ChunkSeq::new[u32](),
+        rows: 1,
+        domain: 1
+    };
+    skip(inout p);
+    let mut contracts = ChunkSeq::new[Contract]();
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    while kind(in p) != k_eof() {
+        let contract = match parse_contract(inout p, in src) {
+            Option::Some(value) => value,
+            Option::None => return unlocated(INVALID),
+        };
+        for i in contract.start..contract.end {
+            let ok = erased.try_set(i, SPACE);
+        }
+        contracts.push(contract);
+    }
+    let executable = match String::from_utf8(in erased.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return unlocated(INVALID),
+    };
+    let mut code: u64 = 0;
+    let lowered = match lowered_from_source(in executable.as_str(), inout code) {
+        Option::Some(value) => value,
+        Option::None => return unlocated(INVALID),
+    };
+    let mut found = false;
+    for i in 0..contracts.len() {
+        match contracts.try_get(i) {
+            Option::Some(contract) => {
+                if all || same_name(in contract.name.as_str(), in name) {
+                    for j in 0..contract.posts.len() {
+                        match contract.posts.try_get(j) {
+                            Option::Some(post) => {
+                                let status = verify(in lowered, in contract, post.table, budget);
+                                if status != VERIFIED {
+                                    return Report {
+                                        status: status,
+                                        start: post.start,
+                                        end: post.end
+                                    };
+                                }
+                            },
+                            Option::None => return unlocated(INVALID),
+                        }
+                    }
+                    found = true;
+                }
+            },
+            Option::None => return unlocated(INVALID),
+        }
+    }
+    unlocated(if found { VERIFIED } else { INVALID })
+}
+
+pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
+    check_file(in source, in name, false, budget).status
+}
+
+pub fn check_all(in source: Str, budget: u64) -> u64 {
+    check_file(in source, in "", true, budget).status
+}
+
+pub fn file_report(in source: Str, budget: u64) -> Report {
+    check_file(in source, in "", true, budget)
+}
