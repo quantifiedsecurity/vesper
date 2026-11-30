@@ -329,6 +329,9 @@ const TRUNCATE_OPERANDS: u64 = 2;
 // `pk_unpack_into`): the form, whether the receiver is a `ChunkSeq`, the
 // element stride, then its descriptor's flags and type code.
 const SEQ_FILL: u64 = 62;
+// A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail): the element's
+// stride, the receiver's local, then its field steps.
+const SEQ_RESERVE: u64 = 63;
 const FILL_LABEL: Str = "Fill";
 // `fill`'s operands: the receiver and the value.
 const FILL_OPERANDS: u64 = 2;
@@ -4620,9 +4623,10 @@ impl Gen {
             let try_set = label == ops_s.seq_try_set;
             let mut stride = word_stride;
             let mut kind = self.body_kind(elem);
-            if stride == 0 && try_set && !hoisted {
+            if stride == 0 && (try_set || hoisted) {
                 // A struct or enum element with nothing to drop: `try_set`
-                // copies its words (`seq_store_elem`), as `push` does.
+                // (and a store `bounds_hoist` proved in bounds) copies its
+                // words (`seq_store_elem`), as `push` does.
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
@@ -4798,6 +4802,25 @@ impl Gen {
             extra.extend(in steps.as_slice());
             return true;
         }
+        if chunk && n == 2 && label == ops_s.seq_reserve {
+            // `reserve`: the room for `n` more elements through the same
+            // grow path as `push`, the receiver written back, no tail.
+            let (stride, _) = self.body_elem(receiver);
+            let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut l = self.body_receiver_local(in h, i);
+            if l == NONE64 {
+                l = self.body_receiver_field(in h, i, inout steps);
+            }
+            if stride == 0 || l == NONE64 {
+                return false;
+            }
+            extra.push(SEQ_RESERVE);
+            extra.push(stride);
+            extra.push(l);
+            extra.push(steps.len());
+            extra.extend(in steps.as_slice());
+            return true;
+        }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
         if n == 2 && get {
             let (stride, lane) = self.body_elem(receiver);
@@ -4822,7 +4845,20 @@ impl Gen {
             return self.body_option(in h, i, self.ctx.world.k.u8_, inout extra);
         }
         if (slice || chunk) && n == 2 && label == ops_s.seq_try_get {
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_elem(receiver);
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let mut stride = word_stride;
+            let mut lane = word_lane;
+            if stride == 0 {
+                // A struct or enum element with nothing to drop: the
+                // `Option` is built in memory around a copy of it
+                // (`seq_option` with `seq_elem_for_store`, `Arena::at`).
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+                lane = LANE_PRODUCT;
+            }
             if stride == 0 {
                 return false;
             }
@@ -4836,7 +4872,6 @@ impl Gen {
             ));
             extra.push(stride);
             extra.push(lane);
-            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
         false
@@ -5192,7 +5227,9 @@ impl Gen {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(d, 0));
         let en = self.ctx.types.node(elem);
         let lane = self.body_lane(elem);
-        if en.kind != TyKind::Named || en.n != 0 || en.name != elem_name {
+        // A struct or enum payload (generic ones included) is copied whole.
+        let product = lane == LANE_PRODUCT && kept == 0;
+        if en.kind != TyKind::Named || (en.n != 0 && !product) || en.name != elem_name {
             return false;
         }
         if kept != 0 && (kept != OPTION_WORDS || lane != LANE_I64) {
@@ -5239,7 +5276,7 @@ impl Gen {
         extra.push(none);
         extra.push(payload);
         extra.push(end);
-        extra.push(self.body_kind(elem));
+        extra.push(if product { PUSH_KIND_PRODUCT } else { self.body_kind(elem) });
         extra.push(kept);
         for k in 0..kept {
             let word = self.body_word(in h, dest, k);
@@ -6115,6 +6152,7 @@ impl Gen {
                 if pool.label == self.ops.seq_push
                     || pool.label == self.ops.seq_resize
                     || pool.label == self.ops.seq_extend
+                    || pool.label == self.ops.seq_reserve
                     || pool.label == self.ops.seq_str_reserve
                     || pool.label == self.ops.seq_with_capacity
                     || self.ctx.names.spells(pool.label, in SUB_SLICE_LABEL.as_bytes())

@@ -281,6 +281,9 @@ const GUARD_TERMS_AT: u64 = 3;
 const TAIL_PUSH: u64 = 0;
 const TAIL_RESIZE: u64 = 1;
 const TAIL_EXTEND: u64 = 2;
+const TAIL_RESERVE: u64 = 3;
+// A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail).
+const SEQ_RESERVE: u64 = 63;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
 const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
@@ -2975,6 +2978,10 @@ impl Body {
             self.ensure_runtime(inout b, inout m);
             return self.seq_extend(inout b, inout m, inout w, x, y);
         }
+        if form == SEQ_RESERVE {
+            self.ensure_runtime(inout b, inout m);
+            return self.seq_reserve(inout b, inout m, inout w, x, y);
+        }
         if form == SEQ_WITH_CAPACITY {
             let stride = w.next();
             self.ensure_runtime(inout b, inout m);
@@ -3305,7 +3312,19 @@ impl Body {
                 return o.r#out;
             }
             let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
-            let value = load_elem(inout b, addr, stride, lane);
+            let value = if lane == LANE_PRODUCT {
+                // `seq_elem_for_store`: the element's address on the
+                // optimize path, else a copy (`seq_load_elem`).
+                if self.optimize {
+                    addr
+                } else {
+                    let copy = self.storage(inout b, in m, stride);
+                    self.copy_words(inout b, addr, copy, stride);
+                    copy
+                }
+            } else {
+                load_elem(inout b, addr, stride, lane)
+            };
             return self.option_close(inout b, inout w, in o, value);
         }
         Value { id: invalid() }
@@ -3570,8 +3589,13 @@ impl Body {
             }
         }
         let slot = ins_iadd_imm(inout b, r#out, wrapping_i64(o.payload));
-        let stored = body_coerce(inout b, value, o.store, self.optimize);
-        ins_store(inout b, PLAIN, stored, slot, 0);
+        if o.store == PUSH_KIND_PRODUCT {
+            // A struct or enum payload: its words copied in (`store`).
+            self.copy_words(inout b, value, slot, wrapping_sub(o.end, o.payload));
+        } else {
+            let stored = body_coerce(inout b, value, o.store, self.optimize);
+            ins_store(inout b, PLAIN, stored, slot, 0);
+        }
         let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, o.done, in empty.as_slice());
         switch_to_block(inout b, o.done);
@@ -3976,6 +4000,41 @@ impl Body {
         seq_move(inout b, in m, dst, src, bytes);
     }
 
+    // `reserve` of `y` more elements: the length plus `y`, saturated at
+    // the address space, then `seq_reserve_then` with nothing to store.
+    fn seq_reserve(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let stride = w.next();
+        let local = w.next();
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let sum = ins_overflow(inout b, Overflow::UaddOverflow, len, y);
+        let over = inst_result(inout b, 1);
+        let max = ins_iconst(inout b, ty_i64(), SATURATED_LEN);
+        let needed = ins_select(inout b, over, max, sum);
+        let t = Tail {
+            form: TAIL_RESERVE,
+            len: len,
+            to: needed,
+            value: y,
+            stride: stride,
+            kind: 0,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: (x, x, x),
+        };
+        self.reserve_then(inout b, inout m, x, needed, local, in steps, t);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
     fn seq_extend(
         inout self,
         inout b: Builder,
@@ -4074,6 +4133,8 @@ impl Body {
                 false
             );
             ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
+        } else if t.form == TAIL_RESERVE {
+            // The room is all `reserve` makes.
         } else {
             // `SEQ_EXTEND_TAIL`
             let (sh, sstart, slen) = t.source;
