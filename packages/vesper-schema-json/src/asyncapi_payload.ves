@@ -3,7 +3,9 @@ use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
-use self::asyncapi::{operations, channel_message_entries, ChannelMessage, AsyncAction};
+use self::asyncapi::{
+    operations, operation_reply, channel_message_entries, ChannelMessage, AsyncAction
+};
 use self::schema_emit::{emit_record, identifier};
 use self::typed_emit::{emit_typed_decoder};
 use self::typed_codec::{emit_typed_codec};
@@ -367,6 +369,86 @@ fn payload_schema(
     }
 }
 
+fn channel_payload_schema(
+    in input: Slice[u8],
+    channel: SourceRange,
+    message_selection: Option[SourceRange],
+    budget: JsonBudget,
+    message_index: u64,
+    max_messages: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[SourceRange] {
+    let messages = match channel_message_entries(in input, channel, budget, max_messages) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match messages.try_get(message_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match message_selection {
+        Option::Some(selection) =>
+            if !message_selected(
+                in input,
+                selection,
+                in messages.as_slice(),
+                message.object,
+                budget,
+                max_messages,
+                max_reference_bytes,
+                max_pointer_steps
+            )
+        {
+            return Option::None;
+        },
+        Option::None => {},
+    }
+    payload_schema(in input, message.object, budget, max_reference_bytes, max_pointer_steps, true)
+}
+
+// Generate the supported JSON payload codec for a reply channel message.
+// A message selection on the reply restricts the eligible channel entries.
+pub fn emit_reply_message_codec(
+    in input: Slice[u8],
+    in operation_name: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    message_index: u64,
+    max_channels: u64,
+    max_messages: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let reply = match operation_reply(
+        in input,
+        in operation_name,
+        budget,
+        max_channels,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema = match channel_payload_schema(
+        in input,
+        reply.channel,
+        reply.message_selection,
+        budget,
+        message_index,
+        max_messages,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    emit_typed_codec(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+}
+
 // Generate a declaration for a selected channel message.
 pub fn emit_message_record(
     in input: Slice[u8],
@@ -397,43 +479,15 @@ pub fn emit_message_record(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let messages = match channel_message_entries(
+    let schema = match channel_payload_schema(
         in input,
         operation.channel,
+        operation.message_selection,
         budget,
-        max_messages
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    let message = match messages.try_get(message_index) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    match operation.message_selection {
-        Option::Some(selection) =>
-            if !message_selected(
-                in input,
-                selection,
-                in messages.as_slice(),
-                message.object,
-                budget,
-                max_messages,
-                max_reference_bytes,
-                max_pointer_steps
-            )
-        {
-            return Option::None;
-        },
-        Option::None => {},
-    }
-    let schema = match payload_schema(
-        in input,
-        message.object,
-        budget,
+        message_index,
+        max_messages,
         max_reference_bytes,
-        max_pointer_steps,
-        true
+        max_pointer_steps
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -536,43 +590,15 @@ fn emit_message_typed(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let messages = match channel_message_entries(
+    let schema = match channel_payload_schema(
         in input,
         operation.channel,
+        operation.message_selection,
         budget,
-        max_messages
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    let message = match messages.try_get(message_index) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    match operation.message_selection {
-        Option::Some(selection) =>
-            if !message_selected(
-                in input,
-                selection,
-                in messages.as_slice(),
-                message.object,
-                budget,
-                max_messages,
-                max_reference_bytes,
-                max_pointer_steps
-            )
-        {
-            return Option::None;
-        },
-        Option::None => {},
-    }
-    let schema = match payload_schema(
-        in input,
-        message.object,
-        budget,
+        message_index,
+        max_messages,
         max_reference_bytes,
-        max_pointer_steps,
-        true
+        max_pointer_steps
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -602,6 +628,119 @@ fn emit_message_typed(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, json};
+
+    fn reply_specification(in selected: Str) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let message = json {
+            "schemaFormat": "application/schema+json;version=2020-12",
+            "payload": {
+                "type": "object",
+                "properties": {
+                    "accepted": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["accepted"]
+            }
+        };
+        let reference = json {
+            "$ref": "#/components/messages/Result"
+        };
+        let selection = json {
+            [
+                {
+                    "$ref": selected
+                }
+            ]
+        };
+        let document = json {
+            "asyncapi": "3.0.0",
+            "channels": {
+                "requests": {
+                    "messages": {
+                        "request": reference
+                    }
+                },
+                "replies": {
+                    "messages": {
+                        "ignored": reference,
+                        "result": reference
+                    }
+                }
+            },
+            "operations": {
+                "ask": {
+                    "action": "send",
+                    "channel": {
+                        "$ref": "#/channels/requests"
+                    },
+                    "reply": {
+                        "channel": {
+                            "$ref": "#/channels/replies"
+                        },
+                        "messages": selection
+                    }
+                }
+            },
+            "components": {
+                "messages": {
+                    "Result": message
+                }
+            }
+        };
+        let mut out = ChunkSeq::new[u8]();
+        document.write_json(inout out);
+        out
+    }
+
+    fn generate_reply(in input: Slice[u8], index: u64) -> Option[ChunkSeq[u8]] {
+        emit_reply_message_codec(
+            in input,
+            in "ask".as_bytes(),
+            in "Reply".as_bytes(),
+            budget(),
+            index,
+            2,
+            2,
+            1,
+            64,
+            6,
+            8192
+        )
+    }
+
+    fn test_generates_codec_for_selected_reply_channel_message() -> bool {
+        handle Fail[Error] in {
+            let document = reply_specification(in "#/channels/replies/messages/result");
+            let codec = match generate_reply(in document.as_slice(), 1) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            contains(in codec.as_slice(), in "pub fn encode_Reply".as_bytes())
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_reply_codec_rejects_unselected_alias() -> bool {
+        handle Fail[Error] in {
+            let document = reply_specification(in "#/channels/replies/messages/result");
+            generate_reply(in document.as_slice(), 0) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_reply_codec_rejects_foreign_message() -> bool {
+        handle Fail[Error] in {
+            let document = reply_specification(in "#/channels/requests/messages/request");
+            generate_reply(in document.as_slice(), 1) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
 
     fn inline_document() -> ChunkSeq[u8] {
         handle Fail[Error] in {
