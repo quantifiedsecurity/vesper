@@ -48,7 +48,8 @@ copy struct HistogramStats {
     exemplars: [u64; 496]
 }
 
-// ExponentialHistogram's scalar state; the counts are a `[u64; 160]` array.
+// ExponentialHistogram's whole state, lent in place as one mirror: the
+// scalars, then the bucket counts (EXP_BUCKETS = 160 of them).
 copy struct ExpState {
     scale: i32,
     offset: i32,
@@ -58,7 +59,8 @@ copy struct ExpState {
     sum_lo: u64,
     sum_hi: u64,
     min: u64,
-    max: u64
+    max: u64,
+    counts: [u64; 160]
 }
 
 copy enum TraceError {
@@ -217,19 +219,6 @@ fn high_bit(v: u64) -> u64 {
     wrapping_sub(U64_TOP_BIT, widen_u64(leading_zeros_u64(v)))
 }
 
-// Raises a histogram error from a function whose row also has
-// Fail[ArithOverflow].
-fn raise_histogram(e: HistogramError) eff [Fail[HistogramError]] {
-    Fail::raise(e)
-}
-
-fn slot_u64(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // histogram.rs: FastLogHistogram.
 
@@ -302,7 +291,7 @@ pub fn histogram_record(
 // logarithm squaring method on a Q1.63 mantissa. The square of a mantissa
 // in [2^63, 2^64), shifted right by 63, is below 2^65: bit 64 of it is the
 // top bit of the high word of the full product.
-fn log2_fixed(v: u64, scale: i32) -> i64 eff [Fail[ArithOverflow]] {
+fn log2_fixed(v: u64, scale: i32) -> i64 {
     let k = high_bit(v);
     let mut x = wrapping_shl_u64(v, wrapping_u32(wrapping_sub(63, k)));
     let mut frac: u64 = 0;
@@ -316,18 +305,20 @@ fn log2_fixed(v: u64, scale: i32) -> i64 eff [Fail[ArithOverflow]] {
         frac = wrapping_shl_u64(frac, 1) | top;
         x = wrapping_shl_u64(hi, wrapping_u32(low)) | wrapping_mul(wrapping_shr_u64(lo, 63), low);
     }
-    narrow_i64(wrapping_add(wrapping_shl_u64(k, wrapping_u32(scale)), frac))
+    wrapping_i64(wrapping_add(wrapping_shl_u64(k, wrapping_u32(scale)), frac))
 }
 
-pub fn exp_bucket_index(v: u64, scale: i32) -> i32 eff [Fail[ArithOverflow]] {
+// Total for `v >= 1` and a scale in the histogram's range (the callers'
+// contract); every conversion and shift below is in range there.
+pub fn exp_bucket_index(v: u64, scale: i32) -> i32 {
     if scale <= 0 {
         // ceil(log2 v) - 1, then coarsen.
         let ceil: i32 = if v == 1 {
             0
         } else {
-            narrow_i32(high_bit(v - 1) + 1)
+            wrapping_i32(wrapping_add(high_bit(wrapping_sub(v, 1)), 1))
         };
-        return (ceil - 1) >> (0 - scale);
+        return wrapping_shr_i32(wrapping_sub(ceil, 1), wrapping_u32(wrapping_sub(0, scale)));
     }
     if v & wrapping_sub(v, 1) == 0 {
         let k = high_bit(v);
@@ -335,7 +326,7 @@ pub fn exp_bucket_index(v: u64, scale: i32) -> i32 eff [Fail[ArithOverflow]] {
     }
     // No integer other than a power of two lies on a boundary, so
     // ceil(x) - 1 = floor(x).
-    narrow_i32(log2_fixed(v, scale))
+    wrapping_i32(log2_fixed(v, scale))
 }
 
 fn min_i64(a: i64, b: i64) -> i64 {
@@ -372,8 +363,21 @@ fn needed_shift(in st: ExpState, index: i32) -> u32 {
     shift
 }
 
+// The bucket count at `i`, 0 past the array. The bound is the literal 160
+// (EXP_BUCKETS): the checker takes a range fact from a comparison with a
+// literal, not with a named constant.
+fn count_at(in st: ExpState, i: u64) -> u64 {
+    if i < 160 { st.counts[i] } else { 0 }
+}
+
+fn set_count(inout st: ExpState, i: u64, v: u64) {
+    if i < 160 {
+        st.counts[i] = v;
+    }
+}
+
 // Halves the resolution `shift` times, merging adjacent bucket pairs.
-fn downscale(inout counts: Slice[u64], inout st: ExpState, shift: u32) {
+fn downscale(inout st: ExpState, shift: u32) {
     if shift == 0 {
         return ();
     }
@@ -381,12 +385,12 @@ fn downscale(inout counts: Slice[u64], inout st: ExpState, shift: u32) {
     let len = widen_u64(st.len);
     let base = wrapping_shr_i64(offset, shift);
     for j in 0..len {
-        let c = slot_u64(counts, j);
-        counts.try_set(j, 0);
+        let c = count_at(in st, j);
+        set_count(inout st, j, 0);
         let moved = wrapping_shr_i64(wrapping_add(offset, wrapping_i64(j)), shift);
         let to = wrapping_u64(wrapping_sub(moved, base));
-        let merged = wrapping_add(slot_u64(counts, to), c);
-        counts.try_set(to, merged);
+        let merged = wrapping_add(count_at(in st, to), c);
+        set_count(inout st, to, merged);
     }
     let last = wrapping_shr_i64(wrapping_sub(wrapping_add(offset, wrapping_i64(len)), 1), shift);
     st.len = wrapping_usize(wrapping_add(wrapping_sub(last, base), 1));
@@ -396,9 +400,9 @@ fn downscale(inout counts: Slice[u64], inout st: ExpState, shift: u32) {
 
 // Places the bucket `index` (any index, window moved or downscaled as
 // needed) and counts the observation in it.
-fn exp_place(inout counts: Slice[u64], inout st: ExpState, index: i32) {
+fn exp_place(inout st: ExpState, index: i32) {
     let shift = needed_shift(st, index);
-    downscale(inout counts, inout st, shift);
+    downscale(inout st, shift);
     let at = wrapping_shr_i64(widen_i64(index), shift);
     let offset = widen_i64(st.offset);
     let len = wrapping_i64(widen_u64(st.len));
@@ -411,11 +415,11 @@ fn exp_place(inout counts: Slice[u64], inout st: ExpState, index: i32) {
         // Move counts[0..len] up by `grow`, last first, then clear the gap.
         for r in 0..n {
             let j = wrapping_sub(wrapping_sub(n, 1), r);
-            let c = slot_u64(counts, j);
-            counts.try_set(wrapping_add(j, grow), c);
+            let c = count_at(in st, j);
+            set_count(inout st, wrapping_add(j, grow), c);
         }
         for j in 0..grow {
-            counts.try_set(j, 0);
+            set_count(inout st, j, 0);
         }
         st.offset = wrapping_i32(at);
         st.len = wrapping_usize(wrapping_add(widen_u64(st.len), grow));
@@ -424,8 +428,8 @@ fn exp_place(inout counts: Slice[u64], inout st: ExpState, index: i32) {
     }
     // Bucket counts are bounded by the checked total.
     let slot = wrapping_u64(wrapping_sub(at, widen_i64(st.offset)));
-    let count = wrapping_add(slot_u64(counts, slot), 1);
-    counts.try_set(slot, count);
+    let count = wrapping_add(count_at(in st, slot), 1);
+    set_count(inout st, slot, count);
 }
 
 // True when recording `value` would overflow the total, the 128-bit sum or
@@ -437,13 +441,9 @@ fn exp_overflows(in st: ExpState, value: u64) -> bool {
         || (value == 0 && st.zero_count == MAX_U64)
 }
 
-pub fn exp_record(
-    inout counts: Slice[u64],
-    inout st: ExpState,
-    value: u64
-) eff [Fail[HistogramError], Fail[ArithOverflow]] {
+pub fn exp_record(inout st: ExpState, value: u64) eff [Fail[HistogramError]] {
     if exp_overflows(st, value) {
-        raise_histogram(HistogramError::TotalOverflow);
+        Fail::raise(HistogramError::TotalOverflow);
     }
     let sum_lo = wrapping_add(st.sum_lo, value);
     let carry: u64 = if sum_lo < value { 1 } else { 0 };
@@ -455,10 +455,10 @@ pub fn exp_record(
         // The common case: the bucket is already inside the window (no
         // downscale or move; an empty window holds no slot).
         if slot < widen_u64(st.len) {
-            let count = wrapping_add(slot_u64(counts, slot), 1);
-            counts.try_set(slot, count);
+            let count = wrapping_add(count_at(in st, slot), 1);
+            set_count(inout st, slot, count);
         } else {
-            exp_place(inout counts, inout st, index);
+            exp_place(inout st, index);
         }
     }
     st.total_count = wrapping_add(st.total_count, 1);
