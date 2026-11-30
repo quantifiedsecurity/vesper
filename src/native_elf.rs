@@ -18,7 +18,7 @@ use object::{
 };
 use std::{collections::HashMap, sync::OnceLock};
 
-use super::runtime_cache::RuntimeCache;
+use super::function_cache::FunctionCache;
 
 type Encoder = fn(&[u64], &[u8]) -> Option<Vec<u8>>;
 static ENCODER: OnceLock<Encoder> = OnceLock::new();
@@ -350,7 +350,7 @@ fn append_symbol(
 /// module. The regular artifact is available intact if the writer declines.
 pub(super) struct ObjectModule {
     inner: CraneliftObject,
-    runtime_cache: RuntimeCache,
+    function_cache: FunctionCache,
     capture: Option<ElfObject>,
     machine_code: Option<MachineCode>,
 }
@@ -370,7 +370,7 @@ impl ObjectModule {
         builder.per_function_section(function_sections && !capture);
         Ok(Self {
             inner: CraneliftObject::new(builder),
-            runtime_cache: RuntimeCache::default(),
+            function_cache: FunctionCache::default(),
             machine_code: None,
             capture: capture.then(|| ElfObject {
                 alignments: [0; Section::ALL.len()],
@@ -496,7 +496,7 @@ impl Module for ObjectModule {
         context: &mut Context,
         ctrl_plane: &mut ControlPlane,
     ) -> ModuleResult<()> {
-        self.runtime_cache
+        self.function_cache
             .define(&mut self.inner, id, context, ctrl_plane)?;
         let compiled = context.compiled_code().expect("function was compiled");
         if let Some(code) = &mut self.machine_code {

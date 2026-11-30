@@ -166,7 +166,7 @@ struct Unwound {
 /// the same ISA.
 pub(super) struct UnwindModule {
     inner: ObjectModule,
-    runtime_cache: super::runtime_cache::RuntimeCache,
+    function_cache: super::function_cache::FunctionCache,
     functions: Vec<Unwound>,
     use_machine: bool,
 }
@@ -234,7 +234,7 @@ impl Module for UnwindModule {
             });
             return Ok(());
         }
-        self.runtime_cache
+        self.function_cache
             .define(&mut self.inner, func, ctx, ctrl_plane)?;
         let compiled = ctx.compiled_code().ok_or_else(|| {
             ModuleError::Compilation(CodegenError::Unsupported(format!(
@@ -402,7 +402,7 @@ pub(super) fn emit_with(
         .map_err(|e| e.to_string())?;
     let mut m = UnwindModule {
         inner: ObjectModule::new(builder),
-        runtime_cache: super::runtime_cache::RuntimeCache::default(),
+        function_cache: super::function_cache::FunctionCache::default(),
         functions: Vec::new(),
         use_machine: false,
     };

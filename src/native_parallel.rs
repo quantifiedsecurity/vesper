@@ -1,8 +1,9 @@
 //! Compile bounded groups of already-lowered functions without sharing a module.
+use super::function_cache::FunctionCache;
 use cranelift_codegen::{
     CompiledCode, Context, control::ControlPlane, ir::Function, isa::TargetIsa,
 };
-use cranelift_module::{FuncId, Module, ModuleError, ModuleReloc};
+use cranelift_module::{FuncId, Module, ModuleReloc};
 use std::borrow::Cow;
 
 const MAX_WORKERS: usize = 4;
@@ -13,6 +14,7 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub(super) struct Batch<'a> {
     workers: usize,
     jobs: Vec<Job<'a>>,
+    cache: FunctionCache,
 }
 
 struct Job<'a> {
@@ -37,6 +39,7 @@ impl<'a> Batch<'a> {
         (workers > 1 && functions >= MIN_FUNCTIONS).then(|| Self {
             workers,
             jobs: Vec::with_capacity(workers * FUNCTIONS_PER_WORKER),
+            cache: FunctionCache::default(),
         })
     }
 
@@ -62,7 +65,7 @@ impl<'a> Batch<'a> {
         if self.jobs.is_empty() {
             return Ok(());
         }
-        let defs = compile(module.isa(), &mut self.jobs, self.workers)?;
+        let defs = compile(module.isa(), &mut self.jobs, self.workers, &self.cache)?;
         for (job, def) in self.jobs.drain(..).zip(defs) {
             let buffer = &def.code.buffer;
             module
@@ -82,6 +85,7 @@ fn compile(
     isa: &dyn TargetIsa,
     jobs: &mut [Job<'_>],
     workers: usize,
+    cache: &FunctionCache,
 ) -> Result<Vec<Definition>, String> {
     std::thread::scope(|scope| {
         let mut chunks = jobs.chunks_mut(jobs.len().div_ceil(workers));
@@ -90,11 +94,11 @@ fn compile(
             .map(|chunk| {
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, || compile_chunk(isa, chunk))
+                    .spawn_scoped(scope, || compile_chunk(isa, chunk, cache))
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("could not start a native codegen worker: {error}"))?;
-        let mut defs = compile_chunk(isa, local)?;
+        let mut defs = compile_chunk(isa, local, cache)?;
         for worker in other {
             defs.extend(
                 worker
@@ -106,20 +110,18 @@ fn compile(
     })
 }
 
-fn compile_chunk(isa: &dyn TargetIsa, jobs: &mut [Job<'_>]) -> Result<Vec<Definition>, String> {
+fn compile_chunk(
+    isa: &dyn TargetIsa,
+    jobs: &mut [Job<'_>],
+    cache: &FunctionCache,
+) -> Result<Vec<Definition>, String> {
     let mut context = Context::new();
     let mut defs = Vec::with_capacity(jobs.len());
     for job in jobs {
         context.func = std::mem::replace(&mut job.function, Function::new());
-        context
-            .compile(isa, &mut ControlPlane::default())
-            .map_err(|error| {
-                format!(
-                    "native codegen '{}': {}",
-                    job.name,
-                    ModuleError::from(error)
-                )
-            })?;
+        cache
+            .compile(isa, &mut context, &mut ControlPlane::default())
+            .map_err(|error| format!("native codegen '{}': {error}", job.name))?;
         let code = context.take_compiled_code().expect("function was compiled");
         let relocs = code
             .buffer
