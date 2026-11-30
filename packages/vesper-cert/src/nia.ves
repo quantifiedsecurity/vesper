@@ -1,0 +1,167 @@
+// A product is a premise of the original nonlinear VC. A proof may select
+// its index, but cannot introduce its own multiplication or operand bounds.
+use self::big_arith_theory::Atoms;
+use self::big_farkas::{MAX_ROWS, MAX_COLUMNS, MAX_INPUT_LIMBS, check_conflict};
+use @vesper-std/verify::{Int, zero, from_i64, to_i64, add, multiply, copy_int, limb_count};
+
+pub copy struct Product {
+    pub x: u64,
+    pub y: u64,
+    pub z: u64
+}
+
+pub copy struct Cut {
+    pub product: u64,
+    pub x_row: u64,
+    pub y_row: u64
+}
+
+pub fn linear_context(in input: Atoms) -> Option[Atoms] {
+    if input.columns == 0
+        || input.columns > MAX_COLUMNS
+        || input.bounds.len() > MAX_ROWS
+        || input.coefficients.len() != wrapping_mul(input.columns, input.bounds.len())
+    {
+        return Option::None;
+    }
+    let mut work = Atoms {
+        columns: input.columns,
+        coefficients: ChunkSeq::new[Int](),
+        bounds: ChunkSeq::new[Int]()
+    };
+    for c in input.coefficients {
+        if limb_count(in c) > MAX_INPUT_LIMBS {
+            return Option::None;
+        }
+        work.coefficients.push(copy_int(in c));
+    }
+    for b in input.bounds {
+        if limb_count(in b) > MAX_INPUT_LIMBS {
+            return Option::None;
+        }
+        work.bounds.push(copy_int(in b));
+    }
+    Option::Some(work)
+}
+
+// Return +1 or -1 only for an original row containing that one coefficient.
+pub fn unit_sign(in input: Atoms, row: u64, variable: u64) -> i64 {
+    if row >= input.bounds.len() || variable >= input.columns {
+        return 0;
+    }
+    let mut sign: i64 = 0;
+    for j in 0..input.columns {
+        let i = wrapping_add(wrapping_mul(row, input.columns), j);
+        let n = match input.coefficients.try_get(i) {
+            Option::Some(c) => match to_i64(in c) {
+                Option::Some(v) => v,
+                Option::None => return 0,
+            },
+            Option::None => return 0,
+        };
+        if j == variable {
+            if n != 1 && n != -1 {
+                return 0;
+            }
+            sign = n;
+        } else if n != 0 {
+            return 0;
+        }
+    }
+    sign
+}
+
+// (c-a*x)(d-b*y) >= 0 entails a*d*x + b*c*y - a*b*z <= c*d.
+// Sum contributions by column so x, y, and z may alias.
+pub fn append_cut(
+    in input: Atoms,
+    in products: ChunkSeq[Product],
+    cut: Cut,
+    inout work: Atoms
+) -> bool {
+    if work.bounds.len() >= MAX_ROWS || work.columns != input.columns {
+        return false;
+    }
+    let p = match products.try_get(cut.product) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if p.z >= input.columns {
+        return false;
+    }
+    let a = unit_sign(in input, cut.x_row, p.x);
+    let b = unit_sign(in input, cut.y_row, p.y);
+    if a == 0 || b == 0 {
+        return false;
+    }
+    let c = match input.bounds.try_get(cut.x_row) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => return false,
+    };
+    let d = match input.bounds.try_get(cut.y_row) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => return false,
+    };
+    let sa = from_i64(a);
+    let sb = from_i64(b);
+    let x_coeff = multiply(in sa, in d);
+    let y_coeff = multiply(in sb, in c);
+    let z_coeff = from_i64(wrapping_sub(0, wrapping_mul(a, b)));
+    let rhs = multiply(in c, in d);
+    for j in 0..input.columns {
+        let mut v = zero();
+        if j == p.x {
+            v = add(in v, in x_coeff);
+        }
+        if j == p.y {
+            v = add(in v, in y_coeff);
+        }
+        if j == p.z {
+            v = add(in v, in z_coeff);
+        }
+        work.coefficients.push(v);
+    }
+    work.bounds.push(rhs);
+    true
+}
+
+pub fn replay(
+    in input: Atoms,
+    in products: ChunkSeq[Product],
+    in cuts: ChunkSeq[Cut],
+    in weights: ChunkSeq[Int],
+    budget: u64
+) -> bool {
+    if cuts.len() > MAX_ROWS || cuts.len() > budget {
+        return false;
+    }
+    let mut work = match linear_context(in input) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut remaining = budget;
+    for cut in cuts {
+        let x = match input.bounds.try_get(cut.x_row) {
+            Option::Some(v) => limb_count(in v),
+            Option::None => return false,
+        };
+        let y = match input.bounds.try_get(cut.y_row) {
+            Option::Some(v) => limb_count(in v),
+            Option::None => return false,
+        };
+        // Bound the corner product and the per-column arithmetic before
+        // allocating or multiplying in the derived row.
+        let cost = wrapping_add(
+            wrapping_mul(wrapping_add(x, 1), wrapping_add(y, 1)),
+            wrapping_mul(input.columns, wrapping_add(1, wrapping_add(x, y)))
+        );
+        if cost > remaining {
+            return false;
+        }
+        remaining = wrapping_sub(remaining, cost);
+        if !append_cut(in input, in products, cut, inout work) {
+            return false;
+        }
+    }
+    check_conflict(work.columns, in work.coefficients, in work.bounds, in weights, remaining)
+}

@@ -1,0 +1,264 @@
+// Incrementally refine the linear relaxation of exact integer products.
+// Failure to find a checked refutation is inconclusive.
+use @vesper/cert::big_arith_theory::Atoms;
+use @vesper/cert::nia::{Product, Cut, linear_context, unit_sign, append_cut, replay};
+use @vesper-std/verify::{Int, zero, from_i64, absolute, compare, copy_int};
+use @vesper/cert::big_farkas::check_conflict;
+use self::big_lia::find_conflict;
+
+pub struct Proof {
+    pub cuts: ChunkSeq[Cut],
+    pub weights: ChunkSeq[Int]
+}
+
+// Cancel the newest plane against the tightest available unit bound
+// for each of its nonzero coefficients. Exact Farkas replay decides
+// whether the resulting scalar inequality really is contradictory.
+fn box_conflict(
+    in input: Atoms,
+    in work: Atoms,
+    inout fuel: u64,
+    kernel_budget: u64
+) -> Option[ChunkSeq[Int]] {
+    let mut weights = ChunkSeq::new[Int]();
+    for i in 0..work.bounds.len() {
+        weights.push(zero());
+    }
+    let plane = wrapping_sub(work.bounds.len(), 1);
+    let ok = weights.try_set(plane, from_i64(1));
+    let z = zero();
+    for j in 0..work.columns {
+        let index = wrapping_add(wrapping_mul(plane, work.columns), j);
+        let c = match work.coefficients.try_get(index) {
+            Option::Some(v) => copy_int(in v),
+            Option::None => return Option::None,
+        };
+        let sign = compare(in c, in z);
+        if sign == 0 {
+            continue;
+        }
+        let needed: i64 = if sign < 0 { 1 } else { -1 };
+        let mut best = input.bounds.len();
+        let mut limit = zero();
+        for i in 0..input.bounds.len() {
+            if fuel == 0 {
+                return Option::None;
+            }
+            fuel = wrapping_sub(fuel, 1);
+            if unit_sign(in input, i, j) != needed {
+                continue;
+            }
+            match input.bounds.try_get(i) {
+                Option::Some(bound) => {
+                    if best == input.bounds.len() || compare(in bound, in limit) < 0 {
+                        best = i;
+                        limit = copy_int(in bound);
+                    }
+                },
+                Option::None => return Option::None,
+            }
+        }
+        if best >= input.bounds.len() || !weights.try_set(best, absolute(in c)) {
+            return Option::None;
+        }
+    }
+    if check_conflict(
+        work.columns,
+        in work.coefficients,
+        in work.bounds,
+        in weights,
+        kernel_budget
+    ) {
+        Option::Some(weights)
+    } else {
+        Option::None
+    }
+}
+
+pub fn refute(
+    in input: Atoms,
+    in products: ChunkSeq[Product],
+    search_budget: u64,
+    kernel_budget: u64
+) -> Option[Proof] {
+    if input.bounds.len() == 0 || products.len() > search_budget {
+        return Option::None;
+    }
+    let mut work = match linear_context(in input) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut cuts = ChunkSeq::new[Cut]();
+    let mut fuel = search_budget;
+    for i in 0..products.len() {
+        let p = match products.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if p.x >= input.columns || p.y >= input.columns || p.z >= input.columns {
+            return Option::None;
+        }
+        for x in 0..input.bounds.len() {
+            if fuel == 0 {
+                return Option::None;
+            }
+            fuel = wrapping_sub(fuel, 1);
+            if unit_sign(in input, x, p.x) == 0 {
+                continue;
+            }
+            for y in 0..input.bounds.len() {
+                if fuel == 0 {
+                    return Option::None;
+                }
+                fuel = wrapping_sub(fuel, 1);
+                if unit_sign(in input, y, p.y) == 0 {
+                    continue;
+                }
+                let cut = Cut { product: i, x_row: x, y_row: y };
+                if !append_cut(in input, in products, cut, inout work) {
+                    return Option::None;
+                }
+                cuts.push(cut);
+                let candidate = match box_conflict(in input, in work, inout fuel, kernel_budget) {
+                    Option::Some(v) => Option::Some(v),
+                    Option::None => {
+                        let cost = wrapping_mul(work.bounds.len(), work.bounds.len());
+                        if fuel < cost {
+                            return Option::None;
+                        }
+                        fuel = wrapping_sub(fuel, cost);
+                        find_conflict(
+                            work.columns,
+                            in work.coefficients,
+                            in work.bounds,
+                            cost,
+                            kernel_budget
+                        )
+                    },
+                };
+                match candidate {
+                    Option::Some(weights) => {
+                        if replay(in input, in products, in cuts, in weights, kernel_budget) {
+                            return Option::Some(Proof { cuts: cuts, weights: weights });
+                        }
+                        return Option::None;
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+test {
+    use @vesper-std/verify::{from_decimal, multiply, subtract};
+    fn product_query(a: i64, b: i64, rhs: i64) -> Atoms {
+        let mut input = Atoms {
+            columns: 3,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        // a*x <= 2, b*y <= 3 and -(3*a*x + 2*b*y - a*b*z) <= rhs.
+        input.coefficients.push(from_i64(a));
+        input.coefficients.push(from_i64(0));
+        input.coefficients.push(from_i64(0));
+        input.coefficients.push(from_i64(0));
+        input.coefficients.push(from_i64(b));
+        input.coefficients.push(from_i64(0));
+        input.coefficients.push(from_i64(wrapping_mul(-3, a)));
+        input.coefficients.push(from_i64(wrapping_mul(-2, b)));
+        input.coefficients.push(from_i64(wrapping_mul(a, b)));
+        input.bounds.push(from_i64(2));
+        input.bounds.push(from_i64(3));
+        input.bounds.push(from_i64(rhs));
+        input
+    }
+
+    fn quadrant(a: i64, b: i64) -> bool {
+        let mut products = ChunkSeq::new[Product]();
+        products.push(Product { x: 0, y: 1, z: 2 });
+        let input = product_query(a, b, -7);
+        let proof = match refute(in input, in products, 10000, 10000) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !replay(in input, in products, in proof.cuts, in proof.weights, 10000) {
+            return false;
+        }
+        let feasible = product_query(a, b, -6);
+        if replay(in feasible, in products, in proof.cuts, in proof.weights, 10000) {
+            return false;
+        }
+        let mut altered = ChunkSeq::new[Product]();
+        altered.push(Product { x: 0, y: 0, z: 2 });
+        !replay(in input, in altered, in proof.cuts, in proof.weights, 10000)
+            && !replay(in input, in products, in proof.cuts, in proof.weights, 0)
+    }
+
+    fn test_squared_operand_and_exact_wide_bound() -> bool {
+        let huge = match from_decimal(in "1000000000000000000000000000000000000000".as_bytes()) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let square = multiply(in huge, in huge);
+        let one = from_i64(1);
+        let negative = subtract(in zero(), in huge);
+        let too_small = subtract(in square, in one);
+        let mut input = Atoms {
+            columns: 2,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        input.coefficients.push(from_i64(-1));
+        input.coefficients.push(zero());
+        input.coefficients.push(zero());
+        input.coefficients.push(one);
+        input.bounds.push(negative);
+        input.bounds.push(too_small);
+        let mut products = ChunkSeq::new[Product]();
+        products.push(Product { x: 0, y: 0, z: 1 });
+        match refute(in input, in products, 10000, 10000) {
+            Option::Some(p) => {
+                let ok = input.bounds.try_set(1, square);
+                !replay(in input, in products, in p.cuts, in p.weights, 10000)
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_positive_product_lower_bound() -> bool {
+        let mut products = ChunkSeq::new[Product]();
+        products.push(Product { x: 0, y: 1, z: 2 });
+        // x >= 2 and y >= 3 contradict xy <= 5. All three unit
+        // premises and the tangent plane are necessary for the replay.
+        let mut input = product_query(-1, -1, 5);
+        let ok = input.bounds.try_set(0, from_i64(-2));
+        let ok = input.bounds.try_set(1, from_i64(-3));
+        let ok = input.coefficients.try_set(6, zero());
+        let ok = input.coefficients.try_set(7, zero());
+        match refute(in input, in products, 10000, 10000) {
+            Option::Some(p) => replay(in input, in products, in p.cuts, in p.weights, 10000),
+            Option::None => false,
+        }
+    }
+
+    fn test_four_product_planes_and_mutations() -> bool {
+        quadrant(1, 1) && quadrant(1, -1) && quadrant(-1, 1) && quadrant(-1, -1)
+    }
+
+    fn test_product_relaxation_sat_and_budget() -> bool {
+        let mut products = ChunkSeq::new[Product]();
+        products.push(Product { x: 0, y: 1, z: 2 });
+        let sat = product_query(1, 1, -6);
+        match refute(in sat, in products, 10000, 10000) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        let unsat = product_query(1, 1, -7);
+        match refute(in unsat, in products, 0, 10000) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}
