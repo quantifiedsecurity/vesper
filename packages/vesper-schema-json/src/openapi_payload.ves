@@ -3,28 +3,50 @@ use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
-use self::openapi::{operations, response_statuses, response_for_status};
+use self::openapi::{operations, response_statuses_with_references, response_for_status};
 use self::schema_emit::{emit_record};
 use self::typed_emit::{emit_typed_decoder};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
+const REFERENCE_KEY: Str = "$ref";
+const JSON_MEDIA_TYPE: Str = "application/json";
 
 enum ResponseTypedOutput {
     ResponseDecoder,
     ResponseCodec
 }
 
-// Resolve an inline application/json response schema or one local $ref. A
-// reference object with siblings is rejected so their semantics cannot be
-// silently dropped; external references and chained refs are unsupported.
-fn response_schema(
+// Resolve a payload component and its selected media schema. Each level
+// follows at most one local reference. Reference siblings fail closed.
+pub fn resolve_payload_schema(
     in input: Slice[u8],
-    response: SourceRange,
+    object: SourceRange,
+    in media_type: Slice[u8],
     budget: JsonBudget,
     max_reference_bytes: u64,
     max_pointer_steps: u64
+) -> Option[SourceRange] {
+    payload_schema(
+        in input,
+        object,
+        in media_type,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps,
+        true
+    )
+}
+
+fn payload_schema(
+    in input: Slice[u8],
+    response: SourceRange,
+    in media_type: Slice[u8],
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    allow_reference: bool
 ) -> Option[SourceRange] {
     if response.start > response.end || response.end > input.len() {
         return Option::None;
@@ -42,9 +64,51 @@ fn response_schema(
     if !parsed(inout doc, in input[response.start..response.end], limits) {
         return Option::None;
     }
-    match tok(in doc.tokens, ROOT).kind {
+    let root = tok(in doc.tokens, ROOT);
+    match root.kind {
         Kind::Object => {},
         _ => return Option::None,
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in input[response.start..response.end],
+        ROOT,
+        in REFERENCE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reference {
+        Option::Some(index) => {
+            if !allow_reference || root.next != REF_OBJECT_TOKENS {
+                return Option::None;
+            }
+            let text = match decoded_string(in doc, in input[response.start..response.end], index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let target = match resolve_fragment(
+                in input,
+                in text.as_slice(),
+                budget,
+                max_reference_bytes,
+                max_pointer_steps
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            return payload_schema(
+                in input,
+                target,
+                in media_type,
+                budget,
+                max_reference_bytes,
+                max_pointer_steps,
+                false
+            );
+        },
+        Option::None => (),
     }
     let content = match lookup(
         in doc,
@@ -64,7 +128,7 @@ fn response_schema(
         in doc,
         in input[response.start..response.end],
         content,
-        in "application/json".as_bytes(),
+        in media_type,
         budget.max_work
     ) {
         Option::Some(value) => value,
@@ -93,7 +157,7 @@ fn response_schema(
         in doc,
         in input[response.start..response.end],
         schema,
-        in "$ref".as_bytes(),
+        in REFERENCE_KEY.as_bytes(),
         budget.max_work
     );
     if !checked {
@@ -124,9 +188,7 @@ fn response_schema(
     }
 }
 
-// Compose the existing partial readers into an end-to-end declaration for a
-// selected response. This supports JSON OpenAPI 3.1, local single-hop refs,
-// and the boolean-only record subset; no transport or decoder is generated.
+// Generate a boolean record declaration for a selected OpenAPI JSON response.
 pub fn emit_response_record(
     in input: Slice[u8],
     in record_name: Slice[u8],
@@ -150,7 +212,12 @@ pub fn emit_response_record(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let statuses = match response_statuses(in input, operation.responses, budget, max_responses) {
+    let statuses = match response_statuses_with_references(
+        in input,
+        operation.responses,
+        budget,
+        max_responses
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -158,9 +225,10 @@ pub fn emit_response_record(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let schema = match response_schema(
+    let schema = match resolve_payload_schema(
         in input,
         response,
+        in JSON_MEDIA_TYPE.as_bytes(),
         budget,
         max_reference_bytes,
         max_pointer_steps
@@ -264,7 +332,12 @@ fn emit_response_typed(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let statuses = match response_statuses(in input, operation.responses, budget, max_responses) {
+    let statuses = match response_statuses_with_references(
+        in input,
+        operation.responses,
+        budget,
+        max_responses
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -272,9 +345,10 @@ fn emit_response_typed(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let schema = match response_schema(
+    let schema = match resolve_payload_schema(
         in input,
         response,
+        in JSON_MEDIA_TYPE.as_bytes(),
         budget,
         max_reference_bytes,
         max_pointer_steps
@@ -309,14 +383,22 @@ test {
     use @vesper/serde::json::{JsonWrite, Value, json};
 
     fn response_paths(in schema: Value) -> Value eff [Fail[Error]] {
+        let response = response_object(in schema);
+        paths_for_response(in response)
+    }
+
+    fn response_object(in schema: Value) -> Value eff [Fail[Error]] {
         let media = json {
             "application/json": {
                 "schema": schema
             }
         };
-        let response = json {
+        json {
             "content": media
-        };
+        }
+    }
+
+    fn paths_for_response(in response: Value) -> Value eff [Fail[Error]] {
         let operation = json {
             "operationId": "read",
             "responses": {
@@ -422,12 +504,16 @@ test {
         }
     }
 
-    fn test_local_response_schema_to_vesper() -> bool {
+    fn test_local_response_and_schema_references_to_vesper() -> bool {
         handle Fail[Error] in {
             let reference = json {
                 "$ref": "#/components/schemas/Flag"
             };
-            let paths = response_paths(in reference);
+            let response = response_object(in reference);
+            let response_reference = json {
+                "$ref": "#/components/responses/Ready"
+            };
+            let paths = paths_for_response(in response_reference);
             let schema = json {
                 "type": "object",
                 "properties": {
@@ -438,6 +524,9 @@ test {
                 "required": ["ready"]
             };
             let components = json {
+                "responses": {
+                    "Ready": response
+                },
                 "schemas": {
                     "Flag": schema
                 }
@@ -527,6 +616,51 @@ test {
                     64,
                     4,
                     256
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_payload_components_reject_cycles_and_reference_siblings() -> bool {
+        handle Fail[Error] in {
+            let document = json {
+                "cycle": {
+                    "$ref": "#/cycle"
+                },
+                "siblings": {
+                    "$ref": "#/cycle",
+                    "content": {}
+                }
+            };
+            let mut bytes = ChunkSeq::new[u8]();
+            document.write_json(inout bytes);
+            let input = bytes.as_slice();
+            let cycle = match resolve_fragment(in input, in "#/cycle".as_bytes(), budget(), 64, 4) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let siblings = match resolve_fragment(
+                in input,
+                in "#/siblings".as_bytes(),
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            resolve_payload_schema(in input, cycle, in JSON_MEDIA_TYPE.as_bytes(), budget(), 64, 4)
+                == Option::None
+                && resolve_payload_schema(
+                    in input,
+                    siblings,
+                    in JSON_MEDIA_TYPE.as_bytes(),
+                    budget(),
+                    64,
+                    4
                 )
                     == Option::None
         } with {
