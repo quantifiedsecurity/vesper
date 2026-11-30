@@ -97,10 +97,10 @@ impl std::error::Error for LeaseError {}
 /// A leased output period (linear: commit or silence it).
 #[must_use = "an RtBufferLease must be committed or emergency-silenced"]
 pub struct RtBufferLease {
-    data: Option<Box<[f32]>>,
-    channels: usize,
-    frames: usize,
-    written: usize,
+    pub(crate) data: Option<Box<[f32]>>,
+    pub(crate) channels: usize,
+    pub(crate) frames: usize,
+    pub(crate) written: usize,
     auditor: Arc<LeaseAuditor>,
 }
 
@@ -121,7 +121,7 @@ impl RtBufferLease {
     }
 
     /// Write frame `frame` (must be the next one), one sample per channel.
-    #[cfg(feature = "vesper-port")]
+    #[cfg(vesper_port)]
     pub fn write_frame(&mut self, frame: usize, samples: &[f32]) -> Result<(), LeaseError> {
         use crate::port::{LeaseFault as F, LeaseWriteError as E, bits, bits_mut};
         let data = self.data.as_mut().expect("live lease holds its buffer");
@@ -154,31 +154,9 @@ impl RtBufferLease {
     }
 
     /// Write frame `frame` (must be the next one), one sample per channel.
-    #[cfg(not(feature = "vesper-port"))]
+    #[cfg(not(vesper_port))]
     pub fn write_frame(&mut self, frame: usize, samples: &[f32]) -> Result<(), LeaseError> {
-        if self.written >= self.frames {
-            return Err(LeaseError::Full);
-        }
-        if frame != self.written {
-            return Err(LeaseError::OutOfOrder {
-                expected: self.written,
-                got: frame,
-            });
-        }
-        if samples.len() != self.channels {
-            return Err(LeaseError::ChannelCount {
-                expected: self.channels,
-                got: samples.len(),
-            });
-        }
-        if samples.iter().any(|s| !s.is_finite()) {
-            return Err(LeaseError::NonFinite);
-        }
-        let data = self.data.as_mut().expect("live lease holds its buffer");
-        let base = frame * self.channels;
-        data[base..base + self.channels].copy_from_slice(samples);
-        self.written += 1;
-        Ok(())
+        crate::engine::lease::write_frame(self, frame, samples)
     }
 }
 
@@ -282,14 +260,14 @@ impl RtOutputPort {
             return Err(lease);
         }
         let mut data = lease.data.take().expect("live lease holds its buffer");
-        #[cfg(feature = "vesper-port")]
+        #[cfg(vesper_port)]
         crate::port::ok(crate::port::lease_silence(
             crate::port::bits_mut(&mut data),
             lease.written as u64,
             lease.channels as u64,
         ));
-        #[cfg(not(feature = "vesper-port"))]
-        data[lease.written * lease.channels..].fill(0.0);
+        #[cfg(not(vesper_port))]
+        crate::engine::lease::silence(&mut data, lease.written, lease.channels);
         self.auditor.silenced.fetch_add(1, Ordering::Relaxed);
         self.committed.push(Committed {
             data,
@@ -311,13 +289,13 @@ impl RtOutputPort {
             return None;
         }
         let c = self.committed.remove(0);
-        #[cfg(feature = "vesper-port")]
+        #[cfg(vesper_port)]
         crate::port::ok(crate::port::copy_samples(
             crate::port::bits_mut(out),
             crate::port::bits(&c.data),
         ));
-        #[cfg(not(feature = "vesper-port"))]
-        out.copy_from_slice(&c.data);
+        #[cfg(not(vesper_port))]
+        crate::engine::lease::copy_samples(out, &c.data);
         self.free.push(c.data);
         Some(c.kind)
     }
@@ -325,18 +303,18 @@ impl RtOutputPort {
 
 /// Whether a lease with `written` of `frames` frames may be committed as
 /// rendered.
-#[cfg(feature = "vesper-port")]
+#[cfg(vesper_port)]
 fn rendered(written: usize, frames: usize) -> bool {
     crate::port::lease_complete(written as u64, frames as u64)
 }
 
-#[cfg(not(feature = "vesper-port"))]
+#[cfg(not(vesper_port))]
 fn rendered(written: usize, frames: usize) -> bool {
-    written == frames
+    crate::engine::lease::rendered(written, frames)
 }
 
 /// Whether the driver may take a committed period into `out`.
-#[cfg(feature = "vesper-port")]
+#[cfg(vesper_port)]
 fn takes(committed: usize, out_len: usize, channels: usize, frames: usize) -> bool {
     crate::port::lease_takes(
         committed as u64,
@@ -346,7 +324,7 @@ fn takes(committed: usize, out_len: usize, channels: usize, frames: usize) -> bo
     )
 }
 
-#[cfg(not(feature = "vesper-port"))]
+#[cfg(not(vesper_port))]
 fn takes(committed: usize, out_len: usize, channels: usize, frames: usize) -> bool {
-    committed > 0 && out_len == channels * frames
+    crate::engine::lease::takes(committed, out_len, channels, frames)
 }

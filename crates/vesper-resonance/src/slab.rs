@@ -88,11 +88,11 @@ impl SlabFaultOf for crate::port::DelayLayoutError {
 /// samples.
 #[derive(Debug)]
 pub struct TiledSlab {
-    data: Vec<f32>,
-    base: usize,
-    stride: usize,
-    buffers: usize,
-    block: usize,
+    pub(crate) data: Vec<f32>,
+    pub(crate) base: usize,
+    pub(crate) stride: usize,
+    pub(crate) buffers: usize,
+    pub(crate) block: usize,
 }
 
 impl TiledSlab {
@@ -121,30 +121,7 @@ impl TiledSlab {
     /// A zeroed slab. Allocates once.
     #[cfg(not(vesper_port))]
     pub fn new(buffers: usize, block: usize) -> Result<Self, SlabError> {
-        let too_large = SlabError::TooLarge { buffers, block };
-        let stride =
-            block.checked_add(TILE_SAMPLES - 1).ok_or(too_large)? / TILE_SAMPLES * TILE_SAMPLES;
-        let len = buffers
-            .checked_mul(stride)
-            .and_then(|n| n.checked_add(TILE_SAMPLES - 1))
-            .ok_or(too_large)?;
-        len.checked_mul(std::mem::size_of::<f32>())
-            .filter(|&b| b <= isize::MAX as usize)
-            .ok_or(too_large)?;
-        let data = vec![0.0f32; len];
-        // `align_offset` counts elements; at most 15 for a 4-byte-aligned
-        // pointer and a 64-byte target.
-        let base = data.as_ptr().align_offset(TILE_BYTES);
-        if base >= TILE_SAMPLES {
-            return Err(SlabError::Unalignable);
-        }
-        Ok(TiledSlab {
-            data,
-            base,
-            stride,
-            buffers,
-            block,
-        })
+        crate::engine::slab::tiled_new(buffers, block)
     }
 
     /// Number of buffers.
@@ -264,16 +241,6 @@ impl SlabRead<'_> {
     }
 }
 
-#[cfg(not(vesper_port))]
-#[derive(Clone, Copy, Debug)]
-struct DelaySlotMeta {
-    offset: usize,
-    delay: usize,
-    cap: usize,
-    stride: usize,
-    head: usize,
-}
-
 /// One 64-byte-aligned allocation packing all block delay lines of a
 /// [`crate::pdc::CompiledGraph`].
 ///
@@ -283,16 +250,16 @@ struct DelaySlotMeta {
 /// block reads/writes allocate nothing.
 #[derive(Debug)]
 pub struct DelaySlab {
-    data: Vec<f32>,
-    base: usize,
+    pub(crate) data: Vec<f32>,
+    pub(crate) base: usize,
     #[cfg(not(vesper_port))]
-    slots: Vec<DelaySlotMeta>,
+    pub(crate) slots: Vec<crate::engine::slab::DelaySlotMeta>,
     /// The port build keeps each line's metadata as the words the port reads
     /// and updates: offset, delay, capacity, stride and head.
     #[cfg(vesper_port)]
-    slots: Vec<[u64; 5]>,
-    block: usize,
-    total_stride: usize,
+    pub(crate) slots: Vec<[u64; 5]>,
+    pub(crate) block: usize,
+    pub(crate) total_stride: usize,
 }
 
 impl DelaySlab {
@@ -385,56 +352,7 @@ impl DelaySlab {
     /// `delays`, each sized for blocks of `block` samples. Allocates once.
     #[cfg(not(vesper_port))]
     pub fn new(delays: &[u32], block: usize) -> Result<Self, SlabError> {
-        let too_large = SlabError::TooLarge {
-            buffers: delays.len(),
-            block,
-        };
-        if block == 0 {
-            return Err(too_large);
-        }
-        if delays.is_empty() {
-            return Ok(DelaySlab {
-                data: Vec::new(),
-                base: 0,
-                slots: Vec::new(),
-                block,
-                total_stride: 0,
-            });
-        }
-        let mut slots = Vec::with_capacity(delays.len());
-        let mut total_stride = 0usize;
-        for &d in delays {
-            let delay = d as usize;
-            let cap = delay.checked_add(block).ok_or(too_large)?;
-            let stride =
-                cap.checked_add(TILE_SAMPLES - 1).ok_or(too_large)? / TILE_SAMPLES * TILE_SAMPLES;
-            slots.push(DelaySlotMeta {
-                offset: total_stride,
-                delay,
-                cap,
-                stride,
-                head: 0,
-            });
-            total_stride = total_stride.checked_add(stride).ok_or(too_large)?;
-        }
-        let len = total_stride
-            .checked_add(TILE_SAMPLES - 1)
-            .ok_or(too_large)?;
-        len.checked_mul(std::mem::size_of::<f32>())
-            .filter(|&b| b <= isize::MAX as usize)
-            .ok_or(too_large)?;
-        let data = vec![0.0f32; len];
-        let base = data.as_ptr().align_offset(TILE_BYTES);
-        if base >= TILE_SAMPLES {
-            return Err(SlabError::Unalignable);
-        }
-        Ok(DelaySlab {
-            data,
-            base,
-            slots,
-            block,
-            total_stride,
-        })
+        crate::engine::slab::delay_new(delays, block)
     }
 
     /// Number of packed delay lines.
@@ -460,82 +378,37 @@ impl DelaySlab {
     /// Delay length (in samples) of `line`.
     #[cfg(not(vesper_port))]
     pub fn line_delay(&self, line: usize) -> Option<usize> {
-        self.slots.get(line).map(|s| s.delay)
+        crate::engine::slab::line_delay(self, line)
     }
 
     /// Padded sample stride of `line` (always a multiple of [`TILE_SAMPLES`]).
     #[cfg(not(vesper_port))]
     pub fn line_stride(&self, line: usize) -> Option<usize> {
-        self.slots.get(line).map(|s| s.stride)
+        crate::engine::slab::line_stride(self, line)
     }
 
     /// Byte addresses of every delay line start, for layout verification.
     #[cfg(not(vesper_port))]
     pub fn line_addresses(&self) -> impl Iterator<Item = usize> + '_ {
-        self.slots
-            .iter()
-            .map(|s| self.data[self.base + s.offset..].as_ptr() as usize)
+        crate::engine::slab::line_addresses(self)
     }
 
     /// Write `input` samples into `line` at its current head.
     #[cfg(not(vesper_port))]
     pub fn write(&mut self, line: usize, input: &[f32]) {
-        let Some(&slot) = self.slots.get(line) else {
-            return;
-        };
-        let ring = &mut self.data[self.base + slot.offset..self.base + slot.offset + slot.cap];
-        if input.len() <= slot.cap {
-            let first = input.len().min(slot.cap - slot.head);
-            ring[slot.head..slot.head + first].copy_from_slice(&input[..first]);
-            if first < input.len() {
-                ring[..input.len() - first].copy_from_slice(&input[first..]);
-            }
-        } else {
-            for (k, &x) in input.iter().enumerate() {
-                ring[(slot.head + k) % slot.cap] = x;
-            }
-        }
+        crate::engine::slab::write(self, line, input);
     }
 
     /// Read delayed samples from `line` into `out`.
     #[cfg(not(vesper_port))]
     pub fn read(&self, line: usize, out: &mut [f32]) {
-        let Some(&slot) = self.slots.get(line) else {
-            return;
-        };
-        let ring = &self.data[self.base + slot.offset..self.base + slot.offset + slot.cap];
-        let start = if slot.head >= slot.delay {
-            slot.head - slot.delay
-        } else if slot.delay <= slot.cap {
-            slot.head + slot.cap - slot.delay
-        } else {
-            (slot.head + slot.cap - (slot.delay % slot.cap)) % slot.cap
-        };
-        let n = out.len();
-        if n <= slot.cap {
-            let first = n.min(slot.cap - start);
-            out[..first].copy_from_slice(&ring[start..start + first]);
-            if first < n {
-                out[first..].copy_from_slice(&ring[..n - first]);
-            }
-        } else {
-            for (k, y) in out.iter_mut().enumerate() {
-                *y = ring[(start + k) % slot.cap];
-            }
-        }
+        crate::engine::slab::read(self, line, out);
     }
 
     /// Advance every delay line's ring head by `block` samples.
     #[cfg(not(vesper_port))]
     pub fn advance_all(&mut self, block: usize) {
-        for slot in &mut self.slots {
-            let next = slot.head + block;
-            slot.head = if next < slot.cap {
-                next
-            } else {
-                next % slot.cap
-            };
-        }
+        crate::engine::slab::advance_all(self, block);
     }
 }
 
