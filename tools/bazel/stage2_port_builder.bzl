@@ -40,8 +40,12 @@ STAGE2_STAGE_B_MEMORY_MB = 6144
 STAGE2_NARROW_PROGRAM_MEMORY_MB = 6144
 
 # Stage B building a program with a 6 GiB or 64-bit heap (the port builder,
-# 9.5 GB; the exe builder, 9.7 GB at its worst).
-STAGE2_WIDE_PROGRAM_MEMORY_MB = 10240
+# 11.8 GB on main at 6ea1d7d, 12.1 GB at its worst; the exe builder, 9.7 GB).
+# The first trait-checking pass keeps all of its per-function scratch, which
+# is where the peak comes from (#4363). This is above `--config=cloud`'s
+# 11264 MiB budget on purpose: Bazel then runs the step alone. At 10240 it ran
+# beside other actions and the Bazel server (1.5 GB), and the kernel killed it.
+STAGE2_WIDE_PROGRAM_MEMORY_MB = 12288
 
 # The wasmtime run is single-threaded.
 STAGE2_RUN_CPUS = 1
