@@ -14,9 +14,16 @@
 //! * `build` emits the executable's object with the foreign calls lowered
 //!   and links it with each library the object calls (`-l<name>`, found on
 //!   the `--link-search` directories).
-use std::{fs, path::PathBuf, process};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process, thread,
+};
 use vesper::ffi_lowering::{self, Imports};
-use vesper::packages::Assembled;
+use vesper::packages::{Assembled, PackageObject};
+
+const UNIX_OBJECT_EXTENSION: &str = "o";
+const WINDOWS_OBJECT_EXTENSION: &str = "obj";
 
 /// One CLI invocation.
 pub struct Command<'a> {
@@ -491,57 +498,116 @@ fn package_objects(
     used: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<PathBuf>, String> {
     let windows = vesper::native::windows::is_windows_target(c.target);
-    let mut out = vec![];
+    let mut inputs = Vec::new();
     for (i, o) in c.package.objects.iter().enumerate() {
         if !used.contains(&o.package) {
             continue;
         }
-        let Some(file) = o.file_for(c.target)? else {
-            continue;
-        };
-        let extension = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if matches!(extension, "o" | "obj") {
-            out.push(file.to_path_buf());
-            continue;
+        if let Some(file) = o.file_for(c.target)? {
+            inputs.push((i, o, file));
         }
-        let assembled = scratch.join(format!(
-            "vesper-asm{i}.{}",
-            if windows { "obj" } else { "o" }
-        ));
-        if windows {
-            vesper::native::windows::assemble(file, &assembled)
-                .map_err(|e| format!("{}: {e}", o.display))?;
-        } else if extension == "asm" {
-            return Err(format!(
-                "{}: MASM source (.asm) assembles only for Windows targets; use a per-target path for the others",
-                o.display
-            ));
-        } else {
-            // The C compiler driver that links also compiles `.c` and
-            // assembles (running the C preprocessor over `.S`).
-            let mut command = process::Command::new(c.linker);
-            if extension == "c" {
-                command.arg("-O2");
-            }
-            let result = command
-                .arg("-c")
-                .arg(file)
-                .arg("-o")
-                .arg(&assembled)
-                .output()
-                .map_err(|e| format!("could not invoke assembler '{}': {e}", c.linker))?;
-            if !result.status.success() {
-                return Err(format!(
-                    "{}: assembler '{}' failed:\n{}",
-                    o.display,
-                    c.linker,
-                    String::from_utf8_lossy(&result.stderr).trim_end()
-                ));
-            }
-        }
-        out.push(assembled);
     }
-    Ok(out)
+    let linker = c.linker;
+    let build = |&(index, object, file): &(usize, &PackageObject, &Path)| {
+        compile_package_object(linker, scratch, windows, index, object, file)
+    };
+    const MAX_FOREIGN_COMPILE_JOBS: usize = 4;
+    let workers = if !windows && linker == crate::DEFAULT_C_DRIVER {
+        let sources = inputs
+            .iter()
+            .filter(|(_, _, file)| !prebuilt_object(file))
+            .count();
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_FOREIGN_COMPILE_JOBS)
+            .min(sources)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return inputs.iter().map(build).collect();
+    }
+    // The scratch paths are private to the invocation and indexed by the
+    // manifest. Join contiguous batches in manifest order so both linking
+    // and the first reported build error retain that order.
+    thread::scope(|scope| {
+        let mut pending = Vec::new();
+        for batch in inputs.chunks(inputs.len().div_ceil(workers)) {
+            pending
+                .push(scope.spawn(move || batch.iter().map(build).collect::<Result<Vec<_>, _>>()));
+        }
+        let mut objects = Vec::with_capacity(inputs.len());
+        for batch in pending {
+            let mut compiled = batch
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            objects.append(&mut compiled);
+        }
+        Ok(objects)
+    })
+}
+
+fn prebuilt_object(file: &Path) -> bool {
+    matches!(
+        file.extension().and_then(|e| e.to_str()),
+        Some(UNIX_OBJECT_EXTENSION | WINDOWS_OBJECT_EXTENSION)
+    )
+}
+
+fn compile_package_object(
+    linker: &str,
+    scratch: &Path,
+    windows: bool,
+    index: usize,
+    object: &PackageObject,
+    file: &Path,
+) -> Result<PathBuf, String> {
+    if prebuilt_object(file) {
+        return Ok(file.to_path_buf());
+    }
+    let assembled = scratch.join(format!(
+        "vesper-asm{index}.{}",
+        if windows {
+            WINDOWS_OBJECT_EXTENSION
+        } else {
+            UNIX_OBJECT_EXTENSION
+        }
+    ));
+    if windows {
+        vesper::native::windows::assemble(file, &assembled)
+            .map_err(|e| format!("{}: {e}", object.display))?;
+        return Ok(assembled);
+    }
+    const MASM_SOURCE_EXTENSION: &str = "asm";
+    const C_SOURCE_EXTENSION: &str = "c";
+    let extension = file.extension().and_then(|e| e.to_str());
+    if extension == Some(MASM_SOURCE_EXTENSION) {
+        return Err(format!(
+            "{}: MASM source (.asm) assembles only for Windows targets; use a per-target path for the others",
+            object.display
+        ));
+    }
+    // The C compiler driver that links also compiles `.c` and assembles
+    // (running the C preprocessor over `.S`).
+    let mut command = process::Command::new(linker);
+    if extension == Some(C_SOURCE_EXTENSION) {
+        command.arg("-O2");
+    }
+    let result = command
+        .arg("-c")
+        .arg(file)
+        .arg("-o")
+        .arg(&assembled)
+        .output()
+        .map_err(|e| format!("could not invoke assembler '{linker}': {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "{}: assembler '{linker}' failed:\n{}",
+            object.display,
+            String::from_utf8_lossy(&result.stderr).trim_end()
+        ));
+    }
+    Ok(assembled)
 }
 
 /// Link `object`, the package `objects` and the libraries `names` into
@@ -654,6 +720,6 @@ fn link_windows(
     }
     // As for other Windows builds, the default `cc` means "find the MSVC
     // linker".
-    let explicit = (c.linker != "cc").then(|| PathBuf::from(c.linker));
+    let explicit = (c.linker != crate::DEFAULT_C_DRIVER).then(|| PathBuf::from(c.linker));
     vesper::native::windows::link(&inputs, output, explicit.as_deref()).map_err(|e| e.to_string())
 }
