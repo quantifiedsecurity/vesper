@@ -4853,8 +4853,24 @@ impl<M: Module> Codegen<'_, '_, M> {
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
         !drops
             && self.seq_slots_plain(graph)
-            && (self.world.element_views.is_empty() || seq_native::fused_reads(graph).is_empty())
+            && !self.fused_element_view(graph)
             && self.entry_views(body).is_some()
+    }
+    /// Whether graph `f` fuses a `try_get` that is an element view (§13),
+    /// whose bind names the element in place and stays with the walk. A
+    /// fused read that is no view lowers the same planned or not.
+    fn fused_element_view(&self, f: &crate::ir::FunctionIr) -> bool {
+        if self.world.element_views.is_empty() {
+            return false;
+        }
+        let fused = seq_native::fused_reads(f);
+        f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            fused.contains_key(&i.dest)
+                && self
+                    .world
+                    .element_views
+                    .contains_key(&(i.span.start, i.span.end))
+        })
     }
     /// Whether the body hook drops the temporaries of graph `f`
     /// (`fip::temporary_drops`, #2653): on the optimize path, whose plan

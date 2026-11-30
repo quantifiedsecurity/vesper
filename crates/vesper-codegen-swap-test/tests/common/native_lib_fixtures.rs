@@ -34,7 +34,8 @@ pub fn or_zero(x: u64, some: bool) -> u64 {
         // generic `bump` that nothing instantiates). Their spans reach the
         // small-enum facts, so the sequence functions and the optimized
         // `Option` code beside them still build. `len_plus` also hoists the
-        // header of a whole `ChunkSeq` parameter.
+        // header of a whole `ChunkSeq` parameter. `first_or` is a fused
+        // `try_get` of a copy element: no view, so it keeps its plan.
         "views",
         "fn bump[T](inout s: ChunkSeq[T], i: u64) -> bool {
     match s.try_get_mut(i) {
@@ -48,6 +49,12 @@ pub fn len_plus(in s: ChunkSeq[u64], d: u64) -> u64 {
 pub fn some_len(in s: ChunkSeq[u64], some: bool) -> u64 {
     let o: Option[u64] = if some { Option::Some(s.len()) } else { Option::None };
     o.unwrap_or(0)
+}
+pub fn first_or(in s: ChunkSeq[u64], i: u64, d: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => d,
+    }
 }",
     ),
     (
