@@ -10,7 +10,7 @@
 //! [`decode`] reads the status and text back.
 #![allow(dead_code)]
 
-use super::ir_words::{Tables, encodable};
+use super::ir_words::{Tables, encodable_with};
 use std::collections::BTreeSet;
 use vesper::check::World;
 use vesper::ir::Program;
@@ -81,7 +81,7 @@ fn call_constant_functions(world: &World, program: &mut Program) {
 /// The package's input, or `None` when the world or the program has a
 /// type the check-data format cannot encode.
 pub fn run_input(world: &World, program: &Program, entry: &str, fuel: u64) -> Option<Vec<u8>> {
-    if !encodable(world, program) {
+    if !encodable_with(world, program, true) {
         return None;
     }
     let mut t = Tables::of(program);
@@ -103,6 +103,9 @@ const SITE_TRY: u64 = 3;
 const SITE_CLOSURE: u64 = 4;
 const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
+const SITE_BOX: u64 = 7;
+// A boxed object whose vtable the world lacks (`Runtime` fails the box).
+const BOX_UNRESOLVED: u64 = u64::MAX;
 // How a call hands a `dyn` parameter its vtable: unresolved (the machine
 // declines), forwarded from the caller's own `dyn` parameter, a vtable of
 // the table after the atomics, or the vtable of a lent boxed object (the
@@ -136,6 +139,7 @@ const PAT_PAIR: u64 = u64::MAX - 1;
 ///            op-count (op clause-fn+1 pattern-count pattern...)...
 ///   effect call: effect op instance-key+1 label+1 region-op payload-size+1
 ///   try:     instance-key+1
+///   box:     vtable index (a boxed object's vtable; `u64::MAX` when unresolved)
 ///   dyn call, stub call: see `dyn_call_row`
 ///   closure: coerce free-count free-name... body-fn+1 param-count
 /// canonical-nans  flush-count flush-instruction...
@@ -268,6 +272,27 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             }
                         }
                         rows.push(row);
+                    }
+                    Op::Fip { args, .. } => {
+                        // A boxed object (§7.3) carries its vtable beside its value.
+                        let Some(object) = vesper::dyn_trait::boxed_object(&i.ty) else {
+                            continue;
+                        };
+                        let Some(actual) = args.first().and_then(|a| f.values.get(&a.value)) else {
+                            continue;
+                        };
+                        if vesper::dyn_trait::is_object(actual) {
+                            continue;
+                        }
+                        let index = world.dyn_objects.vtable(object, actual).map_or(
+                            BOX_UNRESOLVED,
+                            |vtable| {
+                                let slots: Vec<u64> =
+                                    vtable.methods.iter().map(|(m, _)| t.enc.name(m)).collect();
+                                vtab_index(&mut vtabs, slots)
+                            },
+                        );
+                        rows.push(vec![at, SITE_BOX, index]);
                     }
                     Op::Call { callee, .. }
                         if world.dyn_objects.params.contains_key(callee)
@@ -438,6 +463,15 @@ fn dyn_key(generic: &str) -> String {
     format!("$static:$dyn:{generic}")
 }
 
+/// The index in the vtable table of the vtable with these slot functions.
+fn vtab_index(vtabs: &mut Vec<Vec<u64>>, slots: Vec<u64>) -> u64 {
+    let index = vtabs.iter().position(|v| *v == slots).unwrap_or_else(|| {
+        vtabs.push(slots);
+        vtabs.len() - 1
+    });
+    index as u64
+}
+
 /// The effect-table row of a call of a function with `dyn` parameters, or of
 /// a vtable stub: what `Runtime::invoke_scoped` resolves at the call from
 /// the call's type arguments (`world.calls`).
@@ -482,11 +516,7 @@ fn dyn_call_row(
                     Some(vtable) => {
                         let slots: Vec<u64> =
                             vtable.methods.iter().map(|(m, _)| t.enc.name(m)).collect();
-                        let index = vtabs.iter().position(|v| *v == slots).unwrap_or_else(|| {
-                            vtabs.push(slots);
-                            vtabs.len() - 1
-                        });
-                        (DYN_VTABLE, index as u64)
+                        (DYN_VTABLE, vtab_index(vtabs, slots))
                     }
                     None => (DYN_UNRESOLVED, 0),
                 }

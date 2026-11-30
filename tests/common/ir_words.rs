@@ -870,39 +870,54 @@ impl Tables {
 /// Whether every integer literal type fits the decoder's sign and 64-bit
 /// magnitude (128-bit literals are not in the check-data format yet).
 pub fn literal_fits(t: &Type) -> bool {
-    fn row(e: &Effects) -> bool {
-        e.instances.iter().all(|i| i.args.iter().all(literal_fits))
+    literal_fits_with(t, false)
+}
+
+/// [`literal_fits`], and with `wide` also a literal past 64 bits, which the
+/// encoder writes as a wide literal type word (`@vesper/run` reads it).
+pub fn literal_fits_with(t: &Type, wide: bool) -> bool {
+    fn row(e: &Effects, wide: bool) -> bool {
+        e.instances
+            .iter()
+            .all(|i| i.args.iter().all(|t| literal_fits_with(t, wide)))
     }
     match t {
-        Type::IntLiteral(n) => n.unsigned_abs() <= u64::MAX as u128,
-        Type::Named(_, a) | Type::Tuple(a) => a.iter().all(literal_fits),
+        Type::IntLiteral(n) => wide || n.unsigned_abs() <= u64::MAX as u128,
+        Type::Named(_, a) | Type::Tuple(a) => a.iter().all(|t| literal_fits_with(t, wide)),
         Type::Function {
             params,
             result,
             effects,
             ..
-        } => params.iter().all(|(_, t)| literal_fits(t)) && literal_fits(result) && row(effects),
-        Type::Row(e) => row(e),
+        } => {
+            params.iter().all(|(_, t)| literal_fits_with(t, wide))
+                && literal_fits_with(result, wide)
+                && row(effects, wide)
+        }
+        Type::Row(e) => row(e, wide),
         Type::Infer => true,
     }
 }
 
 pub fn function_fits(f: &FunctionIr) -> bool {
+    function_fits_with(f, false)
+}
+
+pub fn function_fits_with(f: &FunctionIr, wide: bool) -> bool {
+    let fits = |t: &Type| literal_fits_with(t, wide);
     let drop_fits = |d: &FipDrop| match d {
-        FipDrop::Value(_, t) | FipDrop::Place(_, t) | FipDrop::OtherFields { ty: t, .. } => {
-            literal_fits(t)
-        }
+        FipDrop::Value(_, t) | FipDrop::Place(_, t) | FipDrop::OtherFields { ty: t, .. } => fits(t),
     };
-    f.params.iter().all(|p| literal_fits(&p.ty))
-        && literal_fits(&f.result)
-        && literal_fits(&Type::Row(f.effects.clone()))
-        && f.values.values().all(literal_fits)
-        && f.locals.values().all(literal_fits)
+    f.params.iter().all(|p| fits(&p.ty))
+        && fits(&f.result)
+        && fits(&Type::Row(f.effects.clone()))
+        && f.values.values().all(fits)
+        && f.locals.values().all(fits)
         && f.blocks.iter().all(|b| {
             b.instructions.iter().all(|i| {
-                literal_fits(&i.ty)
+                fits(&i.ty)
                     && match &i.op {
-                        Op::Call { types, .. } => types.iter().all(literal_fits),
+                        Op::Call { types, .. } => types.iter().all(fits),
                         _ => true,
                     }
             })
@@ -918,16 +933,25 @@ pub fn function_fits(f: &FunctionIr) -> bool {
 
 /// Whether [`program_input`] can encode the world and the program.
 pub fn encodable(w: &World, p: &Program) -> bool {
-    encodable_untyped(w, p) && w.types.values().all(literal_fits)
+    encodable_with(w, p, false)
+}
+
+/// [`encodable`], and with `wide` also literal types past 64 bits.
+pub fn encodable_with(w: &World, p: &Program, wide: bool) -> bool {
+    encodable_untyped_with(w, p, wide) && w.types.values().all(|t| literal_fits_with(t, wide))
 }
 
 /// Whether the IR and the world without its expression types can be encoded.
 pub fn encodable_untyped(w: &World, p: &Program) -> bool {
+    encodable_untyped_with(w, p, false)
+}
+
+fn encodable_untyped_with(w: &World, p: &Program, wide: bool) -> bool {
     w.adts.values().all(|a| {
         a.variants
             .iter()
-            .all(|v| v.fields.iter().all(|f| literal_fits(&f.ty)))
-    }) && p.functions.values().all(function_fits)
+            .all(|v| v.fields.iter().all(|f| literal_fits_with(&f.ty, wide)))
+    }) && p.functions.values().all(|f| function_fits_with(f, wide))
 }
 
 /// The input of a `@vesper/place-ir` entry: check-data's names, types and

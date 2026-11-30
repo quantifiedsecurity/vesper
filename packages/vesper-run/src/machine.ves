@@ -143,6 +143,10 @@ const SITE_TRY: u64 = 3;
 const SITE_CLOSURE: u64 = 4;
 const SITE_DYN_CALL: u64 = 5;
 const SITE_STUB_CALL: u64 = 6;
+const SITE_BOX: u64 = 7;
+const WRITEBACK_WORDS: u64 = 3;
+// A boxed object's vtable index when the world has no vtable for it.
+const BOX_UNRESOLVED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 // How a call hands a `dyn` parameter its vtable (`DYN_*` in run_words.rs).
 const DYN_FORWARD: u64 = 1;
 const DYN_VTABLE: u64 = 2;
@@ -350,6 +354,10 @@ pub struct M {
     k_vals: ChunkSeq[Val],
     k_env: ChunkSeq[En],
     k_cells: ChunkSeq[Val],
+    // An `inout` place born in a handled body, bound by a clause: per place the
+    // continuation's serial, its cell in `k_cells` and the clause's live cell
+    // (`WRITEBACK_WORDS` words), which a resume copies back into the snapshot.
+    k_writebacks: ChunkSeq[u64],
     k_segs: ChunkSeq[u32],
     k_hnames: ChunkSeq[u32],
     k_hvals: ChunkSeq[Val],
@@ -382,6 +390,8 @@ pub struct M {
     err_sym: u32,
     zero_sym: u32,
     dot_sym: u32,
+    // The hidden field of a boxed object that holds its vtable (T_VTAB).
+    vtab_sym: u32,
     // Open region blocks (`Regions`): each one's allocator book, with the
     // handler serial that keys it at the same index in `book_ids`; the box
     // and watermark tables of every block, and the handle field symbols.
@@ -482,6 +492,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         k_vals: ChunkSeq::new[Val](),
         k_env: ChunkSeq::new[En](),
         k_cells: ChunkSeq::new[Val](),
+        k_writebacks: ChunkSeq::new[u64](),
         k_segs: ChunkSeq::new[u32](),
         k_hnames: ChunkSeq::new[u32](),
         k_hvals: ChunkSeq::new[Val](),
@@ -509,6 +520,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         err_sym: 0,
         zero_sym: 0,
         dot_sym: 0,
+        vtab_sym: 0,
         books: ChunkSeq::new[Book](),
         book_ids: ChunkSeq::new[u64](),
         rboxes: ChunkSeq::new[Rb](),
@@ -788,6 +800,8 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
                     }
                 );
             }
+        } else if kind == SITE_BOX {
+            machine.sites.push(reader.word(in bytes));
         } else if kind == SITE_STUB_CALL {
             machine.sites.push(reader.word(in bytes));
             let key = opt_name_word(in machine, reader.word(in bytes));
@@ -1195,8 +1209,14 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
     let mut place_seg_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut place_seg_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut place_segs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    // A place born in the handled body lives in the continuation's snapshot:
+    // the cell's index in `k_cells`, else NONE64.
+    let mut place_born: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let cont_index = cont.payload & CONT_INDEX_MASK;
+    let cont_cells = kt_at(in machine, cont_index).cell_start;
     for j in 0..arg_count {
         let mut cell = NONE64;
+        let mut born = NONE64;
         let seg_start = place_segs.len();
         let root = u64_at(in machine.arg_roots, j);
         if root != 0 && u64_at(in machine.arg_passes, j) == PASS_INOUT {
@@ -1204,11 +1224,10 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
             if bound_index != NONE64 {
                 let env_entry = entry(in machine, bound_index);
                 if env_entry.cell >= handler.cell_base {
-                    // A resume would restore the continuation's snapshot of it.
-                    decline(inout machine, "an inout argument in the handled body", NONE32);
-                    return;
+                    born = add(cont_cells, wrapping_sub(env_entry.cell, handler.cell_base));
+                } else {
+                    cell = env_entry.cell;
                 }
-                cell = env_entry.cell;
                 for k in 0..env_entry.seg_count {
                     place_segs.push(u32_at(in machine.segs, add(env_entry.seg_start, k)));
                 }
@@ -1220,6 +1239,7 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
             }
         }
         place_cell.push(cell);
+        place_born.push(born);
         place_seg_start.push(seg_start);
         place_seg_count.push(wrapping_sub(place_segs.len(), seg_start));
     }
@@ -1234,11 +1254,25 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
         let pat = site_word(in machine, add(add(clause, CL_PATS), j));
         if pat != PAT_WILD {
             let name = n32(wrapping_sub(pat, 1));
-            let cell = if j < arg_count {
+            let mut cell = if j < arg_count {
                 u64_at(in place_cell, j)
             } else {
                 NONE64
             };
+            let born = if j < arg_count {
+                u64_at(in place_born, j)
+            } else {
+                NONE64
+            };
+            if cell == NONE64 && born != NONE64 {
+                // The clause's place starts as the snapshot's cell; a resume
+                // copies the clause's writes back into the snapshot.
+                cell = machine.cells.len();
+                machine.cells.push(val_at(in machine.k_cells, born));
+                machine.k_writebacks.push(kt_at(in machine, cont_index).serial);
+                machine.k_writebacks.push(born);
+                machine.k_writebacks.push(cell);
+            }
             if cell != NONE64 {
                 let seg_start = machine.segs.len();
                 for k in 0..u64_at(in place_seg_count, j) {
@@ -1457,6 +1491,20 @@ fn resume_cont(inout machine: M, cont: Val) {
     if k.depth != 0 && !same_frame(stack_at(in machine, wrapping_sub(k.depth, 1)), k.below) {
         decline(inout machine, "an escaped continuation", NONE32);
         return;
+    }
+    // The clause's writes to an `inout` place of the handled body become the
+    // snapshot's value of it.
+    for i in 0..machine.k_writebacks.len() / WRITEBACK_WORDS {
+        let at = wrapping_mul(i, WRITEBACK_WORDS);
+        if u64_at(in machine.k_writebacks, at) == k.serial {
+            let live = u64_at(in machine.k_writebacks, add(at, 2));
+            if live < machine.cells.len() {
+                let ok = machine.k_cells.try_set(
+                    u64_at(in machine.k_writebacks, inc(at)),
+                    val_at(in machine.cells, live)
+                );
+            }
+        }
     }
     let last = inc(index) == machine.conts.len();
     let next = kt_at(in machine, inc(index));
@@ -2035,11 +2083,31 @@ fn wide_binary(inout machine: M, code: u64, lhs: Val, rhs: Val, inout failure: u
 const TYPE_DEPTH_LIMIT: u64 = 64;
 
 // Whether the machine runs values of type `ty` (`scan`).
+// Whether type `ty` is an object type `dyn Trait`.
+fn is_dyn_object(in machine: M, ty: u32) -> bool {
+    let node = machine.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == machine.ctx.world.k.dyn_ && node.n == 1
+}
+
 fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
     if depth > TYPE_DEPTH_LIMIT {
         return false;
     }
     let node = machine.ctx.types.node(ty);
+    if node.kind == TyKind::Named
+        && node.name == machine.ctx.world.k.box_
+        && node.n == 1
+        && is_dyn_object(in machine, machine.ctx.types.arg(ty, 0))
+    {
+        // A boxed object `Box[dyn Trait]`: its trait arguments hold no `dyn`.
+        let object = machine.ctx.types.arg(ty, 0);
+        for i in 0..w(machine.ctx.types.node(object).n) {
+            if !type_ok(in machine, machine.ctx.types.arg(object, i), inc(depth)) {
+                return false;
+            }
+        }
+        return true;
+    }
     if node.kind == TyKind::Named {
         let name = node.name;
         let known = machine.ctx.world.k;
@@ -2313,6 +2381,7 @@ pub fn load(inout machine: M, entry_index: u64) {
     machine.some_sym = machine.ctx.names.intern(in "Some".as_bytes());
     machine.none_sym = machine.ctx.names.intern(in "None".as_bytes());
     machine.dot_sym = machine.ctx.names.intern(in ".".as_bytes());
+    machine.vtab_sym = machine.ctx.names.intern(in "$vtab".as_bytes());
     machine.fail_sym = machine.ctx.names.intern(in "Fail".as_bytes());
     machine.raise_sym = machine.ctx.names.intern(in "raise".as_bytes());
     machine.overflow_sym = machine.ctx.names.intern(in "ArithOverflow".as_bytes());
@@ -2520,10 +2589,25 @@ const DC_COUNT: u64 = 2;
 const DC_ROWS: u64 = 3;
 const DC_ROW_WORDS: u64 = 3;
 const SC_SLOT: u64 = 2;
+const SB_VTABLE: u64 = 2;
 const SC_KEY: u64 = 3;
 
 // `scan` of the `dyn` call at site `at`: every vtable it names is complete and its
 // slot functions are reached; an unresolved or boxed object is declined.
+// Reaches every slot function of vtable `vtable`; false when a slot is missing.
+fn reach_vtable(inout machine: M, vtable: u64, inout work: ChunkSeq[u64]) -> bool {
+    let start = u64_at(in machine.vtab_starts, vtable);
+    let slots = u64_at(in machine.vtab_slots, start);
+    for j in 0..slots {
+        let slot = u64_at(in machine.vtab_slots, add(inc(start), j));
+        if slot == NONE64 {
+            return false;
+        }
+        reach(inout machine, slot, inout work);
+    }
+    true
+}
+
 fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: ChunkSeq[u64]) {
     let count = site_word(in machine, add(at, DC_COUNT));
     for i in 0..count {
@@ -2738,7 +2822,25 @@ pub fn scan(inout machine: M) {
                         decline(inout machine, "a sequence operation in ", fn_info.name);
                     }
                 } else if op == Op::Fip {
-                    // `Box::new` and its reuse forms: a `Box` data value.
+                    // `Box::new` and its reuse forms: a `Box` data value, or a
+                    // boxed object carrying its vtable.
+                    let box_site = site(in machine, inst_id, SITE_BOX);
+                    if box_site != NONE64 {
+                        let vtable = site_word(in machine, add(box_site, SB_VTABLE));
+                        if vtable == BOX_UNRESOLVED {
+                            decline(
+                                inout machine,
+                                "a boxed object without a vtable in ",
+                                fn_info.name
+                            );
+                        } else if !reach_vtable(inout machine, vtable, inout work) {
+                            decline(
+                                inout machine,
+                                "a vtable slot of a boxed object in ",
+                                fn_info.name
+                            );
+                        }
+                    }
                 } else {
                     decline(inout machine, "a vector or tiled operation in ", fn_info.name);
                 }
@@ -2902,6 +3004,13 @@ fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
         let aggregate = agg(in machine, value);
         put_sym(inout r#out, in machine.ctx.names, aggregate.ctor);
         if aggregate.kid_count == 0 {
+            return;
+        }
+        if boxed_object(in machine, value) {
+            // A boxed object shows only its value (`Box(value)`).
+            r#out.push(40);
+            display(in machine, kid(in machine, aggregate.kid_start), inout r#out, inc(depth));
+            r#out.push(41);
             return;
         }
         // The fields in `BTreeMap` order, or by number when every name
@@ -4288,10 +4397,41 @@ fn find_vtable(in machine: M, key: u32) -> u64 {
     }
 }
 
+// Whether `value` is a boxed object: a `Box` holding its value and, as
+// a hidden second field, its vtable.
+fn boxed_object(in machine: M, value: Val) -> bool {
+    if value.tag != T_DATA {
+        return false;
+    }
+    let aggregate = agg(in machine, value);
+    aggregate.ctor == machine.ctx.world.k.box_
+        && aggregate.kid_count == 2
+        && u32_at(in machine.kid_names, inc(aggregate.kid_start)) == machine.vtab_sym
+}
+
 // A call of vtable stub site `at` (`dyn_slot`): the receiver's slot function runs on the
 // collected arguments. A vtable the environment does not hold declines (a
 // nested body does not carry the evidence).
 fn stub_call(inout machine: M, at: u64) {
+    let receiver = val_at(in machine.arg_vals, 0);
+    if boxed_object(in machine, receiver) {
+        // A boxed receiver is called with its value, through its own vtable.
+        if u64_at(in machine.arg_passes, 0) == PASS_INOUT {
+            decline(inout machine, "an inout call of a boxed object", NONE32);
+            return;
+        }
+        let aggregate = agg(in machine, receiver);
+        let object_vtable = kid(in machine, inc(aggregate.kid_start)).payload;
+        let object_start = u64_at(in machine.vtab_starts, object_vtable);
+        let object_slot = site_word(in machine, add(at, SC_SLOT));
+        if object_slot >= u64_at(in machine.vtab_slots, object_start) {
+            fail(inout machine, "a vtable lacks a slot");
+            return;
+        }
+        let ok = machine.arg_vals.try_set(0, kid(in machine, aggregate.kid_start));
+        invoke(inout machine, u64_at(in machine.vtab_slots, add(inc(object_start), object_slot)));
+        return;
+    }
     let vtable = find_vtable(
         in machine,
         n32(wrapping_sub(site_word(in machine, add(at, SC_KEY)), 1))
@@ -4567,6 +4707,14 @@ fn step(inout machine: M) {
         let inner = val_at(in machine.arg_vals, 0);
         let kid_start = machine.kids.len();
         push_kid(inout machine, machine.zero_sym, inner);
+        let box_site = site(in machine, inst_id, SITE_BOX);
+        if box_site != NONE64 {
+            push_kid(
+                inout machine,
+                machine.vtab_sym,
+                Val { tag: T_VTAB, payload: site_word(in machine, add(box_site, SB_VTABLE)) }
+            );
+        }
         result = make(inout machine, T_DATA, machine.ctx.world.k.box_, kid_start);
     } else if op == Op::Seq {
         let n = collect_args(inout machine, inc(operand_at));

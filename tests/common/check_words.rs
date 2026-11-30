@@ -56,6 +56,10 @@ pub struct Enc {
     last: Option<u64>,
 }
 
+/// The type word of an integer literal past 64 bits: a sign, then the
+/// magnitude's low and high words (`@vesper/check-data`'s `read_types`).
+pub const WIDE_LITERAL_WORD: u64 = 6;
+
 pub fn mode_word(m: Mode) -> u64 {
     match m {
         Mode::Copy => 0,
@@ -120,8 +124,19 @@ impl Enc {
         let mut words = vec![];
         match t {
             Type::IntLiteral(n) => {
-                self.unfit |= n.unsigned_abs() > u64::MAX as u128;
-                words.extend([0, (*n < 0) as u64, n.unsigned_abs() as u64]);
+                let magnitude = n.unsigned_abs();
+                if magnitude > u64::MAX as u128 {
+                    // Only readers of the wide literal word take it.
+                    self.unfit = true;
+                    words.extend([
+                        WIDE_LITERAL_WORD,
+                        (*n < 0) as u64,
+                        magnitude as u64,
+                        (magnitude >> u64::BITS) as u64,
+                    ]);
+                } else {
+                    words.extend([0, (*n < 0) as u64, magnitude as u64]);
+                }
             }
             Type::Named(n, a) => {
                 let args: Vec<u64> = a.iter().map(|t| self.ty(t)).collect();
