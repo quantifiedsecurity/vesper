@@ -1,4 +1,4 @@
-use vesper::{check, ir, ir_check, ir_opt, native, parser, runtime::Runtime};
+use vesper::{check, ir, ir_check, ir_opt, ir_opt_policy, native, parser, runtime::Runtime};
 fn checked(source: &str) -> check::World {
     let p = parser::parse(source);
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
@@ -82,6 +82,28 @@ fn evidence_checker_rejects_stale_tokens_and_wrong_phi() {
         ir_check::evidence(&program)
             .iter()
             .any(|d| d.code == "E0411")
+    );
+}
+
+#[test]
+fn optimizer_rejects_state_changing_reads_after_threading() {
+    let world = checked("fn identity(x: u64) -> u64 { x }");
+    let mut program = ir::lower_world(&world);
+    let read = program
+        .functions
+        .get_mut("identity")
+        .unwrap()
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|inst| matches!(inst.op, ir::Op::Read { .. }))
+        .unwrap();
+    read.fallible = true;
+
+    let error = ir_opt_policy::optimize_with_stats(&world, &mut program).unwrap_err();
+    assert!(
+        error.contains("instruction uses stale or invalid state-token evidence"),
+        "{error}"
     );
 }
 

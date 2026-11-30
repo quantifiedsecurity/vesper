@@ -239,7 +239,7 @@ pub fn install_ir_check(table: IrCheckTable) -> Result<(), IrCheckTable> {
 
 /// [`validate`] by the Rust IR check, whatever table is installed.
 pub fn rust_validate(world: &World, program: &ir::Program) -> Vec<Diagnostic> {
-    rust_validate_functions(world, program.functions.values())
+    rust_validate_functions(world, program.functions.values(), true)
 }
 
 pub(crate) fn installed_validator() -> Option<IrCheckTable> {
@@ -249,8 +249,13 @@ pub(crate) fn installed_validator() -> Option<IrCheckTable> {
 pub(crate) fn rust_validate_functions<'a>(
     world: &World,
     functions: impl Iterator<Item = &'a FunctionIr> + Clone,
+    check_evidence: bool,
 ) -> Vec<Diagnostic> {
-    let mut diagnostics = function_evidence(functions.clone());
+    let mut diagnostics = if check_evidence {
+        function_evidence(functions.clone())
+    } else {
+        Vec::new()
+    };
     for f in functions {
         let mut checker = Flow {
             world,

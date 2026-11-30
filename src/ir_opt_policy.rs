@@ -260,7 +260,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
     stats.eliminated += cached_count + crate::ir_opt::fip_reuse_pass(world, &mut rest)?;
     stats.fip_micros = clock.elapsed().as_micros();
     let clock = std::time::Instant::now();
-    ir::thread_tokens(&mut rest);
+    let canonical_tokens = ir::thread_tokens_canonical(&mut rest);
     stats.tokens_micros = clock.elapsed().as_micros();
     let clock = std::time::Instant::now();
     let diagnostics = if let Some(validator) = crate::ir_check::installed_validator() {
@@ -275,7 +275,7 @@ pub fn optimize_with_stats(world: &World, program: &mut ir::Program) -> Result<S
         let functions: Vec<_> = rest.functions.values().collect();
         let mut parts = borrowed_parts(&functions, workers());
         in_parallel(&mut parts, |part| {
-            crate::ir_check::rust_validate_functions(world, part.iter().copied())
+            crate::ir_check::rust_validate_functions(world, part.iter().copied(), !canonical_tokens)
         })
     };
     let mut seen = BTreeSet::new();
