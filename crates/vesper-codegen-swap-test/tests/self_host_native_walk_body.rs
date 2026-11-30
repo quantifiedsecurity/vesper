@@ -1765,6 +1765,84 @@ fn vesper_enum_words_match() {
 /// Vesper: `find` and `sign` on the optimize path, at least once each.
 const MIN_ENUM_WORD_RESULTS: u64 = 2;
 
+/// A `Result[Unit, E]` local over nested enums (prism-h3's
+/// `client_core_accept_uni`): the `Ok` payload is `Unit`, a scalar word
+/// no integer register covers. Recursion keeps `step` from being inlined.
+const UNIT_RESULT_SOURCE: &str = "
+enum Reason {
+    Short,
+    Long(u64),
+}
+enum Conn {
+    Frame { id: u64, why: Reason },
+    Gone,
+    Code(u64),
+}
+fn step(x: u64, depth: u32) -> Result[Unit, Conn] {
+    if depth > 0 {
+        step(x, wrapping_sub(depth, 1))
+    } else if x > 100 {
+        Result::Err(Conn::Frame { id: x, why: Reason::Long(x) })
+    } else if x > 50 {
+        Result::Err(Conn::Code(x))
+    } else if x > 20 {
+        Result::Err(Conn::Gone)
+    } else {
+        Result::Ok(())
+    }
+}
+fn quiet(x: u64) -> u64 {
+    let _r = step(x, 2);
+    wrapping_add(x, 1)
+}
+fn drive(x: u64) -> u64 {
+    let r = step(x, 2);
+    match r {
+        Result::Ok(_) => 1,
+        Result::Err(Conn::Code(c)) => c,
+        Result::Err(Conn::Frame { id, why }) => match why {
+            Reason::Short => id,
+            Reason::Long(n) => wrapping_add(id, n),
+        },
+        Result::Err(Conn::Gone) => 2,
+    }
+}
+fn main() -> u64 {
+    quiet(7) ^ drive(1) ^ drive(30) ^ drive(60) ^ drive(500)
+}
+";
+
+#[test]
+fn vesper_unit_result_words_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(UNIT_RESULT_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the unit result program does not build: {e}");
+        }
+        let emitted_before = EMITTED.load(Ordering::Relaxed);
+        let total = both("unit_result", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - emitted_before;
+        eprintln!(
+            "unit_result: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_UNIT_RESULT_FUNCTIONS,
+            "only {emitted} functions came from Vesper (expected >= {MIN_UNIT_RESULT_FUNCTIONS})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Bodies `vesper_unit_result_words_match` must see emitted from Vesper
+/// across both optimizer settings: `quiet` and `drive`, twice each.
+const MIN_UNIT_RESULT_FUNCTIONS: u64 = 4;
+
 /// Early `return`s (`Op::Exit`, `Codegen::exit_to`) of results that are
 /// not one register (#2832): a tuple and structs through the result
 /// pointer or, optimized, from their buffer in registers; a string; and
