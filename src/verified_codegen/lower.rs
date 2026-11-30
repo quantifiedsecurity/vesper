@@ -874,6 +874,7 @@ struct FnLower<'a> {
     f: &'a FunctionIr,
     rows: Vec<Lir>,
     next_slot: Slot,
+    compare_scratch: Option<Slot>,
     values: BTreeMap<ValueId, (Slot, Shape)>,
     types: BTreeMap<ValueId, Type>,
     /// The block being lowered.
@@ -964,6 +965,16 @@ impl FnLower<'_> {
                 ))
             })?;
         Ok(s)
+    }
+    /// A comparison's constant and result are dead on both edges of its branch.
+    fn compare_scratch(&mut self) -> Result<Slot, VerifiedError> {
+        const COMPARE_SCRATCH_WORDS: u32 = 2;
+        if let Some(slot) = self.compare_scratch {
+            return Ok(slot);
+        }
+        let slot = self.alloc(COMPARE_SCRATCH_WORDS)?;
+        self.compare_scratch = Some(slot);
+        Ok(slot)
     }
     fn value_of(&mut self, v: ValueId, ty: &Type) -> Result<(Slot, Shape), VerifiedError> {
         if let Some(x) = self.values.get(&v) {
@@ -1155,7 +1166,7 @@ impl FnLower<'_> {
     ) -> Result<(), VerifiedError> {
         let check =
             |this: &mut Self, kind: Kind, cond: Cond, word: u64| -> Result<(), VerifiedError> {
-                let tmp = this.alloc(2)?;
+                let tmp = this.compare_scratch()?;
                 this.push(Lir::Const { dst: tmp, word })?;
                 this.push(Lir::Compare {
                     cond,
@@ -1910,7 +1921,7 @@ impl FnLower<'_> {
             .fails
             .code(&error)
             .ok_or_else(|| VerifiedError::Invalid(format!("no failure code for {error}")))?;
-        let tmp = self.alloc(2)?;
+        let tmp = self.compare_scratch()?;
         let is_ok = self.fresh();
         self.status_is(src, err.tag, tmp, is_ok)?;
         let ewords = self.words(&error)?;
@@ -2393,7 +2404,7 @@ impl FnLower<'_> {
                 ));
             }
         }
-        let tmp = self.alloc(2)?;
+        let tmp = self.compare_scratch()?;
         let done = self.fresh();
         for k in 0..elements.len() as u32 {
             let next = self.fresh();
@@ -2830,6 +2841,7 @@ fn lower_function(
         f,
         rows: vec![],
         next_slot: 0,
+        compare_scratch: None,
         values: BTreeMap::new(),
         types: BTreeMap::new(),
         block: 0,
