@@ -28,13 +28,11 @@ pub enum Answer {
 
 /// The world-level features the Vesper machine does not model yet, which
 /// the Rust evaluator reads from the world rather than the program: the
-/// atomic and scoped-worker preludes (`atomics::intercepted`), `dyn`
+/// scoped-worker prelude is no longer here (the machine runs `atomics::intercepted` operations), `dyn`
 /// objects (vtable stubs and hidden parameters), element views and the
 /// generated `Pinned[T]`. `None` when the program may run.
 pub fn world_declines(world: &World) -> Option<&'static str> {
-    if world.atomic_prelude || world.workers_prelude {
-        Some("the atomic prelude")
-    } else if !world.dyn_objects.stubs.is_empty() || !world.dyn_objects.params.is_empty() {
+    if !world.dyn_objects.stubs.is_empty() || !world.dyn_objects.params.is_empty() {
         Some("dyn objects")
     } else if !world.element_views.is_empty() {
         Some("element views")
@@ -105,6 +103,7 @@ const PAT_PAIR: u64 = u64::MAX - 1;
 ///   try:     instance-key+1
 ///   closure: coerce free-count free-name... body-fn+1 param-count
 /// canonical-nans  flush-count flush-instruction...
+/// atomic-count (function-name code)...
 /// ```
 ///
 /// A pattern word is 0 for `_`, name + 1 for a binding, or `u64::MAX` for
@@ -329,7 +328,36 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
     }
     out.push(flush.len() as u64);
     out.extend(flush);
+    // The atomic prelude's intercepted functions, each with its `AT_*` code
+    // (packages/vesper-run/src/machine.ves).
+    let atomics: Vec<_> = world
+        .functions
+        .keys()
+        .filter_map(|name| {
+            vesper::atomics::intercepted(world, name).map(|op| (name.clone(), atomic_code(op)))
+        })
+        .collect();
+    out.push(atomics.len() as u64);
+    for (name, code) in atomics {
+        out.extend([t.enc.name(&name), code]);
+    }
     out
+}
+
+/// The `AT_*` code of an atomic operation.
+fn atomic_code(op: vesper::atomics::AtomicOp) -> u64 {
+    use vesper::atomics::AtomicOp as A;
+    match op {
+        A::Load => 1,
+        A::Store => 2,
+        A::Swap => 3,
+        A::CompareExchange => 4,
+        A::FetchAdd => 5,
+        A::FetchSub => 6,
+        A::FetchAnd => 7,
+        A::FetchOr => 8,
+        A::FetchXor => 9,
+    }
 }
 
 /// The words `run_words` returns: a status, then the text.

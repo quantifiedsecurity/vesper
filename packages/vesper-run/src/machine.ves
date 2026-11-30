@@ -35,7 +35,7 @@ use self::arith::{
     B_LOR, B_LT, B_MUL, B_NE, B_OR, B_REM, B_ROTL, B_ROTR, B_SHL, B_SHR, B_SUB, B_WADD, B_WMUL,
     B_WSUB, B_WSHL, B_WSHR, B_XOR, B_SAT_ADD, B_SAT_SUB, B_SAT_MUL, F_OK, F_OVERFLOW, K_I16, K_I32,
     K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, bit, bitwise, checked, exact, fits, is_signed, min_of,
-    max_of, not, rotate, saturating, shift, wrap, wrapping
+    mask, max_of, not, rotate, saturating, shift, wrap, wrapping
 };
 
 const NONE32: u32 = 4294967295;
@@ -378,6 +378,8 @@ pub struct M {
     canonical_nans: bool,
     flushes: ChunkSeq[bool],
     float_modes: bool,
+    // The atomic prelude's intercepted functions: pairs of (function index, `AT_*` code).
+    atomic_fns: ChunkSeq[u64],
 }
 
 fn fr_zero() -> Fr {
@@ -488,6 +490,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         canonical_nans: false,
         flushes: ChunkSeq::new[bool](),
         float_modes: false,
+        atomic_fns: ChunkSeq::new[u64](),
     }
 }
 
@@ -745,6 +748,16 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
         let ok = machine.flushes.try_set(reader.word(in bytes), true);
     }
     machine.float_modes = machine.canonical_nans || flush_count != 0;
+    let atomic_count = reader.word(in bytes);
+    for i in 0..atomic_count {
+        let name = name_word(in machine, reader.word(in bytes));
+        let code = reader.word(in bytes);
+        let func_index = fn_index(in machine, n32(name));
+        if func_index != NONE64 {
+            machine.atomic_fns.push(func_index);
+            machine.atomic_fns.push(code);
+        }
+    }
 }
 
 // The site of instruction `inst_id` of kind `kind`, or NONE64.
@@ -1696,7 +1709,6 @@ fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
             || name == known.vec
             || name == known.mask
             || name == known.dyn_
-            || spells(in machine, name, "Atomic")
         {
             return false;
         }
@@ -3507,7 +3519,147 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
 // `invoke_scoped` of function `func_index` on the collected arguments, after the
 // caller was suspended: the callee's activation becomes current.
 fn invoke(inout machine: M, func_index: u64) {
+    let code = atomic_code(in machine, func_index);
+    if code != 0 {
+        atomic_call(inout machine, code);
+        return;
+    }
     invoke_with(inout machine, func_index, 0, 0, false);
+}
+
+// The operations of the atomic prelude (`atomics::AtomicOp`), by the code
+// the input names them with.
+const AT_LOAD: u64 = 1;
+const AT_STORE: u64 = 2;
+const AT_SWAP: u64 = 3;
+const AT_COMPARE_EXCHANGE: u64 = 4;
+const AT_FETCH_ADD: u64 = 5;
+const AT_FETCH_SUB: u64 = 6;
+const AT_FETCH_AND: u64 = 7;
+const AT_FETCH_OR: u64 = 8;
+const AT_FETCH_XOR: u64 = 9;
+
+// The `AT_*` code of function `func_index`, or 0 when it is no atomic operation.
+fn atomic_code(in machine: M, func_index: u64) -> u64 {
+    let mut at = 0;
+    loop {
+        if at >= machine.atomic_fns.len() {
+            return 0;
+        }
+        if u64_at(in machine.atomic_fns, at) == func_index {
+            return u64_at(in machine.atomic_fns, inc(at));
+        }
+        at = add(at, 2);
+    }
+}
+
+// `atomic_call` of the runtime: one update of the shared cell, the one
+// element of the receiver's `cell` sequence, which every copy of the
+// receiver observes. The old value (or the operation's result) returns
+// into the suspended caller.
+fn atomic_call(inout machine: M, code: u64) {
+    let receiver = val_at(in machine.arg_vals, 0);
+    if receiver.tag != T_DATA {
+        fail(inout machine, "atomic operation without an Atomic receiver");
+        return;
+    }
+    let aggregate = agg(in machine, receiver);
+    let cell_index = field_index(in machine, aggregate, lookup(in machine, "cell"));
+    if cell_index == NONE64 {
+        fail(inout machine, "atomic operation on a malformed Atomic cell");
+        return;
+    }
+    let cell = kid(in machine, add(aggregate.kid_start, cell_index));
+    if cell.tag != T_SEQ {
+        fail(inout machine, "atomic operation on a malformed Atomic cell");
+        return;
+    }
+    let view = seq_view(inout machine, cell);
+    if view.len == 0 {
+        fail(inout machine, "atomic operation on an empty Atomic cell");
+        return;
+    }
+    let old = item(in machine, view, 0);
+    let operand = if machine.arg_vals.len() > 1 {
+        val_at(in machine.arg_vals, 1)
+    } else {
+        Val { tag: T_BOOL, payload: 0 }
+    };
+    if code == AT_LOAD {
+        machine.ret_value = old;
+        machine.control = C_RET;
+        return;
+    }
+    if code == AT_STORE {
+        set_item(inout machine, view, 0, operand);
+        machine.ret_value = unit();
+        machine.control = C_RET;
+        return;
+    }
+    if code == AT_COMPARE_EXCHANGE {
+        if machine.arg_vals.len() < 3 {
+            fail(inout machine, "compare_exchange without a new value");
+            return;
+        }
+        let same = old.tag == operand.tag && old.payload == operand.payload;
+        if same {
+            set_item(inout machine, view, 0, val_at(in machine.arg_vals, 2));
+        }
+        let kid_start = machine.kids.len();
+        push_kid(inout machine, machine.zero_sym, old);
+        let ctor = if same {
+            machine.ok_sym
+        } else {
+            machine.err_sym
+        };
+        machine.ret_value = make(inout machine, T_DATA, ctor, kid_start);
+        machine.control = C_RET;
+        return;
+    }
+    let mut updated = old;
+    if old.tag == T_BOOL {
+        if operand.tag != T_BOOL {
+            fail(inout machine, "atomic operation on a non-integer cell");
+            return;
+        }
+        if code == AT_SWAP {
+            updated.payload = operand.payload;
+        } else if code == AT_FETCH_AND {
+            updated.payload = old.payload & operand.payload;
+        } else if code == AT_FETCH_OR {
+            updated.payload = old.payload | operand.payload;
+        } else if code == AT_FETCH_XOR {
+            updated.payload = old.payload ^ operand.payload;
+        } else {
+            fail(inout machine, "arithmetic atomic operation on a bool cell");
+            return;
+        }
+    } else if old.tag <= K_I32 && operand.tag <= K_I32 {
+        let kind = old.tag;
+        let lhs = exact(kind, old.payload);
+        let rhs = exact(operand.tag, operand.payload);
+        let low_old = old.payload & mask(kind);
+        let low_operand = operand.payload & mask(kind);
+        if code == AT_SWAP {
+            updated.payload = wrap(kind, rhs);
+        } else if code == AT_FETCH_ADD {
+            updated.payload = wrap(kind, wrapping_add(lhs, rhs));
+        } else if code == AT_FETCH_SUB {
+            updated.payload = wrap(kind, wrapping_sub(lhs, rhs));
+        } else if code == AT_FETCH_AND {
+            updated.payload = wrap(kind, widen_i128(low_old & low_operand));
+        } else if code == AT_FETCH_OR {
+            updated.payload = wrap(kind, widen_i128(low_old | low_operand));
+        } else {
+            updated.payload = wrap(kind, widen_i128(low_old ^ low_operand));
+        }
+    } else {
+        fail(inout machine, "atomic operation on a non-integer cell");
+        return;
+    }
+    set_item(inout machine, view, 0, updated);
+    machine.ret_value = old;
+    machine.control = C_RET;
 }
 
 // `invoke` over captured names `clos_names[cap_start..cap_start + cap_count]`

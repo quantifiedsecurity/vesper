@@ -266,6 +266,24 @@ const PROGRAMS: &[(&str, &str)] = &[
          \"e\\u{301}\\u{a0}\\u{ad}\\u{85}\\u{200d}\\u{feff}\\u{10ffff}\") }",
     ),
     (
+        // Every atomic operation on integer and bool cells.
+        "atomic_operations",
+        "fn main() -> (u8, i8, u64, bool, (u8, i16, bool), Result[u64, u64], Result[u64, u64]) { \
+         let a: Atomic[u8] = Atomic::new(250); let b: Atomic[i8] = Atomic::new(-100); \
+         let c: Atomic[u64] = Atomic::new(5); let d: Atomic[bool] = Atomic::new(false); \
+         let e: Atomic[i16] = Atomic::new(-1); \
+         let _ = a.fetch_add(10, MemoryOrder::SeqCst); let _ = b.fetch_sub(100, MemoryOrder::Relaxed); \
+         let _ = c.swap(9, MemoryOrder::AcqRel); let _ = c.fetch_xor(3, MemoryOrder::SeqCst); \
+         let _ = d.fetch_or(true, MemoryOrder::SeqCst); let _ = d.fetch_and(true, MemoryOrder::SeqCst); \
+         let _ = d.fetch_xor(true, MemoryOrder::SeqCst); \
+         let _ = e.fetch_and(255, MemoryOrder::SeqCst); e.store(-7, MemoryOrder::Release); \
+         let hit = c.compare_exchange(10, 20, MemoryOrder::SeqCst, MemoryOrder::Relaxed); \
+         let miss = c.compare_exchange(10, 30, MemoryOrder::SeqCst, MemoryOrder::Relaxed); \
+         (a.load(MemoryOrder::SeqCst), b.load(MemoryOrder::SeqCst), c.load(MemoryOrder::Acquire), \
+         d.load(MemoryOrder::SeqCst), (a.swap(1, MemoryOrder::SeqCst), e.load(MemoryOrder::SeqCst), \
+         d.swap(true, MemoryOrder::SeqCst)), hit, miss) }",
+    ),
+    (
         "aborting_operation",
         "effect Stop { fn stop() -> i64; } fn main() -> i64 { let mut x = 0; \
          let r = handle Stop in { x += 5; Stop::stop(); x += 100; 1 } \
