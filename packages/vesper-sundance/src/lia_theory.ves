@@ -1,11 +1,12 @@
-// Discover a conflict among positive unit inequality atoms, then produce a
-// Farkas lemma and a propositional refutation. The returned witness is replayed
-// by @vesper/cert. This does not implement general DPLL(T).
+// Discover conflicts among unit or model-selected inequality atoms, then
+// produce an arithmetic lemma and a propositional refutation. The returned
+// witness is replayed by @vesper/cert. This is not general DPLL(T).
 use @vesper/cert::arith_theory::{Atoms, Lemma, IntegerLemma, check, check_integer};
 use @vesper/cert::theory::Refutation;
 use self::lia::{find_conflict, find_integer_conflict};
 use self::fourier::find_conflict as eliminate;
 use self::refute::prove;
+use self::dpll::LITERAL_RADIX;
 
 const MAX_COLUMNS: u64 = 256;
 const MAX_ATOMS: u64 = 4096;
@@ -194,6 +195,17 @@ pub fn refute_integer_units(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    refute_integer_selected(in input, in offsets, in atoms, selected, theory_budget, search_budget)
+}
+
+fn refute_integer_selected(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    sink selected: Selected,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[IntegerWitness] {
     let arithmetic = match find_integer_conflict(
         atoms.columns,
         in selected.coefficients,
@@ -223,7 +235,141 @@ pub fn refute_integer_units(
     Option::Some(IntegerWitness { lemma: lemma, refutation: refutation })
 }
 
+// Try one integer-arithmetic lemma falsified by a checked Boolean model.
+// Every assigned arithmetic atom, including negated inequalities, contributes
+// a row. The arithmetic and propositional certificates are both checked
+// against the caller's original CNF and atom mapping before returning.
+pub fn refute_integer_model(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[IntegerWitness] {
+    if atoms.columns > MAX_COLUMNS
+        || atoms.bounds.len() > MAX_ATOMS
+        || atoms.coefficients.len() != wrapping_mul(atoms.columns, atoms.bounds.len())
+    {
+        return Option::None;
+    }
+    let mut variables: u64 = 0;
+    for i in 0..input.len() {
+        let variable = input.try_get(i).unwrap_or(0) / LITERAL_RADIX;
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let model = self::cdcl::search(in input, in offsets, variables, search_budget);
+    if model.status != self::cdcl::SAT {
+        return Option::None;
+    }
+    let mut units = ChunkSeq::new[u64]();
+    let mut unit_offsets = ChunkSeq::new[u64]();
+    unit_offsets.push(0);
+    for atom in 0..atoms.bounds.len() {
+        match model.model.try_get(atom) {
+            Option::Some(v) => {
+                let positive = wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX);
+                units.push(
+                    if v == 1 {
+                        positive
+                    } else {
+                        wrapping_add(positive, 1)
+                    }
+                );
+                unit_offsets.push(units.len());
+            },
+            Option::None => {},
+        }
+    }
+    let selected = match select_units(in units, in unit_offsets, in atoms, true) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    refute_integer_selected(in input, in offsets, in atoms, selected, theory_budget, search_budget)
+}
+
 test {
+    fn test_model_handles_negated_integer_atom() -> bool {
+        // Guarded clauses force x<=0 and not (x<=0).
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(6);
+        input.push(2);
+        input.push(7);
+        input.push(5);
+        input.push(6);
+        input.push(5);
+        input.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(6);
+        offsets.push(8);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(1);
+        atoms.bounds.push(0);
+        atoms.bounds.push(0);
+        let witness = match refute_integer_model(in input, in offsets, in atoms, 128, 2048) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, -1);
+        !check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation)
+    }
+
+    fn test_model_finds_nonunit_integer_conflict() -> bool {
+        // Guarded clauses force x<=0 and -x<=-1 without unit clauses.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(6);
+        input.push(2);
+        input.push(7);
+        input.push(4);
+        input.push(6);
+        input.push(4);
+        input.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(6);
+        offsets.push(8);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(-1);
+        atoms.bounds.push(0);
+        atoms.bounds.push(-1);
+        if refute_integer_units(in input, in offsets, in atoms, 128, 2048) != Option::None {
+            return false;
+        }
+        let witness = match refute_integer_model(in input, in offsets, in atoms, 128, 2048) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, 0);
+        if check_integer(in input, in offsets, in atoms, in witness.lemma, in witness.refutation) {
+            return false;
+        }
+        refute_integer_model(in input, in offsets, in atoms, 128, 2048) == Option::None
+    }
+
     fn test_negated_integer_atom() -> bool {
         // Two Boolean atoms both denote x <= 0. The first is true and the
         // second false, so their selected integer inequalities conflict.
