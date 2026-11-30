@@ -11,6 +11,7 @@ const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const REFERENCE_KEY: Str = "$ref";
 const JSON_MEDIA_TYPE: Str = "application/json";
+const REQUEST_BODY_KEY: Str = "requestBody";
 
 // Resolve a payload component and its selected media schema. Each level
 // follows at most one local reference. Reference siblings fail closed.
@@ -180,6 +181,93 @@ fn payload_schema(
                 end: wrapping_add(response.start, schema_token.end)
             }),
     }
+}
+
+// Resolve the selected request media schema for an operation range.
+pub fn resolve_request_payload_schema(
+    in input: Slice[u8],
+    operation: SourceRange,
+    in media_type: Slice[u8],
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[SourceRange] {
+    if operation.start > operation.end || operation.end > input.len() {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[operation.start..operation.end], limits) {
+        return Option::None;
+    }
+    let body = match lookup(
+        in doc,
+        in input[operation.start..operation.end],
+        ROOT,
+        in REQUEST_BODY_KEY.as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let token = tok(in doc.tokens, body);
+    let range = SourceRange {
+        start: wrapping_add(operation.start, token.start),
+        end: wrapping_add(operation.start, token.end)
+    };
+    resolve_payload_schema(
+        in input,
+        range,
+        in media_type,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    )
+}
+
+// Generate a typed codec for the selected operation's application/json body.
+// The transport selects the media type and handles overall body presence.
+pub fn emit_json_request_codec(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let found = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let operation = match found.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema = match resolve_request_payload_schema(
+        in input,
+        operation.object,
+        in JSON_MEDIA_TYPE.as_bytes(),
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    emit_typed_codec(in input, schema, in record_name, budget, max_fields, max_output_bytes)
 }
 
 // Generate a boolean record declaration for a selected OpenAPI JSON response.
@@ -437,6 +525,91 @@ test {
             }
         }
         false
+    }
+
+    fn test_json_request_codec_resolves_body_and_schema_references() -> bool {
+        handle Fail[Error] in {
+            let body = json {
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "$ref": "#/components/schemas/Create"
+                        }
+                    }
+                }
+            };
+            let document = json {
+                "openapi": "3.1.0",
+                "components": {
+                    "requestBodies": {
+                        "Create": body
+                    },
+                    "schemas": {
+                        "Create": {
+                            "type": "object",
+                            "properties": {
+                                "ready": {
+                                    "type": "boolean"
+                                }
+                            },
+                            "required": ["ready"]
+                        }
+                    }
+                },
+                "paths": {
+                    "/items": {
+                        "post": {
+                            "operationId": "create",
+                            "requestBody": {
+                                "$ref": "#/components/requestBodies/Create"
+                            },
+                            "responses": {
+                                "201": {}
+                            }
+                        }
+                    }
+                }
+            };
+            let mut bytes = ChunkSeq::new[u8]();
+            document.write_json(inout bytes);
+            let output = match emit_json_request_codec(
+                in bytes.as_slice(),
+                in "Create".as_bytes(),
+                budget(),
+                0,
+                1,
+                1,
+                1,
+                1,
+                64,
+                4,
+                4096
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let response_only = inline_document();
+            contains(in output.as_slice(), in "pub field_ready: bool".as_bytes())
+                && contains(in output.as_slice(), in "pub fn decode_Create".as_bytes())
+                && contains(in output.as_slice(), in "pub fn encode_Create".as_bytes())
+                && emit_json_request_codec(
+                    in response_only.as_slice(),
+                    in "Create".as_bytes(),
+                    budget(),
+                    0,
+                    1,
+                    1,
+                    1,
+                    1,
+                    64,
+                    4,
+                    4096
+                )
+                    == Option::None
+        } with {
+            return value => value,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_response_generates_typed_decoder() -> bool {
