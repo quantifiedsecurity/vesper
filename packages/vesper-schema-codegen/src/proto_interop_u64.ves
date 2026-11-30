@@ -2,8 +2,12 @@ use self::proto_interop::{scan, MAX_WIRE_BYTES};
 use self::proto_wire::{Varint, write_varint};
 use self::{valid_proto_field_number};
 use self::proto_message::{parse_message};
-use self::proto_presence::{resolve_scalar_presence, FieldPresence};
-use self::proto_emit::{emit_editions_origins, emit_decimal, EmittedMessage, Origin};
+use self::proto_presence::{
+    resolve_scalar_presence, parse_presence, has_presence_feature, field_presence, FieldPresence
+};
+use self::proto_emit::{
+    emit_editions_origins, emit_editions_presence_origins, emit_decimal, EmittedMessage, Origin
+};
 
 const WIRE_VARINT: u64 = 0;
 const VARINT_PAYLOAD: u8 = 127;
@@ -26,7 +30,17 @@ pub fn compile_schema(
     if source.len() > max_source_bytes {
         return Option::None;
     }
-    let message = match parse_message(in source) {
+    let mut normalized = ChunkSeq::new[u8]();
+    let presence = if has_presence_feature(in source) {
+        parse_presence(in source, max_source_bytes, max_fields)
+    } else {
+        Option::None
+    };
+    match presence {
+        Option::Some(value) => normalized.extend(in value.normalized.as_slice()),
+        Option::None => normalized.extend(in source),
+    }
+    let message = match parse_message(in normalized.as_slice()) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -66,8 +80,8 @@ pub fn compile_schema(
 // Generate a declaration and wire-presence codec for supported singular
 // uint64 messages. Descriptor order is ascending field number; values retain
 // wire presence and unknown fields for interoperable forwarding. The emitted
-// declaration and typed decoder apply default proto3 presence; explicit
-// Editions feature overrides remain unsupported.
+// declaration and typed decoder apply proto3 defaults and supported Editions
+// feature overrides.
 pub fn emit_codec_origins(
     in source: Slice[u8],
     max_source_bytes: u64,
@@ -78,11 +92,38 @@ pub fn emit_codec_origins(
         Option::Some(value) => value,
         Option::None => return Option::None
     };
-    let message = match parse_message(in source) {
+    let presence = if has_presence_feature(in source) {
+        parse_presence(in source, max_source_bytes, max_fields)
+    } else {
+        Option::None
+    };
+    let mut normalized = ChunkSeq::new[u8]();
+    let mut presences = ChunkSeq::new[self::proto_presence::ResolvedPresence]();
+    let mut has_presence = false;
+    match presence {
+        Option::Some(value) => {
+            has_presence = true;
+            normalized.extend(in value.normalized.as_slice());
+            presences.extend(in value.fields.as_slice());
+        },
+        Option::None => normalized.extend(in source),
+    }
+    let message = match parse_message(in normalized.as_slice()) {
         Option::Some(value) => value,
         Option::None => return Option::None
     };
-    let declaration = match emit_editions_origins(in source, max_source_bytes, max_fields) {
+    let declaration = match if has_presence {
+        emit_editions_presence_origins(
+            in source,
+            in normalized.as_slice(),
+            in presences.as_slice(),
+            max_source_bytes,
+            max_fields
+        )
+    } else {
+        emit_editions_origins(in source, max_source_bytes, max_fields)
+    }
+    {
         Option::Some(value) => value,
         Option::None => return Option::None
     };
@@ -180,13 +221,18 @@ pub fn emit_codec_origins(
         output.extend(in "_".as_bytes());
         output.extend(in source[field.name_start..field.name_end]);
         output.extend(in "_SLOT) { ".as_bytes());
-        let presence = match resolve_scalar_presence(
-            message.syntax,
-            field.optional,
-            Option::None,
-            Option::None,
-            Option::None
-        ) {
+        let resolved = if presences.len() > 0 {
+            field_presence(in presences.as_slice(), field.number)
+        } else {
+            resolve_scalar_presence(
+                message.syntax,
+                field.optional,
+                Option::None,
+                Option::None,
+                Option::None
+            )
+        };
+        let presence = match resolved {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
@@ -216,13 +262,18 @@ pub fn emit_codec_origins(
         for field in message.fields.as_slice() {
             if field.number == number {
                 output.extend(in "    values.push(".as_bytes());
-                let presence = match resolve_scalar_presence(
-                    message.syntax,
-                    field.optional,
-                    Option::None,
-                    Option::None,
-                    Option::None
-                ) {
+                let resolved = if presences.len() > 0 {
+                    field_presence(in presences.as_slice(), field.number)
+                } else {
+                    resolve_scalar_presence(
+                        message.syntax,
+                        field.optional,
+                        Option::None,
+                        Option::None,
+                        Option::None
+                    )
+                };
+                let presence = match resolved {
                     Option::Some(value) => value,
                     Option::None => return Option::None,
                 };
@@ -450,6 +501,16 @@ test {
                 in "Option::Some(Option::None) => 0".as_bytes()
             )
             && contains(in emitted.source.as_slice(), in "unknown: decoded.unknown".as_bytes())
+    }
+
+    fn test_file_presence_after_message_affects_generated_codec() -> bool {
+        let schema = "edition = \"2024\"; message M { uint64 a = 1; } option features.field_presence = IMPLICIT;";
+        let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 1, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in emitted.source.as_slice(), in "pub pb_a: u64".as_bytes())
+            && contains(in emitted.source.as_slice(), in "if message.pb_a == 0".as_bytes())
     }
     fn test_compile_schema_orders_tags_and_rejects_unsupported_fields() -> bool {
         let source = "syntax = \"proto3\"; message M { uint64 later = 3; optional uint64 first = 1; }";
