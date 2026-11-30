@@ -21,7 +21,7 @@ use @vesper/driver::{
     slot_linker, slot_codegen, slot_policy, has, is, exclusive, lib_job_checks,
     slot_target_features, slot_lib_name, slot_interface, slot_rust_binding, slot_rust_types,
     lib_has_instances, lib_default_name, file_name, with_extension, windows_linker_flavor,
-    windows_link_args_nul
+    windows_link_args_nul, windows_output_stage_prefix
 };
 use @vesper-std/env::{var_bytes, os, os_linux, os_macos, os_windows};
 use @vesper-std/process::{
@@ -529,7 +529,7 @@ fn wasm_invalid_host_capability(
 // Rust puts the command's first staged file beside the output. Use the
 // existing component scanner to drop separators and final dots from the
 // parent, retaining a Unix root's leading slash.
-fn wasm_unix_temporary(in path: Slice[u8], file_start: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn wasm_unix_stage_prefix(in path: Slice[u8], file_start: u64) -> ChunkSeq[u8] {
     let slash: u8 = 47;
     let parent = file_name(in path[0..file_start], false);
     let mut prefix = ChunkSeq::new[u8]();
@@ -541,10 +541,14 @@ fn wasm_unix_temporary(in path: Slice[u8], file_start: u64) -> ChunkSeq[u8] eff 
     } else {
         prefix.extend(in "./".as_bytes());
     }
+    prefix
+}
+
+fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let pid = widen_u64(process_id());
     fmt{
         new;
-        write_bytes(in prefix.as_slice()),
+        write_bytes(in prefix),
         write_str(in ".vesper-tmp-"),
         write_u64(pid),
         write_str(in "-0")
@@ -613,14 +617,22 @@ fn wasm_build(
         path.extend(in "a.wasm".as_bytes());
     }
     let host = os();
-    let leaf = file_name(in path.as_slice(), host == os_windows());
-    if !leaf.found {
-        return error(in "output path must name a file".as_bytes());
-    }
-    let temporary = if host == os_linux() || host == os_macos() {
-        wasm_unix_temporary(in path.as_slice(), leaf.start)
+    let temporary = if host == os_windows() {
+        match windows_output_stage_prefix(in path.as_slice()) {
+            Option::Some(prefix) => wasm_temporary(in prefix.as_slice()),
+            Option::None => return error(in "output path must name a file".as_bytes()),
+        }
     } else {
-        ChunkSeq::new[u8]()
+        let leaf = file_name(in path.as_slice(), false);
+        if !leaf.found {
+            return error(in "output path must name a file".as_bytes());
+        }
+        if host == os_linux() || host == os_macos() {
+            let prefix = wasm_unix_stage_prefix(in path.as_slice(), leaf.start);
+            wasm_temporary(in prefix.as_slice())
+        } else {
+            ChunkSeq::new[u8]()
+        }
     };
     let mut staged = false;
     let failed = handle Fail[IoError] in {
