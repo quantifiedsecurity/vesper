@@ -1,4 +1,4 @@
-use self::proto_interop::{scan, append_unknown};
+use self::proto_interop::{scan, MAX_WIRE_BYTES};
 use self::proto_wire::{Varint, write_varint};
 use self::{valid_proto_field_number};
 use self::proto_message::{parse_message};
@@ -98,8 +98,8 @@ fn read_interop_varint(in bytes: Slice[u8], start: u64) -> Option[Varint] {
 
 // Decode the uint64-only subset of editions-wire behavior: fields may arrive
 // out of order, singular repetitions use the last value, and non-minimal
-// varints are accepted. Unknown fields are retained byte for byte. A known
-// field with another wire type is rejected rather than silently coerced.
+// varints are accepted. Unknown fields, including known numbers with an
+// incompatible wire type, are retained byte for byte without coercion.
 pub fn decode(
     in bytes: Slice[u8],
     in numbers: Slice[u64],
@@ -118,10 +118,7 @@ pub fn decode(
     }
     let mut unknown = ChunkSeq::new[u8]();
     for field in occurrences.as_slice() {
-        if field.known {
-            if field.wire_type != WIRE_VARINT {
-                return Option::None;
-            }
+        if field.known && field.wire_type == WIRE_VARINT {
             let key = match read_interop_varint(in bytes, field.start) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
@@ -157,8 +154,9 @@ pub fn decode(
 }
 
 // Emit known values in descriptor order and append previously preserved
-// unknown bytes. append_unknown validates wire framing and prevents callers
-// from smuggling known field numbers through the unknown payload.
+// unknown bytes. Known numbers with non-varint wire types remain unknown;
+// known-number varints in the unknown payload are rejected to prevent them
+// from overriding the explicitly supplied value during subsequent decoding.
 pub fn encode(
     in numbers: Slice[u64],
     in values: Slice[Option[u64]],
@@ -173,6 +171,7 @@ pub fn encode(
     let mut known = ChunkSeq::new[u8]();
     let mut previous: u64 = 0;
     let mut index: u64 = 0;
+    let mut known_count: u64 = 0;
     for number in numbers {
         if number <= previous || !valid_proto_field_number(number) {
             return Option::None;
@@ -184,6 +183,10 @@ pub fn encode(
         };
         match value {
             Option::Some(value) => {
+                if known_count >= max_fields {
+                    return Option::None;
+                }
+                known_count = wrapping_add(known_count, 1);
                 let key = write_varint(wrapping_shl_u64(number, FIELD_KEY_SHIFT));
                 let payload = write_varint(value);
                 if known.len() > max_bytes || key.len() > wrapping_sub(max_bytes, known.len()) {
@@ -199,7 +202,29 @@ pub fn encode(
         }
         index = wrapping_add(index, 1);
     }
-    append_unknown(in known.as_slice(), in unknown, in numbers, max_bytes, max_fields, max_known)
+    if known.len() > MAX_WIRE_BYTES
+        || unknown.len() > wrapping_sub(MAX_WIRE_BYTES, known.len())
+        || unknown.len() > wrapping_sub(max_bytes, known.len())
+    {
+        return Option::None;
+    }
+    let fields = match scan(
+        in unknown,
+        in numbers,
+        max_bytes,
+        wrapping_sub(max_fields, known_count),
+        max_known
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in fields.as_slice() {
+        if field.known && field.wire_type == WIRE_VARINT {
+            return Option::None;
+        }
+    }
+    known.extend(in unknown);
+    Option::Some(known)
 }
 
 test {
@@ -317,18 +342,71 @@ test {
             && decoded.unknown.try_get(2) == Option::Some(0)
     }
 
-    fn test_rejects_wrong_wire_type_and_unknown_budget() -> bool {
+    fn test_preserves_wrong_wire_type_and_enforces_unknown_budget() -> bool {
         let mut numbers = ChunkSeq::new[u64]();
         numbers.push(1);
         let mut bytes = ChunkSeq::new[u8]();
         bytes.push(10);
         bytes.push(0);
-        if decode(in bytes.as_slice(), in numbers.as_slice(), 2, 1, 1, 2) != Option::None {
+        let decoded = match decode(in bytes.as_slice(), in numbers.as_slice(), 2, 1, 1, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if decoded.values.try_get(0) != Option::Some(Option::None) {
+            return false;
+        }
+        let roundtrip = match encode(
+            in numbers.as_slice(),
+            in decoded.values.as_slice(),
+            in decoded.unknown.as_slice(),
+            2,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !roundtrip.as_slice().eq(in bytes.as_slice()) {
             return false;
         }
         bytes.clear();
         bytes.push(16);
         bytes.push(1);
         decode(in bytes.as_slice(), in numbers.as_slice(), 2, 1, 1, 1) == Option::None
+    }
+
+    fn test_matching_and_mismatched_occurrences_coexist() -> bool {
+        let mut numbers = ChunkSeq::new[u64]();
+        numbers.push(1);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(10);
+        bytes.push(1);
+        bytes.push(42);
+        bytes.push(8);
+        bytes.push(7);
+        let decoded = match decode(in bytes.as_slice(), in numbers.as_slice(), 5, 2, 1, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if decoded.values.try_get(0) != Option::Some(Option::Some(7)) {
+            return false;
+        }
+        let encoded = match encode(
+            in numbers.as_slice(),
+            in decoded.values.as_slice(),
+            in decoded.unknown.as_slice(),
+            5,
+            2,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let result = match decode(in encoded.as_slice(), in numbers.as_slice(), 5, 2, 1, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        result.values.try_get(0) == Option::Some(Option::Some(7))
+            && result.unknown.as_slice().eq(in decoded.unknown.as_slice())
     }
 }
