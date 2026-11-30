@@ -843,6 +843,28 @@ fn implicit_sequence_views_run_like_the_evaluator() {
     "]);
 }
 
+#[test]
+fn serialized_region_facts_preserve_builtin_and_user_effects() {
+    port_runs_like_evaluator(&[
+        "
+        fn main() -> u64 {
+            region r {
+                let stored = r.box(42u64);
+                if r.used() == 8 { *stored } else { 0 }
+            }
+        }
+        ",
+        "
+        effect Region { fn used() -> u64; }
+        fn main() -> u64 {
+            handle r: Region in { r.used() } with {
+                used(k) => k(42u64),
+            }
+        }
+        ",
+    ]);
+}
+
 fn port_runs_like_evaluator(sources: &[&str]) {
     let port = package().entry("wasm_backend_compile", false);
     for &source in sources {

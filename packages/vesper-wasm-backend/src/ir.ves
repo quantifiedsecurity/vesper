@@ -9,6 +9,7 @@ use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-data::input::{Ctx, Reader};
+use @vesper/check-data::names::{REGION_OPERATIONS, region_operation};
 use @vesper/place-ir::{Program};
 
 const NONE32: u32 = 4294967295;
@@ -108,6 +109,8 @@ pub struct Facts {
     entry: u32,
     // Stage 2 builds its own facts and determines the ABI from declarations.
     trace_active: Option[bool],
+    // The program's Region declaration was recognized by the Stage 2 collector.
+    builtin_region: bool,
     caps: ChunkSeq[u32],
     sigs: ChunkSeq[Sig],
     gens: ChunkSeq[GenRow],
@@ -315,6 +318,7 @@ pub fn empty_facts(entry: u32, max_pages: u64, max_functions: u64, max_instructi
         max_instructions: max_instructions,
         entry: entry,
         trace_active: Option::None,
+        builtin_region: false,
         caps: ChunkSeq::new[u32](),
         sigs: ChunkSeq::new[Sig](),
         gens: ChunkSeq::new[GenRow](),
@@ -538,6 +542,7 @@ pub fn read_facts(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, pool: 
         max_instructions: 0,
         entry: 0,
         trace_active: Option::None,
+        builtin_region: false,
         caps: ChunkSeq::new[u32](),
         sigs: ChunkSeq::new[Sig](),
         gens: ChunkSeq::new[GenRow](),
@@ -603,6 +608,33 @@ pub fn read_facts(inout reader: Reader, in input: Slice[u8], in ctx: Ctx, pool: 
             op_count: op_count
         });
         set_by_symbol(inout f.eff_by_sym, name, n32(inc(decl_index)));
+    }
+    // The serialized effect table carries the same declaration identity
+    // used by the Stage 2 frontend. Keep this path compatible with older
+    // inputs that already include the complete declaration.
+    let region = ctx.names.lookup(in "Region".as_bytes());
+    let index = u32_at(in f.eff_by_sym, w(region));
+    if index != 0 {
+        if let Option::Some(decl) = f.decls.try_get(w(wrapping_sub(index, 1))) {
+            f.builtin_region = decl.linear && decl.gen_count == 0
+                && decl.op_count == REGION_OPERATIONS;
+            if f.builtin_region {
+                for i in 0..decl.op_count {
+                    match f.ops.try_get(add(decl.op_start, i)) {
+                        Option::Some(op) => {
+                            if !ctx.names.spells(op.name, in region_operation(i).as_bytes()) {
+                                f.builtin_region = false;
+                                break;
+                            }
+                        },
+                        Option::None => {
+                            f.builtin_region = false;
+                            break;
+                        },
+                    }
+                }
+            }
+        }
     }
     let ncalls = reader.word(in input);
     for i in 0..ncalls {

@@ -536,6 +536,69 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
+    with_large_stack(|| {
+        let dir = fresh("region-runtime");
+        let compiler = stage_a(&dir);
+        for (name, source) in [
+            (
+                "region-tail-reclamation",
+                r#"
+fn finish(value: u64) -> u64 {
+    let storage: [u64; 64] = [value; 64];
+    let extra = region scratch(cap = 8) { let b = scratch.box(2u64); *b };
+    for item in storage { if item != value { return 0; } }
+    storage[63] +% extra
+}
+fn forward() -> u64 {
+    let value = region temporary(cap = 8) { let b = temporary.box(40u64); *b };
+    finish(value)
+}
+fn main() -> u64 { forward() }
+"#,
+            ),
+            (
+                "region-copy-function",
+                r#"
+copy struct Callbacks { f: copy fn() -> u64 }
+fn value() -> u64 { 21 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let callback: copy fn() -> u64 = value;
+        let boxed = r.box(callback);
+        let direct = *boxed;
+        let callbacks: Callbacks = Callbacks { f: callback };
+        let record = r.box(callbacks);
+        let payload = *record;
+        let indirect = payload.f;
+        direct() +% indirect()
+    }
+}
+"#,
+            ),
+            (
+                "custom-region-effect",
+                r#"
+effect Region { fn used() -> u64; }
+fn main() -> u64 {
+    handle r: Region in { r.used() } with {
+        used(k) => k(42u64),
+    }
+}
+"#,
+            ),
+        ] {
+            let component = build(&compiler, &dir, name, source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42,
+                "{name}"
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_resolves_named_array_type_lengths() {
     with_large_stack(|| {
         let dir = fresh("symbolic-array-lengths");
