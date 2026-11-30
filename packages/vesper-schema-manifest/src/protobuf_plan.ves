@@ -8,7 +8,7 @@ use self::protobuf_invocation::{read_step, decode_protobuf_args};
 use @vesper-codegen/core::proto_message::{parse_message, normalized_package};
 use @vesper-codegen/core::proto_plugin::{
     compile_explicit_presence, compile_editions_wire, compile_editions_enum, EDITIONS_WIRE_PROFILE,
-    CompileLimits, CompileOutput
+    CompileLimits, CompileOutput, compile_rpc
 };
 use @vesper-codegen/core::proto_interop_repeated::{normalized_editions_source};
 
@@ -367,7 +367,13 @@ pub fn compile_one(
     if step.max_output_bytes < bounded.max_total_output_bytes {
         bounded.max_total_output_bytes = step.max_output_bytes;
     }
-    compile_source(in profile, in plan.text[step.source.start..step.source.end], in schema, bounded)
+    compile_source(
+        in profile,
+        in plan.text[step.source.start..step.source.end],
+        in schema,
+        step.emit_rpc != Option::None,
+        bounded
+    )
 }
 
 // Compile from lifted guest arguments and bytes read from the validated source
@@ -390,6 +396,7 @@ pub fn compile_protobuf_arguments(
         in text[request.profile.start..request.profile.end],
         in text[request.source.start..request.source.end],
         in schema,
+        request.emit_rpc,
         limits
     )
 }
@@ -398,9 +405,12 @@ fn compile_source(
     in profile: Slice[u8],
     in path: Slice[u8],
     in schema: Slice[u8],
+    emit_rpc: bool,
     limits: CompileLimits
 ) -> Result[CompileOutput, PlanCompileError] {
-    let result = if profile.eq(in EDITIONS_WIRE_PROFILE.as_bytes()) {
+    let result = if emit_rpc {
+        compile_rpc(in schema, in path, limits)
+    } else if profile.eq(in EDITIONS_WIRE_PROFILE.as_bytes()) {
         let package = match normalized_editions_source(
             in schema,
             limits.max_schema_bytes,
@@ -437,7 +447,32 @@ fn message_package(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
 
 test {
     use self::derivation::{Span};
+    use @vesper-codegen/planning::protobuf_invocation::{step_arguments};
     use @vesper-codegen/core::proto_map::{decode_map};
+
+    fn test_rpc_manifest_selects_the_lifted_rpc_mode() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"rpc\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::demo\"\nfuel_limit=1\nmax_output_bytes=32768\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/service.proto\"]\nemits_effects=[]\noptions={profile=\"explicit-presence/1\",emit=\"types,chorus-client\"}\n";
+        let plan = match read_plan(in manifest.as_bytes(), 2048, 1, 8, 2048) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let (step, args) = match step_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let lifted = match decode_protobuf_args(
+            in plan.text[step.entry.start..step.entry.end],
+            in plan.text.as_slice(),
+            in args.as_slice()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        args.len() == 3
+            && step.emit_rpc != Option::None
+            && lifted.emit_rpc
+            && lifted.unknown_policy == Option::None
+    }
 
     fn test_output_verifier_rejects_untrusted_root() -> bool {
         let text = manifest();

@@ -1,0 +1,212 @@
+use self::proto_descriptor_emit::{append_descriptor_message_name, emit_descriptor_codec};
+use self::proto_descriptor_graph::{DescriptorLimits, DescriptorRpcMode};
+use self::proto_emit::{append_qualified_name};
+use self::proto_grpc_routes::{grpc_routes};
+use self::proto_bytes::{ByteRange};
+
+const PATH_SEPARATOR: u8 = 47;
+const NAME_SEPARATOR: u8 = 46;
+
+enum Slot: _ {
+    Escape = 36,
+    Direction = 100,
+    Mode = 109,
+    Name = 110,
+    Path = 112,
+    Type = 116,
+}
+
+const COMMON: Str = "use @vesper-codegen/core::proto_grpc_frames::{encode_grpc_frame, decode_grpc_frame, grpc_payload_budget, GrpcTrailers, GrpcResponse, GrpcErrorStatus, grpc_ok_response, grpc_failure_response};\nuse @vesper-codegen/core::proto_descriptor_graph::{DescriptorRpcMode};\nuse @vesper-codegen/core::proto_tail::{UnconsumedTail, advance_stream_cursor};\n\n";
+const ROUTE: Str = "\npub fn grpc_$n_path() -> Str { \"$p\" }\npub fn grpc_$n_mode() -> DescriptorRpcMode { DescriptorRpcMode::$m }\n";
+const FRAME: Str = "\npub fn grpc_$n_encode_$d(in value: $t, max_frame_bytes: u64) -> Option[ChunkSeq[u8]] {\n    let max_payload = grpc_payload_budget(max_frame_bytes)?;\n    let payload = encode_$t(in value, max_payload)?;\n    encode_grpc_frame(in payload.as_slice(), max_frame_bytes)\n}\n\npub fn grpc_$n_decode_$d(\n    in bytes: Slice[u8], start: u64, max_frame_bytes: u64, max_fields: u64\n) -> Option[($t, UnconsumedTail)] {\n    let (range, tail) = decode_grpc_frame(in bytes, start, max_frame_bytes)?;\n    match decode_$t(in bytes[range.start..range.end], max_frame_bytes, max_fields) {\n        Option::Some(value) => Option::Some((value, tail)),\n        Option::None => {\n            let _ = advance_stream_cursor(sink tail);\n            Option::None\n        },\n    }\n}\n";
+const OPEN_REPLY: Str = "\npub linear struct Grpc$nReply {\n    pending: (),\n}\n\npub fn grpc_$n_reply() -> Grpc$nReply { Grpc$nReply { pending: () } }\n";
+const SINGLE_REPLY: Str = "\npub fn grpc_$n_respond(\n    sink reply: Grpc$nReply, in value: $t, max_frame_bytes: u64\n) -> Result[GrpcResponse, Grpc$nReply] {\n    match grpc_$n_encode_response(in value, max_frame_bytes) {\n        Option::Some(frame) => {\n            let Grpc$nReply { pending: _ } = reply;\n            Result::Ok(grpc_ok_response(sink frame))\n        },\n        Option::None => Result::Err(reply),\n    }\n}\n\npub fn grpc_$n_fail(sink reply: Grpc$nReply, error: GrpcErrorStatus) -> GrpcResponse {\n    let Grpc$nReply { pending: _ } = reply;\n    grpc_failure_response(error)\n}\n";
+const UNARY_HANDLER: Str = "\npub trait Grpc$nHandler {\n    fn handle(in self, in request: $t, sink reply: Grpc$nReply) -> GrpcResponse;\n}\n";
+const STREAMING_REPLY: Str = "\npub fn grpc_$n_respond(\n    sink reply: Grpc$nReply, in value: $t, max_frame_bytes: u64\n) -> (Grpc$nReply, Option[ChunkSeq[u8]]) {\n    (reply, grpc_$n_encode_response(in value, max_frame_bytes))\n}\n\npub fn grpc_$n_finish(sink reply: Grpc$nReply, status: GrpcTrailers) -> GrpcTrailers {\n    let Grpc$nReply { pending: _ } = reply;\n    status\n}\n";
+const STREAMING_REQUEST: Str = "\npub linear struct Grpc$nRequests {\n    pending: (),\n}\n\npub fn grpc_$n_requests() -> Grpc$nRequests { Grpc$nRequests { pending: () } }\n\npub fn grpc_$n_send(\n    sink requests: Grpc$nRequests, in value: $t, max_frame_bytes: u64\n) -> (Grpc$nRequests, Option[ChunkSeq[u8]]) {\n    (requests, grpc_$n_encode_request(in value, max_frame_bytes))\n}\n\npub fn grpc_$n_close_requests(sink requests: Grpc$nRequests) {\n    let Grpc$nRequests { pending: _ } = requests;\n}\n";
+
+pub copy struct RpcEmitLimits {
+    pub descriptors: DescriptorLimits,
+    pub max_fields: u64,
+    pub max_cycle_work: u64,
+    pub max_order_work: u64,
+    pub max_services: u64,
+    pub max_methods: u64,
+    pub max_path_bytes: u64,
+    pub max_output_bytes: u64,
+}
+
+copy struct MethodNames {
+    method: ByteRange,
+    path: ByteRange,
+    mode: ByteRange,
+    message: ByteRange,
+    direction: ByteRange,
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn name_of(inout names: ChunkSeq[u8], in text: Str) -> ByteRange {
+    let start = names.len();
+    names.extend(in text.as_bytes());
+    ByteRange { start: start, end: names.len() }
+}
+
+// The templates are internal. The descriptor reader has already validated
+// every identifier interpolated into these string and identifier positions.
+fn template(
+    inout output: ChunkSeq[u8],
+    in text: Str,
+    in names: ChunkSeq[u8],
+    slots: MethodNames,
+    limit: u64
+) -> bool {
+    let mut escaped = false;
+    for byte in text.as_bytes() {
+        if escaped {
+            let span = match byte {
+                Slot::Direction => slots.direction,
+                Slot::Mode => slots.mode,
+                Slot::Name => slots.method,
+                Slot::Path => slots.path,
+                Slot::Type => slots.message,
+                _ => return false,
+            };
+            if !append(inout output, in names[span.start..span.end], limit) {
+                return false;
+            }
+            escaped = false;
+        } else if byte == Slot::Escape {
+            escaped = true;
+        } else {
+            if output.len() >= limit {
+                return false;
+            }
+            output.push(byte);
+        }
+    }
+    ! escaped
+}
+
+fn mode_name(mode: DescriptorRpcMode) -> Str {
+    match mode {
+        DescriptorRpcMode::Unary => "Unary",
+        DescriptorRpcMode::ClientStreaming => "ClientStreaming",
+        DescriptorRpcMode::ServerStreaming => "ServerStreaming",
+        DescriptorRpcMode::BidirectionalStreaming => "BidirectionalStreaming",
+    }
+}
+
+// Emit typed, uncompressed gRPC frame adapters and transport-neutral linear
+// obligations. A transport still owns HTTP routing, network I/O and trailers.
+// Payloads use the descriptor codec's explicit-presence profile.
+pub fn emit_descriptor_rpc(
+    in descriptors: Slice[u8],
+    limits: RpcEmitLimits
+) -> Option[ChunkSeq[u8]] {
+    let table = grpc_routes(
+        in descriptors,
+        limits.descriptors,
+        limits.max_services,
+        limits.max_methods,
+        limits.max_path_bytes
+    )?;
+    if table.routes.len() == 0 {
+        return Option::None;
+    }
+    let limit = limits.max_output_bytes;
+    let mut output = emit_descriptor_codec(
+        in descriptors,
+        limits.descriptors,
+        limits.max_fields,
+        limits.max_cycle_work,
+        limits.max_order_work,
+        limit
+    )?;
+    if !append(inout output, in COMMON.as_bytes(), limit) {
+        return Option::None;
+    }
+    for route in table.routes.as_slice() {
+        let path = table.paths[route.path.start..route.path.end];
+        let mut method = ChunkSeq::new[u8]();
+        for byte in path[1..path.len()] {
+            method.push(
+                if byte == PATH_SEPARATOR {
+                    NAME_SEPARATOR
+                } else {
+                    byte
+                }
+            );
+        }
+        let mut names = ChunkSeq::new[u8]();
+        if !append_qualified_name(inout names, in method.as_slice(), limit) {
+            return Option::None;
+        }
+        let method_name = ByteRange { start: 0, end: names.len() };
+        let path_start = names.len();
+        names.extend(in path);
+        let path_name = ByteRange { start: path_start, end: names.len() };
+        let mode = name_of(inout names, in mode_name(route.mode));
+        let input_start = names.len();
+        if !append_descriptor_message_name(
+            inout names,
+            in table.graph,
+            route.input_message,
+            limit
+        ) {
+            return Option::None;
+        }
+        let input = ByteRange { start: input_start, end: names.len() };
+        let output_start = names.len();
+        if !append_descriptor_message_name(
+            inout names,
+            in table.graph,
+            route.output_message,
+            limit
+        ) {
+            return Option::None;
+        }
+        let response = ByteRange { start: output_start, end: names.len() };
+        let request_direction = name_of(inout names, in "request");
+        let response_direction = name_of(inout names, in "response");
+        let mut slots = MethodNames {
+            method: method_name,
+            path: path_name,
+            mode: mode,
+            message: input,
+            direction: request_direction,
+        };
+        if !template(inout output, in ROUTE, in names, slots, limit)
+            || !template(inout output, in FRAME, in names, slots, limit)
+            || (route.mode == DescriptorRpcMode::Unary
+                && !template(inout output, in UNARY_HANDLER, in names, slots, limit))
+            || ((route.mode == DescriptorRpcMode::ClientStreaming
+                || route.mode == DescriptorRpcMode::BidirectionalStreaming)
+                && !template(inout output, in STREAMING_REQUEST, in names, slots, limit))
+        {
+            return Option::None;
+        }
+        slots.message = response;
+        slots.direction = response_direction;
+        let terminal = if route.mode == DescriptorRpcMode::ServerStreaming
+            || route.mode == DescriptorRpcMode::BidirectionalStreaming
+        {
+            STREAMING_REPLY
+        } else {
+            SINGLE_REPLY
+        };
+        if !template(inout output, in FRAME, in names, slots, limit)
+            || !template(inout output, in OPEN_REPLY, in names, slots, limit)
+            || !template(inout output, in terminal, in names, slots, limit)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(output)
+}

@@ -1,0 +1,314 @@
+use self::proto_lexer::{ProtoToken, ProtoTokenKind, tokenize};
+use self::proto_message::{parse_message, read_header, normalize_package_span};
+use self::proto_bytes::{write_field};
+use self::proto_scalar_codec::{ScalarKind, append_scalar_field};
+use self::proto_descriptor_graph::{
+    SET_FILE, FILE_PACKAGE, FILE_MESSAGE, FILE_SERVICE, SERVICE_NAME, SERVICE_METHOD, METHOD_NAME,
+    METHOD_INPUT, METHOD_OUTPUT, METHOD_CLIENT_STREAMING, METHOD_SERVER_STREAMING, MESSAGE_NAME,
+    MESSAGE_FIELD, FIELD_NAME, FIELD_NUMBER, FIELD_LABEL, FIELD_TYPE, DescriptorLabel,
+    DescriptorTypeCode
+};
+
+const MESSAGE: Str = "message";
+const SERVICE: Str = "service";
+const RPC: Str = "rpc";
+const STREAM: Str = "stream";
+const RETURNS: Str = "returns";
+const DOT: Str = ".";
+const OPEN_BODY: Str = "{";
+const CLOSE_BODY: Str = "}";
+const OPEN_ARGUMENTS: Str = "(";
+const CLOSE_ARGUMENTS: Str = ")";
+const SEMICOLON: Str = ";";
+
+fn token_is(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    pos: u64,
+    in expected: Str
+) -> bool {
+    match tokens.try_get(pos) {
+        Option::Some(token) => source[token.start..token.end].eq(in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn take(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    in expected: Str
+) -> bool {
+    if !token_is(in source, in tokens, pos, in expected) {
+        return false;
+    }
+    pos = wrapping_add(pos, 1);
+    true
+}
+
+fn identifier(in tokens: ChunkSeq[ProtoToken], inout pos: u64) -> Option[ProtoToken] {
+    let token = tokens.try_get(pos)?;
+    if token.kind != ProtoTokenKind::Identifier {
+        return Option::None;
+    }
+    pos = wrapping_add(pos, 1);
+    Option::Some(token)
+}
+
+fn append_field(inout output: ChunkSeq[u8], number: u64, in value: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit {
+        return false;
+    }
+    let bytes = match write_field(number, in value, wrapping_sub(limit, output.len()), false) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    output.extend(in bytes.as_slice());
+    true
+}
+
+fn append_number(inout output: ChunkSeq[u8], number: u64, value: u64, limit: u64) -> bool {
+    append_scalar_field(inout output, number, ScalarKind::U64, value, limit)
+}
+
+fn scalar_type(in name: Slice[u8]) -> Option[u64] {
+    if name.eq(in "bool".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Bool)
+    } else if name.eq(in "double".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Double)
+    } else if name.eq(in "float".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Float)
+    } else if name.eq(in "int32".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Int32)
+    } else if name.eq(in "int64".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Int64)
+    } else if name.eq(in "uint32".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Uint32)
+    } else if name.eq(in "uint64".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Uint64)
+    } else if name.eq(in "sint32".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Sint32)
+    } else if name.eq(in "sint64".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Sint64)
+    } else if name.eq(in "fixed32".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Fixed32)
+    } else if name.eq(in "fixed64".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Fixed64)
+    } else if name.eq(in "sfixed32".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Sfixed32)
+    } else if name.eq(in "sfixed64".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Sfixed64)
+    } else if name.eq(in "string".as_bytes()) {
+        Option::Some(DescriptorTypeCode::String)
+    } else if name.eq(in "bytes".as_bytes()) {
+        Option::Some(DescriptorTypeCode::Bytes)
+    } else {
+        Option::None
+    }
+}
+
+fn message(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    header_end: u64,
+    inout fields_left: u64,
+    limit: u64
+) -> Option[ChunkSeq[u8]] {
+    let opening = tokens.try_get(pos)?;
+    pos = wrapping_add(pos, 1);
+    let _ = identifier(in tokens, inout pos)?;
+    if !take(in source, in tokens, inout pos, in OPEN_BODY) {
+        return Option::None;
+    }
+    let mut closing = tokens.try_get(pos)?;
+    loop {
+        pos = wrapping_add(pos, 1);
+        if source[closing.start..closing.end].eq(in CLOSE_BODY.as_bytes()) {
+            break;
+        }
+        if source[closing.start..closing.end].eq(in OPEN_BODY.as_bytes()) {
+            return Option::None;
+        }
+        closing = tokens.try_get(pos)?;
+    }
+    let mut declaration = ChunkSeq::new[u8]();
+    declaration.extend(in source[0..header_end]);
+    declaration.extend(in source[opening.start..closing.end]);
+    let bytes = declaration.as_slice();
+    let parsed = parse_message(in bytes)?;
+    if parsed.fields.len() > fields_left {
+        return Option::None;
+    }
+    fields_left = wrapping_sub(fields_left, parsed.fields.len());
+    let mut output = ChunkSeq::new[u8]();
+    if !append_field(
+        inout output,
+        MESSAGE_NAME,
+        in bytes[parsed.name_start..parsed.name_end],
+        limit
+    ) {
+        return Option::None;
+    }
+    for field in parsed.fields.as_slice() {
+        let mut record = ChunkSeq::new[u8]();
+        let kind = scalar_type(in bytes[field.type_start..field.type_end])?;
+        let label = if field.repeated {
+            DescriptorLabel::Repeated
+        } else {
+            DescriptorLabel::Optional
+        };
+        if !append_field(
+            inout record,
+            FIELD_NAME,
+            in bytes[field.name_start..field.name_end],
+            limit
+        )
+            || !append_number(inout record, FIELD_NUMBER, field.number, limit)
+            || !append_number(inout record, FIELD_LABEL, label, limit)
+            || !append_number(inout record, FIELD_TYPE, kind, limit)
+            || !append_field(inout output, MESSAGE_FIELD, in record.as_slice(), limit)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(output)
+}
+
+struct RpcType {
+    name: ChunkSeq[u8],
+    streaming: bool,
+}
+
+// A reference is absolute or a simple message name in the document's package.
+// Sibling files, imports and nested declarations need a complete descriptor set.
+fn rpc_type(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    in package: Slice[u8]
+) -> Option[RpcType] {
+    if !take(in source, in tokens, inout pos, in OPEN_ARGUMENTS) {
+        return Option::None;
+    }
+    let streaming = take(in source, in tokens, inout pos, in STREAM);
+    let absolute = take(in source, in tokens, inout pos, in DOT);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in DOT.as_bytes());
+    if !absolute && package.len() != 0 {
+        name.extend(in package);
+        name.extend(in DOT.as_bytes());
+    }
+    let part = identifier(in tokens, inout pos)?;
+    name.extend(in source[part.start..part.end]);
+    if absolute {
+        while take(in source, in tokens, inout pos, in DOT) {
+            let part = identifier(in tokens, inout pos)?;
+            name.extend(in DOT.as_bytes());
+            name.extend(in source[part.start..part.end]);
+        }
+    }
+    if !take(in source, in tokens, inout pos, in CLOSE_ARGUMENTS) {
+        return Option::None;
+    }
+    Option::Some(RpcType { name: name, streaming: streaming })
+}
+
+fn service(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    in package: Slice[u8],
+    inout methods_left: u64,
+    limit: u64
+) -> Option[ChunkSeq[u8]] {
+    pos = wrapping_add(pos, 1);
+    let name = identifier(in tokens, inout pos)?;
+    let mut output = ChunkSeq::new[u8]();
+    if !take(in source, in tokens, inout pos, in OPEN_BODY)
+        || !append_field(inout output, SERVICE_NAME, in source[name.start..name.end], limit)
+    {
+        return Option::None;
+    }
+    loop {
+        if take(in source, in tokens, inout pos, in CLOSE_BODY) {
+            break;
+        }
+        if methods_left == 0 || !take(in source, in tokens, inout pos, in RPC) {
+            return Option::None;
+        }
+        methods_left = wrapping_sub(methods_left, 1);
+        let name = identifier(in tokens, inout pos)?;
+        let input = rpc_type(in source, in tokens, inout pos, in package)?;
+        if !take(in source, in tokens, inout pos, in RETURNS) {
+            return Option::None;
+        }
+        let result = rpc_type(in source, in tokens, inout pos, in package)?;
+        let mut method = ChunkSeq::new[u8]();
+        if !take(in source, in tokens, inout pos, in SEMICOLON)
+            || !append_field(inout method, METHOD_NAME, in source[name.start..name.end], limit)
+            || !append_field(inout method, METHOD_INPUT, in input.name.as_slice(), limit)
+            || !append_field(inout method, METHOD_OUTPUT, in result.name.as_slice(), limit)
+            || (input.streaming && !append_number(inout method, METHOD_CLIENT_STREAMING, 1, limit))
+            || (result.streaming && !append_number(inout method, METHOD_SERVER_STREAMING, 1, limit))
+            || !append_field(inout output, SERVICE_METHOD, in method.as_slice(), limit)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(output)
+}
+
+// Lower a closed, single-file service and its flat message declarations to the
+// same validated descriptor compilation path used for binary input.
+pub fn rpc_source_descriptors(
+    in source: Slice[u8],
+    max_fields: u64,
+    max_methods: u64,
+    limit: u64
+) -> Option[ChunkSeq[u8]] {
+    if source.len() > limit {
+        return Option::None;
+    }
+    let tokens = tokenize(in source)?;
+    let header = read_header(in source, in tokens)?;
+    let first = tokens.try_get(header.start)?;
+    let package = normalize_package_span(in source, header.package_start, header.package_end)?;
+    let mut file = ChunkSeq::new[u8]();
+    if package.len() != 0 && !append_field(inout file, FILE_PACKAGE, in package.as_slice(), limit) {
+        return Option::None;
+    }
+    let mut pos = header.start;
+    let mut fields_left = max_fields;
+    let mut methods_left = max_methods;
+    while pos < tokens.len() {
+        let (kind, contents) = if token_is(in source, in tokens, pos, in MESSAGE) {
+            (
+                FILE_MESSAGE,
+                message(in source, in tokens, inout pos, first.start, inout fields_left, limit)?
+            )
+        } else if token_is(in source, in tokens, pos, in SERVICE) {
+            (
+                FILE_SERVICE,
+                service(
+                    in source,
+                    in tokens,
+                    inout pos,
+                    in package.as_slice(),
+                    inout methods_left,
+                    limit
+                )?
+            )
+        } else {
+            return Option::None;
+        };
+        if !append_field(inout file, kind, in contents.as_slice(), limit) {
+            return Option::None;
+        }
+    }
+    let mut output = ChunkSeq::new[u8]();
+    if !append_field(inout output, SET_FILE, in file.as_slice(), limit) {
+        return Option::None;
+    }
+    Option::Some(output)
+}

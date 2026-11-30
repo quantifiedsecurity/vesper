@@ -9,14 +9,67 @@ const LENGTH_BYTES: u64 = 4;
 const HEADER_BYTES: u64 = 1 + LENGTH_BYTES;
 const BITS_PER_BYTE: u32 = 8;
 const MAX_PAYLOAD_BYTES: u64 = 4294967295;
+const OK_GRPC_STATUS: u32 = 0;
+const MAX_GRPC_STATUS: u32 = 16;
+
+pub copy struct GrpcTrailers {
+    status: u32,
+}
+
+pub copy struct GrpcErrorStatus {
+    status: u32,
+}
+
+pub struct GrpcResponse {
+    pub frame: Option[ChunkSeq[u8]],
+    pub trailers: GrpcTrailers,
+}
+
+pub fn grpc_status(in trailers: GrpcTrailers) -> u32 {
+    trailers.status
+}
+
+pub fn grpc_trailers(status: u32) -> Option[GrpcTrailers] {
+    if status > MAX_GRPC_STATUS {
+        return Option::None;
+    }
+    Option::Some(GrpcTrailers { status: status })
+}
+
+pub fn grpc_error_status(status: u32) -> Option[GrpcErrorStatus] {
+    if status == OK_GRPC_STATUS || status > MAX_GRPC_STATUS {
+        return Option::None;
+    }
+    Option::Some(GrpcErrorStatus { status: status })
+}
+
+pub fn grpc_ok_response(sink frame: ChunkSeq[u8]) -> GrpcResponse {
+    GrpcResponse { frame: Option::Some(frame), trailers: GrpcTrailers { status: OK_GRPC_STATUS } }
+}
+
+pub fn grpc_failure_response(error: GrpcErrorStatus) -> GrpcResponse {
+    GrpcResponse { frame: Option::None, trailers: GrpcTrailers { status: error.status } }
+}
+
+pub fn grpc_payload_budget(max_frame_bytes: u64) -> Option[u64] {
+    if max_frame_bytes < HEADER_BYTES {
+        return Option::None;
+    }
+    let limit = wrapping_sub(max_frame_bytes, HEADER_BYTES);
+    Option::Some(
+        if limit < MAX_PAYLOAD_BYTES {
+            limit
+        } else {
+            MAX_PAYLOAD_BYTES
+        }
+    )
+}
 
 // Frame an uncompressed gRPC payload with its big-endian length. The limit
 // counts both the header and the payload.
 pub fn encode_grpc_frame(in payload: Slice[u8], max_frame_bytes: u64) -> Option[ChunkSeq[u8]] {
-    if max_frame_bytes < HEADER_BYTES
-        || payload.len() > MAX_PAYLOAD_BYTES
-        || payload.len() > wrapping_sub(max_frame_bytes, HEADER_BYTES)
-    {
+    let max_payload = grpc_payload_budget(max_frame_bytes)?;
+    if payload.len() > max_payload {
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();

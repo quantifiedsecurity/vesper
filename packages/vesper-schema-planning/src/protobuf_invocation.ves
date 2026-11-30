@@ -8,6 +8,8 @@ pub const PLUGIN: Str = "@vesper-codegen/protobuf";
 const ENTRY: Str = "compile-proto";
 const PROFILE_OPTION: Str = "profile";
 const UNKNOWN_POLICY_OPTION: Str = "unknown_policy";
+const EMIT_OPTION: Str = "emit";
+const RPC_EMIT: Str = "types,chorus-client";
 const PRESERVE_UNKNOWN_POLICY: Str = "preserve";
 const MAX_PROTO_OPTIONS: u64 = 2;
 const SOURCE_ARG: u64 = 0;
@@ -20,6 +22,7 @@ pub copy struct ProtobufArguments {
     pub source: Span,
     pub profile: Span,
     pub unknown_policy: Option[Span],
+    pub emit_rpc: bool,
 }
 
 fn argument(in text: Slice[u8], in args: Slice[Span], index: u64) -> Option[Span] {
@@ -56,19 +59,28 @@ pub fn decode_protobuf_args(
     if !editions && !name.eq(in EXPLICIT_PRESENCE_PROFILE.as_bytes()) {
         return Option::None;
     }
-    let policy = if args.len() == MAX_ARGS {
+    let mut policy: Option[Span] = Option::None;
+    let mut emit_rpc = false;
+    if args.len() == MAX_ARGS {
         let span = match argument(in text, in args, POLICY_ARG) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        if !editions || !text[span.start..span.end].eq(in PRESERVE_UNKNOWN_POLICY.as_bytes()) {
+        let option = text[span.start..span.end];
+        if editions && option.eq(in PRESERVE_UNKNOWN_POLICY.as_bytes()) {
+            policy = Option::Some(span);
+        } else if !editions && option.eq(in RPC_EMIT.as_bytes()) {
+            emit_rpc = true;
+        } else {
             return Option::None;
         }
-        Option::Some(span)
-    } else {
-        Option::None
-    };
-    Option::Some(ProtobufArguments { source: source, profile: profile, unknown_policy: policy })
+    }
+    Option::Some(ProtobufArguments {
+        source: source,
+        profile: profile,
+        unknown_policy: policy,
+        emit_rpc: emit_rpc
+    })
 }
 
 pub copy struct ProtobufStep {
@@ -76,6 +88,7 @@ pub copy struct ProtobufStep {
     pub source: Span,
     pub profile: Span,
     pub unknown_policy: Option[Span],
+    pub emit_rpc: Option[Span],
     pub max_output_bytes: u64,
 }
 
@@ -108,6 +121,7 @@ pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
     }
     let mut profile: Option[Span] = Option::None;
     let mut unknown_policy: Option[Span] = Option::None;
+    let mut emit_rpc: Option[Span] = Option::None;
     for index in step.options_start..step.options_end {
         let item = match plan.options.try_get(index) {
             Option::Some(value) => value,
@@ -136,6 +150,13 @@ pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
                 return Option::None;
             }
             unknown_policy = Option::Some(item.value);
+        } else if plan.text[item.name.start..item.name.end].eq(in EMIT_OPTION.as_bytes()) {
+            if emit_rpc != Option::None
+                || !plan.text[item.value.start..item.value.end].eq(in RPC_EMIT.as_bytes())
+            {
+                return Option::None;
+            }
+            emit_rpc = Option::Some(item.value);
         } else {
             return Option::None;
         }
@@ -144,8 +165,13 @@ pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let editions = plan.text[profile.start..profile.end].eq(in EDITIONS_WIRE_PROFILE.as_bytes());
-    if unknown_policy != Option::None && !editions {
+    let profile_name = plan.text[profile.start..profile.end];
+    let editions = profile_name.eq(in EDITIONS_WIRE_PROFILE.as_bytes());
+    let explicit = profile_name.eq(in EXPLICIT_PRESENCE_PROFILE.as_bytes());
+    if (!editions && !explicit)
+        || (unknown_policy != Option::None && !editions)
+        || (emit_rpc != Option::None && !explicit)
+    {
         return Option::None;
     }
     Option::Some(ProtobufStep {
@@ -153,12 +179,13 @@ pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
         source: source,
         profile: profile,
         unknown_policy: unknown_policy,
+        emit_rpc: emit_rpc,
         max_output_bytes: step.max_output_bytes,
     })
 }
 
 // The compile-proto guest receives the source path and profile, followed by
-// the optional unknown-field policy. The order does not depend on TOML order.
+// the optional profile-specific switch. The order does not depend on TOML order.
 pub fn encode_protobuf_step(
     in plan: Plan,
     step_index: u64,
@@ -182,6 +209,10 @@ pub fn step_arguments(in plan: Plan, step_index: u64) -> Option[(ProtobufStep, C
     args.push(step.profile);
     match step.unknown_policy {
         Option::Some(policy) => args.push(policy),
+        Option::None => (),
+    }
+    match step.emit_rpc {
+        Option::Some(emit) => args.push(emit),
         Option::None => (),
     }
     if decode_protobuf_args(

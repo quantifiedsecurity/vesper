@@ -5,6 +5,18 @@ use self::proto_map::{
 };
 use self::proto_interop_repeated::{compile_repeated_layout, normalized_editions_source};
 use self::proto_message::{parse_message, Syntax};
+use self::proto_descriptor_graph::{DescriptorLimits, HARD_DEPTH};
+use self::proto_rpc_emit::{RpcEmitLimits, emit_descriptor_rpc};
+use self::proto_rpc_source::{rpc_source_descriptors};
+
+const PROTO_SOURCE_SUFFIX: Str = ".proto";
+const RPC_MAX_DESCRIPTOR_RECORD_FIELDS: u64 = 1024;
+const RPC_MAX_MESSAGES: u32 = 128;
+const RPC_MAX_SERVICES: u64 = 32;
+const RPC_MAX_METHODS: u64 = 128;
+const RPC_MAX_NAME_LOOKUPS: u64 = 65536;
+const RPC_MAX_CYCLE_WORK: u64 = 65536;
+const RPC_MAX_ORDER_WORK: u64 = 65536;
 
 pub use @vesper-codegen/protobuf-contract::{
     EXPLICIT_PRESENCE_PROFILE, EDITIONS_WIRE_PROFILE, SOURCE_OUTPUT_PATH, MAP_OUTPUT_PATH
@@ -13,7 +25,7 @@ pub use @vesper-codegen/protobuf-contract::{
 pub copy enum CompileError {
     UnsupportedProfile,
     InvalidSchemaPathOrLimit,
-    OutputLimit,
+    ProtobufOutputLimit,
 }
 
 pub copy struct CompileLimits {
@@ -27,6 +39,65 @@ pub copy struct CompileLimits {
 pub struct CompileOutput {
     pub source: ChunkSeq[u8],
     pub source_map: ChunkSeq[u8],
+}
+
+// Compile a closed service source or FileDescriptorSet in explicit-presence
+// mode. The current map format cannot represent origins for service methods.
+pub fn compile_rpc(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, CompileError] {
+    if schema.len() > limits.max_schema_bytes
+        || !@vesper-codegen/protobuf-contract::valid_guest_path(in guest_path)
+    {
+        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
+    }
+    let source_limit = if limits.max_source_bytes < limits.max_total_output_bytes {
+        limits.max_source_bytes
+    } else {
+        limits.max_total_output_bytes
+    };
+    let rpc_limits = RpcEmitLimits {
+        descriptors: DescriptorLimits {
+            max_bytes: limits.max_schema_bytes,
+            max_fields_per_record: RPC_MAX_DESCRIPTOR_RECORD_FIELDS,
+            max_messages: RPC_MAX_MESSAGES,
+            max_message_depth: HARD_DEPTH,
+            max_references: limits.max_fields,
+            max_name_bytes: limits.max_schema_bytes,
+            max_name_lookups: RPC_MAX_NAME_LOOKUPS,
+        },
+        max_fields: limits.max_fields,
+        max_cycle_work: RPC_MAX_CYCLE_WORK,
+        max_order_work: RPC_MAX_ORDER_WORK,
+        max_services: RPC_MAX_SERVICES,
+        max_methods: RPC_MAX_METHODS,
+        max_path_bytes: limits.max_schema_bytes,
+        max_output_bytes: source_limit,
+    };
+    let suffix = PROTO_SOURCE_SUFFIX.as_bytes();
+    let output = if guest_path.len() >= suffix.len()
+        && guest_path[wrapping_sub(guest_path.len(), suffix.len())..guest_path.len()].eq(in suffix)
+    {
+        let descriptors = match rpc_source_descriptors(
+            in schema,
+            limits.max_fields,
+            RPC_MAX_METHODS,
+            limits.max_schema_bytes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        };
+        emit_descriptor_rpc(in descriptors.as_slice(), rpc_limits)
+    } else {
+        emit_descriptor_rpc(in schema, rpc_limits)
+    };
+    match output {
+        Option::Some(source) =>
+            Result::Ok(CompileOutput { source: source, source_map: ChunkSeq::new[u8]() }),
+        Option::None => Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    }
 }
 
 // Compile the currently supported flat scalar subset into the two files of a
@@ -89,7 +160,7 @@ fn bounded_output(
     if generated.source.len() > limit
         || generated.map.len() > wrapping_sub(limit, generated.source.len())
     {
-        return Result::Err(CompileError::OutputLimit);
+        return Result::Err(CompileError::ProtobufOutputLimit);
     }
     Result::Ok(CompileOutput { source: generated.source, source_map: generated.map })
 }
@@ -460,7 +531,7 @@ test {
                 in "".as_bytes(),
                 bounded
             )
-                == Result::Err(CompileError::OutputLimit)
+                == Result::Err(CompileError::ProtobufOutputLimit)
     }
 
     fn test_compiles_matching_source_and_map() -> bool {
@@ -502,6 +573,6 @@ test {
             in "".as_bytes(),
             bounded
         );
-        too_small == Result::Err(CompileError::OutputLimit)
+        too_small == Result::Err(CompileError::ProtobufOutputLimit)
     }
 }
