@@ -869,6 +869,62 @@ fn same_name(in left: Str, in right: Str) -> bool {
     true
 }
 
+copy struct ExecutableBody {
+    start: u64,
+    end: u64
+}
+// Let the ordinary parser distinguish executable helpers from annotated
+// declarations. Keep original tokens for ghost-name resolution after all
+// declarations are known, including forward references.
+fn plain_function(inout p: Parser, in source: Slice[u8]) -> Option[ExecutableBody] {
+    let start = p.pos;
+    let last = p.last_end;
+    let public = take_word(inout p, in source, in "pub");
+    if !take(inout p, k_fn()) || kind(in p) != k_lower() {
+        p.pos = start;
+        p.last_end = last;
+        return Option::None;
+    }
+    let sym = token_sym(in p.tokens, p.pos);
+    while kind(in p) != k_l_brace() && kind(in p) != k_eof() {
+        advance(inout p);
+    }
+    if !take(inout p, k_l_brace()) {
+        p.pos = start;
+        p.last_end = last;
+        return Option::None;
+    }
+    let body = p.pos;
+    let mut depth: u64 = 1;
+    while depth != 0 && kind(in p) != k_eof() {
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        }
+        if kind(in p) == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    let bytes = w32(in p.tokens.start, start);
+    let valid = match String::from_utf8(in source[bytes..p.last_end]) {
+        Option::Some(text) => depth == 0 && ordinary_module(in text.as_str()),
+        Option::None => false,
+    };
+    if valid {
+        for known in p.declared {
+            if known == sym {
+                p.pos = start;
+                p.last_end = last;
+                return Option::None;
+            }
+        }
+        p.declared.push(sym);
+        return Option::Some(ExecutableBody { start: body, end: p.pos });
+    }
+    p.pos = start;
+    p.last_end = last;
+    Option::None
+}
 fn check_file(
     in source: Str,
     in name: Str,
@@ -922,6 +978,7 @@ fn check_file(
     };
     skip(inout p);
     let mut contracts = ChunkSeq::new[Contract]();
+    let mut bodies = ChunkSeq::new[ExecutableBody]();
     let mut erased = ChunkSeq::new[u8]();
     erased.extend(in src);
     let mut proved = false;
@@ -1037,6 +1094,13 @@ fn check_file(
             }
             continue;
         }
+        match plain_function(inout p, in src) {
+            Option::Some(body) => {
+                bodies.push(body);
+                continue;
+            },
+            Option::None => {},
+        }
         let contract = match parse_contract(inout p, in src, false, evidence.enabled) {
             Option::Some(value) => value,
             Option::None => return unlocated(INVALID),
@@ -1050,9 +1114,10 @@ fn check_file(
         for c in contract.loops {
             erase_span(inout erased, c.start, c.end);
         }
+        bodies.push(ExecutableBody { start: contract.body_start, end: contract.body_end });
         contracts.push(sink contract);
     }
-    if contracts.len() == 0 {
+    if bodies.len() == 0 {
         if emit {
             output.extend(in erased.as_slice());
         }
@@ -1066,39 +1131,34 @@ fn check_file(
     }
     // Resolve executable calls before erasure, including cases where a
     // ghost name would otherwise be interpreted as an executable builtin.
-    for i in 0..contracts.len() {
-        match contracts.try_get(i) {
-            Option::Some(contract) => {
-                for j in contract.body_start..contract.body_end {
-                    if p.tokens.kind.try_get(j) == Option::Some(k_lower())
-                        || p.tokens.kind.try_get(j) == Option::Some(@vesper/front::kinds::k_upper())
-                    {
-                        let used = token_sym(in p.tokens, j);
-                        for imported in p.imports {
-                            if used == imported {
-                                return unlocated(INVALID);
-                            }
-                        }
-                    }
-                    if p.tokens.kind.try_get(j) != Option::Some(k_lower()) {
-                        continue;
-                    }
-                    let sym = token_sym(in p.tokens, j);
-                    let mut k = wrapping_add(j, 1);
-                    while trivia_kind(p.tokens.kind.try_get(k).unwrap_or(k_eof())) {
-                        k = wrapping_add(k, 1);
-                    }
-                    if p.tokens.kind.try_get(k) != Option::Some(k_l_paren()) {
-                        continue;
-                    }
-                    for n in 0..p.ghost_names.len() {
-                        if p.ghost_names.try_get(n) == Option::Some(sym) {
-                            return unlocated(INVALID);
-                        }
+    for body in bodies {
+        for j in body.start..body.end {
+            if p.tokens.kind.try_get(j) == Option::Some(k_lower())
+                || p.tokens.kind.try_get(j) == Option::Some(@vesper/front::kinds::k_upper())
+            {
+                let used = token_sym(in p.tokens, j);
+                for imported in p.imports {
+                    if used == imported {
+                        return unlocated(INVALID);
                     }
                 }
-            },
-            Option::None => return unlocated(INVALID),
+            }
+            if p.tokens.kind.try_get(j) != Option::Some(k_lower()) {
+                continue;
+            }
+            let sym = token_sym(in p.tokens, j);
+            let mut k = wrapping_add(j, 1);
+            while trivia_kind(p.tokens.kind.try_get(k).unwrap_or(k_eof())) {
+                k = wrapping_add(k, 1);
+            }
+            if p.tokens.kind.try_get(k) != Option::Some(k_l_paren()) {
+                continue;
+            }
+            for n in 0..p.ghost_names.len() {
+                if p.ghost_names.try_get(n) == Option::Some(sym) {
+                    return unlocated(INVALID);
+                }
+            }
         }
     }
     let executable = match String::from_utf8(in erased.as_slice()) {
@@ -1115,7 +1175,7 @@ fn check_file(
         dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
         bind_program(inout receipts, in ir.as_slice());
     }
-    let mut found = proved;
+    let mut found = proved || (all && p.logic.len() > 0);
     for i in 0..contracts.len() {
         match contracts.try_get(i) {
             Option::Some(contract) => {

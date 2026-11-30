@@ -87,6 +87,31 @@ fn contains_word(in source: Slice[u8], in word: Str) -> bool {
     false
 }
 
+fn prepare_contracts(inout source: ChunkSeq[u8]) -> bool {
+    let scratch = stage2_heap_mark();
+    let accepted = match @vesper/verify-source::boolean_contract::prepare(
+        in source.as_slice(),
+        @vesper/verify-source::DEFAULT_SEARCH_BUDGET
+    ) {
+        @vesper/verify-source::boolean_contract::Preparation::OrdinarySource => true,
+        @vesper/verify-source::boolean_contract::Preparation::RejectedContract => false,
+        @vesper/verify-source::boolean_contract::Preparation::CheckedExecutable(text) => {
+            let fits = text.len() == source.len();
+            if fits {
+                // Retain the original allocation across the scratch reset.
+                let bytes = text.as_bytes();
+                for i in 0..bytes.len() {
+                    source.try_set(i, byte_at(in bytes, i));
+                }
+            }
+            fits
+        },
+    };
+    if scratch != 0 {
+        stage2_heap_reset(scratch);
+    }
+    accepted
+}
 fn try_read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let bytes = read_path(in path);
@@ -3021,6 +3046,10 @@ pub fn encode_discovered_graph_generated(
             Option::Some(t0) => {
                 let mut t = t0;
                 if pi == 0 && root_extra.len() != 0 {
+                    // Generated ABI wrappers are outside the user's proof module.
+                    if !prepare_contracts(inout t) {
+                        return Option::None;
+                    }
                     t.push(ROOT_EXTRA_BREAK);
                     t.extend(in root_extra);
                 }
@@ -3070,6 +3099,12 @@ pub fn encode_discovered_graph_generated(
     loop {
         if scan_idx >= mods.len() {
             break;
+        }
+        match mods.try_get_mut(scan_idx) {
+            Option::Some(m) => if !prepare_contracts(inout m.text) {
+                return Option::None;
+            },
+            Option::None => return Option::None,
         }
         let imports = match mods.try_get(scan_idx) {
             Option::Some(m) =>
@@ -3938,6 +3973,22 @@ fn encode_package_graph(
 }
 
 test {
+    fn test_module_contract_preparation_preserves_offsets_and_rejects_failure() -> bool {
+        let good = "pub fn identity(x:bool)->bool ensures result==x {x}";
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in good.as_bytes());
+        if !prepare_contracts(inout source)
+            || source.len() != good.len()
+            || !source
+                .as_slice()
+                .eq(in "pub fn identity(x:bool)->bool                   {x}".as_bytes())
+        {
+            return false;
+        }
+        source.truncate(0);
+        source.extend(in "pub fn bad(x:bool)->bool ensures result!=x {x}".as_bytes());
+        !prepare_contracts(inout source)
+    }
     use @vesper/check-names-packages::{
         assembly_begin_bytes, assemble_next_bytes, assembly_metadata, assembly_parse_errors,
         resolve_sugar_effect_row
