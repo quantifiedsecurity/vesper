@@ -1,0 +1,110 @@
+use self::proto_interop::{read_varint};
+use self::proto_scalar_codec::{int32_wire_encode};
+use self::proto_wire::{write_varint};
+
+// The low 32 bits of a protobuf enum varint carry its signed numeric value.
+pub copy enum EnumValue {
+    Known(i32),
+    UnknownWire(i32),
+}
+
+pub copy struct DecodedEnum {
+    pub value: EnumValue,
+    pub next: u64,
+}
+
+// The caller supplies the numbers declared by the resolved enum schema.
+// Aliases share a number and therefore have the same wire representation.
+pub fn classify(value: i32, in known: Slice[i32]) -> EnumValue {
+    for number in known {
+        if number == value {
+            return EnumValue::Known(value);
+        }
+    }
+    EnumValue::UnknownWire(value)
+}
+
+// Open enums retain unknown values, including negative values, rather than
+// moving them into the unknown-field set. The interoperable reader accepts
+// non-minimal varints and applies protobuf's int32 truncation semantics.
+pub fn decode(in bytes: Slice[u8], start: u64, in known: Slice[i32]) -> Option[DecodedEnum] {
+    match read_varint(in bytes, start) {
+        Option::Some(item) =>
+            Option::Some(DecodedEnum {
+                value: classify(wrapping_i32(item.value), in known),
+                next: item.next,
+            }),
+        Option::None => Option::None,
+    }
+}
+
+// Negative enum values use the ten-byte sign-extended int32 representation.
+pub fn encode(value: EnumValue) -> ChunkSeq[u8] {
+    let number = match value {
+        EnumValue::Known(item) | EnumValue::UnknownWire(item) => item,
+    };
+    write_varint(int32_wire_encode(number))
+}
+
+test {
+    fn test_open_enum_round_trip() -> bool {
+        let mut known = ChunkSeq::new[i32]();
+        known.push(0);
+        known.push(7);
+        let encoded = encode(EnumValue::UnknownWire(-1));
+        if encoded.len() != 10 {
+            return false;
+        }
+        match decode(in encoded.as_slice(), 0, in known.as_slice()) {
+            Option::Some(item) => item.value == EnumValue::UnknownWire(-1) && item.next == 10,
+            Option::None => false,
+        }
+    }
+
+    fn test_known_alias_and_unknown_values() -> bool {
+        let mut known = ChunkSeq::new[i32]();
+        known.push(0);
+        known.push(7);
+        known.push(7);
+        classify(7, in known.as_slice()) == EnumValue::Known(7)
+            && classify(8, in known.as_slice()) == EnumValue::UnknownWire(8)
+    }
+
+    fn test_interoperable_truncation_and_nonminimal_encoding() -> bool {
+        let known = ChunkSeq::new[i32]();
+        let mut encoded = ChunkSeq::new[u8]();
+        encoded.push(255);
+        encoded.push(255);
+        encoded.push(255);
+        encoded.push(255);
+        encoded.push(15);
+        match decode(in encoded.as_slice(), 0, in known.as_slice()) {
+            Option::Some(item) => if item.value != EnumValue::UnknownWire(-1) {
+                return false;
+            },
+            Option::None => return false,
+        }
+        let mut nonminimal = ChunkSeq::new[u8]();
+        nonminimal.push(128);
+        nonminimal.push(0);
+        match decode(in nonminimal.as_slice(), 0, in known.as_slice()) {
+            Option::Some(item) => item.value == EnumValue::UnknownWire(0) && item.next == 2,
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_truncated_and_overflowing_varints() -> bool {
+        let known = ChunkSeq::new[i32]();
+        let mut truncated = ChunkSeq::new[u8]();
+        truncated.push(128);
+        if decode(in truncated.as_slice(), 0, in known.as_slice()) != Option::None {
+            return false;
+        }
+        let mut overflow = ChunkSeq::new[u8]();
+        for _ in 0..9 {
+            overflow.push(255);
+        }
+        overflow.push(2);
+        decode(in overflow.as_slice(), 0, in known.as_slice()) == Option::None
+    }
+}
