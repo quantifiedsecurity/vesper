@@ -67,37 +67,6 @@ pub struct ColdTile {
     pub peer_cid_len: [u8; LANES],
 }
 
-impl HotTile {
-    #[cfg(not(feature = "vesper-port"))]
-    pub(crate) const EMPTY: HotTile = HotTile {
-        largest_rx_pn_p1: [0; LANES],
-        next_tx_pn: [0; LANES],
-        bbr_bw_bytes_per_sec: [0; LANES],
-        bbr_min_rtt_ns: [0; LANES],
-        next_edt_ns: [0; LANES],
-        cwnd_bytes: [0; LANES],
-        bytes_in_flight: [0; LANES],
-    };
-}
-
-impl KeyTile {
-    #[cfg(not(feature = "vesper-port"))]
-    pub(crate) const EMPTY: KeyTile = KeyTile {
-        cid_words: [[0; LANES]; CID_WORDS],
-        occupied: 0,
-    };
-}
-
-impl ColdTile {
-    #[cfg(not(feature = "vesper-port"))]
-    pub(crate) const EMPTY: ColdTile = ColdTile {
-        idle_deadline_ns: [0; LANES],
-        generation: [0; LANES],
-        peer_cid: [[0; 20]; LANES],
-        peer_cid_len: [0; LANES],
-    };
-}
-
 /// Bytes of tile storage per tile (all three arrays).
 pub const TILE_BYTES: usize = size_of::<HotTile>() + size_of::<KeyTile>() + size_of::<ColdTile>();
 

@@ -10,7 +10,7 @@ use crate::simd::{IsaPath, Kernels};
 use std::hash::BuildHasher;
 
 fn encode(batch: &[ConnEventDesc], words: &mut [u64; MAX_BATCH * 4]) {
-    for (d, w) in batch.iter().zip(words.chunks_exact_mut(4)) {
+    for (d, w) in batch.iter().zip(words.as_chunks_mut::<4>().0) {
         let (kind, value) = match d.event {
             ConnEvent::PacketReceived { pn } => (0, pn),
             ConnEvent::PacketSent { bytes } => (1, u64::from(bytes)),

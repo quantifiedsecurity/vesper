@@ -153,7 +153,4 @@ impl Kernels {
     }
 }
 
-#[cfg(feature = "vesper-port")]
 pub use crate::port::simd::scalar;
-#[cfg(not(feature = "vesper-port"))]
-pub use crate::reference::simd::scalar;

@@ -59,10 +59,7 @@ impl fmt::Display for RssError {
 
 impl std::error::Error for RssError {}
 
-#[cfg(feature = "vesper-port")]
 pub use crate::port::rss::{Toeplitz, toeplitz_reference};
-#[cfg(not(feature = "vesper-port"))]
-pub use crate::reference::rss::{Toeplitz, toeplitz_reference};
 
 /// IP protocol numbers whose ports participate in the hash.
 pub const IPPROTO_TCP: u8 = 6;

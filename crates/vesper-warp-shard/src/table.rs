@@ -3,10 +3,7 @@
 use crate::cid::ConnectionId;
 use crate::simd::{IsaPath, LANES};
 
-#[cfg(feature = "vesper-port")]
 pub use crate::port::table::ConnTable;
-#[cfg(not(feature = "vesper-port"))]
-pub use crate::reference::table::ConnTable;
 
 /// Largest supported table capacity (2^26 connections).
 pub const MAX_CAPACITY: u32 = 1 << 26;
@@ -116,19 +113,6 @@ impl ConnState {
             idle_deadline_ns,
             peer_cid,
         }
-    }
-
-    #[cfg(not(feature = "vesper-port"))]
-    pub(crate) fn check_pns(&self) -> Result<(), u64> {
-        if let Some(pn) = self.largest_rx_pn
-            && pn >= PN_LIMIT
-        {
-            return Err(pn);
-        }
-        if self.next_tx_pn > PN_LIMIT {
-            return Err(self.next_tx_pn);
-        }
-        Ok(())
     }
 }
 
