@@ -1140,6 +1140,10 @@ fn wasm_build_matches_the_rust_pass() {
             "effect Inc { fn inc(inout x: i64); } fn work[T: copy](x: T) -> i64 { let mut n = 40; handle Inc in { Inc::inc(inout n); n } with { return v => v, inc(v, k) => { v = 1; 7 }, } } fn main() -> i64 { work(42i64) }",
         ),
         (
+            "generic-effect-handler.ves",
+            "effect Source[T] { fn get() -> T; } fn main() -> i64 { handle Source[fn(i64) -> i64] in { let f = Source::get(); f(42) } with { return value => value, get(resume) => resume(|n: i64| n), } }",
+        ),
+        (
             "invalid-host-capability.ves",
             "effect Clock { fn now_ns() -> u64; } fn main() -> u64 eff [Clock] { Clock::now_ns() }",
         ),
@@ -1192,6 +1196,7 @@ fn wasm_build_matches_the_rust_pass() {
             };
             if v.output.status.success()
                 || relative.ends_with("-inout-effect-argument.ves")
+                || relative.ends_with("/generic-effect-handler.ves")
                 || matches!(
                     relative.as_str(),
                     "tests/fixtures/integer_widths/kinds.ves"
