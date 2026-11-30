@@ -19,6 +19,8 @@ mod tool_facts_fuzz;
 mod tool_facts_lint;
 mod verify_commands;
 mod vsys_commands;
+
+const DEFAULT_C_DRIVER: &str = "cc";
 use std::{
     env, fs, io,
     path::PathBuf,
@@ -216,7 +218,7 @@ fn cli() -> Result<(), String> {
     let mut split_opt = false;
     let mut target = None;
     let mut target_features = None;
-    let mut linker = String::from("cc");
+    let mut linker = String::from(DEFAULT_C_DRIVER);
     let mut link_search: Vec<PathBuf> = vec![];
     let mut package = None;
     let mut verifiers = std::collections::BTreeSet::new();
@@ -660,7 +662,7 @@ fn cli() -> Result<(), String> {
             // Windows targets link with link.exe/lld-link (lane 24, #347);
             // the default `cc` there means "find the MSVC linker".
             if native::windows::is_windows_target(target.as_deref()) {
-                let explicit = (linker != "cc").then(|| PathBuf::from(&linker));
+                let explicit = (linker != DEFAULT_C_DRIVER).then(|| PathBuf::from(&linker));
                 let path = native::windows::link_executable(&object, &path, explicit.as_deref())?;
                 fs::remove_file(&object).map_err(|e| e.to_string())?;
                 println!("built {}", path.display());
@@ -798,12 +800,11 @@ fn native_code(
 /// unsupported by that driver.
 fn host_linker(driver: &str) -> Command {
     use std::{process::Stdio, sync::OnceLock};
-    const DEFAULT_DRIVER: &str = "cc";
     const FAST_LINKERS: [&str; 3] = ["mold", "lld", "wild"];
     static DEFAULT_LINKER: OnceLock<Option<String>> = OnceLock::new();
 
     let mut cmd = Command::new(driver);
-    if driver == DEFAULT_DRIVER {
+    if driver == DEFAULT_C_DRIVER {
         if cfg!(target_os = "macos") {
             cmd.arg("-Wl,-dead_strip");
         } else if cfg!(target_os = "linux") {
@@ -811,7 +812,7 @@ fn host_linker(driver: &str) -> Command {
             if let Some(flag) = DEFAULT_LINKER.get_or_init(|| {
                 FAST_LINKERS.iter().find_map(|name| {
                     let flag = format!("-fuse-ld={name}");
-                    Command::new(DEFAULT_DRIVER)
+                    Command::new(DEFAULT_C_DRIVER)
                         .args([flag.as_str(), "-Wl,--version"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
