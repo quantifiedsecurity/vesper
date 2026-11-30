@@ -236,6 +236,36 @@ const PROGRAMS: &[(&str, &str)] = &[
          wrapping_add(wrapping_mul(r, 1000), x) }",
     ),
     (
+        // The clause writes one field of the caller's record and resumes.
+        "inout_operation_field",
+        "struct P { a: i64, b: i64 } effect Bump { fn bump(inout x: i64) -> i64; } fn main() -> (i64, i64) { \
+         let mut p = P { a: 1, b: 2 }; let r = handle Bump in { Bump::bump(inout p.b); 10 } \
+         with { return v => v, bump(x, k) => { x = wrapping_add(x, 40); k(5) }, }; \
+         (wrapping_add(r, p.a), p.b) }",
+    ),
+    (
+        // The place is an `inout` parameter of the function that performs.
+        "inout_operation_parameter",
+        "effect Bump { fn bump(inout x: i64) -> i64; } fn go(inout n: i64) -> i64 eff [Bump] { \
+         Bump::bump(inout n) } fn main() -> (i64, i64) { let mut n = 3; \
+         let r = handle Bump in { go(inout n) } \
+         with { return v => v, bump(x, k) => { x = wrapping_mul(x, 7); k(1) }, }; (r, n) }",
+    ),
+    (
+        // The place is born inside the handled body, which a resume restores.
+        "inout_operation_body_local",
+        "effect Bump { fn bump(inout x: i64) -> i64; } fn main() -> i64 { \
+         handle Bump in { let mut y = 1; Bump::bump(inout y); y } \
+         with { return v => v, bump(x, k) => { x = 9; k(0) }, } }",
+    ),
+    (
+        // Non-ASCII text in a result: printable chars stay, Grapheme_Extend and
+        // unprintable ones become `\u{..}`.
+        "non_ascii_results",
+        "fn main() -> (String, String) { (\"caf\\u{e9} \\u{1f600} \\u{4e2d}\\u{6587}\", \
+         \"e\\u{301}\\u{a0}\\u{ad}\\u{85}\\u{200d}\\u{feff}\\u{10ffff}\") }",
+    ),
+    (
         "aborting_operation",
         "effect Stop { fn stop() -> i64; } fn main() -> i64 { let mut x = 0; \
          let r = handle Stop in { x += 5; Stop::stop(); x += 100; 1 } \

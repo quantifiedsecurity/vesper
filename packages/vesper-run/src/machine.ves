@@ -22,6 +22,7 @@ use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::world::{Adt, constructor};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/check-data::input::{Ctx, Reader};
+use @vesper-std/toml::debug::{put_debug_str};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/alloc::{
@@ -302,6 +303,8 @@ pub struct M {
     arg_vals: ChunkSeq[Val],
     arg_roots: ChunkSeq[u64],
     arg_paths: ChunkSeq[u64],
+    // The pass of each collected call argument; empty when `arg_vals` was set up by hand.
+    arg_passes: ChunkSeq[u64],
     failed: bool,
     declined: bool,
     message: ChunkSeq[u8],
@@ -431,6 +434,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         arg_vals: ChunkSeq::new[Val](),
         arg_roots: ChunkSeq::new[u64](),
         arg_paths: ChunkSeq::new[u64](),
+        arg_passes: ChunkSeq::new[u64](),
         failed: false,
         declined: false,
         message: ChunkSeq::new[u8](),
@@ -1108,6 +1112,41 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
         args.push(state);
     }
     args.push(cont);
+    // An `inout` argument's clause pattern binds the caller's place, not a
+    // copy (`bind_pattern_slot`): its cell and path, read in the caller's
+    // frame before the clause frame drops the arena above the handler.
+    let mut place_cell: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut place_seg_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut place_seg_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut place_segs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for j in 0..arg_count {
+        let mut cell = NONE64;
+        let seg_start = place_segs.len();
+        let root = u64_at(in machine.arg_roots, j);
+        if root != 0 && u64_at(in machine.arg_passes, j) == PASS_INOUT {
+            let bound_index = binding(in machine, n32(wrapping_sub(root, 1)));
+            if bound_index != NONE64 {
+                let env_entry = entry(in machine, bound_index);
+                if env_entry.cell >= handler.cell_base {
+                    // A resume would restore the continuation's snapshot of it.
+                    decline(inout machine, "an inout argument in the handled body", NONE32);
+                    return;
+                }
+                cell = env_entry.cell;
+                for k in 0..env_entry.seg_count {
+                    place_segs.push(u32_at(in machine.segs, add(env_entry.seg_start, k)));
+                }
+                let path = u64_at(in machine.arg_paths, j);
+                let path_row = machine.program.path(path);
+                for k in 0..path_row.n {
+                    place_segs.push(machine.program.path_name(path, k));
+                }
+            }
+        }
+        place_cell.push(cell);
+        place_seg_start.push(seg_start);
+        place_seg_count.push(wrapping_sub(place_segs.len(), seg_start));
+    }
     clause_frame(
         inout machine,
         handler,
@@ -1116,11 +1155,30 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
     for j in 0..pat_count {
         let pat = site_word(in machine, add(add(clause, CL_PATS), j));
         if pat != PAT_WILD {
-            let value = match args.try_get(j) {
-                Option::Some(found_value) => found_value,
-                Option::None => undef(),
+            let name = n32(wrapping_sub(pat, 1));
+            let cell = if j < arg_count {
+                u64_at(in place_cell, j)
+            } else {
+                NONE64
             };
-            bind_new(inout machine, n32(wrapping_sub(pat, 1)), value);
+            if cell != NONE64 {
+                let seg_start = machine.segs.len();
+                for k in 0..u64_at(in place_seg_count, j) {
+                    machine.segs.push(u32_at(in place_segs, add(u64_at(in place_seg_start, j), k)));
+                }
+                machine.env.push(En {
+                    name: name,
+                    cell: cell,
+                    seg_start: seg_start,
+                    seg_count: u64_at(in place_seg_count, j)
+                });
+            } else {
+                let value = match args.try_get(j) {
+                    Option::Some(found_value) => found_value,
+                    Option::None => undef(),
+                };
+                bind_new(inout machine, name, value);
+            }
         }
     }
 }
@@ -1405,6 +1463,7 @@ fn raise(inout machine: M, failure: u8) {
     };
     let payload = make(inout machine, T_DATA, ctor, machine.kids.len());
     machine.arg_vals.clear();
+    machine.arg_passes.clear();
     machine.arg_vals.push(payload);
     perform(inout machine, machine.fail_sym, machine.raise_sym, key, 0);
 }
@@ -2020,8 +2079,7 @@ fn pat_end(in machine: M, at: u64) -> u64 {
     }
 }
 
-// Declines a literal the machine has no value for (a 128-bit integer). `run` declines a non-ASCII string in the result, whose `Debug`
-// text needs Unicode tables.
+// Declines a literal the machine has no value for (a 128-bit integer).
 fn scan_literal(inout machine: M, at: u64) {
     let kind = machine.program.op(at);
     let lo = machine.program.op(inc(at));
@@ -2234,13 +2292,6 @@ pub fn scan(inout machine: M) {
                     if callee_index == NONE64 {
                         if site(in machine, inst_id, SITE_EFFECT_CALL) == NONE64 {
                             decline(inout machine, "a call of ", callee);
-                        } else if has_inout_arg(in machine, inc(operand_at)) {
-                            // A clause would bind the caller's place, not a copy.
-                            decline(
-                                inout machine,
-                                "an effect operation with an inout argument",
-                                NONE32
-                            );
                         } else {
                             let ok = machine.aux.try_set(inst_id, NONE64);
                         }
@@ -2403,7 +2454,12 @@ fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
         }
     } else if value.tag == T_STR {
         let text = str_at(in machine, value.payload);
-        debug_str(inout r#out, in machine.str_bytes, text.at, add(text.at, text.len));
+        put_debug_str(
+            inout r#out,
+            in machine.str_bytes.as_slice(),
+            text.at,
+            add(text.at, text.len)
+        );
     } else if value.tag == T_FN {
         put(inout r#out, "<fn ");
         put_sym(inout r#out, in machine.ctx.names, n32(value.payload));
@@ -2538,53 +2594,6 @@ fn put_float(
     }
     put_shortest(inout text.as_slice_mut(), 0, digits);
     r#out.extend(in text.as_slice());
-}
-
-fn hex(digit: u64) -> u8 {
-    if digit < 10 {
-        wrapping_u8(add(digit, 48))
-    } else {
-        wrapping_u8(add(digit, 87))
-    }
-}
-
-// Rust's `{:?}` of an ASCII string `bytes[text_start..text_end]`. Other
-// bytes are copied, and `run` declines a result whose text has one.
-fn debug_str(inout r#out: ChunkSeq[u8], in bytes: ChunkSeq[u8], text_start: u64, text_end: u64) {
-    r#out.push(34);
-    for i in text_start..text_end {
-        let byte = u8_at(in bytes, i);
-        if byte == 34 {
-            r#out.push(92);
-            r#out.push(34);
-        } else if byte == 92 {
-            r#out.push(92);
-            r#out.push(92);
-        } else if byte == 10 {
-            r#out.push(92);
-            r#out.push(110);
-        } else if byte == 13 {
-            r#out.push(92);
-            r#out.push(114);
-        } else if byte == 9 {
-            r#out.push(92);
-            r#out.push(116);
-        } else if byte == 0 {
-            r#out.push(92);
-            r#out.push(48);
-        } else if byte < 32 || byte == 127 {
-            put(inout r#out, "\\u{");
-            let code_point = widen_u64(byte);
-            if code_point >= 16 {
-                r#out.push(hex(code_point / 16));
-            }
-            r#out.push(hex(code_point % 16));
-            r#out.push(125);
-        } else {
-            r#out.push(byte);
-        }
-    }
-    r#out.push(34);
 }
 
 // `equal`.
@@ -3483,8 +3492,10 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
     machine.arg_vals.clear();
     machine.arg_roots.clear();
     machine.arg_paths.clear();
+    machine.arg_passes.clear();
     for i in 0..n {
         let arg_at = add(inc(args_at), wrapping_mul(i, ARG_WORDS));
+        machine.arg_passes.push(machine.program.op(arg_at));
         let value = get(inout machine, machine.program.op(inc(arg_at)));
         machine.arg_vals.push(value);
         machine.arg_roots.push(machine.program.op(add(arg_at, 2)));
@@ -4089,6 +4100,7 @@ fn resume(inout machine: M) -> bool {
                 }
                 let payload = kid(in machine, add(aggregate.kid_start, payload_index));
                 machine.arg_vals.clear();
+                machine.arg_passes.clear();
                 machine.arg_vals.push(payload);
                 perform(inout machine, machine.fail_sym, machine.raise_sym, w(frame.dest), 0);
                 return true;
@@ -4146,25 +4158,7 @@ pub fn drive(inout machine: M) {
     let value = machine.ret_value;
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     display(in machine, value, inout r#out, 0);
-    // Every other value's text is ASCII: a byte past it came from a string.
-    for i in 0..r#out.len() {
-        if u8_at(in r#out, i) >= NON_ASCII {
-            decline(inout machine, "a non-ASCII string in the result", NONE32);
-            return;
-        }
-    }
     machine.message = r#out;
-}
-
-// Whether the call arguments at operand `args_at` (`n`, then pass, value,
-// root + 1, path each) pass a place `inout`.
-fn has_inout_arg(in machine: M, args_at: u64) -> bool {
-    for i in 0..machine.program.op(args_at) {
-        if machine.program.op(add(inc(args_at), wrapping_mul(i, ARG_WORDS))) == PASS_INOUT {
-            return true;
-        }
-    }
-    false
 }
 
 // Releases the newest continuation and its snapshot.
@@ -4242,7 +4236,6 @@ const UTF8_FIRST4: u64 = 65536;
 const UTF8_TAG_MASK: u8 = 192;
 const UTF8_CONT_BYTE: u8 = 128;
 // The first non-ASCII byte.
-const NON_ASCII: u8 = 128;
 // A `SeqOp::Hoisted` access adds this to its checked access's code.
 const SQ_HOISTED: u64 = 1000;
 // A fixed-width byte access (`SeqOp::Wide`): this plus bytes * 8, then 4
