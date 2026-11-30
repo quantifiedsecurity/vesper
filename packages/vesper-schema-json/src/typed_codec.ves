@@ -1,0 +1,280 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
+use self::schema_emit::{required_property, nullable_boolean_type};
+use self::typed_emit::{emit_typed_decoder, emit_typed_patch_decoder};
+
+const ROOT: u64 = 0;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const TAB: u8 = 9;
+const FIRST_PRINTABLE: u8 = 32;
+
+fn literal(inout output: ChunkSeq[u8], in text: Slice[u8]) -> bool {
+    output.push(QUOTE);
+    for byte in text {
+        if byte == QUOTE {
+            output.extend(in "\\\"".as_bytes());
+        } else if byte == BACKSLASH {
+            output.extend(in "\\\\".as_bytes());
+        } else if byte == NEWLINE {
+            output.extend(in "\\n".as_bytes());
+        } else if byte == RETURN {
+            output.extend(in "\\r".as_bytes());
+        } else if byte == TAB {
+            output.extend(in "\\t".as_bytes());
+        } else if byte < FIRST_PRINTABLE {
+            return false;
+        } else {
+            output.push(byte);
+        }
+    }
+    output.push(QUOTE);
+    true
+}
+
+// Emit both decoder and encoder for the supported boolean-record subset.
+// The encoder delegates validation to schema_encode and is not zero-alloc.
+pub fn emit_typed_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_codec(in input, schema, in record_name, budget, max_fields, max_output_bytes, false)
+}
+
+pub fn emit_typed_patch_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_codec(in input, schema, in record_name, budget, max_fields, max_output_bytes, true)
+}
+
+fn emit_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64,
+    patch: bool
+) -> Option[ChunkSeq[u8]] {
+    let decoder = match if patch {
+        emit_typed_patch_decoder(
+            in input,
+            schema,
+            in record_name,
+            budget,
+            max_fields,
+            max_output_bytes
+        )
+    } else {
+        emit_typed_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+    }
+    {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[schema.start..schema.end], limits) {
+        return Option::None;
+    }
+    let (props_ok, props_index) = lookup_checked(
+        in doc,
+        in input[schema.start..schema.end],
+        ROOT,
+        in "properties".as_bytes(),
+        budget.max_work
+    );
+    if !props_ok {
+        return Option::None;
+    }
+    let props_index = match props_index {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let props = tok(in doc.tokens, props_index);
+    match props.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    };
+    let (required_ok, required) = lookup_checked(
+        in doc,
+        in input[schema.start..schema.end],
+        ROOT,
+        in "required".as_bytes(),
+        budget.max_work
+    );
+    if !required_ok {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/schema-json::schema_encode::{BooleanValue, encode_boolean_record};\n"
+            .as_bytes()
+    );
+    output.extend(in decoder.as_slice());
+    output.extend(in "\npub fn encode_".as_bytes());
+    output.extend(in record_name);
+    output.extend(in "(in record: Schema".as_bytes());
+    output.extend(in record_name);
+    output.extend(
+        in ", budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[BooleanValue]();\n"
+            .as_bytes()
+    );
+    let mut index = wrapping_add(props_index, 1);
+    loop {
+        if index >= props.next {
+            break;
+        }
+        let name = match decoded_string(in doc, in input[schema.start..schema.end], index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let required = match required_property(
+            in doc,
+            in input[schema.start..schema.end],
+            required,
+            in name.as_slice(),
+            max_fields
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let nullable = match nullable_boolean_type(
+            in doc,
+            in input[schema.start..schema.end],
+            wrapping_add(index, 1),
+            budget
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !required || nullable {
+            output.extend(in "    match record.field_".as_bytes());
+            output.extend(in name.as_slice());
+            output.extend(in " {\n".as_bytes());
+            if nullable && patch {
+                output.extend(
+                    in "        PatchField::Omitted => values.push(BooleanValue { present: false, is_null: false, value: false }),\n        PatchField::ClearNull => values.push(BooleanValue { present: true, is_null: true, value: false }),\n        PatchField::Set(value) => values.push(BooleanValue { present: true, is_null: false, value: value }),\n"
+                        .as_bytes()
+                );
+            } else if nullable && !required {
+                output.extend(
+                    in "        Option::None => values.push(BooleanValue { present: false, is_null: false, value: false }),\n        Option::Some(Option::None) => values.push(BooleanValue { present: true, is_null: true, value: false }),\n        Option::Some(Option::Some(value)) => values.push(BooleanValue { present: true, is_null: false, value: value }),\n"
+                        .as_bytes()
+                );
+            } else if nullable {
+                output.extend(
+                    in "        Option::None => values.push(BooleanValue { present: true, is_null: true, value: false }),\n        Option::Some(value) => values.push(BooleanValue { present: true, is_null: false, value: value }),\n"
+                        .as_bytes()
+                );
+            } else {
+                output.extend(
+                    in "        Option::None => values.push(BooleanValue { present: false, is_null: false, value: false }),\n        Option::Some(value) => values.push(BooleanValue { present: true, is_null: false, value: value }),\n"
+                        .as_bytes()
+                );
+            }
+            output.extend(in "    }\n".as_bytes());
+        } else {
+            output.extend(
+                in "    values.push(BooleanValue { present: true, is_null: false, value: record.field_"
+                    .as_bytes()
+            );
+            output.extend(in name.as_slice());
+            output.extend(in " });\n".as_bytes());
+        }
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+        index = tok(in doc.tokens, wrapping_add(index, 1)).next;
+    }
+    output.extend(in "    let schema = ".as_bytes());
+    if !literal(inout output, in input[schema.start..schema.end]) {
+        return Option::None;
+    }
+    output.extend(
+        in ";\n    let range = SourceRange { start: 0, end: schema.len() };\n    encode_boolean_record(in schema.as_bytes(), range, in values.as_slice(), budget, max_fields, max_declaration_bytes, max_output_bytes)\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn includes(in text: Slice[u8], in piece: Slice[u8]) -> bool {
+        if piece.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), piece.len()), 1) {
+            if text[index..wrapping_add(index, piece.len())].eq(in piece) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emits_nullable_and_patch_encoders() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":[\"boolean\",\"null\"]}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let normal = match emit_typed_codec(
+            in schema.as_bytes(),
+            range,
+            in "R".as_bytes(),
+            budget(),
+            1,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let patch = match emit_typed_patch_codec(
+            in schema.as_bytes(),
+            range,
+            in "R".as_bytes(),
+            budget(),
+            1,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(in normal.as_slice(), in "Option::Some(Option::None)".as_bytes())
+            && includes(in patch.as_slice(), in "PatchField::ClearNull".as_bytes())
+            && includes(in patch.as_slice(), in "encode_boolean_record".as_bytes())
+            && emit_typed_codec(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 1, 1)
+                == Option::None
+    }
+}

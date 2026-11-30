@@ -6,10 +6,17 @@ use self::{
 use self::openapi::{operations, HttpMethod};
 use self::schema_emit::{emit_patch_record};
 use self::typed_emit::{emit_typed_patch_decoder};
+use self::typed_codec::{emit_typed_patch_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const MERGE_PATCH_MEDIA_TYPE: Str = "application/merge-patch+json";
+
+enum RequestOutput {
+    Record,
+    Decoder,
+    Codec
+}
 
 fn request_schema(
     in input: Slice[u8],
@@ -165,7 +172,7 @@ pub fn emit_request_record(
         max_reference_bytes,
         max_pointer_steps,
         max_output_bytes,
-        false
+        RequestOutput::Record
     )
 }
 
@@ -195,7 +202,37 @@ pub fn emit_request_decoder(
         max_reference_bytes,
         max_pointer_steps,
         max_output_bytes,
-        true
+        RequestOutput::Decoder
+    )
+}
+
+// Generate a typed encoder and decoder for the selected merge-patch body.
+pub fn emit_request_codec(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_request(
+        in input,
+        in record_name,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_fields,
+        max_reference_bytes,
+        max_pointer_steps,
+        max_output_bytes,
+        RequestOutput::Codec
     )
 }
 
@@ -211,7 +248,7 @@ fn emit_request(
     max_reference_bytes: u64,
     max_pointer_steps: u64,
     max_output_bytes: u64,
-    decoder: bool
+    output: RequestOutput
 ) -> Option[ChunkSeq[u8]] {
     let found = match operations(in input, budget, max_paths, max_members, max_operations) {
         Option::Some(value) => value,
@@ -234,21 +271,49 @@ fn emit_request(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if decoder {
-        emit_typed_patch_decoder(
-            in input,
-            schema,
-            in record_name,
-            budget,
-            max_fields,
-            max_output_bytes
-        )
-    } else {
-        emit_patch_record(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+    match output {
+        RequestOutput::Decoder =>
+            emit_typed_patch_decoder(
+                in input,
+                schema,
+                in record_name,
+                budget,
+                max_fields,
+                max_output_bytes
+            ),
+        RequestOutput::Codec =>
+            emit_typed_patch_codec(
+                in input,
+                schema,
+                in record_name,
+                budget,
+                max_fields,
+                max_output_bytes
+            ),
+        RequestOutput::Record =>
+            emit_patch_record(
+                in input,
+                schema,
+                in record_name,
+                budget,
+                max_fields,
+                max_output_bytes
+            ),
     }
 }
 
 test {
+    fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        if part.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), part.len()), 1) {
+            if text[index..wrapping_add(index, part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
     fn test_emits_merge_patch_decoder() -> bool {
         let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"patch\":{\"operationId\":\"update\",\"requestBody\":{\"content\":{\"application/merge-patch+json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":[\"boolean\",\"null\"]}}}}}},\"responses\":{\"200\":{}}}}}}";
         match emit_request_decoder(
@@ -265,6 +330,27 @@ test {
             8192
         ) {
             Option::Some(value) => value.len() > 0,
+            Option::None => false,
+        }
+    }
+    fn test_emits_merge_patch_codec() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"patch\":{\"operationId\":\"update\",\"requestBody\":{\"content\":{\"application/merge-patch+json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":[\"boolean\",\"null\"]}}}}}},\"responses\":{\"200\":{}}}}}}";
+        match emit_request_codec(
+            in input.as_bytes(),
+            in "Update".as_bytes(),
+            budget(),
+            0,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            8192
+        ) {
+            Option::Some(value) =>
+                contains(in value.as_slice(), in "pub fn encode_Update".as_bytes())
+                    && contains(in value.as_slice(), in "PatchField::ClearNull".as_bytes()),
             Option::None => false,
         }
     }
