@@ -395,6 +395,63 @@ pub fn false_wire(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64]) 
     }
     Option::Some(wrapping_mul(wrapping_add(inputs, 1), self::quantified::LITERAL_RADIX))
 }
+
+fn known_value(in values: ChunkSeq[Option[bool]], inputs: u64, wire: u64) -> Option[bool] {
+    let variable = wire / self::quantified::LITERAL_RADIX;
+    if variable <= inputs {
+        return Option::None;
+    }
+    let index = wrapping_sub(wrapping_sub(variable, inputs), 1);
+    match values.try_get(index) {
+        Option::Some(Option::Some(v)) => Option::Some(v != (wire & 1 != 0)),
+        _ => Option::None,
+    }
+}
+
+// Replay constant propagation with every input unknown. A gate becomes
+// false on complementary operands or a known false operand, and becomes
+// true only when both operands are known true.
+pub fn ground_constant(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    root: u64,
+    budget: u64
+) -> Option[bool] {
+    let gates = left.len();
+    if inputs > MAX_INPUTS || gates > MAX_GATES || gates > budget || gates != right.len() {
+        return Option::None;
+    }
+    let target = root / self::quantified::LITERAL_RADIX;
+    if target <= inputs || target > wrapping_add(inputs, gates) {
+        return Option::None;
+    }
+    let mut known = ChunkSeq::new[Option[bool]]();
+    for i in 0..gates {
+        let a = at(in left, i);
+        let b = at(in right, i);
+        let variable = wrapping_add(wrapping_add(inputs, i), 1);
+        if a < self::quantified::LITERAL_RADIX
+            || b < self::quantified::LITERAL_RADIX
+            || a / self::quantified::LITERAL_RADIX >= variable
+            || b / self::quantified::LITERAL_RADIX >= variable
+        {
+            return Option::None;
+        }
+        let av = known_value(in known, inputs, a);
+        let bv = known_value(in known, inputs, b);
+        let value = if a == negate(b) || av == Option::Some(false) || bv == Option::Some(false) {
+            Option::Some(false)
+        } else if av == Option::Some(true) && bv == Option::Some(true) {
+            Option::Some(true)
+        } else {
+            Option::None
+        };
+        known.push(value);
+    }
+    known_value(in known, inputs, root)
+}
+
 fn table_wire(in values: ChunkSeq[u64], literal: u64) -> Option[u64] {
     if literal < 2 {
         return Option::None;
@@ -677,6 +734,26 @@ pub fn rewrite_bitwise(
 }
 
 test {
+    fn test_ground_constant_checked_gate_order() -> bool {
+        let mut left = ChunkSeq::new[u64]();
+        let mut right = ChunkSeq::new[u64]();
+        left.push(2);
+        right.push(3);
+        left.push(7);
+        right.push(4);
+        left.push(9);
+        right.push(6);
+        if ground_constant(2, in left, in right, 10, 3) != Option::Some(false)
+            || ground_constant(2, in left, in right, 11, 3) != Option::Some(true)
+            || ground_constant(2, in left, in right, 8, 3) != Option::None
+            || ground_constant(2, in left, in right, 10, 2) != Option::None
+        {
+            return false;
+        }
+        let changed = right.try_set(2, 10);
+        changed && ground_constant(2, in left, in right, 10, 3) == Option::None
+    }
+
     fn test_small_table_rewrites_cover_every_input_block() -> bool {
         let mut left = ChunkSeq::new[u64]();
         let mut right = ChunkSeq::new[u64]();
