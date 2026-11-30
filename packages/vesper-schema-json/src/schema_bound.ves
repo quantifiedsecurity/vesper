@@ -1,0 +1,194 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked};
+use self::schema_emit::{emit_record};
+
+const ROOT: u64 = 0;
+const U64_MAX: u64 = 18446744073709551615;
+const OBJECT_BRACES: u64 = 2;
+const COLON_BYTES: u64 = 1;
+const COMMA_BYTES: u64 = 1;
+const MAX_BOOLEAN_LITERAL_BYTES: u64 = 5;
+const VALIDATION_RECORD_NAME: Str = "Validation";
+
+fn add_bounded(total: u64, extra: u64) -> Option[u64] {
+    if extra > wrapping_sub(U64_MAX, total) {
+        Option::None
+    } else {
+        Option::Some(wrapping_add(total, extra))
+    }
+}
+
+// Conservative maximum bytes emitted by encode_boolean_record. It assumes
+// every property is present and every value uses the longest boolean literal;
+// const, enum, nullability, and property-count constraints may lower the true
+// maximum. The encoder copies each key's original JSON spelling, so use the
+// raw token length, including quotes and escapes, rather than decoded length.
+pub fn boolean_record_size_bound(
+    in input: Slice[u8],
+    schema: SourceRange,
+    budget: JsonBudget,
+    max_fields: u64,
+    max_declaration_bytes: u64
+) -> Option[u64] {
+    if schema.start > schema.end || schema.end > input.len() {
+        return Option::None;
+    }
+    if emit_record(
+        in input,
+        schema,
+        in VALIDATION_RECORD_NAME.as_bytes(),
+        budget,
+        max_fields,
+        max_declaration_bytes
+    )
+        == Option::None
+    {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[schema.start..schema.end], limits) {
+        return Option::None;
+    }
+    let (checked, properties) = lookup_checked(
+        in doc,
+        in input[schema.start..schema.end],
+        ROOT,
+        in "properties".as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let properties = match properties {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let object = tok(in doc.tokens, properties);
+    match object.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    };
+    let mut total = OBJECT_BRACES;
+    let mut index = wrapping_add(properties, 1);
+    let mut first = true;
+    loop {
+        if index >= object.next {
+            break;
+        }
+        let name = tok(in doc.tokens, index);
+        if name.end < name.start {
+            return Option::None;
+        }
+        let separator = if first { 0 } else { COMMA_BYTES };
+        first = false;
+        let extra = match add_bounded(wrapping_sub(name.end, name.start), COLON_BYTES) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let extra = match add_bounded(extra, MAX_BOOLEAN_LITERAL_BYTES) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let extra = match add_bounded(extra, separator) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        total = match add_bounded(total, extra) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        index = tok(in doc.tokens, wrapping_add(index, 1)).next;
+    }
+    Option::Some(total)
+}
+
+test {
+    use self::schema_encode::{BooleanValue, encode_boolean_record};
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_bound_for_empty_and_boolean_record() -> bool {
+        let empty = "{\"type\":\"object\",\"properties\":{}}";
+        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"},\"x\":{\"type\":[\"boolean\",\"null\"]}}}";
+        boolean_record_size_bound(
+            in empty.as_bytes(),
+            SourceRange { start: 0, end: empty.len() },
+            budget(),
+            0,
+            512
+        )
+            == Option::Some(2)
+            && boolean_record_size_bound(
+                in schema.as_bytes(),
+                SourceRange { start: 0, end: schema.len() },
+                budget(),
+                2,
+                512
+            )
+                == Option::Some(24)
+    }
+
+    fn test_bound_rejects_invalid_schema_and_overflow() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}";
+        boolean_record_size_bound(
+            in schema.as_bytes(),
+            SourceRange { start: 0, end: schema.len() },
+            budget(),
+            1,
+            512
+        )
+            == Option::None
+            && boolean_record_size_bound(
+                in schema.as_bytes(),
+                SourceRange { start: 1, end: wrapping_add(schema.len(), 1) },
+                budget(),
+                1,
+                512
+            )
+                == Option::None
+            && add_bounded(U64_MAX, 1) == Option::None
+    }
+
+    fn test_bound_includes_original_escaped_key() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"\\u0078\":{\"type\":\"boolean\"}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let bound = match boolean_record_size_bound(in schema.as_bytes(), range, budget(), 1, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut values = ChunkSeq::new[BooleanValue]();
+        values.push(BooleanValue { present: true, is_null: false, value: false });
+        match encode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in values.as_slice(),
+            budget(),
+            1,
+            512,
+            bound
+        ) {
+            Option::Some(value) =>
+                value.len() == bound && value.as_slice().eq(in "{\"\\u0078\":false}".as_bytes()),
+            Option::None => false,
+        }
+    }
+}

@@ -3,6 +3,7 @@ use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::schema_emit::{required_property, nullable_boolean_type};
 use self::typed_emit::{emit_typed_decoder, emit_typed_patch_decoder};
+use self::schema_bound::{boolean_record_size_bound};
 
 const ROOT: u64 = 0;
 const QUOTE: u8 = 34;
@@ -11,6 +12,31 @@ const NEWLINE: u8 = 10;
 const RETURN: u8 = 13;
 const TAB: u8 = 9;
 const FIRST_PRINTABLE: u8 = 32;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+fn put_decimal(inout output: ChunkSeq[u8], number: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut remaining = number;
+    loop {
+        digits.push(wrapping_add(DIGIT_ZERO, wrapping_u8(remaining % DECIMAL_BASE)));
+        remaining = remaining / DECIMAL_BASE;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let mut index = digits.len();
+    loop {
+        if index == 0 {
+            break;
+        }
+        index = wrapping_sub(index, 1);
+        match digits.try_get(index) {
+            Option::Some(value) => output.push(value),
+            Option::None => return (),
+        }
+    }
+}
 
 fn literal(inout output: ChunkSeq[u8], in text: Slice[u8]) -> bool {
     output.push(QUOTE);
@@ -84,6 +110,16 @@ fn emit_codec(
         Option::Some(value) => value,
         Option::None => return Option::None
     };
+    let size_bound = match boolean_record_size_bound(
+        in input,
+        schema,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
     let limits = Limits {
         max_input_bytes: budget.max_input_bytes,
         max_depth: budget.max_depth,
@@ -132,6 +168,11 @@ fn emit_codec(
             .as_bytes()
     );
     output.extend(in decoder.as_slice());
+    output.extend(in "\npub const JSON_SIZE_BOUND_".as_bytes());
+    output.extend(in record_name);
+    output.extend(in ": u64 = ".as_bytes());
+    put_decimal(inout output, size_bound);
+    output.extend(in ";\n".as_bytes());
     output.extend(in "\npub fn encode_".as_bytes());
     output.extend(in record_name);
     output.extend(in "(in record: Schema".as_bytes());
@@ -272,6 +313,11 @@ test {
             Option::None => return false,
         };
         includes(in normal.as_slice(), in "Option::Some(Option::None)".as_bytes())
+            && includes(
+                in normal.as_slice(),
+                in "pub const JSON_SIZE_BOUND_R: u64 = 14;".as_bytes()
+            )
+            && includes(in patch.as_slice(), in "pub const JSON_SIZE_BOUND_R: u64 = 14;".as_bytes())
             && includes(in patch.as_slice(), in "PatchField::ClearNull".as_bytes())
             && includes(in patch.as_slice(), in "encode_boolean_record".as_bytes())
             && emit_typed_codec(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 1, 1)
