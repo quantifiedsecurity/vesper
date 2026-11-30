@@ -202,15 +202,31 @@ pub fn search(
     variables: u64,
     budget: u64
 ) -> Result {
+    search_seeded(in input, in input_offsets, variables, budget, 0)
+}
+
+// Seed zero preserves the historical decision order. Other seeds can reverse the
+// clause scan and select polarity without changing any input or proof IDs.
+pub fn search_seeded(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    variables: u64,
+    budget: u64,
+    seed: u64
+) -> Result {
     let mut session = match begin(in input, in input_offsets, variables) {
         Option::Some(value) => value,
         Option::None => return empty(INVALID),
     };
-    solve(inout session, budget)
+    solve_seeded(inout session, budget, seed)
 }
 
 // Only a SAT session can be continued, by adding another assumption.
 pub fn solve(inout session: Session, budget: u64) -> Result {
+    solve_seeded(inout session, budget, 0)
+}
+
+fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
     if !session.ready {
         return empty(INVALID);
     }
@@ -295,7 +311,13 @@ pub fn solve(inout session: Session, budget: u64) -> Result {
             continue;
         }
         let mut chosen: u64 = 0;
-        for clause in 0..wrapping_sub(session.offsets.len(), 1) {
+        let count = wrapping_sub(session.offsets.len(), 1);
+        for offset in 0..count {
+            let clause = if (seed / LITERAL_RADIX) % LITERAL_RADIX == 0 {
+                offset
+            } else {
+                wrapping_sub(wrapping_sub(count, 1), offset)
+            };
             let mut satisfied = false;
             let mut candidate: u64 = 0;
             for i in at(in session.offsets, clause)..at(
@@ -339,7 +361,10 @@ pub fn solve(inout session: Session, budget: u64) -> Result {
             return empty(UNKNOWN);
         }
         remaining = wrapping_sub(remaining, 1);
-        if !decide(inout session.trail, wrapping_mul(chosen, LITERAL_RADIX)) {
+        if !decide(
+            inout session.trail,
+            wrapping_add(wrapping_mul(chosen, LITERAL_RADIX), seed % LITERAL_RADIX)
+        ) {
             return empty(UNKNOWN);
         }
     }
@@ -379,6 +404,21 @@ fn root_hints(
 }
 
 test {
+    fn test_seeded_search_varies_a_checked_model() -> bool {
+        let mut xs = ChunkSeq::new[u64]();
+        xs.push(2);
+        xs.push(4);
+        let mut ends = ChunkSeq::new[u64]();
+        ends.push(0);
+        ends.push(2);
+        let a = search_seeded(in xs, in ends, 2, 64, 0);
+        let b = search_seeded(in xs, in ends, 2, 64, 1);
+        a.status == SAT
+            && b.status == SAT
+            && a.model.try_get(0) != b.model.try_get(0)
+            && check_model(in xs, in ends, in a.model)
+            && check_model(in xs, in ends, in b.model)
+    }
     fn test_watched_units_and_tautology() -> bool {
         let mut clauses = ChunkSeq::new[u64]();
         clauses.push(2);
