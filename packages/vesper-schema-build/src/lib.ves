@@ -1,21 +1,18 @@
-use @vesper-codegen/locked-request::{RequestLimits};
-use @vesper-codegen/planning::plan::{read_plan};
+use @vesper-codegen/planning::plan::{Plan, read_plan};
 use @vesper-codegen/scheduler::{
-    AdmittedProtobuf, RunDirectories, ScheduleError, execute_protobuf_plan
+    AdmittedProtobuf, RunDirectories, ScheduleError, execute_protobuf_plan, execute_schema_plan
 };
-use @vesper-codegen/stage2::{LoweredProtobuf, ProtobufHandoffError, lower_protobuf_outputs};
+use @vesper-codegen/scheduler::release::{AdmittedGenerator};
+use @vesper-codegen/stage2::{
+    LoweredProtobuf, ProtobufHandoffError, lower_protobuf_outputs, LoweredSchema,
+    SchemaHandoffError, lower_schema_outputs
+};
+use self::limits::{SchemaBuildLimits};
+pub use self::limits::{SchemaBuildLimits as ProtobufBuildLimits};
 use @vesper/stage2::{ForeignSource};
 use @vesper-std/fs::{IoError, read_path_limit, remove_dir_all};
 
 const MANIFEST_SUFFIX: Str = "/Loom.toml";
-
-pub copy struct ProtobufBuildLimits {
-    pub max_manifest_bytes: u64,
-    pub max_steps: u64,
-    pub max_plan_items: u64,
-    pub max_plan_text_bytes: u64,
-    pub request: RequestLimits,
-}
 
 pub enum ProtobufBuildError {
     ProtobufManifestRead(IoError),
@@ -25,13 +22,26 @@ pub enum ProtobufBuildError {
     ProtobufWorkspaceCleanup(IoError),
 }
 
+pub enum SchemaBuildError {
+    SchemaManifestRead(IoError),
+    SchemaManifestPlan,
+    SchemaScheduleFailed(ScheduleError),
+    SchemaLoweringFailed(SchemaHandoffError, Option[IoError]),
+    SchemaWorkspaceCleanup(IoError),
+}
+
+copy enum ManifestError {
+    ManifestReadError(IoError),
+    InvalidManifest,
+}
+
 fn package_manifest(
     in directories: RunDirectories,
     limit: u64
-) -> Result[ChunkSeq[u8], ProtobufBuildError] eff [Ffi[StdFs]] {
+) -> Result[ChunkSeq[u8], ManifestError] eff [Ffi[StdFs]] {
     let read_limit = wrapping_add(limit, 1);
     if read_limit == 0 {
-        return Result::Err(ProtobufBuildError::ProtobufManifestPlan);
+        return Result::Err(ManifestError::InvalidManifest);
     }
     let mut path = String::new();
     path.push_str(in directories.package_dir.as_str());
@@ -40,11 +50,36 @@ fn package_manifest(
         read_path_limit(in path.as_bytes(), read_limit)
     } with {
         return bytes => Result::Ok(bytes),
-        raise(error, _resume) => Result::Err(ProtobufBuildError::ProtobufManifestRead(error)),
+        raise(error, _resume) => Result::Err(ManifestError::ManifestReadError(error)),
     }
 }
 
-fn cleanup_workspace(in path: Str) -> Option[IoError] eff [Ffi[StdFs]] {
+fn package_plan(
+    in directories: RunDirectories,
+    limits: SchemaBuildLimits
+) -> Result[Plan, ManifestError] eff [Ffi[StdFs]] {
+    let manifest = match package_manifest(in directories, limits.max_manifest_bytes) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    match read_plan(
+        in manifest.as_slice(),
+        limits.max_manifest_bytes,
+        limits.max_steps,
+        limits.max_plan_items,
+        limits.max_plan_text_bytes
+    ) {
+        Option::Some(value) => Result::Ok(value),
+        Option::None => Result::Err(ManifestError::InvalidManifest),
+    }
+}
+
+// The scheduler owns cleanup on a scheduling failure and makes no
+// workspace for an empty plan.
+fn cleanup_workspace(in path: Str, step_count: u64) -> Option[IoError] eff [Ffi[StdFs]] {
+    if step_count == 0 {
+        return Option::None;
+    }
     handle Fail[IoError] in {
         remove_dir_all(in path)
     } with {
@@ -66,19 +101,12 @@ pub fn lower_locked_protobuf_package(
     in foreign: ChunkSeq[ForeignSource],
     limits: ProtobufBuildLimits
 ) -> Result[LoweredProtobuf, ProtobufBuildError] eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let manifest = match package_manifest(in directories, limits.max_manifest_bytes) {
+    let plan = match package_plan(in directories, limits) {
         Result::Ok(value) => value,
-        Result::Err(error) => return Result::Err(error),
-    };
-    let plan = match read_plan(
-        in manifest.as_slice(),
-        limits.max_manifest_bytes,
-        limits.max_steps,
-        limits.max_plan_items,
-        limits.max_plan_text_bytes
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(ProtobufBuildError::ProtobufManifestPlan),
+        Result::Err(ManifestError::ManifestReadError(error)) =>
+            return Result::Err(ProtobufBuildError::ProtobufManifestRead(error)),
+        Result::Err(ManifestError::InvalidManifest) =>
+            return Result::Err(ProtobufBuildError::ProtobufManifestPlan),
     };
     let outputs = match execute_protobuf_plan(
         in plan,
@@ -97,13 +125,7 @@ pub fn lower_locked_protobuf_package(
         in plan,
         in outputs.as_slice()
     );
-    // The scheduler creates no directory when the plan is empty. A failed
-    // scheduler call handles its own scratch and never reaches this point.
-    let cleanup = if plan.steps.len() == 0 {
-        Option::None
-    } else {
-        cleanup_workspace(in directories.workspace.as_str())
-    };
+    let cleanup = cleanup_workspace(in directories.workspace.as_str(), plan.steps.len());
     match result {
         Result::Ok(value) => match cleanup {
             Option::Some(error) => Result::Err(ProtobufBuildError::ProtobufWorkspaceCleanup(error)),
@@ -111,5 +133,50 @@ pub fn lower_locked_protobuf_package(
         },
         Result::Err(error) =>
             Result::Err(ProtobufBuildError::ProtobufLoweringFailed(error, cleanup)),
+    }
+}
+
+// Execute the owning manifest's locked schema steps and lower their virtual
+// modules. As with the Protobuf-only API, the host supplies trusted admission
+// and a fresh workspace outside the cache.
+pub fn lower_locked_schema_package(
+    in directories: RunDirectories,
+    in lock: Slice[u8],
+    in releases: Slice[AdmittedGenerator],
+    in os: Slice[u8],
+    in foreign: ChunkSeq[ForeignSource],
+    limits: SchemaBuildLimits
+) -> Result[LoweredSchema, SchemaBuildError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let plan = match package_plan(in directories, limits) {
+        Result::Ok(value) => value,
+        Result::Err(ManifestError::ManifestReadError(error)) =>
+            return Result::Err(SchemaBuildError::SchemaManifestRead(error)),
+        Result::Err(ManifestError::InvalidManifest) =>
+            return Result::Err(SchemaBuildError::SchemaManifestPlan),
+    };
+    let outputs = match execute_schema_plan(
+        in plan,
+        in lock,
+        in releases,
+        in directories,
+        limits.request
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(SchemaBuildError::SchemaScheduleFailed(error)),
+    };
+    let result = lower_schema_outputs(
+        in directories.package_dir.as_bytes(),
+        in os,
+        in foreign,
+        in plan,
+        in outputs.as_slice()
+    );
+    let cleanup = cleanup_workspace(in directories.workspace.as_str(), plan.steps.len());
+    match result {
+        Result::Ok(value) => match cleanup {
+            Option::Some(error) => Result::Err(SchemaBuildError::SchemaWorkspaceCleanup(error)),
+            Option::None => Result::Ok(value),
+        },
+        Result::Err(error) => Result::Err(SchemaBuildError::SchemaLoweringFailed(error, cleanup)),
     }
 }

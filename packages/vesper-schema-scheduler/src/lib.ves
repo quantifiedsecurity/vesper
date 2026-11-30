@@ -1,10 +1,15 @@
-use @vesper-codegen/locked-request::{RequestLimits, prepare_locked_protobuf_request};
+use @vesper-codegen/locked-request::{
+    RequestLimits, prepare_locked_json_record_request, prepare_locked_protobuf_request
+};
+use @vesper-codegen/planning::build_request::{RequestFiles, REQUEST_COMPONENT_FILE, REQUEST_FILE};
 use @vesper-codegen/planning::plan::{Plan};
-use @vesper-codegen/planning::protobuf_request::{REQUEST_COMPONENT_FILE, REQUEST_FILE};
+use @vesper-codegen/planning::protobuf_invocation::{PLUGIN as PROTOBUF_PLUGIN};
 use @vesper-std/fmt::text::{push_u64};
 use @vesper-std/fs::{
     IoError, canonicalize, create_dir_mode, create_dir, create_new, remove_file, remove_dir_all
 };
+use self::release::{AdmittedGenerator};
+pub use self::release::{AdmittedGenerator as AdmittedProtobuf};
 use @vesper-std/process::{
     ExitStatus, command, arg, stdio, stdin_stream, stdout_stream, null, spawn, wait, success,
     release
@@ -23,15 +28,6 @@ pub struct RunDirectories {
     pub cache_dir: String,
     pub workspace: String,
     pub runner: String,
-}
-
-// Supplied by trusted artifact admission. The bytes are checked against the
-// artifact ID and the named release must match the plan and build lock.
-pub struct AdmittedProtobuf {
-    pub name: String,
-    pub version: String,
-    pub artifact_id: ChunkSeq[u8],
-    pub component: ChunkSeq[u8],
 }
 
 pub copy enum ScheduleError {
@@ -87,16 +83,17 @@ fn run_step(
     }
 }
 
-fn run_in_workspace(
+fn prepare_step(
     in plan: Plan,
+    index: u64,
     in lock: Slice[u8],
-    in release: AdmittedProtobuf,
-    in directories: RunDirectories,
+    in release: AdmittedGenerator,
+    allow_json: bool,
     in package_dir: Slice[u8],
     limits: RequestLimits
-) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    for index in 0..plan.steps.len() {
-        let request = match prepare_locked_protobuf_request(
+) -> Option[RequestFiles] {
+    if release.name.as_bytes().eq(in PROTOBUF_PLUGIN.as_bytes()) {
+        return prepare_locked_protobuf_request(
             in plan,
             index,
             in package_dir,
@@ -105,6 +102,81 @@ fn run_in_workspace(
             in release.version.as_bytes(),
             in release.artifact_id.as_slice(),
             in release.component.as_slice(),
+            limits
+        );
+    }
+    if !allow_json {
+        return Option::None;
+    }
+    prepare_locked_json_record_request(
+        in plan,
+        index,
+        in package_dir,
+        in lock,
+        in release.name.as_bytes(),
+        in release.version.as_bytes(),
+        in release.artifact_id.as_slice(),
+        in release.component.as_slice(),
+        limits
+    )
+}
+
+fn select_request(
+    in plan: Plan,
+    index: u64,
+    in lock: Slice[u8],
+    in first: AdmittedGenerator,
+    in remaining: Slice[AdmittedGenerator],
+    allow_json: bool,
+    in package_dir: Slice[u8],
+    limits: RequestLimits
+) -> Option[RequestFiles] {
+    let step = plan.steps.try_get(index)?;
+    if step.plugin.start >= step.plugin.end || step.plugin.end > plan.text.len() {
+        return Option::None;
+    }
+    let plugin = plan.text[step.plugin.start..step.plugin.end];
+    let first_matches = first.name.as_bytes().eq(in plugin);
+    let mut selected: Option[u64] = Option::None;
+    let mut i: u64 = 0;
+    for release in remaining {
+        if release.name.as_bytes().eq(in plugin) {
+            if first_matches || selected != Option::None {
+                return Option::None;
+            }
+            selected = Option::Some(i);
+        }
+        i = wrapping_add(i, 1);
+    }
+    if first_matches {
+        return prepare_step(in plan, index, in lock, in first, allow_json, in package_dir, limits);
+    }
+    match remaining.try_get(selected?) {
+        Option::Some(release) =>
+            prepare_step(in plan, index, in lock, in release, allow_json, in package_dir, limits),
+        Option::None => Option::None,
+    }
+}
+
+fn run_in_workspace(
+    in plan: Plan,
+    in lock: Slice[u8],
+    in first: AdmittedGenerator,
+    in remaining: Slice[AdmittedGenerator],
+    allow_json: bool,
+    in directories: RunDirectories,
+    in package_dir: Slice[u8],
+    limits: RequestLimits
+) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for index in 0..plan.steps.len() {
+        let request = match select_request(
+            in plan,
+            index,
+            in lock,
+            in first,
+            in remaining,
+            allow_json,
+            in package_dir,
             limits
         ) {
             Option::Some(value) => value,
@@ -160,6 +232,54 @@ pub fn execute_protobuf_plan(
     in directories: RunDirectories,
     limits: RequestLimits
 ) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let remaining = ChunkSeq::new[AdmittedGenerator]();
+    execute_plan(
+        in plan,
+        in lock,
+        in release,
+        in remaining.as_slice(),
+        false,
+        in directories,
+        limits
+    )
+}
+
+// Run a mixed schema plan after validating every request. The same workspace
+// and output order contract as execute_protobuf_plan applies.
+pub fn execute_schema_plan(
+    in plan: Plan,
+    in lock: Slice[u8],
+    in releases: Slice[AdmittedGenerator],
+    in directories: RunDirectories,
+    limits: RequestLimits
+) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if plan.steps.len() == 0 {
+        return Result::Ok(ChunkSeq::new[String]());
+    }
+    match releases.try_get(0) {
+        Option::Some(first) =>
+            execute_plan(
+                in plan,
+                in lock,
+                in first,
+                in releases[1..releases.len()],
+                true,
+                in directories,
+                limits
+            ),
+        Option::None => Result::Err(ScheduleError::InvalidLockedStep(0)),
+    }
+}
+
+fn execute_plan(
+    in plan: Plan,
+    in lock: Slice[u8],
+    in first: AdmittedGenerator,
+    in remaining: Slice[AdmittedGenerator],
+    allow_json: bool,
+    in directories: RunDirectories,
+    limits: RequestLimits
+) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess]] {
     if plan.steps.len() == 0 {
         return Result::Ok(ChunkSeq::new[String]());
     }
@@ -190,7 +310,9 @@ pub fn execute_protobuf_plan(
         run_in_workspace(
             in plan,
             in lock,
-            in release,
+            in first,
+            in remaining,
+            allow_json,
             in directories,
             in canonical.as_slice(),
             limits

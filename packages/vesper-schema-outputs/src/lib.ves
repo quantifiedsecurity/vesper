@@ -1,6 +1,12 @@
 use @vesper-codegen/planning::paths::{module_mounts_overlap, valid_module_mount};
-use @vesper-codegen/planning::plan::{Plan};
-use @vesper-codegen/planning::protobuf_invocation::{read_step};
+use @vesper-codegen/planning::plan::{Plan, Span};
+use @vesper-codegen/planning::protobuf_invocation::{read_step, PLUGIN as PROTOBUF_PLUGIN};
+use @vesper-codegen/planning::json_record_request::{
+    JSON_SOURCE_ARG, JSON_POINTER_ARG, record_arguments
+};
+use @vesper-codegen/schema-json::schema_map::{
+    DecodedMap as JsonDecodedMap, decode as decode_json_map, LOOM_RECORD_MAX_MAP_ENTRIES
+};
 use @vesper-codegen/protobuf-contract::{SOURCE_OUTPUT_PATH, MAP_OUTPUT_PATH, GUEST_MAX_MAP_RECORDS};
 use @vesper-codegen/protobuf-contract::source_map::{DecodedMap, decode_map};
 use @vesper-std/fs::{IoError, kind_dir, kind_file, read_nofollow_limit, symlink_metadata_path};
@@ -18,9 +24,25 @@ pub struct ProtobufProvenance {
     pub map: DecodedMap,
 }
 
+pub struct SchemaMount {
+    pub module: String,
+    pub source: String,
+    pub source_map: Option[SchemaProvenance],
+}
+
+pub struct JsonProvenance {
+    pub bytes: ChunkSeq[u8],
+    pub map: JsonDecodedMap,
+}
+
+pub enum SchemaProvenance {
+    ProtobufMap(ProtobufProvenance),
+    JsonMap(JsonProvenance),
+}
+
 struct OutputSources {
     source: String,
-    source_map: Option[ProtobufProvenance],
+    source_map: Option[ChunkSeq[u8]],
 }
 
 pub copy enum MountLoadError {
@@ -51,7 +73,6 @@ fn read_entry(
 
 fn read_output(
     in output: Slice[u8],
-    in schema: Slice[u8],
     max_bytes: u64
 ) -> Option[OutputSources] eff [Ffi[StdFs], Fail[IoError]] {
     if symlink_metadata_path(in output).kind != kind_dir() {
@@ -90,35 +111,190 @@ fn read_output(
     };
     let source_map = match map_index {
         Option::Some(index) =>
-            match read_entry(in output, in entries, index, wrapping_sub(max_bytes, bytes.len()))
-        {
-            Option::Some(value) => {
-                let decoded = match decode_map(
-                    in value.as_slice(),
-                    source.len(),
-                    value.len(),
-                    GUEST_MAX_MAP_RECORDS
-                ) {
-                    Option::Some(map) => map,
-                    Option::None => return Option::None,
-                };
-                if !value[decoded.path_start..decoded.path_end].eq(in schema) {
-                    return Option::None;
-                }
-                Option::Some(ProtobufProvenance { bytes: value, map: decoded })
-            },
-            Option::None => return Option::None,
-        },
+            Option::Some(
+                read_entry(in output, in entries, index, wrapping_sub(max_bytes, bytes.len()))?
+            ),
         Option::None => Option::None,
     };
     Option::Some(OutputSources { source: source, source_map: source_map })
 }
 
-// Load the scheduler's Protobuf outputs in plan order before passing generated
-// source to the compiler. Directory parents must remain stable while read.
-// Handwritten names are package-relative, such as "gen::legacy". The compiler
-// still needs to parse and type-check the generated source under the step's
-// authority bound. Provenance coordinates refer to the declared input.
+fn protobuf_map(
+    sink bytes: ChunkSeq[u8],
+    source_len: u64,
+    in schema: Slice[u8]
+) -> Option[ProtobufProvenance] {
+    let map = decode_map(in bytes.as_slice(), source_len, bytes.len(), GUEST_MAX_MAP_RECORDS)?;
+    if !bytes[map.path_start..map.path_end].eq(in schema) {
+        return Option::None;
+    }
+    Option::Some(ProtobufProvenance { bytes: bytes, map: map })
+}
+
+fn json_map(
+    sink bytes: ChunkSeq[u8],
+    source_len: u64,
+    in schema: Slice[u8],
+    in selection: Slice[u8]
+) -> Option[JsonProvenance] {
+    let map = decode_json_map(
+        in bytes.as_slice(),
+        source_len,
+        bytes.len(),
+        LOOM_RECORD_MAX_MAP_ENTRIES
+    )?;
+    if !bytes[map.path_start..map.path_end].eq(in schema) {
+        return Option::None;
+    }
+    let root = map.entries.try_get(0)?;
+    if !bytes[root.pointer_start..root.pointer_end].eq(in selection) {
+        return Option::None;
+    }
+    Option::Some(JsonProvenance { bytes: bytes, map: map })
+}
+
+fn module_name(
+    in plan: Plan,
+    index: u64,
+    in handwritten: Slice[String]
+) -> Result[String, MountLoadError] {
+    let step = match plan.steps.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(MountLoadError::InvalidMountName(index)),
+    };
+    if step.module.start >= step.module.end || step.module.end > plan.text.len() {
+        return Result::Err(MountLoadError::InvalidMountName(index));
+    }
+    let name = plan.text[step.module.start..step.module.end];
+    if !valid_module_mount(in name) {
+        return Result::Err(MountLoadError::InvalidMountName(index));
+    }
+    for existing in handwritten {
+        if module_mounts_overlap(in name, in existing.as_bytes()) {
+            return Result::Err(MountLoadError::ConflictingMount(index));
+        }
+    }
+    // Earlier module spans have already been validated by the caller.
+    for i in 0..index {
+        let prior = match plan.steps.try_get(i) {
+            Option::Some(value) => value.module,
+            Option::None => return Result::Err(MountLoadError::InvalidMountName(i)),
+        };
+        if module_mounts_overlap(in name, in plan.text[prior.start..prior.end]) {
+            return Result::Err(MountLoadError::ConflictingMount(index));
+        }
+    }
+    match String::from_utf8(in name) {
+        Option::Some(value) => Result::Ok(value),
+        Option::None => Result::Err(MountLoadError::InvalidMountName(index)),
+    }
+}
+
+fn load_files(
+    in outputs: Slice[String],
+    index: u64,
+    max_bytes: u64
+) -> Result[OutputSources, MountLoadError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        match outputs.try_get(index) {
+            Option::Some(path) => read_output(in path.as_bytes(), max_bytes),
+            Option::None => Option::None,
+        }
+    } with {
+        return value => match value {
+            Option::Some(files) => Result::Ok(files),
+            Option::None => Result::Err(MountLoadError::InvalidMountOutput(index)),
+        },
+        raise(error, _resume) => Result::Err(MountLoadError::MountReadError(index, error)),
+    }
+}
+
+copy enum MapFormat {
+    ProtobufFormat,
+    JsonFormat(Span),
+}
+
+copy struct ProvenanceSpec {
+    source: Span,
+    format: MapFormat,
+}
+
+fn provenance_spec(in plan: Plan, index: u64) -> Option[ProvenanceSpec] {
+    let step = plan.steps.try_get(index)?;
+    if step.plugin.start >= step.plugin.end || step.plugin.end > plan.text.len() {
+        return Option::None;
+    }
+    if plan.text[step.plugin.start..step.plugin.end].eq(in PROTOBUF_PLUGIN.as_bytes()) {
+        let protobuf = read_step(in plan, index)?;
+        return Option::Some(ProvenanceSpec {
+            source: protobuf.source,
+            format: MapFormat::ProtobufFormat
+        });
+    }
+    let args = record_arguments(in plan, index)?;
+    let source = args.try_get(JSON_SOURCE_ARG)?;
+    let pointer = args.try_get(JSON_POINTER_ARG)?;
+    Option::Some(ProvenanceSpec { source: source, format: MapFormat::JsonFormat(pointer) })
+}
+
+fn schema_map(
+    sink bytes: ChunkSeq[u8],
+    source_len: u64,
+    in text: Slice[u8],
+    spec: ProvenanceSpec
+) -> Option[SchemaProvenance] {
+    let source = text[spec.source.start..spec.source.end];
+    match spec.format {
+        MapFormat::ProtobufFormat => match protobuf_map(sink bytes, source_len, in source) {
+            Option::Some(value) => Option::Some(SchemaProvenance::ProtobufMap(value)),
+            Option::None => Option::None,
+        },
+        MapFormat::JsonFormat(pointer) =>
+            match json_map(sink bytes, source_len, in source, in text[pointer.start..pointer.end])
+        {
+            Option::Some(value) => Option::Some(SchemaProvenance::JsonMap(value)),
+            Option::None => Option::None,
+        },
+    }
+}
+
+// Load a mixed plan in declaration order. The source is still subject to
+// Stage 2's effect bounds. Directory parents must remain stable while read.
+pub fn load_schema_mounts(
+    in plan: Plan,
+    in outputs: Slice[String],
+    in handwritten: Slice[String]
+) -> Result[ChunkSeq[SchemaMount], MountLoadError] eff [Ffi[StdFs]] {
+    if outputs.len() != plan.steps.len() {
+        return Result::Err(MountLoadError::MountOutputCount);
+    }
+    let mut mounts = ChunkSeq::new[SchemaMount]();
+    for index in 0..plan.steps.len() {
+        let module = module_name(in plan, index, in handwritten)?;
+        let spec = match provenance_spec(in plan, index) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(MountLoadError::InvalidMountOutput(index)),
+        };
+        let step = match plan.steps.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(MountLoadError::InvalidMountOutput(index)),
+        };
+        let files = load_files(in outputs, index, step.max_output_bytes)?;
+        let map = match files.source_map {
+            Option::Some(bytes) =>
+                match schema_map(sink bytes, files.source.len(), in plan.text.as_slice(), spec)
+            {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return Result::Err(MountLoadError::InvalidMountOutput(index)),
+            },
+            Option::None => Option::None,
+        };
+        mounts.push(sink SchemaMount { module: module, source: files.source, source_map: map });
+    }
+    Result::Ok(mounts)
+}
+
+// Keep the Protobuf-only API for hosts that consume its typed source maps.
 pub fn load_protobuf_mounts(
     in plan: Plan,
     in outputs: Slice[String],
@@ -129,61 +305,21 @@ pub fn load_protobuf_mounts(
     }
     let mut mounts = ChunkSeq::new[ProtobufMount]();
     for index in 0..plan.steps.len() {
-        let step = match plan.steps.try_get(index) {
-            Option::Some(value) => value,
-            Option::None => return Result::Err(MountLoadError::InvalidMountName(index)),
-        };
-        if step.module.start >= step.module.end || step.module.end > plan.text.len() {
-            return Result::Err(MountLoadError::InvalidMountName(index));
-        }
-        let name = plan.text[step.module.start..step.module.end];
-        if !valid_module_mount(in name) {
-            return Result::Err(MountLoadError::InvalidMountName(index));
-        }
-        for existing in handwritten {
-            if module_mounts_overlap(in name, in existing.as_bytes()) {
-                return Result::Err(MountLoadError::ConflictingMount(index));
-            }
-        }
-        for existing in mounts {
-            if module_mounts_overlap(in name, in existing.module.as_bytes()) {
-                return Result::Err(MountLoadError::ConflictingMount(index));
-            }
-        }
-        let module = match String::from_utf8(in name) {
-            Option::Some(value) => value,
-            Option::None => return Result::Err(MountLoadError::InvalidMountName(index)),
-        };
+        let module = module_name(in plan, index, in handwritten)?;
         let protobuf = match read_step(in plan, index) {
             Option::Some(value) => value,
             Option::None => return Result::Err(MountLoadError::InvalidMountOutput(index)),
         };
-        let result: Result[OutputSources, MountLoadError] = handle Fail[IoError] in {
-            match outputs.try_get(index) {
-                Option::Some(path) =>
-                    read_output(
-                        in path.as_bytes(),
-                        in plan.text[protobuf.source.start..protobuf.source.end],
-                        step.max_output_bytes
-                    ),
-                Option::None => Option::None,
-            }
-        } with {
-            return value => match value {
-                Option::Some(files) => Result::Ok(files),
-                Option::None => Result::Err(MountLoadError::InvalidMountOutput(index)),
+        let files = load_files(in outputs, index, protobuf.max_output_bytes)?;
+        let schema = plan.text[protobuf.source.start..protobuf.source.end];
+        let map = match files.source_map {
+            Option::Some(bytes) => match protobuf_map(sink bytes, files.source.len(), in schema) {
+                Option::Some(value) => Option::Some(value),
+                Option::None => return Result::Err(MountLoadError::InvalidMountOutput(index)),
             },
-            raise(error, _resume) => Result::Err(MountLoadError::MountReadError(index, error)),
+            Option::None => Option::None,
         };
-        match result {
-            Result::Ok(files) =>
-                mounts.push(sink ProtobufMount {
-                    module: module,
-                    source: files.source,
-                    source_map: files.source_map
-                }),
-            Result::Err(error) => return Result::Err(error),
-        }
+        mounts.push(sink ProtobufMount { module: module, source: files.source, source_map: map });
     }
     Result::Ok(mounts)
 }

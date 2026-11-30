@@ -1,0 +1,124 @@
+use @vesper-codegen/schema-json::{Family, JsonBudget, classify};
+use @vesper-codegen/schema-json::schema_emit::{identifier};
+use @vesper-codegen/schema-json::schema_map::{
+    LOOM_RECORD_MAX_FIELDS, RecordFileLimits, RecordFiles, emit_record_files
+};
+use @vesper-codegen/schema-json::schema_origins::{valid_guest_path};
+use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, remove_staged};
+
+const SOURCE_OUTPUT: Str = "/out/mod.ves";
+const MAP_OUTPUT: Str = "/out/mod.ves.map";
+const OWNER_READ_WRITE_MODE: u32 = 0o600;
+const STEP_SUCCESS: u32 = 0;
+const STEP_FAILURE: u32 = 1;
+const MAX_INPUT_BYTES: u64 = 65536;
+const MAX_POINTER_BYTES: u64 = 2048;
+
+fn budget() -> JsonBudget {
+    JsonBudget {
+        max_input_bytes: MAX_INPUT_BYTES,
+        max_depth: 64,
+        max_tokens: 16384,
+        max_string_bytes: 8192,
+        max_total_string_bytes: MAX_INPUT_BYTES,
+        max_work: 1048576,
+        max_index_bytes: 1048576,
+    }
+}
+
+fn file_limits() -> RecordFileLimits {
+    RecordFileLimits {
+        max_fields: LOOM_RECORD_MAX_FIELDS,
+        max_pointer_bytes: MAX_POINTER_BYTES,
+        max_pointer_steps: 64,
+        max_provenance_text_bytes: 65536,
+        max_total_output_bytes: 1048576,
+    }
+}
+
+fn write_outputs(in output: RecordFiles) -> bool eff [Ffi[StdFs]] {
+    let wrote_source = handle Fail[IoError] in {
+        create_staged(
+            in SOURCE_OUTPUT.as_bytes(),
+            in output.source.as_slice(),
+            OWNER_READ_WRITE_MODE
+        );
+        true
+    } with {
+        return value => value,
+        raise(_error, _resume) => false,
+    };
+    if !wrote_source {
+        return false;
+    }
+    let wrote_map = handle Fail[IoError] in {
+        create_staged(
+            in MAP_OUTPUT.as_bytes(),
+            in output.source_map.as_slice(),
+            OWNER_READ_WRITE_MODE
+        );
+        true
+    } with {
+        return value => value,
+        raise(_error, _resume) => false,
+    };
+    if !wrote_map {
+        remove_staged(in SOURCE_OUTPUT.as_bytes());
+    }
+    wrote_map
+}
+
+// A build invocation selects one supported record by its JSON Pointer.
+// Reads are limited to regular files under the sandbox's input mount.
+pub fn compile_record_step(
+    family: Family,
+    in expected_entry: Str,
+    in entry: String,
+    in source: String,
+    in pointer: String,
+    in name: String
+) -> u32 eff [Ffi[StdFs]] {
+    if !entry.as_bytes().eq(in expected_entry.as_bytes())
+        || !valid_guest_path(in source.as_bytes())
+        || pointer.len() > MAX_POINTER_BYTES
+        || !identifier(in name.as_bytes())
+    {
+        return STEP_FAILURE;
+    }
+    let read = handle Fail[IoError] in {
+        read_nofollow_limit(in source.as_bytes(), MAX_INPUT_BYTES + 1)
+    } with {
+        return value => Option::Some(value),
+        raise(_error, _resume) => Option::None,
+    };
+    let opened = match read {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
+    if !opened.id.regular
+        || opened.id.size > MAX_INPUT_BYTES
+        || opened.bytes.len() != opened.id.size
+    {
+        return STEP_FAILURE;
+    }
+    let json_budget = budget();
+    if classify(in opened.bytes.as_slice(), json_budget) != Option::Some(family) {
+        return STEP_FAILURE;
+    }
+    let output = match emit_record_files(
+        in opened.bytes.as_slice(),
+        in pointer.as_bytes(),
+        in source.as_bytes(),
+        in name.as_bytes(),
+        json_budget,
+        file_limits()
+    ) {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
+    if write_outputs(in output) {
+        STEP_SUCCESS
+    } else {
+        STEP_FAILURE
+    }
+}

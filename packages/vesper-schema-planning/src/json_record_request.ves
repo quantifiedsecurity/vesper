@@ -1,0 +1,147 @@
+use self::build_request::{RequestFiles, prepare_request};
+use self::paths::{valid_guest_mount};
+use self::plan::{Plan, Span};
+
+const OPENAPI_PLUGIN: Str = "@vesper-codegen/openapi";
+const ASYNCAPI_PLUGIN: Str = "@vesper-codegen/asyncapi";
+const OPENAPI_ENTRY: Str = "compile-oas31";
+const ASYNCAPI_ENTRY: Str = "compile-asyncapi30";
+const EMIT_OPTION: Str = "emit";
+const SCHEMA_OPTION: Str = "schema";
+const RECORD_OPTION: Str = "record";
+const TYPE_OUTPUT: Str = "types";
+const RECORD_OPTION_COUNT: u64 = 3;
+const FRAGMENT_PREFIX: u8 = 35;
+pub const JSON_SOURCE_ARG: u64 = 0;
+pub const JSON_POINTER_ARG: u64 = 1;
+
+fn valid_span(span: Span, length: u64) -> bool {
+    span.start < span.end && span.end <= length
+}
+
+// The lifted ABI orders these arguments as source, pointer, and record name.
+pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
+    let step = plan.steps.try_get(index)?;
+    let text = plan.text.as_slice();
+    if !valid_span(step.plugin, text.len())
+        || !valid_span(step.entry, text.len())
+        || step.sources_start >= step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.options_start > step.options_end
+        || step.options_end > plan.options.len()
+        || wrapping_sub(step.options_end, step.options_start) != RECORD_OPTION_COUNT
+    {
+        return Option::None;
+    }
+    let plugin = text[step.plugin.start..step.plugin.end];
+    let entry = text[step.entry.start..step.entry.end];
+    if !(plugin.eq(in OPENAPI_PLUGIN.as_bytes()) && entry.eq(in OPENAPI_ENTRY.as_bytes()))
+        && !(plugin.eq(in ASYNCAPI_PLUGIN.as_bytes()) && entry.eq(in ASYNCAPI_ENTRY.as_bytes()))
+    {
+        return Option::None;
+    }
+    let source = plan.sources.try_get(step.sources_start)?;
+    if !valid_span(source, text.len()) || !valid_guest_mount(in text[source.start..source.end]) {
+        return Option::None;
+    }
+    let mut emit = false;
+    let mut schema: Option[Span] = Option::None;
+    let mut record: Option[Span] = Option::None;
+    for i in step.options_start..step.options_end {
+        let item = plan.options.try_get(i)?;
+        if !valid_span(item.name, text.len()) || !valid_span(item.value, text.len()) {
+            return Option::None;
+        }
+        let key = text[item.name.start..item.name.end];
+        if key.eq(in EMIT_OPTION.as_bytes())
+            && !emit
+            && text[item.value.start..item.value.end].eq(in TYPE_OUTPUT.as_bytes())
+        {
+            emit = true;
+        } else if key.eq(in SCHEMA_OPTION.as_bytes())
+            && schema == Option::None
+            && text.try_get(item.value.start) == Option::Some(FRAGMENT_PREFIX)
+        {
+            schema = Option::Some(item.value);
+        } else if key.eq(in RECORD_OPTION.as_bytes()) && record == Option::None {
+            record = Option::Some(item.value);
+        } else {
+            return Option::None;
+        }
+    }
+    if !emit {
+        return Option::None;
+    }
+    let mut args = ChunkSeq::new[Span]();
+    args.push(source);
+    args.push(schema?);
+    args.push(record?);
+    Option::Some(args)
+}
+
+// The guest checks the document family, resolves the pointer, and validates
+// the Vesper record name against the schema compiler's identifier rules.
+pub fn prepare_json_record_request(
+    in plan: Plan,
+    step_index: u64,
+    in package_dir: Slice[u8],
+    in resolved_plugin: Slice[u8],
+    in expected_component_id: Slice[u8],
+    in component: Slice[u8],
+    max_component_bytes: u64,
+    max_request_bytes: u64
+) -> Option[RequestFiles] {
+    let args = record_arguments(in plan, step_index)?;
+    prepare_request(
+        in plan,
+        step_index,
+        in package_dir,
+        in args.as_slice(),
+        in resolved_plugin,
+        in expected_component_id,
+        in component,
+        max_component_bytes,
+        max_request_bytes
+    )
+}
+
+test {
+    use self::plan::{read_plan};
+
+    fn argument_is(in plan: Plan, in args: ChunkSeq[Span], i: u64, in expected: Str) -> bool {
+        match args.try_get(i) {
+            Option::Some(span) => plan.text[span.start..span.end].eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_json_record_arguments_follow_the_guest_abi() -> bool {
+        let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/openapi\"={version=\"^0.1\",wasm_step=true}\n[[codegen]]\nname=\"item\"\nplugin=\"@vesper-codegen/openapi\"\nentry=\"compile-oas31\"\nmount_module=\"gen::item\"\nfuel_limit=3000000\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/schema\"}]\nsources=[\"/in/schema/item.json\"]\nemits_effects=[]\noptions={record=\"Item\",schema=\"#/components/schemas/Item\",emit=\"types\"}\n";
+        let mut plan = match read_plan(in source.as_bytes(), 1024, 1, 8, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let args = match record_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if args.len() != 3
+            || !argument_is(in plan, in args, 0, in "/in/schema/item.json")
+            || !argument_is(in plan, in args, 1, in "#/components/schemas/Item")
+            || !argument_is(in plan, in args, 2, in "Item")
+        {
+            return false;
+        }
+        let mut bad = match plan.steps.try_get(0) {
+            Option::Some(step) => step,
+            Option::None => return false,
+        };
+        bad.entry = bad.plugin;
+        plan.steps.try_set(0, bad);
+        match record_arguments(in plan, 0) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+}
