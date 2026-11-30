@@ -8,8 +8,8 @@ use vesper::{
     forge_frontend::Stage,
 };
 
-const KEEP: &str = include_str!("fixtures/source_macros/keep.ves");
-const PURE_ROW: &str = include_str!("fixtures/source_macros/pure_declared_row.ves");
+const KEEP: &str = include_str!("../fixtures/source_macros/keep.ves");
+const PURE_ROW: &str = include_str!("../fixtures/source_macros/pure_declared_row.ves");
 
 #[salsa::db]
 #[derive(Clone)]
@@ -109,7 +109,7 @@ fn same_header_helper_body_change_reruns_actual_authority_gate() {
 #[test]
 fn comment_and_definition_edits_refresh_current_hashes_maps_and_audits() {
     let mut db = ObservedDatabase::new();
-    let source = include_str!("fixtures/source_macros/repeated.ves");
+    let source = include_str!("../fixtures/source_macros/repeated.ves");
     let file = SourceFile::new(&db, source.into());
     let old = preview(&db, file).outcome().unwrap();
     db.take_executions();
@@ -181,7 +181,7 @@ fn comment_and_definition_edits_refresh_current_hashes_maps_and_audits() {
 #[test]
 fn linear_duplication_and_leaks_remain_actual_checker_refusals() {
     let db = ObservedDatabase::new();
-    let duplicate = include_str!("fixtures/source_macros/linear_duplicate.ves");
+    let duplicate = include_str!("../fixtures/source_macros/linear_duplicate.ves");
     let leak = "linear struct Tx {} fn make()->Tx{Tx{}} macro lose($x:expr)->expr{quote{0}} fn main()->i64{let tx=make();lose!(tx)}";
     for (source, code) in [(duplicate, "E0303"), (leak, "E0302")] {
         let file = SourceFile::new(&db, source.into());
