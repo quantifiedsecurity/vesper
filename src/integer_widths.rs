@@ -36,7 +36,8 @@
 //! widening and `mul_wide` only ([`checked_builtin`]).
 use crate::ast::*;
 use crate::numeric::IntegerKind;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 fn item_end(item: &Item) -> usize {
     match item {
@@ -80,27 +81,58 @@ pub(crate) fn prelude(module: &Module, after: usize) -> Module {
     {
         used.insert(MUL_WIDE.to_string());
     }
-    let source: String = used
+    static PARSED: PreludeCache = LazyLock::new(Default::default);
+    let sources = used
         .iter()
         .filter(|n| !defined.contains(*n))
         .filter_map(|n| {
-            crate::numeric::byte_order_source(n)
+            let text = crate::numeric::byte_order_source(n)
                 .or_else(|| wide_source(n))
                 .or_else(|| bit_source(n))
-                .or_else(|| checked_source(n))
-        })
-        .map(|f| f + "\n")
-        .collect();
-    if source.is_empty() {
-        return Module::default();
+                .or_else(|| checked_source(n))?;
+            Some((n.as_str(), text))
+        });
+    cached_prelude(&PARSED, sources, end + 1)
+}
+
+pub(crate) type PreludeCache = LazyLock<Mutex<BTreeMap<String, Arc<Module>>>>;
+
+/// Assemble a module from the finite set of named intrinsic fragments.
+/// Each fragment keeps its original offsets in the cache. Rebasing by the
+/// source length plus its separator preserves the concatenated layout.
+pub(crate) fn cached_prelude<'a, S: AsRef<str>>(
+    cache: &PreludeCache,
+    sources: impl Iterator<Item = (&'a str, S)>,
+    mut base: usize,
+) -> Module {
+    let mut prelude = Module::default();
+    for (name, source) in sources {
+        let source = source.as_ref();
+        let fragment = {
+            let mut cache = cache.lock().unwrap();
+            if let Some(fragment) = cache.get(name) {
+                Arc::clone(fragment)
+            } else {
+                let parsed = parse_at(&format!("{source}\n"), 0);
+                debug_assert!(
+                    parsed.diagnostics.is_empty(),
+                    "generated prelude {name}: {:?}",
+                    parsed.diagnostics
+                );
+                let fragment = Arc::new(parsed.module);
+                cache.insert(name.to_owned(), Arc::clone(&fragment));
+                fragment
+            }
+        };
+        prelude
+            .items
+            .extend(fragment.items.iter().cloned().map(|mut item| {
+                shift_spans(&mut item, base);
+                item
+            }));
+        base += source.len() + 1;
     }
-    let parsed = parse_at(&source, end + 1);
-    debug_assert!(
-        parsed.diagnostics.is_empty(),
-        "byte-order prelude: {:?}",
-        parsed.diagnostics
-    );
-    parsed.module
+    prelude
 }
 
 /// Whether `t` mentions `i128` or `u128` (SH2 lane 2, #1174).
@@ -493,6 +525,54 @@ pub(crate) fn lower_bit_builtin_calls(
             {
                 *pass = Pass::Sink;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_numeric_fragments_keep_concatenated_spans() {
+        let cache = PreludeCache::new(Default::default);
+        let wide = wide_source(MUL_WIDE).unwrap();
+        let checked_name = "checked_mul_u64";
+        let checked = checked_source(checked_name).unwrap();
+        let float_name = "sin_f64";
+        let float = crate::numeric::float::transcendental_source(float_name).unwrap();
+        for (base, fragments) in [
+            (
+                71,
+                [
+                    (MUL_WIDE, wide.as_str()),
+                    (checked_name, checked.as_str()),
+                    (float_name, float),
+                ],
+            ),
+            (
+                23,
+                [
+                    (float_name, float),
+                    (checked_name, checked.as_str()),
+                    (MUL_WIDE, wide.as_str()),
+                ],
+            ),
+        ] {
+            let source: String = fragments
+                .iter()
+                .map(|(_, text)| format!("{text}\n"))
+                .collect();
+            let expected = parse_at(&source, base);
+            assert!(
+                expected.diagnostics.is_empty(),
+                "{:?}",
+                expected.diagnostics
+            );
+            assert_eq!(
+                cached_prelude(&cache, fragments.into_iter(), base),
+                expected.module
+            );
         }
     }
 }
