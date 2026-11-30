@@ -4,26 +4,26 @@
 use crate::{ast::*, check::World};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Layout {
     pub ty: Type,
     pub size: u32,
     pub kind: LayoutKind,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub enum LayoutKind {
     Scalar,
     Product(Vec<LayoutField>),
     Enum(Vec<LayoutVariant>),
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct LayoutField {
     pub name: String,
     pub ty: Type,
     pub offset: i32,
     pub layout: Box<Layout>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct LayoutVariant {
     pub name: String,
     pub fields: Vec<LayoutField>,
