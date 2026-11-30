@@ -1,0 +1,178 @@
+// Bounded model-guided ground EUF refutation. Theory lemmas and the final
+// propositional proof are checked again against the caller's exact inputs.
+// This is a restart-based bridge, not incremental CDCL(T).
+use @vesper/cert::theory::{Terms, Lemma, Refutation, check_many};
+use @vesper/cert::euf::check_horn_lemma;
+use self::dpll::LITERAL_RADIX;
+use self::euf::prove_horn;
+
+const MAX_LEMMAS: u64 = 256;
+
+pub struct Witness {
+    pub lemmas: ChunkSeq[Lemma],
+    pub refutation: Refutation,
+}
+
+// `lemma_limit` bounds the number of model refinements; theory and search
+// budgets apply independently to each attempt. None includes satisfiable,
+// unsupported, invalid, and exhausted cases and never asserts a result.
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in terms: Terms,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    if lemma_limit > MAX_LEMMAS {
+        return Option::None;
+    }
+    let mut variables: u64 = 0;
+    for i in 0..input.len() {
+        let variable = input.try_get(i).unwrap_or(0) / LITERAL_RADIX;
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let mut literals = ChunkSeq::new[u64]();
+    literals.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    let mut lemmas = ChunkSeq::new[Lemma]();
+    loop {
+        let searched = self::cdcl::search(in literals, in offsets, variables, search_budget);
+        if searched.status == self::cdcl::UNSAT {
+            let proof = match searched.proof {
+                Option::Some(p) => p,
+                Option::None => return Option::None
+            };
+            let refutation = Refutation {
+                literals: proof.literals,
+                offsets: proof.offsets,
+                hints: proof.hints,
+                hint_offsets: proof.hint_offsets
+            };
+            if !check_many(in input, in input_offsets, in terms, in lemmas, in refutation) {
+                return Option::None;
+            }
+            return Option::Some(Witness { lemmas: lemmas, refutation: refutation });
+        }
+        if searched.status != self::cdcl::SAT || lemmas.len() >= lemma_limit {
+            return Option::None;
+        }
+        let mut premises = ChunkSeq::new[u64]();
+        let mut goals = ChunkSeq::new[u64]();
+        for atom in 0..terms.atom_left.len() {
+            match searched.model.try_get(atom) {
+                Option::Some(v) => {
+                    let positive = wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX);
+                    if v == 1 {
+                        premises.push(wrapping_add(positive, 1));
+                    } else {
+                        goals.push(positive);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        let mut learned = false;
+        for i in 0..goals.len() {
+            let mut clause = ChunkSeq::new[u64]();
+            clause.extend(in premises.as_slice());
+            clause.push(goals.try_get(i).unwrap_or(0));
+            let equality = match prove_horn(
+                in terms.symbols,
+                in terms.offsets,
+                in terms.children,
+                in terms.atom_left,
+                in terms.atom_right,
+                in clause,
+                theory_budget
+            ) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            let lemma = Lemma {
+                clause: clause,
+                rules: equality.rules,
+                left: equality.left,
+                right: equality.right,
+                ref_a: equality.ref_a,
+                ref_b: equality.ref_b
+            };
+            if !check_horn_lemma(
+                in terms.symbols,
+                in terms.offsets,
+                in terms.children,
+                in terms.atom_left,
+                in terms.atom_right,
+                in lemma.clause,
+                in lemma.rules,
+                in lemma.left,
+                in lemma.right,
+                in lemma.ref_a,
+                in lemma.ref_b
+            ) {
+                return Option::None;
+            }
+            literals.extend(in lemma.clause.as_slice());
+            offsets.push(literals.len());
+            lemmas.push(lemma);
+            learned = true;
+            break;
+        }
+        if !learned {
+            return Option::None;
+        }
+    }
+}
+
+test {
+    fn test_refines_multiple_theory_models() -> bool {
+        // Both atoms are reflexive, but the CNF requires at least one false.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut terms = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        terms.symbols.push(10);
+        terms.symbols.push(11);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.atom_left.push(0);
+        terms.atom_left.push(1);
+        terms.atom_right.push(0);
+        terms.atom_right.push(1);
+        if refute(in input, in offsets, in terms, 1, 1000, 1024) != Option::None {
+            return false;
+        }
+        let mut satisfiable = ChunkSeq::new[u64]();
+        satisfiable.push(2);
+        let mut one = ChunkSeq::new[u64]();
+        one.push(0);
+        one.push(1);
+        if refute(in satisfiable, in one, in terms, 8, 1000, 1024) != Option::None {
+            return false;
+        }
+        let witness = match refute(in input, in offsets, in terms, 8, 1000, 1024) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        if witness.lemmas.len() < 2
+            || !check_many(in input, in offsets, in terms, in witness.lemmas, in witness.refutation)
+        {
+            return false;
+        }
+        let ok = terms.atom_right.try_set(1, 0);
+        !check_many(in input, in offsets, in terms, in witness.lemmas, in witness.refutation)
+    }
+}

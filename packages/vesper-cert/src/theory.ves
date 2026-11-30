@@ -1,4 +1,4 @@
-// Replay a propositional refutation after checking one Horn EUF lemma.
+// Replay a propositional refutation after checking Horn EUF lemmas.
 // `atoms` must be the trusted VC mapping of propositional variables to term
 // equalities. This is an initial bridge, not general CDCL(T) proof replay.
 use self::check_refutation;
@@ -82,8 +82,138 @@ pub fn check(
     )
 }
 
+// Replay a refutation after independently validating every EUF lemma against
+// the caller's term and atom mapping. Lemmas are appended in the supplied
+// order, so propositional hint indices are bound to that exact sequence.
+pub fn check_many(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in terms: Terms,
+    in lemmas: ChunkSeq[Lemma],
+    in proof: Refutation
+) -> bool {
+    if input_offsets.len() == 0 || input_offsets.try_get(0).unwrap_or(1) != 0 {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..input_offsets.len() {
+        let end = input_offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > input.len() {
+            return false;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return false;
+    }
+    let mut extended = ChunkSeq::new[u64]();
+    extended.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    for i in 0..lemmas.len() {
+        match lemmas.try_get(i) {
+            Option::Some(lemma) => {
+                if !check_horn_lemma(
+                    in terms.symbols,
+                    in terms.offsets,
+                    in terms.children,
+                    in terms.atom_left,
+                    in terms.atom_right,
+                    in lemma.clause,
+                    in lemma.rules,
+                    in lemma.left,
+                    in lemma.right,
+                    in lemma.ref_a,
+                    in lemma.ref_b
+                ) {
+                    return false;
+                }
+                extended.extend(in lemma.clause.as_slice());
+                offsets.push(extended.len());
+            },
+            Option::None => return false,
+        }
+    }
+    check_refutation(
+        in extended,
+        in offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    )
+}
+
 test {
     use self::euf::{ASSUME, CONG};
+
+    fn reflexive_lemma(atom: u64, term: u64) -> Lemma {
+        let mut clause = ChunkSeq::new[u64]();
+        clause.push(atom);
+        let mut rules = ChunkSeq::new[u64]();
+        rules.push(self::euf::REFL);
+        let mut left = ChunkSeq::new[u64]();
+        left.push(term);
+        let mut right = ChunkSeq::new[u64]();
+        right.push(term);
+        let mut ref_a = ChunkSeq::new[u64]();
+        ref_a.push(0);
+        let mut ref_b = ChunkSeq::new[u64]();
+        ref_b.push(0);
+        Lemma { clause: clause, rules: rules, left: left, right: right, ref_a: ref_a, ref_b: ref_b }
+    }
+
+    fn test_multiple_lemmas_are_checked_and_bound() -> bool {
+        // Two independent reflexive equalities contradict !e1 or !e2.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut terms = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        terms.symbols.push(10);
+        terms.symbols.push(11);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.offsets.push(0);
+        terms.atom_left.push(0);
+        terms.atom_left.push(1);
+        terms.atom_right.push(0);
+        terms.atom_right.push(1);
+        let mut lemmas = ChunkSeq::new[Lemma]();
+        lemmas.push(reflexive_lemma(2, 0));
+        lemmas.push(reflexive_lemma(4, 1));
+        let mut proof = Refutation {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hints.push(0);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if !check_many(in input, in offsets, in terms, in lemmas, in proof) {
+            return false;
+        }
+        let ok = terms.atom_right.try_set(1, 0);
+        if check_many(in input, in offsets, in terms, in lemmas, in proof) {
+            return false;
+        }
+        let ok = terms.atom_right.try_set(1, 1);
+        lemmas.truncate(1);
+        !check_many(in input, in offsets, in terms, in lemmas, in proof)
+    }
 
     fn test_euf_lemma_and_propositional_conflict() -> bool {
         // a=b and f(a)!=f(b) conflict by congruence.
