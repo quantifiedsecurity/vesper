@@ -21,17 +21,12 @@ use self::host::{
     iface_imports_needed, instance_type, lower_is_drop, lower_is_indirect, lower_kind, lower_ok,
     lower_uses_realloc, lower_uses_utf8, needs_descriptor_alias, put_decimal, read_core, shim_module
 };
-use self::wit::{Wit, Ty, Def, Field, Func, ty_at, def_at, field_at, func_at, arg_at, text_at};
-
-// wit.ves's constants (a `use` of a constant is not read by the Vesper
-// package assembler yet, so they are repeated here).
-const NONE32: u32 = 4294967295;
-const T_PRIM: u8 = 0;
-const T_TUPLE: u8 = 1;
-const T_NAMED: u8 = 2;
-const T_UNIT_RESULT: u8 = 3;
-const D_RECORD: u8 = 0;
-const P_STRING: u8 = 115;
+use self::wit::{
+    Wit, Ty, Def, Field, Func, ty_at, def_at, field_at, func_at, arg_at, text_at, NONE32, T_PRIM,
+    T_TUPLE, T_NAMED, T_RESULT, T_LIST, T_OPTION, D_RECORD, D_VARIANT, D_ENUM, P_STRING,
+    EXPORT_RUN as I_RUN, SANDBOX_STEP_NAME
+};
+use self::sandbox_adapter::{sandbox_adapter_module, ADAPTER_GUEST_IMPORT};
 
 const NONE8: u8 = 255;
 
@@ -78,9 +73,14 @@ const SORT_INSTANCE: u8 = 5;
 // Type constructors.
 const TY_RECORD: u8 = 114;
 const TY_VARIANT: u8 = 113;
+const TY_LIST: u8 = 112;
 const TY_TUPLE: u8 = 111;
+const TY_ENUM: u8 = 109;
+const TY_OPTION: u8 = 107;
 const TY_RESULT: u8 = 106;
 const TY_FUNC: u8 = 64;
+const MAX_FLAT_PARAMS: u64 = 16;
+const SANDBOX_ADAPTER_NAME: Str = "sandbox-adapter";
 
 // Canonical options.
 const OPT_UTF8: u8 = 0;
@@ -108,7 +108,6 @@ const M_IMPORT: u8 = 1;
 const M_EXPORT: u8 = 2;
 
 // The interfaces the backend's world exports (`Wit::exports`).
-const I_RUN: u8 = 0;
 
 fn byte(in bytes: Slice[u8], i: u64) -> u8 {
     match bytes.try_get(i) {
@@ -273,7 +272,9 @@ impl B {
                     if row.ns == ns {
                         uleb(inout r#out, widen_u64(row.index));
                         uleb(inout r#out, row.name_len);
-                        r#out.extend(in self.text[row.name_start..add(row.name_start, row.name_len)]);
+                        r#out.extend(
+                            in self.text[row.name_start..add(row.name_start, row.name_len)]
+                        );
                     }
                 },
                 Option::None => {},
@@ -395,7 +396,13 @@ fn mapped(in encoder: E, ty_row: u32) -> u32 {
 }
 
 // The value type of row `ty_row` (defining it first if needed).
-fn valtype(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32, inout r#out: ChunkSeq[u8]) {
+fn valtype(
+    inout encoder: E,
+    inout builder: B,
+    in wit: Wit,
+    ty_row: u32,
+    inout r#out: ChunkSeq[u8]
+) {
     let ty = ty_at(in wit, ty_row);
     if ty.kind == T_PRIM {
         r#out.push(wrapping_u8(ty.data));
@@ -403,6 +410,21 @@ fn valtype(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32, inout r
     }
     let type_index = index(inout encoder, inout builder, in wit, ty_row);
     sleb_index(inout r#out, type_index);
+}
+
+fn put_optional_type(
+    inout encoder: E,
+    inout builder: B,
+    in wit: Wit,
+    ty: u32,
+    inout output: ChunkSeq[u8]
+) {
+    if ty == NONE32 {
+        output.push(0);
+    } else {
+        output.push(1);
+        valtype(inout encoder, inout builder, in wit, ty, inout output);
+    }
 }
 
 // `encode_valtype` for a non-primitive row: its index in this space.
@@ -425,14 +447,27 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
                 inout body
             );
         }
-    } else if ty.kind == T_UNIT_RESULT {
+    } else if ty.kind == T_LIST || ty.kind == T_OPTION {
+        body.push(
+            if ty.kind == T_LIST {
+                TY_LIST
+            } else {
+                TY_OPTION
+            }
+        );
+        valtype(inout encoder, inout builder, in wit, wrapping_u32(ty.data), inout body);
+    } else if ty.kind == T_RESULT {
         body.push(TY_RESULT);
-        body.push(0);
-        body.push(0);
+        let ok = wrapping_u32(ty.data);
+        let err = wrapping_u32(ty.elem_count);
+        put_optional_type(inout encoder, inout builder, in wit, ok, inout body);
+        put_optional_type(inout encoder, inout builder, in wit, err, inout body);
     } else {
         let def = def_at(in wit, ty.data);
         if def.kind == D_RECORD {
             body.push(TY_RECORD);
+        } else if def.kind == D_ENUM {
+            body.push(TY_ENUM);
         } else {
             body.push(TY_VARIANT);
         }
@@ -442,13 +477,8 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
             put_name(inout body, in wit, field.name_start, field.name_len);
             if def.kind == D_RECORD {
                 valtype(inout encoder, inout builder, in wit, field.ty, inout body);
-            } else {
-                if field.ty == NONE32 {
-                    body.push(0);
-                } else {
-                    body.push(1);
-                    valtype(inout encoder, inout builder, in wit, field.ty, inout body);
-                }
+            } else if def.kind == D_VARIANT {
+                put_optional_type(inout encoder, inout builder, in wit, field.ty, inout body);
                 // no `refines`
                 body.push(0);
             }
@@ -561,6 +591,9 @@ fn func_type(inout encoder: E, inout builder: B, in wit: Wit, f: u64) -> u32 {
 
 // Flat core values of row `ty_row` in the canonical ABI.
 fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
+    if ty_row == NONE32 {
+        return 0;
+    }
     let ty = ty_at(in wit, ty_row);
     if depth > 64 {
         return 2;
@@ -571,8 +604,16 @@ fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
         }
         return 1;
     }
-    if ty.kind == T_UNIT_RESULT {
-        return 1;
+    if ty.kind == T_LIST {
+        return 2;
+    }
+    if ty.kind == T_OPTION {
+        return inc(flat(in wit, wrapping_u32(ty.data), inc(depth)));
+    }
+    if ty.kind == T_RESULT {
+        let ok = flat(in wit, wrapping_u32(ty.data), inc(depth));
+        let err = flat(in wit, wrapping_u32(ty.elem_count), inc(depth));
+        return inc(if ok > err { ok } else { err });
     }
     if ty.kind == T_TUPLE {
         let mut total: u64 = 0;
@@ -601,7 +642,12 @@ fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
     }
 }
 
-fn has_string(in wit: Wit, ty_row: u32, depth: u64) -> bool {
+// Lists always need linear memory. UTF-8 encoding is needed only when
+// the type contains a string, including inside a list element.
+fn has_data(in wit: Wit, ty_row: u32, depth: u64, string_only: bool) -> bool {
+    if ty_row == NONE32 {
+        return false;
+    }
     let ty = ty_at(in wit, ty_row);
     if depth > 64 {
         return true;
@@ -609,12 +655,17 @@ fn has_string(in wit: Wit, ty_row: u32, depth: u64) -> bool {
     if ty.kind == T_PRIM {
         return wrapping_u8(ty.data) == P_STRING;
     }
-    if ty.kind == T_UNIT_RESULT {
-        return false;
+    if ty.kind == T_LIST || ty.kind == T_OPTION {
+        return (ty.kind == T_LIST && !string_only)
+            || has_data(in wit, wrapping_u32(ty.data), inc(depth), string_only);
+    }
+    if ty.kind == T_RESULT {
+        return has_data(in wit, wrapping_u32(ty.data), inc(depth), string_only)
+            || has_data(in wit, wrapping_u32(ty.elem_count), inc(depth), string_only);
     }
     if ty.kind == T_TUPLE {
         for k in 0..ty.elem_count {
-            if has_string(in wit, arg_at(in wit, add(ty.data, k)), inc(depth)) {
+            if has_data(in wit, arg_at(in wit, add(ty.data, k)), inc(depth), string_only) {
                 return true;
             }
         }
@@ -623,7 +674,7 @@ fn has_string(in wit: Wit, ty_row: u32, depth: u64) -> bool {
     let def = def_at(in wit, ty.data);
     for k in 0..def.field_count {
         let field = field_at(in wit, add(def.field_start, k));
-        if field.ty != NONE32 && has_string(in wit, field.ty, inc(depth)) {
+        if has_data(in wit, field.ty, inc(depth), string_only) {
             return true;
         }
     }
@@ -650,9 +701,11 @@ fn iface(in wit: Wit, kind: u8) -> Iface {
     }
 }
 
-fn iface_name(kind: u8, inout r#out: ChunkSeq[u8]) {
+fn iface_name(in wit: Wit, kind: u8, inout r#out: ChunkSeq[u8]) {
     if kind == I_RUN {
         r#out.extend(in "wasi:cli/run@0.2.0".as_bytes());
+    } else if wit.sandbox {
+        r#out.extend(in SANDBOX_STEP_NAME.as_bytes());
     } else {
         r#out.extend(in "vesper:program/entry@0.1.0".as_bytes());
     }
@@ -662,9 +715,20 @@ fn defs_of(in wit: Wit, kind: u8) -> u64 {
     if kind == I_RUN { 0 } else { wit.defs.len() }
 }
 
-fn takes_string(in wit: Wit, func: Func) -> bool {
+fn takes_data(in wit: Wit, func: Func, string_only: bool) -> bool {
     for k in 0..func.param_count {
-        if has_string(in wit, field_at(in wit, add(func.param_start, k)).ty, 0) {
+        if has_data(in wit, field_at(in wit, add(func.param_start, k)).ty, 0, string_only) {
+            return true;
+        }
+    }
+    false
+}
+
+fn takes_indirect_args(in wit: Wit, func: Func) -> bool {
+    let mut slots: u64 = 0;
+    for k in 0..func.param_count {
+        slots = add(slots, flat(in wit, field_at(in wit, add(func.param_start, k)).ty, 0));
+        if slots > MAX_FLAT_PARAMS {
             return true;
         }
     }
@@ -727,6 +791,25 @@ pub fn encode_with_names(
     in wit: Wit,
     inout r#out: ChunkSeq[u8],
     keep_names: bool
+) -> u64 {
+    encode_component(in core, in wit, inout r#out, keep_names, false)
+}
+
+pub fn encode_sandbox_adapter(
+    in core: Slice[u8],
+    in wit: Wit,
+    inout r#out: ChunkSeq[u8],
+    keep_names: bool
+) -> u64 {
+    encode_component(in core, in wit, inout r#out, keep_names, true)
+}
+
+fn encode_component(
+    in core: Slice[u8],
+    in wit: Wit,
+    inout r#out: ChunkSeq[u8],
+    keep_names: bool,
+    adapt_sandbox: bool
 ) -> u64 {
     if wit.plugin {
         return encode_plugin(in core, in wit, inout r#out, keep_names);
@@ -1049,6 +1132,21 @@ pub fn encode_with_names(
         uleb(inout builder.section, widen_u64(shim_inst));
         builder.add(NS_CORE_INSTANCE, in "fixup".as_bytes());
     }
+    let export_inst = if adapt_sandbox {
+        let module = sandbox_adapter_module();
+        builder.raw(S_CORE_MODULE, in module.as_slice());
+        let index = builder.add(NS_CORE_MODULE, in SANDBOX_ADAPTER_NAME.as_bytes());
+        builder.item(S_CORE_INSTANCE);
+        builder.section.push(INSTANTIATE);
+        uleb(inout builder.section, widen_u64(index));
+        uleb(inout builder.section, 1);
+        put_str(inout builder.section, in ADAPTER_GUEST_IMPORT.as_bytes());
+        builder.section.push(CORE_INSTANCE);
+        uleb(inout builder.section, widen_u64(main_inst));
+        builder.add(NS_CORE_INSTANCE, in SANDBOX_ADAPTER_NAME.as_bytes())
+    } else {
+        main_inst
+    };
     for pos in 0..wit.exports.len() {
         let kind = match wit.exports.try_get(pos) {
             Option::Some(k) => k,
@@ -1059,7 +1157,7 @@ pub fn encode_with_names(
             inout root,
             in wit,
             iface(in wit, kind),
-            main_inst,
+            export_inst,
             mem,
             inout realloc
         );
@@ -1107,9 +1205,10 @@ fn encode_plugin(
     for func_row in wit.entry_start..wit.funcs.len() {
         let func = func_at(in wit, func_row);
         // The backend's plugin entry is fn(u32, u64) -> i64: no options.
-        if takes_string(in wit, func)
+        if takes_indirect_args(in wit, func)
+            || takes_data(in wit, func, false)
             || (func.result != NONE32
-                && (has_string(in wit, func.result, 0) || flat(in wit, func.result, 0) > 1))
+                && (has_data(in wit, func.result, 0, false) || flat(in wit, func.result, 0) > 1))
         {
             return X_PLUGIN;
         }
@@ -1160,7 +1259,7 @@ fn export_iface(
     inout realloc: u32
 ) {
     let mut full_name = ChunkSeq::new[u8]();
-    iface_name(iface_info.kind, inout full_name);
+    iface_name(in wit, iface_info.kind, inout full_name);
     // Instantiation arguments: (name, sort, index).
     let mut instance_args = ChunkSeq::new[u8]();
     let mut arg_count: u64 = 0;
@@ -1179,41 +1278,35 @@ fn export_iface(
         uleb(inout builder.section, widen_u64(main_inst));
         put_str(inout builder.section, in core_name.as_slice());
         let core_func = builder.add(NS_CORE_FUNC, in core_name.as_slice());
-        let string_params = takes_string(in wit, func);
-        let mut uses_strings = string_params;
-        if string_params && realloc == NONE32 {
+        let data_params = takes_indirect_args(in wit, func) || takes_data(in wit, func, false);
+        let uses_strings = takes_data(in wit, func, true) || has_data(in wit, func.result, 0, true);
+        if data_params && realloc == NONE32 {
             alias_core_export(inout builder, CORE_FUNC, main_inst, in "cabi_realloc".as_bytes());
             realloc = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
         }
-        let mut needs_memory = false;
-        if func.result != NONE32 {
-            if has_string(in wit, func.result, 0) {
-                uses_strings = true;
-            }
-            if flat(in wit, func.result, 0) > 1 {
-                needs_memory = true;
-            }
-        }
+        let needs_memory = data_params
+            || has_data(in wit, func.result, 0, false)
+            || flat(in wit, func.result, 0) > 1;
         builder.item(S_CANON);
         builder.section.push(0);
         builder.section.push(0);
         uleb(inout builder.section, widen_u64(core_func));
         let mut opt_count: u64 = 0;
-        if needs_memory || uses_strings {
+        if needs_memory {
             opt_count = inc(opt_count);
         }
-        if string_params {
+        if data_params {
             opt_count = inc(opt_count);
         }
         if uses_strings {
             opt_count = inc(opt_count);
         }
         uleb(inout builder.section, opt_count);
-        if needs_memory || uses_strings {
+        if needs_memory {
             builder.section.push(OPT_MEMORY);
             uleb(inout builder.section, widen_u64(mem));
         }
-        if string_params {
+        if data_params {
             builder.section.push(OPT_REALLOC);
             uleb(inout builder.section, widen_u64(realloc));
         }
@@ -1311,4 +1404,43 @@ fn put_import_func_name(inout r#out: ChunkSeq[u8], in wit: Wit, func: Func) {
     uleb(inout r#out, add(func.name_len, 12));
     r#out.extend(in "import-func-".as_bytes());
     r#out.extend(in wit.text[func.name_start..add(func.name_start, func.name_len)]);
+}
+
+test {
+    use self::wit::{parse};
+
+    fn test_sandbox_world_exports_the_versioned_step_interface() -> bool {
+        let text = "// Loom protocol\npackage vesper:sandbox@0.1.0; interface types { record request { values: list<u32> } } interface step { use types.{request}; protocol-version: func() -> u32; run: func(input: request) -> result; } world sandboxed-step { export step; }";
+        let wit = parse(in text.as_bytes());
+        let kind = match wit.exports.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut name = ChunkSeq::new[u8]();
+        iface_name(in wit, kind, inout name);
+        wit.err == 0
+            && wit.sandbox
+            && wit.exports.len() == 1
+            && iface(in wit, kind).func_count == 2
+            && name.as_slice().eq(in SANDBOX_STEP_NAME.as_bytes())
+    }
+
+    fn test_compound_wit_types_keep_result_arms_and_memory_requirements() -> bool {
+        let text = "package vesper:program@0.1.0; interface entry { enum %mode { busy, ready } review: func(%items: list<option<%mode>>) -> result<list<u32>, %mode>; fail: func() -> result<_, %mode>; other: func() -> result<list<u32>, string>; } world program { export entry; }";
+        let wit = parse(in text.as_bytes());
+        if wit.err != 0 || wit.defs.len() != 1 || def_at(in wit, 0).kind != D_ENUM {
+            return false;
+        }
+        let review = func_at(in wit, wit.entry_start);
+        let fail = func_at(in wit, inc(wit.entry_start));
+        let other = func_at(in wit, inc(inc(wit.entry_start)));
+        review.result != other.result
+            && flat(in wit, review.result, 0) == 3
+            && flat(in wit, fail.result, 0) == 2
+            && takes_data(in wit, review, false)
+            && !takes_data(in wit, review, true)
+            && has_data(in wit, review.result, 0, false)
+            && !has_data(in wit, review.result, 0, true)
+            && has_data(in wit, other.result, 0, true)
+    }
 }

@@ -1,0 +1,241 @@
+use self::host::{put_bytes, put_uleb, section, module_head};
+use self::wit::{SANDBOX_STEP_NAME};
+
+pub const ADAPTER_GUEST_IMPORT: Str = "guest";
+const GUEST_ENTRY: Str = "vesper:program/entry@0.1.0#main";
+const REALLOC_NAME: Str = "cabi_realloc";
+const MEMORY_NAME: Str = "memory";
+const CODE_FUNC: u8 = 96;
+const CODE_I32: u8 = 127;
+const KIND_FUNC: u8 = 0;
+const KIND_MEMORY: u8 = 2;
+const S_TYPE: u8 = 1;
+const S_IMPORT: u8 = 2;
+const S_FUNCTION: u8 = 3;
+const S_EXPORT: u8 = 7;
+const S_CODE: u8 = 10;
+const OP_I32_CONST: u8 = 65;
+const OP_GET: u8 = 32;
+const OP_SET: u8 = 33;
+const OP_LOAD: u8 = 40;
+const OP_STORE8: u8 = 58;
+const OP_IF: u8 = 4;
+const OP_ELSE: u8 = 5;
+const OP_END: u8 = 11;
+const OP_CALL: u8 = 16;
+const OP_EQZ: u8 = 69;
+const OP_NE: u8 = 71;
+const OP_LT_U: u8 = 73;
+const OP_GT_U: u8 = 75;
+const OP_OR: u8 = 114;
+const OP_PREFIX: u8 = 252;
+const BULK_FILL: u8 = 11;
+
+const PROTOCOL_VERSION: u8 = 1;
+const INVALID_INVOCATION: u8 = 1;
+const PROTOCOL_ARG: u8 = 0;
+const STEP_ARG: u8 = 1;
+const ENTRY_PTR: u8 = 2;
+const ENTRY_LEN: u8 = 3;
+const ARGS_PTR: u8 = 4;
+const ARGS_LEN: u8 = 5;
+const TOKENS_LEN: u8 = 7;
+const STATUS_LOCAL: u8 = 8;
+const RESULT_LOCAL: u8 = 9;
+const REQUIRED_ARGS: u8 = 2;
+const MAX_ARGS: u8 = 3;
+const SOURCE_ARG_OFFSET: u8 = 0;
+const PROFILE_ARG_OFFSET: u8 = 8;
+const POLICY_ARG_OFFSET: u8 = 16;
+const STRING_LENGTH_OFFSET: u8 = 4;
+const I32_ALIGNMENT: u8 = 4;
+const I32_ALIGN_EXPONENT: u8 = 2;
+// A result discriminant, padding, and four empty pointer/length pairs.
+const RESULT_BYTES: u8 = 36;
+const FLAT_STEP_PARAMS: u64 = 8;
+const REALLOC_PARAMS: u64 = 4;
+const TYPE_COUNT: u8 = 3;
+const IMPORT_COUNT: u8 = 3;
+const EXPORT_COUNT: u8 = 3;
+const DEFINED_FUNCTIONS: u8 = 2;
+const MEMORY_LIMITS_MIN_ONLY: u8 = 0;
+const MIN_MEMORY_PAGES: u8 = 1;
+
+const T_FLAT_ENTRY: u8 = 0;
+const T_REALLOC: u8 = 1;
+const T_PROTOCOL: u8 = 2;
+const F_GUEST_ENTRY: u8 = 0;
+const F_REALLOC: u8 = 1;
+const F_PROTOCOL: u8 = 2;
+const F_RUN: u8 = 3;
+
+fn signature(inout output: ChunkSeq[u8], params: u64) {
+    output.push(CODE_FUNC);
+    put_uleb(inout output, params);
+    for _ in 0..params {
+        output.push(CODE_I32);
+    }
+    output.push(1);
+    output.push(CODE_I32);
+}
+
+fn guest_import(inout output: ChunkSeq[u8], in name: Slice[u8], kind: u8) {
+    put_bytes(inout output, in ADAPTER_GUEST_IMPORT.as_bytes());
+    put_bytes(inout output, in name);
+    output.push(kind);
+}
+
+fn export_fn(inout output: ChunkSeq[u8], in name: Slice[u8], index: u8) {
+    put_bytes(inout output, in name);
+    output.push(KIND_FUNC);
+    output.push(index);
+}
+
+fn export_step_fn(inout output: ChunkSeq[u8], in name: Slice[u8], index: u8) {
+    let mut full = ChunkSeq::new[u8]();
+    full.extend(in SANDBOX_STEP_NAME.as_bytes());
+    full.push(b'#');
+    full.extend(in name);
+    export_fn(inout output, in full.as_slice(), index);
+}
+
+fn op(inout code: ChunkSeq[u8], instruction: u8, operand: u8) {
+    code.push(instruction);
+    code.push(operand);
+}
+
+fn load_arg(inout code: ChunkSeq[u8], offset: u8) {
+    op(inout code, OP_GET, ARGS_PTR);
+    op(inout code, OP_LOAD, I32_ALIGN_EXPONENT);
+    code.push(offset);
+}
+
+fn run_body() -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    // Local declaration vector: one group of two i32 locals.
+    code.push(1);
+    code.push(2);
+    code.push(CODE_I32);
+    op(inout code, OP_GET, PROTOCOL_ARG);
+    op(inout code, OP_I32_CONST, PROTOCOL_VERSION);
+    code.push(OP_NE);
+    op(inout code, OP_GET, STEP_ARG);
+    code.push(OP_OR);
+    op(inout code, OP_GET, TOKENS_LEN);
+    code.push(OP_OR);
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, REQUIRED_ARGS);
+    code.push(OP_LT_U);
+    code.push(OP_OR);
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, MAX_ARGS);
+    code.push(OP_GT_U);
+    code.push(OP_OR);
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, MAX_ARGS);
+    code.push(OP_NE);
+    op(inout code, OP_IF, CODE_I32);
+    op(inout code, OP_I32_CONST, 0);
+    code.push(OP_ELSE);
+    load_arg(inout code, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET);
+    code.push(OP_EQZ);
+    code.push(OP_END);
+    code.push(OP_OR);
+    op(inout code, OP_IF, CODE_I32);
+    op(inout code, OP_I32_CONST, INVALID_INVOCATION);
+    code.push(OP_ELSE);
+    op(inout code, OP_GET, ENTRY_PTR);
+    op(inout code, OP_GET, ENTRY_LEN);
+    load_arg(inout code, SOURCE_ARG_OFFSET);
+    load_arg(inout code, SOURCE_ARG_OFFSET + STRING_LENGTH_OFFSET);
+    load_arg(inout code, PROFILE_ARG_OFFSET);
+    load_arg(inout code, PROFILE_ARG_OFFSET + STRING_LENGTH_OFFSET);
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, REQUIRED_ARGS);
+    code.push(OP_NE);
+    op(inout code, OP_IF, CODE_I32);
+    load_arg(inout code, POLICY_ARG_OFFSET);
+    code.push(OP_ELSE);
+    op(inout code, OP_I32_CONST, 0);
+    code.push(OP_END);
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, REQUIRED_ARGS);
+    code.push(OP_NE);
+    op(inout code, OP_IF, CODE_I32);
+    load_arg(inout code, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET);
+    code.push(OP_ELSE);
+    op(inout code, OP_I32_CONST, 0);
+    code.push(OP_END);
+    op(inout code, OP_CALL, F_GUEST_ENTRY);
+    code.push(OP_END);
+    op(inout code, OP_SET, STATUS_LOCAL);
+
+    op(inout code, OP_I32_CONST, 0);
+    op(inout code, OP_I32_CONST, 0);
+    op(inout code, OP_I32_CONST, I32_ALIGNMENT);
+    op(inout code, OP_I32_CONST, RESULT_BYTES);
+    op(inout code, OP_CALL, F_REALLOC);
+    op(inout code, OP_SET, RESULT_LOCAL);
+    op(inout code, OP_GET, RESULT_LOCAL);
+    op(inout code, OP_I32_CONST, 0);
+    op(inout code, OP_I32_CONST, RESULT_BYTES);
+    op(inout code, OP_PREFIX, BULK_FILL);
+    code.push(0);
+    op(inout code, OP_GET, RESULT_LOCAL);
+    op(inout code, OP_GET, STATUS_LOCAL);
+    code.push(OP_EQZ);
+    code.push(OP_EQZ);
+    op(inout code, OP_STORE8, 0);
+    code.push(0);
+    op(inout code, OP_GET, RESULT_LOCAL);
+    code.push(OP_END);
+    code
+}
+
+// Bridge the canonical step ABI to the command entry's four string
+// arguments and u32 status. Both modules share the guest's linear memory.
+pub fn sandbox_adapter_module() -> ChunkSeq[u8] {
+    let mut output = ChunkSeq::new[u8]();
+    module_head(inout output);
+    let mut body = ChunkSeq::new[u8]();
+    body.push(TYPE_COUNT);
+    signature(inout body, FLAT_STEP_PARAMS);
+    signature(inout body, REALLOC_PARAMS);
+    signature(inout body, 0);
+    section(inout output, S_TYPE, in body.as_slice());
+
+    body.clear();
+    body.push(IMPORT_COUNT);
+    guest_import(inout body, in GUEST_ENTRY.as_bytes(), KIND_FUNC);
+    body.push(T_FLAT_ENTRY);
+    guest_import(inout body, in REALLOC_NAME.as_bytes(), KIND_FUNC);
+    body.push(T_REALLOC);
+    guest_import(inout body, in MEMORY_NAME.as_bytes(), KIND_MEMORY);
+    body.push(MEMORY_LIMITS_MIN_ONLY);
+    body.push(MIN_MEMORY_PAGES);
+    section(inout output, S_IMPORT, in body.as_slice());
+
+    body.clear();
+    body.push(DEFINED_FUNCTIONS);
+    body.push(T_PROTOCOL);
+    body.push(T_FLAT_ENTRY);
+    section(inout output, S_FUNCTION, in body.as_slice());
+    body.clear();
+    body.push(EXPORT_COUNT);
+    export_step_fn(inout body, in "protocol-version".as_bytes(), F_PROTOCOL);
+    export_step_fn(inout body, in "run".as_bytes(), F_RUN);
+    export_fn(inout body, in REALLOC_NAME.as_bytes(), F_REALLOC);
+    section(inout output, S_EXPORT, in body.as_slice());
+
+    body.clear();
+    body.push(DEFINED_FUNCTIONS);
+    let mut protocol = ChunkSeq::new[u8]();
+    protocol.push(0);
+    op(inout protocol, OP_I32_CONST, PROTOCOL_VERSION);
+    protocol.push(OP_END);
+    put_bytes(inout body, in protocol.as_slice());
+    let run = run_body();
+    put_bytes(inout body, in run.as_slice());
+    section(inout output, S_CODE, in body.as_slice());
+    output
+}

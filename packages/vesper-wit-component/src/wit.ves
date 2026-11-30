@@ -14,8 +14,11 @@
 //   package vesper:program@0.1.0;
 //   world plugin { export run: func(%p: ty, ...) -> ty; }
 //
-// where `ty` is a scalar, `string`, `tuple<ty, ...>` or a `%name`
-// defined above it. Anything else sets `err`, and the caller hands the
+// The Loom sandbox world uses the types and step interfaces in the
+// vesper:sandbox package. Its types are carried by the step export.
+//
+// where `ty` is a scalar, `string`, a tuple, list, option, result or a
+// `%name` defined above it. Anything else sets `err`, and the caller hands the
 // module to Rust's wit-component instead.
 //
 // Types are interned: a scalar, a tuple of the same elements, or a
@@ -32,12 +35,14 @@ pub const NONE32: u32 = 4294967295;
 pub const T_PRIM: u8 = 0;
 pub const T_TUPLE: u8 = 1;
 pub const T_NAMED: u8 = 2;
-// `result` without payloads (`wasi:cli/run`'s result type).
-pub const T_UNIT_RESULT: u8 = 3;
+pub const T_RESULT: u8 = 3;
+pub const T_LIST: u8 = 4;
+pub const T_OPTION: u8 = 5;
 
 // `Def::kind`.
 pub const D_RECORD: u8 = 0;
 pub const D_VARIANT: u8 = 1;
+pub const D_ENUM: u8 = 2;
 
 // Primitive value type bytes of the component binary format.
 const P_BOOL: u8 = 127;
@@ -70,16 +75,26 @@ const C_LPAREN: u8 = 40;
 const C_RPAREN: u8 = 41;
 const C_COMMA: u8 = 44;
 const C_MINUS: u8 = 45;
+const C_DOT: u8 = 46;
+const C_SLASH: u8 = 47;
 const C_COLON: u8 = 58;
 const C_SEMI: u8 = 59;
 const C_LT: u8 = 60;
 const C_GT: u8 = 62;
+const C_UNDERSCORE: u8 = 95;
 const C_LBRACE: u8 = 123;
 const C_RBRACE: u8 = 125;
+const SANDBOX_PACKAGE: Str = "vesper:sandbox@0.1.0";
+const SANDBOX_WORLD: Str = "sandboxed-step";
+const SANDBOX_INTERFACE: Str = "step";
+pub const SANDBOX_STEP_NAME: Str = "vesper:sandbox/step@0.1.0";
+pub const EXPORT_RUN: u8 = 0;
+pub const EXPORT_ENTRY: u8 = 1;
 
 // A type: a primitive (`data` is its byte), a tuple
-// (`tuple_elems[data..data+elem_count]`), a definition (`data` is its `defs` row)
-// or the unit result.
+// (`tuple_elems[data..data+elem_count]`), or a definition (`data` is its `defs`
+// row). Lists and options store an element row in `data`. Results store the
+// ok and error rows in `data` and `elem_count`, using NONE32 for absent arms.
 pub copy struct Ty {
     kind: u8,
     data: u64,
@@ -122,12 +137,13 @@ pub struct Wit {
     defs: ChunkSeq[Def],
     fields: ChunkSeq[Field],
     funcs: ChunkSeq[Func],
-    // The world's exports in order: 0 = wasi:cli/run, 1 = entry.
+    // The world's exports in order.
     exports: ChunkSeq[u8],
     // The world's host imports in order (host.ves `H_*`).
     imports: ChunkSeq[u8],
     // `world plugin { export run: func(...) -> ...; }`: funcs[entry_start..].
     plugin: bool,
+    sandbox: bool,
     // `funcs` row of wasi:cli/run's `run`.
     run_func: u64,
     // `funcs[entry_start..]` are the entry interface's functions.
@@ -146,6 +162,7 @@ pub fn wit_new() -> Wit {
         exports: ChunkSeq::new[u8](),
         imports: ChunkSeq::new[u8](),
         plugin: false,
+        sandbox: false,
         run_func: 0,
         entry_start: 0,
         err: 0,
@@ -218,10 +235,19 @@ pub copy struct Cur {
 
 fn skip(inout cursor: Cur, in src: Slice[u8]) {
     loop {
-        if cursor.pos >= src.len() || !is_space(byte(in src, cursor.pos)) {
+        if cursor.pos >= src.len() {
             break;
         }
-        cursor.pos = inc(cursor.pos);
+        let current = byte(in src, cursor.pos);
+        if is_space(current) {
+            cursor.pos = inc(cursor.pos);
+        } else if current == C_SLASH && byte(in src, inc(cursor.pos)) == C_SLASH {
+            while cursor.pos < src.len() && byte(in src, cursor.pos) != C_LF {
+                cursor.pos = inc(cursor.pos);
+            }
+        } else {
+            break;
+        }
     }
 }
 
@@ -288,7 +314,11 @@ fn intern(inout wit: Wit, kind: u8, data: u64, elem_count: u64) -> u32 {
     for i in 0..wit.tys.len() {
         match wit.tys.try_get(i) {
             Option::Some(existing) => {
-                if existing.kind == kind && existing.kind != T_TUPLE && existing.data == data {
+                if existing.kind == kind
+                    && existing.kind != T_TUPLE
+                    && existing.data == data
+                    && existing.elem_count == elem_count
+                {
                     return wrapping_u32(i);
                 }
             },
@@ -400,6 +430,31 @@ fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
     if wit.err != 0 {
         return 0;
     }
+    if !named && same(in src, start, end, in "result".as_bytes()) {
+        if peek(inout cursor, in src) != C_LT {
+            return intern(inout wit, T_RESULT, w(NONE32), w(NONE32));
+        }
+        punct(inout cursor, in src, inout wit, C_LT);
+        let ok = result_arm(inout cursor, in src, inout wit, inc(depth));
+        let mut err = NONE32;
+        if peek(inout cursor, in src) == C_COMMA {
+            cursor.pos = inc(cursor.pos);
+            err = ty(inout cursor, in src, inout wit, inc(depth));
+        } else if ok == NONE32 {
+            wit.err = E_SYNTAX;
+        }
+        punct(inout cursor, in src, inout wit, C_GT);
+        return intern(inout wit, T_RESULT, w(ok), w(err));
+    }
+    let list = !named && same(in src, start, end, in "list".as_bytes());
+    let option = !named && same(in src, start, end, in "option".as_bytes());
+    if list || option {
+        punct(inout cursor, in src, inout wit, C_LT);
+        let elem = ty(inout cursor, in src, inout wit, inc(depth));
+        punct(inout cursor, in src, inout wit, C_GT);
+        let kind = if list { T_LIST } else { T_OPTION };
+        return intern(inout wit, kind, w(elem), 0);
+    }
     if !named && same(in src, start, end, in "tuple".as_bytes()) {
         punct(inout cursor, in src, inout wit, C_LT);
         let mut elems = ChunkSeq::new[u32]();
@@ -433,6 +488,14 @@ fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
     def_ty
 }
 
+fn result_arm(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
+    if peek(inout cursor, in src) == C_UNDERSCORE {
+        cursor.pos = inc(cursor.pos);
+        return NONE32;
+    }
+    ty(inout cursor, in src, inout wit, depth)
+}
+
 // `record %n { %f: ty, ... }` or `variant %n { %c, %c(ty), ... }`.
 fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
     let (start, end) = word(inout cursor, in src, inout wit);
@@ -447,7 +510,7 @@ fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
         if kind == D_RECORD {
             punct(inout cursor, in src, inout wit, C_COLON);
             field_ty = ty(inout cursor, in src, inout wit, 0);
-        } else if peek(inout cursor, in src) == C_LPAREN {
+        } else if kind == D_VARIANT && peek(inout cursor, in src) == C_LPAREN {
             cursor.pos = inc(cursor.pos);
             field_ty = ty(inout cursor, in src, inout wit, 0);
             punct(inout cursor, in src, inout wit, C_RPAREN);
@@ -548,7 +611,11 @@ fn item(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) -> ChunkSeq[u8] {
 }
 
 fn world(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
-    keyword(inout cursor, in src, inout wit, in "program".as_bytes());
+    if wit.sandbox {
+        keyword(inout cursor, in src, inout wit, in SANDBOX_WORLD.as_bytes());
+    } else {
+        keyword(inout cursor, in src, inout wit, in "program".as_bytes());
+    }
     punct(inout cursor, in src, inout wit, C_LBRACE);
     loop {
         if wit.err != 0 || peek(inout cursor, in src) == C_RBRACE {
@@ -570,16 +637,83 @@ fn world(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
             wit.err = E_WORLD;
             return;
         }
-        if same(in item_text, 0, item_text.len(), in "wasi:cli/run@0.2.0".as_bytes()) {
-            wit.exports.push(0);
+        if wit.sandbox {
+            if wit.exports.len() != 0
+                || !same(in item_text, 0, item_text.len(), in SANDBOX_INTERFACE.as_bytes())
+            {
+                wit.err = E_WORLD;
+                return;
+            }
+            wit.exports.push(EXPORT_ENTRY);
+        } else if same(in item_text, 0, item_text.len(), in "wasi:cli/run@0.2.0".as_bytes()) {
+            wit.exports.push(EXPORT_RUN);
         } else if same(in item_text, 0, item_text.len(), in "entry".as_bytes()) {
-            wit.exports.push(1);
+            wit.exports.push(EXPORT_ENTRY);
         } else {
             wit.err = E_WORLD;
             return;
         }
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
+}
+
+fn definition_kind(in src: Slice[u8], start: u64, end: u64) -> Option[u8] {
+    if same(in src, start, end, in "record".as_bytes()) {
+        return Option::Some(D_RECORD);
+    }
+    if same(in src, start, end, in "variant".as_bytes()) {
+        return Option::Some(D_VARIANT);
+    }
+    if same(in src, start, end, in "enum".as_bytes()) {
+        return Option::Some(D_ENUM);
+    }
+    Option::None
+}
+
+// The sandbox world exports one interface. Its resource-free types can be
+// carried in that interface along with the functions that use them.
+fn sandbox_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
+    keyword(inout cursor, in src, inout wit, in "interface".as_bytes());
+    keyword(inout cursor, in src, inout wit, in "types".as_bytes());
+    punct(inout cursor, in src, inout wit, C_LBRACE);
+    while wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+        let (start, end) = word(inout cursor, in src, inout wit);
+        match definition_kind(in src, start, end) {
+            Option::Some(kind) => def(inout cursor, in src, inout wit, kind),
+            Option::None => wit.err = E_SYNTAX,
+        }
+    }
+    punct(inout cursor, in src, inout wit, C_RBRACE);
+    keyword(inout cursor, in src, inout wit, in "interface".as_bytes());
+    keyword(inout cursor, in src, inout wit, in SANDBOX_INTERFACE.as_bytes());
+    punct(inout cursor, in src, inout wit, C_LBRACE);
+    keyword(inout cursor, in src, inout wit, in "use".as_bytes());
+    keyword(inout cursor, in src, inout wit, in "types".as_bytes());
+    punct(inout cursor, in src, inout wit, C_DOT);
+    punct(inout cursor, in src, inout wit, C_LBRACE);
+    while wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+        let (start, end) = word(inout cursor, in src, inout wit);
+        if find_def(in wit, in src, start, end) == NONE32 {
+            wit.err = E_UNKNOWN_TYPE;
+            return;
+        }
+        if peek(inout cursor, in src) != C_COMMA {
+            break;
+        }
+        punct(inout cursor, in src, inout wit, C_COMMA);
+    }
+    punct(inout cursor, in src, inout wit, C_RBRACE);
+    punct(inout cursor, in src, inout wit, C_SEMI);
+    while wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+        let (start, end) = word(inout cursor, in src, inout wit);
+        func(inout cursor, in src, inout wit, start, end);
+    }
+    punct(inout cursor, in src, inout wit, C_RBRACE);
+    keyword(inout cursor, in src, inout wit, in "world".as_bytes());
+    world(inout cursor, in src, inout wit);
+    if wit.err == 0 && (wit.exports.len() != 1 || peek(inout cursor, in src) != 0) {
+        wit.err = E_WORLD;
+    }
 }
 
 // `world plugin { export run: func(...) -> ...; }` after `world` (the
@@ -612,12 +746,17 @@ pub fn parse(in src: Slice[u8]) -> Wit {
     keyword(inout cursor, in src, inout wit, in "package".as_bytes());
     let item_bytes = item(inout cursor, in src, inout wit);
     let package_name = item_bytes.as_slice();
+    if same(in package_name, 0, package_name.len(), in SANDBOX_PACKAGE.as_bytes()) {
+        wit.sandbox = true;
+        sandbox_package(inout cursor, in src, inout wit);
+        return wit;
+    }
     if !same(in package_name, 0, package_name.len(), in "vesper:program@0.1.0".as_bytes()) {
         wit.err = E_WORLD;
         return wit;
     }
     // wasi:cli/run's `run: func() -> result`.
-    let result_ty = intern(inout wit, T_UNIT_RESULT, 0, 0);
+    let result_ty = intern(inout wit, T_RESULT, w(NONE32), w(NONE32));
     let run_name = wit.text.len();
     wit.text.extend(in "run".as_bytes());
     wit.run_func = wit.funcs.len();
@@ -644,12 +783,9 @@ pub fn parse(in src: Slice[u8]) -> Wit {
             break;
         }
         let (start, end) = word(inout cursor, in src, inout wit);
-        if same(in src, start, end, in "record".as_bytes()) {
-            def(inout cursor, in src, inout wit, D_RECORD);
-        } else if same(in src, start, end, in "variant".as_bytes()) {
-            def(inout cursor, in src, inout wit, D_VARIANT);
-        } else {
-            func(inout cursor, in src, inout wit, start, end);
+        match definition_kind(in src, start, end) {
+            Option::Some(kind) => def(inout cursor, in src, inout wit, kind),
+            Option::None => func(inout cursor, in src, inout wit, start, end),
         }
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);

@@ -18,6 +18,7 @@ use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
 use @vesper/wit-component::comp::encode as wit_encode;
 use @vesper/wit-component::wit::parse as parse_wit;
+use @vesper/wit-component::{wit_component_sandbox_command};
 use @vesper/wasm-backend::err::{WErr, format_werr, werr};
 use @vesper/wasm-backend::ir::{
     CallRow, Pair, add_eff_decl, add_fn_sig, empty_facts, push_hop, set_expr_closure,
@@ -25,7 +26,7 @@ use @vesper/wasm-backend::ir::{
 };
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper-std/env::{arg, arg_count, var};
-use @vesper-std/fs::{IoError, write_path};
+use @vesper-std/fs::{IoError, write_path, read_path};
 use self::ast_lower::{
     build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
 };
@@ -1118,8 +1119,17 @@ fn stage2_compile_dir_impl(
     in entry_name: Str,
     want_syms: bool,
     want_core: bool,
+    in sandbox_wit_path: Str,
     heap_pages: u64
 ) -> (u64, u64) eff [Ffi[StdFs]] {
+    if want_core && sandbox_wit_path.len() != 0 {
+        write_err_header(
+            in out_wasm,
+            in "wit_component",
+            in "core-only output cannot be combined with a sandbox world".as_bytes()
+        );
+        return (6, 0);
+    }
     let mut stage_log = ChunkSeq::new[u8]();
     stage_log.reserve(4096);
     let mut front_perm_buf = ChunkSeq::new[u8]();
@@ -1410,6 +1420,14 @@ fn stage2_compile_dir_impl(
         return write_wasm(in out_wasm, in core.as_slice());
     }
     write_stage(want_syms, in out_wasm, in "wit_component", inout stage_log);
+    if sandbox_wit_path.len() != 0 {
+        return write_sandbox_component(
+            in out_wasm,
+            in sandbox_wit_path,
+            in wit.as_slice(),
+            in core.as_slice()
+        );
+    }
     let parsed_wit = parse_wit(in wit.as_slice());
     if parsed_wit.err != 0 {
         let mut d = ChunkSeq::new[u8]();
@@ -1426,6 +1444,46 @@ fn stage2_compile_dir_impl(
         push_dec(inout d, enc_err);
         write_err_header(in out_wasm, in "wit_component", in d.as_slice());
         return (6, enc_err);
+    }
+    write_wasm(in out_wasm, in component.as_slice())
+}
+
+fn write_sandbox_component(
+    in out_wasm: Str,
+    in path: Str,
+    in command_wit: Slice[u8],
+    in core: Slice[u8]
+) -> (u64, u64) eff [Ffi[StdFs]] {
+    let source = match handle Fail[IoError] in {
+        Option::Some(read_path(in path.as_bytes()))
+    } with {
+        return value => value,
+        raise(_error, _resume) => Option::None,
+    }
+    {
+        Option::Some(value) => value,
+        Option::None => {
+            write_err_header(
+                in out_wasm,
+                in "wit_component",
+                in "cannot read sandbox WIT".as_bytes()
+            );
+            return (6, 0);
+        },
+    };
+    let mut component = ChunkSeq::new[u8]();
+    let status = wit_component_sandbox_command(
+        in source.as_slice(),
+        in command_wit,
+        in core,
+        inout component
+    );
+    if status != 0 {
+        let mut detail = ChunkSeq::new[u8]();
+        detail.extend(in "sandbox component packaging declined code ".as_bytes());
+        push_dec(inout detail, status);
+        write_err_header(in out_wasm, in "wit_component", in detail.as_slice());
+        return (6, status);
     }
     write_wasm(in out_wasm, in component.as_slice())
 }
@@ -1480,6 +1538,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(v) => heap_pages_of(in v.as_bytes()),
         Option::None => DEFAULT_HEAP_PAGES,
     };
+    let sandbox_wit_path = match var(in "VESPER_STAGE2_SANDBOX_WIT") {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
     let (code, val) = if n >= 4 {
         match arg(3) {
             Option::Some(s) =>
@@ -1489,6 +1551,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     in s.as_str(),
                     want_syms,
                     want_core,
+                    in sandbox_wit_path.as_str(),
                     heap_pages
                 ),
             Option::None =>
@@ -1498,6 +1561,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                     in "main",
                     want_syms,
                     want_core,
+                    in sandbox_wit_path.as_str(),
                     heap_pages
                 ),
         }
@@ -1508,6 +1572,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             in "main",
             want_syms,
             want_core,
+            in sandbox_wit_path.as_str(),
             heap_pages
         )
     };

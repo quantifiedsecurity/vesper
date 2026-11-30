@@ -5,11 +5,13 @@
 //
 // It writes the component directly (see comp.ves) and covers every world
 // the backend writes: commands with their host imports (host.ves) and
-// string parameters, and Nexus plugins. A WIT or core module outside that
+// Nexus plugins. It also wraps Loom sandbox step interfaces. A WIT or core module outside that
 // is declined, and the caller wraps the module with Rust's wit-component.
 
-use self::wit::{Wit, parse};
-use self::comp::{encode, encode_with_names};
+use self::wit::{
+    Wit, parse, ty_at, func_at, field_at, EXPORT_ENTRY, T_PRIM, P_STRING, P_U32, NONE32
+};
+use self::comp::{encode, encode_with_names, encode_sandbox_adapter};
 use @vesper/check-data::pack_text;
 
 // The world kinds of `WasmWorld`.
@@ -20,6 +22,8 @@ const W_PLUGIN: u8 = 1;
 const D_INPUT: u64 = 1;
 // The world kind and the WIT's world disagree.
 const D_WORLD: u64 = 2;
+const D_GUEST_ABI: u64 = 3;
+const SANDBOX_COMMAND_ARG_COUNT: u64 = 4;
 // WIT reasons (wit.ves `E_*`) are answered as 16 + reason.
 const D_WIT: u64 = 16;
 // comp.ves `encode`'s reasons (`X_*`) as 32 + reason.
@@ -48,14 +52,106 @@ pub fn wit_component_command(
     inout r#out: ChunkSeq[u8],
     keep_names: bool
 ) -> u64 {
+    wrap_interface(in wit, in core, inout r#out, keep_names, false, false)
+}
+
+pub fn wit_component_sandbox(
+    in wit: Slice[u8],
+    in core: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    keep_names: bool
+) -> u64 {
+    wrap_interface(in wit, in core, inout r#out, keep_names, true, false)
+}
+
+// Wrap a Stage 2 command core whose entry takes four strings (entry, source,
+// profile, optional policy as an empty or nonempty string) and returns u32.
+pub fn wit_component_sandbox_adapter(
+    in wit: Slice[u8],
+    in core: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    keep_names: bool
+) -> u64 {
+    wrap_interface(in wit, in core, inout r#out, keep_names, true, true)
+}
+
+fn sandbox_command_abi(in command: Wit) -> bool {
+    if command.plugin
+        || command.sandbox
+        || command.exports.len() != 1
+        || command.exports.try_get(0) != Option::Some(EXPORT_ENTRY)
+        || command.funcs.len() != wrapping_add(command.entry_start, 1)
+    {
+        return false;
+    }
+    let entry = func_at(in command, command.entry_start);
+    if entry.param_count != SANDBOX_COMMAND_ARG_COUNT || entry.result == NONE32 {
+        return false;
+    }
+    let result = ty_at(in command, entry.result);
+    if result.kind != T_PRIM || result.data != widen_u64(P_U32) {
+        return false;
+    }
+    for index in 0..entry.param_count {
+        let field = field_at(in command, wrapping_add(entry.param_start, index));
+        let param = ty_at(in command, field.ty);
+        if param.kind != T_PRIM || param.data != widen_u64(P_STRING) {
+            return false;
+        }
+    }
+    true
+}
+
+// Wrap a compiler-produced command with the Loom transport. The command's
+// generated WIT supplies the precise host import list for its core module.
+pub fn wit_component_sandbox_command(
+    in sandbox_wit: Slice[u8],
+    in command_wit: Slice[u8],
+    in core: Slice[u8],
+    inout output: ChunkSeq[u8]
+) -> u64 {
+    let command = parse(in command_wit);
+    if command.err != 0 {
+        return wrapping_add(D_WIT, command.err);
+    }
+    if !sandbox_command_abi(in command) {
+        return D_GUEST_ABI;
+    }
+    let mut sandbox = parse(in sandbox_wit);
+    if sandbox.err != 0 {
+        return wrapping_add(D_WIT, sandbox.err);
+    }
+    if !sandbox.sandbox {
+        return D_WORLD;
+    }
+    sandbox.imports = command.imports;
+    let reason = encode_sandbox_adapter(in core, in sandbox, inout output, true);
+    if reason != 0 {
+        return wrapping_add(D_ENCODE, reason);
+    }
+    0
+}
+
+fn wrap_interface(
+    in wit: Slice[u8],
+    in core: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    keep_names: bool,
+    sandbox: bool,
+    adapt_sandbox: bool
+) -> u64 {
     let parsed = parse(in wit);
     if parsed.err != 0 {
         return wrapping_add(D_WIT, parsed.err);
     }
-    if parsed.plugin {
+    if parsed.plugin || parsed.sandbox != sandbox {
         return D_WORLD;
     }
-    let reason = encode_with_names(in core, in parsed, inout r#out, keep_names);
+    let reason = if adapt_sandbox {
+        encode_sandbox_adapter(in core, in parsed, inout r#out, keep_names)
+    } else {
+        encode_with_names(in core, in parsed, inout r#out, keep_names)
+    };
     if reason != 0 {
         return wrapping_add(D_ENCODE, reason);
     }
@@ -96,7 +192,7 @@ pub fn wit_component_wrap_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     if wit.err != 0 {
         return declined(wrapping_add(D_WIT, wit.err));
     }
-    if wit.plugin != (kind == W_PLUGIN) {
+    if wit.sandbox || wit.plugin != (kind == W_PLUGIN) {
         return declined(D_WORLD);
     }
     let mut component = ChunkSeq::new[u8]();
@@ -109,4 +205,17 @@ pub fn wit_component_wrap_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     r#out.push(0);
     r#out.extend(in packed.as_slice());
     r#out
+}
+
+test {
+    fn test_sandbox_command_requires_four_strings_and_u32_status() -> bool {
+        let good = "package vesper:program@0.1.0; interface entry { main: func(a: string, b: string, c: string, d: string) -> u32; } world program { export entry; }";
+        let wrong = "package vesper:program@0.1.0; interface entry { main: func(a: string, b: string, c: string, d: u32) -> u32; } world program { export entry; }";
+        let valid_command = parse(in good.as_bytes());
+        let invalid_command = parse(in wrong.as_bytes());
+        valid_command.err == 0
+            && invalid_command.err == 0
+            && sandbox_command_abi(in valid_command)
+            && !sandbox_command_abi(in invalid_command)
+    }
 }
