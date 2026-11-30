@@ -732,12 +732,15 @@ impl<'a> Parser<'a> {
         }
     }
     fn bump(&mut self) -> String {
+        self.bump_name().to_owned()
+    }
+    fn bump_name(&mut self) -> &'a str {
         let kind = self.kind();
         let text = self.bump_token();
         if kind == K::Lower {
-            lexer::lower_name(text).to_owned()
+            lexer::lower_name(text)
         } else {
-            text.to_owned()
+            text
         }
     }
     fn bump_token(&mut self) -> &'a str {
@@ -1056,7 +1059,7 @@ impl<'a> Parser<'a> {
         {
             self.bump_token();
             path.push_str("::");
-            path.push_str(&self.bump());
+            path.push_str(self.bump_name());
         }
         path
     }
@@ -3758,7 +3761,7 @@ impl<'a> Parser<'a> {
         let checkpoint = self.builder.checkpoint();
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde | K::Star) {
             let start = self.start();
-            let op = self.bump();
+            let op = self.bump_token();
             let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
             let v = self.binary(24);
             let kind = if op == "-" {
@@ -3788,10 +3791,10 @@ impl<'a> Parser<'a> {
                     ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
                         ExprKind::Literal(Literal::Int(i128::MIN))
                     }
-                    kind => ExprKind::Unary(op, Box::new(Expr { kind, span: v.span })),
+                    kind => ExprKind::Unary(op.into(), Box::new(Expr { kind, span: v.span })),
                 }
             } else {
-                ExprKind::Unary(op, Box::new(v))
+                ExprKind::Unary(op.into(), Box::new(v))
             };
             Expr {
                 kind,

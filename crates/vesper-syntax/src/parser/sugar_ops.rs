@@ -178,10 +178,10 @@ impl<'a> Parser<'a> {
     pub(super) fn tagged_literal(&mut self) -> ExprKind {
         self.trivia();
         self.builder.start_node(TAGGED_LITERAL);
-        self.bump();
+        self.bump_token();
         let mut operands = Vec::new();
         if self.at(K::String) {
-            self.bump(); // The tag decides how to interpret its payload.
+            self.bump_token(); // The tag decides how to interpret its payload.
         } else if self.template_scopes {
             operands.push(self.block());
         } else {

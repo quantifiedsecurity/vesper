@@ -140,7 +140,7 @@ impl Parser<'_> {
         if self.template_scopes {
             self.error("nested pattern sugar requires pattern expansion before binding analysis");
         }
-        self.bump();
+        self.bump_token();
         loop {
             match self.kind() {
                 K::LBrace => {
@@ -148,7 +148,7 @@ impl Parser<'_> {
                     break;
                 }
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     self.pattern_list(K::RParen);
                     self.expect(K::RParen);
                 }
@@ -179,14 +179,14 @@ impl Parser<'_> {
         }
         self.trivia();
         self.builder.start_node(SUGAR_GROUP);
-        self.bump();
+        self.bump_token();
         while !self.at(end) && !self.at(K::Eof) {
             if closing(self.kind()).is_some() {
                 self.sugar_group();
             } else if matches!(self.kind(), K::RParen | K::RBracket | K::RBrace) {
                 break;
             } else {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(end);
@@ -199,9 +199,9 @@ impl Parser<'_> {
         self.trivia();
         self.builder.start_node(slot);
         if self.at_word(0, "ghost") && head_word(self.nth(1)) {
-            self.bump();
+            self.bump_token();
         }
-        self.bump(); // the head word
+        self.bump_token(); // the head word
         let mut operands = Vec::new();
         self.sugar_heads(&mut operands);
         if self.at(K::LBrace) {
@@ -212,7 +212,7 @@ impl Parser<'_> {
             {
                 self.trivia();
                 self.builder.start_node(SUGAR_CONTINUATION);
-                self.bump();
+                self.bump_token();
                 self.sugar_heads(&mut operands);
                 self.phrase_body(&mut operands);
                 self.builder.finish_node();
@@ -276,7 +276,7 @@ impl Parser<'_> {
             let before = self.pos;
             match self.kind() {
                 K::Let => {
-                    self.bump();
+                    self.bump_token();
                     let pat = self.pattern();
                     self.expect(K::Eq);
                     let value = self.restricted();
@@ -290,7 +290,7 @@ impl Parser<'_> {
                     }
                 }
                 K::In | K::Inout | K::Out | K::Sink => {
-                    self.bump();
+                    self.bump_token();
                     let old = self.no_struct;
                     self.no_struct = true;
                     let expr = self.postfix(false);
@@ -300,7 +300,7 @@ impl Parser<'_> {
                     self.no_struct = old;
                 }
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let args = self.args(false);
                     if self.template_scopes {
                         operands.extend(args.into_iter().map(|a| Statement::Expr(a.expr)));
@@ -314,7 +314,7 @@ impl Parser<'_> {
                     self.sugar_group();
                 }
                 _ if self.at(K::Else) || self.at_bracketed_head_word() => {
-                    self.bump();
+                    self.bump_token();
                 }
                 _ => {
                     let expr = self.restricted();

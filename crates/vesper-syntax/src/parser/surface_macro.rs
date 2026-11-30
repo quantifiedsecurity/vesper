@@ -15,18 +15,18 @@ impl Parser<'_> {
         let close = self.group_ends[self.index(0)];
         if close == usize::MAX {
             self.error("unclosed macro delimiter");
-            self.bump();
+            self.bump_token();
             return;
         }
         while self.pos <= close {
-            self.bump();
+            self.bump_token();
         }
     }
 
     pub(super) fn surface_macro_decl(&mut self) {
         self.trivia();
         self.builder.start_node(SURFACE_MACRO_DECL);
-        self.bump();
+        self.bump_token();
         self.expect(K::Lower);
         self.macro_delimited_tokens(K::LParen);
         self.expect(K::Arrow);
@@ -38,7 +38,7 @@ impl Parser<'_> {
     pub(super) fn surface_macro_call(&mut self) -> ExprKind {
         self.trivia();
         self.builder.start_node(SURFACE_MACRO_CALL);
-        self.bump();
+        self.bump_token();
         self.expect(K::Bang);
         self.expect(K::LParen);
         let mut args = Vec::new();

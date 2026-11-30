@@ -9,7 +9,7 @@ impl Parser<'_> {
             self.sugar_choice(&["lean_notation"], "sugar annotation");
         }
         if self.at_word(0, "pub") {
-            self.bump();
+            self.bump_token();
         }
         self.sugar_choice(&["sugar"], "declaration keyword");
         self.lower();
@@ -24,7 +24,7 @@ impl Parser<'_> {
             );
         }
         if self.at_word(0, "emits") {
-            self.bump();
+            self.bump_token();
             if self.at(K::Eff) {
                 self.effects();
             } else {
@@ -38,7 +38,7 @@ impl Parser<'_> {
         while self.at_word(0, "rule") {
             self.trivia();
             self.builder.start_node(SUGAR_RULE);
-            self.bump();
+            self.bump_token();
             self.trivia();
             self.builder.start_node(SUGAR_PATTERN);
             self.sugar_decl_group(K::LParen, true, true, tag);
@@ -59,12 +59,12 @@ impl Parser<'_> {
             self.error(format!("expected {description} ({})", choices.join(", ")));
         }
         if self.at(K::Lower) {
-            self.bump();
+            self.bump_token();
         }
     }
 
     fn sugar_infix_sort(&mut self) {
-        self.bump();
+        self.bump_token();
         self.expect(K::LParen);
         self.expect(K::Backtick);
         if let Some((_, end)) = sugar_operator(&self.tokens, self.index(0)) {
@@ -100,7 +100,7 @@ impl Parser<'_> {
         if !self.enter() {
             return;
         }
-        self.bump();
+        self.bump_token();
         let close = match open {
             K::LParen => K::RParen,
             K::LBracket => K::RBracket,
@@ -125,7 +125,7 @@ impl Parser<'_> {
                     self.sugar_hole(true, tag)
                 }
                 _ => {
-                    self.bump();
+                    self.bump_token();
                 }
             }
         }
@@ -137,7 +137,7 @@ impl Parser<'_> {
         self.trivia();
         self.builder.start_node(SUGAR_HOLE);
         if pass {
-            self.bump();
+            self.bump_token();
         }
         self.expect(K::Dollar);
         if self.at(K::LParen) {
@@ -153,7 +153,7 @@ impl Parser<'_> {
                     .bytes()
                     .all(|b| b.is_ascii_punctuation() && !b"()[]{}\"`".contains(&b))
             {
-                self.bump();
+                self.bump_token();
             }
             if !(self.eat(K::Star) || self.eat(K::Plus)) {
                 self.error("expected `*` or `+` after a sugar repetition");
@@ -165,7 +165,7 @@ impl Parser<'_> {
             }
             // Constructor placeholders in the morph example use $Src / $Dst.
             if matches!(self.kind(), K::Lower | K::Upper) {
-                self.bump();
+                self.bump_token();
             } else {
                 self.error("expected a sugar hole name");
             }
@@ -179,7 +179,7 @@ impl Parser<'_> {
                 if !tag {
                     self.error("a tag_value hole requires tag sugar");
                 }
-                self.bump();
+                self.bump_token();
             } else {
                 self.sugar_choice(
                     &[
