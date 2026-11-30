@@ -1,0 +1,420 @@
+use self::{valid_proto_field_number};
+use self::proto_bytes::{ByteRange, LENGTH_WIRE_TYPE};
+use self::proto_descriptor_graph::{DescriptorGraph, HARD_DEPTH};
+use self::proto_interop::{read_varint, scan};
+
+const END_OF_LINKS: u64 = 0;
+
+pub copy struct NestedWireLimits {
+    pub max_bytes: u64,
+    pub max_depth: u64,
+    pub max_occurrences: u64,
+    pub max_reference_work: u64,
+}
+
+pub copy struct NestedMessage {
+    pub message: u32,
+    pub parent: Option[u64],
+    pub field_number: Option[u64],
+    pub payload: ByteRange,
+    pub depth: u64,
+}
+
+copy struct ReferenceLink {
+    child: u32,
+    field_number: u64,
+    repeated: bool,
+    next: u64,
+}
+
+struct ReferenceIndex {
+    heads: ChunkSeq[u64],
+    links: ChunkSeq[ReferenceLink],
+}
+
+fn find_child(
+    in index: ReferenceIndex,
+    message: u32,
+    number: u64,
+    inout work: u64
+) -> Option[Option[ReferenceLink]] {
+    let mut link = match index.heads.try_get(widen_u64(message)) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    while link != END_OF_LINKS {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        let entry = match index.links.try_get(wrapping_sub(link, 1)) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if entry.field_number == number {
+            return Option::Some(Option::Some(entry));
+        }
+        link = entry.next;
+    }
+    Option::Some(Option::None)
+}
+
+fn index_references(in graph: DescriptorGraph, inout work: u64) -> Option[ReferenceIndex] {
+    let messages = graph.messages.len();
+    let references = graph.references.len();
+    if messages > work || references > wrapping_sub(work, messages) {
+        return Option::None;
+    }
+    work = wrapping_sub(wrapping_sub(work, messages), references);
+    let mut index = ReferenceIndex {
+        heads: ChunkSeq::new[u64](),
+        links: ChunkSeq::new[ReferenceLink](),
+    };
+    index.heads.resize(messages, END_OF_LINKS);
+    for reference in graph.references.as_slice() {
+        if !valid_proto_field_number(reference.field_number)
+            || widen_u64(reference.child) >= messages
+            || find_child(in index, reference.parent, reference.field_number, inout work)
+                != Option::Some(Option::None)
+        {
+            return Option::None;
+        }
+        let parent = widen_u64(reference.parent);
+        let next = match index.heads.try_get(parent) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        index.links.push(ReferenceLink {
+            child: reference.child,
+            field_number: reference.field_number,
+            repeated: reference.repeated,
+            next: next
+        });
+        index.heads.try_set(parent, index.links.len());
+    }
+    Option::Some(index)
+}
+
+struct ScanState {
+    remaining_occurrences: u64,
+    remaining_reference_work: u64,
+    messages: ChunkSeq[NestedMessage],
+}
+
+fn visit(
+    in bytes: Slice[u8],
+    in index: ReferenceIndex,
+    node: NestedMessage,
+    limits: NestedWireLimits,
+    inout state: ScanState
+) -> bool {
+    if node.depth > HARD_DEPTH || node.depth > limits.max_depth {
+        return false;
+    }
+    let parent = state.messages.len();
+    state.messages.push(node);
+    let payload = bytes[node.payload.start..node.payload.end];
+    let empty = ChunkSeq::new[u64]();
+    let fields = match scan(
+        in payload,
+        in empty.as_slice(),
+        limits.max_bytes,
+        state.remaining_occurrences,
+        0
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    state.remaining_occurrences = wrapping_sub(state.remaining_occurrences, fields.len());
+    for field in fields.as_slice() {
+        if field.wire_type != LENGTH_WIRE_TYPE {
+            continue;
+        }
+        let child = match find_child(
+            in index,
+            node.message,
+            field.number,
+            inout state.remaining_reference_work
+        ) {
+            Option::Some(Option::Some(value)) => value.child,
+            Option::Some(Option::None) => continue,
+            Option::None => return false,
+        };
+        let key = match read_varint(in payload, field.start) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let length = match read_varint(in payload, key.next) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        // The outer scan verified the length and end within this parent.
+        let nested = NestedMessage {
+            message: child,
+            parent: Option::Some(parent),
+            field_number: Option::Some(field.number),
+            payload: ByteRange {
+                start: wrapping_add(node.payload.start, length.next),
+                end: wrapping_add(node.payload.start, field.end),
+            },
+            depth: wrapping_add(node.depth, 1),
+        };
+        if !visit(in bytes, in index, nested, limits, inout state) {
+            return false;
+        }
+    }
+    true
+}
+
+// Locate submessage occurrences in depth-first wire order. The root has
+// depth one and no parent. Ranges address the original wire buffer. Unknown
+// length-delimited fields stay opaque, and duplicate singular submessages
+// are retained separately for the decoder to merge.
+pub fn scan_nested_messages(
+    in graph: DescriptorGraph,
+    root: u32,
+    in bytes: Slice[u8],
+    limits: NestedWireLimits
+) -> Option[ChunkSeq[NestedMessage]] {
+    scan_tree(in graph, root, in bytes, limits, Option::None)
+}
+
+fn scan_tree(
+    in graph: DescriptorGraph,
+    root: u32,
+    in bytes: Slice[u8],
+    limits: NestedWireLimits,
+    singular_field: Option[u64]
+) -> Option[ChunkSeq[NestedMessage]] {
+    if widen_u64(root) >= graph.messages.len()
+        || bytes.len() > limits.max_bytes
+        || limits.max_depth == 0
+    {
+        return Option::None;
+    }
+    let mut state = ScanState {
+        remaining_occurrences: limits.max_occurrences,
+        remaining_reference_work: limits.max_reference_work,
+        messages: ChunkSeq::new[NestedMessage](),
+    };
+    let index = match index_references(in graph, inout state.remaining_reference_work) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match singular_field {
+        Option::Some(number) =>
+            match find_child(in index, root, number, inout state.remaining_reference_work)
+        {
+            Option::Some(Option::Some(value)) => if value.repeated {
+                return Option::None;
+            },
+            _ => return Option::None,
+        },
+        Option::None => {},
+    }
+    let node = NestedMessage {
+        message: root,
+        parent: Option::None,
+        field_number: Option::None,
+        payload: ByteRange { start: 0, end: bytes.len() },
+        depth: 1,
+    };
+    if !visit(in bytes, in index, node, limits, inout state) {
+        return Option::None;
+    }
+    Option::Some(state.messages)
+}
+
+// Merge direct occurrences of one declared singular child. Concatenating
+// validated message payloads has protobuf merge semantics when decoded as
+// one child. Keep unknown bytes and distinguish absent from present empty.
+// The outer option is absent on an invalid wire message, field, or budget.
+pub fn merge_singular_child(
+    in graph: DescriptorGraph,
+    root: u32,
+    in bytes: Slice[u8],
+    number: u64,
+    limits: NestedWireLimits,
+    max_merged_bytes: u64
+) -> Option[Option[ChunkSeq[u8]]] {
+    let nodes = match scan_tree(in graph, root, in bytes, limits, Option::Some(number)) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut seen = false;
+    let mut merged = ChunkSeq::new[u8]();
+    for node in nodes.as_slice() {
+        if node.parent == Option::Some(0) && node.field_number == Option::Some(number) {
+            let size = wrapping_sub(node.payload.end, node.payload.start);
+            if size > wrapping_sub(max_merged_bytes, merged.len()) {
+                return Option::None;
+            }
+            seen = true;
+            merged.extend(in bytes[node.payload.start..node.payload.end]);
+        }
+    }
+    if seen {
+        Option::Some(Option::Some(merged))
+    } else {
+        Option::Some(Option::None)
+    }
+}
+
+test {
+    use self::proto_bytes::{write_field};
+    use self::proto_descriptor_graph::{
+        DescriptorLimits, DescriptorReference, read_descriptor_graph
+    };
+
+    fn fixture_graph() -> Option[DescriptorGraph] {
+        let descriptors = "\x0a\x22\x22\x0f\x0a\x01\x41\x12\x0a\x18\x01\x20\x01\x28\x0b\x32\x02\x2e\x42\x22\x0f\x0a\x01\x42\x12\x0a\x18\x01\x20\x01\x28\x0b\x32\x02\x2e\x42";
+        read_descriptor_graph(
+            in descriptors.as_bytes(),
+            DescriptorLimits {
+                max_bytes: 128,
+                max_fields_per_record: 8,
+                max_messages: 2,
+                max_message_depth: 1,
+                max_references: 2,
+                max_name_bytes: 8,
+                max_name_lookups: 8,
+            }
+        )
+    }
+
+    fn budget() -> NestedWireLimits {
+        NestedWireLimits {
+            max_bytes: 512,
+            max_depth: 100,
+            max_occurrences: 128,
+            max_reference_work: 256
+        }
+    }
+
+    fn test_nested_spans_follow_wire_order_without_opening_unknown_payloads() -> bool {
+        let graph = match fixture_graph() {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        // Field 2 is opaque (its payload is an invalid message). Field 1
+        // occurs twice as a submessage and once with the wrong wire type.
+        let bytes = "\x12\x01\x00\x0a\x02\x0a\x00\x0a\x00\x08\x01";
+        let ranges = match scan_nested_messages(in graph, 0, in bytes.as_bytes(), budget()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let child = NestedMessage {
+            message: 1,
+            parent: Option::Some(0),
+            field_number: Option::Some(1),
+            payload: ByteRange { start: 5, end: 7 },
+            depth: 2
+        };
+        let grandchild = NestedMessage {
+            message: 1,
+            parent: Option::Some(1),
+            field_number: Option::Some(1),
+            payload: ByteRange { start: 7, end: 7 },
+            depth: 3
+        };
+        let sibling = NestedMessage {
+            message: 1,
+            parent: Option::Some(0),
+            field_number: Option::Some(1),
+            payload: ByteRange { start: 9, end: 9 },
+            depth: 2
+        };
+        ranges.len() == 4
+            && ranges.try_get(1) == Option::Some(child)
+            && ranges.try_get(2) == Option::Some(grandchild)
+            && ranges.try_get(3) == Option::Some(sibling)
+    }
+
+    fn test_nested_validation_is_bounded_across_messages() -> bool {
+        let graph = match fixture_graph() {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let invalid = "\x0a\x01\x08\x08\x01";
+        let nested = "\x0a\x02\x0a\x00";
+        let mut limits = budget();
+        limits.max_occurrences = 1;
+        if scan_nested_messages(in graph, 0, in invalid.as_bytes(), budget()) != Option::None
+            || scan_nested_messages(in graph, 0, in nested.as_bytes(), limits) != Option::None
+        {
+            return false;
+        }
+        limits = budget();
+        limits.max_depth = 2;
+        if scan_nested_messages(in graph, 0, in nested.as_bytes(), limits) != Option::None {
+            return false;
+        }
+        limits = budget();
+        limits.max_reference_work = 4;
+        scan_nested_messages(in graph, 0, in nested.as_bytes(), limits) == Option::None
+    }
+
+    fn test_hard_depth_caps_recursive_wire_input() -> bool {
+        let graph = match fixture_graph() {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let limits = budget();
+        let mut data = ChunkSeq::new[u8]();
+        for _ in 1..64 {
+            data = match write_field(1, in data.as_slice(), limits.max_bytes, false) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+        }
+        if scan_nested_messages(in graph, 1, in data.as_slice(), limits) == Option::None {
+            return false;
+        }
+        let too_deep = match write_field(1, in data.as_slice(), limits.max_bytes, false) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        scan_nested_messages(in graph, 1, in too_deep.as_slice(), limits) == Option::None
+    }
+
+    fn test_singular_children_merge_in_wire_order() -> bool {
+        let graph = match fixture_graph() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let input = "\x0a\x02\x10\x01\x12\x01\x00\x0a\x04\x10\x02\x18\x03";
+        let expected = "\x10\x01\x10\x02\x18\x03";
+        let merged = match merge_singular_child(in graph, 0, in input.as_bytes(), 1, budget(), 6) {
+            Option::Some(Option::Some(value)) => value,
+            _ => return false,
+        };
+        merged.as_slice().eq(in expected.as_bytes())
+            && merge_singular_child(in graph, 0, in input.as_bytes(), 1, budget(), 5)
+                == Option::None
+    }
+
+    fn test_singular_merge_distinguishes_absent_empty_and_repeated() -> bool {
+        let mut graph = match fixture_graph() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let present = "\x0a\x00";
+        match merge_singular_child(in graph, 0, in present.as_bytes(), 1, budget(), 0) {
+            Option::Some(Option::Some(value)) => if value.len() != 0 {
+                return false;
+            },
+            _ => return false,
+        }
+        if merge_singular_child(in graph, 0, in "".as_bytes(), 1, budget(), 0)
+            != Option::Some(Option::None)
+            || merge_singular_child(in graph, 0, in "".as_bytes(), 2, budget(), 0) != Option::None
+        {
+            return false;
+        }
+        graph.references.try_set(
+            0,
+            DescriptorReference { parent: 0, child: 1, field_number: 1, repeated: true }
+        );
+        merge_singular_child(in graph, 0, in present.as_bytes(), 1, budget(), 0) == Option::None
+    }
+}
