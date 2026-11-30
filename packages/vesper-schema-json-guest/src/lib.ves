@@ -1,7 +1,7 @@
 use @vesper-codegen/schema-json::{Family, JsonBudget, classify};
 use @vesper-codegen/schema-json::schema_emit::{identifier};
 use @vesper-codegen/schema-json::schema_map::{
-    LOOM_RECORD_MAX_FIELDS, RecordFileLimits, RecordFiles, emit_record_files
+    LOOM_RECORD_MAX_FIELDS, RecordFileLimits, RecordFiles, emit_operation_files, emit_record_files
 };
 use @vesper-codegen/schema-json::schema_origins::{valid_guest_path};
 use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, remove_staged};
@@ -9,12 +9,12 @@ use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, remove_staged}
 const SOURCE_OUTPUT: Str = "/out/mod.ves";
 const MAP_OUTPUT: Str = "/out/mod.ves.map";
 const OWNER_READ_WRITE_MODE: u32 = 0o600;
-const STEP_SUCCESS: u32 = 0;
-const STEP_FAILURE: u32 = 1;
+pub const STEP_SUCCESS: u32 = 0;
+pub const STEP_FAILURE: u32 = 1;
 const MAX_INPUT_BYTES: u64 = 65536;
 const MAX_POINTER_BYTES: u64 = 2048;
 
-fn budget() -> JsonBudget {
+pub fn budget() -> JsonBudget {
     JsonBudget {
         max_input_bytes: MAX_INPUT_BYTES,
         max_depth: 64,
@@ -26,7 +26,7 @@ fn budget() -> JsonBudget {
     }
 }
 
-fn file_limits() -> RecordFileLimits {
+pub fn file_limits() -> RecordFileLimits {
     RecordFileLimits {
         max_fields: LOOM_RECORD_MAX_FIELDS,
         max_pointer_bytes: MAX_POINTER_BYTES,
@@ -36,7 +36,7 @@ fn file_limits() -> RecordFileLimits {
     }
 }
 
-fn write_outputs(in output: RecordFiles) -> bool eff [Ffi[StdFs]] {
+pub fn write_outputs(in output: RecordFiles) -> bool eff [Ffi[StdFs]] {
     let wrote_source = handle Fail[IoError] in {
         create_staged(
             in SOURCE_OUTPUT.as_bytes(),
@@ -68,22 +68,13 @@ fn write_outputs(in output: RecordFiles) -> bool eff [Ffi[StdFs]] {
     wrote_map
 }
 
-// A build invocation selects one supported record by its JSON Pointer.
 // Reads are limited to regular files under the sandbox's input mount.
-pub fn compile_record_step(
+pub fn read_schema_document(
     family: Family,
-    in expected_entry: Str,
-    in entry: String,
-    in source: String,
-    in pointer: String,
-    in name: String
-) -> u32 eff [Ffi[StdFs]] {
-    if !entry.as_bytes().eq(in expected_entry.as_bytes())
-        || !valid_guest_path(in source.as_bytes())
-        || pointer.len() > MAX_POINTER_BYTES
-        || !identifier(in name.as_bytes())
-    {
-        return STEP_FAILURE;
+    in source: String
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !valid_guest_path(in source.as_bytes()) {
+        return Option::None;
     }
     let read = handle Fail[IoError] in {
         read_nofollow_limit(in source.as_bytes(), MAX_INPUT_BYTES + 1)
@@ -93,24 +84,69 @@ pub fn compile_record_step(
     };
     let opened = match read {
         Option::Some(value) => value,
-        Option::None => return STEP_FAILURE,
+        Option::None => return Option::None,
     };
     if !opened.id.regular
         || opened.id.size > MAX_INPUT_BYTES
         || opened.bytes.len() != opened.id.size
     {
+        return Option::None;
+    }
+    if classify(in opened.bytes.as_slice(), budget()) != Option::Some(family) {
+        return Option::None;
+    }
+    Option::Some(opened.bytes)
+}
+
+pub fn publish_operation_source(
+    in input: Slice[u8],
+    in guest_path: Slice[u8],
+    in operation: Slice[u8],
+    sink source: ChunkSeq[u8]
+) -> u32 eff [Ffi[StdFs]] {
+    let files = match emit_operation_files(
+        in input,
+        in operation,
+        in guest_path,
+        sink source,
+        budget(),
+        file_limits()
+    ) {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
+    if write_outputs(in files) {
+        STEP_SUCCESS
+    } else {
+        STEP_FAILURE
+    }
+}
+
+// A build invocation selects one supported record by its JSON Pointer.
+pub fn compile_record_step(
+    family: Family,
+    in expected_entry: Str,
+    in entry: String,
+    in source: String,
+    in pointer: String,
+    in name: String
+) -> u32 eff [Ffi[StdFs]] {
+    if !entry.as_bytes().eq(in expected_entry.as_bytes())
+        || pointer.len() > MAX_POINTER_BYTES
+        || !identifier(in name.as_bytes())
+    {
         return STEP_FAILURE;
     }
-    let json_budget = budget();
-    if classify(in opened.bytes.as_slice(), json_budget) != Option::Some(family) {
-        return STEP_FAILURE;
-    }
+    let input = match read_schema_document(family, in source) {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
     let output = match emit_record_files(
-        in opened.bytes.as_slice(),
+        in input.as_slice(),
         in pointer.as_bytes(),
         in source.as_bytes(),
         in name.as_bytes(),
-        json_budget,
+        budget(),
         file_limits()
     ) {
         Option::Some(value) => value,

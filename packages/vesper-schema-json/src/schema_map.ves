@@ -2,8 +2,10 @@ use @vesper-codegen/json-provenance::{MAGIC, VARINT_PAYLOAD, VARINT_CONTINUATION
 pub use @vesper-codegen/json-provenance::{
     DecodedMap, Entry, decode, find, LOOM_RECORD_MAX_FIELDS, LOOM_RECORD_MAX_MAP_ENTRIES
 };
-use self::schema_origins::{MappedRecord, emit_mapped_record, valid_guest_path};
-use self::{JsonBudget, valid_pointer_fragment};
+use self::schema_origins::{
+    JsonOrigin, MappedRecord, emit_mapped_record, line_column, valid_guest_path
+};
+use self::{JsonBudget, resolve_fragment, valid_pointer_fragment};
 
 pub copy struct RecordFileLimits {
     pub max_fields: u64,
@@ -16,6 +18,56 @@ pub copy struct RecordFileLimits {
 pub struct RecordFiles {
     pub source: ChunkSeq[u8],
     pub source_map: ChunkSeq[u8],
+}
+
+// Associate generated operation source with the selected operation object.
+// The caller must already have validated the operation and its source.
+pub fn emit_operation_files(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in guest_path: Slice[u8],
+    sink source: ChunkSeq[u8],
+    budget: JsonBudget,
+    limits: RecordFileLimits
+) -> Option[RecordFiles] {
+    if source.len() == 0
+        || source.len() > limits.max_total_output_bytes
+        || !valid_guest_path(in guest_path)
+        || guest_path.len() > limits.max_provenance_text_bytes
+        || pointer.len() > wrapping_sub(limits.max_provenance_text_bytes, guest_path.len())
+    {
+        return Option::None;
+    }
+    let operation = resolve_fragment(
+        in input,
+        in pointer,
+        budget,
+        limits.max_pointer_bytes,
+        limits.max_pointer_steps
+    )?;
+    let (line, column) = line_column(in input, operation.start);
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in guest_path);
+    let mut pointers = ChunkSeq::new[u8]();
+    pointers.extend(in pointer);
+    let mut origins = ChunkSeq::new[JsonOrigin]();
+    origins.push(JsonOrigin {
+        generated_start: 0,
+        generated_end: source.len(),
+        source_line: line,
+        source_byte_column: column,
+        pointer_start: 0,
+        pointer_end: pointers.len(),
+    });
+    let mapped = MappedRecord {
+        source: source,
+        guest_path: path,
+        pointers: pointers,
+        origins: origins
+    };
+    let remaining = wrapping_sub(limits.max_total_output_bytes, mapped.source.len());
+    let source_map = encode(in mapped, remaining)?;
+    Option::Some(RecordFiles { source: mapped.source, source_map: source_map })
 }
 
 // Compile a supported JSON Schema record and its sidecar as a pair. Both
@@ -185,6 +237,52 @@ test {
             max_pointer_steps: 8,
             max_provenance_text_bytes: 512,
             max_total_output_bytes: 512,
+        }
+    }
+
+    fn test_operation_map_binds_full_source_to_selected_object() -> bool {
+        handle Fail[Error] in {
+            let document = json {
+                "operations": {
+                    "receive": {}
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let pointer = "#/operations/receive";
+            let path = "/in/events.json";
+            let generated = "pub fn receive() -> u64 { 1 }";
+            let mut source = ChunkSeq::new[u8]();
+            source.extend(in generated.as_bytes());
+            let files = match emit_operation_files(
+                in input.as_slice(),
+                in pointer.as_bytes(),
+                in path.as_bytes(),
+                sink source,
+                budget(),
+                file_limits()
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let map = match decode(in files.source_map.as_slice(), files.source.len(), 512, 1) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let entry = match map.entries.try_get(0) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            files.source.as_slice().eq(in generated.as_bytes())
+                && files.source_map[map.path_start..map.path_end].eq(in path.as_bytes())
+                && files
+                    .source_map[entry.pointer_start..entry.pointer_end]
+                    .eq(in pointer.as_bytes())
+                && entry.generated_start == 0
+                && entry.generated_end == generated.len()
+        } with {
+            return value => value,
+            raise(_error, _resume) => false,
         }
     }
 

@@ -9,9 +9,20 @@ const ASYNCAPI_ENTRY: Str = "compile-asyncapi30";
 const EMIT_OPTION: Str = "emit";
 const SCHEMA_OPTION: Str = "schema";
 const RECORD_OPTION: Str = "record";
+const OPERATION_OPTION: Str = "operation";
+const DELIVERY_OPTION: Str = "delivery";
+const PROBLEM_OPTION: Str = "problem_details";
 const TYPE_OUTPUT: Str = "types";
-const RECORD_OPTION_COUNT: u64 = 3;
+const PRISM_OUTPUT: Str = "types,prism-server";
+const CONSUMER_OUTPUT: Str = "types,consumer";
+const LINEAR_DELIVERY: Str = "linear-lease";
+const PROBLEM_FORMAT: Str = "rfc9457";
+const OPENAPI_OPERATION_PREFIX: Str = "#/paths/";
+const ASYNCAPI_OPERATION_PREFIX: Str = "#/operations/";
 const FRAGMENT_PREFIX: u8 = 35;
+const POINTER_SEPARATOR: u8 = 47;
+const OPENAPI_OPERATION_SEGMENTS: u64 = 2;
+const ASYNCAPI_OPERATION_SEGMENTS: u64 = 1;
 pub const JSON_SOURCE_ARG: u64 = 0;
 pub const JSON_POINTER_ARG: u64 = 1;
 
@@ -19,7 +30,101 @@ fn valid_span(span: Span, length: u64) -> bool {
     span.start < span.end && span.end <= length
 }
 
-// The lifted ABI orders these arguments as source, pointer, and record name.
+copy enum JsonCompiler {
+    OpenApi,
+    AsyncApi,
+}
+
+copy struct JsonOptions {
+    emit: Option[Span],
+    record: Option[Span],
+    schema: Option[Span],
+    operation: Option[Span],
+    delivery: Option[Span],
+    problem: Option[Span],
+}
+
+fn compiler(in plugin: Slice[u8], in entry: Slice[u8]) -> Option[JsonCompiler] {
+    if plugin.eq(in OPENAPI_PLUGIN.as_bytes()) && entry.eq(in OPENAPI_ENTRY.as_bytes()) {
+        Option::Some(JsonCompiler::OpenApi)
+    } else if plugin.eq(in ASYNCAPI_PLUGIN.as_bytes()) && entry.eq(in ASYNCAPI_ENTRY.as_bytes()) {
+        Option::Some(JsonCompiler::AsyncApi)
+    } else {
+        Option::None
+    }
+}
+
+fn operation_pointer(in pointer: Slice[u8], family: JsonCompiler) -> bool {
+    let (prefix, segments) = match family {
+        JsonCompiler::OpenApi => (OPENAPI_OPERATION_PREFIX, OPENAPI_OPERATION_SEGMENTS),
+        JsonCompiler::AsyncApi => (ASYNCAPI_OPERATION_PREFIX, ASYNCAPI_OPERATION_SEGMENTS),
+    };
+    if pointer.len() <= prefix.len() || !pointer[0..prefix.len()].eq(in prefix.as_bytes()) {
+        return false;
+    }
+    let suffix = pointer[prefix.len()..pointer.len()];
+    let mut seen: u64 = 1;
+    let mut empty = true;
+    for byte in suffix {
+        if byte == POINTER_SEPARATOR {
+            if empty || seen == segments {
+                return false;
+            }
+            seen = wrapping_add(seen, 1);
+            empty = true;
+        } else {
+            empty = false;
+        }
+    }
+    seen == segments && !empty
+}
+
+fn option_is(in text: Slice[u8], option: Option[Span], in expected: Str) -> bool {
+    match option {
+        Option::Some(span) => text[span.start..span.end].eq(in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn select_pointer(in text: Slice[u8], options: JsonOptions, family: JsonCompiler) -> Option[Span] {
+    if option_is(in text, options.emit, in TYPE_OUTPUT) {
+        let schema = options.schema?;
+        if options.operation != Option::None
+            || options.delivery != Option::None
+            || options.problem != Option::None
+            || text.try_get(schema.start) != Option::Some(FRAGMENT_PREFIX)
+            || operation_pointer(in text[schema.start..schema.end], family)
+        {
+            return Option::None;
+        }
+        return Option::Some(schema);
+    }
+    let operation = options.operation?;
+    if options.schema != Option::None
+        || !operation_pointer(in text[operation.start..operation.end], family)
+    {
+        return Option::None;
+    }
+    let supported = match family {
+        JsonCompiler::OpenApi =>
+            option_is(in text, options.emit, in PRISM_OUTPUT)
+                && options.delivery == Option::None
+                && (options.problem == Option::None
+                    || option_is(in text, options.problem, in PROBLEM_FORMAT)),
+        JsonCompiler::AsyncApi =>
+            option_is(in text, options.emit, in CONSUMER_OUTPUT)
+                && options.problem == Option::None
+                && option_is(in text, options.delivery, in LINEAR_DELIVERY),
+    };
+    if supported {
+        Option::Some(operation)
+    } else {
+        Option::None
+    }
+}
+
+// The lifted ABI orders these arguments as source, selected JSON pointer,
+// and record name. The selector identifies either a schema or an operation.
 pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
     let step = plan.steps.try_get(index)?;
     let text = plan.text.as_slice();
@@ -30,53 +135,50 @@ pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
         || wrapping_sub(step.sources_end, step.sources_start) != 1
         || step.options_start > step.options_end
         || step.options_end > plan.options.len()
-        || wrapping_sub(step.options_end, step.options_start) != RECORD_OPTION_COUNT
     {
         return Option::None;
     }
     let plugin = text[step.plugin.start..step.plugin.end];
     let entry = text[step.entry.start..step.entry.end];
-    if !(plugin.eq(in OPENAPI_PLUGIN.as_bytes()) && entry.eq(in OPENAPI_ENTRY.as_bytes()))
-        && !(plugin.eq(in ASYNCAPI_PLUGIN.as_bytes()) && entry.eq(in ASYNCAPI_ENTRY.as_bytes()))
-    {
-        return Option::None;
-    }
+    let family = compiler(in plugin, in entry)?;
     let source = plan.sources.try_get(step.sources_start)?;
     if !valid_span(source, text.len()) || !valid_guest_mount(in text[source.start..source.end]) {
         return Option::None;
     }
-    let mut emit = false;
-    let mut schema: Option[Span] = Option::None;
-    let mut record: Option[Span] = Option::None;
+    let mut options = JsonOptions {
+        emit: Option::None,
+        record: Option::None,
+        schema: Option::None,
+        operation: Option::None,
+        delivery: Option::None,
+        problem: Option::None,
+    };
     for i in step.options_start..step.options_end {
         let item = plan.options.try_get(i)?;
         if !valid_span(item.name, text.len()) || !valid_span(item.value, text.len()) {
             return Option::None;
         }
         let key = text[item.name.start..item.name.end];
-        if key.eq(in EMIT_OPTION.as_bytes())
-            && !emit
-            && text[item.value.start..item.value.end].eq(in TYPE_OUTPUT.as_bytes())
-        {
-            emit = true;
-        } else if key.eq(in SCHEMA_OPTION.as_bytes())
-            && schema == Option::None
-            && text.try_get(item.value.start) == Option::Some(FRAGMENT_PREFIX)
-        {
-            schema = Option::Some(item.value);
-        } else if key.eq(in RECORD_OPTION.as_bytes()) && record == Option::None {
-            record = Option::Some(item.value);
+        if key.eq(in EMIT_OPTION.as_bytes()) && options.emit == Option::None {
+            options.emit = Option::Some(item.value);
+        } else if key.eq(in SCHEMA_OPTION.as_bytes()) && options.schema == Option::None {
+            options.schema = Option::Some(item.value);
+        } else if key.eq(in RECORD_OPTION.as_bytes()) && options.record == Option::None {
+            options.record = Option::Some(item.value);
+        } else if key.eq(in OPERATION_OPTION.as_bytes()) && options.operation == Option::None {
+            options.operation = Option::Some(item.value);
+        } else if key.eq(in DELIVERY_OPTION.as_bytes()) && options.delivery == Option::None {
+            options.delivery = Option::Some(item.value);
+        } else if key.eq(in PROBLEM_OPTION.as_bytes()) && options.problem == Option::None {
+            options.problem = Option::Some(item.value);
         } else {
             return Option::None;
         }
     }
-    if !emit {
-        return Option::None;
-    }
     let mut args = ChunkSeq::new[Span]();
     args.push(source);
-    args.push(schema?);
-    args.push(record?);
+    args.push(select_pointer(in text, options, family)?);
+    args.push(options.record?);
     Option::Some(args)
 }
 
@@ -114,6 +216,46 @@ test {
             Option::Some(span) => plan.text[span.start..span.end].eq(in expected.as_bytes()),
             Option::None => false,
         }
+    }
+
+    fn operation_arguments(
+        in manifest: Str,
+        in source_path: Str,
+        in pointer: Str,
+        in name: Str
+    ) -> bool {
+        let plan = match read_plan(in manifest.as_bytes(), manifest.len(), 1, 8, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let args = match record_arguments(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        args.len() == 3
+            && argument_is(in plan, in args, JSON_SOURCE_ARG, in source_path)
+            && argument_is(in plan, in args, JSON_POINTER_ARG, in pointer)
+            && argument_is(in plan, in args, 2, in name)
+    }
+
+    fn test_openapi_operation_arguments_follow_the_guest_abi() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/openapi\"={version=\"^0.1\",wasm_step=true}\n[[codegen]]\nname=\"step\"\nplugin=\"@vesper-codegen/openapi\"\nentry=\"compile-oas31\"\nmount_module=\"gen::step\"\nfuel_limit=3000000\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/schema\"}]\nsources=[\"/in/schema/rest.json\"]\nemits_effects=[]\noptions={emit=\"types,prism-server\",operation=\"#/paths/~1items/get\",record=\"ListItems\",problem_details=\"rfc9457\"}\n";
+        operation_arguments(
+            in manifest,
+            in "/in/schema/rest.json",
+            in "#/paths/~1items/get",
+            in "ListItems"
+        )
+    }
+
+    fn test_asyncapi_operation_arguments_follow_the_guest_abi() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/asyncapi\"={version=\"^0.1\",wasm_step=true}\n[[codegen]]\nname=\"step\"\nplugin=\"@vesper-codegen/asyncapi\"\nentry=\"compile-asyncapi30\"\nmount_module=\"gen::step\"\nfuel_limit=3000000\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/schema\"}]\nsources=[\"/in/schema/events.json\"]\nemits_effects=[]\noptions={emit=\"types,consumer\",operation=\"#/operations/onItem\",record=\"OnItem\",delivery=\"linear-lease\"}\n";
+        operation_arguments(
+            in manifest,
+            in "/in/schema/events.json",
+            in "#/operations/onItem",
+            in "OnItem"
+        )
     }
 
     fn test_json_record_arguments_follow_the_guest_abi() -> bool {
