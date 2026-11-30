@@ -1,0 +1,226 @@
+// Full lowercase and uppercase mapping over UTF-8 bytes, as Rust's
+// `str::to_lowercase` and `str::to_uppercase`: the simple mappings of
+// UnicodeData, the unconditional multi-char mappings of SpecialCasing
+// (`U+00DF` uppercases to "SS", `U+0130` lowercases to "i" and `U+0307`) and
+// the final-sigma rule (`U+03A3` lowercases to `U+03C2` at the end of a
+// word). The language- and context-specific SpecialCasing entries other than
+// final sigma are not applied. Invalid bytes pass through unchanged.
+use self::data_case::{
+    SCALAR_BITS, SCALAR_MASK, RUN_FIRST_SHIFT, RUN_SPAN_SHIFT, RUN_SPAN_MASK, RUN_STEP_MASK,
+    RANGE_START_SHIFT, RANGE_END_SHIFT, RANGE_VALUE_MASK, CLASS_IGNORABLE, CLASS_CASED,
+    lower_keys_at, lower_keys_floor, lower_deltas_at, upper_keys_at, upper_keys_floor,
+    upper_deltas_at, special_lower_keys_at, special_lower_keys_floor, special_lower_values_at,
+    special_upper_keys_at, special_upper_keys_floor, special_upper_values_at, case_class_ranges_at,
+    case_class_ranges_floor
+};
+use self::utf8::{decode_at, code_point, byte_len, encode_into};
+
+const ASCII_LIMIT: u64 = 128;
+const ASCII_UPPER_A: u64 = 65;
+const ASCII_UPPER_Z: u64 = 90;
+const ASCII_LOWER_A: u64 = 97;
+const ASCII_LOWER_Z: u64 = 122;
+const ASCII_CASE_BIT: u64 = 32;
+const GREEK_CAPITAL_SIGMA: u64 = 931;
+const GREEK_SMALL_SIGMA: u64 = 963;
+const GREEK_FINAL_SIGMA: u64 = 962;
+
+// The char `c` maps to through the run table `keys`/`deltas` (`lower` picks
+// the lowercase tables), or `c` itself.
+fn run_map(c: u64, lower: bool) -> u64 {
+    let i = if lower {
+        lower_keys_floor(c)
+    } else {
+        upper_keys_floor(c)
+    };
+    let key = if lower {
+        lower_keys_at(i)
+    } else {
+        upper_keys_at(i)
+    };
+    if key == 0 {
+        return c;
+    }
+    let first = key >> RUN_FIRST_SHIFT;
+    let span = (key >> RUN_SPAN_SHIFT) & RUN_SPAN_MASK;
+    // The step is 1 (bit 0) or 2 (bit 1).
+    let step_two = (key & RUN_STEP_MASK) != 0;
+    if c <= wrapping_add(first, span)
+        && (!step_two || (wrapping_sub(c, first) & RUN_STEP_MASK) == 0)
+    {
+        let delta = if lower {
+            lower_deltas_at(i)
+        } else {
+            upper_deltas_at(i)
+        };
+        wrapping_add(c, delta)
+    } else {
+        c
+    }
+}
+
+// The single char `c` lowercases to, for every char but those with a
+// multi-char lowercase (`U+0130`); the char itself when it has none.
+pub fn lower_char(c: u64) -> u64 {
+    run_map(c, true)
+}
+
+// The single char `c` uppercases to, for every char but those with a
+// multi-char uppercase; the char itself when it has none.
+pub fn upper_char(c: u64) -> u64 {
+    run_map(c, false)
+}
+
+// The case class of `c` for the final-sigma rule: `CLASS_IGNORABLE`
+// (Case_Ignorable), `CLASS_CASED` (Cased and not case-ignorable), 0 neither.
+pub fn case_class(c: u64) -> u64 {
+    let w = case_class_ranges_at(case_class_ranges_floor(c));
+    if w != 0 && c <= ((w >> RANGE_END_SHIFT) & SCALAR_MASK) {
+        w & RANGE_VALUE_MASK
+    } else {
+        0
+    }
+}
+
+// Append the three chars packed in `value` (the last may be absent).
+fn push_special(inout dst: ChunkSeq[u8], value: u64) {
+    encode_into(inout dst, value & SCALAR_MASK);
+    encode_into(inout dst, (value >> SCALAR_BITS) & SCALAR_MASK);
+    let third = value >> wrapping_mul(SCALAR_BITS, 2);
+    if third != 0 {
+        encode_into(inout dst, third);
+    }
+}
+
+// Whether the first char from `i` on that is not case-ignorable is cased.
+fn cased_after(in s: Slice[u8], i: u64) -> bool {
+    let len = s.len();
+    let mut at = i;
+    while at < len {
+        let d = decode_at(in s, at);
+        let class = case_class(code_point(d));
+        if class != CLASS_IGNORABLE {
+            return class == CLASS_CASED;
+        }
+        at = wrapping_add(at, byte_len(d));
+    }
+    false
+}
+
+// Append `s.to_lowercase()` to `dst`.
+pub fn to_lowercase_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let len = s.len();
+    let mut i: u64 = 0;
+    // Whether the last char before `i` that is not case-ignorable is cased.
+    let mut cased_before = false;
+    while i < len {
+        let d = decode_at(in s, i);
+        let c = code_point(d);
+        let n = byte_len(d);
+        let next = wrapping_add(i, n);
+        let class = case_class(c);
+        if c == GREEK_CAPITAL_SIGMA {
+            if cased_before && !cased_after(in s, next) {
+                encode_into(inout dst, GREEK_FINAL_SIGMA);
+            } else {
+                encode_into(inout dst, GREEK_SMALL_SIGMA);
+            }
+        } else {
+            let k = special_lower_keys_at(special_lower_keys_floor(c));
+            if k == c && c != 0 {
+                push_special(inout dst, special_lower_values_at(special_lower_keys_floor(c)));
+            } else if c < ASCII_LIMIT {
+                if c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z {
+                    encode_into(inout dst, c | ASCII_CASE_BIT);
+                } else {
+                    encode_into(inout dst, c);
+                }
+            } else {
+                encode_into(inout dst, lower_char(c));
+            }
+        }
+        if class != CLASS_IGNORABLE {
+            cased_before = class == CLASS_CASED;
+        }
+        i = next;
+    }
+}
+
+// Append `s.to_uppercase()` to `dst`.
+pub fn to_uppercase_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let len = s.len();
+    let mut i: u64 = 0;
+    while i < len {
+        let d = decode_at(in s, i);
+        let c = code_point(d);
+        let k = special_upper_keys_at(special_upper_keys_floor(c));
+        if k == c && c != 0 {
+            push_special(inout dst, special_upper_values_at(special_upper_keys_floor(c)));
+        } else if c < ASCII_LIMIT {
+            if c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z {
+                encode_into(inout dst, wrapping_sub(c, ASCII_CASE_BIT));
+            } else {
+                encode_into(inout dst, c);
+            }
+        } else {
+            encode_into(inout dst, upper_char(c));
+        }
+        i = wrapping_add(i, byte_len(d));
+    }
+}
+
+test {
+    fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a[? i] != b[? i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `str::to_lowercase`: ASCII, Latin, Greek final sigma (only after a cased
+    // char and before no cased one), and U+0130's two chars.
+    // @case ascii(in "Hello, WORLD", in "hello, world")
+    // @case latin(in "\u{c0}\u{dc}", in "\u{e0}\u{fc}")
+    // @case dotted_capital_i(in "\u{130}", in "i\u{307}")
+    // @case final_sigma(in "\u{391}\u{3a3}", in "\u{3b1}\u{3c2}")
+    // @case medial_sigma(in "\u{391}\u{3a3}\u{391}", in "\u{3b1}\u{3c3}\u{3b1}")
+    // @case lone_sigma(in "\u{3a3}", in "\u{3c3}")
+    // @case sigma_after_mark(in "\u{391}.\u{3a3}", in "\u{3b1}.\u{3c2}")
+    // @case no_change(in "\u{4e2d}\u{6587}", in "\u{4e2d}\u{6587}")
+    fn test_lower(in input: Str, in expected: Str) -> bool {
+        let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        to_lowercase_into(in input.as_bytes(), inout got);
+        same_bytes(in got.as_slice(), in expected.as_bytes())
+    }
+
+    // `str::to_uppercase`: sharp s and the ligatures expand.
+    // @case ascii(in "Hello", in "HELLO")
+    // @case sharp_s(in "stra\u{df}e", in "STRASSE")
+    // @case ligature(in "\u{fb03}", in "FFI")
+    // @case three_chars(in "\u{1f80}", in "\u{1f08}\u{399}")
+    // @case greek(in "\u{3c3}\u{3c2}", in "\u{3a3}\u{3a3}")
+    fn test_upper(in input: Str, in expected: Str) -> bool {
+        let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        to_uppercase_into(in input.as_bytes(), inout got);
+        same_bytes(in got.as_slice(), in expected.as_bytes())
+    }
+
+    // Bytes that are not UTF-8 pass through unchanged.
+    fn test_invalid_bytes_pass_through() -> bool {
+        let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for b in [255, 192, 128, 237, 160, 128] {
+            input.push(wrapping_u8(b));
+        }
+        let mut lower: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut upper: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        to_lowercase_into(in input.as_slice(), inout lower);
+        to_uppercase_into(in input.as_slice(), inout upper);
+        same_bytes(in lower.as_slice(), in input.as_slice())
+            && same_bytes(in upper.as_slice(), in input.as_slice())
+    }
+}

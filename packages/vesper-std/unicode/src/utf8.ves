@@ -1,0 +1,142 @@
+// UTF-8 decoding and encoding for the Unicode algorithms.
+//
+// The algorithms take any bytes, not only valid UTF-8: a byte that is not
+// part of a well-formed sequence decodes as the code point
+// `INVALID_BASE + byte`, which no table maps, which has combining class 0
+// and which `encode_into` writes back as that one byte. So invalid input
+// passes through unchanged and every function stays total.
+
+// The first value above the Unicode scalar range.
+pub const INVALID_BASE: u64 = 1114112;
+
+const ASCII_LIMIT: u64 = 128;
+const CONT_MIN: u64 = 128;
+const CONT_MAX: u64 = 191;
+const CONT_BITS: u64 = 6;
+const CONT_MASK: u64 = 63;
+const LEN_SHIFT: u64 = 32;
+const CP_MASK: u64 = 4294967295;
+const NO_BYTE: u64 = 256;
+
+const TWO_MIN: u64 = 194;
+const TWO_MAX: u64 = 223;
+const TWO_TAG: u64 = 192;
+const TWO_MASK: u64 = 31;
+const THREE_MIN: u64 = 224;
+const THREE_MAX: u64 = 239;
+const THREE_TAG: u64 = 224;
+const THREE_MASK: u64 = 15;
+const FOUR_MIN: u64 = 240;
+const FOUR_MAX: u64 = 244;
+const FOUR_TAG: u64 = 240;
+const FOUR_MASK: u64 = 7;
+
+// The second byte's range after E0, ED, F0 and F4 (the rest take any
+// continuation byte): no overlong forms, no surrogates, nothing above U+10FFFF.
+// The lead byte of U+D000..U+DFFF, whose second byte stops before the surrogates.
+const SURROGATE_LEAD: u64 = 237;
+const E0_SECOND_MIN: u64 = 160;
+const ED_SECOND_MAX: u64 = 159;
+const F0_SECOND_MIN: u64 = 144;
+const F4_SECOND_MAX: u64 = 143;
+
+const SCALAR_2_MIN: u64 = 128;
+const SCALAR_3_MIN: u64 = 2048;
+const SCALAR_4_MIN: u64 = 65536;
+const SCALAR_2_SHIFT: u64 = 6;
+const SCALAR_3_SHIFT: u64 = 12;
+const SCALAR_4_SHIFT: u64 = 18;
+
+// The byte at `i` as a u64, or `NO_BYTE` past the end.
+fn byte_at(in s: Slice[u8], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(b) => widen_u64(b),
+        Option::None => NO_BYTE,
+    }
+}
+
+fn is_cont(b: u64) -> bool {
+    b >= CONT_MIN && b <= CONT_MAX
+}
+
+// `cp | len << 32` for the char starting at byte `i`, which must be in
+// bounds: the code point and the number of bytes it takes. A malformed
+// sequence decodes as its first byte alone, as `INVALID_BASE + byte`.
+pub fn decode_at(in s: Slice[u8], i: u64) -> u64 {
+    let b0 = byte_at(in s, i);
+    if b0 < ASCII_LIMIT {
+        return b0 | (1 << LEN_SHIFT);
+    }
+    let b1 = byte_at(in s, wrapping_add(i, 1));
+    let invalid = wrapping_add(INVALID_BASE, b0) | (1 << LEN_SHIFT);
+    if b0 >= TWO_MIN && b0 <= TWO_MAX {
+        if is_cont(b1) {
+            let cp = ((b0 & TWO_MASK) << CONT_BITS) | (b1 & CONT_MASK);
+            return cp | (2 << LEN_SHIFT);
+        }
+        return invalid;
+    }
+    let second_ok = if b0 == THREE_MIN {
+        b1 >= E0_SECOND_MIN && b1 <= CONT_MAX
+    } else if b0 == SURROGATE_LEAD {
+        b1 >= CONT_MIN && b1 <= ED_SECOND_MAX
+    } else if b0 == FOUR_MIN {
+        b1 >= F0_SECOND_MIN && b1 <= CONT_MAX
+    } else if b0 == FOUR_MAX {
+        b1 >= CONT_MIN && b1 <= F4_SECOND_MAX
+    } else {
+        is_cont(b1)
+    };
+    if !second_ok {
+        return invalid;
+    }
+    let b2 = byte_at(in s, wrapping_add(i, 2));
+    if b0 >= THREE_MIN && b0 <= THREE_MAX {
+        if is_cont(b2) {
+            let cp = ((b0 & THREE_MASK) << SCALAR_3_SHIFT)
+                | ((b1 & CONT_MASK) << CONT_BITS)
+                | (b2 & CONT_MASK);
+            return cp | (3 << LEN_SHIFT);
+        }
+        return invalid;
+    }
+    let b3 = byte_at(in s, wrapping_add(i, 3));
+    if b0 >= FOUR_MIN && b0 <= FOUR_MAX && is_cont(b2) && is_cont(b3) {
+        let cp = ((b0 & FOUR_MASK) << SCALAR_4_SHIFT)
+            | ((b1 & CONT_MASK) << SCALAR_3_SHIFT)
+            | ((b2 & CONT_MASK) << CONT_BITS)
+            | (b3 & CONT_MASK);
+        return cp | (4 << LEN_SHIFT);
+    }
+    invalid
+}
+
+pub fn code_point(decoded: u64) -> u64 {
+    decoded & CP_MASK
+}
+
+pub fn byte_len(decoded: u64) -> u64 {
+    decoded >> LEN_SHIFT
+}
+
+// Append `c` as UTF-8; a value from `INVALID_BASE` on is the raw byte it
+// stands for.
+pub fn encode_into(inout dst: ChunkSeq[u8], c: u64) {
+    if c >= INVALID_BASE {
+        dst.push(wrapping_u8(wrapping_sub(c, INVALID_BASE)));
+    } else if c < SCALAR_2_MIN {
+        dst.push(wrapping_u8(c));
+    } else if c < SCALAR_3_MIN {
+        dst.push(wrapping_u8(TWO_TAG | (c >> SCALAR_2_SHIFT)));
+        dst.push(wrapping_u8(CONT_MIN | (c & CONT_MASK)));
+    } else if c < SCALAR_4_MIN {
+        dst.push(wrapping_u8(THREE_TAG | (c >> SCALAR_3_SHIFT)));
+        dst.push(wrapping_u8(CONT_MIN | ((c >> CONT_BITS) & CONT_MASK)));
+        dst.push(wrapping_u8(CONT_MIN | (c & CONT_MASK)));
+    } else {
+        dst.push(wrapping_u8(FOUR_TAG | (c >> SCALAR_4_SHIFT)));
+        dst.push(wrapping_u8(CONT_MIN | ((c >> SCALAR_3_SHIFT) & CONT_MASK)));
+        dst.push(wrapping_u8(CONT_MIN | ((c >> CONT_BITS) & CONT_MASK)));
+        dst.push(wrapping_u8(CONT_MIN | (c & CONT_MASK)));
+    }
+}

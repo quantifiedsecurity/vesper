@@ -1,0 +1,408 @@
+// Unicode normalization forms C and D (UAX #15) over UTF-8 bytes, from the
+// canonical data of `data_norm`. Invalid bytes pass through unchanged (see
+// `utf8`). Compatibility forms (NFKC, NFKD) are not provided.
+use self::data_norm::{
+    SCALAR_MASK, CCC_END_SHIFT, CCC_START_SHIFT, CCC_MASK, DECOMP_CP_SHIFT, DECOMP_OFFSET_SHIFT,
+    DECOMP_OFFSET_MASK, DECOMP_LEN_MASK, COMPOSE_SECOND_SHIFT, RANGE_END_SHIFT, RANGE_VALUE_MASK,
+    QC_NO, QC_MAYBE, ccc_ranges_at, ccc_ranges_floor, decomp_keys_at, decomp_keys_floor,
+    decomp_pool_at, compose_pairs_at, compose_pairs_floor, nfc_qc_ranges_at, nfc_qc_ranges_floor,
+    nfd_qc_ranges_at, nfd_qc_ranges_floor
+};
+use self::utf8::{decode_at, code_point, byte_len, encode_into};
+
+// The answers of a quick check.
+pub const QUICK_NO: u64 = 0;
+pub const QUICK_MAYBE: u64 = 1;
+pub const QUICK_YES: u64 = 2;
+
+const HANGUL_S_BASE: u64 = 44032;
+const HANGUL_L_BASE: u64 = 4352;
+const HANGUL_V_BASE: u64 = 4449;
+const HANGUL_T_BASE: u64 = 4519;
+const HANGUL_L_COUNT: u64 = 19;
+const HANGUL_V_COUNT: u64 = 21;
+const HANGUL_T_COUNT: u64 = 28;
+const HANGUL_N_COUNT: u64 = 588;
+const HANGUL_S_COUNT: u64 = 11172;
+
+// The combining class of `c` (0 for a starter and for any value outside the
+// table).
+pub fn ccc(c: u64) -> u64 {
+    let w = ccc_ranges_at(ccc_ranges_floor(c));
+    if w != 0 && c <= ((w >> CCC_END_SHIFT) & SCALAR_MASK) && (w >> CCC_START_SHIFT) <= c {
+        w & CCC_MASK
+    } else {
+        0
+    }
+}
+
+// The quick-check value of `c` from a range table: `value` when `c` is in a
+// range of `words`, `QC_YES_VALUE` otherwise.
+fn range_value(w: u64, c: u64, default: u64) -> u64 {
+    if w != 0 && c <= ((w >> RANGE_END_SHIFT) & SCALAR_MASK) {
+        w & RANGE_VALUE_MASK
+    } else {
+        default
+    }
+}
+
+// The NFC quick-check answer for one char.
+pub fn nfc_quick_char(c: u64) -> u64 {
+    let w = nfc_qc_ranges_at(nfc_qc_ranges_floor(c));
+    let v = range_value(w, c, QUICK_YES);
+    if v == QC_NO {
+        QUICK_NO
+    } else if v == QC_MAYBE {
+        QUICK_MAYBE
+    } else {
+        QUICK_YES
+    }
+}
+
+// The NFD quick-check answer for one char: `QUICK_NO` or `QUICK_YES`.
+pub fn nfd_quick_char(c: u64) -> u64 {
+    let w = nfd_qc_ranges_at(nfd_qc_ranges_floor(c));
+    if range_value(w, c, QUICK_YES) == QC_NO {
+        QUICK_NO
+    } else {
+        QUICK_YES
+    }
+}
+
+// `QUICK_YES` when `s` is certainly in NFC, `QUICK_NO` when it certainly is
+// not, `QUICK_MAYBE` when only the full algorithm can tell (UAX #15,
+// "Detecting Normalization Forms").
+pub fn nfc_quick(in s: Slice[u8]) -> u64 {
+    let len = s.len();
+    let mut i: u64 = 0;
+    let mut last: u64 = 0;
+    let mut result = QUICK_YES;
+    while i < len {
+        let d = decode_at(in s, i);
+        let c = code_point(d);
+        let cc = ccc(c);
+        if last > cc && cc != 0 {
+            return QUICK_NO;
+        }
+        let q = nfc_quick_char(c);
+        if q == QUICK_NO {
+            return QUICK_NO;
+        }
+        if q == QUICK_MAYBE {
+            result = QUICK_MAYBE;
+        }
+        last = cc;
+        i = wrapping_add(i, byte_len(d));
+    }
+    result
+}
+
+// As `nfc_quick` for NFD: `QUICK_NO` or `QUICK_YES`, with `QUICK_MAYBE`
+// when the chars are decomposed but not in canonical order.
+pub fn nfd_quick(in s: Slice[u8]) -> u64 {
+    let len = s.len();
+    let mut i: u64 = 0;
+    let mut last: u64 = 0;
+    while i < len {
+        let d = decode_at(in s, i);
+        let c = code_point(d);
+        let cc = ccc(c);
+        if (last > cc && cc != 0) || nfd_quick_char(c) == QUICK_NO {
+            return QUICK_NO;
+        }
+        last = cc;
+        i = wrapping_add(i, byte_len(d));
+    }
+    QUICK_YES
+}
+
+fn at(in buf: Slice[u64], i: u64) -> u64 {
+    match buf.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Append the full canonical decomposition of `c` to `buf` (`c` itself when
+// it has none).
+pub fn push_decomposed(inout buf: ChunkSeq[u64], c: u64) {
+    if c >= HANGUL_S_BASE && c < wrapping_add(HANGUL_S_BASE, HANGUL_S_COUNT) {
+        let s = wrapping_sub(c, HANGUL_S_BASE);
+        buf.push(wrapping_add(HANGUL_L_BASE, s / HANGUL_N_COUNT));
+        buf.push(wrapping_add(HANGUL_V_BASE, (s % HANGUL_N_COUNT) / HANGUL_T_COUNT));
+        let t = s % HANGUL_T_COUNT;
+        if t != 0 {
+            buf.push(wrapping_add(HANGUL_T_BASE, t));
+        }
+        return;
+    }
+    let k = decomp_keys_at(decomp_keys_floor(c));
+    if k != 0 && (k >> DECOMP_CP_SHIFT) == c {
+        let offset = (k >> DECOMP_OFFSET_SHIFT) & DECOMP_OFFSET_MASK;
+        let n = k & DECOMP_LEN_MASK;
+        for j in 0..n {
+            buf.push(decomp_pool_at(wrapping_add(offset, j)));
+        }
+    } else {
+        buf.push(c);
+    }
+}
+
+// Put each run of combining marks in `buf` into canonical order: stable
+// by combining class.
+fn canonical_order(inout buf: ChunkSeq[u64]) {
+    let n = buf.len();
+    let mut i: u64 = 1;
+    while i < n {
+        let c = at(in buf, i);
+        let cc = ccc(c);
+        if cc != 0 {
+            let mut j = i;
+            while j > 0 {
+                let prev = at(in buf, wrapping_sub(j, 1));
+                if ccc(prev) > cc {
+                    buf[? j] = prev;
+                    j = wrapping_sub(j, 1);
+                } else {
+                    break;
+                }
+            }
+            buf[? j] = c;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The primary composite of `first` and `second`, or 0 when they do not
+// compose (the Hangul syllables are computed, not tabled).
+pub fn compose_pair(first: u64, second: u64) -> u64 {
+    let l = wrapping_sub(first, HANGUL_L_BASE);
+    let v = wrapping_sub(second, HANGUL_V_BASE);
+    if first >= HANGUL_L_BASE
+        && l < HANGUL_L_COUNT
+        && second >= HANGUL_V_BASE
+        && v < HANGUL_V_COUNT
+    {
+        let lv = wrapping_add(wrapping_mul(l, HANGUL_V_COUNT), v);
+        return wrapping_add(HANGUL_S_BASE, wrapping_mul(lv, HANGUL_T_COUNT));
+    }
+    let s = wrapping_sub(first, HANGUL_S_BASE);
+    let t = wrapping_sub(second, HANGUL_T_BASE);
+    if first >= HANGUL_S_BASE
+        && s < HANGUL_S_COUNT
+        && s % HANGUL_T_COUNT == 0
+        && second > HANGUL_T_BASE
+        && t < HANGUL_T_COUNT
+    {
+        return wrapping_add(first, t);
+    }
+    let key = (first << COMPOSE_SECOND_SHIFT) | second;
+    let w = compose_pairs_at(compose_pairs_floor(key));
+    if w != 0 && (w >> COMPOSE_SECOND_SHIFT) == key {
+        w & SCALAR_MASK
+    } else {
+        0
+    }
+}
+
+// Compose the canonically ordered, decomposed `buf` and append it as UTF-8
+// to `dst` (the canonical composition algorithm of UAX #15).
+fn compose_into(in buf: Slice[u64], inout dst: ChunkSeq[u8]) {
+    let mut res: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut starter: u64 = 0;
+    let mut have_starter = false;
+    let mut last_cc: u64 = 0;
+    let n = buf.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let c = at(in buf, i);
+        let cc = ccc(c);
+        // `c` composes with the starter unless a char between them blocks it:
+        // one with a class at least `cc` (every char between is a mark).
+        let between = have_starter && wrapping_add(starter, 1) < res.len();
+        let open = have_starter && (!between || last_cc < cc);
+        let mut composed = false;
+        if open {
+            let p = compose_pair(at(in res.as_slice(), starter), c);
+            if p != 0 {
+                res[? starter] = p;
+                composed = true;
+            }
+        }
+        if !composed {
+            if cc == 0 {
+                starter = res.len();
+                have_starter = true;
+            }
+            last_cc = cc;
+            res.push(c);
+        }
+        i = wrapping_add(i, 1);
+    }
+    for k in 0..res.len() {
+        encode_into(inout dst, at(in res.as_slice(), k));
+    }
+}
+
+fn copy_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
+    for b in s {
+        dst.push(b);
+    }
+}
+
+// Append the NFD of `s` to `dst`.
+pub fn nfd_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
+    if nfd_quick(in s) == QUICK_YES {
+        copy_into(in s, inout dst);
+        return;
+    }
+    let len = s.len();
+    let mut buf: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    while i < len {
+        let d = decode_at(in s, i);
+        let c = code_point(d);
+        // A starter with no decomposition ends the run to reorder.
+        if ccc(c) == 0 && nfd_quick_char(c) == QUICK_YES {
+            canonical_order(inout buf);
+            for k in 0..buf.len() {
+                encode_into(inout dst, at(in buf.as_slice(), k));
+            }
+            buf.clear();
+        }
+        push_decomposed(inout buf, c);
+        i = wrapping_add(i, byte_len(d));
+    }
+    canonical_order(inout buf);
+    for k in 0..buf.len() {
+        encode_into(inout dst, at(in buf.as_slice(), k));
+    }
+}
+
+// Append the NFC of `s` to `dst`.
+pub fn nfc_into(in s: Slice[u8], inout dst: ChunkSeq[u8]) {
+    if nfc_quick(in s) == QUICK_YES {
+        copy_into(in s, inout dst);
+        return;
+    }
+    let len = s.len();
+    let mut buf: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    while i < len {
+        let d = decode_at(in s, i);
+        let c = code_point(d);
+        // A starter that never composes backward starts a new segment.
+        if ccc(c) == 0 && nfc_quick_char(c) == QUICK_YES {
+            canonical_order(inout buf);
+            compose_into(in buf.as_slice(), inout dst);
+            buf.clear();
+        }
+        push_decomposed(inout buf, c);
+        i = wrapping_add(i, byte_len(d));
+    }
+    canonical_order(inout buf);
+    compose_into(in buf.as_slice(), inout dst);
+}
+
+// Whether `s` is in NFC.
+pub fn is_nfc(in s: Slice[u8]) -> bool {
+    let q = nfc_quick(in s);
+    if q == QUICK_YES {
+        return true;
+    }
+    if q == QUICK_NO {
+        return false;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    nfc_into(in s, inout text);
+    let n = s.len();
+    if text.len() != n {
+        return false;
+    }
+    for k in 0..n {
+        if at8(in text.as_slice(), k) != at8(in s, k) {
+            return false;
+        }
+    }
+    true
+}
+
+fn at8(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+test {
+    fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a[? i] != b[? i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    // NFC against hand-checked vectors: composition, reordering of marks by
+    // class, Hangul, singletons, and text that needs no change.
+    // @case acute(in "e\u{301}", in "\u{e9}")
+    // @case reorder(in "q\u{307}\u{323}", in "q\u{323}\u{307}")
+    // @case reordered_then_composed(in "a\u{307}\u{323}", in "\u{1ea1}\u{307}")
+    // @case hangul_syllable(in "\u{1100}\u{1161}\u{11a8}", in "\u{ac01}")
+    // @case hangul_lv_only(in "\u{1100}\u{1161}", in "\u{ac00}")
+    // @case singleton_angstrom(in "\u{212b}", in "\u{c5}")
+    // @case excluded_stays_decomposed(in "\u{958}", in "\u{915}\u{93c}")
+    // @case ascii(in "plain text", in "plain text")
+    // @case empty(in "", in "")
+    fn test_nfc(in input: Str, in expected: Str) -> bool {
+        let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        nfc_into(in input.as_bytes(), inout got);
+        same_bytes(in got.as_slice(), in expected.as_bytes())
+    }
+
+    // @case acute(in "\u{e9}", in "e\u{301}")
+    // @case hangul_syllable(in "\u{ac01}", in "\u{1100}\u{1161}\u{11a8}")
+    // @case recursive(in "\u{1e69}", in "s\u{323}\u{307}")
+    // @case reorder(in "q\u{307}\u{323}", in "q\u{323}\u{307}")
+    fn test_nfd(in input: Str, in expected: Str) -> bool {
+        let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        nfd_into(in input.as_bytes(), inout got);
+        same_bytes(in got.as_slice(), in expected.as_bytes())
+    }
+
+    // The quick checks: 2 yes, 1 maybe, 0 no.
+    // @case ascii(in "abc", 2)
+    // @case composed(in "\u{e9}", 2)
+    // @case combining_after_base(in "e\u{301}", 1)
+    // @case decomposed_hangul(in "\u{1100}\u{1161}", 1)
+    // @case out_of_order(in "q\u{307}\u{323}", 0)
+    // @case singleton(in "\u{212b}", 0)
+    fn test_nfc_quick(in input: Str, expected: u64) -> bool {
+        nfc_quick(in input.as_bytes()) == expected
+    }
+
+    // @case composed(in "\u{e9}", true)
+    // @case decomposed(in "e\u{301}", false)
+    // @case maybe_but_normal(in "\u{1161}", true)
+    fn test_is_nfc(in input: Str, expected: bool) -> bool {
+        is_nfc(in input.as_bytes()) == expected
+    }
+
+    // Bytes that are not UTF-8 pass through unchanged.
+    fn test_invalid_bytes_pass_through() -> bool {
+        let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for b in [97, 255, 195, 237, 160, 128, 244, 144, 128, 128, 204] {
+            input.push(wrapping_u8(b));
+        }
+        let mut nfc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut nfd: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        nfc_into(in input.as_slice(), inout nfc);
+        nfd_into(in input.as_slice(), inout nfd);
+        same_bytes(in nfc.as_slice(), in input.as_slice())
+            && same_bytes(in nfd.as_slice(), in input.as_slice())
+    }
+}

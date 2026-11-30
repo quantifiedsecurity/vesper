@@ -148,6 +148,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-std/test",
     "packages/vesper-std/tests",
     "packages/vesper-std/toml",
+    "packages/vesper-std/unicode",
+    "packages/vesper-std/unicode/conformance",
     "packages/vesper-std/verify",
     "packages/vesper-sugar",
     "packages/vesper-sundance",
