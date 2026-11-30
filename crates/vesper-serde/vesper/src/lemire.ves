@@ -17,6 +17,8 @@ const NO_BYTE: u64 = 256;
 const SWAR_HIGH_NIBBLES: u64 = 0xf0f0f0f0f0f0f0f0;
 const SWAR_PLUS_SIX: u64 = 0x0606060606060606;
 const SWAR_ALL_THREES: u64 = 0x3333333333333333;
+// Eight `0` characters.
+const SWAR_ALL_ZERO_DIGITS: u64 = 0x3030303030303030;
 const SWAR_LOW_NIBBLES: u64 = 0x0f0f0f0f0f0f0f0f;
 // Pairwise combine: 10 * hi + lo per byte pair, then per u16 pair (100),
 // then per u32 pair (10^4).
@@ -148,6 +150,33 @@ fn digits_from(in text: Slice[u8], p0: u64, w0: u64) -> (u64, u64) {
     (p, w)
 }
 
+// The length of the run of `0` digits at the start of `text[start..end]`,
+// eight bytes at a time while a whole word fits.
+fn zeros_from(in text: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut p = start;
+    loop {
+        if wrapping_add(p, SWAR_DIGITS) > end {
+            break;
+        }
+        match text.try_read_u64_le(p) {
+            Option::Some(v) => {
+                if v != SWAR_ALL_ZERO_DIGITS {
+                    break;
+                }
+                p = wrapping_add(p, SWAR_DIGITS);
+            },
+            Option::None => break,
+        }
+    }
+    loop {
+        if p >= end || digit_at(in text, p) != 0 {
+            break;
+        }
+        p = wrapping_add(p, 1);
+    }
+    wrapping_sub(p, start)
+}
+
 fn not_number() -> Decimal {
     Decimal { ok: false, negative: false, w: 0, q: 0, truncated: false }
 }
@@ -236,22 +265,22 @@ fn decimal(in text: Slice[u8]) -> Decimal {
     if digits > MAX_EXACT_DIGITS {
         // Leading zeros do not count; re-read when there are too many
         // significant digits for `w` to be exact.
-        let mut zeros: u64 = 0;
-        let mut seen = false;
-        let mut kept: u64 = 0;
-        let mut w3: u64 = 0;
-        let mut truncated = false;
-        for k in 0..digits {
-            let at = if k < int_len {
-                wrapping_add(int_start, k)
-            } else {
-                wrapping_add(frac_start, wrapping_sub(k, int_len))
-            };
-            let dv = digit_at(in text, at);
-            if !seen && dv == 0 {
-                zeros = wrapping_add(zeros, 1);
-            } else {
-                seen = true;
+        let mut zeros = zeros_from(in text, int_start, int_end);
+        if zeros == int_len {
+            zeros = wrapping_add(zeros, zeros_from(in text, frac_start, frac_end));
+        }
+        let significant = wrapping_sub(digits, zeros);
+        if significant > MAX_EXACT_DIGITS {
+            let mut kept: u64 = 0;
+            let mut w3: u64 = 0;
+            let mut truncated = false;
+            for k in zeros..digits {
+                let at = if k < int_len {
+                    wrapping_add(int_start, k)
+                } else {
+                    wrapping_add(frac_start, wrapping_sub(k, int_len))
+                };
+                let dv = digit_at(in text, at);
                 if kept < MAX_EXACT_DIGITS {
                     w3 = wrapping_add(wrapping_mul(w3, DECIMAL_BASE), dv);
                     kept = wrapping_add(kept, 1);
@@ -259,9 +288,6 @@ fn decimal(in text: Slice[u8]) -> Decimal {
                     truncated = true;
                 }
             }
-        }
-        let significant = wrapping_sub(digits, zeros);
-        if significant > MAX_EXACT_DIGITS {
             d.w = w3;
             // Every significant digit past the 19th moves the scale by one.
             d.q = wrapping_add(d.q, wrapping_i64(wrapping_sub(significant, MAX_EXACT_DIGITS)));
