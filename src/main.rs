@@ -344,6 +344,7 @@ fn cli() -> Result<(), String> {
     // Lane F0: a directory with a Loom.toml is a package; its modules and
     // path dependencies are assembled into one module (`vesper::packages`).
     let input_path = std::path::Path::new(&input);
+    let mut native_dependencies = None;
     let mut script_source = None;
     let mut loaded = if vesper::packages::is_package(input_path) {
         if command == "emit" && format == "cst" {
@@ -353,7 +354,22 @@ fn cli() -> Result<(), String> {
             return Err("--target bpf takes one source file, not a package".into());
         }
         let path = std::path::Path::new(&input);
-        let assembled = vesper::packages::load_for_target(path, target.as_deref(), include_tests)?;
+        let loading =
+            vesper::packages::read_for_target(path, target.as_deref(), include_tests, false)?;
+        if command == "build"
+            && opt
+            && target.is_none()
+            && codegen.is_none()
+            && !lib.enabled
+            && !lib.any_option()
+            && verifiers.is_empty()
+            && verifier_policy.is_none()
+            && !tee_measure
+            && native::code_cache_root().is_some()
+        {
+            native_dependencies = Some(loading.native_dependencies());
+        }
+        let assembled = loading.assemble();
         if !assembled.ok() {
             package_diagnostics(&assembled, &assembled.diagnostics, json);
             return Err(format!(
@@ -654,40 +670,39 @@ fn cli() -> Result<(), String> {
                 );
             }
             let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
-            let object = path.with_extension("vesper.o");
-            let (bytes, _) = native_code(
-                checked.ir_input(),
-                &entry,
-                target.as_deref(),
-                (opt, NativeArtifact::Executable),
-                &verifiers,
-                verifier_policy.as_deref(),
-                (&input, source),
-            )?;
-            fs::write(&object, bytes).map_err(|e| e.to_string())?;
-            // Windows targets link with link.exe/lld-link (lane 24, #347);
-            // the default `cc` there means "find the MSVC linker".
-            if native::windows::is_windows_target(target.as_deref()) {
-                let explicit = (linker != DEFAULT_C_DRIVER).then(|| PathBuf::from(&linker));
-                let path = native::windows::link_executable(&object, &path, explicit.as_deref())?;
+            let partition = native_dependencies.as_ref().and_then(|deps| {
+                deps.aot_partition(
+                    &module,
+                    &loaded.as_ref()?.sources,
+                    &checked.world,
+                    &Default::default(),
+                )
+            });
+            if let Some(objects) = partition
+                .as_ref()
+                .and_then(|p| script_commands::package_link_objects(p, &checked.world))
+            {
+                link_native_executable(&objects.paths, &path, &linker, None)?;
+            } else {
+                let object = path.with_extension("vesper.o");
+                let (bytes, _) = native_code(
+                    checked.ir_input(),
+                    &entry,
+                    target.as_deref(),
+                    (opt, NativeArtifact::Executable),
+                    &verifiers,
+                    verifier_policy.as_deref(),
+                    (&input, source),
+                )?;
+                fs::write(&object, bytes).map_err(|e| e.to_string())?;
+                link_native_executable(
+                    std::slice::from_ref(&object),
+                    &path,
+                    &linker,
+                    target.as_deref(),
+                )?;
                 fs::remove_file(&object).map_err(|e| e.to_string())?;
-                println!("built {}", path.display());
-                if tee_measure {
-                    measure_tee(&path)?;
-                }
-                return Ok(());
             }
-            let status = host_linker(&linker)
-                .arg(&object)
-                .arg("-o")
-                .arg(&path)
-                .arg("-lm")
-                .status()
-                .map_err(|e| format!("could not invoke native linker '{linker}': {e}"))?;
-            if !status.success() {
-                return Err("native linker failed".into());
-            }
-            fs::remove_file(&object).map_err(|e| e.to_string())?;
             println!("built {}", path.display());
             if tee_measure {
                 measure_tee(&path)?;
@@ -796,6 +811,30 @@ fn native_code<'a>(
     );
     Ok((bytes, clif))
 }
+fn link_native_executable(
+    objects: &[PathBuf],
+    path: &std::path::Path,
+    linker: &str,
+    target: Option<&str>,
+) -> Result<(), String> {
+    if native::windows::is_windows_target(target) {
+        let explicit = (linker != DEFAULT_C_DRIVER).then(|| std::path::Path::new(linker));
+        native::windows::link(objects, path, explicit).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let status = host_linker(linker)
+        .args(objects)
+        .arg("-o")
+        .arg(path)
+        .arg("-lm")
+        .status()
+        .map_err(|e| format!("could not invoke native linker '{linker}': {e}"))?;
+    if !status.success() {
+        return Err("native linker failed".into());
+    }
+    Ok(())
+}
+
 /// Link hosted native objects with the system compiler driver. Check the
 /// driver's actual selection, since an installed linker can still be
 /// unsupported by that driver.

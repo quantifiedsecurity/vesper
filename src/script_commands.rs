@@ -402,7 +402,7 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                     exclusive: false,
                 };
                 if let Some(partition) = script.aot_partition(&checked, &imports) {
-                    let caller = cache.caller_object(&script, &partition)?;
+                    let caller = cache.caller_object(&script.dependency_inputs, &partition)?;
                     let dependencies = match cache.library_objects(&partition, checked.world())? {
                         Some(objects) => objects,
                         None => vec![LibraryObject {
@@ -608,11 +608,11 @@ fn cache_root() -> Result<PathBuf, String> {
     })
 }
 
-struct ArtifactCache<'a> {
-    root: &'a Path,
-    cas: &'a Store,
-    compiler: &'a str,
-    host: &'a str,
+struct ArtifactCache {
+    root: PathBuf,
+    cas: Store,
+    compiler: String,
+    host: &'static str,
 }
 
 struct LibraryObject {
@@ -631,31 +631,60 @@ enum BuiltArtifact {
     Bytes(Vec<u8>),
 }
 
-impl ArtifactCache<'_> {
+impl ArtifactCache {
+    fn open(root: PathBuf) -> Result<Self, String> {
+        let filesystem = |error: io::Error| format!("{}: {error}", root.display());
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&root).map_err(filesystem)?;
+        let meta = fs::symlink_metadata(&root).map_err(filesystem)?;
+        if !meta.is_dir() || !cache_is_private(&meta) {
+            return Err(format!(
+                "{} must be a private directory owned by the current user",
+                root.display()
+            ));
+        }
+        let cas = Store::open(root.join("cas")).map_err(|error| error.to_string())?;
+        let compiler = compiler_identity().map_err(filesystem)?;
+        let (host, _) = vesper::packages::vsys_target(None)?;
+        Ok(Self {
+            root,
+            cas,
+            compiler,
+            host,
+        })
+    }
+
     fn caller_object(
         &self,
-        script: &Script,
+        dependency_inputs: &std::collections::BTreeMap<String, [u8; 32]>,
         partition: &script::AotPartition,
     ) -> Result<Vec<u8>, String> {
         let isa = vesper::native::object_isa_optimized(partition.caller.world(), None, true)?;
         let id = self.input(&partition.caller_input)?;
-        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, self.compiler)
+        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, &self.compiler)
             .with_target(self.host)
             .with_input("caller", id);
         for flag in isa.flags().iter().chain(isa.isa_flags()) {
             inputs = inputs.with_option(flag.name, flag.value_string());
         }
-        for (name, implementation) in &script.dependency_inputs {
-            let id = match partition.interfaces.get(name) {
-                Some(header) => {
-                    self.cas
-                        .put_blob(Domain::Interface, header)
-                        .map_err(|error| error.to_string())?
-                        .id
-                }
-                None => self.input(implementation)?,
-            };
+        for (name, header) in &partition.interfaces {
+            let id = self
+                .cas
+                .put_blob(Domain::Interface, header)
+                .map_err(|e| e.to_string())?
+                .id;
             inputs = inputs.with_input(name, id);
+        }
+        for (name, digest) in dependency_inputs {
+            if !partition.interfaces.contains_key(name) {
+                inputs = inputs.with_input(name, self.input(digest)?);
+            }
         }
         let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |_| {
             partition
@@ -692,7 +721,7 @@ impl ArtifactCache<'_> {
                 .map_err(|e| e.to_string())?
                 .id;
             let mut inputs =
-                DerivationInputs::new(Domain::Artifact, LIBRARY_DERIVATION, self.compiler)
+                DerivationInputs::new(Domain::Artifact, LIBRARY_DERIVATION, &self.compiler)
                     .with_target(self.host)
                     .with_input("module", self.input(&module_bytes)?)
                     .with_input("interface", header_id);
@@ -778,7 +807,7 @@ impl ArtifactCache<'_> {
                 | CasError::Corrupt { .. }
                 | CasError::CorruptDerivationRecord { .. },
             ) => {
-                let scratch = Scratch::new(self.root)?;
+                let scratch = Scratch::new(&self.root)?;
                 let path = scratch.0.join(format!("script{suffix}"));
                 let (output, bytes) = match build(&path)? {
                     BuiltArtifact::Bytes(bytes) => {
@@ -810,50 +839,59 @@ impl ArtifactCache<'_> {
     }
 }
 
+/// Objects staged for a single native link. Dropping the owner removes the directory.
+pub(crate) struct PackageLinkObjects {
+    _scratch: Scratch,
+    pub paths: Vec<PathBuf>,
+}
+
+pub(crate) fn package_link_objects(
+    partition: &script::AotPartition,
+    world: &vesper::check::World,
+) -> Option<PackageLinkObjects> {
+    const PACKAGE_CACHE_DIR: &str = "packages";
+    let root = vesper::native::code_cache_root()?.join(PACKAGE_CACHE_DIR);
+    let cache = ArtifactCache::open(root).ok()?;
+    let libraries = cache.library_objects(partition, world).ok()??;
+    let caller = cache.caller_object(&Default::default(), partition).ok()?;
+    let scratch = Scratch::new(&cache.root).ok()?;
+    let mut paths = Vec::with_capacity(1 + libraries.len());
+    for (index, bytes) in std::iter::once(caller.as_slice())
+        .chain(libraries.iter().map(LibraryObject::payload))
+        .enumerate()
+    {
+        let path = scratch.0.join(format!("input-{index}.o"));
+        fs::write(&path, bytes).ok()?;
+        paths.push(path);
+    }
+    Some(PackageLinkObjects {
+        _scratch: scratch,
+        paths,
+    })
+}
+
 fn cache(
     script: &Script,
     source: &str,
     tier: Tier,
-    build: impl FnOnce(&Path, &ArtifactCache<'_>) -> Result<BuiltArtifact, String>,
+    build: impl FnOnce(&Path, &ArtifactCache) -> Result<BuiltArtifact, String>,
 ) -> Result<PathBuf, String> {
-    let root = cache_root()?;
+    let cache = ArtifactCache::open(cache_root()?)?;
+    let root = &cache.root;
     let filesystem = |error: io::Error| format!("{}: {error}", root.display());
-    let mut directory = fs::DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory.create(&root).map_err(filesystem)?;
-    let meta = fs::symlink_metadata(&root).map_err(filesystem)?;
-    if !meta.is_dir() || !cache_is_private(&meta) {
-        return Err(format!(
-            "{} must be a private directory owned by the current user",
-            root.display()
-        ));
-    }
-    let cas = Store::open(root.join("cas")).map_err(|error| error.to_string())?;
+    let cas = &cache.cas;
     let normalized = normalized_source(source);
     let source_id = cas
         .put_blob(Domain::Source, normalized.as_bytes())
         .map_err(|e| e.to_string())?
         .id;
-    let compiler = compiler_identity().map_err(filesystem)?;
-    let (host, _) = vesper::packages::vsys_target(None)?;
     let name = match tier {
         Tier::Aot => "aot",
         Tier::Sandbox => "sandbox",
         Tier::Jit => unreachable!(),
     };
-    let cache = ArtifactCache {
-        root: &root,
-        cas: &cas,
-        compiler: &compiler,
-        host,
-    };
-    let mut inputs = DerivationInputs::new(Domain::Artifact, "vesper.script.v1", &compiler)
-        .with_target(host)
+    let mut inputs = DerivationInputs::new(Domain::Artifact, "vesper.script.v1", &cache.compiler)
+        .with_target(cache.host)
         .with_option("tier", name)
         .with_option(
             "capability_ceiling",
@@ -888,7 +926,7 @@ fn cache(
         .is_some_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
         && fs::read(&path).is_ok_and(|actual| blob_id(Domain::Artifact, &actual) == object);
     if !existing {
-        let scratch = Scratch::new(&root)?;
+        let scratch = Scratch::new(root)?;
         let output = scratch.0.join("materialized");
         vesper::atomic_file::atomic_write(&output, &bytes)?;
         if tier == Tier::Aot {

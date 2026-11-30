@@ -229,9 +229,11 @@ fn a_private_edit_rebuilds_only_its_own_native_library() {
         )
         .unwrap();
     }
-    let script = scratch.script(
-        "two-leaves.ves",
-        r#"//! ```loom
+    const MAIN: &str = r#"use @test/left::left;
+use @test/right::right;
+fn main() -> i64 { wrapping_add(left(), right()) }
+"#;
+    let manifest = r#"//! ```loom
 //! [dependencies."@test/left"]
 //! version = "1"
 //! path = "left"
@@ -239,15 +241,43 @@ fn a_private_edit_rebuilds_only_its_own_native_library() {
 //! version = "1"
 //! path = "right"
 //! ```
-use @test/left::left;
-use @test/right::right;
-fn main() -> i64 { wrapping_add(left(), right()) }
-"#,
-    );
+"#;
+    let script = scratch.script("two-leaves.ves", &format!("{manifest}{MAIN}"));
     let invoke = || scratch.vesper().arg(&script).output().unwrap();
     assert_code(invoke(), 2);
     let store = vesper_loom_cas::Store::open(scratch.0.join("cache/cas")).unwrap();
     assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+
+    let app = scratch.0.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Loom.toml"),
+        "[package]\nname = '@test/app'\nversion = '1.0.0'\nedition = '2026'\n\
+         [dependencies.'@test/left']\nversion = '1'\npath = '../left'\n\
+         [dependencies.'@test/right']\nversion = '1'\npath = '../right'\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/main.ves"), MAIN).unwrap();
+    let cache = scratch.0.join("native-cache");
+    let output = app.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let build = |cache: &std::path::Path| {
+        assert_code(
+            scratch
+                .vesper()
+                .env("VESPER_NATIVE_CODE_CACHE", cache)
+                .arg("build")
+                .arg(&app)
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .unwrap(),
+            0,
+        );
+        Command::new(&output).output().unwrap()
+    };
+    assert_code(build(&cache), 2);
+    let package_store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
+    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 3);
 
     fs::write(
         scratch.0.join("left/src/lib.ves"),
@@ -258,6 +288,14 @@ fn main() -> i64 { wrapping_add(left(), right()) }
     let report = store.verify_all().unwrap();
     assert!(report.is_clean());
     assert_eq!(report.verified_derivations, 6);
+    assert_code(build(&cache), 6);
+    let report = package_store.verify_all().unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.verified_derivations, 4);
+
+    let unavailable = scratch.0.join("not-a-directory");
+    fs::write(&unavailable, "").unwrap();
+    assert_code(build(&unavailable), 6);
 }
 
 #[test]

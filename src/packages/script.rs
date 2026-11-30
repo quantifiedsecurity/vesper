@@ -170,6 +170,12 @@ pub struct Script {
     pub forbid_unsafe_ffi: bool,
     pub dependency_inputs: BTreeMap<String, [u8; 32]>,
     implicit_dependencies: BTreeMap<PackageName, Dependency>,
+    native_dependencies: NativeDependencies,
+}
+
+/// Export names and independently compilable native leaf packages in a loaded graph.
+#[derive(Default)]
+pub struct NativeDependencies {
     dependency_exports: BTreeMap<String, BTreeSet<String>>,
     separate_leaves: BTreeMap<String, BTreeSet<String>>,
 }
@@ -544,40 +550,7 @@ pub fn load(
             },
         );
     }
-    let dependency_exports = loader
-        .packages
-        .iter()
-        .skip(root + 1)
-        .map(|package| {
-            let name = package.name.as_str();
-            let exports = package
-                .modules
-                .iter()
-                .flat_map(|module| {
-                    module
-                        .parsed
-                        .public_items
-                        .iter()
-                        .map(|item| mangled(name, &module.path, item))
-                })
-                .collect();
-            (name.to_owned(), exports)
-        })
-        .collect();
-    let separate_leaves = loader
-        .packages
-        .iter()
-        .skip(root + 1)
-        .filter_map(|package| {
-            let name = package.name.as_str();
-            if loader.vsys.iter().any(|v| v.package == name)
-                || loader.objects.iter().any(|o| o.package == name)
-            {
-                return None;
-            }
-            separate_leaf(package).map(|functions| (name.to_owned(), functions))
-        })
-        .collect();
+    let native_dependencies = NativeDependencies::discover(&loader, root);
     let package = Loading {
         loader,
         root: Some(root),
@@ -591,8 +564,7 @@ pub fn load(
         forbid_unsafe_ffi: sandbox || manifest.package.forbid_unsafe_ffi,
         dependency_inputs,
         implicit_dependencies,
-        dependency_exports,
-        separate_leaves,
+        native_dependencies,
     };
     if script.package.ok() {
         script.verify_lock(
@@ -749,16 +721,67 @@ fn install_jit_arguments(loader: &mut Loader<'_>, args: &[OsString]) -> Result<(
     Ok(())
 }
 
-impl Script {
+impl Loading<'_> {
+    pub fn native_dependencies(&self) -> NativeDependencies {
+        self.root
+            .map(|root| NativeDependencies::discover(&self.loader, root))
+            .unwrap_or_default()
+    }
+}
+
+impl NativeDependencies {
+    fn discover(loader: &Loader<'_>, root: usize) -> Self {
+        let dependency_exports = loader
+            .packages
+            .iter()
+            .skip(root + 1)
+            .map(|package| {
+                let name = package.name.as_str();
+                let exports = package
+                    .modules
+                    .iter()
+                    .flat_map(|module| {
+                        module
+                            .parsed
+                            .public_items
+                            .iter()
+                            .map(|item| mangled(name, &module.path, item))
+                    })
+                    .collect();
+                (name.to_owned(), exports)
+            })
+            .collect();
+        let separate_leaves = loader
+            .packages
+            .iter()
+            .skip(root + 1)
+            .filter_map(|package| {
+                let name = package.name.as_str();
+                if loader.vsys.iter().any(|v| v.package == name)
+                    || loader.objects.iter().any(|o| o.package == name)
+                {
+                    return None;
+                }
+                separate_leaf(package).map(|functions| (name.to_owned(), functions))
+            })
+            .collect();
+        Self {
+            dependency_exports,
+            separate_leaves,
+        }
+    }
+
     /// Recheck the caller with leaf implementations hidden. This keeps body
     /// inference, cross-library inlining and optimizations out of its object.
     pub fn aot_partition(
         &self,
-        checked: &crate::ffi_lowering::ForeignChecked,
+        module: &Module,
+        sources: &SourceMap,
+        world: &crate::check::World,
         imports: &crate::ffi_lowering::Imports,
     ) -> Option<AotPartition> {
         if self.separate_leaves.is_empty()
-            || !crate::native_verifiers::capability_verifiers(checked.world()).is_empty()
+            || !crate::native_verifiers::capability_verifiers(world).is_empty()
         {
             return None;
         }
@@ -770,7 +793,7 @@ impl Script {
             .flat_map(|name| self.dependency_exports[name].iter().cloned())
             .collect();
         let libraries = crate::native::export::plan_native(
-            checked.world(),
+            world,
             &public,
             NATIVE_SCRIPT_LIBRARY,
             &Default::default(),
@@ -784,7 +807,7 @@ impl Script {
             .iter()
             .map(|f| (f.name.clone(), f.symbol.clone()))
             .collect();
-        let mut caller_module = self.package.module.clone();
+        let mut caller_module = module.clone();
         let mut declarations = BTreeMap::new();
         let mut leaf_items = Vec::new();
         for mut item in std::mem::take(&mut caller_module.items) {
@@ -810,24 +833,25 @@ impl Script {
         })
         .ok()?;
         let caller_input = caller_fingerprint_input(&mut caller_module)?;
-        let interfaces = self.leaf_headers(checked.world(), &libraries)?;
+        let interfaces = self.leaf_headers(world, &libraries)?;
         Some(AotPartition {
             caller,
             imports: symbols,
             libraries,
             interfaces,
             caller_input,
-            leaf_modules: self.leaf_modules(leaf_items, checked.world()),
+            leaf_modules: self.leaf_modules(module, sources, leaf_items, world),
         })
     }
 
     fn leaf_modules(
         &self,
+        module: &Module,
+        sources: &SourceMap,
         items: Vec<Item>,
         world: &crate::check::World,
     ) -> Option<BTreeMap<String, Module>> {
-        let graph =
-            crate::anvil_hash::FunctionGraph::from_checked_module(&self.package.module, world);
+        let graph = crate::anvil_hash::FunctionGraph::from_checked_module(module, world);
         for (package, functions) in &self.separate_leaves {
             for export in self.dependency_exports.get(package)? {
                 if !graph.transitive_callees(export)?.is_subset(functions) {
@@ -835,7 +859,6 @@ impl Script {
                 }
             }
         }
-        let sources = &self.package.sources;
         let mut bases = BTreeMap::new();
         for file in &sources.files {
             if let Some(id) = &file.id
@@ -915,9 +938,24 @@ impl Script {
         }
         Some(headers)
     }
+}
+
+impl Script {
+    pub fn aot_partition(
+        &self,
+        checked: &crate::ffi_lowering::ForeignChecked,
+        imports: &crate::ffi_lowering::Imports,
+    ) -> Option<AotPartition> {
+        self.native_dependencies.aot_partition(
+            &self.package.module,
+            &self.package.sources,
+            checked.world(),
+            imports,
+        )
+    }
 
     fn interface_inputs(&self, target: Option<&str>) -> Result<BTreeMap<String, String>, String> {
-        if self.dependency_exports.is_empty() {
+        if self.native_dependencies.dependency_exports.is_empty() {
             return Ok(BTreeMap::new());
         }
         let imports = self
@@ -934,7 +972,8 @@ impl Script {
     ) -> Result<BTreeMap<String, String>, String> {
         let interface = crate::interface::export(world, &self.package.package)?;
         let prefix = format!("{}::", self.package.package);
-        self.dependency_exports
+        self.native_dependencies
+            .dependency_exports
             .iter()
             .map(|(name, exports)| {
                 let declarations: BTreeMap<_, _> = interface

@@ -48,6 +48,7 @@ pub mod freestanding;
 use vesper_native_link::module as host;
 #[path = "native_function_cache.rs"]
 mod function_cache;
+pub use function_cache::code_cache_root;
 /// Experimental machine-code swap downstream of CLIF construction.
 #[path = "native_machine.rs"]
 pub mod machine;

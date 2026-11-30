@@ -15,17 +15,19 @@ const CACHE_DIR: &str = "native-runtime-cache";
 const BUILDER: &str = "vesper.native.cranelift-runtime.v1";
 const STENCIL_KEY: &str = "stencil-and-isa";
 
-fn open_store() -> Option<Store> {
+/// Absolute user cache location for hosted native code, when enabled.
+pub fn code_cache_root() -> Option<PathBuf> {
     // An empty override disables caching. Without an absolute user cache,
     // ordinary compilation also serves read-only and sandboxed callers.
     let root = match std::env::var_os(CACHE_ENV).or_else(|| std::env::var_os(LEGACY_CACHE_ENV)) {
         Some(path) => PathBuf::from(path),
         None => crate::anvil_hash::default_store_path().with_file_name(CACHE_DIR),
     };
-    if !root.is_absolute() {
-        return None;
-    }
-    Store::open_unsynced(root).ok()
+    root.is_absolute().then_some(root)
+}
+
+fn open_store() -> Option<Store> {
+    Store::open_unsynced(code_cache_root()?).ok()
 }
 
 struct Stencils<'a>(&'a Store);
