@@ -15,7 +15,9 @@ use @vesper/check-core-typing::regions::{type_contains_capability};
 use @vesper/check-regions-seqs::regions::{
     box_label, box_type, normalize, watermark_label, watermark_type
 };
-use @vesper/check-core-typing::relations::{compatible, infer, refine_annotation};
+use @vesper/check-core-typing::relations::{
+    compatible, infer, join_types, refine_annotation, unresolved
+};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{
     Names, STRUCT_BASE, function_region_name, names_new, region_identity
@@ -3031,6 +3033,18 @@ fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
         let dt = default_type(inout tc.types, target);
         let (adt, vi, vars) = ctor_info(inout tc, cname, dt);
         if adt != NONE32 {
+            let inferred = span_ty(in tc, e.s0, e.s1);
+            if !tc.lit_probe
+                && dt != inferred
+                && tc.types.name(dt) == tc.types.name(inferred)
+                && unresolved(in tc.types, inferred)
+                && !unresolved(in tc.types, dt)
+                && compatible(in tc.types, tc.world.k, dt, inferred)
+            {
+                let ce = a.ex(e.a);
+                retype_span(inout tc, ce.s0, ce.s1, dt);
+                retype_span(inout tc, e.s0, e.s1, dt);
+            }
             let v = tc.world.variant(vi);
             for ai in 0..e.n {
                 if ai < w(v.fc) {
@@ -3628,12 +3642,27 @@ fn provides_failure(in tc: Tc, row_id: u32, name: u32, error: u32) -> bool {
 
 fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let result = tc.names.intern(in "Result".as_bytes());
-    let target = if tc.types.kind(expected) == TyKind::Infer {
+    let ret = tc.ret_ty;
+    let ret_error = if tc.types.name(ret) == result && tc.types.arity(ret) == 2 {
+        tc.types.arg(ret, 1)
+    } else {
+        NONE32
+    };
+    let fail = tc.names.intern(in "Fail".as_bytes());
+    let early_error = if ret_error != NONE32
+        && !provides_failure(in tc, tc.sugar_handler_row, fail, tc.infer_ty)
+        && !provides_failure(in tc, tc.sugar_ambient_row, fail, tc.infer_ty)
+    {
+        ret_error
+    } else {
+        tc.infer_ty
+    };
+    let target = if expected == tc.infer_ty && early_error == tc.infer_ty {
         tc.infer_ty
     } else {
         let mut args = ChunkSeq::new[u32]();
         args.push(expected);
-        args.push(tc.infer_ty);
+        args.push(early_error);
         tc.types.named(result, in args)
     };
     let operand = check_owned_expr(inout tc, in a, e.a, target);
@@ -3647,13 +3676,6 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         } else {
             ok
         };
-        let ret = tc.ret_ty;
-        let ret_error = if tc.types.name(ret) == result && tc.types.arity(ret) == 2 {
-            tc.types.arg(ret, 1)
-        } else {
-            NONE32
-        };
-        let fail = tc.names.intern(in "Fail".as_bytes());
         let provides_fail = provides_failure(in tc, tc.sugar_handler_row, fail, error)
             || provides_failure(in tc, tc.sugar_ambient_row, fail, error);
         let early = !provides_fail
@@ -3665,6 +3687,9 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
             args.push(if early { ret_error } else { error });
             let concrete = tc.types.named(result, in args);
             constrain_literals(inout tc, in a, e.a, concrete);
+            if operand != concrete && compatible(in tc.types, tc.world.k, concrete, operand) {
+                let _ = settle_join(inout tc, in a, e.a, concrete);
+            }
         }
         if !early && (sugar_applies(inout tc, e) || has_codegen_policy_at(in tc.sugar, e.s0)) {
             let actual = failure_row(inout tc.names, inout tc.types, error);
@@ -4506,6 +4531,15 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 res = bt;
                 res_lit = false;
                 res_arm = wrapping_sub(bodies.len(), 1);
+            } else if tc.types.kind(res) == TyKind::Named
+                && tc.types.kind(bt) == TyKind::Named
+                && res != bt
+                && tc.types.name(res) == tc.types.name(bt)
+                && (unresolved(in tc.types, res) || unresolved(in tc.types, bt))
+                && compatible(in tc.types, tc.world.k, res, bt)
+            {
+                let mut errors: u64 = 0;
+                res = join_types(inout tc.types, tc.world.k, res, bt, inout errors);
             }
             pop_scope(inout tc);
         }
@@ -5029,6 +5063,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let aname = ad.name;
                                 if tc.types.kind(dt) == TyKind::Named
                                     && tc.types.name(dt) == aname
+                                    && !unresolved(in tc.types, dt)
                                 {
                                     dt
                                 } else if gnames.len() > 0 {
