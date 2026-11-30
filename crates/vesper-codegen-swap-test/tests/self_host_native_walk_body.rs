@@ -6639,6 +6639,93 @@ fn vesper_split_element_bind_matches() {
     });
 }
 
+/// A destructuring `let` of names that are drop slots: each slot frees what
+/// it held, then holds its new value (`seq_drop_rebind`, `seq_drop_bound`).
+const DESTRUCTURE_DROP_SLOTS: &str = "
+struct Head {
+    names: ChunkSeq[u8],
+    n: u64
+}
+struct Dec {
+    seen: u64,
+    pending: bool
+}
+fn parse(n: u64) -> Result[Head, u64] {
+    if n > 100 {
+        return Result::Err(n);
+    }
+    let mut names = ChunkSeq::new[u8]();
+    for i in 0..n {
+        names.push(wrapping_u8(i));
+    }
+    Result::Ok(Head { names: names, n: n })
+}
+fn step(inout d: Dec, n: u64) -> u64 {
+    let parsed = parse(n);
+    match parsed {
+        Result::Ok(head) => {
+            d.seen = head.n;
+            d.pending = true;
+            1
+        },
+        Result::Err(e) => e,
+    }
+}
+fn halves(n: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut a = ChunkSeq::new[u64]();
+    let mut b = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+        b.push(wrapping_mul(i, 2));
+    }
+    (a, b)
+}
+fn total(n: u64) -> u64 {
+    let (a, b) = halves(n);
+    wrapping_add(a.len(), b.len())
+}
+fn peek(in r: Result[Head, u64]) -> u64 {
+    match r {
+        Result::Ok(head) => head.n,
+        Result::Err(e) => e,
+    }
+}
+fn main() -> u64 {
+    let mut d = Dec { seen: 0, pending: false };
+    let r = wrapping_add(step(inout d, 3), step(inout d, 200));
+    let kept = parse(5);
+    let p = wrapping_add(peek(in kept), peek(in kept));
+    wrapping_add(wrapping_add(total(4), total(9)), wrapping_add(wrapping_add(r, p), d.seen))
+}
+";
+
+/// Destructuring binds of drop slots emitted from Vesper.
+const MIN_DESTRUCTURE_DROP_SLOTS_EMITTED: u64 = 8;
+
+#[test]
+fn vesper_destructure_drop_slots_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DESTRUCTURE_DROP_SLOTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("destructure_drop_slots", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "destructure_drop_slots: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_DESTRUCTURE_DROP_SLOTS_EMITTED,
+            "only {emitted} destructuring drop slot functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
 /// (#2962, prism's `decoder_core_new`): one branch raises, the other
 /// builds the struct, which holds sequences and is returned through the

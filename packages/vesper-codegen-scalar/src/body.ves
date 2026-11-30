@@ -3704,6 +3704,14 @@ impl Gen {
             } else if pat == Pat::Tuple || pat == Pat::Constructor {
                 // A struct or tuple destructured (#2654).
                 kind = INST_BIND_FIELDS;
+                // The locals the pattern names, which a drop slot among them
+                // frees first and stores again after (`seq_drop_rebind`).
+                let mut named: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !self.body_pattern_locals(in h, inc(i.a), 0, inout named) {
+                    return false;
+                }
+                extra.push(named.len());
+                extra.extend(in named.as_slice());
                 let vt = n32(u64_at(in h.vty, u64_at(in ops, 0)));
                 if self.body_pattern(in h, inc(i.a), vt, true, inout extra) == NONE64 {
                     return false;
@@ -5554,7 +5562,11 @@ impl Gen {
                         // A plain `let` of an owned value.
                         let value = self.program.op(i.a);
                         let def = at(in defs, value);
-                        if self.program.op(inc(i.a)) != Pat::Bind {
+                        // A destructuring `let` frees what each name held and
+                        // stores their new values (`seq_drop_rebind`,
+                        // `seq_drop_bound`).
+                        let shape = self.program.op(inc(i.a));
+                        if shape != Pat::Bind && shape != Pat::Tuple && shape != Pat::Constructor {
                             return self.drop_refused(DROP_BIND);
                         }
                         // A value no instruction defines is a block
@@ -5569,7 +5581,9 @@ impl Gen {
                                 return self.drop_refused(DROP_BIND_LENT);
                             }
                         }
-                        if self.body_scrutinee(f, value) {
+                        if (shape == Pat::Bind && self.body_scrutinee(f, value))
+                            || (shape != Pat::Bind && self.body_borrowed_scrutinee(in h, f, value))
+                        {
                             return self.drop_refused(DROP_BIND_SCRUTINEE);
                         }
                     }
@@ -5674,6 +5688,59 @@ impl Gen {
             }
         }
         0
+    }
+
+    // Whether value `v` is a borrowed `match` scrutinee
+    // (`fip::borrowed_scrutinees`): a matched read that borrows, or reads a
+    // borrowed name, or any matched sequence operation (every matched
+    // `try_get` counts, the other sequence operations are left to the walk),
+    // and what those matches bind, transitively. The walk's drop plan binds
+    // no drop slot from one.
+    fn body_borrowed_scrutinee(in self, in h: Header, f: FnRow, v: u64) -> bool {
+        let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for j in 0..h.params.len() {
+            if u64_at(in h.ppass, j) != PASS_SINK {
+                names.push(u64_at(in h.params, j));
+            }
+        }
+        let mut marked: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        loop {
+            let before_names = names.len();
+            let before_out = marked.len();
+            for bi in 0..f.bc {
+                let row = self.program.block(add(f.b0, bi));
+                for ii in 0..row.ic {
+                    let i = self.program.inst(add(row.i0, ii));
+                    let dest = widen_u64(i.dest);
+                    if i.op == Op::Read && self.body_scrutinee(f, dest) {
+                        let root = self.program.op(i.a);
+                        if (self.program.op(add(i.a, READ_PASS)) == PASS_IN || word_in(in names, root))
+                            && !word_in(in marked, dest)
+                        {
+                            marked.push(dest);
+                        }
+                    } else if i.op == Op::Seq && self.body_scrutinee(f, dest) && !word_in(in marked, dest) {
+                        marked.push(dest);
+                    } else if i.op == Op::Bind && word_in(in marked, self.program.op(i.a)) {
+                        let mut bound: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        if !self.body_pattern_locals(in h, inc(i.a), 0, inout bound) {
+                            // A name that is no local: borrowed to be safe.
+                            return true;
+                        }
+                        for k in 0..bound.len() {
+                            let name = u64_at(in h.lname, u64_at(in bound, k));
+                            if !word_in(in names, name) {
+                                names.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if names.len() == before_names && marked.len() == before_out {
+                break;
+            }
+        }
+        word_in(in marked, v)
     }
 
     // Whether value `v` is some block's `match` scrutinee.
@@ -6136,6 +6203,52 @@ impl Gen {
     // Whether the pattern at `i` binds `name` (`bound_names`).
     fn body_binds(in self, i: u64, name: u64, depth: u64) -> bool {
         self.body_pattern_end(i, name, depth) == NONE64
+    }
+
+    // Appends the locals the pattern at `i` binds, in pattern order. False
+    // when a name is no local of the function.
+    fn body_pattern_locals(
+        in self,
+        in h: Header,
+        i: u64,
+        depth: u64,
+        inout named: ChunkSeq[u64]
+    ) -> bool {
+        if depth > MAX_PATTERN_DEPTH {
+            return false;
+        }
+        let kind = self.program.op(i);
+        if kind == Pat::Bind {
+            let k = self.body_local(in h, self.program.op(add(i, PAT_BIND_NAME_OFFSET)));
+            if k == NONE64 {
+                return false;
+            }
+            named.push(k);
+            return true;
+        }
+        if kind == Pat::Tuple || kind == Pat::Constructor {
+            let tuple = kind == Pat::Tuple;
+            let n = if tuple {
+                self.program.op(add(i, PAT_TUPLE_COUNT_OFFSET))
+            } else {
+                self.program.op(add(i, PAT_CTOR_COUNT_OFFSET))
+            };
+            let mut j = if tuple {
+                add(i, PAT_TUPLE_WORDS)
+            } else {
+                add(i, PAT_CTOR_WORDS)
+            };
+            for _ in 0..n {
+                if !tuple {
+                    j = inc(j);
+                }
+                if !self.body_pattern_locals(in h, j, inc(depth), inout named) {
+                    return false;
+                }
+                j = self.body_pattern_end(j, NONE64, 0);
+            }
+        }
+        true
     }
 
     // The end of the pattern at `i`, or NONE64 when it binds `name`
@@ -6925,4 +7038,14 @@ fn count_name(inout names: ChunkSeq[u64], inout counts: ChunkSeq[u64], name: u64
     }
     names.push(name);
     counts.push(weight);
+}
+
+// Whether `list` holds `x`.
+fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
+    for k in 0..list.len() {
+        if u64_at(in list, k) == x {
+            return true;
+        }
+    }
+    false
 }
