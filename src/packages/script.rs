@@ -809,9 +809,7 @@ impl Script {
             crate::ffi_lowering::check_module(&caller_module, imports)
         })
         .ok()?;
-        let mut canonical = serde_json::to_value(&caller_module).ok()?;
-        clear_spans(&mut canonical);
-        let caller_input = serde_json::to_vec(&canonical).ok()?;
+        let caller_input = caller_fingerprint_input(&mut caller_module)?;
         let interfaces = self.leaf_headers(checked.world(), &libraries)?;
         Some(AotPartition {
             caller,
@@ -1039,15 +1037,19 @@ impl Script {
     }
 }
 
-// Native script objects omit source locations. Source spans in the checked
-// input are positions and can shift when a neighboring leaf body grows.
-fn clear_spans(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            fields.remove("span");
-            fields.values_mut().for_each(clear_spans);
-        }
-        serde_json::Value::Array(elements) => elements.iter_mut().for_each(clear_spans),
-        _ => {}
-    }
+// Object code omits byte positions, but scope boundaries, containment and
+// empty ranges can distinguish syntax. Rank the positions after checking so
+// inserting bytes in an omitted leaf body does not invalidate the caller.
+fn caller_fingerprint_input(module: &mut Module) -> Option<Vec<u8>> {
+    let mut positions = Vec::new();
+    module.visit_spans(&mut |span| positions.extend([span.start, span.end]));
+    positions.sort_unstable();
+    positions.dedup();
+    module.visit_spans(&mut |span| {
+        *span = positions.partition_point(|p| *p < span.start)
+            ..positions.partition_point(|p| *p < span.end);
+    });
+    let mut bytes = Vec::new();
+    ciborium::into_writer(module, &mut bytes).ok()?;
+    Some(bytes)
 }
