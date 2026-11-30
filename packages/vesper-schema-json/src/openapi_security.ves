@@ -1,4 +1,4 @@
-use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::{Doc, Kind, Limits, doc_new, string_equals};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::openapi::{Operation};
@@ -16,6 +16,15 @@ const BEARER_FORMAT_KEY: Str = "bearerFormat";
 const HTTP_TYPE: Str = "http";
 const MUTUAL_TLS_TYPE: Str = "mutualTLS";
 const BEARER_SCHEME: Str = "bearer";
+const OAUTH2_TYPE: Str = "oauth2";
+const FLOWS_KEY: Str = "flows";
+const SCOPES_KEY: Str = "scopes";
+const IMPLICIT_FLOW: Str = "implicit";
+const PASSWORD_FLOW: Str = "password";
+const CLIENT_CREDENTIALS_FLOW: Str = "clientCredentials";
+const AUTHORIZATION_CODE_FLOW: Str = "authorizationCode";
+const AUTHORIZATION_URL_KEY: Str = "authorizationUrl";
+const TOKEN_URL_KEY: Str = "tokenUrl";
 const ASCII_UPPER_A: u8 = 65;
 const ASCII_UPPER_Z: u8 = 90;
 const ASCII_CASE_OFFSET: u8 = 32;
@@ -33,6 +42,20 @@ pub copy enum OperationSecurity {
     AnonymousAccess,
     Bearer(SourceRange),
     MutualTls(SourceRange),
+    OAuth2(OAuth2Requirement),
+}
+
+pub copy struct OAuth2Requirement {
+    pub scheme: SourceRange,
+    // Range of the requested string array in the original document.
+    pub scopes: SourceRange,
+}
+
+copy enum OAuthFlow {
+    Implicit,
+    Password,
+    ClientCredentials,
+    AuthorizationCode,
 }
 
 fn limits(budget: JsonBudget) -> Limits {
@@ -80,6 +103,178 @@ fn object_field(
     found
 }
 
+fn extension_key(in key: Slice[u8]) -> bool {
+    key.len() >= EXTENSION_PREFIX_BYTES
+        && key.try_get(0) == Option::Some(EXTENSION_X)
+        && key.try_get(1) == Option::Some(EXTENSION_DASH)
+}
+
+fn flow_kind(in key: Slice[u8]) -> Option[OAuthFlow] {
+    if key.eq(in IMPLICIT_FLOW.as_bytes()) {
+        Option::Some(OAuthFlow::Implicit)
+    } else if key.eq(in PASSWORD_FLOW.as_bytes()) {
+        Option::Some(OAuthFlow::Password)
+    } else if key.eq(in CLIENT_CREDENTIALS_FLOW.as_bytes()) {
+        Option::Some(OAuthFlow::ClientCredentials)
+    } else if key.eq(in AUTHORIZATION_CODE_FLOW.as_bytes()) {
+        Option::Some(OAuthFlow::AuthorizationCode)
+    } else {
+        Option::None
+    }
+}
+
+fn nonempty_string_field(
+    in doc: Doc,
+    in input: Slice[u8],
+    object: u64,
+    in key: Slice[u8],
+    budget: JsonBudget
+) -> bool {
+    let index = match object_field(in doc, in input, object, in key, budget) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let value = tok(in doc.tokens, index);
+    value.kind == Kind::String && value.decoded_len != 0
+}
+
+fn distinct_scopes(in doc: Doc, in source: Slice[u8], scope_index: u64, inout work: u64) -> bool {
+    let end = tok(in doc.tokens, scope_index).next;
+    let first = wrapping_add(scope_index, 1);
+    for index in first..end {
+        let name = match decoded_string(in doc, in source, index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if name.len() == 0 {
+            return false;
+        }
+        for earlier in first..index {
+            let prior = tok(in doc.tokens, earlier);
+            let width = wrapping_sub(prior.end, prior.start);
+            if width > work {
+                return false;
+            }
+            work = wrapping_sub(work, width);
+            if string_equals(
+                in source[wrapping_add(prior.start, 1)..wrapping_sub(prior.end, 1)],
+                in name.as_slice()
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn oauth_scopes_declared(
+    in doc: Doc,
+    in input: Slice[u8],
+    scheme: u64,
+    in requirements: Doc,
+    in source: Slice[u8],
+    scope_index: u64,
+    budget: JsonBudget
+) -> bool {
+    let mut work = budget.max_work;
+    if !distinct_scopes(in requirements, in source, scope_index, inout work) {
+        return false;
+    }
+    let flows = match object_field(in doc, in input, scheme, in FLOWS_KEY.as_bytes(), budget) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let container = tok(in doc.tokens, flows);
+    if container.kind != Kind::Object {
+        return false;
+    }
+    let mut seen = ChunkSeq::new[OAuthFlow]();
+    let mut any_covers = false;
+    let mut member = wrapping_add(flows, 1);
+    while member < container.next {
+        let name = match decoded_string(in doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let index = wrapping_add(member, 1);
+        let flow = tok(in doc.tokens, index);
+        member = flow.next;
+        if extension_key(in name.as_slice()) {
+            continue;
+        }
+        let kind = match flow_kind(in name.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        for prior in seen.as_slice() {
+            if prior == kind {
+                return false;
+            }
+        }
+        seen.push(kind);
+        if (kind == OAuthFlow::Implicit || kind == OAuthFlow::AuthorizationCode)
+            && !nonempty_string_field(
+                in doc,
+                in input,
+                index,
+                in AUTHORIZATION_URL_KEY.as_bytes(),
+                budget
+            )
+        {
+            return false;
+        }
+        if kind != OAuthFlow::Implicit
+            && !nonempty_string_field(in doc, in input, index, in TOKEN_URL_KEY.as_bytes(), budget)
+        {
+            return false;
+        }
+        let table_index = match object_field(
+            in doc,
+            in input,
+            index,
+            in SCOPES_KEY.as_bytes(),
+            budget
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let table = tok(in doc.tokens, table_index);
+        if table.kind != Kind::Object {
+            return false;
+        }
+        let mut covers = true;
+        for scope in wrapping_add(scope_index, 1)..tok(in requirements.tokens, scope_index).next {
+            let name = match decoded_string(in requirements, in source, scope) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let width = wrapping_sub(table.end, table.start);
+            if width > work {
+                return false;
+            }
+            work = wrapping_sub(work, width);
+            let (checked, declared) = lookup_checked(
+                in doc,
+                in input,
+                table_index,
+                in name.as_slice(),
+                budget.max_work
+            );
+            if !checked {
+                return false;
+            }
+            match declared {
+                Option::Some(value) => if tok(in doc.tokens, value).kind != Kind::String {
+                    return false;
+                },
+                Option::None => covers = false,
+            }
+        }
+        any_covers = any_covers || covers;
+    }
+    any_covers
+}
+
 pub fn bearer_requirement(
     in input: Slice[u8],
     operation: Operation,
@@ -94,9 +289,9 @@ pub fn bearer_requirement(
     }
 }
 
-// Resolve a single bearer or mutual TLS requirement. Operation requirements
-// override document defaults. Alternatives, combined schemes, scopes and
-// references fail closed. Use an operation returned by openapi::operations.
+// Resolve a single bearer, mutual TLS, or OAuth2 requirement. Operation
+// requirements override document defaults. Alternatives, combined schemes,
+// and references fail closed. Use an operation returned by openapi::operations.
 pub fn security_requirement(
     in input: Slice[u8],
     operation: Operation,
@@ -201,7 +396,7 @@ pub fn security_requirement(
         Kind::Array => {},
         _ => return Option::None
     }
-    if scopes.next != wrapping_add(scopes_index, 1) || scopes.next != requirement.next {
+    if scopes.next != requirement.next {
         return Option::None;
     }
     let components = match object_field(
@@ -263,7 +458,10 @@ pub fn security_requirement(
     };
     let http = kind.as_slice().eq(in HTTP_TYPE.as_bytes());
     let mutual_tls = kind.as_slice().eq(in MUTUAL_TLS_TYPE.as_bytes());
-    if !http && !mutual_tls {
+    let oauth2 = kind.as_slice().eq(in OAUTH2_TYPE.as_bytes());
+    if (!http && !mutual_tls && !oauth2)
+        || (!oauth2 && scopes.next != wrapping_add(scopes_index, 1))
+    {
         return Option::None;
     }
     let mut member = wrapping_add(scheme_index, 1);
@@ -275,15 +473,13 @@ pub fn security_requirement(
             Option::Some(value) => value,
             Option::None => return Option::None
         };
-        let extension = key.len() >= EXTENSION_PREFIX_BYTES
-            && key.try_get(0) == Option::Some(EXTENSION_X)
-            && key.try_get(1) == Option::Some(EXTENSION_DASH);
-        if !extension
+        if !extension_key(in key.as_slice())
             && !key.as_slice().eq(in TYPE_KEY.as_bytes())
             && !key.as_slice().eq(in DESCRIPTION_KEY.as_bytes())
             && !(http
                 && (key.as_slice().eq(in SCHEME_KEY.as_bytes())
                     || key.as_slice().eq(in BEARER_FORMAT_KEY.as_bytes())))
+            && !(oauth2 && key.as_slice().eq(in FLOWS_KEY.as_bytes()))
         {
             return Option::None;
         }
@@ -293,6 +489,26 @@ pub fn security_requirement(
         start: wrapping_add(selected.start, name_token.start),
         end: wrapping_add(selected.start, name_token.end)
     };
+    if oauth2 {
+        if !oauth_scopes_declared(
+            in root_doc,
+            in input,
+            scheme_index,
+            in doc,
+            in security,
+            scopes_index,
+            budget
+        ) {
+            return Option::None;
+        }
+        return Option::Some(OperationSecurity::OAuth2(OAuth2Requirement {
+            scheme: range,
+            scopes: SourceRange {
+                start: wrapping_add(selected.start, scopes.start),
+                end: wrapping_add(selected.start, scopes.end)
+            }
+        }));
+    }
     if mutual_tls {
         return Option::Some(OperationSecurity::MutualTls(range));
     }
@@ -353,6 +569,117 @@ test {
             Option::None => return Option::None
         };
         bearer_requirement(in input, op, budget())
+    }
+
+    fn oauth_specification(in flows: Value, in security: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let scheme = json {
+            "type": "oauth2",
+            "flows": flows
+        };
+        let operation = json {
+            "operationId": "read",
+            "responses": {
+                "200": {}
+            }
+        };
+        let document = json {
+            "openapi": "3.1.0",
+            "components": {
+                "securitySchemes": {
+                    "payments": scheme
+                }
+            },
+            "security": security,
+            "paths": {
+                "/a": {
+                    "get": operation
+                }
+            }
+        };
+        bytes(in document)
+    }
+
+    fn selected_security(in input: Slice[u8]) -> Option[OperationSecurity] {
+        let operation = match first_operation(in input) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        security_requirement(in input, operation, budget())
+    }
+
+    fn test_resolves_oauth_scheme_and_required_scope_spans() -> bool {
+        handle Fail[Error] in {
+            let flows = json {
+                "authorizationCode": {
+                    "authorizationUrl": "https://issuer.example/authorize",
+                    "tokenUrl": "https://issuer.example/token",
+                    "scopes": {
+                        "read": "Read a payment",
+                        "write": "Write a payment"
+                    }
+                }
+            };
+            let security = json {
+                [
+                    {
+                        "payments": ["read", "write"]
+                    }
+                ]
+            };
+            let document = oauth_specification(in flows, in security);
+            let input = document.as_slice();
+            let selected = match selected_security(in input) {
+                Option::Some(OperationSecurity::OAuth2(value)) => value,
+                _ => return false,
+            };
+            input[selected.scheme.start..selected.scheme.end].eq(in "\"payments\"".as_bytes())
+                && input[selected.scopes.start..selected.scopes.end]
+                    .eq(in "[\"read\",\"write\"]".as_bytes())
+                && inspect(in input) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_rejects_scopes_split_across_flows_and_duplicates() -> bool {
+        handle Fail[Error] in {
+            let flows = json {
+                "implicit": {
+                    "authorizationUrl": "https://issuer.example/authorize",
+                    "scopes": {
+                        "read": "Read a payment"
+                    }
+                },
+                "clientCredentials": {
+                    "tokenUrl": "https://issuer.example/token",
+                    "scopes": {
+                        "write": "Write a payment"
+                    }
+                }
+            };
+            let split = json {
+                [
+                    {
+                        "payments": ["read", "write"]
+                    }
+                ]
+            };
+            let duplicate = json {
+                [
+                    {
+                        "payments": ["read", "read"]
+                    }
+                ]
+            };
+            let split = oauth_specification(in flows, in split);
+            let duplicate = oauth_specification(in flows, in duplicate);
+            selected_security(in split.as_slice()) == Option::None
+                && selected_security(in duplicate.as_slice()) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn certificate_specification(in scheme: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
