@@ -1,0 +1,58 @@
+// Use Loom's canonical DerivationInputs encoder and object domains. Each
+// input is a blob containing the verifier's digest, or the encoded budget.
+use @vesper/loom-cas::{drv_encode, DrvErr, DERIVATION_CONTEXT};
+use @vesper/loom-cas::id::context;
+use @vesper-std/hash::blake3::{Digest, blake3_derive_key, digest_bytes};
+use @vesper/coma::receipt_stream::{Receipts, KERNEL_VERSION};
+use @vesper-std/bytes::push_u64_le;
+const INTERFACE: u8 = 2;
+const ARTIFACT: u8 = 3;
+const BLOB: u8 = 1;
+fn label(inout names: ChunkSeq[u8], inout ends: ChunkSeq[u64], in name: Str) {
+    names.extend(in name.as_bytes());
+    ends.push(names.len());
+}
+fn input(
+    inout names: ChunkSeq[u8],
+    inout ends: ChunkSeq[u64],
+    inout ids: ChunkSeq[u8],
+    in name: Str,
+    in data: Slice[u8]
+) {
+    label(inout names, inout ends, in name);
+    ids.push(INTERFACE);
+    ids.push(BLOB);
+    digest_bytes(blake3_derive_key(in context(INTERFACE, BLOB), in data), inout ids);
+}
+pub fn key(in tape: Receipts, budget: u64) -> Option[Digest] {
+    let mut names = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut ids = ChunkSeq::new[u8]();
+    label(inout names, inout ends, in "vesper-source-component-v1");
+    label(inout names, inout ends, in KERNEL_VERSION);
+    let header = ends.len();
+    input(inout names, inout ends, inout ids, in "contracts", in tape.source.as_slice());
+    input(inout names, inout ends, inout ids, in "open-logic", in tape.logic.as_slice());
+    input(inout names, inout ends, inout ids, in "place-ir", in tape.program.as_slice());
+    let mut config = ChunkSeq::new[u8]();
+    push_u64_le(inout config, budget);
+    input(inout names, inout ends, inout ids, in "solver-limits", in config.as_slice());
+    input(inout names, inout ends, inout ids, in "trusted-axioms", in tape.trust.as_slice());
+    let mut info = 0u64;
+    handle Fail[DrvErr] in {
+        let encoding = drv_encode(
+            ARTIFACT,
+            false,
+            0,
+            wrapping_sub(ends.len(), header),
+            in names.as_slice(),
+            in ends.as_slice(),
+            in ids.as_slice(),
+            inout info
+        );
+        Option::Some(blake3_derive_key(in DERIVATION_CONTEXT, in encoding.as_slice()))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}

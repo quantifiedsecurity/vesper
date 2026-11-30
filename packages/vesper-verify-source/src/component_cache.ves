@@ -1,0 +1,428 @@
+// Plan cache lookups without changing module resolution or verification order.
+// Edges include identifiers in specifications as well as executable bodies.
+// Extra lexical edges only cause additional cache invalidations.
+use @vesper/front::Tokens;
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, trivia_kind, token_sym,
+    token_end
+};
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_at, k_fn, k_lower, k_eof, k_l_brace, k_r_brace, k_semi};
+use @vesper/front::util::w32;
+use @vesper-std/graph::{graph_builder, Graph};
+use @vesper-std/graph::scc::{scc, Scc};
+use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/place-ir::dump_program;
+use @vesper/coma::receipt_stream::{
+    Receipts, disabled, begin_component, component_hint, bind_program, MAX_RECEIPT_BYTES
+};
+use self::boolean_contract::token_spells;
+const MAX_ITEMS: u64 = 128;
+const MAX_REFERENCES: u64 = 1048576;
+const NO_GROUP: u64 = 18446744073709551615;
+const NEWLINE: u8 = 10;
+const EXEC: u8 = 0;
+const LOGIC: u8 = 1;
+const TRUST: u8 = 2;
+const IMPORT: u8 = 3;
+copy struct Item {
+    name: u32,
+    name_start: u64,
+    kind: u8,
+    start: u64,
+    end: u64,
+    first: u64,
+    after: u64
+}
+pub struct Group {
+    pub hint: Digest,
+    logic: Digest,
+    trust: Digest,
+    source: Digest,
+    dependencies: ChunkSeq[u64],
+    pub tape: Receipts,
+    pub ready: bool
+}
+pub struct Batch {
+    items: ChunkSeq[Item],
+    mapping: ChunkSeq[u64],
+    pub groups: ChunkSeq[Group],
+    available_output: u64,
+    pub input_bytes: u64
+}
+pub fn empty() -> Batch {
+    Batch {
+        items: ChunkSeq::new[Item](),
+        mapping: ChunkSeq::new[u64](),
+        groups: ChunkSeq::new[Group](),
+        available_output: MAX_RECEIPT_BYTES,
+        input_bytes: 0
+    }
+}
+fn kind(in t: Tokens, i: u64) -> u8 {
+    t.kind.try_get(i).unwrap_or(k_eof())
+}
+fn next(in t: Tokens, at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while trivia_kind(kind(in t, i)) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+fn items(in src: Slice[u8], in t: Tokens) -> Option[ChunkSeq[Item]] {
+    let mut result = ChunkSeq::new[Item]();
+    let mut i = 0u64;
+    while trivia_kind(kind(in t, i)) {
+        i = wrapping_add(i, 1);
+    }
+    while kind(in t, i) != k_eof() {
+        if result.len() >= MAX_ITEMS {
+            return Option::None;
+        }
+        let first = i;
+        let mut category = EXEC;
+        if token_spells(in t, i, in src, in "use") {
+            category = IMPORT;
+            while kind(in t, i) != k_semi() {
+                if kind(in t, i) == k_eof() {
+                    return Option::None;
+                }
+                i = next(in t, i);
+            }
+            result.push(Item {
+                name: 0,
+                name_start: 0,
+                kind: category,
+                start: w32(in t.start, first),
+                end: token_end(in t, i),
+                first: first,
+                after: next(in t, i)
+            });
+        } else {
+            if kind(in t, i) == k_at() {
+                i = next(in t, i);
+                if token_spells(in t, i, in src, in "trusted") {
+                    category = TRUST;
+                } else if token_spells(in t, i, in src, in "logic")
+                    || token_spells(in t, i, in src, in "proof")
+                {
+                    category = LOGIC;
+                } else {
+                    return Option::None;
+                }
+                i = next(in t, i);
+                if token_spells(in t, i, in src, in "(") {
+                    i = next(in t, i);
+                    if !(token_spells(in t, i, in src, in "open")
+                        || token_spells(in t, i, in src, in "closed"))
+                    {
+                        return Option::None;
+                    }
+                    i = next(in t, i);
+                    if !token_spells(in t, i, in src, in ")") {
+                        return Option::None;
+                    }
+                    i = next(in t, i);
+                }
+            }
+            if token_spells(in t, i, in src, in "pub") {
+                i = next(in t, i);
+            }
+            if kind(in t, i) != k_fn() {
+                return Option::None;
+            }
+            i = next(in t, i);
+            if kind(in t, i) != k_lower() {
+                return Option::None;
+            }
+            let name = token_sym(in t, i);
+            let name_start = w32(in t.start, i);
+            for prior in result {
+                if prior.kind != IMPORT && prior.name == name {
+                    return Option::None;
+                }
+            }
+            while kind(in t, i) != k_l_brace() {
+                if kind(in t, i) == k_eof() || kind(in t, i) == k_semi() {
+                    return Option::None;
+                }
+                i = next(in t, i);
+            }
+            let mut depth = 1u64;
+            while depth != 0 {
+                i = next(in t, i);
+                let k = kind(in t, i);
+                if k == k_eof() {
+                    return Option::None;
+                }
+                if k == k_l_brace() {
+                    depth = wrapping_add(depth, 1);
+                }
+                if k == k_r_brace() {
+                    depth = wrapping_sub(depth, 1);
+                }
+            }
+            result.push(Item {
+                name: name,
+                name_start: name_start,
+                kind: category,
+                start: w32(in t.start, first),
+                end: token_end(in t, i),
+                first: first,
+                after: next(in t, i)
+            });
+        }
+        i = next(in t, i);
+    }
+    Option::Some(result)
+}
+fn dependencies(in t: Tokens, in items: ChunkSeq[Item]) -> Graph {
+    let mut graph = graph_builder(wrapping_u32(items.len()));
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(v) => {
+                for j in 0..items.len() {
+                    match items.try_get(j) {
+                        Option::Some(other) => {
+                            let mut edge = other.kind == IMPORT;
+                            if v.kind != IMPORT && other.kind != IMPORT {
+                                for k in v.first..v.after {
+                                    if kind(in t, k) == k_lower()
+                                        && token_sym(in t, k) == other.name
+                                    {
+                                        edge = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if edge {
+                                let ok = graph.add_edge(wrapping_u32(i), wrapping_u32(j));
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    graph.build()
+}
+fn reachable(in graph: Graph, in components: Scc, c: u32) -> ChunkSeq[bool] {
+    let mut marked = ChunkSeq::new[bool]();
+    marked.resize(graph.node_count(), false);
+    let mut pending = ChunkSeq::new[u32]();
+    for j in 0..components.size(c) {
+        let v = components.member(c, j);
+        let ok = marked.try_set(widen_u64(v), true);
+        pending.push(v);
+    }
+    let mut head = 0u64;
+    while head < pending.len() {
+        let v = pending.try_get(head).unwrap_or(0);
+        head = wrapping_add(head, 1);
+        for j in 0..graph.succ_len(v) {
+            let dest = graph.succ_at(v, j);
+            if marked.try_get(widen_u64(dest)) == Option::Some(false) {
+                let ok = marked.try_set(widen_u64(dest), true);
+                pending.push(dest);
+            }
+        }
+    }
+    marked
+}
+pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
+    let mut batch = empty();
+    let mut diag = diags_new();
+    let t = lex_spec_with_limits(
+        in src,
+        inout diag,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if t.rejected || t.limited || diag.code.len() != 0 {
+        return batch;
+    }
+    batch.items = match items(in src, in t) {
+        Option::Some(v) => v,
+        Option::None => return batch,
+    };
+    if batch.items.len() == 0 || wrapping_mul(t.kind.len(), batch.items.len()) > MAX_REFERENCES {
+        return empty();
+    }
+    let mut hashes = ChunkSeq::new[Digest]();
+    for item in batch.items {
+        hashes.push(blake3(in src[item.start..item.end]));
+    }
+    let mut projected_bytes = 0u64;
+    let graph = dependencies(in t, in batch.items);
+    let components = scc(in graph);
+    batch.mapping.resize(batch.items.len(), NO_GROUP);
+    for id in 0..components.count() {
+        let c = wrapping_u32(id);
+        let mut executable = false;
+        for j in 0..components.size(c) {
+            match batch.items.try_get(widen_u64(components.member(c, j))) {
+                Option::Some(v) => {
+                    if v.kind == EXEC {
+                        executable = true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if !executable {
+            continue;
+        }
+        let marked = reachable(in graph, in components, c);
+        let mut body = ChunkSeq::new[u8]();
+        let mut logic = ChunkSeq::new[u8]();
+        let mut trust = ChunkSeq::new[u8]();
+        let mut deps = ChunkSeq::new[u64]();
+        for j in 0..batch.items.len() {
+            if marked.try_get(j) != Option::Some(true) {
+                continue;
+            }
+            match batch.items.try_get(j) {
+                Option::Some(v) => {
+                    let digest = match hashes.try_get(j) {
+                        Option::Some(value) => value,
+                        Option::None => return empty(),
+                    };
+                    if components.component(wrapping_u32(j)) == c {
+                        let ok = batch.mapping.try_set(j, batch.groups.len());
+                    }
+                    if v.kind == EXEC {
+                        projected_bytes = wrapping_add(
+                            projected_bytes,
+                            wrapping_add(1, wrapping_sub(v.end, v.start))
+                        );
+                        if projected_bytes > max_source_bytes() {
+                            return empty();
+                        }
+                        deps.push(j);
+                        digest_bytes(digest, inout body);
+                    } else if v.kind == TRUST {
+                        digest_bytes(digest, inout trust);
+                    } else {
+                        digest_bytes(digest, inout logic);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        let source = blake3(in body.as_slice());
+        let defs = blake3(in logic.as_slice());
+        let axioms = blake3(in trust.as_slice());
+        let hint = component_hint(source, defs, axioms, budget);
+        batch.groups.push(Group {
+            hint: hint,
+            source: source,
+            logic: defs,
+            trust: axioms,
+            dependencies: deps,
+            tape: disabled(),
+            ready: false
+        });
+    }
+    batch
+}
+pub fn load(inout batch: Batch, i: u64, sink input: ChunkSeq[u8]) {
+    if input.len() > wrapping_sub(MAX_RECEIPT_BYTES, batch.input_bytes) {
+        return;
+    }
+    batch.input_bytes = wrapping_add(batch.input_bytes, input.len());
+    match batch.groups.try_get_mut(i) {
+        Option::Some(group) => {
+            group.tape = begin_component(group.source, group.logic, group.trust, sink input);
+        },
+        Option::None => {},
+    }
+}
+// Lower the same checked executable slices at stable local offsets. The
+// whole module was resolved and lowered by the normal verifier before this
+// point. Each proof still uses its actual whole-module VC and original spans.
+pub fn bind(inout batch: Batch, in erased: ChunkSeq[u8]) {
+    for i in 0..batch.groups.len() {
+        match batch.groups.try_get_mut(i) {
+            Option::Some(group) => {
+                if !group.tape.enabled {
+                    continue;
+                }
+                let mut projected = ChunkSeq::new[u8]();
+                for j in group.dependencies {
+                    match batch.items.try_get(j) {
+                        Option::Some(v) => {
+                            if v.end > erased.len() {
+                                return;
+                            }
+                            let bytes = erased.as_slice();
+                            projected.extend(in bytes[v.start..v.end]);
+                            projected.push(NEWLINE);
+                        },
+                        Option::None => return,
+                    }
+                }
+                match String::from_utf8(in projected.as_slice()) {
+                    Option::Some(source) => {
+                        let mut code = 0u64;
+                        match lowered_from_source(in source.as_str(), inout code) {
+                            Option::Some(l) => {
+                                let mut ir = ChunkSeq::new[u8]();
+                                dump_program(
+                                    in l.program,
+                                    in l.ctx.types,
+                                    in l.ctx.names,
+                                    inout ir
+                                );
+                                bind_program(inout group.tape, in ir.as_slice());
+                                group.ready = true;
+                            },
+                            Option::None => {},
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+pub fn exchange(inout batch: Batch, start: u64, entering: bool, inout tape: Receipts) {
+    for j in 0..batch.items.len() {
+        match batch.items.try_get(j) {
+            Option::Some(v) => {
+                if v.kind != EXEC || v.name_start != start {
+                    continue;
+                }
+                let id = batch.mapping.try_get(j).unwrap_or(NO_GROUP);
+                match batch.groups.try_get_mut(id) {
+                    Option::Some(group) => {
+                        if group.ready {
+                            if entering {
+                                group
+                                    .tape
+                                    .output_limit = wrapping_add(
+                                        group.tape.output.len(),
+                                        batch.available_output
+                                    );
+                            } else {
+                                batch
+                                    .available_output = wrapping_sub(
+                                        tape.output_limit,
+                                        tape.output.len()
+                                    );
+                            }
+                            swap(inout group.tape, inout tape);
+                        }
+                    },
+                    Option::None => {},
+                }
+                return;
+            },
+            Option::None => {},
+        }
+    }
+}

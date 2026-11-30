@@ -944,6 +944,32 @@ fn check_file(
     inout capture: Capture,
     inout evidence: self::premise_core::Premises
 ) -> Report {
+    let mut batch = self::component_cache::empty();
+    check_file_components(
+        in source,
+        in name,
+        all,
+        budget,
+        emit,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        inout batch
+    )
+}
+fn check_file_components(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    inout batch: self::component_cache::Batch
+) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
     let tokens = lex_spec_with_limits(
@@ -1183,85 +1209,34 @@ fn check_file(
         dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
         bind_program(inout receipts, in ir.as_slice());
     }
+    self::component_cache::bind(inout batch, in erased);
     let mut found = proved || (all && p.logic.len() > 0);
     for i in 0..contracts.len() {
         match contracts.try_get(i) {
             Option::Some(contract) => {
                 if all || same_name(in contract.name.as_str(), in name) {
-                    for j in 0..contract.posts.len() {
-                        match contract.posts.try_get(j) {
-                            Option::Some(post) => {
-                                let mut failure: Option[Failure] = Option::None;
-                                let status = verify(
-                                    in lowered,
-                                    in contract,
-                                    contract.pre,
-                                    post.table,
-                                    budget,
-                                    inout failure,
-                                    inout receipts
-                                );
-                                if status != VERIFIED {
-                                    if status == REFUTED {
-                                        match capture {
-                                            Capture::Requested => {
-                                                match self::replay::find(
-                                                    in lowered,
-                                                    in contract.name.as_str(),
-                                                    contract.arity,
-                                                    contract.pre,
-                                                    post.table,
-                                                    budget
-                                                ) {
-                                                    Option::Some(w) => {
-                                                        let mut witness = w;
-                                                        witness.name_start = contract.name_start;
-                                                        witness
-                                                            .name_end = wrapping_add(
-                                                                contract.name_start,
-                                                                contract.name.len()
-                                                            );
-                                                        capture = Capture::Recorded(witness);
-                                                    },
-                                                    Option::None => {},
-                                                }
-                                            },
-                                            _ => {},
-                                        }
-                                    }
-                                    match failure {
-                                        Option::Some(v) =>
-                                            return Report {
-                                                status: v.status,
-                                                start: v.start,
-                                                end: v.end
-                                            },
-                                        Option::None => {},
-                                    }
-                                    if status == VACUOUS {
-                                        self::premise_core::explain(
-                                            in contract.requirements,
-                                            contract.rows,
-                                            budget,
-                                            inout evidence
-                                        );
-                                    }
-                                    return Report {
-                                        status: status,
-                                        start: post.start,
-                                        end: post.end
-                                    };
-                                }
-                                explain_executable(
-                                    in lowered,
-                                    in contract,
-                                    post.table,
-                                    budget,
-                                    inout evidence
-                                );
-                            },
-                            Option::None => return unlocated(INVALID),
-                        }
+                    self::component_cache::exchange(
+                        inout batch,
+                        contract.name_start,
+                        true,
+                        inout receipts
+                    );
+                    let report = check_posts(
+                        in lowered,
+                        in contract,
+                        budget,
+                        inout receipts,
+                        inout capture,
+                        inout evidence
+                    );
+                    self::component_cache::exchange(
+                        inout batch,
+                        contract.name_start,
+                        false,
+                        inout receipts
+                    );
+                    if report.status != VERIFIED {
+                        return report;
                     }
                     found = true;
                 }
@@ -1275,6 +1250,77 @@ fn check_file(
     unlocated(if found { VERIFIED } else { INVALID })
 }
 
+fn check_posts(
+    in lowered: L,
+    in contract: Contract,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises
+) -> Report {
+    for j in 0..contract.posts.len() {
+        match contract.posts.try_get(j) {
+            Option::Some(post) => {
+                let mut failure: Option[Failure] = Option::None;
+                let status = verify(
+                    in lowered,
+                    in contract,
+                    contract.pre,
+                    post.table,
+                    budget,
+                    inout failure,
+                    inout receipts
+                );
+                if status != VERIFIED {
+                    if status == REFUTED {
+                        match capture {
+                            Capture::Requested => {
+                                match self::replay::find(
+                                    in lowered,
+                                    in contract.name.as_str(),
+                                    contract.arity,
+                                    contract.pre,
+                                    post.table,
+                                    budget
+                                ) {
+                                    Option::Some(w) => {
+                                        let mut witness = w;
+                                        witness.name_start = contract.name_start;
+                                        witness
+                                            .name_end = wrapping_add(
+                                                contract.name_start,
+                                                contract.name.len()
+                                            );
+                                        capture = Capture::Recorded(witness);
+                                    },
+                                    Option::None => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    match failure {
+                        Option::Some(v) =>
+                            return Report { status: v.status, start: v.start, end: v.end },
+                        Option::None => {},
+                    }
+                    if status == VACUOUS {
+                        self::premise_core::explain(
+                            in contract.requirements,
+                            contract.rows,
+                            budget,
+                            inout evidence
+                        );
+                    }
+                    return Report { status: status, start: post.start, end: post.end };
+                }
+                explain_executable(in lowered, in contract, post.table, budget, inout evidence);
+            },
+            Option::None => return unlocated(INVALID),
+        }
+    }
+    unlocated(VERIFIED)
+}
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
@@ -1312,13 +1358,23 @@ pub fn file_report_with_replay(
     inout receipts: Receipts,
     inout capture: Capture
 ) -> Report {
+    let mut batch = self::component_cache::empty();
+    file_report_with_batch(in source, budget, inout receipts, inout capture, inout batch)
+}
+pub fn file_report_with_batch(
+    in source: Str,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout batch: self::component_cache::Batch
+) -> Report {
     match capture {
         Capture::Recorded(_) => capture = Capture::Requested,
         _ => {},
     }
     let mut r#out = ChunkSeq::new[u8]();
     let mut evidence = self::premise_core::premises(false);
-    check_file(
+    check_file_components(
         in source,
         in "",
         true,
@@ -1327,7 +1383,8 @@ pub fn file_report_with_replay(
         inout r#out,
         inout receipts,
         inout capture,
-        inout evidence
+        inout evidence,
+        inout batch
     )
 }
 pub fn file_premises(

@@ -1,0 +1,162 @@
+use @vesper/verify-source::component_cache::{Batch, plan, load};
+use @vesper/verify-source::boolean_contract::file_report_with_batch;
+use @vesper/verify-source::replay::Capture;
+use @vesper/coma::contract::{VERIFIED, REFUTED};
+use @vesper/coma::receipt_stream::disabled;
+const BUDGET: u64 = 1024;
+const ORIGINAL: Str = "fn id(x:bool)->bool ensures result==x {x} fn yes()->bool ensures result {true}";
+fn run(in source: Str, inout batch: Batch) -> u64 {
+    let mut file = disabled();
+    let mut capture = Capture::Disabled;
+    file_report_with_batch(in source, BUDGET, inout file, inout capture, inout batch).status
+}
+fn cold(in source: Str) -> Batch {
+    let mut batch = plan(in source.as_bytes(), BUDGET);
+    for i in 0..batch.groups.len() {
+        load(inout batch, i, ChunkSeq::new[u8]());
+    }
+    batch
+}
+fn reuse(in source: Str, expected: u64, expected_hits: u64) -> bool {
+    let mut first = cold(in ORIGINAL);
+    if first.groups.len() != 2 || run(in ORIGINAL, inout first) != VERIFIED {
+        return false;
+    }
+    let mut next = plan(in source.as_bytes(), BUDGET);
+    for i in 0..next.groups.len() {
+        let mut input = ChunkSeq::new[u8]();
+        match next.groups.try_get(i) {
+            Option::Some(group) => {
+                for old in first.groups {
+                    if group.hint == old.hint {
+                        if !old.ready || old.tape.program.len() == 0 {
+                            return false;
+                        }
+                        input.extend(in old.tape.output.as_slice());
+                    }
+                }
+            },
+            Option::None => return false,
+        }
+        load(inout next, i, sink input);
+    }
+    if run(in source, inout next) != expected {
+        return false;
+    }
+    let mut hits = 0u64;
+    for group in next.groups {
+        hits = wrapping_add(hits, group.tape.hits);
+    }
+    hits == expected_hits
+}
+fn changed_hint(in before: Str, in after: Str, budget: u64) -> bool {
+    let a = plan(in before.as_bytes(), BUDGET);
+    let b = plan(in after.as_bytes(), budget);
+    if a.groups.len() != 1 || b.groups.len() != 1 {
+        return false;
+    }
+    match a.groups.try_get(0) {
+        Option::Some(x) => match b.groups.try_get(0) {
+            Option::Some(y) => x.hint != y.hint,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+fn replay_changed_logic(in after: Str, expected: u64) -> bool {
+    let original = "@logic(open) fn base(x:bool)->bool {x} @logic(open) fn pred(x:bool)->bool {base(x)} fn id(x:bool)->bool ensures result==pred(x) {x}";
+    let mut first = cold(in original);
+    if first.groups.len() != 1 || run(in original, inout first) != VERIFIED {
+        return false;
+    }
+    let mut next = plan(in after.as_bytes(), BUDGET);
+    let mut stale = ChunkSeq::new[u8]();
+    match first.groups.try_get(0) {
+        Option::Some(v) => stale.extend(in v.tape.output.as_slice()),
+        Option::None => return false,
+    }
+    if stale.len() == 0 {
+        return false;
+    }
+    load(inout next, 0, sink stale);
+    if run(in after, inout next) != expected {
+        return false;
+    }
+    match next.groups.try_get(0) {
+        Option::Some(v) => v.ready && v.tape.hits == 0,
+        Option::None => false,
+    }
+}
+test {
+    fn test_reject_receipts_after_open_definition_change() -> bool {
+        replay_changed_logic(
+            in "@logic(open) fn base(x:bool)->bool {!x} @logic(open) fn pred(x:bool)->bool {base(x)} fn id(x:bool)->bool ensures result==pred(x) {x}",
+            REFUTED
+        )
+    }
+    fn test_recheck_equivalent_open_definition() -> bool {
+        replay_changed_logic(
+            in "@logic(open) fn base(x:bool)->bool {!!x} @logic(open) fn pred(x:bool)->bool {base(x)} fn id(x:bool)->bool ensures result==pred(x) {x}",
+            VERIFIED
+        )
+    }
+    fn test_full_replay() -> bool {
+        reuse(in ORIGINAL, VERIFIED, 4)
+    }
+    fn test_unrelated_body_edits() -> bool {
+        reuse(
+            in "fn id(x:bool)->bool ensures result==x {!!x} fn yes()->bool ensures result {true}",
+            VERIFIED,
+            2
+        )
+    }
+    fn test_failed_function_after_reused_proof() -> bool {
+        reuse(
+            in "fn id(x:bool)->bool ensures result==x {x} fn yes()->bool ensures result {false}",
+            REFUTED,
+            2
+        )
+    }
+    fn test_recursive_group() -> bool {
+        plan(in "fn a()->bool{b()} fn b()->bool{a()}".as_bytes(), BUDGET).groups.len() == 1
+    }
+    fn test_transitive_logic() -> bool {
+        changed_hint(
+            in "@logic(open) fn a()->bool{true} @logic(open) fn b()->bool{a()} fn f()->bool ensures b(){true}",
+            in "@logic(open) fn a()->bool{false} @logic(open) fn b()->bool{a()} fn f()->bool ensures b(){true}",
+            BUDGET
+        )
+    }
+    fn test_trust_change() -> bool {
+        changed_hint(
+            in "@trusted fn a()->bool{true} fn f()->bool ensures a(){true}",
+            in "@trusted fn a()->bool{false} fn f()->bool ensures a(){true}",
+            BUDGET
+        )
+    }
+    fn test_budget_change() -> bool {
+        let source = "fn f()->bool{true}";
+        changed_hint(in source, in source, wrapping_add(BUDGET, 1))
+    }
+    fn test_untrusted_index() -> bool {
+        let source = "fn id(x:bool)->bool ensures result==x {x}";
+        let changed = "fn id(x:bool)->bool ensures result==x {!x}";
+        let mut first = cold(in source);
+        if run(in source, inout first) != VERIFIED {
+            return false;
+        }
+        let mut second = plan(in changed.as_bytes(), BUDGET);
+        match first.groups.try_get(0) {
+            Option::Some(old) => {
+                let mut fake = ChunkSeq::new[u8]();
+                fake.extend(in old.tape.output.as_slice());
+                load(inout second, 0, sink fake);
+            },
+            Option::None => return false,
+        }
+        run(in changed, inout second) == REFUTED && match second.groups.try_get(0) {
+            Option::Some(group) => group.tape.hits == 0,
+            Option::None => false,
+        }
+    }
+}

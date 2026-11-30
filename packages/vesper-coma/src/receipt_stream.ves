@@ -9,8 +9,9 @@ use self::discharge::{COUNTEREXAMPLE, PROVED, UNKNOWN, INVALID, discharge};
 use self::receipt_key::{formula_key, key};
 
 pub const MAX_RECEIPT_BYTES: u64 = 16777216;
-const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
+pub const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
+const COMPONENT_FORMAT: Str = "vesper-source/component/1";
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
 const DIGEST_BYTES: u64 = 32;
@@ -26,8 +27,11 @@ pub struct Receipts {
     input: ChunkSeq[u8],
     pos: u64,
     pub output: ChunkSeq[u8],
+    pub output_limit: u64,
     source: ChunkSeq[u8],
     program: ChunkSeq[u8],
+    logic: ChunkSeq[u8],
+    trust: ChunkSeq[u8],
 }
 pub fn disabled() -> Receipts {
     Receipts {
@@ -39,7 +43,10 @@ pub fn disabled() -> Receipts {
         input: ChunkSeq::new[u8](),
         pos: 0,
         output: ChunkSeq::new[u8](),
+        output_limit: MAX_RECEIPT_BYTES,
         source: ChunkSeq::new[u8](),
+        logic: ChunkSeq::new[u8](),
+        trust: ChunkSeq::new[u8](),
         program: ChunkSeq::new[u8]()
     }
 }
@@ -76,6 +83,40 @@ pub fn begin(in source: Slice[u8], sink input: ChunkSeq[u8]) -> Receipts {
         tape.input = input;
     }
     tape
+}
+pub fn begin_component(
+    source: Digest,
+    logic: Digest,
+    trust: Digest,
+    sink input: ChunkSeq[u8]
+) -> Receipts {
+    let mut tape = disabled();
+    tape.enabled = true;
+    digest_bytes(source, inout tape.source);
+    digest_bytes(logic, inout tape.logic);
+    digest_bytes(trust, inout tape.trust);
+    if input.len() <= MAX_RECEIPT_BYTES {
+        tape.input = input;
+    }
+    tape
+}
+pub fn component_hint(source: Digest, logic: Digest, trust: Digest, budget: u64) -> Digest {
+    let mut body = ChunkSeq::new[u8]();
+    let mut defs = ChunkSeq::new[u8]();
+    let mut axioms = ChunkSeq::new[u8]();
+    digest_bytes(source, inout body);
+    digest_bytes(logic, inout defs);
+    digest_bytes(trust, inout axioms);
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, budget);
+    key(
+        in COMPONENT_FORMAT.as_bytes(),
+        in body.as_slice(),
+        in defs.as_slice(),
+        in axioms.as_slice(),
+        in config.as_slice(),
+        in KERNEL_VERSION.as_bytes()
+    )
 }
 pub fn bind_program(inout tape: Receipts, in ir: Slice[u8]) {
     tape.program.truncate(0);
@@ -123,7 +164,7 @@ fn replay(inout tape: Receipts, in digest: Slice[u8], in cnf: Cnf) -> u64 {
     if status != UNKNOWN {
         tape.hits = wrapping_add(tape.hits, 1);
         if tape.complete
-            && wrapping_sub(end, start) <= wrapping_sub(MAX_RECEIPT_BYTES, tape.output.len())
+            && wrapping_sub(end, start) <= wrapping_sub(tape.output_limit, tape.output.len())
         {
             tape.output.extend(in data[start..end]);
         } else {
@@ -149,14 +190,24 @@ pub fn resolve(
     }
     let mut config = ChunkSeq::new[u8]();
     word(inout config, budget);
+    let component = tape.logic.len() != 0;
+    if component {
+        config.extend(in COMPONENT_FORMAT.as_bytes());
+        config.extend(in tape.source.as_slice());
+    }
+    let definitions = if component {
+        tape.logic.as_slice()
+    } else {
+        tape.source.as_slice()
+    };
     let digest = match formula_key(
         in tags,
         in a,
         in b,
         root,
         in tape.program.as_slice(),
-        in tape.source.as_slice(),
-        in "".as_bytes(),
+        in definitions,
+        in tape.trust.as_slice(),
         in config.as_slice(),
         in KERNEL_VERSION.as_bytes()
     ) {
@@ -198,7 +249,7 @@ pub fn resolve(
         return result.status;
     };
     let size = wrapping_add(wrapping_add(wrapping_add(DIGEST_BYTES, 1), WORD_BYTES), data.len());
-    if tape.complete && size <= wrapping_sub(MAX_RECEIPT_BYTES, tape.output.len()) {
+    if tape.complete && size <= wrapping_sub(tape.output_limit, tape.output.len()) {
         tape.output.extend(in token.as_slice());
         tape.output.push(tag);
         word(inout tape.output, data.len());
