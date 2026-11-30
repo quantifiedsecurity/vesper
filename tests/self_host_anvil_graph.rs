@@ -307,6 +307,31 @@ fn run_differential(r: &Runner, stride: usize) -> Tally {
 }
 
 #[test]
+fn function_values_invalidate_transitive_hashes() {
+    let source = "
+        fn leaf() -> i64 { 17 }
+        fn apply(f: fn() -> i64) -> i64 { f() }
+        fn main() -> i64 { let saved = leaf; apply(saved) }
+        fn unrelated() -> i64 { 0 }
+    ";
+    let edited_source = source.replace("17", "18");
+    let original = rust_graph(source);
+    let changed = rust_graph(&edited_source);
+    assert_eq!(optimized().graph(source), original);
+    assert_eq!(optimized().graph(&edited_source), changed);
+    assert!(original.callees["main"].contains("leaf"));
+    assert!(original.callers["leaf"].contains("main"));
+    assert_ne!(
+        original.transitive_fn_blake3("main"),
+        changed.transitive_fn_blake3("main")
+    );
+    assert_eq!(
+        original.transitive_fn_blake3("unrelated"),
+        changed.transitive_fn_blake3("unrelated")
+    );
+}
+
+#[test]
 fn anvil_graph_matches_rust_on_the_corpus() {
     let t = run_differential(optimized(), 1);
     assert_eq!(t.differ, 0, "{t:?}");
