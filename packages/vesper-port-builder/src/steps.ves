@@ -2,11 +2,10 @@
 // @vesper/port-builder's `main` and the Rust-free `vesper build --lib`
 // (packages/vesper-cli, hybrid deletion lane E3, #2918) both run.
 //
-// Stage 2's self-built heap frees nothing on its own, and two front ends
-// (the export plan's, then the calls input's) do not fit in one 4 GiB
-// memory, so each step parks what the next one needs at the object's path
-// and the caller frees the step's heap (`stage2_heap_mark` and
-// `stage2_heap_reset`) between them:
+// Each step parks what the next one needs at the object's path and the
+// caller releases its scratch heap between steps. When the export and native
+// sources agree, the request also consumes the export's live assembly and
+// declaration tables before reclaiming their arena.
 //
 // 1. `export_step` writes the interface JSON and the Rust binding where
 //    asked, and parks @vesper/native-lib's view of the interface.
@@ -14,8 +13,13 @@
 //    request (@vesper/export-build `native_request`).
 // 3. `object_step` reads the request back and writes the object, or
 //    native-lib's error, over it.
-use @vesper/export-build::{DECLINE_NONE, PackageGraph, export_selected_files_discovered};
-use @vesper/export-build::native_request::{native_request_with_discovery};
+use @vesper/export-build::{
+    DECLINE_NONE, ExportReuse, LibraryFront, Lowered, PackageGraph,
+    export_selected_files_discovered, stage2_lower_library_front
+};
+use @vesper/export-build::native_request::{
+    native_front_end_error, native_request_lowered, native_request_with_discovery
+};
 use @vesper/native-lib::{library_object_bytes};
 use @vesper-std/fs::{IoError, read_path, write_path};
 
@@ -66,7 +70,8 @@ pub fn export_step(
     in interface: Slice[u8],
     write_binding: bool,
     in binding: Slice[u8],
-    in discovery: Option[PackageGraph]
+    in discovery: Option[PackageGraph],
+    inout reuse: ExportReuse
 ) -> u64 eff [Ffi[StdFs]] {
     let files = export_selected_files_discovered(
         in root,
@@ -76,7 +81,8 @@ pub fn export_step(
         in types,
         write_interface,
         write_binding,
-        in discovery
+        in discovery,
+        inout reuse
     );
     if files.declined != DECLINE_NONE {
         return widen_u64(files.declined);
@@ -157,6 +163,55 @@ pub fn request_step(
         };
         write_path(in object, in req.as_slice());
         reason
+    } with {
+        return v => v,
+        raise(_e, _k) => EXPORT_IO,
+    }
+}
+
+pub fn request_step_shared(
+    sink front: LibraryFront,
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    // Native lowering can reclaim the retained assembly arena. Only read
+    // the parked interface and install the I/O handler after that reset.
+    let mut err = ChunkSeq::new[u8]();
+    match stage2_lower_library_front(sink front, inout err) {
+        Option::Some(program) => {
+            let mut program = program;
+            request_step_lowered(inout program, in triple, in object)
+        },
+        Option::None => {
+            let why = native_front_end_error(in err.as_slice());
+            handle Fail[IoError] in {
+                write_path(in object, in why.as_slice());
+                OBJECT_NO_CALLS
+            } with {
+                return v => v,
+                raise(_e, _k) => EXPORT_IO,
+            }
+        },
+    }
+}
+
+fn request_step_lowered(
+    inout program: Lowered,
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let parked = read_path(in object);
+        let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
+        let start = WORD_BYTES;
+        let end = wrapping_add(start, n);
+        let (made, request) = if end >= start && end <= parked.len() {
+            native_request_lowered(inout program, in triple, in parked[start..end])
+        } else {
+            (false, ChunkSeq::new[u8]())
+        };
+        write_path(in object, in request.as_slice());
+        if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }
     } with {
         return v => v,
         raise(_e, _k) => EXPORT_IO,

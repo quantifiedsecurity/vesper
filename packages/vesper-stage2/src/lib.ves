@@ -30,7 +30,7 @@ use @vesper-std/fs::{IoError, write_path, read_path};
 use self::ast_lower::{
     build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
 };
-use self::collect::{collect_program, collect_program_traits};
+use self::collect::{CollectedProgram, collect_program, collect_program_traits};
 use self::byte_views::{byte_views_valid};
 use self::traits::{
     DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mark_for_instantiation,
@@ -47,7 +47,7 @@ use self::ffi::{
 };
 use self::loader::{
     PackageGraph, discover_package_graph, encode_discovered_graph,
-    encode_discovered_graph_generated, load_package_graph_bytes_full
+    encode_discovered_graph_generated, encode_library_export_graph, load_package_graph_bytes_full
 };
 pub use self::loader::{GeneratedModule};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
@@ -368,16 +368,35 @@ fn load_graph_compact_with(
     let mut hole = ChunkSeq::new[u8]();
     hole.reserve(LOAD_KEEP_BYTES);
     let scratch = stage2_heap_mark();
-    let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
     let encoded = match graph_bytes(in root_dir, in os, in root_extra, traits, in discovered) {
         Option::Some(b) => b,
         Option::None => {
             return Option::None;
         },
     };
+    keep_encoded_graph(sink encoded, scratch)
+}
+
+pub fn load_library_export_graph(
+    in graph: PackageGraph,
+    in native_os: Slice[u8],
+    inout share: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !share || stage2_heap_mark() == 0 {
+        return encode_library_export_graph(in graph, in native_os, inout share);
+    }
+    let mut hole = ChunkSeq::new[u8]();
+    hole.reserve(LOAD_KEEP_BYTES);
+    let scratch = stage2_heap_mark();
+    let encoded = encode_library_export_graph(in graph, in native_os, inout share)?;
+    keep_encoded_graph(sink encoded, scratch)
+}
+
+fn keep_encoded_graph(sink encoded: ChunkSeq[u8], scratch: u64) -> Option[ChunkSeq[u8]] {
     if wrapping_add(encoded.len(), LOAD_KEEP_SLACK) > LOAD_KEEP_BYTES {
         return Option::Some(encoded);
     }
+    let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
     let s_load = stage2_heap_swap(keep);
     let mut copied = ChunkSeq::with_capacity[u8](encoded.len());
     copied.extend(in encoded.as_slice());
@@ -675,28 +694,101 @@ fn lower_dir_with_modules(
             return Option::None;
         },
     };
+    let front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    lower_assembled_dir(sink front, in generated, in generated_indices, inout err)
+}
+
+pub struct LibraryFront {
+    assembly: Assembly,
+    modules: ChunkSeq[AssembledModule],
+    declarations: Option[CollectedProgram],
+    foreign: Foreign,
+    scratch: u64,
+}
+
+pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFront {
+    assemble_native_front(in encoded, retain, sink foreign_none())
+}
+
+fn assemble_native_front(
+    in encoded: Slice[u8],
+    retain: bool,
+    sink foreign: Foreign
+) -> LibraryFront {
     // The front end's tables are moved into this region once the assembly
     // is done, and everything after it is freed (#2931): assembling a
     // compiler-sized package allocates more than a GiB that is dead once
     // its modules are collected.
     let mut front_perm_buf = ChunkSeq::new[u8]();
-    let m_front = if stage2_heap_mark() == 0 {
+    let scratch = if !retain || stage2_heap_mark() == 0 {
         0
     } else {
         front_perm_buf.reserve(FRONT_PERM_BYTES);
         stage2_heap_mark()
     };
-    let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
-    let mut a = assembly_begin_bytes(in encoded.as_slice());
+    let mut a = assembly_begin_bytes(in encoded);
     let mut mods = ChunkSeq::new[AssembledModule]();
     loop {
-        match assemble_next_bytes(inout a, in encoded.as_slice()) {
+        match assemble_next_bytes(inout a, in encoded) {
             Option::Some(m) => {
                 mods.push(sink m);
             },
             Option::None => break,
         }
     }
+    LibraryFront {
+        assembly: a,
+        modules: mods,
+        declarations: Option::None,
+        foreign: foreign,
+        scratch: scratch
+    }
+}
+
+// Trait-free source uses the same declarations and type IDs in both
+// projections. The native projection still enables plain receiver methods.
+pub fn library_declarations_shared(in front: LibraryFront) -> bool {
+    for i in 0..front.modules.len() {
+        if let Option::Some(m) = front.modules.try_get(i) {
+            if m.ast.traits.len() != 0
+                || m.ast.confs.len() != 0
+                || m.ast.m_bounds.len() != 0
+                || m.ast.m_model_uses.len() != 0
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Consume the front end kept by export planning before reading the parked
+/// request inputs. The successful lower may reclaim its assembly arena.
+pub fn stage2_lower_library_front(
+    sink front: LibraryFront,
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let indices = ChunkSeq::new[u64]();
+    lower_assembled_dir(sink front, in generated, in indices, inout err)
+}
+
+fn lower_assembled_dir(
+    sink front: LibraryFront,
+    in generated: ChunkSeq[GeneratedModule],
+    in generated_indices: ChunkSeq[u64],
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] {
+    let LibraryFront {
+        assembly: a0,
+        modules: mods,
+        declarations: declarations,
+        foreign: foreign,
+        scratch: m_front
+    } = front;
+    let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
+    let mut a = a0;
+    let mut foreign = foreign;
     if assembly_parse_errors(in a) != 0 {
         append_parse_diagnostics(in a, inout err);
         return Option::None;
@@ -712,13 +804,11 @@ fn lower_dir_with_modules(
             return Option::None;
         },
     };
-    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match front_with_traits(
-        in mods,
-        inout foreign,
-        in "",
-        false,
-        inout err
-    ) {
+    let prepared = match declarations {
+        Option::Some(p) => plain_traits_front(sink p, in mods, inout foreign, in "", inout err),
+        Option::None => front_with_traits(in mods, inout foreign, in "", false, inout err),
+    };
+    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match prepared {
         Option::Some(front) => front,
         Option::None => return Option::None,
     };
@@ -884,17 +974,7 @@ fn front_with_traits(
         }
     }
     if !instances {
-        add_foreign_decls(inout first, inout foreign);
-        let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
-            sink first,
-            in mods,
-            in entry_name
-        );
-        if invalid_alias {
-            err.extend(in INVALID_TYPE_ALIAS.as_bytes());
-            return Option::None;
-        }
-        return Option::Some((ir, n, t, wd, dyn_out_new()));
+        return lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err);
     }
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
@@ -946,6 +1026,43 @@ fn front_with_traits(
         return Option::None;
     }
     Option::Some((ir, n, t, wd, dyn_k))
+}
+
+fn plain_traits_front(
+    sink collected: CollectedProgram,
+    in mods: ChunkSeq[AssembledModule],
+    inout foreign: Foreign,
+    in entry_name: Str,
+    inout err: ChunkSeq[u8]
+) -> Option[(IrAst, Names, Types, World, DynOut)] {
+    let mut first = collected;
+    first.tr.active = true;
+    check_region_signatures(inout first, inout err);
+    if err.len() != 0 {
+        return Option::None;
+    }
+    lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err)
+}
+
+fn lower_plain_traits(
+    sink collected: CollectedProgram,
+    in mods: ChunkSeq[AssembledModule],
+    inout foreign: Foreign,
+    in entry_name: Str,
+    inout err: ChunkSeq[u8]
+) -> Option[(IrAst, Names, Types, World, DynOut)] {
+    let mut first = collected;
+    add_foreign_decls(inout first, inout foreign);
+    let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
+        sink first,
+        in mods,
+        in entry_name
+    );
+    if invalid_alias {
+        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+        return Option::None;
+    }
+    Option::Some((ir, n, t, wd, dyn_out_new()))
 }
 
 // What the first pass hands the second (its names, types, plan and `dyn`

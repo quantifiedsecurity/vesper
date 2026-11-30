@@ -28,9 +28,10 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
 };
-use @vesper/export-build::{DECLINE_NONE, discover_package_graph, target_os};
+use @vesper/export-build::{DECLINE_NONE, discover_package_graph, export_reuse, target_os};
 use @vesper/port-builder::steps::{
-    EXPORT_IO, export_step, object_step, parked_interface, request_step
+    EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step, parked_interface, request_step,
+    request_step_shared
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::is_windows;
@@ -825,7 +826,8 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     // the object's path.
     let graph_mark = stage2_heap_mark();
     let discovery = discover_package_graph(in input.as_slice());
-    let scratch = stage2_heap_mark();
+    let mut reuse = export_reuse(true);
+    reuse.scratch = stage2_heap_mark();
     let exported = export_step(
         in input.as_slice(),
         in name.as_slice(),
@@ -837,9 +839,11 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
         in interface.as_slice(),
         has(in o, slot_rust_binding()),
         in binding.as_slice(),
-        in discovery
+        in discovery,
+        inout reuse
     );
-    reset_heap(scratch);
+    let retained = reuse.retained;
+    reset_heap(reuse.scratch);
     if exported == EXPORT_IO {
         remove_lib_outputs(in o);
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -867,14 +871,22 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
         },
     };
     // Step 2: native-lib's request, parked at the object's path.
-    let requested = request_step(
-        in input.as_slice(),
-        in triple.as_slice(),
-        in object.as_slice(),
-        false,
-        in object.as_slice(),
-        sink discovery
-    );
+    let requested = if retained {
+        match reuse.front {
+            Option::Some(front) =>
+                request_step_shared(sink front, in triple.as_slice(), in object.as_slice()),
+            Option::None => OBJECT_NO_CALLS,
+        }
+    } else {
+        request_step(
+            in input.as_slice(),
+            in triple.as_slice(),
+            in object.as_slice(),
+            false,
+            in object.as_slice(),
+            sink discovery
+        )
+    };
     reset_heap(graph_mark);
     if requested != OBJECT_BUILT {
         // The object's path holds why no calls input was made.

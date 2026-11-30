@@ -30,11 +30,12 @@
 // The steps are @vesper/port-builder::steps', which the Rust-free
 // `vesper build --lib` (packages/vesper-cli) runs too.
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/export-build::{DECLINE_NONE, discover_package_graph};
+use @vesper/export-build::{DECLINE_NONE, discover_package_graph, export_reuse};
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, write_path};
 use self::steps::{
-    EXPORT_IO, OBJECT_BUILT, OBJECT_SKIPPED, OBJECT_TRAPPED, export_step, object_step, request_step
+    EXPORT_IO, OBJECT_BUILT, OBJECT_NO_CALLS, OBJECT_SKIPPED, OBJECT_TRAPPED, export_step,
+    object_step, request_step, request_step_shared
 };
 
 // The positional arguments, after the program name.
@@ -157,10 +158,12 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     // 4 GiB memory: the export step's heap is freed before the object
     // step, which reads the interface back from where the export step
     // parked it (the object's path, which the object step overwrites).
-    // Keep the package manifests alive across the export heap reset.
+    // Keep the package manifests and any reusable front end alive across
+    // the export heap reset.
     let graph_mark = stage2_heap_mark();
     let discovery = discover_package_graph(in root.as_slice());
-    let scratch = stage2_heap_mark();
+    let mut reuse = export_reuse(!has_request);
+    reuse.scratch = stage2_heap_mark();
     let export_reason = export_step(
         in root.as_slice(),
         in library.as_slice(),
@@ -172,10 +175,12 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
         in interface.as_slice(),
         true,
         in binding.as_slice(),
-        in discovery
+        in discovery,
+        inout reuse
     );
-    if scratch != NO_HEAP_MARK {
-        stage2_heap_reset(scratch);
+    let retained = reuse.retained;
+    if reuse.scratch != NO_HEAP_MARK {
+        stage2_heap_reset(reuse.scratch);
     }
     if export_reason == EXPORT_IO {
         return EXIT_IO;
@@ -189,14 +194,22 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
         if park_trapped(in status.as_slice(), export_reason) != EXIT_OK {
             return EXIT_IO;
         }
-        object_reason = request_step(
-            in root.as_slice(),
-            in triple.as_slice(),
-            in object.as_slice(),
-            has_request,
-            in request.as_slice(),
-            sink discovery
-        );
+        object_reason = if retained {
+            match reuse.front {
+                Option::Some(front) =>
+                    request_step_shared(sink front, in triple.as_slice(), in object.as_slice()),
+                Option::None => OBJECT_NO_CALLS,
+            }
+        } else {
+            request_step(
+                in root.as_slice(),
+                in triple.as_slice(),
+                in object.as_slice(),
+                has_request,
+                in request.as_slice(),
+                sink discovery
+            )
+        };
         if graph_mark != NO_HEAP_MARK {
             stage2_heap_reset(graph_mark);
         }

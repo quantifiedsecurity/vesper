@@ -7,7 +7,7 @@ use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
 use @vesper/preludes::{
     atomics_source, option_source, strings_source, telemetrable_source, trace_source
 };
-use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_traits_wanted};
+use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::{codegen_source_problem};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
@@ -3114,6 +3114,51 @@ pub fn encode_discovered_graph_generated(
     in generated: ChunkSeq[GeneratedModule],
     inout indices: ChunkSeq[u64]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut share = false;
+    encode_graph(
+        in graph,
+        in os,
+        in root_extra,
+        traits,
+        in generated,
+        inout indices,
+        in "".as_bytes(),
+        inout share
+    )
+}
+
+// Export plans use the portable source graph. It also supplies the native
+// declaration pass when both targets selected the same source directories
+// and native trait derivation would leave the source unchanged.
+pub fn encode_library_export_graph(
+    in graph: PackageGraph,
+    in native_os: Slice[u8],
+    inout share: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let mut indices = ChunkSeq::new[u64]();
+    encode_graph(
+        in graph,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        false,
+        in generated,
+        inout indices,
+        in native_os,
+        inout share
+    )
+}
+
+fn encode_graph(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    in generated: ChunkSeq[GeneratedModule],
+    inout indices: ChunkSeq[u64],
+    in native_os: Slice[u8],
+    inout share: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
     let mut source_dirs = ChunkSeq::new[ChunkSeq[u8]]();
@@ -3143,6 +3188,10 @@ pub fn encode_discovered_graph_generated(
             }
         }
         let src_dir = pkg_src_dir(in dir.as_slice(), in os);
+        if share {
+            let native_dir = pkg_src_dir(in dir.as_slice(), in native_os);
+            share = eq_bytes(in src_dir.as_slice(), in native_dir.as_slice());
+        }
         let lib_p = join_path(in src_dir.as_slice(), in "lib.ves".as_bytes());
         let main_p = join_path(in src_dir.as_slice(), in "main.ves".as_bytes());
         let root_segs = ChunkSeq::new[ChunkSeq[u8]]();
@@ -3245,7 +3294,12 @@ pub fn encode_discovered_graph_generated(
     sp_seg.extend(in "intrinsics".as_bytes());
     sp_segs.push(sink sp_seg);
     let mut sp_src = ChunkSeq::new[u8]();
-    let with_builtins = traits && add_derived_conformances(inout files, inout mods, inout base_off);
+    let needs_builtins = (traits || share) && graph_builtin_traits_wanted(in mods);
+    share = share && !needs_builtins;
+    let with_builtins = traits && needs_builtins;
+    if with_builtins {
+        add_derived_conformances(inout files, inout mods, inout base_off);
+    }
     // The Rust checker's order (src/check.rs `World::collect`): the width
     // intrinsics, the string prelude, the atomic prelude, then the option
     // methods.
@@ -3271,28 +3325,29 @@ pub fn encode_discovered_graph_generated(
     prepare_sugar_graph(in graph.packages, inout files, inout mods)
 }
 
-// When a module names a builtin trait (`builtin_traits_wanted`), appends
-// to each module's text the conformances its empty builtin-trait impls
-// derive, moves the file bases past the longer texts, and returns true.
+fn graph_builtin_traits_wanted(in mods: ChunkSeq[ModEntry]) -> bool {
+    let mut any_named = false;
+    for mi in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(mi) {
+            let mark = stage2_heap_mark();
+            let (named, declared) = builtin_trait_use(in m.text.as_slice());
+            stage2_heap_reset(mark);
+            if declared {
+                return false;
+            }
+            any_named = any_named || named;
+        }
+    }
+    any_named
+}
+
+// Appends the derived conformances to each module, then moves the file
+// bases past the longer texts.
 fn add_derived_conformances(
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
     inout base_off: u64
-) -> bool {
-    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
-    for mi in 0..mods.len() {
-        match mods.try_get(mi) {
-            Option::Some(m) => {
-                let mut c = ChunkSeq::new[u8]();
-                c.extend(in m.text.as_slice());
-                texts.push(sink c);
-            },
-            Option::None => {},
-        }
-    }
-    if !builtin_traits_wanted(in texts) {
-        return false;
-    }
+) {
     let mut lens = ChunkSeq::new[u64]();
     for _fi in 0..files.len() {
         lens.push(0);
@@ -3322,7 +3377,6 @@ fn add_derived_conformances(
         base = wrapping_add(base, wrapping_add(lens.try_get(fi).unwrap_or(0), 1));
     }
     base_off = base;
-    true
 }
 
 copy struct BootstrapDeclarationRange {
