@@ -1,0 +1,537 @@
+use self::boolean_contract::{Parser, Report, advance, kind, spells, take_word, unlocated};
+use self::quotient_expression::{
+    Layout, Root, body, width, symbol, contains, open_body, expression_table
+};
+use self::quotient_obligations::{MAX_FIELDS, RELATION_ARITY, equivalence, respects};
+use @vesper/front::kinds::{k_eof, k_l_brace, k_r_brace, k_upper};
+use @vesper/front::lex::trivia_kind;
+use @vesper/front::util::w32;
+use @vesper/front::Tokens;
+use @vesper/coma::contract::{INVALID, VERIFIED};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/check-lower-input::ir_check_from_source;
+use self::MAX_BOOLEAN_PARAMETERS;
+
+const CLEAN_IR_WORDS: u64 = 2;
+const IR_PRODUCED: u64 = 1;
+const IR_DIAGNOSTIC_COUNT: u64 = 1;
+
+pub fn detected(in tokens: Tokens, in src: Slice[u8]) -> bool {
+    let mut depth = 0u64;
+    let mut previous = tokens.kind.len();
+    for i in 0..tokens.kind.len() {
+        let k = tokens.kind.try_get(i).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
+        }
+        if depth == 0
+            && k == k_upper()
+            && previous < tokens.kind.len()
+            && self::boolean_contract::token_spells(in tokens, previous, in src, in "quotient")
+        {
+            return true;
+        }
+        if k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        }
+        if k == k_r_brace() && depth > 0 {
+            depth = wrapping_sub(depth, 1);
+        }
+        previous = i;
+    }
+    false
+}
+fn start(in p: Parser) -> u64 {
+    w32(in p.tokens.start, p.pos)
+}
+fn representation(inout p: Parser, in src: Slice[u8], in layout: Layout) -> bool {
+    if layout.scalar {
+        return take_word(inout p, in src, in "bool");
+    }
+    symbol(inout p, true) == Option::Some(layout.name)
+}
+fn fields(inout p: Parser, in src: Slice[u8]) -> Option[Layout] {
+    let name = match symbol(inout p, true) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut fields = ChunkSeq::new[u32]();
+    while spells(in p, in src, in "}") == false {
+        let public = take_word(inout p, in src, in "pub");
+        let f = match symbol(inout p, false) {
+            Option::Some(n) => n,
+            Option::None => return Option::None,
+        };
+        if contains(in fields, f)
+            || fields.len() >= MAX_FIELDS
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return Option::None;
+        }
+        fields.push(f);
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    if fields.len() == 0 || !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(Layout { name: name, fields: fields, scalar: false })
+}
+copy struct Relation {
+    name: u32,
+    table: u64,
+    start: u64,
+    end: u64
+}
+fn relation(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    origin: u64,
+    budget: u64,
+    inout receipts: Receipts,
+    inout failure: u64
+) -> Option[Relation] {
+    if !take_word(inout p, in src, in "logic") {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "(")
+        && (!take_word(inout p, in src, in "open") || !take_word(inout p, in src, in ")"))
+    {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "fn") {
+        return Option::None;
+    }
+    let name = match symbol(inout p, false) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let mut roots = ChunkSeq::new[Root]();
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..RELATION_ARITY {
+        if i != 0 && !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
+        let borrowed = take_word(inout p, in src, in "in");
+        let n = match symbol(inout p, false) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if contains(in names, n)
+            || !take_word(inout p, in src, in ":")
+            || !representation(inout p, in src, in layout)
+        {
+            return Option::None;
+        }
+        names.push(n);
+        roots.push(Root {
+            name: n,
+            offset: wrapping_mul(i, width(in layout)),
+            projected: true,
+            receiver: false
+        });
+    }
+    let table = match body(
+        inout p,
+        in src,
+        in layout,
+        in roots,
+        wrapping_mul(RELATION_ARITY, width(in layout)),
+        budget,
+        inout receipts,
+        inout failure
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some(Relation { name: name, table: table, start: origin, end: p.last_end })
+}
+struct Interface {
+    name: u32,
+    methods: ChunkSeq[u32]
+}
+fn method(
+    inout api: Interface,
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    rel: Relation,
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let bad = unlocated(INVALID);
+    let origin = start(in p);
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return bad;
+    }
+    let method_name = match symbol(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    if contains(in api.methods, method_name) {
+        return bad;
+    }
+    api.methods.push(method_name);
+    if !take_word(inout p, in src, in "(")
+        || !take_word(inout p, in src, in "in")
+        || !take_word(inout p, in src, in "self")
+    {
+        return bad;
+    }
+    let mut names = ChunkSeq::new[u32]();
+    let mut roots = ChunkSeq::new[Root]();
+    roots.push(Root { name: 0, offset: 0, projected: true, receiver: true });
+    let mut arity = width(in layout);
+    while take_word(inout p, in src, in ",") {
+        let borrowed = take_word(inout p, in src, in "in");
+        let n = match symbol(inout p, false) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        if contains(in names, n)
+            || arity >= MAX_BOOLEAN_PARAMETERS
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return bad;
+        }
+        roots.push(Root { name: n, offset: arity, projected: false, receiver: false });
+        names.push(n);
+        arity = wrapping_add(arity, 1);
+    }
+    if !take_word(inout p, in src, in ")") || !take_word(inout p, in src, in "->") {
+        return bad;
+    }
+    let quotient_result = !take_word(inout p, in src, in "bool");
+    if quotient_result && symbol(inout p, true) != Option::Some(api.name) {
+        return bad;
+    }
+    if !open_body(inout p, in src) {
+        return bad;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    let mut failure = INVALID;
+    if quotient_result {
+        if symbol(inout p, true) != Option::Some(api.name)
+            || !take_word(inout p, in src, in "{")
+            || !take_word(inout p, in src, in "repr")
+            || !take_word(inout p, in src, in ":")
+        {
+            return bad;
+        }
+        if !layout.scalar {
+            if !representation(inout p, in src, in layout) || !take_word(inout p, in src, in "{") {
+                return bad;
+            }
+        }
+    }
+    let fields = if quotient_result { width(in layout) } else { 1 };
+    for i in 0..fields {
+        result.push(0);
+    }
+    let mut seen = ChunkSeq::new[u32]();
+    for i in 0..fields {
+        let mut slot = i;
+        if quotient_result && !layout.scalar {
+            let key = match symbol(inout p, false) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            if !contains(in layout.fields, key)
+                || contains(in seen, key)
+                || !take_word(inout p, in src, in ":")
+            {
+                return bad;
+            }
+            seen.push(key);
+            for j in 0..fields {
+                if layout.fields.try_get(j) == Option::Some(key) {
+                    slot = j;
+                }
+            }
+        }
+        let table = match expression_table(
+            inout p,
+            in src,
+            in layout,
+            in roots,
+            arity,
+            budget,
+            inout receipts,
+            inout failure
+        ) {
+            Option::Some(v) => v,
+            Option::None => return Report { status: failure, start: origin, end: p.last_end },
+        };
+        let set = result.try_set(slot, table);
+        if quotient_result && !layout.scalar {
+            let comma = take_word(inout p, in src, in ",");
+            if wrapping_add(i, 1) < fields && !comma {
+                return bad;
+            }
+        }
+    }
+    if quotient_result {
+        if !layout.scalar && !take_word(inout p, in src, in "}") {
+            return bad;
+        }
+        let comma = take_word(inout p, in src, in ",");
+        if !take_word(inout p, in src, in "}") {
+            return bad;
+        }
+    }
+    if !take_word(inout p, in src, in "}") {
+        return bad;
+    }
+    let status = respects(
+        width(in layout),
+        names.len(),
+        rel.table,
+        in result,
+        quotient_result,
+        budget,
+        inout receipts
+    );
+    Report { status: status, start: origin, end: p.last_end }
+}
+fn read_quotient(
+    inout api: Interface,
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    rel: Relation,
+    budget: u64,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts
+) -> Report {
+    let bad = unlocated(INVALID);
+    let first = start(in p);
+    api.name = match symbol(inout p, true) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    let last = p.last_end;
+    if !take_word(inout p, in src, in "=") || !take_word(inout p, in src, in "repr") {
+        return bad;
+    }
+    let rep = start(in p);
+    if !representation(inout p, in src, in layout) {
+        return bad;
+    }
+    let rep_end = p.last_end;
+    if !take_word(inout p, in src, in "modulo")
+        || symbol(inout p, false) != Option::Some(rel.name)
+        || !take_word(inout p, in src, in "{")
+    {
+        return bad;
+    }
+    output.extend(in "struct ".as_bytes());
+    output.extend(in src[first..last]);
+    output.extend(in " {repr:".as_bytes());
+    output.extend(in src[rep..rep_end]);
+    output.extend(in "} impl ".as_bytes());
+    output.extend(in src[first..last]);
+    output.extend(in " {".as_bytes());
+    let mut cursor = p.last_end;
+    while spells(in p, in src, in "}") == false {
+        if spells(in p, in src, in "@") {
+            output.extend(in src[cursor..start(in p)]);
+            advance(inout p);
+            if !take_word(inout p, in src, in "respects") {
+                return bad;
+            }
+            cursor = p.last_end;
+        }
+        let checked = method(inout api, inout p, in src, in layout, rel, budget, inout receipts);
+        if checked.status != VERIFIED {
+            return checked;
+        }
+    }
+    advance(inout p);
+    output.extend(in src[cursor..p.last_end]);
+    unlocated(VERIFIED)
+}
+// Only a checked observation can move a value from the quotient into bool.
+fn forward(inout p: Parser, in src: Slice[u8], in api: Interface) -> bool {
+    if symbol(inout p, false) == Option::None || !take_word(inout p, in src, in "(") {
+        return false;
+    }
+    let borrowed = take_word(inout p, in src, in "in");
+    let receiver = match symbol(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !take_word(inout p, in src, in ":") || symbol(inout p, true) != Option::Some(api.name) {
+        return false;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    while take_word(inout p, in src, in ",") {
+        let borrowed = take_word(inout p, in src, in "in");
+        let name = match symbol(inout p, false) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if name == receiver
+            || contains(in args, name)
+            || !take_word(inout p, in src, in ":")
+            || !take_word(inout p, in src, in "bool")
+        {
+            return false;
+        }
+        args.push(name);
+    }
+    if !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in "bool")
+        || !take_word(inout p, in src, in "{")
+        || symbol(inout p, false) != Option::Some(receiver)
+        || !take_word(inout p, in src, in ".")
+    {
+        return false;
+    }
+    let name = match symbol(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !contains(in api.methods, name) || !take_word(inout p, in src, in "(") {
+        return false;
+    }
+    if !spells(in p, in src, in ")") {
+        loop {
+            if !(take_word(inout p, in src, in "true") || take_word(inout p, in src, in "false")) {
+                let arg = match symbol(inout p, false) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                if !contains(in args, arg) {
+                    return false;
+                }
+            }
+            if !take_word(inout p, in src, in ",") {
+                break;
+            }
+        }
+    }
+    take_word(inout p, in src, in ")") && take_word(inout p, in src, in "}")
+}
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts
+) -> Report {
+    let bad = unlocated(INVALID);
+    let mut layout = Layout { name: 0, fields: ChunkSeq::new[u32](), scalar: true };
+    let mut rel: Option[Relation] = Option::None;
+    let mut api = Interface { name: 0, methods: ChunkSeq::new[u32]() };
+    let mut checked = false;
+    let mut defined = false;
+    let mut erased = ChunkSeq::new[u8]();
+    let mut cursor = 0u64;
+    while kind(in p) != k_eof() {
+        let origin = start(in p);
+        if take_word(inout p, in src, in "@") {
+            if defined {
+                return bad;
+            }
+            defined = true;
+            let mut failure = INVALID;
+            rel = relation(
+                inout p,
+                in src,
+                in layout,
+                origin,
+                budget,
+                inout receipts,
+                inout failure
+            );
+            let r = match rel {
+                Option::Some(v) => v,
+                Option::None => return Report { status: failure, start: origin, end: p.last_end },
+            };
+            let status = equivalence(width(in layout), r.table, budget, inout receipts);
+            if status != VERIFIED {
+                return Report { status: status, start: r.start, end: r.end };
+            }
+            erased.extend(in src[cursor..origin]);
+            cursor = p.last_end;
+            continue;
+        }
+        let public = take_word(inout p, in src, in "pub");
+        let mode = take_word(inout p, in src, in "copy") || take_word(inout p, in src, in "affine");
+        if take_word(inout p, in src, in "struct") {
+            if !layout.scalar || defined {
+                return bad;
+            }
+            layout = match fields(inout p, in src) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            continue;
+        }
+        let q = start(in p);
+        if take_word(inout p, in src, in "quotient") {
+            if checked {
+                return bad;
+            }
+            let r = match rel {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            erased.extend(in src[cursor..q]);
+            let report = read_quotient(
+                inout api,
+                inout p,
+                in src,
+                in layout,
+                r,
+                budget,
+                inout erased,
+                inout receipts
+            );
+            if report.status != VERIFIED {
+                return report;
+            }
+            checked = true;
+            cursor = p.last_end;
+            continue;
+        }
+        if mode || !take_word(inout p, in src, in "fn") {
+            return bad;
+        }
+        if !checked || !forward(inout p, in src, in api) {
+            return bad;
+        }
+    }
+    if !checked {
+        return bad;
+    }
+    erased.extend(in src[cursor..src.len()]);
+    let executable = match String::from_utf8(in erased.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    let words = ir_check_from_source(in executable.as_str());
+    if words.len() != CLEAN_IR_WORDS
+        || words.try_get(0) != Option::Some(IR_PRODUCED)
+        || words.try_get(IR_DIAGNOSTIC_COUNT) != Option::Some(0)
+    {
+        return bad;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    unlocated(VERIFIED)
+}

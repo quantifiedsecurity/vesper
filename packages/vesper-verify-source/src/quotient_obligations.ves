@@ -1,0 +1,107 @@
+// Rows enumerate little-endian Boolean fields. The left representative
+// occupies the low bits of a relation row or a method invocation.
+use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
+use @vesper/coma::contract::{INVALID, VERIFIED};
+use @vesper/coma::receipt_stream::Receipts;
+
+pub const RELATION_ARITY: u64 = 2;
+pub const MAX_FIELDS: u64 = MAX_BOOLEAN_PARAMETERS / RELATION_ARITY;
+fn bit(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+fn holds(table: u64, row: u64) -> bool {
+    (table & bit(row)) != 0
+}
+fn row(left: u64, right: u64, width: u64) -> u64 {
+    left | wrapping_shl_u64(right, wrapping_u32(width))
+}
+pub fn equivalence(width: u64, relation: u64, budget: u64, inout receipts: Receipts) -> u64 {
+    if width == 0 || width > MAX_FIELDS {
+        return INVALID;
+    }
+    let size = bit(width);
+    let arity = wrapping_mul(width, RELATION_ARITY);
+    let domain = wrapping_sub(bit(bit(arity)), 1);
+    if relation > domain {
+        return INVALID;
+    }
+    // Fix the third representative to keep each solver query within its
+    // arity limit while covering every triple, even isolated classes.
+    for z in 0..size {
+        let mut goal = 0u64;
+        for x in 0..size {
+            for y in 0..size {
+                let xy = row(x, y, width);
+                let symmetric = !holds(relation, xy) || holds(relation, row(y, x, width));
+                let transitive = !holds(relation, xy)
+                    || !holds(relation, row(y, z, width))
+                    || holds(relation, row(x, z, width));
+                if holds(relation, row(x, x, width)) && symmetric && transitive {
+                    goal = goal | bit(xy);
+                }
+            }
+        }
+        let status = check_boolean_lemma_with_receipts(arity, domain, goal, budget, inout receipts);
+        if status != VERIFIED {
+            return status;
+        }
+    }
+    VERIFIED
+}
+
+fn value(in bits: ChunkSeq[u64], input: u64) -> u64 {
+    let mut result = 0u64;
+    for i in 0..bits.len() {
+        if holds(bits.try_get(i).unwrap_or(0), input) {
+            result = result | bit(i);
+        }
+    }
+    result
+}
+pub fn respects(
+    width: u64,
+    extra: u64,
+    relation: u64,
+    in result: ChunkSeq[u64],
+    quotient_result: bool,
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    if width == 0 || width > MAX_FIELDS || extra > wrapping_sub(MAX_BOOLEAN_PARAMETERS, width) {
+        return INVALID;
+    }
+    let size = bit(width);
+    let arity = wrapping_mul(width, RELATION_ARITY);
+    let domain = wrapping_sub(bit(bit(arity)), 1);
+    if relation > domain || result.len() != (if quotient_result { width } else { 1 }) {
+        return INVALID;
+    }
+    for table in result {
+        if table >= bit(bit(wrapping_add(width, extra))) {
+            return INVALID;
+        }
+    }
+    for args in 0..bit(extra) {
+        let mut goal = 0u64;
+        for x in 0..size {
+            for y in 0..size {
+                let xy = row(x, y, width);
+                let left = value(in result, row(x, args, width));
+                let right = value(in result, row(y, args, width));
+                let equal = if quotient_result {
+                    holds(relation, row(left, right, width))
+                } else {
+                    left == right
+                };
+                if !holds(relation, xy) || equal {
+                    goal = goal | bit(xy);
+                }
+            }
+        }
+        let status = check_boolean_lemma_with_receipts(arity, domain, goal, budget, inout receipts);
+        if status != VERIFIED {
+            return status;
+        }
+    }
+    VERIFIED
+}

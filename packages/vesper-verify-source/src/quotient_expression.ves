@@ -1,0 +1,247 @@
+// Lower projected Boolean observations and certify the result at every input.
+// A projection always starts at a declared root. Its declaration fixes
+// which bits of the input row describe its representation.
+use self::boolean_contract::{Parser, advance, kind, take_word, spells};
+use @vesper/front::lex::token_sym;
+use @vesper/front::kinds::{k_lower, k_upper};
+use self::{MAX_BOOLEAN_PARAMETERS, check_lowered_table_with_receipts};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/check-data::util::push_decimal;
+use @vesper/front::util::w32;
+use @vesper/coma::contract::{REFUTED, VERIFIED, INVALID};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/place-ir::dump_program;
+const OBSERVER: Str = "quotient_observer";
+
+pub copy struct Root {
+    name: u32,
+    offset: u64,
+    projected: bool,
+    receiver: bool
+}
+pub struct Layout {
+    name: u32,
+    fields: ChunkSeq[u32],
+    scalar: bool
+}
+pub fn width(in layout: Layout) -> u64 {
+    if layout.scalar {
+        1
+    } else {
+        layout.fields.len()
+    }
+}
+pub fn symbol(inout p: Parser, upper: bool) -> Option[u32] {
+    if kind(in p) != (if upper { k_upper() } else { k_lower() }) {
+        return Option::None;
+    }
+    let name = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    Option::Some(name)
+}
+pub fn contains(in seq: ChunkSeq[u32], name: u32) -> bool {
+    for item in seq {
+        if item == name {
+            return true;
+        }
+    }
+    false
+}
+fn read_root(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in roots: ChunkSeq[Root]
+) -> Option[u64] {
+    let receiver = spells(in p, in src, in "self");
+    let name = token_sym(in p.tokens, p.pos);
+    if !receiver && kind(in p) != k_lower() {
+        return Option::None;
+    }
+    advance(inout p);
+    for root in roots {
+        if root.receiver != receiver || (!receiver && root.name != name) {
+            continue;
+        }
+        if receiver
+            && (!take_word(inout p, in src, in ".") || !take_word(inout p, in src, in "repr"))
+        {
+            return Option::None;
+        }
+        if !root.projected || layout.scalar {
+            return Option::Some(root.offset);
+        }
+        if !take_word(inout p, in src, in ".") {
+            return Option::None;
+        }
+        let field = match symbol(inout p, false) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        for i in 0..layout.fields.len() {
+            if layout.fields.try_get(i) == Option::Some(field) {
+                return Option::Some(wrapping_add(root.offset, i));
+            }
+        }
+        return Option::None;
+    }
+    Option::None
+}
+fn variable(inout bytes: ChunkSeq[u8], index: u64) {
+    bytes.extend(in "arg".as_bytes());
+    push_decimal(inout bytes, index);
+}
+pub fn body(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in roots: ChunkSeq[Root],
+    arity: u64,
+    budget: u64,
+    inout receipts: Receipts,
+    inout failure: u64
+) -> Option[u64] {
+    failure = INVALID;
+    if arity > MAX_BOOLEAN_PARAMETERS
+        || !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in "bool")
+    {
+        return Option::None;
+    }
+    if !open_body(inout p, in src) {
+        return Option::None;
+    }
+    let value = expression_table(
+        inout p,
+        in src,
+        in layout,
+        in roots,
+        arity,
+        budget,
+        inout receipts,
+        inout failure
+    );
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    value
+}
+pub fn open_body(inout p: Parser, in src: Slice[u8]) -> bool {
+    if take_word(inout p, in src, in "eff")
+        && (!take_word(inout p, in src, in "[") || !take_word(inout p, in src, in "]"))
+    {
+        return false;
+    }
+    if !take_word(inout p, in src, in "{") {
+        return false;
+    }
+    true
+}
+pub fn expression_table(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layout: Layout,
+    in roots: ChunkSeq[Root],
+    arity: u64,
+    budget: u64,
+    inout receipts: Receipts,
+    inout failure: u64
+) -> Option[u64] {
+    let mut program = ChunkSeq::new[u8]();
+    program.extend(in "fn ".as_bytes());
+    program.extend(in OBSERVER.as_bytes());
+    program.extend(in "(".as_bytes());
+    for i in 0..arity {
+        if i != 0 {
+            program.extend(in ",".as_bytes());
+        }
+        variable(inout program, i);
+        program.extend(in ":bool".as_bytes());
+    }
+    program.extend(in ")->bool {".as_bytes());
+    let mut depth = 0u64;
+    loop {
+        if depth == 0 && (spells(in p, in src, in "}") || spells(in p, in src, in ",")) {
+            break;
+        }
+        let start = w32(in p.tokens.start, p.pos);
+        if take_word(inout p, in src, in "}") {
+            depth = wrapping_sub(depth, 1);
+        } else if take_word(inout p, in src, in "{") {
+            depth = wrapping_add(depth, 1);
+        } else if !(take_word(inout p, in src, in "(")
+            || take_word(inout p, in src, in ")")
+            || take_word(inout p, in src, in "||")
+            || take_word(inout p, in src, in "&&")
+            || take_word(inout p, in src, in "==")
+            || take_word(inout p, in src, in "!=")
+            || take_word(inout p, in src, in "!")
+            || take_word(inout p, in src, in "true")
+            || take_word(inout p, in src, in "false")
+            || take_word(inout p, in src, in "if")
+            || take_word(inout p, in src, in "else"))
+        {
+            let index = match read_root(inout p, in src, in layout, in roots) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            variable(inout program, index);
+            program.extend(in " ".as_bytes());
+            continue;
+        }
+        program.extend(in src[start..p.last_end]);
+        program.extend(in " ".as_bytes());
+    }
+    program.extend(in "}".as_bytes());
+    let executable = match String::from_utf8(in program.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut code = 0u64;
+    let lowered = match lowered_from_source(in executable.as_str(), inout code) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    let mut table = 0u64;
+    for row in 0..wrapping_shl_u64(1, wrapping_u32(arity)) {
+        let bit = wrapping_shl_u64(1, wrapping_u32(row));
+        let yes = check_lowered_table_with_receipts(
+            in lowered,
+            in OBSERVER,
+            arity,
+            bit,
+            bit,
+            true,
+            budget,
+            inout receipts
+        );
+        if yes == VERIFIED {
+            table = table | bit;
+        } else if yes == REFUTED {
+            let no = check_lowered_table_with_receipts(
+                in lowered,
+                in OBSERVER,
+                arity,
+                0,
+                bit,
+                true,
+                budget,
+                inout receipts
+            );
+            if no != VERIFIED {
+                failure = if no == REFUTED { INVALID } else { no };
+                return Option::None;
+            }
+        } else {
+            failure = yes;
+            return Option::None;
+        }
+    }
+    Option::Some(table)
+}
