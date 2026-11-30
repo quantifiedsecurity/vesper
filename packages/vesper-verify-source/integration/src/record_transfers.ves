@@ -8,6 +8,22 @@ const BALANCES: Str = "ensures src.balance.view()==old(src.balance).view()-amoun
 const FRAME: Str = "try_ensures Fail[InsufficientFunds](_) => src==old(src) && dst==old(dst) ";
 const RAISE: Str = "Fail::raise(InsufficientFunds {});";
 const UPDATES: Str = "src.balance=src.balance-amount;dst.balance=dst.balance+amount;";
+const HANDLER_HEADER: Str = "fn catch(inout value:u64,inout after:u64,payload:u64)->Unit ";
+const EMPTY_CLAUSES: Str = " with {return _=>{},raise(_,_)=>{},};";
+fn handled(in contract: Str, in body: Str, in clauses: Str) -> Report {
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in HANDLER_HEADER.as_bytes());
+    b.extend(in contract.as_bytes());
+    b.extend(in "{ handle Fail[u64] in {".as_bytes());
+    b.extend(in body.as_bytes());
+    b.extend(in "}".as_bytes());
+    b.extend(in clauses.as_bytes());
+    b.extend(in "after=value;}".as_bytes());
+    match String::from_utf8(in b.as_slice()) {
+        Option::Some(s) => file_report(in s.as_str(), SEARCH_BUDGET),
+        Option::None => Report { status: INVALID, start: 0, end: 0 },
+    }
+}
 fn transfer(in pres: Str, in exceptional: Str, in before_raise: Str, in updates: Str) -> Report {
     let mut b = ChunkSeq::new[u8]();
     b.extend(in DECLS.as_bytes());
@@ -27,6 +43,54 @@ fn transfer(in pres: Str, in exceptional: Str, in before_raise: Str, in updates:
     }
 }
 test {
+    fn test_caught_raise_preserves_writes_and_continues() -> bool {
+        handled(
+            in "ensures value==payload && after==payload ",
+            in "value=payload;Fail::raise(payload);",
+            in EMPTY_CLAUSES
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_caught_raise_does_not_roll_back() -> bool {
+        handled(
+            in "ensures value==old(value) ",
+            in "value=payload;Fail::raise(payload);",
+            in EMPTY_CLAUSES
+        )
+            .status
+            == REFUTED
+    }
+    fn test_caught_raise_joins_normal_body_paths() -> bool {
+        handled(
+            in "ensures after==payload ",
+            in "if payload<value {value=payload;Fail::raise(payload);} value=payload;",
+            in EMPTY_CLAUSES
+        )
+            .status
+            == VERIFIED
+    }
+    fn test_caught_raise_preserves_projected_write() -> bool {
+        let source = "copy struct Pair {left:u64,right:u64} fn caught(inout p:Pair,x:u64)->Unit ensures p.left==x && p.right==old(p.right) {handle Fail[u64] in {p.left=x;Fail::raise(x);} with {return _=>{},raise(_,_)=>{},};}";
+        file_report(in source, SEARCH_BUDGET).status == VERIFIED
+    }
+    fn test_nested_handler_catches_nearest_raise() -> bool {
+        let source = "fn nested(inout x:u64,inout y:u64,inout z:u64,p:u64)->Unit ensures z==p {handle Fail[u64] in {handle Fail[u64] in { x=p;Fail::raise(p); } with {return _=>{},raise(_,_)=>{},};y=x;Fail::raise(p);} with {return _=>{},raise(_,_)=>{},};z=y;}";
+        file_report(in source, SEARCH_BUDGET).status == VERIFIED
+    }
+    fn test_nonempty_raise_clause_is_rejected() -> bool {
+        handled(
+            in "ensures after==payload ",
+            in "value=payload;Fail::raise(payload);",
+            in " with {return _=>{},raise(_,_)=>{()},};"
+        )
+            .status
+            == INVALID
+    }
+    fn test_return_to_enclosing_owner_is_rejected() -> bool {
+        handled(in "ensures after==payload ", in "value=payload;return;", in EMPTY_CLAUSES).status
+            == INVALID
+    }
     fn test_transfer_normal_and_exceptional() -> bool {
         transfer(in CAPACITY, in FRAME, in "", in UPDATES).status == VERIFIED
     }
