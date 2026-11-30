@@ -27,6 +27,14 @@ const RULE_COUNT: usize = 18;
 // instantiations and constants conservatively before entering the applier.
 const APPLICATION_NODES: usize = 8;
 const MINIMUM_COMPLETE: &str = "witness minimum root complete";
+// Two child ids, an operator, and a representative term fit in one word.
+const CONGRUENCE_ID_BITS: u32 = u16::BITS;
+const CONGRUENCE_ID_MASK: u64 = u16::MAX as u64;
+const CONGRUENCE_OPERATOR_SHIFT: u32 = 2 * CONGRUENCE_ID_BITS;
+const CONGRUENCE_OPERATORS_PER_MODE: u16 = 3;
+const CONGRUENCE_LOAD_DENOMINATOR: usize = 2;
+const CONGRUENCE_HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+const CONGRUENCE_HASH_SHIFT: u32 = u32::BITS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Completion {
@@ -322,47 +330,78 @@ impl Builder {
     }
 
     fn congruence(&mut self, budget: &mut WitnessBudget) -> Result<bool, WitnessError> {
+        let count = self.terms.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        if count > (1 << CONGRUENCE_ID_BITS) {
+            return Err(WitnessError::Limit);
+        }
+        let capacity = checked_mul(count, CONGRUENCE_LOAD_DENOMINATOR)?
+            .checked_next_power_of_two()
+            .ok_or(WitnessError::Limit)?;
+        let mask = capacity - 1;
+        let mut entries = initialized(capacity, 0_u64, budget)?;
         let mut any = false;
         loop {
-            let count = self.terms.len();
-            budget.work(checked_mul(count, count)?)?;
+            budget.work(count)?;
             let mut changed = false;
             for a in 0..count {
-                let Some(ca) = children(self.terms[a].node) else {
-                    continue;
+                let (operator, ca) = match self.terms[a].node {
+                    TermNode::Checked { op, children } => (op_index(op) + 1, children),
+                    TermNode::Wrapping { op, children } => {
+                        (op_index(op) + CONGRUENCE_OPERATORS_PER_MODE + 1, children)
+                    }
+                    _ => continue,
                 };
-                for b in 0..a {
-                    if !same_operator(self.terms[a].node, self.terms[b].node) {
-                        continue;
+                let left = u64::from(self.root(ca[0], budget)?);
+                let right = u64::from(self.root(ca[1], budget)?);
+                let signature = (u64::from(operator) << CONGRUENCE_OPERATOR_SHIFT)
+                    | (left << CONGRUENCE_ID_BITS)
+                    | right;
+                let hash = signature.wrapping_mul(CONGRUENCE_HASH_MULTIPLIER);
+                let mut slot = ((hash >> CONGRUENCE_HASH_SHIFT) as usize) & mask;
+                let b = loop {
+                    budget.work(1)?;
+                    let entry = entries[slot];
+                    if entry == 0 {
+                        // Operator codes start at one, so zero is always empty.
+                        entries[slot] = (signature << CONGRUENCE_ID_BITS) | a as u64;
+                        break None;
                     }
-                    if self.root(a as TermId, budget)? == self.root(b as TermId, budget)? {
-                        continue;
+                    if entry >> CONGRUENCE_ID_BITS == signature {
+                        break Some((entry & CONGRUENCE_ID_MASK) as TermId);
                     }
-                    let cb = children(self.terms[b].node).ok_or(WitnessError::InvalidEquality)?;
-                    if self.root(ca[0], budget)? != self.root(cb[0], budget)?
-                        || self.root(ca[1], budget)? != self.root(cb[1], budget)?
-                    {
-                        continue;
-                    }
-                    let first = self.equality(ca[0], cb[0], budget)?;
-                    let second = self.equality(ca[1], cb[1], budget)?;
-                    let proof = self.proof(
-                        Equality {
-                            from: a as TermId,
-                            to: b as TermId,
-                            reason: Reason::Congruence {
-                                children: [first, second],
-                            },
-                        },
-                        budget,
-                    )?;
-                    changed |= self.join(proof, budget)?;
+                    slot = (slot + 1) & mask;
+                };
+                let Some(b) = b else { continue };
+                if self.root(a as TermId, budget)? == self.root(b, budget)? {
+                    continue;
                 }
+                let cb =
+                    children(self.terms[b as usize].node).ok_or(WitnessError::InvalidEquality)?;
+                let first = self.equality(ca[0], cb[0], budget)?;
+                let second = self.equality(ca[1], cb[1], budget)?;
+                let proof = self.proof(
+                    Equality {
+                        from: a as TermId,
+                        to: b,
+                        reason: Reason::Congruence {
+                            children: [first, second],
+                        },
+                    },
+                    budget,
+                )?;
+                changed |= self.join(proof, budget)?;
             }
             any |= changed;
             if !changed {
                 return Ok(any);
             }
+            // Joins can change child roots. An old key can miss a match, but
+            // a matching key still proves equivalence: a union only merges.
+            budget.work(capacity)?;
+            entries.fill(0);
         }
     }
 
@@ -515,10 +554,6 @@ fn with_children(node: TermNode, children: [TermId; 2]) -> Result<TermNode, Witn
 }
 fn is_leaf(node: TermNode) -> bool {
     matches!(node, TermNode::Const(_) | TermNode::InputVar(_))
-}
-fn same_operator(a: TermNode, b: TermNode) -> bool {
-    matches!((a, b), (TermNode::Checked { op: a, .. }, TermNode::Checked { op: b, .. })
-        | (TermNode::Wrapping { op: a, .. }, TermNode::Wrapping { op: b, .. }) if a == b)
 }
 fn op_name(op: IntOp) -> &'static str {
     match op {
@@ -1429,6 +1464,36 @@ mod tests {
             propose_rewrite(&source, &types, limits),
             Err(WitnessError::Limit)
         ));
+    }
+
+    #[test]
+    fn congruence_indexes_distinct_terms_within_a_subquadratic_budget() {
+        let limits = WitnessLimits::default();
+        let mut builder = Builder::new(IntegerKind::U64, limits);
+        let mut build_budget = WitnessBudget::new(limits).unwrap();
+        let input = builder
+            .intern(TermNode::InputVar(0), &mut build_budget)
+            .unwrap();
+        let mut previous = input;
+        for _ in 0..256 {
+            previous = builder
+                .intern(
+                    TermNode::Wrapping {
+                        op: IntOp::Add,
+                        children: [previous, input],
+                    },
+                    &mut build_budget,
+                )
+                .unwrap();
+        }
+        // The old scan prepaid 257² even though none of these signatures match.
+        let mut budget = WitnessBudget::new(WitnessLimits {
+            max_work: 20_000,
+            ..limits
+        })
+        .unwrap();
+        assert!(!builder.congruence(&mut budget).unwrap());
+        assert!(builder.proofs.is_empty());
     }
 
     #[test]
