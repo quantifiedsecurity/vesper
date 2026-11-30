@@ -27,6 +27,7 @@ use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of}
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{resolve_seq_call};
+use @vesper/place-ir-lower::lower::{FreeNames, closure_free_names, free_names_new};
 use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
 use self::facts::{children};
 use self::region_flow::{builtin_region};
@@ -148,6 +149,7 @@ copy struct ArgumentLoan {
     binding: u64,
     start: u64,
     count: u64,
+    exclusive: bool,
 }
 
 enum LoanStepKind: _ {
@@ -184,6 +186,7 @@ struct Lc {
     guard_limit: u64,
     loans: ChunkSeq[ArgumentLoan],
     loan_steps: ChunkSeq[LoanStep],
+    free_names: FreeNames,
     locating_projection: u64,
     catches: ChunkSeq[CatchFrame],
     reached_clauses: ChunkSeq[bool],
@@ -585,7 +588,7 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
         if write_index != NONE64 {
             path.push(loan_index(in names, in a, a.ex(write_index)));
         }
-        check_argument_path(inout lc, index, in path, a.ex(id));
+        check_argument_path(inout lc, index, in path, a.ex(id), true);
     }
 }
 
@@ -622,10 +625,19 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
     true
 }
 
-fn check_argument_path(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], expr: Ex) {
+fn check_argument_path(
+    inout lc: Lc,
+    index: u64,
+    in path: ChunkSeq[LoanStep],
+    expr: Ex,
+    exclusive: bool
+) {
     for i in 0..lc.loans.len() {
         if let Option::Some(loan) = lc.loans.try_get(i) {
-            if loan.binding == index && loan_paths_overlap(in lc, loan, in path) {
+            if loan.binding == index
+                && (exclusive || loan.exclusive)
+                && loan_paths_overlap(in lc, loan, in path)
+            {
                 let mut entry = binding(in lc, index);
                 entry.s0 = expr.s0;
                 entry.s1 = expr.s1;
@@ -636,18 +648,23 @@ fn check_argument_path(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], ex
     }
 }
 
-fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep]) {
+fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], exclusive: bool) {
     let start = lc.loan_steps.len();
     lc.loan_steps.extend(in path.as_slice());
-    lc.loans.push(ArgumentLoan { binding: index, start: start, count: path.len() });
+    lc.loans.push(ArgumentLoan {
+        binding: index,
+        start: start,
+        count: path.len(),
+        exclusive: exclusive
+    });
 }
 
-fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64) {
+fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64, exclusive: bool) {
     let mut path = ChunkSeq::new[LoanStep]();
     let root = argument_place(in names, in a, id, inout path);
     let index = find(in lc, root);
     if index != NONE64 {
-        add_argument_loan(inout lc, index, in path);
+        add_argument_loan(inout lc, index, in path, exclusive);
     }
 }
 
@@ -674,7 +691,7 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
     }
     if pm.proj_count == 0 {
         if pm.pass != TyPass::Sink {
-            add_argument_loan(inout lc, index, in prefix);
+            add_argument_loan(inout lc, index, in prefix, pm.pass == TyPass::Inout);
         }
         return;
     }
@@ -687,10 +704,10 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
             fields.push(loan_field(a.psym(add(suffix.a, j))));
         }
         if pass == TyPass::Inout {
-            check_argument_path(inout lc, index, in fields, a.ex(id));
+            check_argument_path(inout lc, index, in fields, a.ex(id), true);
         }
         if pass != TyPass::Sink {
-            add_argument_loan(inout lc, index, in fields);
+            add_argument_loan(inout lc, index, in fields, pass == TyPass::Inout);
         }
     }
 }
@@ -709,8 +726,8 @@ fn reserve_mutating_receiver(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, calle
     {
         path.push(loan_index(in c.names, in a, a.ex(a.x(inc(call.b)))));
     }
-    check_argument_path(inout lc, index, in path, a.ex(callee.a));
-    add_argument_loan(inout lc, index, in path);
+    check_argument_path(inout lc, index, in path, a.ex(callee.a), true);
+    add_argument_loan(inout lc, index, in path, true);
 }
 
 // Whether the value of expression `id` is owned: a temporary, or a place
@@ -1333,13 +1350,16 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
         let value = a.x(inc(at));
         if i < param_count {
             walk_parameter(inout c, inout lc, in a, value, add(param_start, i));
-        } else {
+        } else if !value_call
+            || j >= c.types.arity(value_type)
+            || !walk_lent_closure(in c, inout lc, in a, value, pass, c.types.arg(value_type, j))
+        {
             walk_arg(inout c, inout lc, in a, value, pass);
             if !lc.dead
                 && (pass == TyPass::Inout
                     || (pass == TyPass::In && !is_scalar_argument(in c, a.ex(value))))
             {
-                reserve_place(in c.names, inout lc, in a, value);
+                reserve_place(in c.names, inout lc, in a, value, pass == TyPass::Inout);
             }
         }
         i = inc(i);
@@ -1367,12 +1387,44 @@ fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> b
             || c.names.spells(name, in "as_slice_mut".as_bytes()))
 }
 
+// A literal passed directly to an `in` non-copy function parameter borrows
+// its lexical captures for the whole call, including argument evaluation.
+fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: u32) -> bool {
+    let closure = a.ex(id);
+    if lc.dead
+        || closure.kind != X_CLOSURE
+        || pass != TyPass::In
+        || c.types.kind(ty) != TyKind::Fn
+        || c.types.node(ty).mode == TyMode::Copy
+    {
+        return false;
+    }
+    let (names, known) = closure_free_names(in a, in c.names, inout lc.free_names, closure);
+    if !known {
+        return false;
+    }
+    let root = ChunkSeq::new[LoanStep]();
+    for i in 0..names.len() {
+        let name = u32_at(in names, i);
+        let index = find(in lc, name);
+        if index != NONE64 {
+            use_name(inout lc, name, false, closure);
+            check_argument_path(inout lc, index, in root, closure, false);
+            add_argument_loan(inout lc, index, in root, false);
+        }
+    }
+    true
+}
+
 fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
     if lc.dead {
         return;
     }
     let pm = a.param(param);
     if pm.proj_count == 0 {
+        if walk_lent_closure(in c, inout lc, in a, id, pm.pass, pm.ty) {
+            return;
+        }
         walk_arg(inout c, inout lc, in a, id, pm.pass);
     } else {
         // The call uses the declared leaves. Reading the root to locate
@@ -1558,6 +1610,7 @@ fn ownership_context(
         guard_limit: NONE64,
         loans: ChunkSeq::new[ArgumentLoan](),
         loan_steps: ChunkSeq::new[LoanStep](),
+        free_names: free_names_new(),
         locating_projection: NONE64,
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),

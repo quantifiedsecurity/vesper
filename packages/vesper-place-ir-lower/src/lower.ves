@@ -178,9 +178,7 @@ pub struct L {
     skip: bool,
     // `free_names`: symbol -> binding count, and the bound symbols; a
     // foreign row seen (its names are not in the input)
-    free_bound: ChunkSeq[u32],
-    free_bound_trail: ChunkSeq[u32],
-    saw_foreign: bool,
+    free_names: FreeNames,
     // The function being lowered: params
     // pms[fn_param_start..fn_param_start+fn_param_count] (the `permissions`)
     // and generics gens[fn_generic_start..fn_generic_start+fn_generic_count].
@@ -258,9 +256,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         loops: ChunkSeq::new[Lp](),
         continue_blocks: ChunkSeq::new[u64](),
         skip: false,
-        free_bound: ChunkSeq::new[u32](),
-        free_bound_trail: ChunkSeq::new[u32](),
-        saw_foreign: false,
+        free_names: free_names_new(),
         fn_param_start: 0,
         fn_param_count: 0,
         fn_generic_start: 0,
@@ -2334,150 +2330,161 @@ fn binary_at(inout l: L, op: u32, lhs: u32, rhs: u32, pos: u64, ty: u32) -> u32 
 
 // ----- closures and handlers ------------------------------------------------------
 
-fn free_bind(inout l: L, sym: u32) {
-    set_by_symbol(inout l.free_bound, sym, wrapping_add(u32_at(in l.free_bound, w(sym)), 1));
-    l.free_bound_trail.push(sym);
+// The free-name walk serves both capture lowering and the loan checker.
+pub struct FreeNames {
+    bound: ChunkSeq[u32],
+    bound_trail: ChunkSeq[u32],
+    saw_foreign: bool,
 }
 
-fn free_unbind(inout l: L, mark: u64) {
+pub fn free_names_new() -> FreeNames {
+    FreeNames { bound: ChunkSeq::new[u32](), bound_trail: ChunkSeq::new[u32](), saw_foreign: false }
+}
+
+fn free_bind(inout state: FreeNames, sym: u32) {
+    set_by_symbol(inout state.bound, sym, wrapping_add(u32_at(in state.bound, w(sym)), 1));
+    state.bound_trail.push(sym);
+}
+
+fn free_unbind(inout state: FreeNames, mark: u64) {
     loop {
-        let n = l.free_bound_trail.len();
+        let n = state.bound_trail.len();
         if n <= mark {
             break;
         }
-        let sym = u32_at(in l.free_bound_trail, wrapping_sub(n, 1));
-        set_by_symbol(inout l.free_bound, sym, wrapping_sub(u32_at(in l.free_bound, w(sym)), 1));
-        l.free_bound_trail.truncate(wrapping_sub(n, 1));
+        let sym = u32_at(in state.bound_trail, wrapping_sub(n, 1));
+        set_by_symbol(inout state.bound, sym, wrapping_sub(u32_at(in state.bound, w(sym)), 1));
+        state.bound_trail.truncate(wrapping_sub(n, 1));
     }
 }
 
 // Binds the names of pattern `pattern_id` (`pattern_names`).
-fn free_pattern(inout l: L, pattern_id: u64) {
-    let pat = l.ast.pt(pattern_id);
+fn free_pattern(in a: Ast, inout state: FreeNames, pattern_id: u64) {
+    let pat = a.pt(pattern_id);
     if pat.kind == Pat::Bind {
-        free_bind(inout l, n32(pat.a));
+        free_bind(inout state, n32(pat.a));
     } else if pat.kind == Pat::Tuple {
         for i in 0..pat.n {
-            free_pattern(inout l, l.ast.px(add(pat.b, i)));
+            free_pattern(in a, inout state, a.px(add(pat.b, i)));
         }
     } else if pat.kind == Pat::Constructor {
         for i in 0..pat.n {
-            free_pattern(inout l, l.ast.px(add(pat.b, inc(wrapping_mul(i, 2)))));
+            free_pattern(in a, inout state, a.px(add(pat.b, inc(wrapping_mul(i, 2)))));
         }
     }
 }
 
-fn free_use(inout l: L, sym: u32, inout r#out: ChunkSeq[u64]) {
-    if u32_at(in l.free_bound, w(sym)) == 0 {
+fn free_use(inout state: FreeNames, sym: u32, inout r#out: ChunkSeq[u64]) {
+    if u32_at(in state.bound, w(sym)) == 0 {
         r#out.push(wrapping_shl_u64(w(sym), 32));
     }
 }
 
 // Walks a clause: its patterns bound over its body.
-fn free_clause(inout l: L, clause_id: u64, inout r#out: ChunkSeq[u64]) {
-    let clause = l.ast.clause(clause_id);
-    let mark = l.free_bound_trail.len();
+fn free_clause(in a: Ast, inout state: FreeNames, clause_id: u64, inout r#out: ChunkSeq[u64]) {
+    let clause = a.clause(clause_id);
+    let mark = state.bound_trail.len();
     for i in 0..clause.pattern_count {
-        free_pattern(inout l, l.ast.x(add(clause.pattern_start, i)));
+        free_pattern(in a, inout state, a.x(add(clause.pattern_start, i)));
     }
-    free_walk(inout l, clause.body, inout r#out);
-    free_unbind(inout l, mark);
+    free_walk(in a, inout state, clause.body, inout r#out);
+    free_unbind(inout state, mark);
 }
 
 // `check::free_names` of expression `id`, as (symbol << 32) words in
 // `out`; a name bound in scope (`free_bound`) is not free. A foreign row sets
 // `saw_foreign`, since its names are not in the input.
-fn free_walk(inout l: L, id: u64, inout r#out: ChunkSeq[u64]) {
+fn free_walk(in a: Ast, inout state: FreeNames, id: u64, inout r#out: ChunkSeq[u64]) {
     if id == NONE64 {
         return;
     }
-    let ex = l.ast.ex(id);
+    let ex = a.ex(id);
     let kind = ex.kind;
     if kind == X_NAME {
-        free_use(inout l, n32(ex.a), inout r#out);
+        free_use(inout state, n32(ex.a), inout r#out);
     } else if kind == X_TUPLE {
         for i in 0..ex.n {
-            free_walk(inout l, l.ast.x(add(ex.a, i)), inout r#out);
+            free_walk(in a, inout state, a.x(add(ex.a, i)), inout r#out);
         }
     } else if kind == X_STRUCT || kind == X_CALL {
         if kind == X_CALL {
-            free_walk(inout l, ex.a, inout r#out);
+            free_walk(in a, inout state, ex.a, inout r#out);
         }
         for i in 0..ex.n {
-            free_walk(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, 2)))), inout r#out);
+            free_walk(in a, inout state, a.x(add(ex.b, inc(wrapping_mul(i, 2)))), inout r#out);
         }
     } else if kind == X_BLOCK {
-        let mark = l.free_bound_trail.len();
+        let mark = state.bound_trail.len();
         for i in 0..ex.n {
             let item_at = add(ex.a, wrapping_mul(i, 3));
-            free_walk(inout l, l.ast.x(add(item_at, 2)), inout r#out);
-            if l.ast.x(item_at) == 1 {
-                free_pattern(inout l, l.ast.x(inc(item_at)));
+            free_walk(in a, inout state, a.x(add(item_at, 2)), inout r#out);
+            if a.x(item_at) == 1 {
+                free_pattern(in a, inout state, a.x(inc(item_at)));
             }
         }
-        free_walk(inout l, ex.b, inout r#out);
-        free_unbind(inout l, mark);
+        free_walk(in a, inout state, ex.b, inout r#out);
+        free_unbind(inout state, mark);
     } else if kind == X_FIELD
         || kind == X_TRY
         || kind == X_LOOP
         || kind == X_BREAK
         || kind == X_RETURN
     {
-        free_walk(inout l, ex.a, inout r#out);
+        free_walk(in a, inout state, ex.a, inout r#out);
     } else if kind == X_UNARY {
-        free_walk(inout l, ex.b, inout r#out);
+        free_walk(in a, inout state, ex.b, inout r#out);
     } else if kind == X_INDEX || kind == X_RANGE {
-        free_walk(inout l, ex.a, inout r#out);
-        free_walk(inout l, ex.b, inout r#out);
+        free_walk(in a, inout state, ex.a, inout r#out);
+        free_walk(in a, inout state, ex.b, inout r#out);
     } else if kind == X_BINARY || kind == X_ASSIGN {
-        free_walk(inout l, ex.b, inout r#out);
-        free_walk(inout l, ex.c, inout r#out);
+        free_walk(in a, inout state, ex.b, inout r#out);
+        free_walk(in a, inout state, ex.c, inout r#out);
     } else if kind == X_IF {
-        free_walk(inout l, ex.a, inout r#out);
-        free_walk(inout l, ex.b, inout r#out);
-        free_walk(inout l, ex.c, inout r#out);
+        free_walk(in a, inout state, ex.a, inout r#out);
+        free_walk(in a, inout state, ex.b, inout r#out);
+        free_walk(in a, inout state, ex.c, inout r#out);
     } else if kind == X_MATCH {
-        free_walk(inout l, ex.a, inout r#out);
+        free_walk(in a, inout state, ex.a, inout r#out);
         for i in 0..ex.n {
-            if !l.ast.first_match_row(ex, i) {
+            if !a.first_match_row(ex, i) {
                 continue;
             }
-            let mark = l.free_bound_trail.len();
-            free_pattern(inout l, l.ast.match_pattern(ex, i));
-            free_walk(inout l, l.ast.match_body(ex, i), inout r#out);
-            free_unbind(inout l, mark);
+            let mark = state.bound_trail.len();
+            free_pattern(in a, inout state, a.match_pattern(ex, i));
+            free_walk(in a, inout state, a.match_body(ex, i), inout r#out);
+            free_unbind(inout state, mark);
         }
     } else if kind == X_FOR {
-        free_walk(inout l, ex.b, inout r#out);
-        let mark = l.free_bound_trail.len();
-        free_pattern(inout l, ex.a);
-        free_walk(inout l, ex.c, inout r#out);
-        free_unbind(inout l, mark);
+        free_walk(in a, inout state, ex.b, inout r#out);
+        let mark = state.bound_trail.len();
+        free_pattern(in a, inout state, ex.a);
+        free_walk(in a, inout state, ex.c, inout r#out);
+        free_unbind(inout state, mark);
     } else if kind == X_CLOSURE {
-        let mark = l.free_bound_trail.len();
+        let mark = state.bound_trail.len();
         for i in 0..ex.n {
-            free_bind(inout l, l.ast.param(add(ex.b, i)).name);
+            free_bind(inout state, a.param(add(ex.b, i)).name);
         }
-        free_walk(inout l, ex.c, inout r#out);
-        free_unbind(inout l, mark);
+        free_walk(in a, inout state, ex.c, inout r#out);
+        free_unbind(inout state, mark);
     } else if kind == X_HANDLE {
-        let handler_row = l.ast.handler(ex.a);
+        let handler_row = a.handler(ex.a);
         if handler_row.has_state {
-            free_walk(inout l, handler_row.state_expr, inout r#out);
+            free_walk(in a, inout state, handler_row.state_expr, inout r#out);
         }
-        free_walk(inout l, handler_row.body, inout r#out);
+        free_walk(in a, inout state, handler_row.body, inout r#out);
         for i in 0..inc(handler_row.op_count) {
-            free_clause(inout l, add(handler_row.return_clause, i), inout r#out);
+            free_clause(in a, inout state, add(handler_row.return_clause, i), inout r#out);
         }
     } else if kind == X_FOREIGN {
-        l.saw_foreign = true;
+        state.saw_foreign = true;
     }
 }
 
 // The distinct symbols of (symbol << 32) words, in name order (a
 // `BTreeSet<String>`).
-fn sorted_names(in l: L, inout words: ChunkSeq[u64]) -> ChunkSeq[u32] {
-    sort_by_name(in l.ctx.names, inout words);
+fn sorted_names(in names: Names, inout words: ChunkSeq[u64]) -> ChunkSeq[u32] {
+    sort_by_name(in names, inout words);
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut last = NONE32;
     for i in 0..words.len() {
@@ -2634,7 +2641,7 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
                 keys.push(wrapping_shl_u64(w(param.name), 32));
             }
         }
-        let names = sorted_names(in l, inout keys);
+        let names = sorted_names(in l.ctx.names, inout keys);
         for i in 0..names.len() {
             l.ast.add_ext(u32_at(in names, i));
         }
@@ -2673,22 +2680,35 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
 // The free names of `body` (minus the bound ones), or false when a
 // foreign row hides some.
 pub fn free_names_of(inout l: L, body: u64, inout names: ChunkSeq[u32]) -> bool {
-    l.saw_foreign = false;
+    l.free_names.saw_foreign = false;
     let mut raw: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    free_walk(inout l, body, inout raw);
-    names = sorted_names(in l, inout raw);
-    !l.saw_foreign
+    free_walk(in l.ast, inout l.free_names, body, inout raw);
+    names = sorted_names(in l.ctx.names, inout raw);
+    !l.free_names.saw_foreign
+}
+
+/// Names the closure uses from its enclosing scope and whether all its
+/// syntax is visible to the free-name walk.
+pub fn closure_free_names(
+    in a: Ast,
+    in names: Names,
+    inout state: FreeNames,
+    closure: Ex
+) -> (ChunkSeq[u32], bool) {
+    let mark = state.bound_trail.len();
+    state.saw_foreign = false;
+    let mut raw = ChunkSeq::new[u64]();
+    for i in 0..closure.n {
+        free_bind(inout state, a.param(add(closure.b, i)).name);
+    }
+    free_walk(in a, inout state, closure.c, inout raw);
+    free_unbind(inout state, mark);
+    (sorted_names(in names, inout raw), !state.saw_foreign)
 }
 
 // `prepare_nested` of a closure.
 fn prepare_closure(inout l: L, ex: Ex) {
-    let mark = l.free_bound_trail.len();
-    for i in 0..ex.n {
-        free_bind(inout l, l.ast.param(add(ex.b, i)).name);
-    }
-    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let known = free_names_of(inout l, ex.c, inout names);
-    free_unbind(inout l, mark);
+    let (names, known) = closure_free_names(in l.ast, in l.ctx.names, inout l.free_names, ex);
     let closure_ty = span_type(in l, ex.s0, ex.s1);
     if l.ctx.types.kind(closure_ty) != TyKind::Fn {
         return;
@@ -2717,13 +2737,13 @@ fn prepare_closure(inout l: L, ex: Ex) {
 // or false when a foreign row hides some.
 fn clause_params(inout l: L, clause_id: u64, inout params: ChunkSeq[Pm]) -> bool {
     let clause = l.ast.clause(clause_id);
-    let mark = l.free_bound_trail.len();
+    let mark = l.free_names.bound_trail.len();
     for i in 0..clause.pattern_count {
-        free_pattern(inout l, l.ast.x(add(clause.pattern_start, i)));
+        free_pattern(in l.ast, inout l.free_names, l.ast.x(add(clause.pattern_start, i)));
     }
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let known = free_names_of(inout l, clause.body, inout names);
-    free_unbind(inout l, mark);
+    free_unbind(inout l.free_names, mark);
     let body_ex = l.ast.ex(clause.body);
     capture_params(inout l, in names, false, body_ex.s0, body_ex.s1, inout params);
     known
@@ -2923,7 +2943,7 @@ fn put_aliases(inout l: L) {
             keys.push(wrapping_shl_u64(w(sym), 32));
         }
     }
-    let names = sorted_names(in l, inout keys);
+    let names = sorted_names(in l.ctx.names, inout keys);
     put(inout l, names.len(), Tag::Raw);
     for i in 0..names.len() {
         let sym = u32_at(in names, i);
@@ -3171,9 +3191,7 @@ fn dummy_low() -> L {
         loops: ChunkSeq::new[Lp](),
         continue_blocks: ChunkSeq::new[u64](),
         skip: false,
-        free_bound: ChunkSeq::new[u32](),
-        free_bound_trail: ChunkSeq::new[u32](),
-        saw_foreign: false,
+        free_names: free_names_new(),
         fn_param_start: 0,
         fn_param_count: 0,
         fn_generic_start: 0,
@@ -3243,9 +3261,7 @@ fn rebuild_low(
         loops: _loops,
         continue_blocks: _conts,
         skip,
-        free_bound: _fbound,
-        free_bound_trail: _fbt,
-        saw_foreign,
+        free_names: _free_names,
         fn_param_start,
         fn_param_count,
         fn_generic_start,
@@ -3318,9 +3334,7 @@ fn rebuild_low(
         loops: ChunkSeq::new[Lp](),
         continue_blocks: ChunkSeq::new[u64](),
         skip: skip,
-        free_bound: ChunkSeq::new[u32](),
-        free_bound_trail: ChunkSeq::new[u32](),
-        saw_foreign: saw_foreign,
+        free_names: free_names_new(),
         fn_param_start: fn_param_start,
         fn_param_count: fn_param_count,
         fn_generic_start: fn_generic_start,

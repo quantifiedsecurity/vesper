@@ -1040,6 +1040,50 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_reserves_lent_closure_capture_loans() {
+    with_large_stack(|| {
+        let dir = fresh("lent-closures");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn sum(inout n: u64, read: linear fn() -> u64) -> u64 {
+    n = n +% read();
+    n
+}
+fn sum_reverse(read: linear fn() -> u64, inout n: u64) -> u64 {
+    n = n +% read();
+    n
+}
+fn main() -> u64 {
+    let mut n = 21;
+    let other = 21;
+    sum(inout n, || other)
+}
+"#;
+        let call = "sum(inout n, || other)";
+        for (label, expression) in [
+            ("later-overlap", "sum(inout n, || n)"),
+            ("earlier-overlap", "sum_reverse(|| n, inout n)"),
+            ("later-write", "sum_reverse(|| n, inout { n = 0; n })"),
+        ] {
+            let program = source.replace(call, expression);
+            let error = build(&compiler, &dir, label, &program).unwrap_err();
+            assert!(error.contains("E0301"), "{error}");
+        }
+        for (label, expression) in [
+            ("independent", call),
+            ("shadowed", "sum(inout n, || { let n = other; n })"),
+        ] {
+            let program = source.replace(call, expression);
+            let component = build(&compiler, &dir, label, &program).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_resolves_escaped_lower_names() {
     with_large_stack(|| {
         let dir = fresh("raw-identifiers");
