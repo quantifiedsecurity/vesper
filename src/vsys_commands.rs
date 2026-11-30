@@ -14,6 +14,8 @@
 //! * `build` emits the executable's object with the foreign calls lowered
 //!   and links it with each library the object calls (`-l<name>`, found on
 //!   the `--link-search` directories).
+mod object_cache;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -22,6 +24,9 @@ use std::{
 use vesper::ffi_lowering::{self, Imports};
 use vesper::packages::{Assembled, PackageObject};
 
+const ARCHIVE_EXTENSION: &str = "a";
+const C_SOURCE_EXTENSION: &str = "c";
+const C_OPTIMIZATION: &str = "-O2";
 const UNIX_OBJECT_EXTENSION: &str = "o";
 const WINDOWS_OBJECT_EXTENSION: &str = "obj";
 
@@ -395,6 +400,15 @@ pub(crate) fn build(
     checked: &ffi_lowering::ForeignChecked,
     imports: &Imports,
 ) -> Result<PathBuf, String> {
+    build_with_objects(c, checked, imports, None)
+}
+
+pub(crate) fn build_with_objects(
+    c: &Command<'_>,
+    checked: &ffi_lowering::ForeignChecked,
+    imports: &Imports,
+    prepared: Option<&[PathBuf]>,
+) -> Result<PathBuf, String> {
     if c.entry != "main" {
         return Err("build currently requires entry 'main'".into());
     }
@@ -425,7 +439,7 @@ pub(crate) fn build(
             )
         })
         .map_err(|e| e.to_string())?;
-    link_objects(c, checked, imports, &path, &bytes, [])
+    link_objects(c, checked, imports, &path, &bytes, [], prepared)
 }
 
 pub(crate) fn link_objects<'a>(
@@ -435,10 +449,30 @@ pub(crate) fn link_objects<'a>(
     path: &std::path::Path,
     caller: &[u8],
     dependencies: impl IntoIterator<Item = &'a [u8]>,
+    prepared: Option<&[PathBuf]>,
 ) -> Result<PathBuf, String> {
     let scratch = LinkScratch::new(path)?;
     let object = scratch.0.join("vesper.o");
     fs::write(&object, caller).map_err(|e| e.to_string())?;
+    let (names, used) = link_inputs(checked, imports);
+    let mut objects = match prepared {
+        Some(objects) => objects.to_vec(),
+        None => package_objects(c, &scratch.0, &used)?,
+    };
+    for (index, bytes) in dependencies.into_iter().enumerate() {
+        let dependency_object = scratch.0.join(format!("vesper-dependencies-{index}.o"));
+        fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
+        objects.push(dependency_object);
+    }
+    link_executable(c, &object, &objects, path, &names)
+}
+
+type LinkNames = Vec<(String, vesper_ffi::sys::LinkMode)>;
+
+fn link_inputs(
+    checked: &ffi_lowering::ForeignChecked,
+    imports: &Imports,
+) -> (LinkNames, std::collections::BTreeSet<String>) {
     // A package's objects provide its static libraries
     // (manuscript §16.3): they link in place of `lib<name>.a`.
     // A package's objects link only when the executable calls one of the
@@ -454,13 +488,44 @@ pub(crate) fn link_objects<'a>(
             _ => true,
         },
     );
-    let mut objects = package_objects(c, &scratch.0, &used)?;
-    for (index, bytes) in dependencies.into_iter().enumerate() {
-        let dependency_object = scratch.0.join(format!("vesper-dependencies-{index}.o"));
-        fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
-        objects.push(dependency_object);
+    (names, used)
+}
+
+pub(crate) struct PreparedObjects {
+    _scratch: LinkScratch,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Freeze the actual inputs of the script link before looking up its executable.
+pub(crate) fn prepare_script_objects(
+    c: &Command<'_>,
+    checked: &ffi_lowering::ForeignChecked,
+    imports: &Imports,
+    root: &Path,
+) -> Result<Option<PreparedObjects>, String> {
+    if c.package.objects.is_empty() {
+        return Ok(None);
     }
-    link_executable(c, &object, &objects, path, &names)
+    let (_, used) = link_inputs(checked, imports);
+    if used.is_empty() {
+        return Ok(None);
+    }
+    let scratch = LinkScratch::new(&root.join("script"))?;
+    let mut paths = package_objects(c, &scratch.0, &used)?;
+    for (i, path) in paths.iter_mut().enumerate() {
+        if !path.starts_with(&scratch.0) {
+            let mut copy = scratch.0.join(format!("prebuilt-{i}"));
+            if let Some(extension) = path.extension() {
+                copy.set_extension(extension);
+            }
+            fs::copy(&*path, &copy).map_err(|e| e.to_string())?;
+            *path = copy;
+        }
+    }
+    Ok(Some(PreparedObjects {
+        _scratch: scratch,
+        paths,
+    }))
 }
 
 /// A private staging directory beside the output for source compilation and
@@ -508,8 +573,19 @@ fn package_objects(
         }
     }
     let linker = c.linker;
+    let cache = (!windows && inputs.iter().any(|(_, _, file)| !prebuilt_object(file)))
+        .then(|| object_cache::ObjectCache::open(linker))
+        .flatten();
     let build = |&(index, object, file): &(usize, &PackageObject, &Path)| {
-        compile_package_object(linker, scratch, windows, index, object, file)
+        compile_package_object(
+            linker,
+            scratch,
+            windows,
+            index,
+            object,
+            file,
+            cache.as_ref(),
+        )
     };
     const MAX_FOREIGN_COMPILE_JOBS: usize = 4;
     let workers = if !windows && linker == crate::DEFAULT_C_DRIVER {
@@ -524,27 +600,44 @@ fn package_objects(
     } else {
         1
     };
-    if workers <= 1 {
-        return inputs.iter().map(build).collect();
+    let objects: Vec<PathBuf> = if workers <= 1 {
+        inputs.iter().map(build).collect::<Result<_, _>>()?
+    } else {
+        // The scratch paths are private to the invocation and indexed by the
+        // manifest. Join contiguous batches in manifest order so both linking
+        // and the first reported build error retain that order.
+        thread::scope(|scope| {
+            let mut pending = Vec::new();
+            for batch in inputs.chunks(inputs.len().div_ceil(workers)) {
+                pending.push(
+                    scope.spawn(move || batch.iter().map(build).collect::<Result<Vec<_>, _>>()),
+                );
+            }
+            let mut objects = Vec::with_capacity(inputs.len());
+            for batch in pending {
+                let mut compiled = batch
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                objects.append(&mut compiled);
+            }
+            Ok::<_, String>(objects)
+        })?
+    };
+    let Some(cache) = cache else {
+        return Ok(objects);
+    };
+    let mut linked = Vec::new();
+    let mut first = 0;
+    for group in inputs.chunk_by(|(_, a, _), (_, b, _)| a.package == b.package) {
+        let members = &objects[first..first + group.len()];
+        if let Some(archive) = cache.archive(scratch, first, members) {
+            linked.push(archive);
+        } else {
+            linked.extend_from_slice(members);
+        }
+        first += group.len();
     }
-    // The scratch paths are private to the invocation and indexed by the
-    // manifest. Join contiguous batches in manifest order so both linking
-    // and the first reported build error retain that order.
-    thread::scope(|scope| {
-        let mut pending = Vec::new();
-        for batch in inputs.chunks(inputs.len().div_ceil(workers)) {
-            pending
-                .push(scope.spawn(move || batch.iter().map(build).collect::<Result<Vec<_>, _>>()));
-        }
-        let mut objects = Vec::with_capacity(inputs.len());
-        for batch in pending {
-            let mut compiled = batch
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-            objects.append(&mut compiled);
-        }
-        Ok(objects)
-    })
+    Ok(linked)
 }
 
 fn prebuilt_object(file: &Path) -> bool {
@@ -561,6 +654,7 @@ fn compile_package_object(
     index: usize,
     object: &PackageObject,
     file: &Path,
+    cache: Option<&object_cache::ObjectCache>,
 ) -> Result<PathBuf, String> {
     if prebuilt_object(file) {
         return Ok(file.to_path_buf());
@@ -579,7 +673,6 @@ fn compile_package_object(
         return Ok(assembled);
     }
     const MASM_SOURCE_EXTENSION: &str = "asm";
-    const C_SOURCE_EXTENSION: &str = "c";
     let extension = file.extension().and_then(|e| e.to_str());
     if extension == Some(MASM_SOURCE_EXTENSION) {
         return Err(format!(
@@ -587,11 +680,14 @@ fn compile_package_object(
             object.display
         ));
     }
+    if cache.is_some_and(|cache| cache.compile(file, &assembled).is_some()) {
+        return Ok(assembled);
+    }
     // The C compiler driver that links also compiles `.c` and assembles
     // (running the C preprocessor over `.S`).
     let mut command = process::Command::new(linker);
     if extension == Some(C_SOURCE_EXTENSION) {
-        command.arg("-O2");
+        command.arg(C_OPTIMIZATION);
     }
     let result = command
         .arg("-c")
@@ -625,7 +721,20 @@ fn link_executable(
         return link_windows(c, object, objects, path, names);
     }
     let mut link = crate::host_linker(c.linker);
-    link.arg(object).args(objects).arg("-o").arg(path);
+    link.arg(object);
+    for input in objects {
+        if input
+            .extension()
+            .is_some_and(|ext| ext == ARCHIVE_EXTENSION)
+        {
+            link.arg("-Wl,--whole-archive")
+                .arg(input)
+                .arg("-Wl,--no-whole-archive");
+        } else {
+            link.arg(input);
+        }
+    }
+    link.arg("-o").arg(path);
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) && c.target.is_none() {
         link.arg("-Wl,-adhoc_codesign");
     }

@@ -243,7 +243,7 @@ fn xof_fold(acc: u64, sink h0: Option[Hasher], in data: Slice[u8]) -> u64 eff [F
             update(inout x, in data);
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
             finalize_xof(in x, 131, inout r#out);
-            hasher_free(x);
+            hasher_free(sink x);
             fold(acc, in r#out.as_slice())
         },
         Option::None => mix(acc, 1),
@@ -268,11 +268,11 @@ pub fn vectors() -> u64 eff [Ffi[Blake3]] {
         };
         let data = input(n);
         let plain = hasher_new();
-        acc = xof_fold(acc, plain, in data.as_slice());
+        acc = xof_fold(acc, sink plain, in data.as_slice());
         let keyed = hasher_new_keyed(in key.as_bytes());
-        acc = xof_fold(acc, keyed, in data.as_slice());
+        acc = xof_fold(acc, sink keyed, in data.as_slice());
         let derived = hasher_new_derive_key(in ctx.as_bytes());
-        acc = xof_fold(acc, derived, in data.as_slice());
+        acc = xof_fold(acc, sink derived, in data.as_slice());
         k = wrapping_add(k, 1);
     }
 }
@@ -306,7 +306,7 @@ pub fn incremental() -> u64 eff [Ffi[Blake3]] {
                     at = end;
                 }
                 let d = finalize(in h);
-                hasher_free(h);
+                hasher_free(sink h);
                 if d != one_shot {
                     acc = mix(acc, 1);
                 }

@@ -271,6 +271,67 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn aot_foreign_objects_follow_transitive_headers_on_cache_hits() {
+    let scratch = Scratch::new();
+    let package = scratch.0.join("foreign");
+    fs::create_dir_all(package.join("src")).unwrap();
+    fs::write(
+        package.join("Loom.toml"),
+        r#"[package]
+name = '@test/foreign'
+version = '1.0.0'
+edition = '2026'
+capability_ceiling = ["Ffi[Probe]"]
+vsys = ["probe.vsys"]
+objects = ["value.c"]
+"#,
+    )
+    .unwrap();
+    fs::write(package.join("probe.vsys"), r#"sys library Probe (target = "@TARGET@", abi = "@ABI@", link = "static", name = "probe", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000") {
+    fn probe_value() -> ForeignVal[u64];
+}"#).unwrap();
+    fs::write(
+        package.join("src/lib.ves"),
+        "pub fn value() -> u64 eff [Ffi[Probe]] { Probe::probe_value() }",
+    )
+    .unwrap();
+    fs::write(
+        package.join("value.c"),
+        "#include \"value.h\"\nunsigned long long probe_value(void) { return ANSWER; }\n",
+    )
+    .unwrap();
+    fs::write(package.join("value.h"), "#include \"inner.h\"\n").unwrap();
+    let script = scratch.script(
+        "probe.ves",
+        r#"//! ```loom
+//! capability_ceiling = ["Ffi[Probe]"]
+//! forbid_unsafe_ffi = false
+//! [dependencies.'@test/foreign']
+//! version = '1'
+//! path = 'foreign'
+//! effects = ["Ffi[Probe]"]
+//! ```
+use @test/foreign::value;
+fn main() -> u64 eff [Ffi[Probe]] { value() }
+"#,
+    );
+    let run = || {
+        scratch
+            .vesper()
+            .env("VESPER_NATIVE_CODE_CACHE", scratch.0.join("objects"))
+            .arg(&script)
+            .output()
+            .unwrap()
+    };
+    fs::write(package.join("inner.h"), "#define ANSWER 37\n").unwrap();
+    assert_code(run(), 37);
+    assert_code(run(), 37);
+    fs::write(package.join("inner.h"), "#define ANSWER 43\n").unwrap();
+    assert_code(run(), 43);
+}
+
 #[test]
 fn a_private_edit_rebuilds_only_its_own_native_library() {
     let scratch = Scratch::new();
