@@ -318,7 +318,11 @@ fn static_tail(e: &Expr, world: &crate::check::World, bad: &mut Vec<Span>) {
             for (_, body) in arms {
                 // Or-pattern alternatives share their body.
                 if last != Some(&body.span) {
-                    static_tail(body, world, bad);
+                    static_tail(
+                        body.match_guard().map_or(body, |(_, body)| body),
+                        world,
+                        bad,
+                    );
                 }
                 last = Some(&body.span);
             }

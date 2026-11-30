@@ -6057,7 +6057,12 @@ fn is_uninhabited(world: &World, ty: &Type, seen: &mut BTreeSet<String>) -> bool
         _ => false,
     }
 }
-fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: usize) -> bool {
+pub(crate) fn matrix_covered(
+    world: &World,
+    rows: &[Vec<Pattern>],
+    types: &[Type],
+    depth: usize,
+) -> bool {
     if types.is_empty() {
         return !rows.is_empty();
     }

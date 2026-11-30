@@ -858,6 +858,7 @@ impl Lower<'_> {
         self.blocks[join].params.push(out);
 
         let mut start = 0;
+        let mut unguarded = vec![];
         while start < arms.len() {
             let body_span = &arms[start].1.span;
             let end = start
@@ -865,23 +866,37 @@ impl Lower<'_> {
                     .iter()
                     .take_while(|(_, body)| &body.span == body_span)
                     .count();
-            let next_group = self.new_block();
+            let guarded = arms[start].1.match_guard().is_some();
+            let next_group = (end != arms.len() || guarded).then(|| self.new_block());
             let value = self.read_match_slot(slot.as_deref(), scrutinee, source, Pass::In);
             let selected = arms[start..end]
                 .iter()
                 .map(|(pattern, _)| (pattern.clone(), self.new_block()))
                 .collect::<Vec<_>>();
-            let fallback = Pattern {
-                kind: PatternKind::Wild,
-                span: expression.span.clone(),
-                integer_kind: None,
-                float_kind: None,
+            let match_arms = if let Some(next) = next_group {
+                let fallback = Pattern {
+                    kind: PatternKind::Wild,
+                    span: expression.span.clone(),
+                    integer_kind: None,
+                    float_kind: None,
+                };
+                selected.iter().cloned().chain([(fallback, next)]).collect()
+            } else {
+                let rows = selected
+                    .iter()
+                    .map(|(p, _)| vec![p.clone()])
+                    .collect::<Vec<_>>();
+                if crate::check::matrix_covered(self.world, &rows, std::slice::from_ref(&ty), 0) {
+                    selected.clone()
+                } else {
+                    // Earlier unguarded rows are impossible on this path, but
+                    // complete the matrix for a standalone match in Lean.
+                    unguarded.iter().chain(&selected).cloned().collect()
+                }
             };
-            let match_arms = selected
-                .iter()
-                .cloned()
-                .chain([(fallback, next_group)])
-                .collect();
+            if !guarded {
+                unguarded.extend(selected.iter().cloned());
+            }
             self.blocks[self.current].terminator = Terminator::Match {
                 value,
                 arms: match_arms,
@@ -905,7 +920,7 @@ impl Lower<'_> {
                     self.blocks[self.current].terminator = Terminator::Branch {
                         condition,
                         yes: take,
-                        no: next_group,
+                        no: next_group.expect("guarded arms have a fallthrough"),
                     };
                     self.current = take;
                     self.names = outer.clone();
@@ -929,7 +944,16 @@ impl Lower<'_> {
                     args: vec![value],
                 };
             }
-            self.current = next_group;
+            if let Some(next) = next_group {
+                self.current = next;
+                if end == arms.len() {
+                    let value = self.read_match_slot(slot.as_deref(), scrutinee, source, Pass::In);
+                    self.blocks[next].terminator = Terminator::Match {
+                        value,
+                        arms: unguarded.clone(),
+                    };
+                }
+            }
             self.names = outer.clone();
             start = end;
         }
