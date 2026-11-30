@@ -599,6 +599,12 @@ fn hash_pattern(h: &mut blake3::Hasher, pat: &Pattern) {
             hash_u8(h, 2);
             hash_literal(h, lit);
         }
+        PatternKind::Range { first, last } => {
+            const RANGE_PATTERN: u8 = 5;
+            hash_u8(h, RANGE_PATTERN);
+            hash_pattern(h, first);
+            hash_pattern(h, last);
+        }
         PatternKind::Tuple(pats) => {
             hash_u8(h, 3);
             hash_u64(h, pats.len() as u64);

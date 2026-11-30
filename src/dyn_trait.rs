@@ -739,7 +739,7 @@ fn pattern_names(p: &Pattern, out: &mut BTreeSet<String>) {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().for_each(|(_, p)| pattern_names(p, out));
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 

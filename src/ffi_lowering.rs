@@ -1277,7 +1277,7 @@ fn pattern_binders(p: &Pattern, out: &mut BTreeSet<String>) {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().for_each(|(_, p)| pattern_binders(p, out))
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 /// Every name bound anywhere inside `e`: `let`, `match`, `for`, closure
@@ -1742,6 +1742,10 @@ impl<'a> Rewriter<'a> {
                 for p in ps {
                     self.pattern(p);
                 }
+            }
+            PatternKind::Range { first, last } => {
+                self.pattern(first);
+                self.pattern(last);
             }
             PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => {}
         }

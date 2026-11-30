@@ -209,6 +209,12 @@ impl<'a> Lw<'a> {
                 w.extend(span);
                 self.literal(l, &mut w);
             }
+            PatternKind::Range { first, last } => {
+                const RANGE: u64 = 5;
+                w.push(RANGE);
+                w.extend(span);
+                w.extend([self.pattern(first), self.pattern(last)]);
+            }
             PatternKind::Tuple(ps) => {
                 let kids: Vec<u64> = ps.iter().map(|c| self.pattern(c)).collect();
                 w.push(3);

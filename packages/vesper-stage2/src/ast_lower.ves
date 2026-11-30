@@ -3,7 +3,7 @@
 
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
-    StmtNode, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING
+    StmtNode, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT, PAT_RANGE
 };
 use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
@@ -373,6 +373,33 @@ fn sym(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, sym_id: u32) -> u32 {
     }
 }
 
+// Preserve range endpoints' explicit kinds before place IR emission.
+fn lower_range_bound(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, id: u32) -> u64 {
+    let lowered = lower_pat(inout lc, in ast, mod_idx, id);
+    let node = pat_at(in ast, id);
+    match lc.ir.pts.try_get(lowered) {
+        Option::Some(value) => {
+            let mut bound = value;
+            if bound.kind == Pat::Literal {
+                if node.b != ast_none() {
+                    bound.n = wrapping_add(w(sym(inout lc, in ast, mod_idx, node.b)), 1);
+                }
+                match ast.lits.get(idx_from_raw[SurfLit](node.a)) {
+                    Option::Some(lit) => {
+                        if lit.kind == LIT_WIDE_INT {
+                            bound.a = Lit::WideInt;
+                        }
+                    },
+                    Option::None => {},
+                }
+                let _ = lc.ir.pts.try_set(lowered, bound);
+            }
+        },
+        Option::None => {},
+    }
+    lowered
+}
+
 fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> u64 {
     let p = match ast.pats.get(idx_from_raw[PatNode](pat_id)) {
         Option::Some(v) => v,
@@ -449,6 +476,13 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         }
         let idx = lc.ir.pts.len();
         lc.ir.pts.push(Pt { kind: Pat::Tuple, s0: s0, s1: s1, a: 0, b: b0, c: 0, n: n });
+        return idx;
+    }
+    if p.kind == PAT_RANGE {
+        let first = lower_range_bound(inout lc, in ast, mod_idx, p.a);
+        let last = lower_range_bound(inout lc, in ast, mod_idx, p.b);
+        let idx = lc.ir.pts.len();
+        lc.ir.pts.push(Pt { kind: Pat::Range, s0: s0, s1: s1, a: first, b: last, c: 0, n: 0 });
         return idx;
     }
     // Pat::Constructor (kind 5)

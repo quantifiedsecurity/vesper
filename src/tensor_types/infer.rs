@@ -1284,7 +1284,7 @@ impl Body<'_> {
     }
     fn pattern(&mut self, p: &Pattern, t: &Ty) {
         match &p.kind {
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
             PatternKind::Bind(n) => self.bind(n, t.clone()),
             PatternKind::Tuple(ps) => {
                 for (i, q) in ps.iter().enumerate() {

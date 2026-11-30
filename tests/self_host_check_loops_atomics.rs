@@ -67,7 +67,7 @@ impl AstEnc<'_> {
         let kind = match &p.kind {
             PatternKind::Wild => 0,
             PatternKind::Bind(_) => 1,
-            PatternKind::Literal(_) => 2,
+            PatternKind::Literal(_) | PatternKind::Range { .. } => 2,
             PatternKind::Tuple(_) => 3,
             PatternKind::Constructor { .. } => 4,
         };
@@ -90,7 +90,7 @@ impl AstEnc<'_> {
                     self.pat(q);
                 }
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
     }
 

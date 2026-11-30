@@ -347,6 +347,12 @@ impl Tables {
                 span(self);
                 self.literal(l);
             }
+            PatternKind::Range { first, last } => {
+                self.raw(5);
+                span(self);
+                self.pattern(first);
+                self.pattern(last);
+            }
             PatternKind::Tuple(ps) => {
                 self.raw(3);
                 span(self);
@@ -1767,6 +1773,10 @@ impl Dec<'_> {
                     named,
                 }
             }
+            5 => PatternKind::Range {
+                first: Box::new(self.pattern(depth + 1)),
+                last: Box::new(self.pattern(depth + 1)),
+            },
             _ => PatternKind::Wild,
         };
         Pattern {

@@ -298,7 +298,7 @@ fn pattern_names_into(p: &Pattern, out: &mut Vec<String>) {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().for_each(|(_, p)| pattern_names_into(p, out))
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 

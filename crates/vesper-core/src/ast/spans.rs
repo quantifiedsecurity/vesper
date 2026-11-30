@@ -93,6 +93,10 @@ impl VisitSpans for Pattern {
         visit(&mut self.span);
         match &mut self.kind {
             PatternKind::Tuple(patterns) => patterns.visit_spans(visit),
+            PatternKind::Range { first, last } => {
+                first.visit_spans(visit);
+                last.visit_spans(visit);
+            }
             PatternKind::Constructor { fields, .. } => {
                 for (_, pattern) in fields {
                     pattern.visit_spans(visit);

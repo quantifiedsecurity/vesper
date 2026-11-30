@@ -4446,6 +4446,26 @@ impl<'a> Parser<'a> {
     }
     fn pattern_inner(&mut self) -> Pattern {
         self.builder.start_node(PATTERN);
+        let first = self.pattern_atom();
+        let pattern = if self.eat(K::DotDotEq) {
+            let last = self.pattern_atom();
+            let span = first.span.start..last.span.end;
+            Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Range {
+                    first: Box::new(first),
+                    last: Box::new(last),
+                },
+                span,
+            }
+        } else {
+            first
+        };
+        self.builder.finish_node();
+        pattern
+    }
+    fn pattern_atom(&mut self) -> Pattern {
         let start = self.start();
         let negative = self.eat(K::Minus);
         let integer_kind = character_kind(self.kind()).or_else(|| {
@@ -4552,7 +4572,6 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        self.builder.finish_node();
         Pattern {
             integer_kind,
             float_kind,
@@ -5315,6 +5334,10 @@ fn const_patterns(p: &mut Pattern, consts: &std::collections::BTreeMap<String, C
             for p in ps {
                 const_patterns(p, consts);
             }
+        }
+        PatternKind::Range { first, last } => {
+            const_patterns(first, consts);
+            const_patterns(last, consts);
         }
         PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => {}
     }

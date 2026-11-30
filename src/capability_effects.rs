@@ -1270,7 +1270,7 @@ impl<'w> Walker<'w> {
         fn refutable(w: &World, p: &Pattern) -> bool {
             match &p.kind {
                 PatternKind::Wild | PatternKind::Bind(_) => false,
-                PatternKind::Literal(_) => true,
+                PatternKind::Literal(_) | PatternKind::Range { .. } => true,
                 PatternKind::Tuple(ps) => ps.iter().any(|p| refutable(w, p)),
                 PatternKind::Constructor { name, fields, .. } => {
                     w.constructor(name)

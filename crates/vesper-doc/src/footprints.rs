@@ -124,7 +124,7 @@ fn bind(p: &Pattern, out: &mut BTreeSet<String>) {
         }
         PatternKind::Tuple(ps) => ps.iter().for_each(|p| bind(p, out)),
         PatternKind::Constructor { fields, .. } => fields.iter().for_each(|(_, p)| bind(p, out)),
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 

@@ -3117,6 +3117,12 @@ impl Renamer<'_> {
         match &mut p.kind {
             PatternKind::Wild | PatternKind::Literal(_) => {}
             PatternKind::Bind(n) => self.values.push(n.clone()),
+            PatternKind::Range { first, last } => {
+                let mark = self.values.len();
+                self.pattern(first);
+                self.pattern(last);
+                self.values.truncate(mark);
+            }
             PatternKind::Tuple(ps) => {
                 for p in ps {
                     self.pattern(p);

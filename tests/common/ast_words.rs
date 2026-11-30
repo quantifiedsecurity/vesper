@@ -278,6 +278,7 @@ impl<'m> Writer<'m> {
                 (3, l, k, 0)
             }
             PatternKind::Tuple(ps) => (4, self.pats(ps), 0, 0),
+            PatternKind::Range { first, last } => (6, self.pat(first), self.pat(last), 0),
             PatternKind::Constructor {
                 name,
                 fields,

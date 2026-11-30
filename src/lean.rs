@@ -2588,7 +2588,7 @@ impl Generator<'_> {
                     self.pattern_paths(p, &ft, next, out)?;
                 }
             }
-            PatternKind::Literal(_) => {
+            PatternKind::Literal(_) | PatternKind::Range { .. } => {
                 return Err("Lean extraction requires irrefutable patterns for borrowed operation arguments".into());
             }
         }
@@ -2649,6 +2649,9 @@ impl Generator<'_> {
                 let t = self.fresh(&format!("{n}$p"))?;
                 renames.insert(n.clone(), t.clone());
                 LP::Bind(t)
+            }
+            PatternKind::Range { .. } => {
+                return Err("Lean extraction of integer range patterns".into());
             }
             PatternKind::Literal(l) => match l {
                 Literal::Int(n) => LP::Int(*n),

@@ -26,6 +26,9 @@ const ALIAS_PARAMS: usize = 1;
 const ALIAS_TARGET: usize = 2;
 const ALIAS_START: usize = 3;
 const ALIAS_END: usize = 4;
+const PATTERN_RANGE: u64 = 6;
+const RANGE_FIRST: usize = 3;
+const RANGE_LAST: usize = 4;
 const TAG_SHIFT: u32 = 62;
 const TAG_TOKEN: u64 = 0;
 const TAG_START: u64 = 1;
@@ -452,6 +455,10 @@ impl<'a> Ast<'a> {
                     .map(|f| (self.name(f[0]), self.pat(f[1])))
                     .collect(),
                 named: r[5] == 1,
+            },
+            PATTERN_RANGE => PatternKind::Range {
+                first: Box::new(self.pat(r[RANGE_FIRST])),
+                last: Box::new(self.pat(r[RANGE_LAST])),
             },
             other => panic!("vesper-hybrid: pattern kind {other}"),
         };

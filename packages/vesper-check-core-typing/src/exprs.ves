@@ -209,6 +209,7 @@ const P_FALSE: u8 = 3;
 const P_LIT: u8 = 4;
 const P_TUPLE: u8 = 5;
 const P_CTOR: u8 = 6;
+const P_RANGE: u8 = 7;
 
 // Literal pattern kinds (`PatX::lit_kind`; the harness encoder's `LIT_*`).
 const LIT_INT: u8 = 0;
@@ -841,6 +842,9 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             let kid = read_xpat(inout reader, in bytes, inout ck);
             kids.push(kid);
         }
+    } else if kind == P_RANGE {
+        kids.push(read_xpat(inout reader, in bytes, inout ck));
+        kids.push(read_xpat(inout reader, in bytes, inout ck));
     } else if kind == P_CTOR {
         extra.name = sym(in ck.ctx, reader.word(in bytes));
         extra.qualifier = qual_word(in ck.ctx, reader.word(in bytes));
@@ -2781,6 +2785,50 @@ fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
 }
 
 // `Checker::bind_mode` without the linear-value checks (part 3).
+fn range_pattern_end(in ck: Ck, pat_id: u32, integer: u32) -> Option[Lit] {
+    let pat = ck.pats.pat(pat_id);
+    let extra = ck.patx(pat_id);
+    if pat.kind != P_LIT
+        || (extra.lit_kind != LIT_INT && extra.lit_kind != LIT_TYPED_INT)
+        || (extra.lit_kind == LIT_TYPED_INT && extra.name != integer)
+    {
+        return Option::None;
+    }
+    let value = Lit {
+        neg: extra.neg && (extra.mag != 0 || extra.hi != 0),
+        mag: extra.mag,
+        hi: extra.hi
+    };
+    if fits(ck.ctx.world.k, integer, value) {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
+}
+
+fn pattern_range_valid(in ck: Ck, pat: Pat, ty: u32) -> bool {
+    if ck.ctx.types.kind(ty) == TyKind::Infer {
+        return true;
+    }
+    let integer = int_kind(in ck, ty);
+    if integer == NONE32 {
+        return false;
+    }
+    let first = range_pattern_end(in ck, ck.pats.kid(w(pat.kid_start)), integer);
+    let last = range_pattern_end(in ck, ck.pats.kid(inc(w(pat.kid_start))), integer);
+    match (first, last) {
+        (Option::Some(lo), Option::Some(hi)) => {
+            if lo.neg != hi.neg {
+                return lo.neg;
+            }
+            let low_le = lo.hi < hi.hi || (lo.hi == hi.hi && lo.mag <= hi.mag);
+            let high_le = hi.hi < lo.hi || (hi.hi == lo.hi && hi.mag <= lo.mag);
+            if lo.neg { high_le } else { low_le }
+        },
+        _ => false,
+    }
+}
+
 pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
     let pat = ck.pats.pat(pat_id);
     let extra = ck.patx(pat_id);
@@ -2790,6 +2838,12 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
     }
     if pat.kind == P_BIND {
         bind_name(inout ck, extra.name, ty, pass, pat_id);
+        return;
+    }
+    if pat.kind == P_RANGE {
+        if !pattern_range_valid(in ck, pat, ty) {
+            error(inout ck, "E0211 invalid integer range pattern", extra.start, extra.end);
+        }
         return;
     }
     if pat.kind == P_TRUE || pat.kind == P_FALSE || pat.kind == P_LIT {

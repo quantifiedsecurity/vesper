@@ -648,6 +648,81 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_matches_inclusive_integer_ranges() {
+    with_large_stack(|| {
+        let dir = fresh("range-patterns");
+        let compiler = stage_a(&dir);
+        let source = r#"
+const LOW: i64 = -4;
+const HIGH: i64 = 1 + 2;
+fn nested(x: Option[i64]) -> u64 {
+    match x { Option::Some(LOW..=HIGH) => 10, _ => 0 }
+}
+fn digit(x: u8) -> u64 {
+    match x { b'0'..=b'9' => 20, _ => 0 }
+}
+fn wide(x: u128) -> u64 {
+    match x { 18446744073709551616u128..=340282366920938463463374607431768211455u128 => 2, _ => 0 }
+}
+fn main() -> u64 {
+    nested(Option::Some(-4)) +% nested(Option::Some(3)) +%
+    nested(Option::Some(4)) +% digit(b'9') +% wide(18446744073709551616u128)
+}"#;
+        let component = build(&compiler, &dir, "inclusive-ranges", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (stem, source) in [
+            (
+                "reverse-range",
+                "fn main() -> u64 { match 4 { 20..=10 => 1, _ => 0 } }",
+            ),
+            (
+                "overflowing-range",
+                "fn main() -> u64 { match b'a' { 0..=256 => 1, _ => 0 } }",
+            ),
+            (
+                "wrong-range-type",
+                "fn main() -> u64 { match b'a' { 0u64..=10 => 1, _ => 0 } }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, stem, source).unwrap_err();
+            assert!(error.contains("E0211"), "{stem}: {error}");
+        }
+        for (stem, source) in [
+            (
+                "refutable-range-binding",
+                "fn main() -> u64 { let (0..=9, a) = (3, 42u64); a }",
+            ),
+            (
+                "refutable-handler-return",
+                "effect Choose { fn pick() -> u64; }
+                 fn main() -> u64 {
+                     handle c: Choose in { (3, c.pick()) } with {
+                         return (0..=9, answer) => answer,
+                         pick(k) => k(42u64),
+                     }
+                 }",
+            ),
+            (
+                "refutable-handler-operation",
+                "effect Choose { fn pick(x: Option[u64]) -> u64; }
+                 fn main() -> u64 {
+                     handle c: Choose in { c.pick(Option::Some(3u64)) } with {
+                         return answer => answer,
+                         pick(Option::Some(0..=9), k) => k(42u64),
+                     }
+                 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, stem, source).unwrap_err();
+            assert!(error.contains("E0210"), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");

@@ -233,6 +233,11 @@ const F_ARGS: u64 = 24;
 // A call starts with its callee, argument count, and the first argument's mode.
 const CALL_FIRST_VALUE: u64 = 3;
 
+const PATTERN_HEADER_WORDS: u64 = 3;
+const PATTERN_LITERAL_LOW: u64 = 4;
+const PATTERN_LITERAL_HIGH: u64 = 5;
+const INVALID_RANGE_PATTERN: u64 = 642;
+
 // Callable block slots.
 const C_EVIDENCE: u64 = 8;
 const C_CAPTURES: u64 = 16;
@@ -2464,6 +2469,54 @@ impl L {
 
     // ----- patterns --------------------------------------------------------
 
+    fn range_endpoint(inout self, at: u64) -> (u64, u64) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS));
+        if self.ctx.ir.word(at) != Pat::Literal || (kind != Lit::Int && kind != Lit::WideInt) {
+            Fail::raise(werr(K_INVALID, 0, INVALID_RANGE_PATTERN));
+        }
+        (
+            self.ctx.ir.word(add(at, PATTERN_LITERAL_LOW)),
+            self.ctx.ir.word(add(at, PATTERN_LITERAL_HIGH))
+        )
+    }
+
+    fn range_condition(inout self, at: u64, value: u32, ty: u32) eff [Fail[WErr]] {
+        let first = add(at, PATTERN_HEADER_WORDS);
+        let last = pattern_end(in self.ctx.ir.program.ops, first, 0);
+        let (low, low_hi) = self.range_endpoint(first);
+        let (high, high_hi) = self.range_endpoint(last);
+        if self.is_u128(ty) {
+            let signed = self.is_i128(ty);
+            self.wide_range(value, low, low_hi, high, high_hi, signed);
+            return;
+        }
+        let scalar = self.scalar_of(ty);
+        if !ik_signed(scalar) && !ik_unsigned(scalar) {
+            Fail::raise(werr(K_INVALID, 0, INVALID_RANGE_PATTERN));
+        }
+        let low_word = self.constant_bits(Lit::Int, low, low_hi, ty);
+        let high_word = self.constant_bits(Lit::Int, high, high_hi, ty);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.i64_const(low_word);
+        self.cur_fn.code.op(
+            if ik_signed(scalar) {
+                OP_I64_GE_S
+            } else {
+                OP_I64_GE_U
+            }
+        );
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.i64_const(high_word);
+        self.cur_fn.code.op(
+            if ik_signed(scalar) {
+                OP_I64_LE_S
+            } else {
+                OP_I64_LE_U
+            }
+        );
+        self.cur_fn.code.op(OP_I32_AND);
+    }
+
     // Push an i32 truth value: does the pattern at `ops[at]` match the
     // value in local `val` of type `ty`?
     fn condition(inout self, at: u64, val: u32, ty: u32) eff [Fail[WErr]] {
@@ -2513,6 +2566,8 @@ impl L {
                 self.cur_fn.code.i64_const(bits);
                 self.cur_fn.code.op(OP_I64_EQ);
             }
+        } else if kind == Pat::Range {
+            self.range_condition(at, val, ty);
         } else if kind == Pat::Tuple {
             let tuple_ty = self.ctx.default_ty(ty);
             if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {

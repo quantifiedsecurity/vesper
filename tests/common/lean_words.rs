@@ -543,6 +543,10 @@ impl<'a> Ast<'a> {
                 head(2, &mut w);
                 self.literal(l, &mut w);
             }
+            PatternKind::Range { .. } => {
+                const UNSUPPORTED_RANGE: u64 = 5;
+                head(UNSUPPORTED_RANGE, &mut w);
+            }
             PatternKind::Tuple(ps) => {
                 let kids: Vec<u64> = ps.iter().map(|c| self.pattern(c)).collect();
                 head(3, &mut w);

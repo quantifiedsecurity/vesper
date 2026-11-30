@@ -602,6 +602,9 @@ impl Emitter<'_> {
         Ok(match &p.kind {
             PatternKind::Bind(n) => syntax::Pattern::Bind(nodes::ident(n)?),
             PatternKind::Wild => syntax::Pattern::Wildcard,
+            PatternKind::Range { .. } => {
+                return Err("Lean lowering of integer range patterns".into());
+            }
             PatternKind::Literal(Literal::Int(n)) => syntax::Pattern::Int(*n),
             PatternKind::Literal(Literal::Bool(b)) => syntax::Pattern::Bool(*b),
             PatternKind::Literal(Literal::String(s)) => syntax::Pattern::String(s.clone()),

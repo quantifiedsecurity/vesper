@@ -211,6 +211,17 @@ impl AstEnc {
                 let li = self.lit(l);
                 [3, s, e, u64::from(li), u64::from(NONE), 0]
             }
+            PatternKind::Range { first, last } => {
+                const RANGE: u64 = 6;
+                [
+                    RANGE,
+                    s,
+                    e,
+                    u64::from(self.pat(first)),
+                    u64::from(self.pat(last)),
+                    0,
+                ]
+            }
             PatternKind::Tuple(ps) => {
                 let xs: Vec<u32> = ps.iter().map(|x| self.pat(x)).collect();
                 let xl = self.list(&xs);
