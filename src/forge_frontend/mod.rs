@@ -9,7 +9,7 @@ pub use sugar::{
     original_diagnostic, parse_compiler_ast, parse_compiler_input, parse_compiler_source,
     parse_expanded_sugar,
 };
-pub(crate) use sugar::{legacy_macro_diagnostic, parse_package_sugar};
+pub(crate) use sugar::{LEGACY_MACRO_DIAGNOSTIC, legacy_macro_diagnostic, parse_package_sugar};
 
 use crate::{
     ast::{Diagnostic, Item, Span},

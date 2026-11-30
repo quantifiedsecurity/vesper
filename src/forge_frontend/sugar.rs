@@ -3,6 +3,8 @@ use super::*;
 use crate::{ast::SugarEffectRegion, parser};
 use vesper_syntax::sugar_expand::{ExpandedSugar, expand_sugar_for_execution};
 
+pub(crate) const LEGACY_MACRO_DIAGNOSTIC: &str = "E0145";
+
 pub(crate) fn legacy_macro_diagnostic(tree: &parser::SyntaxNode) -> Option<Diagnostic> {
     let declaration = tree
         .descendants()
@@ -10,7 +12,7 @@ pub(crate) fn legacy_macro_diagnostic(tree: &parser::SyntaxNode) -> Option<Diagn
     let keyword = declaration.first_token()?;
     let span = keyword.text_range();
     Some(Diagnostic::new(
-        "E0145",
+        LEGACY_MACRO_DIAGNOSTIC,
         "legacy expression macros require migration to call sugar with `vesper forge migrate`",
         usize::from(span.start())..usize::from(span.end()),
     ))

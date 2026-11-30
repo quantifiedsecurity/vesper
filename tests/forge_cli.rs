@@ -156,13 +156,27 @@ fn main() -> u64 { wrapping_add(finish(transfer(Ticket {})), read(2)) }
 
 #[test]
 fn forge_migrates_legacy_macros_in_mixed_sugar_source() {
-    let fixture = Fixture::new(
+    use std::fmt::Write;
+
+    // Each declaration has two backticks, so the core lexer would exhaust
+    // its 128-diagnostic budget before reaching the legacy call.
+    let mut source = String::new();
+    for index in 0..65 {
+        let operator = format!(".{index:07b}").replace('0', "+").replace('1', "-");
+        writeln!(
+            source,
+            "sugar op_{index}: infix(`{operator}`, additive, left) {{ rule ($a:expr {operator} $b:expr) => {{ $b }} }}"
+        )
+        .unwrap();
+    }
+    source.push_str(
         r#"
 sugar twice: call { rule (twice!($x:expr_syntax)) => { wrapping_add($x, $x) } }
 macro keep($x:expr) -> expr { quote { $x } }
 fn main() -> u64 { keep!(twice!(21)) }
 "#,
     );
+    let fixture = Fixture::new(&source);
     let rejected = output(Command::new(binary()).arg("check").arg(&fixture.path));
     assert!(!rejected.status.success());
     let diagnostic = String::from_utf8_lossy(&rejected.stderr);
@@ -179,6 +193,7 @@ fn main() -> u64 { keep!(twice!(21)) }
         String::from_utf8_lossy(&migrated.stderr)
     );
     let migrated = String::from_utf8(migrated.stdout).unwrap();
+    assert!(migrated.contains("sugar op_64: infix"));
     assert!(migrated.contains("sugar twice: call"));
     assert!(migrated.contains("sugar keep: call"));
     assert!(migrated.contains("keep!(twice!(21))"));

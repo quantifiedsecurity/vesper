@@ -379,7 +379,7 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
 
 fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
     use vesper_syntax::{
-        lexer::{TokenKind, lex},
+        lexer::{TokenKind, sugar_lex_with_limits},
         macro_source,
         parser::{self, SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL},
     };
@@ -431,23 +431,28 @@ fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
     }
     let mut variants: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut insertions = BTreeSet::new();
-    let (tokens, _) = lex(source);
+    let lexed = sugar_lex_with_limits(source, Default::default()).map_err(|e| e.to_string())?;
+    if let Some(limit) = lexed.limit {
+        return Err(limit.to_string());
+    }
+    let tokens = lexed.tokens;
     let is_consumed = |span: &vesper::ast::Span| {
         let start = tokens.partition_point(|token| token.span.start < span.start);
         let end = tokens.partition_point(|token| token.span.end <= span.end);
-        let mut significant = tokens[start..end]
-            .iter()
-            .filter(|token| !token.kind.trivia());
+        let Some(argument) = tokens.get(start..end) else {
+            return Err("macro argument is outside the source token ranges");
+        };
+        let mut significant = argument.iter().filter(|token| !token.kind.trivia());
         while let Some(first) = significant.next() {
             let last = significant.next_back().unwrap_or(first);
             if moves.contains(&(first.span.start, last.span.end)) {
-                return true;
+                return Ok(true);
             }
             if first.kind != TokenKind::LParen || last.kind != TokenKind::RParen {
-                return false;
+                return Ok(false);
             }
         }
-        false
+        Ok(false)
     };
     for invocation in tree
         .descendants()
@@ -465,13 +470,13 @@ fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
             .map(|node| {
                 let range = node.text_range();
                 let span = usize::from(range.start())..usize::from(range.end());
-                let consumes = is_consumed(&span);
+                let consumes = is_consumed(&span)?;
                 if consumes {
                     insertions.insert(span.start);
                 }
-                consumes
+                Ok(consumes)
             })
-            .collect();
+            .collect::<Result<_, &str>>()?;
         variants.entry(definition).or_default().insert(consuming);
     }
     let mut output = String::with_capacity(source.len());

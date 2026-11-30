@@ -335,11 +335,10 @@ impl Loader<'_> {
                 if pkg == root
                     && let Some(prepare) = prepare.as_deref_mut()
                 {
-                    if self
-                        .diagnostics
-                        .iter()
-                        .any(|d| d.file == Some(m.file) && d.diagnostic.code == "E0145")
-                    {
+                    if self.diagnostics.iter().any(|d| {
+                        d.file == Some(m.file)
+                            && d.diagnostic.code == crate::forge_frontend::LEGACY_MACRO_DIAGNOSTIC
+                    }) {
                         continue;
                     }
                     let mut prepared = prepare(&m.disk_path, &mut file.text)?;
