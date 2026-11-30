@@ -1231,6 +1231,35 @@ fn compile_entry<M: Module>(
     linkage: DefinitionLinkage,
     imports: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, FuncId>, String), String> {
+    compile_entry_with_templates(
+        m,
+        input,
+        entry,
+        optimize,
+        observer,
+        instrument,
+        options,
+        entry_effects,
+        linkage,
+        imports,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_entry_with_templates<M: Module>(
+    m: &mut M,
+    input: crate::check::IrInput<'_>,
+    entry: &str,
+    optimize: bool,
+    observer: Option<&mut dyn FnMut(EmittedFunction)>,
+    instrument: Option<Instrument<'_>>,
+    options: CodegenOptions,
+    entry_effects: EntryEffects,
+    linkage: DefinitionLinkage,
+    imports: &BTreeMap<String, String>,
+    templates: Option<&crate::packages::script::NativeTemplates>,
+) -> Result<(BTreeMap<String, FuncId>, String), String> {
     let world = input.world();
     // One encode-once swap input per compilation (SH4 lane 2, #1276).
     let _inputs = crate::swap_input::open(world);
@@ -1276,8 +1305,8 @@ fn compile_entry<M: Module>(
     // discovery comes first as before.
     let hook = crate::codegen_swap::installed()
         .entry_plans
-        .filter(|_| imports.is_empty());
-    let (mut instances, mut program, certified, plans) = match hook {
+        .filter(|_| imports.is_empty() && templates.is_none());
+    let (mut instances, mut program, mut certified, plans) = match hook {
         Some(hook) => {
             let (program, certified) = crate::ir_swap::lower_input(input);
             let plans = hook(world, &program, entry, optimize, trace_ok);
@@ -1293,6 +1322,10 @@ fn compile_entry<M: Module>(
             (instances, program, certified, None)
         }
     };
+    if let Some(templates) = templates {
+        templates.install(world, &mut program)?;
+        certified = false;
+    }
     let inlined_into =
         prepare_walk_program(world, entry, &instances, optimize, &mut program, certified)?;
     // The hook's conventions stand in for `NativeAbi::plan` when it planned
@@ -2609,14 +2642,26 @@ pub fn script_caller_object(
     target: Option<&str>,
     imports: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
+    script_caller_object_with_templates(world, entry, target, imports, None)
+}
+
+/// Compile an AOT caller with portable bodies from its package libraries.
+pub fn script_caller_object_with_templates(
+    world: &World,
+    entry: &str,
+    target: Option<&str>,
+    imports: &BTreeMap<String, String>,
+    templates: Option<&crate::packages::script::NativeTemplates>,
+) -> Result<Vec<u8>, String> {
     let isa = object_isa_optimized(world, target, true)?;
     fn compile_caller(
         m: &mut impl Module,
         world: &World,
         entry: &str,
         imports: &BTreeMap<String, String>,
+        templates: Option<&crate::packages::script::NativeTemplates>,
     ) -> Result<String, String> {
-        compile_entry(
+        compile_entry_with_templates(
             m,
             crate::check::IrInput::from_world(world),
             entry,
@@ -2631,15 +2676,18 @@ pub fn script_caller_object(
             EntryEffects::Handled,
             DefinitionLinkage::Object,
             imports,
+            templates,
         )
         .map(|(_, clif)| clif)
     }
     if windows::is_windows(isa.triple()) {
-        return windows::emit_with(isa, "vesper", |m| compile_caller(m, world, entry, imports))
-            .map(|(bytes, _)| bytes);
+        return windows::emit_with(isa, "vesper", |m| {
+            compile_caller(m, world, entry, imports, templates)
+        })
+        .map(|(bytes, _)| bytes);
     }
     let mut module = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, true)?;
-    compile_caller(&mut module, world, entry, imports)?;
+    compile_caller(&mut module, world, entry, imports, templates)?;
     module.emit().map_err(|e| e.to_string())
 }
 /// The ISA (target and codegen flags) object emission compiles with. The

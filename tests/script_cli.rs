@@ -107,7 +107,11 @@ fn aot_reuses_the_caller_object_across_leaf_implementation_changes() {
     )
     .unwrap();
     let dependency = leaf.join("src/lib.ves");
-    fs::write(&dependency, "pub fn value(in x: i64) -> i64 { x }\n").unwrap();
+    fs::write(
+        &dependency,
+        "fn private(x: i64) -> i64 { x }\npub fn value(in x: i64) -> i64 { private(x) }\n",
+    )
+    .unwrap();
     let script = scratch.script(
         "interface-cache.ves",
         r#"//! ```loom
@@ -193,14 +197,18 @@ fn main() -> i64 { value(10) }
 
     fs::write(
         &dependency,
-        "pub fn value(in x: i64) -> i64 { wrapping_add(x, 2) }\npub fn new_export() -> i64 { 0 }\n",
+        "fn private() -> i64 { 2 }\npub fn value(in x: i64) -> i64 { wrapping_add(x, private()) }\npub fn new_export() -> i64 { private() }\n",
     )
     .unwrap();
     assert_code(invoke(), 12);
     assert_eq!(records(), 10);
     assert_eq!(headers().len(), 2);
 
-    fs::write(&dependency, "pub fn value(in x: u32) -> i64 { 13 }\n").unwrap();
+    fs::write(
+        &dependency,
+        "fn private() -> i64 { 13 }\npub fn value(in x: u32) -> i64 { private() }\n",
+    )
+    .unwrap();
     assert_code(invoke(), 13);
     assert_eq!(records(), 13);
     let scalar_headers = headers();
@@ -368,7 +376,7 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
             ),
         );
     };
-    write_leaf("pub fn value(x: i64) -> i64 { x +% 1 }");
+    write_leaf("fn private() -> i64 { 1 }\npub fn value(x: i64) -> i64 { x +% private() }");
     write_package(
         "middle",
         Some("leaf"),
@@ -442,11 +450,11 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     build(6);
     assert!(receipt.is_file());
     assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
-    write_leaf("pub fn value(x: i64) -> i64 { x +% 4 }");
+    write_leaf("fn private() -> i64 { 4 }\npub fn value(x: i64) -> i64 { x +% private() }");
     build(9);
     assert_eq!(store.verify_all().unwrap().verified_derivations, 6);
     // A public header change invalidates the importing library and caller.
-    write_leaf("pub fn value(next: i64) -> i64 { next +% 4 }");
+    write_leaf("fn private() -> i64 { 4 }\npub fn value(next: i64) -> i64 { next +% private() }");
     build(9);
     assert_eq!(store.verify_all().unwrap().verified_derivations, 10);
 
@@ -534,7 +542,7 @@ fn a_private_edit_rebuilds_only_its_own_native_library() {
         .unwrap();
         fs::write(
             package.join("src/lib.ves"),
-            format!("pub fn {name}() -> i64 {{ 1 }}\n"),
+            format!("fn private() -> i64 {{ 1 }}\npub fn {name}() -> i64 {{ private() }}\n"),
         )
         .unwrap();
     }
@@ -607,6 +615,120 @@ fn main() -> i64 { wrapping_add(left(), right()) }
     let unavailable = scratch.0.join("not-a-directory");
     fs::write(&unavailable, "").unwrap();
     assert_code(build(&unavailable), 6);
+}
+
+#[test]
+fn native_package_templates_survive_warm_links_and_bind_body_changes() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+
+    let scratch = Scratch::new();
+    let dep = scratch.0.join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Loom.toml"),
+        "[package]\nname = '@test/dep'\nversion = '1.0.0'\nedition = '2026'\n",
+    )
+    .unwrap();
+    let library = dep.join("src/lib.ves");
+    let publish = |generic: &str, number: i64, private: i64| {
+        fs::write(
+            &library,
+            format!(
+                "pub fn select[T: mod copy](x: T, y: T) -> T {{ {generic} }}\n\
+                 pub fn add(x: i64) -> i64 {{ wrapping_add(x, {number}) }}\n\
+                 fn private() -> i64 {{ {private} }}\n",
+            ),
+        )
+        .unwrap();
+    };
+    const CALLER: &str = "use @test/dep::{select, add};\n\
+        fn main() -> i64 { if select[bool](true, false) { add(select[i64](3, 7)) } else { add(11) } }\n";
+    let script = scratch.script(
+        "templates.ves",
+        &format!(
+            r#"//! ```loom
+//! [dependencies."@test/dep"]
+//! version = "1"
+//! path = "dep"
+//! ```
+{CALLER}"#
+        ),
+    );
+    let run = || scratch.vesper().arg(&script).output().unwrap();
+    let store = vesper_loom_cas::Store::open(scratch.0.join("cache/cas")).unwrap();
+    let derivations = || {
+        let report = store.verify_all().unwrap();
+        assert!(report.is_clean());
+        report.verified_derivations
+    };
+    publish("x", 2, 41);
+    assert_code(run(), 5);
+    assert_code(run(), 5);
+    // An executable, a split caller object and the template-bearing library.
+    assert_eq!(derivations(), 3);
+    let blobs = scratch.0.join("cache/cas/objects/v1/artifact/blob");
+    let artifacts: Vec<_> = fs::read_dir(blobs)
+        .unwrap()
+        .flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|file| fs::read(file.unwrap().path()).unwrap())
+        .collect();
+    assert!(artifacts.iter().any(|bytes| bytes.starts_with(b"VLIB\x02")));
+    let caller = artifacts
+        .iter()
+        .find_map(|bytes| {
+            let object = object::File::parse(bytes.as_slice()).ok()?;
+            (object.kind() == object::ObjectKind::Relocatable).then_some(object)
+        })
+        .unwrap();
+    assert!(!caller.sections().flat_map(|section| section.relocations()).any(|(_, relocation)| {
+        matches!(relocation.target(), RelocationTarget::Symbol(index)
+            if caller.symbol_by_index(index).is_ok_and(|sym| sym.name().is_ok_and(|name| name.ends_with("__add"))))
+    }));
+    publish("x", 2, 43);
+    assert_code(run(), 5);
+    // A private edit rebuilds the leaf and the executable, reusing the caller.
+    assert_eq!(derivations(), 5);
+    publish("x", 4, 43);
+    assert_code(run(), 7);
+    // A concrete inline candidate body edit also rebuilds the caller.
+    assert_eq!(derivations(), 8);
+    publish("y", 4, 43);
+    assert_code(run(), 15);
+    assert_eq!(derivations(), 11);
+
+    let app = scratch.0.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Loom.toml"),
+        "[package]\nname = '@test/app'\nversion = '1.0.0'\nedition = '2026'\n\
+         [dependencies.'@test/dep']\nversion = '1'\npath = '../dep'\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/main.ves"), CALLER).unwrap();
+    let cache = scratch.0.join("native-cache");
+    let executable = app.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    for _ in 0..2 {
+        assert_code(
+            scratch
+                .vesper()
+                .env("VESPER_NATIVE_CODE_CACHE", &cache)
+                .arg("build")
+                .arg(&app)
+                .arg("-o")
+                .arg(&executable)
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_code(Command::new(&executable).output().unwrap(), 15);
+    }
+    let package_store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
+    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 3);
+
+    publish("if true { x } else { y }", 4, 43);
+    assert_code(run(), 7);
+    // A generic outside the template ABI uses whole-program compilation.
+    assert_eq!(derivations(), 12);
 }
 
 #[test]

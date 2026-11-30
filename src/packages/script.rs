@@ -2,8 +2,10 @@
 mod cli;
 mod command;
 mod recheck;
+mod templates;
 
 pub use recheck::NativeRecheck;
+pub use templates::NativeTemplates;
 
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -186,6 +188,7 @@ pub struct NativeDependencies {
 #[derive(Default, Serialize)]
 struct SeparateLeaf {
     functions: BTreeSet<String>,
+    generics: BTreeSet<String>,
     public_types: BTreeSet<String>,
     dependencies: BTreeSet<String>,
 }
@@ -195,6 +198,7 @@ pub struct AotPartition {
     pub caller: crate::ffi_lowering::ForeignChecked,
     pub imports: BTreeMap<String, String>,
     pub libraries: crate::native::export::LibraryInterface,
+    pub requires_templates: bool,
     /// Binary checked interface headers for the independently compiled leaves.
     pub interfaces: BTreeMap<String, Vec<u8>>,
     pub caller_input: Vec<u8>,
@@ -208,6 +212,7 @@ pub struct NativePackageUnit {
     pub module: Module,
     pub imports: BTreeMap<String, String>,
     pub dependencies: BTreeSet<String>,
+    generics: BTreeSet<String>,
 }
 
 impl NativePackageUnit {
@@ -215,6 +220,14 @@ impl NativePackageUnit {
         crate::check::with_native_imports(self.imports.keys().cloned().collect(), || {
             crate::check::check(&self.module)
         })
+    }
+
+    pub fn templates(&self, world: &crate::check::World) -> Result<NativeTemplates, String> {
+        NativeTemplates::capture(
+            world,
+            &self.module.public_items.iter().cloned().collect(),
+            &self.generics,
+        )
     }
 }
 
@@ -228,7 +241,16 @@ struct LeafHeader<'a> {
     abi: &'a str,
     functions: BTreeMap<&'a str, LeafFunction<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    generics: BTreeMap<&'a str, LeafGeneric<'a>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     types: BTreeMap<&'a str, LeafType<'a>>,
+}
+
+#[derive(Serialize)]
+struct LeafGeneric<'a> {
+    generics: &'a [crate::ast::Generic],
+    params: Vec<(&'a str, Pass, &'a Type)>,
+    result: &'a Type,
 }
 
 #[derive(Serialize)]
@@ -285,7 +307,17 @@ fn separate_leaf(package: &Package) -> Option<SeparateLeaf> {
             }
             if module.parsed.public_items.contains(&function.name) {
                 if !separate_signature(function) {
-                    return None;
+                    if function.generics.is_empty()
+                        || function.body.is_none()
+                        || !templates::eligible_signature(function)
+                    {
+                        return None;
+                    }
+                    leaf.generics.insert(mangled(
+                        package.name.as_str(),
+                        &module.path,
+                        &function.name,
+                    ));
                 }
                 exports += 1;
             }
@@ -873,7 +905,7 @@ impl NativeDependencies {
             .values()
             .flat_map(|leaf| &leaf.functions)
             .collect();
-        let public: BTreeSet<String> = self
+        let declarations_to_check: BTreeSet<String> = self
             .separate_leaves
             .keys()
             .flat_map(|name| {
@@ -882,13 +914,18 @@ impl NativeDependencies {
                     .cloned()
             })
             .collect();
-        let libraries = crate::native::export::plan_native(
-            world,
-            &public,
-            NATIVE_SCRIPT_LIBRARY,
-            &Default::default(),
-        )
-        .ok()?;
+        let generics: BTreeSet<_> = self
+            .separate_leaves
+            .values()
+            .flat_map(|leaf| leaf.generics.iter().cloned())
+            .collect();
+        let public: BTreeSet<_> = declarations_to_check
+            .difference(&generics)
+            .cloned()
+            .collect();
+        let libraries =
+            crate::native::export::plan_package_native(world, &public, NATIVE_SCRIPT_LIBRARY)
+                .ok()?;
         if libraries.is_v2() || libraries.functions.len() != public.len() {
             return None;
         }
@@ -919,7 +956,7 @@ impl NativeDependencies {
             } else if let Item::Function(f) = &mut item
                 && private_and_public.contains(&f.name)
             {
-                if public.contains(&f.name) {
+                if declarations_to_check.contains(&f.name) {
                     let body = f.body.take();
                     declarations.insert(f.name.clone(), Item::Function(f.clone()));
                     f.body = body;
@@ -929,11 +966,11 @@ impl NativeDependencies {
                 caller_module.items.push(item);
             }
         }
-        if declarations.len() != public.len() {
+        if declarations.len() != declarations_to_check.len() {
             return None;
         }
         caller_module.items.extend(declarations.into_values());
-        let caller = crate::check::with_native_imports(public, || {
+        let caller = crate::check::with_native_imports(declarations_to_check, || {
             crate::ffi_lowering::check_module(&caller_module, imports)
         })
         .ok()?;
@@ -951,6 +988,7 @@ impl NativeDependencies {
             caller,
             imports: symbols,
             libraries,
+            requires_templates: !generics.is_empty(),
             interfaces,
             caller_input,
             leaf_modules,
@@ -1003,11 +1041,16 @@ impl NativeDependencies {
             if !valid {
                 return None;
             }
-            let module = &mut modules.entry(id.package.clone()).or_default().module;
+            let unit = modules.entry(id.package.clone()).or_default();
+            let module = &mut unit.module;
             if let Item::Function(f) = &item
                 && self.dependency_exports[&id.package].contains(&f.name)
             {
-                module.public_items.push(f.name.clone());
+                if self.separate_leaves[&id.package].generics.contains(&f.name) {
+                    unit.generics.insert(f.name.clone());
+                } else {
+                    module.public_items.push(f.name.clone());
+                }
             }
             module.items.push(item);
         }
@@ -1084,12 +1127,28 @@ impl NativeDependencies {
         let mut headers = BTreeMap::new();
         for (package, leaf) in &self.separate_leaves {
             let mut functions = BTreeMap::new();
+            let mut generics = BTreeMap::new();
             for name in self
                 .dependency_exports
                 .get(package)?
                 .difference(&leaf.public_types)
             {
                 let f = world.functions.get(name)?;
+                if leaf.generics.contains(name) {
+                    generics.insert(
+                        name.as_str(),
+                        LeafGeneric {
+                            generics: &f.generics,
+                            params: f
+                                .params
+                                .iter()
+                                .map(|p| (p.name.as_str(), p.pass, &p.ty))
+                                .collect(),
+                            result: &f.result,
+                        },
+                    );
+                    continue;
+                }
                 let native = *symbols.get(name)?;
                 functions.insert(
                     name.as_str(),
@@ -1123,6 +1182,7 @@ impl NativeDependencies {
                 package,
                 abi: &library.abi,
                 functions,
+                generics,
                 types,
             };
             let mut bytes = LEAF_HEADER_PREFIX.to_vec();

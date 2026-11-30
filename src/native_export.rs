@@ -505,6 +505,25 @@ pub fn plan_native(
     library: &str,
     directives: &Directives,
 ) -> Result<LibraryInterface, Vec<ExportError>> {
+    plan_native_impl(world, public, library, directives, false)
+}
+
+/// Native packages may export only reusable Place IR templates.
+pub fn plan_package_native(
+    world: &World,
+    public: &BTreeSet<String>,
+    library: &str,
+) -> Result<LibraryInterface, Vec<ExportError>> {
+    plan_native_impl(world, public, library, &Directives::default(), true)
+}
+
+fn plan_native_impl(
+    world: &World,
+    public: &BTreeSet<String>,
+    library: &str,
+    directives: &Directives,
+    allow_empty: bool,
+) -> Result<LibraryInterface, Vec<ExportError>> {
     if !valid_library_name(library) {
         return Err(vec![ExportError::LibraryName(library.into())]);
     }
@@ -561,7 +580,7 @@ pub fn plan_native(
             f.instance_of = Some(i.spelling());
         }
     }
-    if functions.is_empty() && errors.is_empty() {
+    if functions.is_empty() && errors.is_empty() && !allow_empty {
         errors.push(ExportError::NoExports);
     }
     let mut symbols = BTreeSet::new();
