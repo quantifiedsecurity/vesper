@@ -464,6 +464,10 @@ pub struct TraitBoundSyntax {
 /// identifier can spell it, and the frontend normalizes every occurrence to
 /// an ordinary type or rejects the module; it never reaches a checked World.
 pub const PROJECTION_TYPE: &str = "$projection";
+pub const PROJECTION_ARITY: usize = 3;
+pub const PROJECTION_SUBJECT: usize = 0;
+pub const PROJECTION_TRAIT: usize = 1;
+pub const PROJECTION_MEMBER: usize = 2;
 /// The second-class trait object type `dyn Trait[args]` (manuscript §7.1):
 /// `Named(DYN_TYPE, [Named(Trait, args)])`. `dyn` is not a type name, so the
 /// encoding cannot collide with a user type. The frontend
@@ -501,20 +505,24 @@ pub fn projection_type(
     )
 }
 pub fn as_projection(t: &Type) -> Option<ProjectionSyntax<'_>> {
-    match t {
-        Type::Named(n, args) if n == PROJECTION_TYPE => match args.as_slice() {
-            [self_ty, Type::Named(tr, targs), Type::Named(assoc, a)] if a.is_empty() => {
-                Some(ProjectionSyntax {
-                    self_ty,
-                    trait_name: (tr != PROJECTION_ANY_TRAIT).then_some(tr.as_str()),
-                    trait_args: targs,
-                    assoc,
-                })
-            }
-            _ => None,
-        },
-        _ => None,
+    let Type::Named(name, args) = t else {
+        return None;
+    };
+    if name != PROJECTION_TYPE || args.len() != PROJECTION_ARITY {
+        return None;
     }
+    let Type::Named(trait_name, trait_args) = &args[PROJECTION_TRAIT] else {
+        return None;
+    };
+    let Type::Named(assoc, member_args) = &args[PROJECTION_MEMBER] else {
+        return None;
+    };
+    member_args.is_empty().then_some(ProjectionSyntax {
+        self_ty: &args[PROJECTION_SUBJECT],
+        trait_name: (trait_name != PROJECTION_ANY_TRAIT).then_some(trait_name.as_str()),
+        trait_args,
+        assoc,
+    })
 }
 
 /// Elaboration metadata a checked World carries about source trait
