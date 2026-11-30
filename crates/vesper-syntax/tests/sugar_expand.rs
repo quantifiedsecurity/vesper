@@ -63,6 +63,38 @@ fn call_sugar_resolves_aliases_and_keeps_syntax_holes_in_the_template_branch() {
 }
 
 #[test]
+fn imported_sugar_renames_raw_local_bindings_and_preserves_field_spelling() {
+    let definition = r"pub sugar gather:call {
+        rule (gather!($value:expr)) => {{
+            let r#out = $value;
+            let item = Value { r#out };
+            let Value { r#out } = item;
+            r#out
+        }}
+    }";
+    let source = "struct Value { r#out: u64 } fn main()->u64 { gather!(42) }";
+    let expanded = expand_sugar_with_imports(source, &[("gather", definition)])
+        .unwrap()
+        .unwrap();
+    assert!(
+        !expanded.source.contains("let r#out"),
+        "{}",
+        expanded.source
+    );
+    assert_eq!(
+        expanded.source.matches("r#out:").count(),
+        3,
+        "{}",
+        expanded.source
+    );
+    assert!(
+        parser::parse(&expanded.source).diagnostics.is_empty(),
+        "{}",
+        expanded.source
+    );
+}
+
+#[test]
 fn braced_tags_require_the_spacing_declared_by_the_rule() {
     let definition = "pub sugar wrap:tag {rule(wrap { $x:expr })=>{$x}}";
     for src in [

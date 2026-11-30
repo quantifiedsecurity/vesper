@@ -766,19 +766,25 @@ fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
         write_probe(
             &package,
             &manifest("call-sugar"),
-            r#"use self::helpers::{when as choose, twice};
+            r#"use self::helpers::{gather, when as choose, twice};
 fn touch(inout n: u64) -> u64 { n = n +% 1; 20 }
 fn main() -> u64 {
     let mut n = 0u64;
     let omitted = choose!(false, touch(inout n),);
     let repeated = twice!(touch(inout n));
-    1 +% n +% omitted +% repeated
+    gather!(1) +% n +% omitted +% repeated
 }
 "#,
         );
         std::fs::write(
             package.join("src/helpers.ves"),
-            r#"pub sugar when : call {
+            r#"pub sugar gather : call {
+    rule (gather!($value:expr)) => {{
+        let r#out = $value;
+        r#out
+    }}
+}
+pub sugar when : call {
     rule (when!($guard:expr_syntax, $body:expr_syntax,)) => {
         if $guard { $body } else { 0 }
     }

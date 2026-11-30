@@ -24,8 +24,8 @@ use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
-    k_colon, k_comma, k_eof, k_fat_arrow, k_inout, k_let, k_l_brace, k_l_paren, k_r_paren, k_semi,
-    k_sink
+    k_colon, k_comma, k_eof, k_fat_arrow, k_in, k_inout, k_let, k_l_brace, k_l_paren, k_r_paren,
+    k_semi, k_sink
 };
 use self::template::{
     Caps, Sk, add, b8, cap_at, inc, push_decimal, push_range, sort_in, sub, text_is, value_at, w32,
@@ -184,25 +184,47 @@ pub fn name_is(in ast: Ast, sym: u32, in text: Slice[u8]) -> bool {
     true
 }
 
-// `self.slice(r) == name`: the skeleton text at the source range `s..e`.
-fn slice_is(in flow: Fx, in skeleton: Sk, start: u64, end: u64, in ast: Ast, sym: u32) -> bool {
-    if start < PREFIX_LEN || end < PREFIX_LEN || end < start {
-        return name_len(in ast, sym) == 0;
-    }
-    let rel_start = sub(start, PREFIX_LEN);
-    let rel_end = sub(end, PREFIX_LEN);
-    if rel_end > skeleton.src.len() {
-        return name_len(in ast, sym) == 0;
-    }
-    if sub(rel_end, rel_start) != name_len(in ast, sym) {
+const RAW_IDENTIFIER_PREFIX: Str = "r#";
+
+pub fn source_spells_name(
+    in src: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    in ast: Ast,
+    sym: u32
+) -> bool {
+    if end < start || end > src.len() {
         return false;
     }
-    for j in 0..sub(rel_end, rel_start) {
-        if b8(in skeleton.src, add(rel_start, j)) != name_byte(in ast, sym, j) {
+    let prefix = RAW_IDENTIFIER_PREFIX.as_bytes();
+    let mut name_start = start;
+    if end -% start >= prefix.len()
+        && b8(in src, start) == prefix.try_get(0).unwrap_or(0)
+        && b8(in src, start +% 1) == prefix.try_get(1).unwrap_or(0)
+    {
+        name_start = start +% prefix.len();
+    }
+    if end -% name_start != name_len(in ast, sym) {
+        return false;
+    }
+    for j in 0..name_len(in ast, sym) {
+        if b8(in src, name_start +% j) != name_byte(in ast, sym, j) {
             return false;
         }
     }
     true
+}
+
+pub fn parameter_name_token(kind: u8) -> bool {
+    kind != k_in() && kind != k_inout() && kind != k_sink()
+}
+
+// The skeleton's source coordinates include its parser wrapper.
+fn slice_is(in flow: Fx, in skeleton: Sk, start: u64, end: u64, in ast: Ast, sym: u32) -> bool {
+    if start < PREFIX_LEN || end < start {
+        return name_len(in ast, sym) == 0;
+    }
+    source_spells_name(in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN), in ast, sym)
 }
 
 // The text of a fresh name: mark, purpose, number.
@@ -221,12 +243,6 @@ fn push_fresh(inout r#out: ChunkSeq[u8], in mark: ChunkSeq[u8], purpose: u64, n:
 fn fresh(inout flow: Fx) -> u64 {
     flow.fresh = inc(flow.fresh);
     flow.fresh
-}
-
-fn push_name(inout r#out: ChunkSeq[u8], in ast: Ast, sym: u32) {
-    for j in 0..name_len(in ast, sym) {
-        r#out.push(name_byte(in ast, sym, j));
-    }
 }
 
 // `self.rename(r, text)`: a renaming of the skeleton's `s..e` (source
@@ -531,7 +547,7 @@ fn pattern_using(
         };
         let mut text = ChunkSeq::new[u8]();
         if short {
-            push_name(inout text, in ast, pat_node.a);
+            push_range(inout text, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
             text.extend(in ": ".as_bytes());
         }
         push_fresh(inout text, in flow.mark, purpose, num);
@@ -798,7 +814,7 @@ fn walk(
                 && value_start >= PREFIX_LEN
             {
                 let rel_start = sub(value_start, PREFIX_LEN);
-                let rel_end = add(rel_start, name_len(in ast, fname));
+                let rel_end = sub(ee(in ast, field_value), PREFIX_LEN);
                 for lit in 0..(flow.literals.len() >> 2) {
                     if w64(in flow.literals, lit << 2) == rel_start
                         && w64(in flow.literals, inc(lit << 2)) == rel_end
@@ -806,7 +822,7 @@ fn walk(
                         let first = w64(in flow.literals, add(lit << 2, 2));
                         let len = w64(in flow.literals, add(lit << 2, 3));
                         let mut text = ChunkSeq::new[u8]();
-                        push_name(inout text, in ast, fname);
+                        push_range(inout text, in skeleton.src, rel_start, rel_end);
                         text.extend(in ": ".as_bytes());
                         push_range(inout text, in flow.pool, first, add(first, len));
                         let new_first = flow.pool.len();
@@ -1090,23 +1106,18 @@ fn walk(
             }
             let fragment_toks = lex_rows(in fragment);
             let mut hit = NONE;
+            let mut hit_end = NONE;
             for tok in 0..(fragment_toks.len() / 3) {
-                let tok_start = w64(in fragment_toks, inc(wrapping_mul(tok, 3)));
-                let tok_end = w64(in fragment_toks, add(wrapping_mul(tok, 3), 2));
-                if sub(tok_end, tok_start) == name_len(in ast, param.name) {
-                    let mut same = true;
-                    for byte_index in 0..sub(tok_end, tok_start) {
-                        if b8(in fragment, add(tok_start, byte_index))
-                            != name_byte(in ast, param.name, byte_index)
-                        {
-                            same = false;
-                            break;
-                        }
-                    }
-                    if same {
-                        hit = tok_start;
-                        break;
-                    }
+                let row = wrapping_mul(tok, 3);
+                let kind = wrapping_u8(w64(in fragment_toks, row));
+                let tok_start = w64(in fragment_toks, inc(row));
+                let tok_end = w64(in fragment_toks, add(row, 2));
+                if parameter_name_token(kind)
+                    && source_spells_name(in fragment, tok_start, tok_end, in ast, param.name)
+                {
+                    hit = tok_start;
+                    hit_end = tok_end;
+                    break;
                 }
             }
             if hit != NONE {
@@ -1114,13 +1125,7 @@ fn walk(
                 let num = fresh(inout flow);
                 let mut text = ChunkSeq::new[u8]();
                 push_fresh(inout text, in flow.mark, F_PARAM, num);
-                rename(
-                    inout flow,
-                    in skeleton,
-                    name_start,
-                    add(name_start, name_len(in ast, param.name)),
-                    in text
-                );
+                rename(inout flow, in skeleton, name_start, add(param_start, hit_end), in text);
                 env_push(inout env, param.name, F_PARAM, num);
             }
         }
@@ -1248,14 +1253,16 @@ fn function(
                 if tok >= ntok(in flow) || tok_s(in flow, tok) >= param_end {
                     break;
                 }
-                if slice_is(
-                    in flow,
-                    in skeleton,
-                    tok_s(in flow, tok),
-                    tok_e(in flow, tok),
-                    in ast,
-                    param.name
-                ) {
+                if parameter_name_token(tok_k(in flow, tok))
+                    && slice_is(
+                        in flow,
+                        in skeleton,
+                        tok_s(in flow, tok),
+                        tok_e(in flow, tok),
+                        in ast,
+                        param.name
+                    )
+                {
                     let num = fresh(inout flow);
                     let mut text = ChunkSeq::new[u8]();
                     push_fresh(inout text, in flow.mark, F_PARAM, num);

@@ -104,7 +104,9 @@ impl Flow<'_, '_> {
             return;
         }
         match &p.kind {
-            PatternKind::Bind(n) if !n.starts_with(self.sk.mark) && self.slice(&p.span) == n => {
+            PatternKind::Bind(n)
+                if !n.starts_with(self.sk.mark) && lexer::lower_name(self.slice(&p.span)) == n =>
+            {
                 let fresh = alternatives
                     .iter()
                     .find(|(name, _)| name == n)
@@ -113,7 +115,7 @@ impl Flow<'_, '_> {
                 self.rename(
                     p.span.clone(),
                     if shorthand {
-                        format!("{n}: {fresh}")
+                        format!("{}: {fresh}", self.slice(&p.span))
                     } else {
                         fresh.clone()
                     },
@@ -136,7 +138,7 @@ impl Flow<'_, '_> {
         }
     }
     fn shorthand(&self, name: &str, r: &Span) -> bool {
-        if self.slice(r) != name {
+        if lexer::lower_name(self.slice(r)) != name {
             return false;
         }
         let at = self.tokens.partition_point(|t| t.span.end <= r.start);
@@ -218,7 +220,7 @@ impl Flow<'_, '_> {
                         self.usages[self.sk.slots[k].id].push((k, node));
                     }
                 } else if let Some((_, new)) = env.iter().rev().find(|(old, _)| old == n)
-                    && self.slice(&e.span) == n
+                    && lexer::lower_name(self.slice(&e.span)) == n
                 {
                     self.rename(e.span.clone(), new.clone());
                 }
@@ -247,9 +249,11 @@ impl Flow<'_, '_> {
                     earlier |= !self.inert(x);
                     if self.shorthand(n, &x.span)
                         && let Some(r) = x.span.start.checked_sub(PREFIX.len())
-                        && let Some(replacement) = self.literals.get_mut(&(r, r + n.len()))
                     {
-                        *replacement = format!("{n}: {replacement}");
+                        let field = self.slice(&x.span).to_owned();
+                        if let Some(replacement) = self.literals.get_mut(&(r, r + field.len())) {
+                            *replacement = format!("{field}: {replacement}");
+                        }
                     }
                 }
             }
@@ -382,10 +386,13 @@ impl Flow<'_, '_> {
                     }
                     let fragment = self.slice(&p.span);
                     let (ts, _) = lexer::lex(fragment);
-                    if let Some(t) = ts.iter().find(|t| fragment[t.span.clone()] == p.name) {
+                    if let Some(t) = ts.iter().find(|t| {
+                        !matches!(t.kind, K::In | K::Inout | K::Sink)
+                            && lexer::lower_name(&fragment[t.span.clone()]) == p.name
+                    }) {
                         let s = p.span.start + t.span.start;
                         let new = self.fresh("param");
-                        self.rename(s..s + p.name.len(), new.clone());
+                        self.rename(s..s + t.span.len(), new.clone());
                         env.push((p.name.clone(), new));
                     }
                 }
@@ -441,7 +448,10 @@ impl Flow<'_, '_> {
                 let name = self.tokens[start..]
                     .iter()
                     .take_while(|t| t.span.start < p.span.end)
-                    .find(|t| self.slice(&t.span) == p.name)
+                    .find(|t| {
+                        !matches!(t.kind, K::In | K::Inout | K::Sink)
+                            && lexer::lower_name(self.slice(&t.span)) == p.name
+                    })
                     .map(|t| t.span.clone());
                 if let Some(span) = name {
                     let fresh = self.fresh("param");

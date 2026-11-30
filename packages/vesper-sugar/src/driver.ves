@@ -37,7 +37,10 @@ use @vesper/front::kinds::{
     k_question, k_r_brace, k_shl, k_shr, k_slash, k_slash_eq, k_star, k_star_eq, k_state, k_upper,
     k_with, k_colon_colon
 };
-use self::flow::{Rd, arg_of, clause_of, fn_of, name_byte, name_len, param_of, render, stmt_of};
+use self::flow::{
+    Rd, arg_of, clause_of, fn_of, name_byte, name_len, param_of, parameter_name_token, render,
+    source_spells_name, stmt_of
+};
 use self::hygiene::{pattern_hygiene};
 use self::matcher::{
     MATCH_FOUND, MATCH_REFUSED, captures_tail, match_bootstrap_scalar_encoded, match_rule_encoded
@@ -3399,19 +3402,6 @@ fn copied(in state: St, at: u64) -> bool {
     false
 }
 
-// `self.state.source.get(span) == Some(name)`.
-fn span_is_name(in state: St, in ast: Ast, start: u64, end: u64, sym: u32) -> bool {
-    if end < start || end > state.src.len() || sub(end, start) != name_len(in ast, sym) {
-        return false;
-    }
-    for j in 0..sub(end, start) {
-        if b8(in state.src, add(start, j)) != name_byte(in ast, sym, j) {
-            return false;
-        }
-    }
-    true
-}
-
 // `field(key, span)`.
 fn field(
     inout names: Names,
@@ -3422,7 +3412,7 @@ fn field(
     start: u64,
     end: u64
 ) {
-    if !span_is_name(in state, in ast, start, end, key) {
+    if !source_spells_name(in state.src, start, end, in ast, key) {
         return;
     }
     let mut tok: u64 = 0;
@@ -3460,11 +3450,11 @@ fn pat(
     }
     let pat_node = pat_at(in ast, pattern);
     if pat_node.kind == 2 {
-        if span_is_name(
-            in state,
-            in ast,
+        if source_spells_name(
+            in state.src,
             widen_u64(pat_node.start),
             widen_u64(pat_node.end),
+            in ast,
             pat_node.a
         ) {
             names.bindings.push(widen_u64(pat_node.a));
@@ -3536,7 +3526,10 @@ fn params(
             if tok_start >= param_end {
                 break;
             }
-            if span_is_name(in state, in ast, tok_start, tok_end, param.name) {
+            let kind = wrapping_u8(w64(in tokens, wrapping_mul(tok, 3)));
+            if parameter_name_token(kind)
+                && source_spells_name(in state.src, tok_start, tok_end, in ast, param.name)
+            {
                 names.bindings.push(widen_u64(param.name));
                 names.bindings.push(tok_start);
                 names.bindings.push(tok_end);
@@ -3659,7 +3652,7 @@ fn walk(inout names: Names, in state: St, in tokens: ChunkSeq[u64], in ast: Ast,
     let start = widen_u64(expr_node.start);
     let end = widen_u64(expr_node.end);
     if kind == 2 {
-        if span_is_name(in state, in ast, start, end, expr_node.a) {
+        if source_spells_name(in state.src, start, end, in ast, expr_node.a) {
             names.refs.push(widen_u64(expr_node.a));
             names.refs.push(start);
             names.refs.push(end);
@@ -4059,8 +4052,7 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
                 inout rows,
                 inout pool,
                 in names,
-                in ast,
-                sym,
+                in state.src,
                 in fresh,
                 binder_start,
                 binder_end
@@ -4098,7 +4090,15 @@ fn names_edits(inout names: Names, in state: St, in ast: Ast, inout r#out: Eds) 
                 scope = inc(scope);
             }
             if is_copied && scope < (scopes.len() >> 1) && w64(in scopes, scope << 1) <= ref_start {
-                rename(inout rows, inout pool, in names, in ast, sym, in fresh, ref_start, ref_end);
+                rename(
+                    inout rows,
+                    inout pool,
+                    in names,
+                    in state.src,
+                    in fresh,
+                    ref_start,
+                    ref_end
+                );
             }
         }
     }
@@ -4114,8 +4114,7 @@ fn rename(
     inout rows: ChunkSeq[u64],
     inout pool: ChunkSeq[u8],
     in names: Names,
-    in ast: Ast,
-    sym: u64,
+    in src: ChunkSeq[u8],
     in fresh: ChunkSeq[u8],
     start: u64,
     end: u64
@@ -4128,9 +4127,8 @@ fn rename(
         }
     }
     if short {
-        let name_sym = wrapping_u32(sym);
-        for j in 0..name_len(in ast, name_sym) {
-            pool.push(name_byte(in ast, name_sym, j));
+        for j in start..end {
+            pool.push(b8(in src, j));
         }
         cat(inout pool, in ": ");
     }

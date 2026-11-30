@@ -26,8 +26,12 @@ impl Names<'_> {
         self.state.mappings.get(i).is_some_and(|m| m.copied)
     }
 
+    fn spells_name(&self, span: &Span, name: &str) -> bool {
+        self.state.source.get(span.clone()).map(lexer::lower_name) == Some(name)
+    }
+
     fn field(&mut self, field: &str, span: &Span) {
-        if self.state.source.get(span.clone()) != Some(field) {
+        if !self.spells_name(span, field) {
             return;
         }
         let i = self.tokens.partition_point(|t| t.span.end <= span.start);
@@ -38,7 +42,7 @@ impl Names<'_> {
 
     fn pat(&mut self, p: &Pattern, scope: &Span) {
         match &p.kind {
-            PatternKind::Bind(name) if self.state.source.get(p.span.clone()) == Some(name) => {
+            PatternKind::Bind(name) if self.spells_name(&p.span, name) => {
                 self.bindings.push(Binding {
                     name: name.clone(),
                     binder: p.span.clone(),
@@ -68,7 +72,10 @@ impl Names<'_> {
             if let Some(t) = self.tokens[i..]
                 .iter()
                 .take_while(|t| t.span.start < p.span.end)
-                .find(|t| self.state.source[t.span.clone()] == p.name)
+                .find(|t| {
+                    !matches!(t.kind, K::In | K::Inout | K::Sink)
+                        && self.spells_name(&t.span, &p.name)
+                })
             {
                 self.bindings.push(Binding {
                     name: p.name.clone(),
@@ -85,7 +92,7 @@ impl Names<'_> {
         };
         self.params(&f.params, &body.span);
         parser::walk_exprs(body, &mut |e| match &e.kind {
-            ExprKind::Name(n) if self.state.source.get(e.span.clone()) == Some(n) => {
+            ExprKind::Name(n) if self.spells_name(&e.span, n) => {
                 let copied = self.copied(e.span.start);
                 self.refs
                     .entry(n.clone())
@@ -170,7 +177,7 @@ impl Names<'_> {
             binders.sort_by_key(|b| b.scope.start);
             let mut rename = |r: Span| {
                 let text = if self.shorthand.contains(&r.start) {
-                    format!("{name}: {fresh}")
+                    format!("{}: {fresh}", &self.state.source[r.clone()])
                 } else {
                     fresh.clone()
                 };
