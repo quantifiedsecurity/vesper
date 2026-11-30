@@ -81,8 +81,8 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// lockstep/reject_type_mismatch.ves, lockstep/reject_unknown_operation.ves
 /// and self_host_check/linear_temporary.ves (all under tests/fixtures). It is
 /// 5150 since error-free programs answer `check` (#3934) and `emit hir
-/// --no-ast-opt`.
-const MIN_ANSWERED: usize = 5150;
+/// --no-ast-opt`, and 7141 since `emit --emit ir` answers (#4084).
+const MIN_ANSWERED: usize = 7141;
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
@@ -97,6 +97,9 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["emit", path, "--emit", "cst"]),
         s(&["emit", path, "--emit", "hir"]),
         s(&["emit", path, "--emit", "hir", "--no-ast-opt"]),
+        s(&["emit", path, "--emit", "ir"]),
+        s(&["emit", path, "--emit", "ir", "--no-ast-opt"]),
+        s(&["emit", path, "--emit", "ir", "--no-opt"]),
         s(&["emit", path, "--emit", "interface"]),
         s(&[
             "emit",

@@ -39,6 +39,8 @@ use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
 use self::front::{FrontParse, parse_front, cst_text};
 use self::interface::{interface_json};
+// `vesper emit --emit ir` in Vesper (#1894).
+use self::ir::{IrStatus, emit_ir_json};
 use self::check::{CH_LF, check, emit_diagnostics, emit_report};
 // The checked world the driver holds (#2024).
 use self::world::{world_of, interface_stream};
@@ -779,4 +781,49 @@ pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi
         Option::Some(output) => write_output(inout s, in o, in output.as_slice()),
         Option::None => error(in "driver: unsupported HIR record".as_bytes()),
     }
+}
+
+// `EmitIr`'s flag bits (`EMIT_*` in crates/vesper-hybrid/src/driver/native.rs):
+// run the IR optimizer; hand over the lowering input when the session can
+// encode it.
+pub const EMIT_OPTIMIZE: u8 = 1;
+pub const EMIT_VESPER_LOWER: u8 = 2;
+// `EmitIr`'s return codes (`EMIT_IR_*` there) beside the Rust fallback JSON
+// (0): `text(in s)` holds `ir_words::program_json_input` for
+// `@vesper/place-ir::place_ir_json_bytes`, or the lowering input of
+// `emit_ir_json` (ir.ves).
+pub const EMIT_IR_ENCODED: i64 = 1;
+pub const EMIT_IR_LOWER_INPUT: i64 = 2;
+
+// What `emit_ir_lowered` did.
+pub enum IrEmit {
+    // The command is over: the exit code (the JSON written, or an error).
+    IrDone(i64),
+    // The session answered with the return code, not the lowering input:
+    // its text is the program's (`EMIT_IR_ENCODED` or the Rust fallback).
+    IrSession(i64),
+    // The lowering input was handed over but `emit_ir_json` did not finish
+    // the program: the session's own `EmitIr` pass has to.
+    IrUnfinished,
+}
+
+// `vesper emit --emit ir` (#1894): the session's lowering input, then the
+// lowering, the optimizer and the JSON in Vesper (ir.ves).
+pub fn emit_ir_lowered(inout s: HostSession, in o: Options) -> IrEmit eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let optimize: u8 = if o.optimize { EMIT_OPTIMIZE } else { 0 };
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(optimize | EMIT_VESPER_LOWER);
+    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
+    if is_failure(r) {
+        return IrEmit::IrDone(pass_failed(in s, r));
+    }
+    if r != EMIT_IR_LOWER_INPUT {
+        return IrEmit::IrSession(r);
+    }
+    let input = text(in s);
+    let (status, json) = emit_ir_json(in input.as_slice(), o.optimize);
+    if status != IrStatus::Ok {
+        return IrEmit::IrUnfinished;
+    }
+    IrEmit::IrDone(write_output(inout s, in o, in json.as_slice()))
 }

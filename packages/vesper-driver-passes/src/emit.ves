@@ -8,14 +8,13 @@ use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 // Place IR JSON rendering for `vesper emit --format ir` (#2245, #1894).
 use @vesper/place-ir::{place_ir_json_bytes};
 use @vesper/native-lib::{executable_object_publish};
-// `vesper emit --format ir` in Vesper (#1894).
-use self::ir::{IrStatus, emit_ir_json};
 // The executable's native object in Vesper (#1894).
 use self::native::{native_exe_object};
 use @vesper/driver-front::{
-    count_error, emit_hir, emit_text, error, error_word, io_error_text, is_failure, pass_failed,
-    print, stderr_stream, step_emit_clif, step_emit_ir, step_emit_lean, step_native_object,
-    step_with, text, value, write_output
+    EMIT_IR_ENCODED, EMIT_OPTIMIZE, IrEmit, count_error, emit_hir, emit_ir_lowered, emit_text,
+    error, error_word, io_error_text, is_failure, pass_failed, print, stderr_stream,
+    step_emit_clif, step_emit_ir, step_emit_lean, step_native_object, step_with, text, value,
+    write_output
 };
 
 // Write the object for the link or emit path.
@@ -283,49 +282,19 @@ pub fn emit(
     error(in m.as_slice())
 }
 
-// `EmitIr`'s flag bits (`EMIT_*` in src/driver/native.rs): run the IR
-// optimizer; hand over the lowering input when the session can encode it.
-fn emit_optimize() -> u8 {
-    1
-}
-
-fn emit_vesper_lower() -> u8 {
-    2
-}
-
-// `EmitIr`'s return codes (`EMIT_IR_*` in src/driver/native.rs) beside the
-// Rust fallback JSON (0): `text(in s)` holds `ir_words::program_json_input`
-// for `@vesper/place-ir::place_ir_json_bytes`, or the lowering input of
-// `emit_ir_json` (ir.ves).
-fn emit_ir_encoded() -> i64 {
-    1
-}
-
-fn emit_ir_lower_input() -> i64 {
-    2
-}
-
 // `vesper emit --format ir` (#1894): the lowering, the optimizer and the
 // JSON in Vesper over the session's encoded world (ir.ves); a program
 // `emit_ir_json` does not finish, or a world the session cannot encode,
 // is the session's own pass.
 fn emit_ir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    let optimize: u8 = if o.optimize { emit_optimize() } else { 0 };
-    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    flags.push(optimize | emit_vesper_lower());
-    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
-    if is_failure(r) {
-        return pass_failed(in s, r);
+    match emit_ir_lowered(inout s, in o) {
+        IrEmit::IrDone(code) => code,
+        IrEmit::IrSession(r) => emit_ir_written(inout s, in o, r),
+        IrEmit::IrUnfinished => {
+            let optimize: u8 = if o.optimize { EMIT_OPTIMIZE } else { 0 };
+            emit_ir_rust(inout s, in o, optimize)
+        },
     }
-    if r == emit_ir_lower_input() {
-        let input = text(in s);
-        let (status, json) = emit_ir_json(in input.as_slice(), o.optimize);
-        if status == IrStatus::Ok {
-            return write_output(inout s, in o, in json.as_slice());
-        }
-        return emit_ir_rust(inout s, in o, optimize);
-    }
-    emit_ir_written(inout s, in o, r)
 }
 
 // The session's own `EmitIr` pass, with flag bits `flag`.
@@ -350,7 +319,7 @@ fn emit_ir_written(
     r: i64
 ) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let payload = text(in s);
-    if r == emit_ir_encoded() {
+    if r == EMIT_IR_ENCODED {
         let rendered = place_ir_json_bytes(in payload.as_slice());
         return write_output(inout s, in o, in rendered.as_slice());
     }

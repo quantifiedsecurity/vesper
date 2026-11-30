@@ -9,7 +9,7 @@ use @vesper/driver::{parse, parsed_ok, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
-use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/check-lower-input::{emit_ir_input_words, post_checks_from_source};
 use @vesper/ast::{StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{put_ast_words};
@@ -35,12 +35,19 @@ const STEP_CHECK_FRONTEND: u32 = 30;
 const STEP_CHECK_USES: u32 = 31;
 const STEP_CHECK_FINISH: u32 = 32;
 const STEP_CHECK_REPORT: u32 = 33;
+const STEP_EMIT_IR: u32 = 23;
 const STEP_WORLD_DECLS: u32 = 80;
 const STEP_HIR_INPUT: u32 = 82;
 const STEP_WORLD_BEGIN: u32 = 81;
 // `WorldBegin`: the driver collects a standalone source's declarations
 // itself (@vesper/check-collect).
 const WORLD_IN_DRIVER: i64 = 1;
+// `EmitIr`'s return code for the lowering input
+// (`EMIT_IR_LOWER_INPUT` of @vesper/driver-front), and the first word of
+// `emit_ir_input_words` when it produced the input (`PRODUCED` of
+// @vesper/check-lower-input).
+const EMIT_IR_LOWER_INPUT: i64 = 2;
+const INPUT_PRODUCED: u64 = 1;
 
 // The session: a pass's text, the source the load read, the parse's
 // words and sugar expansion, the check's diagnostics (their count and
@@ -203,6 +210,21 @@ const TYPE_INFER: u8 = 5;
 // source expanded no sugar: their count, 0.
 const NO_SUGAR_ORIGINS: u64 = 0;
 
+// `words` from index `from` appended to `out` as bytes.
+fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64], from: u64) {
+    for i in from..words.len() {
+        let v = match words.try_get(i) {
+            Option::Some(w) => w,
+            Option::None => 0,
+        };
+        for b in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(
+                wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+            ));
+        }
+    }
+}
+
 // `HirInput`: the module's `ast` section followed by its sugar origins, as
 // `hir_module_input` encodes the parse (@vesper/driver-front's `emit_hir`
 // reads it). The shipped compiler runs the AST optimizer before it emits
@@ -233,18 +255,35 @@ fn hir_input(inout s: HostSession) -> i64 {
     put_ast_words(inout words, in ast);
     words.push(NO_SUGAR_ORIGINS);
     s.text.clear();
-    for i in 0..words.len() {
-        let v = match words.try_get(i) {
-            Option::Some(w) => w,
-            Option::None => 0,
-        };
-        for b in 0..WORD_BYTES {
-            s.text.push(wrapping_u8(
-                wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
-            ));
-        }
-    }
+    push_word_bytes(inout s.text, in words, 0);
     PASS_DONE
+}
+
+// `EmitIr`'s answer: the lowering input of the session's standalone source
+// (@vesper/check-lower-input) as the session's text, for the driver's
+// Vesper lowering (`EMIT_IR_LOWER_INPUT` of @vesper/driver-front). The
+// shipped compiler's AST optimizer runs before the lowering, which this
+// pass does not, so it answers only under `--no-ast-opt` (or `--no-opt`);
+// `NOT_YET` for the rest, a sugar expansion and the test blocks.
+fn emit_ir_input(inout s: HostSession) -> i64 {
+    if s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
+        return not_yet(inout s);
+    }
+    let text = match String::from_utf8(in s.source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return not_yet(inout s),
+    };
+    let words = emit_ir_input_words(in text.as_str());
+    let first = match words.try_get(0) {
+        Option::Some(w) => w,
+        Option::None => 0,
+    };
+    if first != INPUT_PRODUCED {
+        return not_yet(inout s);
+    }
+    s.text.clear();
+    push_word_bytes(inout s.text, in words, 1);
+    EMIT_IR_LOWER_INPUT
 }
 
 // Pass `which` with its argument: its count or 0, or -1 with its error
@@ -271,6 +310,9 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 {
     }
     if which == STEP_HIR_INPUT {
         return hir_input(inout s);
+    }
+    if which == STEP_EMIT_IR {
+        return emit_ir_input(inout s);
     }
     if which == STEP_WORLD_BEGIN {
         return WORLD_IN_DRIVER;
