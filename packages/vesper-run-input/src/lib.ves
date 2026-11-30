@@ -1,0 +1,242 @@
+// @vesper/run-input: the input of @vesper/run (`vesper run`'s evaluator)
+// built in Vesper from the source alone, in place of the Rust encoding of
+// the Rust checked world and program (`run_input` of
+// tests/common/run_words.rs), for the Rust-free `vesper run` (E4 of the
+// hybrid deletion plan, claim #2921).
+//
+// The chain: @vesper/check-lower-input's typed world and Place IR lowering
+// (`lowered_from_source`), then, as `run_input` writes them, the names, the
+// types, the world, the program section, the fuel, the entry's name and
+// the effect table. M1 (this file) writes the table of a program with no
+// handler, closure, `?` or effect operation call and no float mode, whose
+// table is the two primitive failure keys and empty lists; any other
+// program is declined with a reason, as @vesper/run declines what it does
+// not run, so the caller keeps the Rust evaluator for it until a later
+// milestone writes that site kind.
+//
+// `run_source` is the differential's entry (tests/self_host_run_input.rs):
+// the answer words of @vesper/run's `run_words`, or `RUN_DECLINED` and a
+// text.
+
+use @vesper/check-data::input::{put_world};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::util::{put_text_words};
+use @vesper/check-lower-input::{lowered_from_source};
+use @vesper/place-ir::{Program, put_names, put_program_section, put_types};
+use @vesper/place-ir::codes::{Op};
+use @vesper/run::{RUN_DECLINED, run_words};
+
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const WORD_BYTES: u64 = 8;
+const COLON: u8 = 58;
+
+// `numeric::instance_key` of the primitive failures: the Fail keys the
+// machine installs for overflow and runtime errors (`sites`, run_words.rs).
+const OVERFLOW_KEY: Str = "$effect:Fail[ArithOverflow]";
+const RUNTIME_ERROR_KEY: Str = "$effect:Fail[RuntimeError]";
+
+// Identifiers that switch on the float modes (the table's NaN flag and
+// flush list): a source naming them is declined.
+const FLOAT_MODE_DET: Str = "DetFloat";
+const FLOAT_MODE_DENORM: Str = "ConstDenorm";
+
+const REASON_LOWERING: Str = "run input: the Vesper lowering declines";
+const REASON_SITES: Str = "run input: a handler, closure, `?` or effect operation call";
+const REASON_FLOAT_MODES: Str = "run input: a float mode";
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+// Whether `needle` occurs in `source` (comments and strings too, so the
+// answer only errs toward yes).
+fn mentions(in source: Str, in needle: Str) -> bool {
+    let hay = source.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.len() > hay.len() {
+        return false;
+    }
+    let last = wrapping_sub(hay.len(), pat.len());
+    for start in 0..wrapping_add(last, 1) {
+        let mut same = true;
+        for k in 0..pat.len() {
+            if byte_at(in hay, wrapping_add(start, k)) != byte_at(in pat, k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// Why an input is declined.
+const WHY_LOWERING: u64 = 0;
+const WHY_SITES: u64 = 1;
+const WHY_FLOAT_MODES: u64 = 2;
+
+fn reason(why: u64) -> Str {
+    if why == WHY_SITES {
+        REASON_SITES
+    } else if why == WHY_FLOAT_MODES {
+        REASON_FLOAT_MODES
+    } else {
+        REASON_LOWERING
+    }
+}
+
+fn declined(in reason: Str) -> ChunkSeq[u64] {
+    let mut out = ChunkSeq::new[u64]();
+    out.push(RUN_DECLINED);
+    put_text_words(inout out, in reason.as_bytes());
+    out
+}
+
+// Whether the name `sym` has a `::` in it (an effect operation's callee).
+fn scoped(in names: Names, sym: u32) -> bool {
+    let start = names.start(sym);
+    let end = names.end(sym);
+    let mut prev_colon = false;
+    for i in start..end {
+        let colon = names.byte(sym, wrapping_sub(i, start)) == COLON;
+        if colon && prev_colon {
+            return true;
+        }
+        prev_colon = colon;
+    }
+    false
+}
+
+fn has_function(in p: Program, name: u32) -> bool {
+    for f in 0..p.fn_count() {
+        if p.function(f).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `p` has an instruction whose effect-table row M1 does not write.
+fn has_sites(in p: Program, in names: Names) -> bool {
+    for k in 0..p.insts.len() {
+        let inst = p.inst(k);
+        if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+            return true;
+        }
+        if inst.op == Op::Call {
+            let callee = wrapping_u32(p.op(inst.a));
+            if scoped(in names, callee) && !has_function(in p, callee) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The input words for `source` run from `entry` with `fuel`, or None with
+// the reason in `why`.
+pub fn run_input_words(
+    in source: Str,
+    in entry: Str,
+    fuel: u64,
+    inout why: u64
+) -> Option[ChunkSeq[u64]] {
+    let mut code: u64 = 0;
+    let mut l = match lowered_from_source(in source, inout code) {
+        Option::Some(l) => l,
+        Option::None => {
+            why = WHY_LOWERING;
+            return Option::None;
+        },
+    };
+    if mentions(in source, in FLOAT_MODE_DET) || mentions(in source, in FLOAT_MODE_DENORM) {
+        why = WHY_FLOAT_MODES;
+        return Option::None;
+    }
+    if has_sites(in l.program, in l.ctx.names) {
+        why = WHY_SITES;
+        return Option::None;
+    }
+    let overflow = l.ctx.names.intern(in OVERFLOW_KEY.as_bytes());
+    let runtime_error = l.ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
+    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    let mut o = ChunkSeq::new[u64]();
+    put_names(inout o, in l.ctx.names);
+    put_types(inout o, in l.ctx.types);
+    put_world(in l.ctx.world, inout o);
+    put_program_section(in l.program, inout o);
+    o.push(fuel);
+    o.push(widen_u64(entry_name));
+    // The effect table: the two keys (+1), no sites, no NaN mode, no
+    // flushed instructions.
+    o.push(wrapping_add(widen_u64(overflow), 1));
+    o.push(wrapping_add(widen_u64(runtime_error), 1));
+    o.push(0);
+    o.push(0);
+    o.push(0);
+    Option::Some(o)
+}
+
+// Little-endian bytes of `words`.
+fn le_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
+    for i in 0..words.len() {
+        let v = match words.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        for b in 0..WORD_BYTES {
+            out.push(wrapping_u8(
+                wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+            ));
+        }
+    }
+    out
+}
+
+// `run_words` over the input of `source`, or the decline.
+pub fn run_source(in source: Str, in entry: Str, fuel: u64) -> ChunkSeq[u64] {
+    let mut why: u64 = WHY_LOWERING;
+    match run_input_words(in source, in entry, fuel, inout why) {
+        Option::Some(words) => {
+            let buf = le_bytes(in words);
+            run_words(in buf.as_slice())
+        },
+        Option::None => declined(in reason(why)),
+    }
+}
+
+const NEWLINE: u8 = 10;
+const DIGIT_ZERO: u8 = 48;
+const RADIX: u64 = 10;
+
+// `run_source` from one string, for the differential's harness: the fuel in
+// decimal, a newline, the entry, a newline, then the source.
+pub fn run_case(in input: Str) -> ChunkSeq[u64] {
+    let bytes = input.as_bytes();
+    let mut fuel: u64 = 0;
+    let mut at: u64 = 0;
+    while at < bytes.len() && byte_at(in bytes, at) != NEWLINE {
+        fuel = wrapping_add(
+            wrapping_mul(fuel, RADIX),
+            widen_u64(wrapping_sub(byte_at(in bytes, at), DIGIT_ZERO))
+        );
+        at = wrapping_add(at, 1);
+    }
+    at = wrapping_add(at, 1);
+    let entry_start = at;
+    while at < bytes.len() && byte_at(in bytes, at) != NEWLINE {
+        at = wrapping_add(at, 1);
+    }
+    let entry_end = at;
+    let source_start = wrapping_add(at, 1);
+    let entry = input[entry_start..entry_end];
+    let source = input[source_start..bytes.len()];
+    run_source(in source, in entry, fuel)
+}
