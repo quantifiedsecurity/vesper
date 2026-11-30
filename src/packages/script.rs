@@ -179,11 +179,30 @@ pub struct AotPartition {
     pub caller: crate::ffi_lowering::ForeignChecked,
     pub imports: BTreeMap<String, String>,
     pub libraries: crate::native::export::LibraryInterface,
-    pub interfaces: BTreeMap<String, String>,
+    /// Binary checked interface headers for the independently compiled leaves.
+    pub interfaces: BTreeMap<String, Vec<u8>>,
     pub caller_input: Vec<u8>,
 }
 
 const NATIVE_SCRIPT_LIBRARY: &str = "script_dependencies";
+/// Wire discriminator and format version for the CBOR scalar leaf header.
+const LEAF_HEADER_PREFIX: &[u8] = b"VESI\x01";
+
+#[derive(Serialize)]
+struct LeafHeader<'a> {
+    package: &'a str,
+    abi: &'a str,
+    functions: BTreeMap<&'a str, LeafFunction<'a>>,
+}
+
+#[derive(Serialize)]
+struct LeafFunction<'a> {
+    params: Vec<(&'a str, Pass, &'a Type)>,
+    result: &'a Type,
+    effects: &'a Effects,
+    fip: bool,
+    native: &'a crate::native::export::ExportedFunction,
+}
 
 fn separate_leaf(package: &Package) -> Option<BTreeSet<String>> {
     if !package.deps.is_empty()
@@ -787,8 +806,7 @@ impl Script {
         let mut canonical = serde_json::to_value(&caller_module).ok()?;
         clear_spans(&mut canonical);
         let caller_input = serde_json::to_vec(&canonical).ok()?;
-        let mut interfaces = self.world_interface_inputs(checked.world()).ok()?;
-        interfaces.retain(|name, _| self.separate_leaves.contains_key(name));
+        let interfaces = self.leaf_headers(checked.world(), &libraries)?;
         Some(AotPartition {
             caller,
             imports: symbols,
@@ -796,6 +814,47 @@ impl Script {
             interfaces,
             caller_input,
         })
+    }
+
+    /// Encode checked source contracts and their native call layouts. The
+    /// separate-signature gate excludes generic and representation-dependent types.
+    fn leaf_headers(
+        &self,
+        world: &crate::check::World,
+        library: &crate::native::export::LibraryInterface,
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
+        let symbols: BTreeMap<_, _> = library.functions.iter().map(|f| (&f.name, f)).collect();
+        let mut headers = BTreeMap::new();
+        for package in self.separate_leaves.keys() {
+            let mut functions = BTreeMap::new();
+            for name in self.dependency_exports.get(package)? {
+                let f = world.functions.get(name)?;
+                let native = *symbols.get(name)?;
+                functions.insert(
+                    name.as_str(),
+                    LeafFunction {
+                        params: f
+                            .params
+                            .iter()
+                            .map(|p| (p.name.as_str(), p.pass, &p.ty))
+                            .collect(),
+                        result: world.function_results.get(name).unwrap_or(&f.result),
+                        effects: &f.effects,
+                        fip: f.fip,
+                        native,
+                    },
+                );
+            }
+            let header = LeafHeader {
+                package,
+                abi: &library.abi,
+                functions,
+            };
+            let mut bytes = LEAF_HEADER_PREFIX.to_vec();
+            ciborium::into_writer(&header, &mut bytes).ok()?;
+            headers.insert(package.clone(), bytes);
+        }
+        Some(headers)
     }
 
     fn interface_inputs(&self, target: Option<&str>) -> Result<BTreeMap<String, String>, String> {

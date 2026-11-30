@@ -616,11 +616,16 @@ impl ArtifactCache<'_> {
             inputs = inputs.with_option(flag.name, flag.value_string());
         }
         for (name, implementation) in &script.dependency_inputs {
-            let bytes = match partition.interfaces.get(name) {
-                Some(interface) => interface.as_bytes(),
-                None => implementation,
+            let id = match partition.interfaces.get(name) {
+                Some(header) => {
+                    self.cas
+                        .put_blob(Domain::Interface, header)
+                        .map_err(|error| error.to_string())?
+                        .id
+                }
+                None => self.input(implementation)?,
             };
-            inputs = inputs.with_input(name, self.input(bytes)?);
+            inputs = inputs.with_input(name, id);
         }
         let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |output| {
             let bytes = partition

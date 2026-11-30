@@ -121,14 +121,32 @@ fn main() -> i64 { value(10) }
     );
     let invoke = || scratch.vesper().arg(&script).output().unwrap();
     let records = || {
-        fs::read_dir(scratch.0.join("cache/cas/derivations"))
-            .unwrap()
-            .map(Result::unwrap)
-            .map(|shard| fs::read_dir(shard.path()).unwrap().count())
-            .sum::<usize>()
+        let cas = vesper_loom_cas::Store::open(scratch.0.join("cache/cas")).unwrap();
+        let report = cas.verify_all().unwrap();
+        assert!(report.is_clean());
+        report.verified_derivations
+    };
+    let headers = || {
+        let mut result = Vec::new();
+        for shard in fs::read_dir(scratch.0.join("cache/cas/objects/v1/interface/blob")).unwrap() {
+            for file in fs::read_dir(shard.unwrap().path()).unwrap() {
+                result.push(fs::read(file.unwrap().path()).unwrap());
+            }
+        }
+        result.sort();
+        result
     };
     assert_code(invoke(), 10);
     assert_eq!(records(), 2);
+    let original = headers();
+    assert_eq!(original.len(), 1);
+    let header: serde_json::Value =
+        ciborium::from_reader(original[0].strip_prefix(b"VESI\x01").unwrap()).unwrap();
+    assert_eq!(header["package"], "@test/leaf");
+    let value = &header["functions"]["test__leaf__value"];
+    assert_eq!(value["fip"], false);
+    assert_eq!(value["effects"]["instances"], serde_json::json!([]));
+    assert_eq!(value["native"]["result"]["name"], "i64");
 
     fs::write(
         &dependency,
@@ -137,6 +155,7 @@ fn main() -> i64 { value(10) }
     .unwrap();
     assert_code(invoke(), 11);
     assert_eq!(records(), 3);
+    assert_eq!(headers(), original);
 
     fs::write(
         &dependency,
@@ -145,6 +164,18 @@ fn main() -> i64 { value(10) }
     .unwrap();
     assert_code(invoke(), 12);
     assert_eq!(records(), 5);
+    assert_eq!(headers().len(), 2);
+
+    fs::write(&dependency, "pub fn value(in x: u32) -> i64 { 13 }\n").unwrap();
+    assert_code(invoke(), 13);
+    assert_eq!(records(), 7);
+    let scalar_headers = headers();
+    assert_eq!(scalar_headers.len(), 3);
+
+    // FIP requires body verification. It leaves scalar separate compilation.
+    fs::write(&dependency, "pub @fip fn value(in x: i64) -> i64 { x }\n").unwrap();
+    assert_code(invoke(), 10);
+    assert_eq!(headers(), scalar_headers);
 }
 
 #[test]
