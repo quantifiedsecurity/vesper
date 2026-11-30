@@ -421,7 +421,7 @@ pub(crate) fn build(
                 (c.optimize, crate::NativeArtifact::Executable),
                 &Default::default(),
                 None,
-                (&c.package.package, ""),
+                (&c.package.package, || ""),
             )
         })
         .map_err(|e| e.to_string())?;

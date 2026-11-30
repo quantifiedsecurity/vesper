@@ -393,10 +393,11 @@ fn cli() -> Result<(), String> {
         script_source = Some(source);
         assembled
     };
-    let original = match &loaded {
+    let package_module = loaded.as_mut().map(|p| std::mem::take(&mut p.module));
+    let original = std::cell::LazyCell::new(|| match &loaded {
         Some(p) => p.sources.combined(),
         None => script_source.expect("source was read for a single file"),
-    };
+    });
     if command == "build" && target.as_deref() == Some("bpf") {
         // Compiler eBPF target (§27): verified BPF ELF object with BTF.
         let summary =
@@ -404,12 +405,8 @@ fn cli() -> Result<(), String> {
         print!("{summary}");
         return Ok(());
     }
-    let (source, mut module, source_map) = match &mut loaded {
-        Some(p) => (
-            std::borrow::Cow::Borrowed(original.as_str()),
-            std::mem::take(&mut p.module),
-            Vec::new(),
-        ),
+    let (expanded, mut module, source_map) = match package_module {
+        Some(module) => (None, module, Vec::new()),
         None if command == "emit" && format == "cst" => {
             let core = parser::parse(&original);
             let syntax = if core.diagnostics.is_empty() {
@@ -437,9 +434,10 @@ fn cli() -> Result<(), String> {
                 compiler_diagnostics(&input, &original, &parsed.diagnostics, &source_map, json);
                 return Err(format!("{} syntax error(s)", parsed.diagnostics.len()));
             }
-            (source, parsed.module, source_map)
+            (Some(source), parsed.module, source_map)
         }
     };
+    let source = || expanded.as_deref().unwrap_or_else(|| original.as_str());
     // `.vsys` libraries the loaded packages carry (`[package] vsys`).
     let package_vsys = loaded.as_ref().map_or(&[][..], |p| &p.vsys[..]);
     if !package_vsys.is_empty() && !(lib.enabled || lib.any_option()) {
@@ -474,7 +472,7 @@ fn cli() -> Result<(), String> {
         .iter()
         .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"));
     if !checked.diagnostics.is_empty()
-        && (sugar_rejection || !lib.needs_module(&source, !package_vsys.is_empty()))
+        && (sugar_rejection || !lib.needs_module(source, !package_vsys.is_empty()))
     {
         match &loaded {
             Some(p) => {
@@ -514,9 +512,9 @@ fn cli() -> Result<(), String> {
         // the export path places generated code past the end.
         let directives_source = match &loaded {
             Some(p) => export_directives_source(p)?,
-            None => source.to_string(),
+            None => source().to_owned(),
         };
-        let foreign = loaded.is_some() && lib.needs_module(&source, !package_vsys.is_empty());
+        let foreign = loaded.is_some() && lib.needs_module(source, !package_vsys.is_empty());
         let diagnostic_module = foreign.then(|| module.clone());
         let built = lib.build(
             &command,
@@ -664,7 +662,7 @@ fn cli() -> Result<(), String> {
                 (opt, NativeArtifact::Executable),
                 &verifiers,
                 verifier_policy.as_deref(),
-                (&input, &source),
+                (&input, source),
             )?;
             fs::write(&object, bytes).map_err(|e| e.to_string())?;
             // Windows targets link with link.exe/lld-link (lane 24, #347);
@@ -718,7 +716,7 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Object),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, &source),
+                    (&input, source),
                 )?;
                 fs::write(path, bytes).map_err(|e| e.to_string())?;
             }
@@ -730,7 +728,7 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Clif),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, &source),
+                    (&input, source),
                 )?;
                 write(output, clif.as_bytes())?;
             }
@@ -748,14 +746,14 @@ enum NativeArtifact {
 
 /// Object bytes and optional CLIF for `entry`, with native verification
 /// when requested by the command or by capability effects.
-fn native_code(
+fn native_code<'a>(
     input: check::IrInput<'_>,
     entry: &str,
     target: Option<&str>,
     (opt, artifact): (bool, NativeArtifact),
     verifiers: &std::collections::BTreeSet<vesper::native_verifiers::NativeVerifier>,
     policy: Option<&std::path::Path>,
-    (file, source): (&str, &str),
+    (file, source): (&str, impl FnOnce() -> &'a str),
 ) -> Result<(Vec<u8>, String), String> {
     // Capability effects (`eff [ConstTime]`, ...) imply their verifiers
     // even without a flag (lane 24).
@@ -782,7 +780,7 @@ fn native_code(
     )?;
     eprint!(
         "{}",
-        vesper::native_verifiers::render(&report, file, source)
+        vesper::native_verifiers::render(&report, file, source())
     );
     if !report.accepted() {
         return Err(format!(

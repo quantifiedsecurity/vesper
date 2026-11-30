@@ -46,10 +46,10 @@ impl LibFlags {
     /// diagnostics do not apply to it.
     /// `packages` says whether a loaded package carries `.vsys` libraries
     /// in its manifest (`[package] vsys`).
-    pub fn needs_module(&self, source: &str, packages: bool) -> bool {
+    pub fn needs_module<'a>(&self, source: impl FnOnce() -> &'a str, packages: bool) -> bool {
         (self.enabled || self.any_option())
             && (packages
-                || export::directives::source_directives(source)
+                || export::directives::source_directives(source())
                     .iter()
                     .any(|row| row.text.starts_with("vsys")))
     }
