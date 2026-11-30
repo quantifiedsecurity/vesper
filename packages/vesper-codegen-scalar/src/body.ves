@@ -5557,6 +5557,7 @@ impl Gen {
             if self.body_string_type(t)
                 && !self.body_borrowed_param(in h, name)
                 && !self.body_moved_out(f, name)
+                && !self.body_static_string_local(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`), which stays with
@@ -5960,6 +5961,45 @@ impl Gen {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
         n.kind == TyKind::Named && n.n == 0 && n.name == self.ctx.world.k.string
+    }
+
+    // Literal headers point at static bytes with capacity zero. A local
+    // bound directly to such a header needs no drop if every read borrows
+    // it and no write or capture can replace or grow it.
+    fn body_static_string_local(inout self, f: FnRow, name: u64) -> bool {
+        let mut bound = false;
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            let mut literal = NONE64;
+            for ii in 0..block.ic {
+                let inst = self.program.inst(add(block.i0, ii));
+                if inst.op == Op::Closure
+                    || inst.op == Op::Handle
+                    || (inst.op == Op::Write
+                        && widen_u64(self.body_place_root(n32(self.program.op(inst.a)))) == name)
+                    || (inst.op == Op::Read
+                        && self.program.op(inst.a) == name
+                        && self.program.op(add(inst.a, READ_PASS)) != PASS_IN)
+                {
+                    return false;
+                }
+                if inst.op == Op::Bind && self.body_binds(inc(inst.a), name, 0) {
+                    if bound
+                        || self.program.op(inc(inst.a)) != Pat::Bind
+                        || self.program.op(inst.a) != literal
+                    {
+                        return false;
+                    }
+                    bound = true;
+                }
+                literal = if inst.op == Op::Const && self.program.op(inst.a) == Lit::String {
+                    widen_u64(inst.dest)
+                } else {
+                    NONE64
+                };
+            }
+        }
+        bound
     }
 
     // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
