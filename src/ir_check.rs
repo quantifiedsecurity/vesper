@@ -261,13 +261,35 @@ pub fn rust_validate(world: &World, program: &ir::Program) -> Vec<Diagnostic> {
         .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
     diagnostics
 }
+/// Token threading numbers block entries and stateful definitions in order.
+/// Keep the dense prefix as a single count, even after a sparse ID appears.
+#[derive(Default)]
+struct TokenDefinitions {
+    prefix: u64,
+    sparse: BTreeSet<u32>,
+}
+
+impl TokenDefinitions {
+    fn insert(&mut self, token: u32) -> bool {
+        let id = u64::from(token);
+        if id < self.prefix {
+            false
+        } else if id == self.prefix && self.sparse.is_empty() {
+            self.prefix += 1;
+            true
+        } else {
+            self.sparse.insert(token)
+        }
+    }
+}
+
 /// Verify state-token SSA independently of ownership. A branch's output is
 /// supplied to each successor's token phi; no token from a sibling path can be
 /// used as if it were the current state.
 pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
     let mut errors = vec![];
     for f in program.functions.values() {
-        let mut definitions = BTreeSet::new();
+        let mut definitions = TokenDefinitions::default();
         let mut matched = vec![Some(0); f.blocks.len()];
         let mut outgoing = Vec::with_capacity(f.blocks.len());
         for b in &f.blocks {

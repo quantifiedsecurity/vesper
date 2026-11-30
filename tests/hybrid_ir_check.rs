@@ -174,6 +174,39 @@ fn state_token_phis_match_rust() {
     };
     assert!(diagnostics(&program).is_empty());
 
+    // Rename one token throughout the CFG. Sparse numbering is legal, but
+    // collisions with either the dense prefix or sparse definitions are not.
+    let mut sparse = program.clone();
+    let function = sparse.functions.get_mut("main").unwrap();
+    let remap = |token: &mut u32| {
+        if *token == 1 {
+            *token = u32::MAX;
+        }
+    };
+    for block in &mut function.blocks {
+        remap(&mut block.entry_token);
+        remap(&mut block.outgoing_token);
+        for (_, token) in &mut block.incoming_tokens {
+            remap(token);
+        }
+        for inst in &mut block.instructions {
+            if let Some((input, output)) = &mut inst.token {
+                remap(input);
+                remap(output);
+            }
+        }
+    }
+    assert!(diagnostics(&sparse).is_empty());
+    for duplicate in [0, u32::MAX] {
+        let mut invalid = sparse.clone();
+        invalid.functions.get_mut("main").unwrap().blocks[2].entry_token = duplicate;
+        assert!(
+            diagnostics(&invalid)
+                .iter()
+                .any(|d| d.message == "duplicate state-token parameter")
+        );
+    }
+
     let function = program.functions.get_mut("main").unwrap();
     let join = function
         .blocks
