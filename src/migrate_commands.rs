@@ -85,14 +85,28 @@ fn checked_package(
             diagnostic.diagnostic.code, diagnostic.diagnostic.message
         ));
     }
+    let relative = file.strip_prefix(root).map_err(|e| e.to_string())?;
     let source_file = package
         .root_package_files
         .iter()
         .filter_map(|&id| package.sources.files.get(id))
         .find(|entry| {
-            Path::new(&entry.display)
-                .canonicalize()
-                .is_ok_and(|path| path == file)
+            entry
+                .id
+                .as_ref()
+                .is_some_and(|id| id.package == package.package && id.relative == relative)
+        })
+        .or_else(|| {
+            // A package can expose its source directory through a symlink.
+            package
+                .root_package_files
+                .iter()
+                .map(|&i| &package.sources.files[i])
+                .find(|entry| {
+                    Path::new(&entry.display)
+                        .canonicalize()
+                        .is_ok_and(|path| path == file)
+                })
         })
         .ok_or("the source is outside the active package modules")?;
     // The loader may replace include_str() or expand local sugar. In that
@@ -113,11 +127,7 @@ fn checked_package(
         (checked.map(|_| ()).map_err(|e| e.to_string()), markers)
     };
     result?;
-    let local_span = |span: std::ops::Range<usize>| {
-        let base = source_file.base;
-        (span.start >= base && span.end <= base + source.len())
-            .then(|| span.start - base..span.end - base)
-    };
+    let local_span = |span| source_file.local_span(&span);
     Ok(markers
         .into_iter()
         .filter_map(|marker| {

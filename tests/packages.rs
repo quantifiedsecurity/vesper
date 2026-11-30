@@ -33,6 +33,44 @@ fn world(dir: &str) -> check::Checked {
 }
 
 #[test]
+fn checked_file_locations_survive_a_different_graph_root() {
+    let locations = |root: &str| {
+        let assembled = packages::load(Path::new(root)).unwrap();
+        assert!(assembled.ok());
+        let file = assembled
+            .sources
+            .files
+            .iter()
+            .find(|file| {
+                file.id.as_ref().is_some_and(|id| {
+                    id.package == "@demo/geometry"
+                        && id.relative == Path::new("src/util.ves")
+                        && id.view == packages::SourceView::Module
+                })
+            })
+            .unwrap();
+        let checked = check::check(&assembled.module);
+        assert!(checked.diagnostics.is_empty());
+        let types: Vec<_> = file
+            .expression_types(&checked.expression_types)
+            .map(|(span, ty)| (span, ty.clone()))
+            .collect();
+        assert!(!types.is_empty());
+        let eof = file.base + file.text.len();
+        assert_eq!(
+            file.local_span(&(eof..eof)),
+            Some(file.text.len()..file.text.len())
+        );
+        assert_eq!(file.local_span(&(file.base..eof + 1)), None);
+        (file.base, file.id.clone(), types)
+    };
+    let (base, file, types) = locations(GEOMETRY);
+    let (new_base, new_file, new_types) = locations(APP);
+    assert_ne!(base, new_base);
+    assert_eq!((file, types), (new_file, new_types));
+}
+
+#[test]
 fn two_packages_agree_in_the_evaluator_and_natively() {
     let checked = world(APP);
     let interpreted = Runtime::new(&checked.world)

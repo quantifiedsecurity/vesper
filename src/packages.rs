@@ -60,14 +60,53 @@ const MAX_FILES: usize = 4096;
 const MAX_DEPTH: usize = 32;
 const MAX_PACKAGES: usize = 256;
 
+/// Stable within a resolved dependency graph. The path includes the selected
+/// source directory, so target-specific implementations have distinct keys.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackageFileId {
+    pub package: String,
+    pub relative: PathBuf,
+    pub view: SourceView,
+}
+
+/// Sugar retains a second text at the same package path for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceView {
+    Module,
+    SugarOriginal,
+}
+
 /// One source file of an assembled program.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
+    /// Scripts and manually constructed source maps can lack a package identity.
+    pub id: Option<PackageFileId>,
     /// Display path (the CLI input joined with the package-relative path).
     pub display: String,
     pub text: String,
     /// Offset of this file in the virtual concatenation.
     pub base: usize,
+}
+
+impl SourceFile {
+    /// Convert a checked span only when both ends belong to this text.
+    pub fn local_span(&self, span: &Span) -> Option<Span> {
+        let start = span.start.checked_sub(self.base)?;
+        let end = span.end.checked_sub(self.base)?;
+        (start <= end && end <= self.text.len()).then_some(start..end)
+    }
+
+    /// Iterate this file's checked expression types in local byte coordinates.
+    /// The caller must use the type table from the same assembly.
+    pub fn expression_types<'a>(
+        &'a self,
+        types: &'a TypeMap,
+    ) -> impl Iterator<Item = (Span, &'a Type)> + 'a {
+        let end = self.base + self.text.len();
+        types
+            .range((self.base, 0)..=(end, usize::MAX))
+            .filter_map(|(&(start, end), ty)| Some((self.local_span(&(start..end))?, ty)))
+    }
 }
 
 /// The files of an assembled program, at disjoint offsets.
@@ -118,9 +157,12 @@ impl SourceMap {
     }
     /// The file containing a global offset.
     pub fn file_at(&self, offset: usize) -> Option<usize> {
-        self.files
-            .iter()
-            .rposition(|f| f.base <= offset && offset <= f.base + f.text.len())
+        let index = self
+            .files
+            .partition_point(|file| file.base <= offset)
+            .checked_sub(1)?;
+        let file = &self.files[index];
+        (offset - file.base <= file.text.len()).then_some(index)
     }
     /// Map a checker diagnostic (global spans, internal names) to its file:
     /// local spans, labels outside that file dropped, names demangled.
@@ -132,10 +174,7 @@ impl SourceMap {
             };
         };
         let file = &self.files[index];
-        let local = |s: &Span| -> Option<Span> {
-            let end = file.base + file.text.len();
-            (s.start >= file.base && s.end <= end).then(|| s.start - file.base..s.end - file.base)
-        };
+        let local = |span: &Span| file.local_span(span);
         let mut out = d.clone();
         out.span = local(&d.span).unwrap_or(d.span.start - file.base..d.span.start - file.base);
         out.related = d
@@ -1277,7 +1316,15 @@ impl Loader<'_> {
             };
             let mut parsed = parsed;
             let sugar = sugar::ModuleSugar::discover(&text, &mut parsed, include_tests);
-            let file = self.add_file(file_shown, text);
+            let id = PackageFileId {
+                package: name.as_str().to_owned(),
+                relative: path
+                    .strip_prefix(dir)
+                    .expect("walked package file")
+                    .to_owned(),
+                view: SourceView::Module,
+            };
+            let file = self.add_file(Some(id), file_shown, text);
             for d in parsed.diagnostics {
                 self.diagnostics.push(PackageDiagnostic {
                     file: Some(file),
@@ -1599,13 +1646,14 @@ impl Loader<'_> {
         }
     }
 
-    fn add_file(&mut self, display: String, text: String) -> usize {
+    fn add_file(&mut self, id: Option<PackageFileId>, display: String, text: String) -> usize {
         let base = self
             .sources
             .files
             .last()
             .map_or(0, |f| f.base + f.text.len() + 1);
         self.sources.files.push(SourceFile {
+            id,
             display,
             text,
             base,

@@ -994,11 +994,13 @@ fn source_map_helpers_match_rust() {
     let map = SourceMap {
         files: vec![
             SourceFile {
+                id: None,
                 display: "a.ves".into(),
                 text: "fn a() {}\n".into(),
                 base: 0,
             },
             SourceFile {
+                id: None,
                 display: "b.ves".into(),
                 text: "let x = __pkg_0_foo_bar(__pkg_0_foo);\n// λ🚀 end".into(),
                 base: 11,
@@ -1072,11 +1074,13 @@ fn localize_diagnostic_matches_rust() {
     let map = SourceMap {
         files: vec![
             SourceFile {
+                id: None,
                 display: "src/a.ves".into(),
                 text: "fn __pkg_0_foo() {}\n".into(),
                 base: 0,
             },
             SourceFile {
+                id: None,
                 display: "src/b.ves".into(),
                 text: "let x = __pkg_0_foo_bar();\n// λ🚀 note".into(),
                 base: 21,

@@ -367,7 +367,12 @@ impl Loader<'_> {
         // call-site and rule labels refer to the user's original source bytes.
         for (original, display, text) in originals {
             let i = self.sources.files.len();
+            let id = self.sources.files[original].id.clone().map(|mut id| {
+                id.view = SourceView::SugarOriginal;
+                id
+            });
             self.sources.files.push(SourceFile {
+                id,
                 display,
                 text,
                 base: 0,

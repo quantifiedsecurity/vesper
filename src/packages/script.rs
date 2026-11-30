@@ -346,7 +346,7 @@ pub fn load(
     } else {
         sugar::ModuleSugar::discover(text, &mut parsed, include_tests)
     };
-    let file = loader.add_file(path.display().to_string(), text.to_owned());
+    let file = loader.add_file(None, path.display().to_string(), text.to_owned());
     let lowered = expanded.ok().flatten();
     loader.diagnostics.extend(
         parsed
@@ -514,7 +514,7 @@ pub fn load(
     if let Some(lowered) = lowered
         && loader.sources.files[file].text == lowered.text
     {
-        let original = loader.add_file(path.display().to_string(), source.to_owned());
+        let original = loader.add_file(None, path.display().to_string(), source.to_owned());
         loader.sources.expansions.insert(
             file,
             SourceExpansion {

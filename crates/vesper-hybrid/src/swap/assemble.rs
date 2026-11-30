@@ -6,13 +6,13 @@
 // file reads the result back into `packages::Assembled`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use vesper::ast::{Diagnostic, Effects, Item, Module, Span, SugarEffectRegion, SugarPass};
 use vesper::packages::{
-    Assembled, Loading, PackageDiagnostic, PackageObject, PackageVsys, SourceFile, SourceMap,
-    VSYS_TARGETS,
+    Assembled, Loading, PackageDiagnostic, PackageFileId, PackageObject, PackageVsys, SourceFile,
+    SourceMap, SourceView, VSYS_TARGETS,
 };
 
 // The `ast` section reader of the parse swap.
@@ -279,14 +279,7 @@ fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
 /// Whether two loads of one package agree on everything but the module,
 /// its qualified names and its diagnostics.
 fn same_graph(a: &Assembled, b: &Assembled) -> bool {
-    let files = |x: &Assembled| -> Vec<(String, String, usize)> {
-        x.sources
-            .files
-            .iter()
-            .map(|f| (f.display.clone(), f.text.clone(), f.base))
-            .collect()
-    };
-    files(a) == files(b)
+    a.sources.files == b.sources.files
         && a.manifest_errors.is_empty()
         && b.manifest_errors.is_empty()
         && a.package == b.package
@@ -447,12 +440,9 @@ impl DriverGraph {
             at: 0,
         };
         let bad = "vesper-hybrid: the driver's assembler input";
-        let mut package = String::new();
-        for p in 0..r.n().expect(bad) {
-            let name = r.s().expect(bad);
-            if p == 0 {
-                package = name.to_owned();
-            }
+        let mut packages = Vec::new();
+        for _ in 0..r.n().expect(bad) {
+            packages.push(r.s().expect(bad));
             for _ in 0..r.n().expect(bad) {
                 r.s().expect(bad);
                 r.n().expect(bad);
@@ -466,6 +456,7 @@ impl DriverGraph {
             let display = r.s().expect(bad).to_owned();
             let base = r.n().expect(bad);
             files.push(SourceFile {
+                id: None,
                 display,
                 text: String::new(),
                 base,
@@ -479,6 +470,15 @@ impl DriverGraph {
                 r.s().expect(bad);
             }
             let file = r.n().expect(bad);
+            // The wire format stores the display path and module depth. A root
+            // module still contributes one filename (lib.ves or main.ves).
+            let path = Path::new(&files[file].display);
+            let root = path.ancestors().nth(segments.max(1) + 1).expect(bad);
+            files[file].id = Some(PackageFileId {
+                package: packages[p].to_owned(),
+                relative: path.strip_prefix(root).expect(bad).to_owned(),
+                view: SourceView::Module,
+            });
             files[file].text = r.s().expect(bad).to_owned();
             if p == 0 {
                 if segments == 0 && root_module.is_none() {
@@ -487,8 +487,18 @@ impl DriverGraph {
                 root_package_files.push(file);
             }
         }
-        for (file, text) in self.originals {
-            files[file].text = text;
+        if !self.originals.is_empty() {
+            let modules: BTreeMap<_, _> = files
+                .iter()
+                .filter_map(|source| Some((source.display.clone(), source.id.clone()?)))
+                .collect();
+            for (file, text) in self.originals {
+                let source = &mut files[file];
+                let mut id = modules.get(&source.display).expect(bad).clone();
+                id.view = SourceView::SugarOriginal;
+                source.id = Some(id);
+                source.text = text;
+            }
         }
         Assembled {
             module,
@@ -499,7 +509,7 @@ impl DriverGraph {
             },
             diagnostics,
             manifest_errors: vec![],
-            package,
+            package: packages.first().copied().unwrap_or_default().to_owned(),
             root_module,
             root_package_files,
             vsys: self.vsys,
