@@ -414,3 +414,76 @@ fn package_load_speed() {
         mean + half
     );
 }
+
+/// A package source with one function, so a dependency has a root module.
+const LIB_SOURCE: &str = "pub fn one() -> i32 {\n    1\n}\n";
+
+/// An absolute dependency path (`dir.join(path)` is the path itself): the
+/// Vesper reader loads the graph (none handed back) and `vesper check` prints
+/// what the default compiler prints, for a found dependency, a missing
+/// `Loom.toml` and a version that does not match.
+#[test]
+fn absolute_dependency_paths_match_the_default_compiler() {
+    if cfg!(windows) {
+        return;
+    }
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let base =
+        std::env::temp_dir().join(format!("vesper-absolute-dependency-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dep = base.join("dep");
+    std::fs::create_dir_all(dep.join("src")).unwrap();
+    std::fs::write(
+        dep.join("Loom.toml"),
+        "[package]\nname = \"@abs/dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    std::fs::write(dep.join("src/lib.ves"), LIB_SOURCE).unwrap();
+    let cases = [
+        ("found", dep.display().to_string(), "0.1"),
+        (
+            "dotted",
+            format!("{}/../dep/.", base.join("dep").display()),
+            "0.1",
+        ),
+        ("missing", base.join("nowhere").display().to_string(), "0.1"),
+        ("version", dep.display().to_string(), "9.0"),
+    ];
+    let mut mismatches = vec![];
+    for (name, path, version) in cases {
+        let user = base.join(name);
+        std::fs::create_dir_all(user.join("src")).unwrap();
+        std::fs::write(
+            user.join("Loom.toml"),
+            format!(
+                "[package]\nname = \"@abs/user\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n\
+                 [dependencies]\n\"@abs/dep\" = {{ version = \"{version}\", path = \"{path}\" }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(user.join("src/lib.ves"), LIB_SOURCE).unwrap();
+        let argv = ["check", name];
+        let d = run(&default, &base, &argv, None);
+        let h = run(&hybrid, &base, &argv, Some("time"));
+        let (report, stderr) = split_report(&h.stderr);
+        if d.status.code() != h.status.code() || d.stdout != h.stdout || d.stderr != stderr {
+            mismatches.push(format!(
+                "{name}: default {:?} {:?}, hybrid {:?} {:?}",
+                d.status.code(),
+                String::from_utf8_lossy(&d.stderr),
+                h.status.code(),
+                String::from_utf8_lossy(&stderr)
+            ));
+        }
+        let (_, back) = read(&report);
+        if back != 0 {
+            mismatches.push(format!("{name}: the graph was handed back to Rust"));
+        }
+        if let Some(n) = differ(&report).filter(|n| *n != 0) {
+            mismatches.push(format!("{name}: the Vesper assembly differs ({n})"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

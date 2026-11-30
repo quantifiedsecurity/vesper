@@ -15,7 +15,7 @@
 // manifest errors (a cycle, a registry dependency, a missing `Loom.toml`,
 // another package's name or version) are reported here, as
 // `package_diagnostics` reports them. A graph with another manifest error,
-// an I/O error or anything else this reader does not cover (an absolute
+// an I/O error or anything else this reader does not cover (a Windows absolute
 // dependency path, a UNC path, a name that is not UTF-8, a source over the
 // parser's byte budget, an `include_str` call the loader rejects, parse
 // errors beside manifest errors) goes back to the Rust loader, which loads
@@ -746,6 +746,16 @@ fn display(in p: Slice[u8]) -> ChunkSeq[u8] {
         }
     }
     r#out
+}
+
+// `dir.join(path)`: an absolute `path` replaces `dir`.
+fn dependency_dir(in dir: Slice[u8], in path: Slice[u8], absolute: bool, windows: bool) -> ChunkSeq[u8] {
+    if absolute {
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        r#out.extend(in path);
+        return r#out;
+    }
+    join(in dir, in path, windows)
 }
 
 fn is_absolute(in path: Slice[u8], windows: bool) -> bool {
@@ -1575,8 +1585,7 @@ fn package(
         }
         let path_seq = copy(in ms, ps, pe);
         let path = path_seq.as_slice();
-        // A registry dependency is a manifest error; an absolute path is
-        // the Rust loader's.
+        // A registry dependency is a manifest error.
         if !has_path {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             message.extend(in "dependency ".as_bytes());
@@ -1585,11 +1594,14 @@ fn package(
             manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
             continue;
         }
-        if is_absolute(in path, l.windows) {
+        // `dir.join(path)` is `path` itself when it is absolute. Windows
+        // roots and drive prefixes stay the Rust loader's.
+        let absolute = is_absolute(in path, l.windows);
+        if absolute && l.windows {
             l.failed = true;
             return 0;
         }
-        let dep_dir = join(in dir, in path, l.windows);
+        let dep_dir = dependency_dir(in dir, in path, absolute, l.windows);
         let dep_manifest = join(in dep_dir.as_slice(), in "Loom.toml".as_bytes(), l.windows);
         if !is_file_path(in dep_manifest.as_slice()) {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1602,7 +1614,9 @@ fn package(
             continue;
         }
         let mut dep_shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        dep_shown.extend(in shown);
+        if !absolute {
+            dep_shown.extend(in shown);
+        }
         push_path(inout l, inout dep_shown, in path);
         if l.failed {
             return 0;
