@@ -4,6 +4,7 @@ use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string, pars
 use self::schema_emit::{required_property, nullable_boolean_type};
 use self::typed_emit::{emit_tagged_record_decoder, emit_typed_decoder, emit_typed_patch_decoder};
 use self::schema_bound::{boolean_record_size_bound};
+use self::schema_array::{emit_scalar_array_codec};
 
 const ROOT: u64 = 0;
 const QUOTE: u8 = 34;
@@ -64,8 +65,8 @@ fn literal(inout output: ChunkSeq[u8], in text: Slice[u8]) -> bool {
     true
 }
 
-// Emit both decoder and encoder for the supported boolean-record subset.
-// The encoder delegates validation to schema_encode and is not zero-alloc.
+// Emit a decoder and encoder for Boolean records and bounded scalar arrays.
+// max_fields limits object properties. Arrays use their declared maxItems.
 pub fn emit_typed_codec(
     in input: Slice[u8],
     schema: SourceRange,
@@ -74,7 +75,19 @@ pub fn emit_typed_codec(
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    emit_codec(in input, schema, in record_name, budget, max_fields, max_output_bytes, false)
+    match emit_codec(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes,
+        false
+    ) {
+        Option::Some(value) => Option::Some(value),
+        Option::None =>
+            emit_scalar_array_codec(in input, schema, in record_name, budget, max_output_bytes),
+    }
 }
 
 pub fn emit_typed_patch_codec(
@@ -97,6 +110,16 @@ fn emit_codec(
     max_output_bytes: u64,
     patch: bool
 ) -> Option[ChunkSeq[u8]] {
+    let size_bound = match boolean_record_size_bound(
+        in input,
+        schema,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
     let decoder = match if patch {
         emit_typed_patch_decoder(
             in input,
@@ -112,16 +135,6 @@ fn emit_codec(
     {
         Option::Some(value) => value,
         Option::None => return Option::None
-    };
-    let size_bound = match boolean_record_size_bound(
-        in input,
-        schema,
-        budget,
-        max_fields,
-        max_output_bytes
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
     };
     let limits = Limits {
         max_input_bytes: budget.max_input_bytes,
@@ -407,6 +420,48 @@ test {
             }
         }
         false
+    }
+
+    fn test_typed_codec_routes_scalar_arrays_without_enabling_array_patches() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "type": "array",
+                "items": {
+                    "type": "integer",
+                    "minimum": -9,
+                    "maximum": 9
+                },
+                "maxItems": 2
+            };
+            let mut bytes = ChunkSeq::new[u8]();
+            schema.write_json(inout bytes);
+            let range = SourceRange { start: 0, end: bytes.len() };
+            let codec = match emit_typed_codec(
+                in bytes.as_slice(),
+                range,
+                in "Items".as_bytes(),
+                budget(),
+                0,
+                4096
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            includes(in codec.as_slice(), in "JSON_SIZE_BOUND_Items: u64 = 7".as_bytes())
+                && includes(in codec.as_slice(), in "Option[ChunkSeq[i64]]".as_bytes())
+                && emit_typed_patch_codec(
+                    in bytes.as_slice(),
+                    range,
+                    in "Items".as_bytes(),
+                    budget(),
+                    0,
+                    4096
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_emits_nullable_and_patch_encoders() -> bool {

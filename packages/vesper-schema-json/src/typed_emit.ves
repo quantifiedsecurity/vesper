@@ -2,6 +2,7 @@ use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::schema_emit::{emit_record, emit_patch_record, required_property, nullable_boolean_type};
+use self::schema_array::{emit_scalar_array_decoder};
 
 const ROOT: u64 = 0;
 const DECIMAL_BASE: u64 = 10;
@@ -61,9 +62,8 @@ pub fn put_literal(inout output: ChunkSeq[u8], in text: Slice[u8]) -> bool {
     true
 }
 
-// Emit a record and a typed decoder for the existing boolean-only subset.
-// The decoder uses the bounded dynamic codec, so it allocates and reparses
-// the embedded schema; this is not the manuscript's arena/SIMD decoder.
+// Emit a typed decoder for Boolean records and bounded scalar arrays.
+// Record decoding uses the bounded dynamic codec and reparses the schema.
 pub fn emit_typed_decoder(
     in input: Slice[u8],
     schema: SourceRange,
@@ -72,7 +72,19 @@ pub fn emit_typed_decoder(
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    emit_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes, false)
+    match emit_decoder(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes,
+        false
+    ) {
+        Option::Some(value) => Option::Some(value),
+        Option::None =>
+            emit_scalar_array_decoder(in input, schema, in record_name, budget, max_output_bytes),
+    }
 }
 
 // Emit a JSON Merge Patch decoder that preserves omitted, null, and boolean
@@ -454,6 +466,48 @@ test {
             max_total_string_bytes: 2048,
             max_work: 50000,
             max_index_bytes: 32768
+        }
+    }
+
+    fn test_bounded_array_decoder_emits_only_decoding_source() -> bool {
+        handle Fail[Error] in {
+            let array = json {
+                "type": "array",
+                "items": {
+                    "type": "boolean"
+                },
+                "maxItems": 3
+            };
+            let mut bytes = ChunkSeq::new[u8]();
+            array.write_json(inout bytes);
+            let range = SourceRange { start: 0, end: bytes.len() };
+            let output = match emit_typed_decoder(
+                in bytes.as_slice(),
+                range,
+                in "Flags".as_bytes(),
+                budget(),
+                0,
+                4096
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            includes(in output.as_slice(), in "pub fn decode_Flags".as_bytes())
+                && includes(in output.as_slice(), in "Option[ChunkSeq[bool]]".as_bytes())
+                && !includes(in output.as_slice(), in "encode_".as_bytes())
+                && !includes(in output.as_slice(), in "JSON_SIZE_BOUND_".as_bytes())
+                && emit_typed_decoder(
+                    in bytes.as_slice(),
+                    range,
+                    in "Flags".as_bytes(),
+                    budget(),
+                    0,
+                    20
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
         }
     }
 
