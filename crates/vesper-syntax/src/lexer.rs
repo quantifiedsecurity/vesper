@@ -300,14 +300,22 @@ pub(crate) fn float_suffix(text: &str) -> Option<(&str, vesper_core::numeric::Fl
         .find_map(|kind| Some((text.strip_suffix(kind.name())?, kind)))
 }
 
+pub(crate) fn without_digit_separators(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('_') {
+        std::borrow::Cow::Owned(text.replace('_', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// Decode an integer token with its radix prefix and separators.
-pub(crate) fn integer_magnitude(mut text: String) -> Result<u128, std::num::ParseIntError> {
-    text.retain(|c| c != '_');
+pub(crate) fn integer_magnitude(text: &str) -> Result<u128, std::num::ParseIntError> {
+    let text = without_digit_separators(text);
     let (radix, digits) = match text.as_bytes() {
         [b'0', b'x' | b'X', ..] => (16, &text[2..]),
         [b'0', b'o' | b'O', ..] => (8, &text[2..]),
         [b'0', b'b' | b'B', ..] => (2, &text[2..]),
-        _ => (10, text.as_str()),
+        _ => (10, text.as_ref()),
     };
     u128::from_str_radix(digits, radix)
 }
