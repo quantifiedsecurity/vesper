@@ -799,6 +799,45 @@ const WASM_STATS_COMPONENTS: &str = " wasm components ";
 const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
 
 #[test]
+fn wasm_driver_reports_output_paths_without_a_file_name() {
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wasm-no-filename-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let run = |compiler: &Path, path, stats| {
+        Command::new(compiler)
+            .current_dir(&scratch)
+            .env_remove("VESPER_HYBRID_DRIVER_WASM")
+            .env("VESPER_HYBRID_STATS", stats)
+            .args(["build", "--target", "wasm32-wasip2", "-o", path])
+            .arg(&input)
+            .output()
+            .unwrap()
+    };
+    for path in ["", ".", "..", "/", "child/.."] {
+        let rust = run(&default, path, "0");
+        let vesper = run(&hybrid, path, "1");
+        let report = String::from_utf8_lossy(&vesper.stderr);
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                    && line.ends_with(WASM_STATS_NO_FALLBACK)),
+            "{path:?}: {report}"
+        );
+        let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
+        assert!(!rust.status.success(), "{path:?}: {rust:?}");
+        assert_eq!(vesper.status.code(), rust.status.code(), "{path:?}");
+        assert_eq!(vesper.stdout, rust.stdout, "{path:?}");
+        assert_eq!(stderr, rust.stderr, "{path:?}");
+    }
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
 fn wasm_driver_counts_fallback_before_input_encoding() {
     let scratch = std::env::temp_dir().join(format!("vesper-wasm-fallback-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
