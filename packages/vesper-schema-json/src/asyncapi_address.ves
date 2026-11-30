@@ -1,0 +1,458 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new, string_equals};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
+
+const ROOT: u64 = 0;
+const ADDRESS_KEY: Str = "address";
+const PARAMETERS_KEY: Str = "parameters";
+const REFERENCE_KEY: Str = "$ref";
+const ENUM_KEY: Str = "enum";
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const HYPHEN: u8 = 45;
+const UNDERSCORE: u8 = 95;
+
+pub copy struct AddressBinding {
+    // Both ranges index the caller's bindings buffer.
+    pub name: SourceRange,
+    pub value: SourceRange,
+}
+
+pub copy struct AddressLimits {
+    pub max_bindings: u64,
+    pub max_output_bytes: u64,
+}
+
+fn within(range: SourceRange, length: u64) -> bool {
+    range.start <= range.end && range.end <= length
+}
+
+fn charge(inout work: u64, amount: u64) -> bool {
+    if amount > work {
+        return false;
+    }
+    work = wrapping_sub(work, amount);
+    true
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn name_byte(byte: u8) -> bool {
+    (byte >= UPPER_A && byte <= UPPER_Z)
+        || (byte >= LOWER_A && byte <= LOWER_Z)
+        || (byte >= ZERO && byte <= NINE)
+        || byte == HYPHEN
+        || byte == UNDERSCORE
+}
+
+// Return the closing-brace offset for a simple nonempty parameter name.
+fn name_end(in address: Slice[u8], start: u64) -> Option[u64] {
+    for index in start..address.len() {
+        let byte = match address.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if byte == CLOSE_BRACE && index > start {
+            return Option::Some(index);
+        }
+        if !name_byte(byte) {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn enum_allows(
+    in doc: Doc,
+    in source: Slice[u8],
+    definition: u64,
+    in value: Slice[u8],
+    inout work: u64
+) -> bool {
+    let (checked, enumeration) = lookup_checked(
+        in doc,
+        in source,
+        definition,
+        in ENUM_KEY.as_bytes(),
+        work
+    );
+    if !checked {
+        return false;
+    }
+    let index = match enumeration {
+        Option::Some(value) => value,
+        Option::None => return true,
+    };
+    let array = tok(in doc.tokens, index);
+    if array.kind != Kind::Array || !charge(inout work, wrapping_sub(array.end, array.start)) {
+        return false;
+    }
+    let mut matched = false;
+    for item in wrapping_add(index, 1)..array.next {
+        let token = tok(in doc.tokens, item);
+        if token.kind != Kind::String {
+            return false;
+        }
+        matched = matched
+            || string_equals(
+                in source[wrapping_add(token.start, 1)..wrapping_sub(token.end, 1)],
+                in value
+            );
+    }
+    matched
+}
+
+fn find_binding(
+    in bytes: Slice[u8],
+    in bindings: Slice[AddressBinding],
+    in key: Slice[u8],
+    inout work: u64
+) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    for index in 0..bindings.len() {
+        let binding = match bindings.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !charge(inout work, key.len()) {
+            return Option::None;
+        }
+        if bytes[binding.name.start..binding.name.end].eq(in key) {
+            if found != Option::None {
+                return Option::None;
+            }
+            found = Option::Some(index);
+        }
+    }
+    found
+}
+
+// Bind a static AsyncAPI channel address using explicit values. Every inline
+// declaration must have a binding and occur in the template. A declaration's
+// enum, when present, restricts the value. The broker adapter checks the
+// resulting address against its own protocol rules.
+pub fn bind_channel_address(
+    in input: Slice[u8],
+    channel: SourceRange,
+    in binding_bytes: Slice[u8],
+    in bindings: Slice[AddressBinding],
+    budget: JsonBudget,
+    limits: AddressLimits
+) -> Option[String] {
+    if !within(channel, input.len()) || bindings.len() > limits.max_bindings {
+        return Option::None;
+    }
+    let mut work = budget.max_work;
+    for binding in bindings {
+        if !within(binding.name, binding_bytes.len())
+            || !within(binding.value, binding_bytes.len())
+            || wrapping_sub(binding.value.end, binding.value.start) > limits.max_output_bytes
+            || !charge(inout work, wrapping_sub(binding.value.end, binding.value.start))
+            || String::from_utf8(in binding_bytes[binding.value.start..binding.value.end])
+                == Option::None
+        {
+            return Option::None;
+        }
+    }
+    let source = input[channel.start..channel.end];
+    let parse_limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes,
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parse_limits) {
+        return Option::None;
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in REFERENCE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked || reference != Option::None {
+        return Option::None;
+    }
+    let (checked, address_index) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in ADDRESS_KEY.as_bytes(),
+        budget.max_work
+    );
+    let address_index = match address_index {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !checked {
+        return Option::None;
+    }
+    let address = match decoded_string(in doc, in source, address_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let (checked, parameters) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in PARAMETERS_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let mut declared: u64 = 0;
+    match parameters {
+        Option::Some(index) => {
+            let table = tok(in doc.tokens, index);
+            if table.kind != Kind::Object {
+                return Option::None;
+            }
+            let mut member = wrapping_add(index, 1);
+            while member < table.next {
+                if declared == bindings.len() {
+                    return Option::None;
+                }
+                declared = wrapping_add(declared, 1);
+                member = tok(in doc.tokens, wrapping_add(member, 1)).next;
+            }
+        },
+        Option::None => (),
+    }
+    if declared != bindings.len() {
+        return Option::None;
+    }
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(bindings.len(), false);
+    let mut output = ChunkSeq::new[u8]();
+    let mut cursor: u64 = 0;
+    let mut literal_start: u64 = 0;
+    while cursor < address.len() {
+        let byte = match address.try_get(cursor) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if byte == CLOSE_BRACE {
+            return Option::None;
+        }
+        if byte != OPEN_BRACE {
+            cursor = wrapping_add(cursor, 1);
+            continue;
+        }
+        let table_index = match parameters {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let start = wrapping_add(cursor, 1);
+        let end = match name_end(in address.as_slice(), start) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let name = address[start..end];
+        let table = tok(in doc.tokens, table_index);
+        let (checked, definition) = lookup_checked(in doc, in source, table_index, in name, work);
+        if !checked || !charge(inout work, wrapping_sub(table.end, table.start)) {
+            return Option::None;
+        }
+        let definition = match definition {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let (checked, reference) = lookup_checked(
+            in doc,
+            in source,
+            definition,
+            in REFERENCE_KEY.as_bytes(),
+            work
+        );
+        if !checked || reference != Option::None {
+            return Option::None;
+        }
+        let index = match find_binding(in binding_bytes, in bindings, in name, inout work) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let binding = match bindings.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = binding_bytes[binding.value.start..binding.value.end];
+        if !enum_allows(in doc, in source, definition, in value, inout work)
+            || !append(inout output, in address[literal_start..cursor], limits.max_output_bytes)
+            || !append(inout output, in value, limits.max_output_bytes)
+            || !used.try_set(index, true)
+        {
+            return Option::None;
+        }
+        cursor = wrapping_add(end, 1);
+        literal_start = cursor;
+    }
+    for bound in used.as_slice() {
+        if !bound {
+            return Option::None;
+        }
+    }
+    if !append(inout output, in address[literal_start..address.len()], limits.max_output_bytes) {
+        return Option::None;
+    }
+    String::from_utf8(in output.as_slice())
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, json};
+    use self::asyncapi::{channels};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768,
+        }
+    }
+
+    fn test_binds_declared_channel_parameters_and_checks_enum() -> bool {
+        handle Fail[Error] in {
+            let document = json {
+                "asyncapi": "3.0.0",
+                "channels": {
+                    "events": {
+                        "address": "events.{tenant}.{kind}.{tenant}",
+                        "parameters": {
+                            "tenant": {
+                                "enum": ["east", "west"]
+                            },
+                            "kind": {}
+                        }
+                    }
+                }
+            };
+            let mut input = ChunkSeq::new[u8]();
+            document.write_json(inout input);
+            let listed = match channels(in input.as_slice(), budget(), 1) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let channel = match listed.try_get(0) {
+                Option::Some(value) => value.object,
+                Option::None => return false,
+            };
+            let mut bindings = ChunkSeq::new[AddressBinding]();
+            bindings.push(AddressBinding {
+                name: SourceRange { start: 0, end: 6 },
+                value: SourceRange { start: 6, end: 10 },
+            });
+            bindings.push(AddressBinding {
+                name: SourceRange { start: 10, end: 14 },
+                value: SourceRange { start: 14, end: 21 },
+            });
+            let expected = "events.east.updates.east";
+            let expected_bytes = expected.len();
+            let mut limits = AddressLimits { max_bindings: 2, max_output_bytes: expected_bytes };
+            let accepted = bind_channel_address(
+                in input.as_slice(),
+                channel,
+                in "tenanteastkindupdates".as_bytes(),
+                in bindings.as_slice(),
+                budget(),
+                limits
+            )
+                == Option::Some(expected);
+            let rejected = bind_channel_address(
+                in input.as_slice(),
+                channel,
+                in "tenantevilkindupdates".as_bytes(),
+                in bindings.as_slice(),
+                budget(),
+                limits
+            )
+                == Option::None;
+            limits.max_output_bytes = wrapping_sub(expected_bytes, 1);
+            accepted
+                && rejected
+                && bind_channel_address(
+                    in input.as_slice(),
+                    channel,
+                    in "tenanteastkindupdates".as_bytes(),
+                    in bindings.as_slice(),
+                    budget(),
+                    limits
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_rejects_malformed_or_unbound_templates() -> bool {
+        handle Fail[Error] in {
+            let malformed = json {
+                "address": "events.{name",
+                "parameters": {
+                    "name": {}
+                }
+            };
+            let unbound = json {
+                "address": "events.{name}",
+                "parameters": {
+                    "name": {}
+                }
+            };
+            let mut a = ChunkSeq::new[u8]();
+            let mut b = ChunkSeq::new[u8]();
+            malformed.write_json(inout a);
+            unbound.write_json(inout b);
+            let mut bindings = ChunkSeq::new[AddressBinding]();
+            bindings.push(AddressBinding {
+                name: SourceRange { start: 0, end: 4 },
+                value: SourceRange { start: 4, end: 5 },
+            });
+            let limits = AddressLimits { max_bindings: 1, max_output_bytes: 32 };
+            let bad_template = bind_channel_address(
+                in a.as_slice(),
+                SourceRange { start: 0, end: a.len() },
+                in "namex".as_bytes(),
+                in bindings.as_slice(),
+                budget(),
+                limits
+            )
+                == Option::None;
+            bindings.clear();
+            bad_template
+                && bind_channel_address(
+                    in b.as_slice(),
+                    SourceRange { start: 0, end: b.len() },
+                    in "".as_bytes(),
+                    in bindings.as_slice(),
+                    budget(),
+                    limits
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
