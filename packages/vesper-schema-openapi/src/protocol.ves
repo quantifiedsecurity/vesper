@@ -1,0 +1,454 @@
+use @vesper/serde::{string_decode};
+use @vesper-std/fmt::{write_u64};
+use @vesper-codegen/schema-json::{JsonBudget, SourceRange};
+use @vesper-codegen/schema-json::openapi::{HttpMethod};
+use @vesper-codegen/schema-json::openapi_emit::{emit_scalar_parameter_decoder};
+use @vesper-codegen/schema-json::schema_all_of::{flatten_boolean_all_of};
+use @vesper-codegen/schema-json::schema_emit::{identifier};
+use @vesper-codegen/schema-json::typed_codec::{emit_boolean_record_codec};
+use @vesper-codegen/schema-json::typed_emit::{put_literal};
+use self::operation::{
+    OperationLimits, OpenApiOperation, OpenApiReply, media_type, select_operation
+};
+
+const QUOTE_BYTES: u64 = 2;
+const LF: u8 = 10;
+const IMPORT_LINE: Str = "use ";
+const RANGE_IMPORT: Str = "use @vesper-codegen/schema-json::{SourceRange};";
+const RECORD_IMPORT: Str = "use @vesper-codegen/schema-json::{JsonBudget, SourceRange};";
+
+fn push(inout output: ChunkSeq[u8], in literal: Str) {
+    output.extend(in literal.as_bytes());
+}
+
+fn named(inout output: ChunkSeq[u8], in prefix: Str, in name: Slice[u8], in suffix: Str) {
+    push(inout output, in prefix);
+    output.extend(in name);
+    push(inout output, in suffix);
+}
+
+fn method_name(method: HttpMethod) -> Str {
+    match method {
+        HttpMethod::Get => "Get",
+        HttpMethod::Put => "Put",
+        HttpMethod::Post => "Post",
+        HttpMethod::Delete => "Delete",
+        HttpMethod::Options => "Options",
+        HttpMethod::Head => "Head",
+        HttpMethod::Patch => "Patch",
+        HttpMethod::Trace => "Trace",
+    }
+}
+
+fn decoded_name(in input: Slice[u8], range: SourceRange) -> Option[ChunkSeq[u8]] {
+    if range.start > range.end
+        || range.end > input.len()
+        || wrapping_sub(range.end, range.start) < QUOTE_BYTES
+    {
+        return Option::None;
+    }
+    let mut value = ChunkSeq::new[u8]();
+    let start = wrapping_add(range.start, 1);
+    let end = wrapping_sub(range.end, 1);
+    value.resize(wrapping_sub(end, start), 0);
+    let size = string_decode(in input[start..end], inout value[0..value.len()]);
+    value.truncate(size);
+    Option::Some(value)
+}
+
+// Record codec helpers emit a shared import prelude. Keep the first copy,
+// preserving the order and binding of every remaining generated declaration.
+fn append_section(
+    inout output: ChunkSeq[u8],
+    inout imports: ChunkSeq[ChunkSeq[u8]],
+    in section: Slice[u8],
+    limit: u64
+) -> bool {
+    let mut start: u64 = 0;
+    while start < section.len() {
+        if section.try_get(start) == Option::Some(LF) {
+            start = wrapping_add(start, 1);
+            continue;
+        }
+        let end = wrapping_add(start, IMPORT_LINE.len());
+        if end > section.len() || !section[start..end].eq(in IMPORT_LINE.as_bytes()) {
+            break;
+        }
+        let mut newline = end;
+        while newline < section.len() && section.try_get(newline) != Option::Some(LF) {
+            newline = wrapping_add(newline, 1);
+        }
+        if newline == section.len() {
+            return false;
+        }
+        let line = section[start..newline];
+        let mut seen = line.eq(in RANGE_IMPORT.as_bytes()) || line.eq(in RECORD_IMPORT.as_bytes());
+        for prior in imports {
+            seen = seen || prior.as_slice().eq(in line);
+        }
+        if !seen {
+            let mut stored = ChunkSeq::new[u8]();
+            stored.extend(in line);
+            imports.push(sink stored);
+            output.extend(in section[start..wrapping_add(newline, 1)]);
+        }
+        start = wrapping_add(newline, 1);
+    }
+    if output.len() > limit
+        || wrapping_sub(section.len(), start) > wrapping_sub(limit, output.len())
+    {
+        return false;
+    }
+    output.push(LF);
+    output.extend(in section[start..section.len()]);
+    output.len() <= limit
+}
+
+fn record_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[ChunkSeq[u8]] {
+    match emit_boolean_record_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        limits.fields,
+        limits.output_bytes
+    ) {
+        Option::Some(value) => return Option::Some(value),
+        Option::None => (),
+    }
+    let flattened = flatten_boolean_all_of(in input, schema, budget, limits.fields)?;
+    emit_boolean_record_codec(
+        in flattened.as_slice(),
+        SourceRange { start: 0, end: flattened.len() },
+        in name,
+        budget,
+        limits.fields,
+        limits.output_bytes
+    )
+}
+
+fn response_name(in name: Slice[u8], status: u64) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    named(inout result, in "", in name, in "Response");
+    write_u64(inout result, status);
+    result
+}
+
+fn request_name(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    named(inout result, in "", in name, in "Request");
+    result
+}
+
+fn variant(inout output: ChunkSeq[u8], in name: Slice[u8], status: u64) {
+    named(inout output, in "OpenApi", in name, in "Status");
+    write_u64(inout output, status);
+}
+
+fn responder_declaration(
+    inout output: ChunkSeq[u8],
+    in name: Slice[u8],
+    in selected: OpenApiOperation
+) {
+    named(inout output, in "\npub enum OpenApi", in name, in "Reply {\n");
+    for reply in selected.responses.as_slice() {
+        push(inout output, in "    ");
+        variant(inout output, in name, reply.status);
+        if reply.payload != Option::None {
+            let type_name = response_name(in name, reply.status);
+            named(inout output, in "(Schema", in type_name.as_slice(), in ")");
+        }
+        push(inout output, in ",\n");
+    }
+    named(
+        inout output,
+        in "}\n\npub linear struct OpenApi",
+        in name,
+        in "Responder { marker: u8 }\n"
+    );
+    named(inout output, in "\npub fn openapi_", in name, in "_pending() -> OpenApi");
+    named(inout output, in "", in name, in "Responder { OpenApi");
+    named(inout output, in "", in name, in "Responder { marker: 0 } }\n");
+    named(inout output, in "\nimpl OpenApi", in name, in "Responder {\n");
+    for reply in selected.responses.as_slice() {
+        push(inout output, in "    pub fn status_");
+        write_u64(inout output, reply.status);
+        push(inout output, in "(sink self");
+        if reply.payload != Option::None {
+            let type_name = response_name(in name, reply.status);
+            named(inout output, in ", sink body: Schema", in type_name.as_slice(), in "");
+        }
+        named(inout output, in ") -> OpenApi", in name, in "Reply {\n");
+        named(
+            inout output,
+            in "        let OpenApi",
+            in name,
+            in "Responder { marker: _ } = self;\n"
+        );
+        named(inout output, in "        OpenApi", in name, in "Reply::");
+        variant(inout output, in name, reply.status);
+        if reply.payload != Option::None {
+            push(inout output, in "(body)");
+        }
+        push(inout output, in "\n    }\n");
+    }
+    push(inout output, in "}\n");
+}
+
+fn route_declaration(
+    inout output: ChunkSeq[u8],
+    in input: Slice[u8],
+    in name: Slice[u8],
+    in selected: OpenApiOperation
+) -> Option[()] {
+    let operation_id = decoded_name(in input, selected.operation.operation_id)?;
+    let path = decoded_name(in input, selected.operation.path)?;
+    named(inout output, in "\npub fn openapi_", in name, in "_path() -> Str { ");
+    if !put_literal(inout output, in path.as_slice()) {
+        return Option::None;
+    }
+    push(inout output, in " }\n");
+    named(
+        inout output,
+        in "\npub fn openapi_",
+        in name,
+        in "_method() -> HttpMethod { HttpMethod::"
+    );
+    push(inout output, in method_name(selected.operation.method));
+    push(inout output, in " }\n");
+    named(inout output, in "\npub trait OpenApi", in name, in "Route {\n");
+    named(
+        inout output,
+        in "    fn handle(in self, in params: Parameters",
+        in operation_id.as_slice(),
+        in ""
+    );
+    if let Option::Some(body) = selected.request {
+        let request = request_name(in name);
+        if body.required {
+            named(inout output, in ", in body: Schema", in request.as_slice(), in "");
+        } else {
+            named(inout output, in ", in body: Option[Schema", in request.as_slice(), in "]");
+        }
+    }
+    named(inout output, in ", sink responder: OpenApi", in name, in "Responder) -> OpenApi");
+    named(inout output, in "", in name, in "Reply;\n}\n");
+    Option::Some(())
+}
+
+fn route_dispatch(
+    inout output: ChunkSeq[u8],
+    in input: Slice[u8],
+    in name: Slice[u8],
+    in selected: OpenApiOperation,
+    limits: OperationLimits
+) -> Option[()] {
+    let operation_id = decoded_name(in input, selected.operation.operation_id)?;
+    named(inout output, in "\npub fn openapi_", in name, in "_dispatch[T: OpenApi");
+    named(
+        inout output,
+        in "",
+        in name,
+        in "Route](in handler: T, in data: Slice[u8], in values: Slice[ParameterValue], in content_type: Str, in body: Slice[u8], supplied: bool, budget: JsonBudget, max_parameter_bytes: u64, max_parameter_values: u64) -> Option[OpenApi"
+    );
+    named(inout output, in "", in name, in "Reply] {\n");
+    named(
+        inout output,
+        in "    let params = parameters_",
+        in operation_id.as_slice(),
+        in "_decode(in data, in values, max_parameter_bytes, max_parameter_values)?;\n"
+    );
+    if let Option::Some(request) = selected.request {
+        let record = request_name(in name);
+        push(inout output, in "    if supplied && !content_type.as_bytes().eq(in \"");
+        push(inout output, in media_type(request.media));
+        push(inout output, in "\".as_bytes()) { return Option::None; }\n");
+        if request.required {
+            push(inout output, in "    if !supplied { return Option::None; }\n    let request = ");
+        } else {
+            push(
+                inout output,
+                in "    if !supplied && body.len() != 0 { return Option::None; }\n    let request = if supplied { Option::Some("
+            );
+        }
+        named(inout output, in "decode_", in record.as_slice(), in "(in body, budget, ");
+        write_u64(inout output, limits.fields);
+        push(inout output, in ", ");
+        write_u64(inout output, limits.output_bytes);
+        push(inout output, in ")?");
+        if !request.required {
+            push(inout output, in ") } else { Option::None }");
+        }
+        push(inout output, in ";\n");
+    } else {
+        push(inout output, in "    if supplied || body.len() != 0 { return Option::None; }\n");
+    }
+    named(inout output, in "    let pending = openapi_", in name, in "_pending();\n");
+    push(inout output, in "    Option::Some(handler.handle(in params, ");
+    if let Option::Some(_) = selected.request {
+        push(inout output, in "in request, ");
+    }
+    push(inout output, in "sink pending))\n}\n");
+    Option::Some(())
+}
+
+fn write_http_reply(
+    inout output: ChunkSeq[u8],
+    in name: Slice[u8],
+    reply: OpenApiReply,
+    limits: OperationLimits
+) {
+    named(inout output, in "        OpenApi", in name, in "Reply::");
+    variant(inout output, in name, reply.status);
+    match reply.payload {
+        Option::Some(payload) => {
+            let type_name = response_name(in name, reply.status);
+            named(
+                inout output,
+                in "(body) => {\n            let encoded = encode_",
+                in type_name.as_slice(),
+                in "(in body, budget, "
+            );
+            write_u64(inout output, limits.fields);
+            push(inout output, in ", ");
+            write_u64(inout output, limits.output_bytes);
+            push(inout output, in ", max_body_bytes)?;\n            ");
+            prepared_reply(
+                inout output,
+                in name,
+                reply.status,
+                in media_type(payload.media),
+                in "encoded"
+            );
+            push(inout output, in "\n        },\n");
+        },
+        Option::None => {
+            push(inout output, in " => ");
+            prepared_reply(inout output, in name, reply.status, in "", in "ChunkSeq::new[u8]()");
+            push(inout output, in ",\n");
+        },
+    };
+}
+
+fn prepared_reply(
+    inout output: ChunkSeq[u8],
+    in name: Slice[u8],
+    status: u64,
+    in media: Str,
+    in body: Str
+) {
+    named(inout output, in "Option::Some(OpenApi", in name, in "PreparedReply { status: ");
+    write_u64(inout output, status);
+    push(inout output, in ", content_type: \"");
+    push(inout output, in media);
+    push(inout output, in "\", body: ");
+    push(inout output, in body);
+    push(inout output, in " })");
+}
+
+fn http_adapter(
+    inout output: ChunkSeq[u8],
+    in name: Slice[u8],
+    in selected: OpenApiOperation,
+    limits: OperationLimits
+) {
+    named(inout output, in "\npub struct OpenApi", in name, in "PreparedReply {\n");
+    push(
+        inout output,
+        in "    pub status: u64,\n    pub content_type: String,\n    pub body: ChunkSeq[u8],\n}\n"
+    );
+    named(inout output, in "\npub fn openapi_", in name, in "_http(in reply: OpenApi");
+    named(
+        inout output,
+        in "",
+        in name,
+        in "Reply, budget: JsonBudget, max_body_bytes: u64) -> Option[OpenApi"
+    );
+    named(inout output, in "", in name, in "PreparedReply] {\n    match reply {\n");
+    for reply in selected.responses.as_slice() {
+        write_http_reply(inout output, in name, reply, limits);
+    }
+    push(inout output, in "    }\n}\n");
+}
+
+// Emit a route and responder for one selected operation. Its dispatcher
+// checks decoded transport parameters and any JSON body before issuing the
+// responder. The transport uses the prepared status, media type, and encoded
+// body to deliver the reply.
+pub fn emit_operation(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[ChunkSeq[u8]] {
+    if !identifier(in name) {
+        return Option::None;
+    }
+    let selected = select_operation(in input, in pointer, budget, limits)?;
+    let params = emit_scalar_parameter_decoder(
+        in input,
+        budget,
+        selected.index,
+        limits.paths,
+        limits.members,
+        limits.operations,
+        limits.parameters,
+        limits.output_bytes
+    )?;
+    let mut output = ChunkSeq::new[u8]();
+    let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
+    push(inout output, in RECORD_IMPORT);
+    push(inout output, in "\nuse @vesper-codegen/schema-json::openapi::{HttpMethod};\n");
+    if !append_section(inout output, inout imports, in params.as_slice(), limits.output_bytes) {
+        return Option::None;
+    }
+    if let Option::Some(request) = selected.request {
+        let type_name = request_name(in name);
+        let codec = record_codec(
+            in input,
+            request.schema,
+            in type_name.as_slice(),
+            budget,
+            limits
+        )?;
+        if !append_section(inout output, inout imports, in codec.as_slice(), limits.output_bytes) {
+            return Option::None;
+        }
+    }
+    for reply in selected.responses.as_slice() {
+        if let Option::Some(response) = reply.payload {
+            let type_name = response_name(in name, reply.status);
+            let codec = record_codec(
+                in input,
+                response.schema,
+                in type_name.as_slice(),
+                budget,
+                limits
+            )?;
+            if !append_section(
+                inout output,
+                inout imports,
+                in codec.as_slice(),
+                limits.output_bytes
+            ) {
+                return Option::None;
+            }
+        }
+    }
+    route_declaration(inout output, in input, in name, in selected)?;
+    responder_declaration(inout output, in name, in selected);
+    route_dispatch(inout output, in input, in name, in selected, limits)?;
+    http_adapter(inout output, in name, in selected, limits);
+    if output.len() > limits.output_bytes {
+        Option::None
+    } else {
+        Option::Some(output)
+    }
+}

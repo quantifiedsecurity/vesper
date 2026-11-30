@@ -1,0 +1,473 @@
+use @vesper/serde::{Doc, Kind, doc_new};
+use @vesper/serde::index::{tok};
+use @vesper-codegen/schema-json::{
+    JsonBudget, SourceRange, decoded_string, lookup_checked, parsed, parser_limits, resolve_fragment
+};
+use @vesper-codegen/schema-json::openapi::{
+    Operation, StatusPattern, operations, response_statuses_with_references
+};
+use @vesper-codegen/schema-json::openapi_payload::{resolve_payload_schema};
+use @vesper-codegen/schema-json::openapi_problem::{PROBLEM_MEDIA_TYPE};
+use @vesper-codegen/schema-json::openapi_security::{OperationSecurity, security_requirement};
+
+const ROOT: u64 = 0;
+const OPERATION_PREFIX: Str = "#/paths/";
+const REQUEST_BODY: Str = "requestBody";
+const REQUIRED: Str = "required";
+const TRUE: Str = "true";
+const FALSE: Str = "false";
+const CALLBACKS: Str = "callbacks";
+const CONTENT: Str = "content";
+const HEADERS: Str = "headers";
+const LINKS: Str = "links";
+const REFERENCE: Str = "$ref";
+const REFERENCE_OBJECT_TOKENS: u64 = 3;
+const JSON_MEDIA_TYPE: Str = "application/json";
+const MIN_FINAL_STATUS: u64 = 200;
+const UPGRADE_REQUIRED_STATUS: u64 = 426;
+const NO_CONTENT_STATUS: u64 = 204;
+const RESET_CONTENT_STATUS: u64 = 205;
+const NOT_MODIFIED_STATUS: u64 = 304;
+
+pub copy struct OperationLimits {
+    pub paths: u64,
+    pub members: u64,
+    pub operations: u64,
+    pub parameters: u64,
+    pub responses: u64,
+    pub reference_bytes: u64,
+    pub pointer_steps: u64,
+    pub fields: u64,
+    pub output_bytes: u64,
+}
+
+pub copy enum OpenApiMedia {
+    OpenApiJson,
+    OpenApiProblemJson,
+}
+
+pub copy struct OpenApiPayload {
+    pub media: OpenApiMedia,
+    pub schema: SourceRange,
+    pub required: bool,
+}
+
+pub copy struct OpenApiReply {
+    pub status: u64,
+    pub payload: Option[OpenApiPayload],
+}
+
+pub struct OpenApiOperation {
+    pub operation: Operation,
+    pub index: u64,
+    pub request: Option[OpenApiPayload],
+    pub responses: ChunkSeq[OpenApiReply],
+}
+
+pub fn is_operation_pointer(in pointer: Slice[u8]) -> bool {
+    pointer.len() >= OPERATION_PREFIX.len()
+        && pointer[0..OPERATION_PREFIX.len()].eq(in OPERATION_PREFIX.as_bytes())
+}
+
+pub fn media_type(media: OpenApiMedia) -> Str {
+    match media {
+        OpenApiMedia::OpenApiJson => JSON_MEDIA_TYPE,
+        OpenApiMedia::OpenApiProblemJson => PROBLEM_MEDIA_TYPE,
+    }
+}
+
+fn relocate(range: SourceRange, start: u64, end: u64) -> SourceRange {
+    SourceRange { start: wrapping_add(range.start, start), end: wrapping_add(range.start, end) }
+}
+
+fn reference_target(
+    in input: Slice[u8],
+    original: SourceRange,
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[SourceRange] {
+    let original_text = input[original.start..original.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in original_text, parser_limits(budget)) {
+        return Option::None;
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in original_text,
+        ROOT,
+        in REFERENCE.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reference {
+        Option::Some(index) => {
+            if tok(in doc.tokens, ROOT).next != REFERENCE_OBJECT_TOKENS {
+                return Option::None;
+            }
+            let pointer = decoded_string(in doc, in original_text, index)?;
+            resolve_fragment(
+                in input,
+                in pointer.as_slice(),
+                budget,
+                limits.reference_bytes,
+                limits.pointer_steps
+            )
+        },
+        Option::None => Option::Some(original),
+    }
+}
+
+// A selected response has no content or one supported media type and an
+// object schema. Reject unspecified transport obligations before emission.
+fn payload(
+    in input: Slice[u8],
+    original: SourceRange,
+    request: bool,
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[Option[OpenApiPayload]] {
+    let resolved = reference_target(in input, original, budget, limits)?;
+    let source = input[resolved.start..resolved.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget))
+        || tok(in doc.tokens, ROOT).kind != Kind::Object
+        || !absent(in doc, in source, in REFERENCE, budget)
+        || !absent(in doc, in source, in HEADERS, budget)
+        || !absent(in doc, in source, in LINKS, budget)
+    {
+        return Option::None;
+    }
+    let required = if request {
+        let (checked, found) = lookup_checked(
+            in doc,
+            in source,
+            ROOT,
+            in REQUIRED.as_bytes(),
+            budget.max_work
+        );
+        if !checked {
+            return Option::None;
+        }
+        match found {
+            Option::Some(index) => {
+                let token = tok(in doc.tokens, index);
+                let value = source[token.start..token.end];
+                if token.kind != Kind::Bool
+                    || (!value.eq(in TRUE.as_bytes()) && !value.eq(in FALSE.as_bytes()))
+                {
+                    return Option::None;
+                }
+                value.eq(in TRUE.as_bytes())
+            },
+            Option::None => false,
+        }
+    } else {
+        true
+    };
+    let (checked, found) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in CONTENT.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let content = match found {
+        Option::Some(index) => index,
+        Option::None => return if request {
+            Option::None
+        } else {
+            Option::Some(Option::None)
+        },
+    };
+    let container = tok(in doc.tokens, content);
+    let key = wrapping_add(content, 1);
+    let value = wrapping_add(key, 1);
+    if !request && container.kind == Kind::Object && container.next == key {
+        return Option::Some(Option::None);
+    }
+    if container.kind != Kind::Object
+        || value >= container.next
+        || tok(in doc.tokens, value).next != container.next
+    {
+        return Option::None;
+    }
+    let label = decoded_string(in doc, in source, key)?;
+    let media = if label.as_slice().eq(in JSON_MEDIA_TYPE.as_bytes()) {
+        OpenApiMedia::OpenApiJson
+    } else if !request && label.as_slice().eq(in PROBLEM_MEDIA_TYPE.as_bytes()) {
+        OpenApiMedia::OpenApiProblemJson
+    } else {
+        return Option::None;
+    };
+    let schema = resolve_payload_schema(
+        in input,
+        resolved,
+        in media_type(media).as_bytes(),
+        budget,
+        limits.reference_bytes,
+        limits.pointer_steps
+    )?;
+    Option::Some(Option::Some(OpenApiPayload { media: media, schema: schema, required: required }))
+}
+
+fn absent(in doc: Doc, in input: Slice[u8], in name: Str, budget: JsonBudget) -> bool {
+    let (checked, value) = lookup_checked(
+        in doc,
+        in input,
+        ROOT,
+        in name.as_bytes(),
+        budget.max_work
+    );
+    checked && value == Option::None
+}
+
+fn supported_reply(status: u64, has_body: bool) -> bool {
+    status >= MIN_FINAL_STATUS
+        && status != UPGRADE_REQUIRED_STATUS
+        && (!has_body
+            || (status != NO_CONTENT_STATUS
+                && status != RESET_CONTENT_STATUS
+                && status != NOT_MODIFIED_STATUS))
+}
+
+pub fn select_operation(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[OpenApiOperation] {
+    if !is_operation_pointer(in pointer) {
+        return Option::None;
+    }
+    let selected = resolve_fragment(
+        in input,
+        in pointer,
+        budget,
+        limits.reference_bytes,
+        limits.pointer_steps
+    )?;
+    let candidates = operations(in input, budget, limits.paths, limits.members, limits.operations)?;
+    let mut index: u64 = 0;
+    for candidate in candidates.as_slice() {
+        if candidate.object.start == selected.start && candidate.object.end == selected.end {
+            return operation_contract(in input, candidate, index, budget, limits);
+        }
+        index = wrapping_add(index, 1);
+    }
+    Option::None
+}
+
+fn operation_contract(
+    in input: Slice[u8],
+    operation: Operation,
+    index: u64,
+    budget: JsonBudget,
+    limits: OperationLimits
+) -> Option[OpenApiOperation] {
+    // Security-aware transports need their own authority handoff. A route
+    // with a declared security requirement must never become anonymous.
+    match security_requirement(in input, operation, budget) {
+        Option::Some(OperationSecurity::AnonymousAccess) => (),
+        _ => return Option::None,
+    }
+    let source = input[operation.object.start..operation.object.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget))
+        || !absent(in doc, in source, in CALLBACKS, budget)
+    {
+        return Option::None;
+    }
+    let (checked, request_body) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in REQUEST_BODY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let request = match request_body {
+        Option::Some(value) => {
+            let token = tok(in doc.tokens, value);
+            payload(
+                in input,
+                relocate(operation.object, token.start, token.end),
+                true,
+                budget,
+                limits
+            )?
+        },
+        Option::None => Option::None,
+    };
+    let statuses = response_statuses_with_references(
+        in input,
+        operation.responses,
+        budget,
+        limits.responses
+    )?;
+    let mut replies = ChunkSeq::new[OpenApiReply]();
+    for response in statuses.as_slice() {
+        let status = match response.pattern {
+            StatusPattern::Exact(value) => value,
+            _ => return Option::None,
+        };
+        let body = payload(in input, response.value, false, budget, limits)?;
+        if !supported_reply(status, body != Option::None) {
+            return Option::None;
+        }
+        replies.push(OpenApiReply { status: status, payload: body });
+    }
+    Option::Some(OpenApiOperation {
+        operation: operation,
+        index: index,
+        request: request,
+        responses: replies
+    })
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn from_doc(in document: Value, in pointer: Str) -> Option[OpenApiOperation] eff [Fail[Error]] {
+        let mut encoded = ChunkSeq::new[u8]();
+        document.write_json(inout encoded);
+        let budget = JsonBudget {
+            max_input_bytes: 4096,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 256,
+            max_total_string_bytes: 2048,
+            max_work: 16384,
+            max_index_bytes: 32768,
+        };
+        let limits = OperationLimits {
+            paths: 8,
+            members: 16,
+            operations: 8,
+            parameters: 8,
+            responses: 8,
+            reference_bytes: 256,
+            pointer_steps: 16,
+            fields: 16,
+            output_bytes: 16384,
+        };
+        select_operation(in encoded.as_slice(), in pointer.as_bytes(), budget, limits)
+    }
+
+    fn test_exact_operation_with_optional_json_body_and_no_content_reply() -> bool {
+        handle Fail[Error] in {
+            let media = json {
+                "schema": {
+                    "type": "object"
+                }
+            };
+            let request = json {
+                "content": {
+                    "application/json": media
+                }
+            };
+            let reply = json {
+                "description": "ok",
+                "content": {}
+            };
+            let op = json {
+                "operationId": "save",
+                "requestBody": request,
+                "responses": {
+                    "204": reply
+                }
+            };
+            let document = json {
+                "openapi": "3.1.0",
+                "paths": {
+                    "/items": {
+                        "post": op
+                    }
+                }
+            };
+            let selected = match from_doc(in document, in "#/paths/~1items/post") {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let optional = match selected.request {
+                Option::Some(value) => !value.required && value.media == OpenApiMedia::OpenApiJson,
+                Option::None => false,
+            };
+            let bodyless = match selected.responses.try_get(0) {
+                Option::Some(value) => value.status == 204 && value.payload == Option::None,
+                Option::None => false,
+            };
+            let not_operation = match from_doc(in document, in "#/paths/~1items/post/requestBody") {
+                Option::Some(_) => false,
+                Option::None => true,
+            };
+            optional && bodyless && not_operation
+        } with {
+            return value => value,
+            raise(_error, _resume) => false,
+        }
+    }
+
+    fn test_fail_closed_for_authentication_and_wildcard_status() -> bool {
+        handle Fail[Error] in {
+            let scheme = json {
+                "type": "http",
+                "scheme": "bearer"
+            };
+            let secure = json {
+                "operationId": "secure",
+                "security": [
+                    {
+                        "auth": []
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "ok"
+                    }
+                }
+            };
+            let wildcard = json {
+                "operationId": "wild",
+                "responses": {
+                    "2XX": {
+                        "description": "ok"
+                    }
+                }
+            };
+            let document = json {
+                "openapi": "3.1.0",
+                "components": {
+                    "securitySchemes": {
+                        "auth": scheme
+                    }
+                },
+                "paths": {
+                    "/secure": {
+                        "get": secure
+                    },
+                    "/wild": {
+                        "get": wildcard
+                    }
+                }
+            };
+            match from_doc(in document, in "#/paths/~1secure/get") {
+                Option::Some(_) => false,
+                Option::None => match from_doc(in document, in "#/paths/~1wild/get") {
+                    Option::Some(_) => false,
+                    Option::None => true,
+                },
+            }
+        } with {
+            return value => value,
+            raise(_error, _resume) => false,
+        }
+    }
+}

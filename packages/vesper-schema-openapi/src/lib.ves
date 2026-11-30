@@ -1,7 +1,17 @@
-use @vesper-codegen/json-guest::{compile_record_step};
+use @vesper-codegen/json-guest::{
+    STEP_FAILURE, budget, compile_record_step, file_limits, publish_operation_source,
+    read_schema_document
+};
 use @vesper-codegen/schema-json::{Family};
+use self::operation::{OperationLimits, is_operation_pointer};
+use self::protocol::{emit_operation};
 
 const ENTRY: Str = "compile-oas31";
+const MAX_PATHS: u64 = 64;
+const MAX_PATH_MEMBERS: u64 = 256;
+const MAX_OPERATIONS: u64 = 128;
+const MAX_PARAMETERS: u64 = 64;
+const MAX_RESPONSES: u64 = 32;
 
 // Loom's canonical ABI adapter lifts the entry and three invocation arguments.
 pub fn loom_step(
@@ -10,5 +20,52 @@ pub fn loom_step(
     in pointer: String,
     in name: String
 ) -> u32 eff [Ffi[StdFs]] {
-    compile_record_step(Family::OpenApi31, in ENTRY, in entry, in source, in pointer, in name)
+    if !is_operation_pointer(in pointer.as_bytes()) {
+        return compile_record_step(
+            Family::OpenApi31,
+            in ENTRY,
+            in entry,
+            in source,
+            in pointer,
+            in name
+        );
+    }
+    if !entry.as_bytes().eq(in ENTRY.as_bytes()) {
+        return STEP_FAILURE;
+    }
+    let bounds = file_limits();
+    if pointer.len() > bounds.max_pointer_bytes {
+        return STEP_FAILURE;
+    }
+    let input = match read_schema_document(Family::OpenApi31, in source) {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
+    let limits = OperationLimits {
+        paths: MAX_PATHS,
+        members: MAX_PATH_MEMBERS,
+        operations: MAX_OPERATIONS,
+        parameters: MAX_PARAMETERS,
+        responses: MAX_RESPONSES,
+        reference_bytes: bounds.max_pointer_bytes,
+        pointer_steps: bounds.max_pointer_steps,
+        fields: bounds.max_fields,
+        output_bytes: bounds.max_total_output_bytes,
+    };
+    let output = match emit_operation(
+        in input.as_slice(),
+        in pointer.as_bytes(),
+        in name.as_bytes(),
+        budget(),
+        limits
+    ) {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
+    publish_operation_source(
+        in input.as_slice(),
+        in source.as_bytes(),
+        in pointer.as_bytes(),
+        sink output
+    )
 }
