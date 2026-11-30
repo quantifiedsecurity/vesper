@@ -832,12 +832,41 @@ pub fn clif_opt_pass_steps_words(in input: Str) -> ChunkSeq[u64] {
     pass_steps()
 }
 
+const CLEANUP_ROUND_STEPS: u64 = 3;
+const CLEANUP_FOLD_OFFSET: u64 = 1;
+const CLEANUP_REACHABILITY_OFFSET: u64 = 2;
+
+fn is_cleanup_round(in steps: Slice[u64], start: u64) -> bool {
+    steps.try_get(start).unwrap_or(NOT_PORTED) == STEP_MERGE_BLOCKS
+        && steps.try_get(wrapping_add(start, CLEANUP_FOLD_OFFSET)).unwrap_or(NOT_PORTED)
+            == STEP_FOLD_CONSTANT_BRANCHES
+        && steps.try_get(wrapping_add(start, CLEANUP_REACHABILITY_OFFSET)).unwrap_or(NOT_PORTED)
+            == STEP_REMOVE_UNREACHABLE
+}
+
 // `steps` (all ported) in order on the function `words` encodes: the edit
 // script.
 pub fn run_steps(in words: Slice[u8], in steps: Slice[u64]) -> ChunkSeq[u64] {
     let mut f = read_func(in words);
-    for k in 0..steps.len() {
-        run_step(inout f, steps.try_get(k).unwrap_or(STEP_REMOVE_UNREACHABLE));
+    let mut k: u64 = 0;
+    while k < steps.len() {
+        if !is_cleanup_round(in steps, k) {
+            run_step(inout f, steps.try_get(k).unwrap_or(STEP_REMOVE_UNREACHABLE));
+            k = inc(k);
+            continue;
+        }
+        let before = f.edit_word_count();
+        merge_blocks(inout f);
+        fold_constant_branches(inout f);
+        remove_unreachable(inout f);
+        k = wrapping_add(k, CLEANUP_ROUND_STEPS);
+        // These three passes record every edit. A round with no edits
+        // leaves the same input for the following identical rounds.
+        if f.edit_word_count() == before {
+            while is_cleanup_round(in steps, k) {
+                k = wrapping_add(k, CLEANUP_ROUND_STEPS);
+            }
+        }
     }
     f.script()
 }
@@ -865,12 +894,8 @@ pub fn clif_opt_run_words(in input: Str) -> ChunkSeq[u64] {
         out.push(NOT_PORTED);
         return out;
     }
-    let mut f = read_func(in bytes[start..end]);
-    for k in 0..steps.len() {
-        run_step(inout f, u64_at(in steps, k));
-    }
     out.push(PORTED);
-    let script = f.script();
+    let script = run_steps(in bytes[start..end], in steps.as_slice());
     out.extend(in script.as_slice());
     out
 }
