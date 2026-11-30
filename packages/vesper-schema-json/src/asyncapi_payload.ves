@@ -6,10 +6,16 @@ use self::{
 use self::asyncapi::{operations, channel_messages, ChannelMessage};
 use self::schema_emit::{emit_record};
 use self::typed_emit::{emit_typed_decoder};
+use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
+
+enum TypedOutput {
+    MessageDecoder,
+    MessageCodec
+}
 
 // Validate every selected reference against the channel's message objects,
 // rejecting duplicates and siblings until their semantics are implemented.
@@ -288,6 +294,70 @@ pub fn emit_message_decoder(
     max_pointer_steps: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    emit_message_typed(
+        in input,
+        in record_name,
+        budget,
+        operation_index,
+        message_index,
+        max_channels,
+        max_operations,
+        max_messages,
+        max_fields,
+        max_reference_bytes,
+        max_pointer_steps,
+        max_output_bytes,
+        TypedOutput::MessageDecoder
+    )
+}
+
+// Emit both typed encoding and decoding for a selected message payload.
+pub fn emit_message_codec(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    message_index: u64,
+    max_channels: u64,
+    max_operations: u64,
+    max_messages: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_message_typed(
+        in input,
+        in record_name,
+        budget,
+        operation_index,
+        message_index,
+        max_channels,
+        max_operations,
+        max_messages,
+        max_fields,
+        max_reference_bytes,
+        max_pointer_steps,
+        max_output_bytes,
+        TypedOutput::MessageCodec
+    )
+}
+
+fn emit_message_typed(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    message_index: u64,
+    max_channels: u64,
+    max_operations: u64,
+    max_messages: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64,
+    output: TypedOutput
+) -> Option[ChunkSeq[u8]] {
     let ops = match operations(
         in input,
         budget,
@@ -339,7 +409,26 @@ pub fn emit_message_decoder(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    emit_typed_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+    match output {
+        TypedOutput::MessageDecoder =>
+            emit_typed_decoder(
+                in input,
+                schema,
+                in record_name,
+                budget,
+                max_fields,
+                max_output_bytes
+            ),
+        TypedOutput::MessageCodec =>
+            emit_typed_codec(
+                in input,
+                schema,
+                in record_name,
+                budget,
+                max_fields,
+                max_output_bytes
+            ),
+    }
 }
 
 test {
@@ -375,6 +464,28 @@ test {
             Option::None => return false,
         };
         contains(in output.as_slice(), in "pub fn decode_Flag".as_bytes())
+    }
+    fn test_message_generates_typed_codec() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"c\":{\"messages\":{\"m\":{\"schemaFormat\":\"application/schema+json;version=2020-12\",\"payload\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}}},\"operations\":{\"x\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/c\"}}}}";
+        let output = match emit_message_codec(
+            in input.as_bytes(),
+            in "Flag".as_bytes(),
+            budget(),
+            0,
+            0,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in output.as_slice(), in "pub fn decode_Flag".as_bytes())
+            && contains(in output.as_slice(), in "pub fn encode_Flag".as_bytes())
     }
     fn budget() -> JsonBudget {
         JsonBudget {
