@@ -1155,6 +1155,9 @@ struct Planner {
     tc_next: ChunkSeq[u64],
     gc_head: ChunkSeq[u32],
     gc_next: ChunkSeq[u64],
+    // Per caller, boxed coercions in their original order (index + 1).
+    co_head: ChunkSeq[u32],
+    co_next: ChunkSeq[u32],
 }
 
 fn push_rename(inout p: Planner, ctx: u32, s0: u64, s1: u64, target: u32, pass0: u8, inst: bool) {
@@ -1464,14 +1467,17 @@ fn visit(
         let name = instance(inout p, in a, in tr, inout names, in types, g.callee, in args, in evs);
         push_rename(inout p, ctx, g.s0, g.s1, name, first_pass(in a, g.callee), true);
     }
-    for ci in 0..r#out.cos.len() {
+    let mut next_coercion = u32_at(in p.co_head, w(fsym));
+    loop {
+        if next_coercion == 0 {
+            break;
+        }
+        let ci = wrapping_sub(w(next_coercion), 1);
+        next_coercion = u32_at(in p.co_next, ci);
         let co = match r#out.cos.try_get(ci) {
             Option::Some(v) => v,
             Option::None => continue,
         };
-        if co.caller != fsym {
-            continue;
-        }
         let ty = substitute(inout types, co.self_ty, in vars);
         let object = substitute(inout types, co.object, in vars);
         if mentions_generic(in a, in types, in f, ty)
@@ -1606,7 +1612,9 @@ pub fn mono_plan(
         tc_head: ChunkSeq::new[u32](),
         tc_next: ChunkSeq::new[u64](),
         gc_head: ChunkSeq::new[u32](),
-        gc_next: ChunkSeq::new[u64]()
+        gc_next: ChunkSeq::new[u64](),
+        co_head: ChunkSeq::new[u32](),
+        co_next: ChunkSeq::new[u32]()
     };
     for ci in 0..r#out.calls.len() {
         match r#out.calls.try_get(ci) {
@@ -1626,13 +1634,32 @@ pub fn mono_plan(
             Option::None => p.gc_next.push(0),
         }
     }
+    // Vtable order follows the first coercion that requests each object.
+    // Prepend in reverse so each visit observes the original sequence.
+    let mut ci = r#out.cos.len();
+    p.co_next.resize(ci, 0);
+    loop {
+        if ci == 0 {
+            break;
+        }
+        let link = n32(ci);
+        ci = wrapping_sub(ci, 1);
+        if let Option::Some(co) = r#out.cos.try_get(ci) {
+            let _ = p.co_next.try_set(ci, u32_at(in p.co_head, w(co.caller)));
+            set_by_symbol(inout p.co_head, co.caller, link);
+        }
+    }
     let empty = vars_new();
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
             Option::Some(v) => v,
             Option::None => continue,
         };
-        if !f.has_body || is_bounded(in tr, f.name) || is_stub(in tr, f.name) {
+        if is_bounded(in tr, f.name) || is_stub(in tr, f.name) {
+            set_by_symbol(inout p.plan.dropped, f.name, 1);
+            continue;
+        }
+        if !f.has_body {
             continue;
         }
         visit(inout p, in a, in tr, in r#out, inout names, inout types, 0, f.name, in empty);
@@ -1648,18 +1675,17 @@ pub fn mono_plan(
         let vars = inst_vars(in p.plan, ctx);
         visit(inout p, in a, in tr, in r#out, inout names, inout types, ctx, inst.origin, in vars);
     }
-    let Planner { plan: done, work: _w, tc_head: _a, tc_next: _b, gc_head: _c, gc_next: _d } = p;
+    let Planner {
+        plan: done,
+        work: _w,
+        tc_head: _a,
+        tc_next: _b,
+        gc_head: _c,
+        gc_next: _d,
+        co_head: _co_head,
+        co_next: _co_next,
+    } = p;
     let mut result = done;
-    for fi in 0..a.fns.len() {
-        match a.fns.try_get(fi) {
-            Option::Some(f) => {
-                if is_bounded(in tr, f.name) || is_stub(in tr, f.name) {
-                    set_by_symbol(inout result.dropped, f.name, 1);
-                }
-            },
-            Option::None => {},
-        }
-    }
     sort_renames(inout result.renames);
     result
 }
