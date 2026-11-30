@@ -1,6 +1,7 @@
-"""Discourage newly introduced structured JSON strings in Vesper tests.
+"""Check newly introduced JSON strings and nested tags in Vesper tests.
 
-Use `json{...}` and the JSON assertion helpers for values. A test that needs
+Use `json { ... }` and the JSON assertion helpers for values. Inside a JSON
+stanza, write nested objects and arrays directly. A test that needs
 the exact input bytes may put `// json-literal-allow: reason` on the literal's
 line. The reason must be nonempty. Scalar JSON and JSON fragments are checked
 only when their surrounding source identifies JSON or compares text. Fixture
@@ -11,6 +12,62 @@ load("./lib/process.axl", "capture", "scratch_dir")
 
 _ALLOW = "json-literal-allow:"
 _USAGE = "aspect ci check-json-test-policy -- --base REF [--head REF]"
+_CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+def _collection(tokens, groups, index):
+    delimiter = tokens[index][0]
+    if delimiter not in ["[", "{"]:
+        return False
+    words = [tokens[child][0] for child in groups[index]]
+    return ";" not in words and (delimiter == "[" or not words or ":" in words)
+
+def _nested_tags(tokens, allowed, lines, findings):
+    # Keep only immediate children of each group so punctuation inside a
+    # computed key, function call, block or string cannot create a JSON slot.
+    groups = {}
+    stack = []
+    collections = {}
+    closing_lines = {}
+    previous = ""
+    for i, (word, line) in enumerate(tokens):
+        if word in _CLOSE.values():
+            if stack and _CLOSE[tokens[stack[-1]][0]] == word:
+                closing_lines[stack.pop()] = line
+        else:
+            if stack:
+                groups[stack[-1]].append(i)
+            if word in _CLOSE:
+                groups[i] = []
+                stack.append(i)
+                if previous == "json" and word == "{":
+                    collections[i] = True
+        previous = word
+    for group, children in groups.items():
+        if group not in collections:
+            continue
+        is_array = tokens[group][0] == "["
+        # The stanza around a root array has a single bracketed child.
+        if len(children) == 1 and tokens[children[0]][0] == "[" and _collection(tokens, groups, children[0]):
+            collections[children[0]] = True
+        start = 0 if is_array else None
+        for end in range(len(children) + 1):
+            word = tokens[children[end]][0] if end < len(children) else ","
+            if word == ":" and not is_array and start == None:
+                start = end + 1
+            if word != ",":
+                continue
+            if start != None and start < end:
+                first = children[start]
+                value, line = tokens[first]
+                if end == start + 1 and _collection(tokens, groups, first):
+                    collections[first] = True
+                elif end == start + 2 and value == "json":
+                    body = children[start + 1]
+                    delim, opener = tokens[body]
+                    if delim == "{" and not any([row in allowed for row in [line, opener, closing_lines.get(body)]]):
+                        finding = "redundant nested json tag: " + lines[line].strip()
+                        findings[finding] = findings.get(finding, 0) + 1
+            start = end + 1 if is_array else None
 
 def _json_fragment(text):
     # A quoted member name followed by a colon is a recognizable JSON
@@ -39,12 +96,16 @@ def _findings(source, fixture = False):
     depth = 0
     test_depth = -1
     pending_test = False
-    block_comment = False
+    block_comment = 0
     in_string = False
+    string_end = '"'
+    raw_string = False
     escaped = False
     literal = ""
     literal_context = ""
     lines = source.splitlines()
+    tokens = []
+    allowed = {}
     for line_index in range(len(lines)):
         line = lines[line_index]
         stripped = line.strip()
@@ -59,39 +120,63 @@ def _findings(source, fixture = False):
         literals = []
         comment = ""
         opened = False
-        skip = False
+        skip_to = 0
         for index in range(len(line)):
-            if skip:
-                skip = False
+            if index < skip_to:
                 continue
             c = line[index]
             if block_comment:
-                if line[index:index + 2] == "*/":
-                    block_comment = False
-                    skip = True
+                if line[index:index + 2] in ["/*", "*/"]:
+                    block_comment += 1 if c == "/" else -1
+                    skip_to = index + 2
                 continue
             if in_string:
                 literal += c
                 if escaped:
                     escaped = False
-                elif c == "\\":
+                elif c == "\\" and not raw_string:
                     escaped = True
-                elif c == '"':
+                elif line[index:index + len(string_end)] == string_end:
                     in_string = False
-                    literals.append((literal, literal_context))
+                    skip_to = index + len(string_end)
+                    literals.append((literal if not raw_string and string_end == '"' else json.encode(literal[1:-1]), literal_context))
                 continue
             if line[index:index + 2] == "//":
                 comment = line[index + 2:]
                 break
             if line[index:index + 2] == "/*":
-                block_comment = True
-                skip = True
+                block_comment = 1
+                skip_to = index + 2
                 continue
-            if c == '"':
+            raw_hashes = None
+            if c == "r":
+                for end in range(index + 1, len(line)):
+                    if line[end] != "#":
+                        if line[end] == '"':
+                            raw_hashes = line[index + 1:end]
+                        break
+            if c == '"' or raw_hashes != None:
                 in_string = True
                 literal = '"'
                 literal_context = line[:index].lower()
-            elif c == "{":
+                raw_string = raw_hashes != None
+                string_end = '"' + raw_hashes if raw_string else ('"""' if line[index:index + 3] == '"""' else '"')
+                skip_to = index + (2 + len(raw_hashes) if raw_string else len(string_end))
+                if active:
+                    tokens.append(('"', line_index))
+            elif c.isalnum() or c == "_":
+                skip_to = index + 1
+                for end in range(skip_to, len(line)):
+                    if not (line[end].isalnum() or line[end] == "_"):
+                        break
+                    skip_to = end + 1
+                if active:
+                    tokens.append((line[index:skip_to], line_index))
+            elif not c.isspace() and active:
+                word = "::" if line[index:index + 2] == "::" else c
+                tokens.append((word, line_index))
+                skip_to = index + len(word)
+            if c == "{":
                 depth += 1
                 if pending_test and test_depth < 0 and not opened:
                     test_depth = depth
@@ -107,6 +192,8 @@ def _findings(source, fixture = False):
                 if following.startswith("// " + _ALLOW):
                     comment = following[3:]
             allow = _ALLOW in comment
+            if allow:
+                allowed[line_index] = True
             reason = comment.split(_ALLOW, 1)[1].strip() if allow else ""
             if allow and not reason:
                 findings["empty json-literal-allow reason: " + stripped] = findings.get("empty json-literal-allow reason: " + stripped, 0) + 1
@@ -129,6 +216,7 @@ def _findings(source, fixture = False):
             test_depth = -1
         if in_string:
             literal += "\n"
+    _nested_tags(tokens, allowed, lines, findings)
     return findings
 
 def _inspect(ctx, root, base, head):
@@ -165,15 +253,15 @@ def _run(ctx):
     base = capture(ctx, "git", ["merge-base", base, head], root).strip()
     failures = _inspect(ctx, root, base, head)
     for path, literal in failures:
-        ctx.std.io.stderr.write("%s: use json/expect_json helpers or add // json-literal-allow: reason: %s\n" % (path, literal))
+        ctx.std.io.stderr.write("%s: use json { ... } with bare nested collections and expect_json helpers or add // json-literal-allow: reason: %s\n" % (path, literal))
     if failures:
         return 1
-    ctx.std.io.stdout.write("No new structured JSON strings in Vesper tests\n")
+    ctx.std.io.stdout.write("No new JSON string literals or redundant nested tags in Vesper tests\n")
     return 0
 
 check_json_test_policy = task(
     kind = "check-json-test-policy", group = ["ci"],
-    summary = "Check new Vesper test JSON literals",
+    summary = "Check new Vesper test JSON literals and nested tags",
     implementation = _run,
     args = {"tool_args": args.trailing_var_args(description = _USAGE)},
 )
@@ -200,11 +288,45 @@ def _test(ctx):
     fragment = 'test {\n fn test_fragment() { out.contains(in "\\\"status\\\":\\\"ready\\\""); }\n}\n'
     allowed_fragment = fragment.replace('); }', '); // json-literal-allow: exact protocol bytes\n }')
     ordinary = 'test {\n fn test_words() { let expected = "true"; let number = "42"; }\n}\n'
-    constructed = 'test {\n fn test_value() { let v = json{ "200": "null" }; json_field(inout out, in "x", in "33"); }\n}\n'
+    constructed = 'test {\n fn test_value() { let v = json { "200": "null" }; json_field(inout out, in "x", in "33"); }\n}\n'
     if len(_findings(scalar)) != 1 or len(_findings(fragment)) != 1 or _findings(allowed_fragment) or _findings(ordinary) or _findings(constructed):
         fail("scalar or fragment classification failed")
     if len(_findings(outside, True)) != 1 or _findings(outside):
         fail("standalone fixture scope was not respected")
+    nested = '''test {
+        fn test_tag() {
+            let document = json {
+                "address": json
+                    { "city": "Oslo" },
+                "children": [{ "entry": json{} }, json { [json {}] }]
+            };
+        }
+    }'''
+    if sorted(_findings(nested).values()) != [1, 3]:
+        fail("expected four redundant tags in nested object and array value slots")
+    keep = '''test {
+        fn test_expressions() {
+            let value = json {
+                "direct": { "items": [1, 2] },
+                "call": build(json { "x": 1 }),
+                "suffixed": json { "x": 1 }.to_string(),
+                "block": { let x = json {}; x },
+                "block_array": { [json {}] },
+                key::name(): different_json { "x": 1 },
+                "qualified": package::json { "x": 1 },
+                "text": r#"ignore: json {"x": json {}}"#,
+                "allowed": json { // json-literal-allow: explicit tag fixture
+                    "x": 1
+                }
+            };
+            /* outer /* inner */ json { "fake": json {} } */
+        }
+    }'''
+    if _findings(keep):
+        fail("unrelated expressions, comments, strings or allowed nested tags were classified as redundant: %s" % _findings(keep))
+    outside_tag = 'fn value() { let v = json { "x": json {} }; }'
+    if _findings(outside_tag) or not _findings(outside_tag, True):
+        fail("redundant nested tag checks must use test and fixture scope")
     root = scratch_dir(ctx, "vesper-json-test-policy-")
     capture(ctx, "git", ["init", "--quiet"], root)
     file = ctx.std.fs.create(root + "/fixture.ves")

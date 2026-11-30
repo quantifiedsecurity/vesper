@@ -875,7 +875,7 @@ fn empty_surface() -> P {
 //     len, nonassoc, emits first or NONE, len, rule first, count, key
 //     first, count, import
 //   rule rows (RW): pattern first, len, head start, end, template first,
-//     len, span start, end, tail, spaced brace offset or NONE
+//     len, span start, end, tail, spaced brace
 //   key rows: first, len
 const DW: u64 = 14;
 const RULE_SPACED_BRACE: u64 = 9;
@@ -1193,13 +1193,7 @@ fn record_definition(
         let next = w64(in pat_leaves, inc(head_index));
         let spaced_brace = leaf_is(in cst, in src, next, in "{")
             && leaf_e(in cst, head) < leaf_s(in cst, next);
-        registry.rules.push(
-            if spaced_brace {
-                sub(leaf_s(in cst, next), inc(pat_start))
-            } else {
-                NONE
-            }
-        );
+        registry.rules.push(if spaced_brace { 1 } else { 0 });
     }
     let name_first = pool_push(
         inout registry,
@@ -2764,7 +2758,7 @@ fn expand_call(
     let mut compatible = fits_sort(in registry, kind, def);
     if spaced_tag {
         for i in 0..df(in registry, def, 10) {
-            if rf(in registry, def_rule(in registry, def, i), RULE_SPACED_BRACE) != NONE {
+            if rf(in registry, def_rule(in registry, def, i), RULE_SPACED_BRACE) == 1 {
                 compatible = true;
                 break;
             }
@@ -2854,8 +2848,7 @@ fn expand_call(
     let mut tail = ChunkSeq::new[u8]();
     for rule_index in 0..df(in registry, def, 10) {
         let rule = def_rule(in registry, def, rule_index);
-        let brace = rf(in registry, rule, RULE_SPACED_BRACE);
-        if spaced_tag && brace == NONE {
+        if spaced_tag && rf(in registry, rule, RULE_SPACED_BRACE) == 0 {
             continue;
         }
         let rule_tail = rf(in registry, rule, 8) == 1;
@@ -2876,7 +2869,6 @@ fn expand_call(
             in registry,
             rule,
             alias,
-            kind == N_TAGGED_LITERAL,
             in state.src,
             key_start,
             key_end
@@ -4288,26 +4280,17 @@ fn invocation_pattern(
     in registry: Reg,
     rule: u64,
     alias: bool,
-    adjacent: bool,
     in source: ChunkSeq[u8],
     key_start: u64,
     key_end: u64
 ) -> ChunkSeq[u8] {
     let pattern = pool_text(in registry, rf(in registry, rule, 0), rf(in registry, rule, 1));
-    let brace = rf(in registry, rule, RULE_SPACED_BRACE);
-    let remove_gap = adjacent && brace != NONE;
-    if !alias && !remove_gap {
+    if !alias {
         return pattern;
     }
-    let head_end = rf(in registry, rule, 3);
-    let mut adjusted = if alias {
-        let mut named = range_of(in pattern, 0, rf(in registry, rule, 2));
-        cat_range(inout named, in source, key_start, key_end);
-        named
-    } else {
-        range_of(in pattern, 0, head_end)
-    };
-    cat_range(inout adjusted, in pattern, if remove_gap { brace } else { head_end }, pattern.len());
+    let mut adjusted = range_of(in pattern, 0, rf(in registry, rule, 2));
+    cat_range(inout adjusted, in source, key_start, key_end);
+    cat_range(inout adjusted, in pattern, rf(in registry, rule, 3), pattern.len());
     adjusted
 }
 
@@ -4326,15 +4309,7 @@ fn bootstrap_select(
         if rf(in registry, rule, 8) != 0 {
             return Option::None;
         }
-        let pattern = invocation_pattern(
-            in registry,
-            rule,
-            alias,
-            true,
-            in source,
-            key_start,
-            key_end
-        );
+        let pattern = invocation_pattern(in registry, rule, alias, in source, key_start, key_end);
         let matched = match_bootstrap_scalar_encoded(in pattern, in invocation, work);
         let status = w64(in matched, 0);
         work = w64(in matched, 1);
@@ -5013,6 +4988,20 @@ pub fn expand_module(
 }
 
 test {
+    fn test_bootstrap_respects_braced_tag_rule_spacing() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        cat(
+            inout source,
+            in "sugar answer: tag { rule (answer {}) => {0} rule (answer{}) => {42} } pub fn sample() -> u64 { answer{} }"
+        );
+        let expanded = match expand_bootstrap_module(in source, in imports_none()) {
+            Result::Ok(output) => output,
+            Result::Err(_) => return false,
+        };
+        let suffix = "(42) }".as_bytes();
+        let end = expanded.source.len();
+        end >= suffix.len() && range_is(in expanded.source, sub(end, suffix.len()), end, in suffix)
+    }
     fn test_bootstrap_tag_keeps_its_expression_precedence() -> bool {
         let mut source = ChunkSeq::new[u8]();
         cat(

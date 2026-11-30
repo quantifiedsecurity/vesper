@@ -1781,10 +1781,10 @@ const SURFACE_CASES: &[&str] = &[
     "fn f() -> i64 { x = a .+ b |> g() }",
     "fn f() -> i64 { -a .+ b }",
     "fn f() -> i64 { sql\"select 1\" }",
-    "fn f() -> i64 { json{ a: 1 } }",
-    "fn f() -> i64 { json {a} }",
-    "fn f() -> i64 { if json{ a } { } }",
-    "fn f() -> i64 { g(json{ a }) }",
+    "fn f() -> i64 { bits{ a: 1 } }",
+    "fn f() -> i64 { bits {a} }",
+    "fn f() -> i64 { if bits{ a } { } }",
+    "fn f() -> i64 { g(bits{ a }) }",
     "macro twice(x: Expr) -> expr { x + x }\nfn f() -> i64 { twice!(3) }",
     "macro twice(x: Expr -> expr { x }",
     "macro twice(x: Expr) -> expr { x",
@@ -1795,7 +1795,7 @@ const SURFACE_CASES: &[&str] = &[
     "fn f() { if twice!(x) { } }",
     "fn f() { for x in a |> g(_) { } }",
     "fn f() { for x in 0..n |> g(_) { } }",
-    "fn f() -> i64 { [measure { 1 }, json{ 2 }] }",
+    "fn f() -> i64 { [measure { 1 }, bits{ 2 }] }",
     "fn f() -> i64 { (measure { 1 }, 2) }",
     "fn f() -> i64 { xs[measure { 0 }] }",
     "fn f() -> i64 { xs[a..measure { 0 }] }",
@@ -1927,7 +1927,7 @@ const SURFACE_FRAGMENTS: &[&str] = &[
     "ghost",
     "infix(",
     "emits",
-    "json{",
+    "bits{",
     "sql\"q\"",
     "with_lock m {",
     "retry 3 {",
@@ -2050,7 +2050,7 @@ fn surface_profile_matches_under_explicit_limits() {
     // Template scopes at the depth limit: nested phrase bodies, tagged
     // payloads and phrase operands are blocks there.
     let phrases = format!("fn f() {{ {} }}", "with_lock m { ".repeat(70));
-    let tagged = format!("fn f() {{ {} }}", "json{ ".repeat(70));
+    let tagged = format!("fn f() {{ {} }}", "bits{ ".repeat(70));
     let heads = format!("fn f() {{ {} }}", "retry (g(".repeat(45));
     for source in [deep.as_str(), &phrases, &tagged, &heads, &many] {
         if let Some(d) = compare_template(source) {

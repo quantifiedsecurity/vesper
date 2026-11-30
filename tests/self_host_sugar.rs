@@ -1753,6 +1753,15 @@ fn nested_tag_values_match_in_an_imported_alias() {
     let rust = rust_expand_program(&program, true);
     assert!(matches!(rust, Expansion::Expanded { .. }), "{rust:?}");
     assert_eq!(rust, vesper_expand_program(&program, true));
+    let adjacent = Program {
+        source: r#"fn f() { let x = json{ "city": "Oslo" }; }"#.into(),
+        imports: vec![("json".into(), definition.into())],
+        visible: vec![0],
+        ..Default::default()
+    };
+    let rust = rust_expand_program(&adjacent, true);
+    assert!(matches!(rust, Expansion::Diagnostic { .. }), "{rust:?}");
+    assert_eq!(rust, vesper_expand_program(&adjacent, true));
 }
 
 /// Caller hygiene on a source with one expansion and many distinct names:

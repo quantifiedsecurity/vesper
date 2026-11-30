@@ -237,6 +237,8 @@ pub fn find(in map: DecodedMap, offset: u64) -> Option[Entry] {
 test {
     use self::{JsonBudget};
     use self::schema_origins::{emit_mapped_record};
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, json};
 
     fn budget() -> JsonBudget {
         JsonBudget {
@@ -251,7 +253,7 @@ test {
     }
 
     fn test_map_round_trip_and_navigation() -> bool {
-        let schema = "{\"Item\":{\n\"type\":\"object\",\n\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}";
+        let schema = "{\"Item\":{\n\"type\":\"object\",\n\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}"; // json-literal-allow: source line and column mapping
         let record = match emit_mapped_record(
             in schema.as_bytes(),
             in "#%2FItem".as_bytes(),
@@ -287,36 +289,46 @@ test {
     }
 
     fn test_rejects_corruption_and_budgets() -> bool {
-        let schema = "{\"type\":\"object\",\"properties\":{}}";
-        let record = match emit_mapped_record(
-            in schema.as_bytes(),
-            in "#".as_bytes(),
-            in "/in/a.json".as_bytes(),
-            in "Item".as_bytes(),
-            budget(),
-            0,
-            128,
-            8,
-            512,
-            512
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
-        if encode(in record, 1) != Option::None {
-            return false;
+        handle Fail[Error] in {
+            let value = json {
+                "type": "object",
+                "properties": {}
+            };
+            let mut schema = ChunkSeq::new[u8]();
+            value.write_json(inout schema);
+            let record = match emit_mapped_record(
+                in schema.as_slice(),
+                in "#".as_bytes(),
+                in "/in/a.json".as_bytes(),
+                in "Item".as_bytes(),
+                budget(),
+                0,
+                128,
+                8,
+                512,
+                512
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if encode(in record, 1) != Option::None {
+                return false;
+            }
+            let mut bytes = match encode(in record, 512) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if decode(in bytes.as_slice(), record.source.len(), 512, 0) != Option::None
+                || decode(in bytes.as_slice(), 0, 512, 1) != Option::None
+            {
+                return false;
+            }
+            bytes.push(0);
+            decode(in bytes.as_slice(), record.source.len(), 512, 1) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
         }
-        let mut bytes = match encode(in record, 512) {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
-        if decode(in bytes.as_slice(), record.source.len(), 512, 0) != Option::None
-            || decode(in bytes.as_slice(), 0, 512, 1) != Option::None
-        {
-            return false;
-        }
-        bytes.push(0);
-        decode(in bytes.as_slice(), record.source.len(), 512, 1) == Option::None
     }
 
     fn test_rejects_noncanonical_varint_and_unsafe_path() -> bool {

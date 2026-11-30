@@ -78,7 +78,7 @@ impl SugarSourceSpan {
 struct Rule {
     pattern: String,
     head_span: Span,
-    spaced_brace: Option<usize>,
+    spaced_brace: bool,
     template: String,
     span: Span,
     tail: bool,
@@ -245,13 +245,10 @@ fn read_definition(
             ));
         }
         rules.push(Rule {
-            spaced_brace: words
-                .next()
-                .filter(|next| {
-                    next.kind().0 == K::LBrace as u16
-                        && head.text_range().end() < next.text_range().start()
-                })
-                .map(|brace| usize::from(brace.text_range().start()) - range(&pattern).start - 1),
+            spaced_brace: words.next().is_some_and(|next| {
+                next.kind().0 == K::LBrace as u16
+                    && head.text_range().end() < next.text_range().start()
+            }),
             pattern: text,
             head_span: usize::from(head.text_range().start()) - range(&pattern).start - 1
                 ..usize::from(head.text_range().end()) - range(&pattern).start - 1,
@@ -866,7 +863,7 @@ pub fn rust_expand_sugar(
             let spaced_tag =
                 def.sort == "tag" && matches!(node.kind(), parser::SUGAR_EXPR | parser::SUGAR_STMT);
             let compatible = fits_sort(node.kind(), &def.sort)
-                || spaced_tag && def.rules.iter().any(|rule| rule.spaced_brace.is_some());
+                || spaced_tag && def.rules.iter().any(|rule| rule.spaced_brace);
             if !compatible {
                 return Err(diag(
                     format!(
@@ -904,7 +901,7 @@ pub fn rust_expand_sugar(
             let mut chosen = None;
             let mut tail_end = None;
             for rule in &def.rules {
-                if spaced_tag && rule.spaced_brace.is_none() {
+                if spaced_tag && !rule.spaced_brace {
                     continue;
                 }
                 let tail = if rule.tail {
@@ -920,13 +917,6 @@ pub fn rust_expand_sugar(
                     None
                 };
                 let mut pattern = Cow::Borrowed(rule.pattern.as_str());
-                if node.kind() == parser::TAGGED_LITERAL
-                    && let Some(brace) = rule.spaced_brace
-                {
-                    pattern
-                        .to_mut()
-                        .replace_range(rule.head_span.end..brace, "");
-                }
                 if alias {
                     pattern.to_mut().replace_range(rule.head_span.clone(), &key);
                 }

@@ -1,10 +1,11 @@
 # JSON construction and assertions
 
 Import `json`, `JsonNull`, `expect_json_exact`, and `expect_json_includes`
-from `@vesper/serde::json`. The tag produces an owned `Value`. Object keys
+from `@vesper/serde::json`. Write a space between `json` and its opening
+brace. The tag produces an owned `Value`. Object keys
 are string expressions and values can be strings, booleans, u8, u32, u64,
 i64, finite binary64 numbers,
-`JsonNull {}`, or other JSON values. The array form is `json{ [a, b] }`.
+`JsonNull {}`, or other JSON values. The array form is `json { [a, b] }`.
 
 ```vesper
 let user = json {
@@ -23,7 +24,7 @@ name, raise a parse error. To read a response use
 `parse_json(in bytes, limits)`. To serialize, import the `JsonWrite` trait
 and call `value.write_json(inout bytes)`.
 
-Use `json{ value }` for a scalar. Inside a JSON object or array, write
+Use `json { value }` for a scalar. Inside a JSON object or array, write
 nested objects as `{ ... }` and arrays as `[ ... ]`. For a collection
 with a runtime size, start with
 `json_object()` or `json_array()`, append with `json_field` or `json_push`,
@@ -48,7 +49,8 @@ decoded contents. The comparison helpers do not meter work independently;
 bound untrusted input and token counts through `Limits` before parsing.
 
 The JSON test policy checks newly added valid object and array literals in
-Vesper tests and fixture programs under `tests/fixtures`. It also checks
+Vesper tests and fixture programs under `tests/fixtures`. It flags redundant
+`json` tags on nested field values and array elements. It also checks
 scalars and fragments when their context identifies them as JSON. When a test
 needs literal bytes, add a same-line comment such as
 `// json-literal-allow: checks canonical encoding`. The formatter may move it
