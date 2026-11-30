@@ -1,0 +1,118 @@
+use @vesper/verify-source::{check_boolean_file, check_zero_argument as check_zero};
+use @vesper/verify-source::boolean_contract::{erase_checked, prepare, Preparation};
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID};
+
+test {
+    fn test_boolean_binders_and_shadowing() -> bool {
+        check_boolean_file(
+            in "@proof fn p(x:bool) ensures forall(|x:bool| exists(|y:bool| y == x)) {}",
+            512
+        )
+            == VERIFIED
+            && check_boolean_file(in "@proof fn p() ensures forall(|x:bool| x) {}", 512) == REFUTED
+            && check_boolean_file(in "@proof fn p() ensures exists(|a:bool,b:bool| a != b) {}", 512)
+                == VERIFIED
+    }
+    fn test_invalid_binders_and_old() -> bool {
+        check_boolean_file(in "@proof fn p() ensures forall(|x:Int| true) {}", 512) == INVALID
+            && check_boolean_file(in "@proof fn p() ensures exists(|x:bool,x:bool| x) {}", 512)
+                == INVALID
+            && check_boolean_file(in "fn p()->bool ensures old(result) {true}", 512) == INVALID
+            && check_boolean_file(in "@proof fn p(old:bool) ensures old(true) {}", 512) == INVALID
+    }
+    fn test_implication_and_pre_state() -> bool {
+        check_boolean_file(in "@proof fn p() ensures false ==> false ==> false {}", 512) == VERIFIED
+            && check_boolean_file(in "@proof fn p() ensures false == > true {}", 512) == INVALID
+            && check_boolean_file(
+                in "fn id(x:bool)->bool ensures forall(|y:bool| y == x ==> y == result) ensures old(x) == result {x}",
+                2048
+            )
+                == VERIFIED
+    }
+
+    fn test_prepare_distinguishes_ordinary_tokens() -> bool {
+        match prepare(
+            in "use @logic/core::p; fn requires() -> bool { /* ensures */ true }".as_bytes(),
+            512
+        ) {
+            Preparation::OrdinarySource => {},
+            _ => return false,
+        }
+        match prepare(in "fn invalid() -> bool ensures result {false}".as_bytes(), 512) {
+            Preparation::RejectedContract => true,
+            _ => false,
+        }
+    }
+    fn test_prepare_keeps_source_offsets() -> bool {
+        let src = "@logic fn yes()->bool {true}\r\nfn answer()->bool\nensures\nresult {true}";
+        match prepare(in src.as_bytes(), 512) {
+            Preparation::CheckedExecutable(text) => {
+                let a = src.as_bytes();
+                let b = text.as_bytes();
+                if a.len() != b.len() {
+                    return false;
+                }
+                for i in 0..a.len() {
+                    let c = a.try_get(i).unwrap_or(0);
+                    if (c == 10 || c == 13) && a.try_get(i) != b.try_get(i) {
+                        return false;
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+    fn test_erased_proof_and_logic() -> bool {
+        let erased = match erase_checked(
+            in "@logic fn flip(x: bool) -> bool {!x} @proof fn involution(x: bool) ensures flip(flip(x)) == x {} fn yes() -> bool ensures result {true}",
+            2048
+        ) {
+            Option::Some(text) => text,
+            Option::None => return false,
+        };
+        // The ordinary frontend can lower the output without ghost items.
+        check_zero(in erased.as_str(), in "yes", true, 512) == VERIFIED
+    }
+    fn test_checked_and_refuted_ghost_lemmas() -> bool {
+        check_boolean_file(in "@proof fn identity(x:bool) -> Unit requires x ensures x {}", 512)
+            == VERIFIED
+            && check_boolean_file(in "@proof fn invalid(x:bool) ensures x {}", 512) == REFUTED
+            && check_boolean_file(in "@proof fn invalid() ensures result {}", 512) == INVALID
+    }
+    fn test_reject_nonempty_unsupported_proof_body() -> bool {
+        check_boolean_file(in "@proof fn bad() ensures true { assume(false); }", 512) == INVALID
+    }
+    fn test_local_logic_and_nested_calls() -> bool {
+        check_boolean_file(
+            in "@logic(closed) fn same(x: bool,y: bool) -> bool {x == y} @logic(open) pub fn present(x: bool) -> bool {same(x,true)} fn id(x: bool) -> bool requires present(x) ensures same(result,x) {x}",
+            2048
+        )
+            == VERIFIED
+    }
+    fn test_logic_postcondition_refuted() -> bool {
+        check_boolean_file(
+            in "@logic fn neg(x: bool) -> bool {!x} fn id(x: bool) -> bool ensures neg(result) {x}",
+            1024
+        )
+            == REFUTED
+    }
+    fn test_reject_effectful_recursive_and_escaping_logic() -> bool {
+        check_boolean_file(in "@logic fn bad(x: bool) -> bool {bad(x)}", 512) == INVALID
+            && check_boolean_file(in "@logic fn bad(x: bool) -> bool {foo(x)}", 512) == INVALID
+            && check_boolean_file(
+                in "@logic fn pred(x: bool) -> bool {x} fn bad(x: bool) -> bool ensures result {pred(x)}",
+                512
+            )
+                == INVALID
+    }
+    fn test_reject_wrong_arity_and_duplicate_definition() -> bool {
+        check_boolean_file(in "@logic fn f(x:bool)->bool{x} fn g()->bool ensures f() {true}", 512)
+            == INVALID
+            && check_boolean_file(
+                in "@logic fn f()->bool{true} fn f()->bool ensures true {true}",
+                512
+            )
+                == INVALID
+    }
+}

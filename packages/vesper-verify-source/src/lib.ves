@@ -10,13 +10,14 @@ use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/coma::{ATOM, NOT, AND, OR, IMPLIES};
 use @vesper/coma::recipe::formula_new;
 use @vesper/coma::recipe::Formula;
-use @vesper/coma::contract::INVALID;
+use @vesper/coma::contract::{INVALID, check as check_contract};
 use @vesper/coma::place_control::check_boolean_result_with_roots;
 use @vesper/coma::place_diamond::check as check_diamond;
 use @vesper/coma::place_diamond::check_general as check_general_diamond;
 use @vesper/coma::place_dag::check as check_dag;
 use @vesper/coma::recipe::branch;
 
+pub const DEFAULT_SEARCH_BUDGET: u64 = 4096;
 pub const MAX_BOOLEAN_PARAMETERS: u64 = 5;
 const PARAMETER_WORDS: u64 = 6;
 const PARAM_PASS_OFFSET: u64 = 1;
@@ -172,19 +173,7 @@ pub fn check_lowered_table(
         formula.a.push(0);
         formula.b.push(0);
     }
-    // A fresh atom provides explicit true and false even for arity zero.
-    let fresh = formula.tags.len();
-    formula.tags.push(ATOM);
-    formula.a.push(0);
-    formula.b.push(0);
-    let truth = formula.tags.len();
-    formula.tags.push(IMPLIES);
-    formula.a.push(fresh);
-    formula.b.push(fresh);
-    let falsity = formula.tags.len();
-    formula.tags.push(NOT);
-    formula.a.push(truth);
-    formula.b.push(0);
+    let (truth, falsity) = boolean_constants(inout formula);
     let expected = match table_formula(inout formula, in root_nodes, table, truth, falsity) {
         Option::Some(value) => value,
         Option::None => return INVALID,
@@ -254,6 +243,49 @@ pub fn check_lowered_table(
         expected,
         budget
     )
+}
+
+fn boolean_constants(inout formula: Formula) -> (u64, u64) {
+    // A fresh atom provides explicit true and false even for arity zero.
+    let fresh = formula.tags.len();
+    formula.tags.push(ATOM);
+    formula.a.push(0);
+    formula.b.push(0);
+    let truth = formula.tags.len();
+    formula.tags.push(IMPLIES);
+    formula.a.push(fresh);
+    formula.b.push(fresh);
+    let falsity = formula.tags.len();
+    formula.tags.push(NOT);
+    formula.a.push(truth);
+    formula.b.push(0);
+    (truth, falsity)
+}
+
+// Check a ghost lemma directly on its Boolean parameters. Both the
+// inhabited-precondition check and the implication use the contract kernel.
+pub fn check_boolean_lemma(arity: u64, pre: u64, goal: u64, budget: u64) -> u64 {
+    if arity > MAX_BOOLEAN_PARAMETERS {
+        return INVALID;
+    }
+    let mut formula = formula_new();
+    let mut nodes = ChunkSeq::new[u64]();
+    for i in 0..arity {
+        nodes.push(formula.tags.len());
+        formula.tags.push(ATOM);
+        formula.a.push(0);
+        formula.b.push(0);
+    }
+    let (truth, falsity) = boolean_constants(inout formula);
+    let requires = match table_formula(inout formula, in nodes, pre, truth, falsity) {
+        Option::Some(v) => v,
+        Option::None => return INVALID,
+    };
+    let ensures = match table_formula(inout formula, in nodes, goal, truth, falsity) {
+        Option::Some(v) => v,
+        Option::None => return INVALID,
+    };
+    check_contract(in formula.tags, in formula.a, in formula.b, requires, ensures, budget)
 }
 
 fn table_formula(

@@ -2,6 +2,7 @@
 // as the self-hosted frontend. Only parsed contract tokens are erased from
 // the executable input to Place IR lowering. Byte offsets stay unchanged.
 use @vesper/front::Tokens;
+use @vesper-std/bytes::views::find;
 use @vesper/front::lex::{
     lex_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end, token_sym,
     trivia_kind
@@ -10,28 +11,56 @@ use @vesper/front::diag::diags_new;
 use @vesper/front::util::{byte, w32, shl as shift};
 use @vesper/front::kinds::{
     k_lower, k_fn, k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_arrow, k_colon, k_comma, k_true,
-    k_false, k_eof, k_bang, k_eq_eq, k_ne, k_and, k_or
+    k_false, k_gt, k_pipe, k_eof, k_semi, k_bang, k_eq_eq, k_ne, k_and, k_or
 };
 use @vesper/coma::contract::{INVALID, VERIFIED, VACUOUS, UNKNOWN, REFUTED};
-use self::{MAX_BOOLEAN_PARAMETERS, check_lowered_table};
+use self::{MAX_BOOLEAN_PARAMETERS, check_lowered_table, check_boolean_lemma};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/check-lower-input::lowered_from_source;
 
+const MAX_BINDER_EVALUATIONS: u64 = 256;
+const UNIVERSAL: Str = "forall";
+const EXISTENTIAL: Str = "exists";
+const PRE_STATE: Str = "old";
 const MAX_DEPTH: u64 = 64;
-const OR_PRECEDENCE: u64 = 1;
-const AND_PRECEDENCE: u64 = 2;
-const EQUALITY_PRECEDENCE: u64 = 3;
+const IMPLICATION_PRECEDENCE: u64 = 1;
+const OR_PRECEDENCE: u64 = 2;
+const AND_PRECEDENCE: u64 = 3;
+const EQUALITY_PRECEDENCE: u64 = 4;
 const ALL: u64 = 18446744073709551615;
 const SPACE: u8 = 32;
+const CR: u8 = 13;
+const LF: u8 = 10;
+
+fn erase_span(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
+    for i in start..end {
+        let current = bytes.try_get(i).unwrap_or(SPACE);
+        if current != CR && current != LF {
+            let ok = bytes.try_set(i, SPACE);
+        }
+    }
+}
 const REQUIRES: Str = "requires";
 const ENSURES: Str = "ensures";
 const RESULT: Str = "result";
+
+copy struct Logic {
+    symbol: u32,
+    arity: u64,
+    table: u64
+}
 
 struct Parser {
     tokens: Tokens,
     pos: u64,
     last_end: u64,
     params: ChunkSeq[u32],
+    declared: ChunkSeq[u32],
+    ghost_names: ChunkSeq[u32],
+    bound_names: ChunkSeq[u32],
+    bound_values: ChunkSeq[bool],
+    binder_budget: u64,
+    logic: ChunkSeq[Logic],
     rows: u64,
     domain: u64,
 }
@@ -61,8 +90,12 @@ fn take(inout p: Parser, k: u8) -> bool {
     true
 }
 fn spells(in p: Parser, in src: Slice[u8], in word: Str) -> bool {
-    let start = w32(in p.tokens.start, p.pos);
-    let end = token_end(in p.tokens, p.pos);
+    token_spells(in p.tokens, p.pos, in src, in word)
+}
+
+fn token_spells(in tokens: Tokens, pos: u64, in src: Slice[u8], in word: Str) -> bool {
+    let start = w32(in tokens.start, pos);
+    let end = token_end(in tokens, pos);
     let bytes = word.as_bytes();
     if end < start || wrapping_sub(end, start) != bytes.len() {
         return false;
@@ -115,7 +148,7 @@ fn expression(
             Option::None => return Option::None,
         }
     } else if take(inout p, k_l_paren()) {
-        let v = match expression(inout p, in src, post, OR_PRECEDENCE, next) {
+        let v = match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, next) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -130,36 +163,101 @@ fn expression(
             return Option::None;
         }
         let sym = token_sym(in p.tokens, p.pos);
-        let mut found = false;
-        let mut bits: u64 = 0;
-        for i in 0..p.params.len() {
-            if p.params.try_get(i).unwrap_or(0) == sym {
-                found = true;
-                for row in 0..p.rows {
-                    if row & shl(1, i) != 0 {
-                        bits = bits | shl(1, row);
+        let universal = spells(in p, in src, in UNIVERSAL);
+        let existential = spells(in p, in src, in EXISTENTIAL);
+        let old = spells(in p, in src, in PRE_STATE);
+        advance(inout p);
+        if take(inout p, k_l_paren()) {
+            for i in 0..p.params.len() {
+                if p.params.try_get(i) == Option::Some(sym) {
+                    return Option::None;
+                }
+            }
+            for i in 0..p.bound_names.len() {
+                if p.bound_names.try_get(i) == Option::Some(sym) {
+                    return Option::None;
+                }
+            }
+            if universal || existential {
+                match quantified(inout p, in src, post, next, universal) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                }
+            } else if old {
+                if !post {
+                    return Option::None;
+                }
+                let pred = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, next) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if !take(inout p, k_r_paren()) {
+                    return Option::None;
+                }
+                pred
+            } else {
+                match logic_call(inout p, in src, post, next, sym) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                }
+            }
+        } else {
+            let mut found = false;
+            let mut bits: u64 = 0;
+            for i in 0..p.params.len() {
+                if p.params.try_get(i).unwrap_or(0) == sym {
+                    found = true;
+                    for row in 0..p.rows {
+                        if row & shl(1, i) != 0 {
+                            bits = bits | shl(1, row);
+                        }
                     }
                 }
             }
+            let mut n = p.bound_names.len();
+            while n > 0 {
+                n = wrapping_sub(n, 1);
+                if p.bound_names.try_get(n) == Option::Some(sym) {
+                    found = true;
+                    bits = if p.bound_values.try_get(n).unwrap_or(false) {
+                        p.domain
+                    } else {
+                        0
+                    };
+                    break;
+                }
+            }
+            if !found {
+                return Option::None;
+            }
+            bits | shl(bits, p.rows)
         }
-        if !found {
-            return Option::None;
-        }
-        advance(inout p);
-        bits | shl(bits, p.rows)
     };
     loop {
         let op = kind(in p);
-        let rank = precedence(op);
+        // The ordinary lexer emits adjacent == and > for spec implication.
+        let following = wrapping_add(p.pos, 1);
+        let implies = op == k_eq_eq() && p.tokens.kind.try_get(following) == Option::Some(k_gt());
+        let rank = if implies {
+            IMPLICATION_PRECEDENCE
+        } else {
+            precedence(op)
+        };
         if rank < minimum {
             return Option::Some(value);
         }
         advance(inout p);
-        let right = match expression(inout p, in src, post, wrapping_add(rank, 1), next) {
+        if implies {
+            advance(inout p);
+        }
+        let next_rank = if implies { rank } else { wrapping_add(rank, 1) };
+        let right = match expression(inout p, in src, post, next_rank, next) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        value = if op == k_or() {
+        value = if implies {
+            (value ^ ALL) | right
+        } else if op == k_or() {
             value | right
         } else if op == k_and() {
             value & right
@@ -169,6 +267,127 @@ fn expression(
             value ^ right
         };
     }
+}
+
+// Boolean binders have a finite, exhaustive semantics. Re-read the body
+// for each valuation while preserving the surrounding arguments and result.
+fn quantified(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    universal: bool
+) -> Option[u64] {
+    if !take(inout p, k_pipe()) {
+        return Option::None;
+    }
+    let base = p.bound_names.len();
+    loop {
+        if kind(in p) != k_lower()
+            || spells(in p, in src, in RESULT)
+            || wrapping_sub(p.bound_names.len(), base) >= MAX_BOOLEAN_PARAMETERS
+        {
+            return Option::None;
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        for i in base..p.bound_names.len() {
+            if p.bound_names.try_get(i) == Option::Some(symbol) {
+                return Option::None;
+            }
+        }
+        p.bound_names.push(symbol);
+        p.bound_values.push(false);
+        advance(inout p);
+        if !take(inout p, k_colon()) || !take_word(inout p, in src, in "bool") {
+            return Option::None;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    if !take(inout p, k_pipe()) {
+        return Option::None;
+    }
+    let body = p.pos;
+    let count = shl(1, wrapping_sub(p.bound_names.len(), base));
+    if count > p.binder_budget {
+        return Option::None;
+    }
+    p.binder_budget = wrapping_sub(p.binder_budget, count);
+    let mut combined = if universal { ALL } else { 0 };
+    for row in 0..count {
+        for i in base..p.bound_values.len() {
+            let ok = p.bound_values.try_set(i, (row & shl(1, wrapping_sub(i, base))) != 0);
+        }
+        p.pos = body;
+        let value = match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, depth) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        combined = if universal {
+            combined & value
+        } else {
+            combined | value
+        };
+    }
+    p.bound_names.truncate(base);
+    p.bound_values.truncate(base);
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    Option::Some(combined)
+}
+
+// Substitute each argument's Boolean table into a previously checked
+// definition. Declaration order makes recursive cycles impossible.
+fn logic_call(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    symbol: u32
+) -> Option[u64] {
+    let mut target: Option[Logic] = Option::None;
+    for i in 0..p.logic.len() {
+        match p.logic.try_get(i) {
+            Option::Some(def) => if def.symbol == symbol {
+                target = Option::Some(def);
+                break;
+            },
+            Option::None => return Option::None,
+        }
+    }
+    let def = match target {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut args = ChunkSeq::new[u64]();
+    for i in 0..def.arity {
+        if i > 0 && !take(inout p, k_comma()) {
+            return Option::None;
+        }
+        match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, depth) {
+            Option::Some(v) => args.push(v),
+            Option::None => return Option::None,
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    let mut table: u64 = 0;
+    for row in 0..wrapping_mul(p.rows, 2) {
+        let bit = shl(1, row);
+        let mut arg_index: u64 = 0;
+        for i in 0..args.len() {
+            if (args.try_get(i).unwrap_or(0) & bit) != 0 {
+                arg_index = arg_index | shl(1, i);
+            }
+        }
+        if (def.table & shl(1, arg_index)) != 0 {
+            table = table | bit;
+        }
+    }
+    Option::Some(table)
 }
 
 pub copy struct Report {
@@ -193,16 +412,31 @@ struct Contract {
     rows: u64,
     pre: u64,
     posts: ChunkSeq[Postcondition],
+    body_start: u64,
+    body_end: u64,
     start: u64,
     end: u64
 }
 
-fn parse_contract(inout p: Parser, in src: Slice[u8]) -> Option[Contract] {
+fn signature(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[String] {
     p.params.truncate(0);
     let public = take_word(inout p, in src, in "pub");
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
         return Option::None;
     }
+    if spells(in p, in src, in UNIVERSAL)
+        || spells(in p, in src, in EXISTENTIAL)
+        || spells(in p, in src, in PRE_STATE)
+    {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    for i in 0..p.declared.len() {
+        if p.declared.try_get(i) == Option::Some(symbol) {
+            return Option::None;
+        }
+    }
+    p.declared.push(symbol);
     let mut bytes = ChunkSeq::new[u8]();
     for i in w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos) {
         bytes.push(byte(in src, i));
@@ -240,14 +474,57 @@ fn parse_contract(inout p: Parser, in src: Slice[u8]) -> Option[Contract] {
             }
         }
     }
-    if !take(inout p, k_r_paren())
-        || !take(inout p, k_arrow())
-        || !take_word(inout p, in src, in "bool")
-    {
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    if proof {
+        if take(inout p, k_arrow()) && !take_word(inout p, in src, in "Unit") {
+            return Option::None;
+        }
+    } else if !take(inout p, k_arrow()) || !take_word(inout p, in src, in "bool") {
         return Option::None;
     }
     p.rows = shl(1, p.params.len());
     p.domain = wrapping_sub(shl(1, p.rows), 1);
+    Option::Some(name)
+}
+
+fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !take_word(inout p, in src, in "logic") {
+        return false;
+    }
+    if take(inout p, k_l_paren()) {
+        if !(take_word(inout p, in src, in "open") || take_word(inout p, in src, in "closed"))
+            || !take(inout p, k_r_paren())
+        {
+            return false;
+        }
+    }
+    match signature(inout p, in src, false) {
+        Option::Some(name) => {},
+        Option::None => return false,
+    }
+    if !take(inout p, k_l_brace()) {
+        return false;
+    }
+    let table = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !take(inout p, k_r_brace()) {
+        return false;
+    }
+    let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+    p.ghost_names.push(symbol);
+    p.logic.push(Logic { symbol: symbol, arity: p.params.len(), table: table & p.domain });
+    true
+}
+
+fn parse_contract(inout p: Parser, in src: Slice[u8], proof: bool) -> Option[Contract] {
+    let name = match signature(inout p, in src, proof) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
     let start = w32(in p.tokens.start, p.pos);
     let mut pre = p.domain;
     let mut posts = ChunkSeq::new[Postcondition]();
@@ -257,7 +534,13 @@ fn parse_contract(inout p: Parser, in src: Slice[u8]) -> Option[Contract] {
         if !is_post && !take_word(inout p, in src, in REQUIRES) {
             break;
         }
-        let value = match expression(inout p, in src, is_post, OR_PRECEDENCE, 0) {
+        let value = match expression(
+            inout p,
+            in src,
+            is_post && !proof,
+            IMPLICATION_PRECEDENCE,
+            0
+        ) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -271,9 +554,13 @@ fn parse_contract(inout p: Parser, in src: Slice[u8]) -> Option[Contract] {
         return Option::None;
     }
     let end = w32(in p.tokens.start, p.pos);
+    let body_start = p.pos;
     // Bodies are parsed and type checked by the regular frontend after
     // masking. Lexical braces in comments and strings are single tokens.
     advance(inout p);
+    if proof && kind(in p) != k_r_brace() {
+        return Option::None;
+    }
     let mut braces: u64 = 1;
     while braces != 0 {
         let k = kind(in p);
@@ -294,6 +581,8 @@ fn parse_contract(inout p: Parser, in src: Slice[u8]) -> Option[Contract] {
         rows: p.rows,
         pre: pre,
         posts: posts,
+        body_start: body_start,
+        body_end: p.pos,
         start: start,
         end: end
     })
@@ -357,7 +646,14 @@ fn same_name(in left: Str, in right: Str) -> bool {
     true
 }
 
-fn check_file(in source: Str, in name: Str, all: bool, budget: u64) -> Report {
+fn check_file(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8]
+) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
     let tokens = lex_with_limits(
@@ -375,6 +671,12 @@ fn check_file(in source: Str, in name: Str, all: bool, budget: u64) -> Report {
         pos: 0,
         last_end: 0,
         params: ChunkSeq::new[u32](),
+        declared: ChunkSeq::new[u32](),
+        ghost_names: ChunkSeq::new[u32](),
+        bound_names: ChunkSeq::new[u32](),
+        bound_values: ChunkSeq::new[bool](),
+        binder_budget: MAX_BINDER_EVALUATIONS,
+        logic: ChunkSeq::new[Logic](),
         rows: 1,
         domain: 1
     };
@@ -382,15 +684,84 @@ fn check_file(in source: Str, in name: Str, all: bool, budget: u64) -> Report {
     let mut contracts = ChunkSeq::new[Contract]();
     let mut erased = ChunkSeq::new[u8]();
     erased.extend(in src);
+    let mut proved = false;
     while kind(in p) != k_eof() {
-        let contract = match parse_contract(inout p, in src) {
+        let start = w32(in p.tokens.start, p.pos);
+        if take_word(inout p, in src, in "@") {
+            if take_word(inout p, in src, in "proof") {
+                let lemma = match parse_contract(inout p, in src, true) {
+                    Option::Some(v) => v,
+                    Option::None => return unlocated(INVALID),
+                };
+                for j in 0..lemma.posts.len() {
+                    match lemma.posts.try_get(j) {
+                        Option::Some(goal) => {
+                            let status = check_boolean_lemma(
+                                lemma.arity,
+                                lemma.pre,
+                                goal.table,
+                                budget
+                            );
+                            if status != VERIFIED {
+                                return Report { status: status, start: goal.start, end: goal.end };
+                            }
+                        },
+                        Option::None => return unlocated(INVALID),
+                    }
+                }
+                p.ghost_names
+                    .push(p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0));
+                if all || same_name(in lemma.name.as_str(), in name) {
+                    proved = true;
+                }
+            } else if !parse_logic(inout p, in src) {
+                return unlocated(INVALID);
+            }
+            erase_span(inout erased, start, p.last_end);
+            continue;
+        }
+        let contract = match parse_contract(inout p, in src, false) {
             Option::Some(value) => value,
             Option::None => return unlocated(INVALID),
         };
-        for i in contract.start..contract.end {
-            let ok = erased.try_set(i, SPACE);
-        }
+        erase_span(inout erased, contract.start, contract.end);
         contracts.push(contract);
+    }
+    if contracts.len() == 0 {
+        return unlocated(
+            if proved || (all && p.logic.len() > 0) {
+                VERIFIED
+            } else {
+                INVALID
+            }
+        );
+    }
+    // Resolve executable calls before erasure, including cases where a
+    // ghost name would otherwise be interpreted as an executable builtin.
+    for i in 0..contracts.len() {
+        match contracts.try_get(i) {
+            Option::Some(contract) => {
+                for j in contract.body_start..contract.body_end {
+                    if p.tokens.kind.try_get(j) != Option::Some(k_lower()) {
+                        continue;
+                    }
+                    let sym = token_sym(in p.tokens, j);
+                    let mut k = wrapping_add(j, 1);
+                    while trivia_kind(p.tokens.kind.try_get(k).unwrap_or(k_eof())) {
+                        k = wrapping_add(k, 1);
+                    }
+                    if p.tokens.kind.try_get(k) != Option::Some(k_l_paren()) {
+                        continue;
+                    }
+                    for n in 0..p.ghost_names.len() {
+                        if p.ghost_names.try_get(n) == Option::Some(sym) {
+                            return unlocated(INVALID);
+                        }
+                    }
+                }
+            },
+            Option::None => return unlocated(INVALID),
+        }
     }
     let executable = match String::from_utf8(in erased.as_slice()) {
         Option::Some(value) => value,
@@ -401,7 +772,7 @@ fn check_file(in source: Str, in name: Str, all: bool, budget: u64) -> Report {
         Option::Some(value) => value,
         Option::None => return unlocated(INVALID),
     };
-    let mut found = false;
+    let mut found = proved;
     for i in 0..contracts.len() {
         match contracts.try_get(i) {
             Option::Some(contract) => {
@@ -427,17 +798,98 @@ fn check_file(in source: Str, in name: Str, all: bool, budget: u64) -> Report {
             Option::None => return unlocated(INVALID),
         }
     }
+    if found && emit {
+        output.extend(in erased.as_slice());
+    }
     unlocated(if found { VERIFIED } else { INVALID })
 }
 
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
-    check_file(in source, in name, false, budget).status
+    let mut out = ChunkSeq::new[u8]();
+    check_file(in source, in name, false, budget, false, inout out).status
 }
 
 pub fn check_all(in source: Str, budget: u64) -> u64 {
-    check_file(in source, in "", true, budget).status
+    file_report(in source, budget).status
 }
 
 pub fn file_report(in source: Str, budget: u64) -> Report {
-    check_file(in source, in "", true, budget)
+    let mut out = ChunkSeq::new[u8]();
+    check_file(in source, in "", true, budget, false, inout out)
+}
+
+// Return only executable code after checking every definition and contract.
+pub fn erase_checked(in source: Str, budget: u64) -> Option[String] {
+    let mut out = ChunkSeq::new[u8]();
+    if check_file(in source, in "", true, budget, true, inout out).status != VERIFIED {
+        return Option::None;
+    }
+    String::from_utf8(in out.as_slice())
+}
+
+// Normal frontend dispatch. Comments, literals, and identifiers named after
+// a contract keyword stay in the ordinary language. The full verifier checks
+// every marked declaration before any source is handed off to codegen.
+pub enum Preparation {
+    OrdinarySource,
+    CheckedExecutable(String),
+    RejectedContract
+}
+
+pub fn prepare(in bytes: Slice[u8], budget: u64) -> Preparation {
+    if find(in bytes, in "logic".as_bytes()) == Option::None
+        && find(in bytes, in "proof".as_bytes()) == Option::None
+        && find(in bytes, in REQUIRES.as_bytes()) == Option::None
+        && find(in bytes, in ENSURES.as_bytes()) == Option::None
+    {
+        return Preparation::OrdinarySource;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_with_limits(
+        in bytes,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    let mut previous = tokens.kind.len();
+    let mut earlier = tokens.kind.len();
+    let mut marked = false;
+    for i in 0..tokens.kind.len() {
+        let k = tokens.kind.try_get(i).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
+        }
+        if previous < tokens.kind.len() && k == k_lower() {
+            let item_start = earlier == tokens.kind.len()
+                || tokens.kind.try_get(earlier) == Option::Some(k_r_brace())
+                || tokens.kind.try_get(earlier) == Option::Some(k_semi());
+            let attribute = item_start
+                && token_spells(in tokens, previous, in bytes, in "@")
+                && (token_spells(in tokens, i, in bytes, in "proof")
+                    || token_spells(in tokens, i, in bytes, in "logic"));
+            let contract = earlier < tokens.kind.len()
+                && tokens.kind.try_get(earlier) == Option::Some(k_arrow())
+                && token_spells(in tokens, previous, in bytes, in "bool")
+                && (token_spells(in tokens, i, in bytes, in REQUIRES)
+                    || token_spells(in tokens, i, in bytes, in ENSURES));
+            if attribute || contract {
+                marked = true;
+                break;
+            }
+        }
+        earlier = previous;
+        previous = i;
+    }
+    if !marked {
+        return Preparation::OrdinarySource;
+    }
+    let source = match String::from_utf8(in bytes) {
+        Option::Some(v) => v,
+        Option::None => return Preparation::RejectedContract,
+    };
+    match erase_checked(in source.as_str(), budget) {
+        Option::Some(v) => Preparation::CheckedExecutable(v),
+        Option::None => Preparation::RejectedContract,
+    }
 }
