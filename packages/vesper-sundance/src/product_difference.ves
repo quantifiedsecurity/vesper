@@ -1,0 +1,146 @@
+// Difference constraints may mention a lifted variable for a product of
+// two original integer parameters. Replay every candidate assignment under
+// that interpretation before returning it to the source verifier.
+pub use @vesper/cert::nia::Product;
+use @vesper/cert::big_arith_theory::Atoms;
+use @vesper-std/verify::{Int, copy_int, multiply, subtract, from_i64, compare};
+use self::difference::{Edge, Answer, solve};
+use self::big_lia::{MAX_COLUMNS, find_conflict};
+use @vesper/cert::nia::{square_relaxation, replay_squares};
+
+pub enum Status {
+    ProductModel,
+    ProductConflict,
+    ProductUnknown
+}
+
+// The distinguished zero column follows the original parameters. Products
+// follow zero in the difference graph, but immediately follow parameters
+// in the linear relaxation used by the nonlinear solver.
+pub fn intern(inout products: ChunkSeq[Product], params: u64, x: u64, y: u64) -> Option[u64] {
+    if x >= params || y >= params || params >= MAX_COLUMNS {
+        return Option::None;
+    }
+    for p in products {
+        if (p.x == x && p.y == y) || (p.x == y && p.y == x) {
+            return Option::Some(wrapping_add(p.z, 1));
+        }
+    }
+    let z = wrapping_add(params, products.len());
+    if wrapping_add(z, 1) >= MAX_COLUMNS {
+        return Option::None;
+    }
+    products.push(Product { x: x, y: y, z: z });
+    Option::Some(wrapping_add(z, 1))
+}
+
+fn model(
+    in potentials: ChunkSeq[Int],
+    params: u64,
+    in products: ChunkSeq[Product],
+    in edges: ChunkSeq[Edge]
+) -> bool {
+    let origin = match potentials.try_get(params) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => return false,
+    };
+    let mut values = ChunkSeq::new[Int]();
+    for i in 0..wrapping_add(params, 1) {
+        match potentials.try_get(i) {
+            Option::Some(v) => values.push(subtract(in v, in origin)),
+            Option::None => return false,
+        }
+    }
+    for p in products {
+        let x = match values.try_get(p.x) {
+            Option::Some(v) => copy_int(in v),
+            Option::None => return false,
+        };
+        let y = match values.try_get(p.y) {
+            Option::Some(v) => copy_int(in v),
+            Option::None => return false,
+        };
+        values.push(multiply(in x, in y));
+    }
+    for e in edges {
+        let x = match values.try_get(e.lhs) {
+            Option::Some(v) => copy_int(in v),
+            Option::None => return false,
+        };
+        let y = match values.try_get(e.rhs) {
+            Option::Some(v) => copy_int(in v),
+            Option::None => return false,
+        };
+        let delta = subtract(in x, in y);
+        if compare(in delta, in e.bound) > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn classify(
+    params: u64,
+    in products: ChunkSeq[Product],
+    in edges: ChunkSeq[Edge],
+    budget: u64
+) -> Status {
+    if params >= MAX_COLUMNS || products.len() >= wrapping_sub(MAX_COLUMNS, params) {
+        return Status::ProductUnknown;
+    }
+    let columns = wrapping_add(params, products.len());
+    for i in 0..products.len() {
+        match products.try_get(i) {
+            Option::Some(p) => if p.x >= params || p.y >= params || p.z != wrapping_add(params, i) {
+                return Status::ProductUnknown;
+            },
+            Option::None => return Status::ProductUnknown,
+        }
+    }
+    match solve(wrapping_add(columns, 1), in edges, budget) {
+        Answer::Inconsistent(_) => return Status::ProductConflict,
+        Answer::Unresolved => return Status::ProductUnknown,
+        Answer::Feasible(v) =>
+            if products.len() == 0 || model(in v, params, in products, in edges)
+        {
+            return Status::ProductModel;
+        },
+    }
+    let mut atoms = Atoms {
+        columns: columns,
+        coefficients: ChunkSeq::new[Int](),
+        bounds: ChunkSeq::new[Int]()
+    };
+    for e in edges {
+        for j in 0..columns {
+            let i = if j < params { j } else { wrapping_add(j, 1) };
+            atoms.coefficients.push(from_i64(
+                if e.lhs == e.rhs {
+                    0
+                } else if e.lhs == i {
+                    1
+                } else if e.rhs == i {
+                    -1
+                } else {
+                    0
+                }
+            ));
+        }
+        atoms.bounds.push(copy_int(in e.bound));
+    }
+    match square_relaxation(in atoms, in products) {
+        Option::Some(work) =>
+            match find_conflict(columns, in work.coefficients, in work.bounds, budget, budget)
+        {
+            Option::Some(weights) => if replay_squares(in atoms, in products, in weights, budget) {
+                return Status::ProductConflict;
+            },
+            Option::None => {},
+        },
+        Option::None => {},
+    }
+    match self::nia::refute(in atoms, in products, budget, budget) {
+        Option::Some(_) => Status::ProductConflict,
+        Option::None => Status::ProductUnknown,
+    }
+}

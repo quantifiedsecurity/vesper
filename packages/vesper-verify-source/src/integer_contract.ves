@@ -6,10 +6,11 @@ use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
-    k_gt, k_ge, k_eq_eq, k_and, k_colon
+    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
-use @vesper/sundance::difference::{Answer, Edge, copy_edge, solve};
+use @vesper/sundance::difference::{Edge, copy_edge};
+use @vesper/sundance::product_difference::{Product, Status, intern, classify};
 use @vesper-std/verify::{Int, zero, from_decimal, from_i64, subtract, add as add_int};
 
 const MAX_NESTING: u64 = 32;
@@ -43,7 +44,27 @@ struct Affine {
     coeff: ChunkSeq[i64],
     value: Int
 }
-fn add(inout p: Parser, in src: Slice[u8], inout expr: Affine, sign: i64, depth: u64) -> bool {
+fn parameter(inout p: Parser) -> Option[u64] {
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let sym = token_sym(in p.tokens, p.pos);
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(sym) {
+            advance(inout p);
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+fn add(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout expr: Affine,
+    inout products: ChunkSeq[Product],
+    sign: i64,
+    depth: u64
+) -> bool {
     if depth >= MAX_NESTING {
         return false;
     }
@@ -53,29 +74,36 @@ fn add(inout p: Parser, in src: Slice[u8], inout expr: Affine, sign: i64, depth:
             factor = wrapping_sub(0, factor);
         }
         if take(inout p, k_l_paren()) {
-            if !add(inout p, in src, inout expr, factor, wrapping_add(depth, 1))
+            if !add(inout p, in src, inout expr, inout products, factor, wrapping_add(depth, 1))
                 || !take(inout p, k_r_paren())
             {
                 return false;
             }
         } else if kind(in p) == k_lower() {
-            let sym = token_sym(in p.tokens, p.pos);
-            let mut found = false;
-            for i in 0..p.params.len() {
-                if p.params.try_get(i) == Option::Some(sym) {
-                    let value = match checked_add_i64(expr.coeff.try_get(i).unwrap_or(0), factor) {
-                        Option::Some(v) => v,
-                        Option::None => return false,
-                    };
-                    let ok = expr.coeff.try_set(i, value);
-                    found = true;
-                    break;
+            let x = match parameter(inout p) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let column = if take(inout p, k_star()) {
+                let y = match parameter(inout p) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                match intern(inout products, p.params.len(), x, y) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
                 }
+            } else {
+                x
+            };
+            if column >= expr.coeff.len() {
+                expr.coeff.resize(wrapping_add(column, 1), 0);
             }
-            if !found {
-                return false;
-            }
-            advance(inout p);
+            let value = match checked_add_i64(expr.coeff.try_get(column).unwrap_or(0), factor) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let ok = expr.coeff.try_set(column, value);
         } else if kind(in p) == k_int() {
             let start = w32(in p.tokens.start, p.pos);
             let end = token_end(in p.tokens, p.pos);
@@ -104,10 +132,15 @@ fn add(inout p: Parser, in src: Slice[u8], inout expr: Affine, sign: i64, depth:
         }
     }
 }
-fn comparison(inout p: Parser, in src: Slice[u8], inout rows: ChunkSeq[Edge]) -> bool {
+fn comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout rows: ChunkSeq[Edge],
+    inout products: ChunkSeq[Product]
+) -> bool {
     let mut expr = Affine { coeff: ChunkSeq::new[i64](), value: zero() };
     expr.coeff.resize(p.params.len(), 0);
-    if !add(inout p, in src, inout expr, 1, 0) {
+    if !add(inout p, in src, inout expr, inout products, 1, 0) {
         return false;
     }
     let op = kind(in p);
@@ -115,12 +148,12 @@ fn comparison(inout p: Parser, in src: Slice[u8], inout rows: ChunkSeq[Edge]) ->
         return false;
     }
     advance(inout p);
-    if !add(inout p, in src, inout expr, -1, 0) {
+    if !add(inout p, in src, inout expr, inout products, -1, 0) {
         return false;
     }
     let mut plus = p.params.len();
     let mut minus = p.params.len();
-    for i in 0..p.params.len() {
+    for i in 0..expr.coeff.len() {
         let a = expr.coeff.try_get(i).unwrap_or(0);
         if a == 1 && plus == p.params.len() {
             plus = i;
@@ -159,6 +192,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     };
     let mut required = ChunkSeq::new[Edge]();
     let mut goals = ChunkSeq::new[Clause]();
+    let mut products = ChunkSeq::new[Product]();
     loop {
         let start = w32(in p.tokens.start, p.pos);
         let post = take_word(inout p, in src, in "ensures");
@@ -167,7 +201,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         }
         let mut edges = ChunkSeq::new[Edge]();
         loop {
-            if !comparison(inout p, in src, inout edges)
+            if !comparison(inout p, in src, inout edges, inout products)
                 || wrapping_add(wrapping_add(required.len(), goals.len()), edges.len())
                     > MAX_CONSTRAINTS
             {
@@ -190,11 +224,10 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
-    let n = wrapping_add(p.params.len(), 1);
-    match solve(n, in required, budget) {
-        Answer::Feasible(_) => {},
-        Answer::Inconsistent(_) => return (name, unlocated(VACUOUS)),
-        Answer::Unresolved => return (name, unlocated(UNKNOWN)),
+    match classify(p.params.len(), in products, in required, budget) {
+        Status::ProductModel => {},
+        Status::ProductConflict => return (name, unlocated(VACUOUS)),
+        Status::ProductUnknown => return (name, unlocated(UNKNOWN)),
     }
     let count = required.len();
     for g in goals {
@@ -203,10 +236,10 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         let minus_one = from_i64(-1);
         let opposite = subtract(in minus_one, in e.bound);
         required.push(Edge { lhs: e.rhs, rhs: e.lhs, bound: opposite });
-        let status = match solve(n, in required, budget) {
-            Answer::Feasible(_) => REFUTED,
-            Answer::Inconsistent(_) => VERIFIED,
-            Answer::Unresolved => UNKNOWN,
+        let status = match classify(p.params.len(), in products, in required, budget) {
+            Status::ProductModel => REFUTED,
+            Status::ProductConflict => VERIFIED,
+            Status::ProductUnknown => UNKNOWN,
         };
         if status != VERIFIED {
             return (name, Report { status: status, start: g.start, end: g.end });
