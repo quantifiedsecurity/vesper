@@ -4,6 +4,7 @@ use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment,
     valid_pointer_fragment
 };
+use self::asyncapi::{AsyncReply};
 
 const ROOT: u64 = 0;
 const CORRELATION_KEY: Str = "correlationId";
@@ -22,6 +23,10 @@ pub copy enum CorrelationSource {
 pub struct CorrelationLocation {
     pub source: CorrelationSource,
     fragment: ChunkSeq[u8],
+}
+
+pub struct ReplyAddressLocation {
+    location: CorrelationLocation,
 }
 
 fn limits(budget: JsonBudget) -> Limits {
@@ -118,6 +123,61 @@ pub fn read_correlation_location(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    resolve_location(
+        in specification,
+        in doc,
+        in input,
+        object,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    )
+}
+
+// Read an inline reply address or one local reply address reference. The
+// reply must come from operation_reply for this specification.
+pub fn read_reply_address_location(
+    in specification: Slice[u8],
+    reply: AsyncReply,
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[ReplyAddressLocation] {
+    let range = match reply.address {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if range.start > range.end || range.end > specification.len() {
+        return Option::None;
+    }
+    let input = specification[range.start..range.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits(budget)) {
+        return Option::None;
+    }
+    match resolve_location(
+        in specification,
+        in doc,
+        in input,
+        ROOT,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => Option::Some(ReplyAddressLocation { location: value }),
+        Option::None => Option::None,
+    }
+}
+
+fn resolve_location(
+    in specification: Slice[u8],
+    in doc: Doc,
+    in input: Slice[u8],
+    object: u64,
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[CorrelationLocation] {
     let token = tok(in doc.tokens, object);
     match token.kind {
         Kind::Object => {},
@@ -180,6 +240,25 @@ pub fn extract_correlation_id(
     }
 }
 
+// Return the decoded UTF-8 address selected from the request message.
+pub fn extract_reply_address(
+    in location: ReplyAddressLocation,
+    in headers: Slice[u8],
+    in payload: Slice[u8],
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[ChunkSeq[u8]] {
+    extract_correlation_id(
+        in location.location,
+        in headers,
+        in payload,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    )
+}
+
 fn extract_string(
     in location: CorrelationLocation,
     in input: Slice[u8],
@@ -212,6 +291,7 @@ fn extract_string(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, Value, json};
+    use self::asyncapi::{operation_reply};
 
     fn budget() -> JsonBudget {
         JsonBudget {
@@ -229,6 +309,112 @@ test {
         let mut out = ChunkSeq::new[u8]();
         value.write_json(inout out);
         out
+    }
+
+    fn reply_document(in address: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let document = json {
+            "asyncapi": "3.0.0",
+            "channels": {
+                "requests": {},
+                "responses": {}
+            },
+            "operations": {
+                "ask": {
+                    "action": "send",
+                    "channel": {
+                        "$ref": "#/channels/requests"
+                    },
+                    "reply": {
+                        "channel": {
+                            "$ref": "#/channels/responses"
+                        },
+                        "address": address
+                    }
+                }
+            },
+            "components": {
+                "replyAddresses": {
+                    "Target": {
+                        "location": "$message.payload#/routing/to"
+                    }
+                }
+            }
+        };
+        bytes(in document)
+    }
+
+    fn test_extracts_dynamic_reply_address_from_declared_component() -> bool {
+        handle Fail[Error] in {
+            let address = json {
+                "$ref": "#/components/replyAddresses/Target"
+            };
+            let specification = reply_document(in address);
+            let input = specification.as_slice();
+            let reply = match operation_reply(in input, in "ask".as_bytes(), budget(), 2, 64, 4) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let address = match read_reply_address_location(in input, reply, budget(), 64, 4) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let value = json {
+                "routing": {
+                    "to": "results/7"
+                }
+            };
+            let malformed = json {
+                "routing": {
+                    "to": 7
+                }
+            };
+            let payload = bytes(in value);
+            let wrong = bytes(in malformed);
+            let decoded = match extract_reply_address(
+                in address,
+                in "".as_bytes(),
+                in payload.as_slice(),
+                budget(),
+                64,
+                4
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            decoded.as_slice().eq(in "results/7".as_bytes())
+                && extract_reply_address(
+                    in address,
+                    in "".as_bytes(),
+                    in wrong.as_slice(),
+                    budget(),
+                    64,
+                    4
+                )
+                    == Option::None
+                && read_reply_address_location(in input, reply, budget(), 64, 2) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_rejects_reply_address_reference_with_siblings() -> bool {
+        handle Fail[Error] in {
+            let address = json {
+                "$ref": "#/components/replyAddresses/Target",
+                "location": "$message.header#/reply-to"
+            };
+            let specification = reply_document(in address);
+            let input = specification.as_slice();
+            let reply = match operation_reply(in input, in "ask".as_bytes(), budget(), 2, 64, 4) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            read_reply_address_location(in input, reply, budget(), 64, 4) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_reads_inline_header_location_and_decodes_value() -> bool {
