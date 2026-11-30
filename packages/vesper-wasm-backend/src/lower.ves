@@ -10,6 +10,7 @@ use @vesper/check-data::util::{add, inc, n32, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, vt};
+use self::cfg::{Cfg, cfg_of, topological};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
@@ -647,220 +648,6 @@ pub fn body_each(in locals: ChunkSeq[ValTy], in code: Code) -> ChunkSeq[u8] {
         counts.push(1);
     }
     function_bytes(in counts, in locals, in code)
-}
-
-// Reachable blocks from 0 in a topological order (`topological`), or in
-// reverse postorder when the graph is cyclic; the second result is false
-// then.
-fn topological(in lowerer: L, fn_index: u64) -> (ChunkSeq[u64], bool) {
-    let row = lowerer.ctx.ir.program.function(fn_index);
-    let n = row.bc;
-    let mut state = ChunkSeq::new[u8]();
-    state.reserve(n);
-    for i in 0..n {
-        state.push(0);
-    }
-    let mut post = ChunkSeq::new[u64]();
-    post.reserve(n);
-    let mut acyclic = true;
-    let mut stack_blocks = ChunkSeq::new[u64]();
-    stack_blocks.reserve(n);
-    let mut stack_succ = ChunkSeq::new[u64]();
-    stack_succ.reserve(n);
-    if n == 0 {
-        return (post, false);
-    }
-    stack_blocks.push(0);
-    stack_succ.push(0);
-    let ok = state.try_set(0, 1);
-    loop {
-        if stack_blocks.len() == 0 {
-            break;
-        }
-        let top = wrapping_sub(stack_blocks.len(), 1);
-        let block = u64_at(in stack_blocks, top);
-        let i = u64_at(in stack_succ, top);
-        stack_blocks.truncate(top);
-        stack_succ.truncate(top);
-        let (succ_at, n_succ) = successors(in lowerer, fn_index, block);
-        if i < n_succ {
-            stack_blocks.push(block);
-            stack_succ.push(inc(i));
-            let succ = successor(in lowerer, fn_index, block, i);
-            if succ >= n {
-                return (post, false);
-            }
-            let succ_state = match state.try_get(succ) {
-                Option::Some(value) => value,
-                Option::None => 0,
-            };
-            if succ_state == 0 {
-                let ok2 = state.try_set(succ, 1);
-                stack_blocks.push(succ);
-                stack_succ.push(0);
-            } else if succ_state == 1 {
-                // A back edge: the order is still a reverse postorder.
-                acyclic = false;
-            }
-        } else {
-            let ok3 = state.try_set(block, 2);
-            post.push(block);
-        }
-    }
-    let mut order = ChunkSeq::new[u64]();
-    order.reserve(post.len());
-    let mut remaining = post.len();
-    loop {
-        if remaining == 0 {
-            break;
-        }
-        remaining = wrapping_sub(remaining, 1);
-        order.push(u64_at(in post, remaining));
-    }
-    (order, acyclic)
-}
-
-// The reachable block graph of a cyclic body: reverse postorder, immediate
-// dominators and loop headers (`structured_body`).
-struct Cfg {
-    order: ChunkSeq[u64],
-    idom: ChunkSeq[u64],
-    // block -> 1 when a back edge enters it
-    header: ChunkSeq[u8],
-}
-
-// Immediate dominators by Cooper, Harvey and Kennedy's iteration over the
-// reverse postorder `order`, and the loop headers.
-fn cfg_of(in lowerer: L, fn_index: u64, in order: ChunkSeq[u64]) -> Cfg {
-    let row = lowerer.ctx.ir.program.function(fn_index);
-    let n = row.bc;
-    let mut pos = ChunkSeq::new[u64]();
-    pos.reserve(n);
-    let mut idom = ChunkSeq::new[u64]();
-    idom.reserve(n);
-    let mut header = ChunkSeq::new[u8]();
-    header.reserve(n);
-    for i in 0..n {
-        pos.push(NONE64);
-        idom.push(NONE64);
-        header.push(0);
-    }
-    for rank in 0..order.len() {
-        let ok = pos.try_set(u64_at(in order, rank), rank);
-    }
-    let mut edge_src = ChunkSeq::new[u64]();
-    edge_src.reserve(n);
-    let mut edge_dst = ChunkSeq::new[u64]();
-    edge_dst.reserve(n);
-    for rank in 0..order.len() {
-        let block = u64_at(in order, rank);
-        let (succ_at, n_succ) = successors(in lowerer, fn_index, block);
-        for i in 0..n_succ {
-            let succ = successor(in lowerer, fn_index, block, i);
-            edge_src.push(block);
-            edge_dst.push(succ);
-            if u64_at(in pos, succ) <= rank {
-                let ok = header.try_set(succ, 1);
-            }
-        }
-    }
-    let entry = u64_at(in order, 0);
-    let ok = idom.try_set(entry, entry);
-    let mut changed = true;
-    loop {
-        if !changed {
-            break;
-        }
-        changed = false;
-        for rank in 1..order.len() {
-            let block = u64_at(in order, rank);
-            let mut next = NONE64;
-            for edge in 0..edge_src.len() {
-                if u64_at(in edge_dst, edge) == block {
-                    let pred = u64_at(in edge_src, edge);
-                    if u64_at(in idom, pred) != NONE64 {
-                        if next == NONE64 {
-                            next = pred;
-                        } else {
-                            next = intersect(in idom, in pos, pred, next);
-                        }
-                    }
-                }
-            }
-            if next != u64_at(in idom, block) {
-                let ok2 = idom.try_set(block, next);
-                changed = true;
-            }
-        }
-    }
-    Cfg { order: copy_u64s(in order), idom: idom, header: header }
-}
-
-// The nearest common dominator of `finger_a` and `finger_b`.
-fn intersect(in idom: ChunkSeq[u64], in pos: ChunkSeq[u64], lhs: u64, rhs: u64) -> u64 {
-    let mut finger_a = lhs;
-    let mut finger_b = rhs;
-    loop {
-        if finger_a == finger_b {
-            break;
-        }
-        loop {
-            if u64_at(in pos, finger_a) <= u64_at(in pos, finger_b) {
-                break;
-            }
-            finger_a = u64_at(in idom, finger_a);
-        }
-        loop {
-            if u64_at(in pos, finger_b) <= u64_at(in pos, finger_a) {
-                break;
-            }
-            finger_b = u64_at(in idom, finger_b);
-        }
-    }
-    finger_a
-}
-
-fn copy_u64s(in src: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let mut out = ChunkSeq::new[u64]();
-    out.reserve(src.len());
-    for i in 0..src.len() {
-        out.push(u64_at(in src, i));
-    }
-    out
-}
-
-// The successor count of block `block_index` (and its first operand index).
-fn successors(in lowerer: L, fn_index: u64, block_index: u64) -> (u64, u64) {
-    let row = lowerer.ctx.ir.program.function(fn_index);
-    let blk = lowerer.ctx.ir.program.block(add(row.b0, block_index));
-    if blk.term == Term::Jump {
-        return (blk.ta, 1);
-    }
-    if blk.term == Term::Branch {
-        return (blk.ta, 2);
-    }
-    if blk.term == Term::Match {
-        return (blk.ta, lowerer.ctx.ir.word(inc(blk.ta)));
-    }
-    (blk.ta, 0)
-}
-
-// Successor `i` of block `block_index`, in `Terminator` order.
-fn successor(in lowerer: L, fn_index: u64, block_index: u64, i: u64) -> u64 {
-    let row = lowerer.ctx.ir.program.function(fn_index);
-    let blk = lowerer.ctx.ir.program.block(add(row.b0, block_index));
-    if blk.term == Term::Jump {
-        return lowerer.ctx.ir.word(blk.ta);
-    }
-    if blk.term == Term::Branch {
-        return lowerer.ctx.ir.word(add(blk.ta, inc(i)));
-    }
-    // match: v, n, n x (pattern, block)
-    let mut pos = add(blk.ta, 2);
-    for k in 0..i {
-        pos = inc(pattern_end(in lowerer.ctx.ir.program.ops, pos, 0));
-    }
-    lowerer.ctx.ir.word(pattern_end(in lowerer.ctx.ir.program.ops, pos, 0))
 }
 
 impl L {
@@ -2022,7 +1809,7 @@ impl L {
             }
         }
         self.scan_heap_moves(fn_index);
-        let (order, acyclic) = topological(in self, fn_index);
+        let (order, acyclic) = topological(in self.ctx.ir, fn_index);
         if loops || !acyclic {
             if self.cur_fn.cps.active {
                 Fail::raise(werr(K_NOT_PORTED, 0, 54));
@@ -2034,7 +1821,7 @@ impl L {
                     let dest = self.dest(param_val);
                 }
             }
-            let cfg = cfg_of(in self, fn_index, in order);
+            let cfg = cfg_of(in self.ctx.ir, fn_index, in order);
             self.cur_fn.structured = true;
             self.do_tree(fn_index, u64_at(in order, 0), in cfg);
             self.cur_fn.code.op(OP_END);
