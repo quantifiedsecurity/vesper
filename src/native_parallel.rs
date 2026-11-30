@@ -28,14 +28,66 @@ struct Definition {
     relocs: Vec<ModuleReloc>,
 }
 
+thread_local! {
+    static COMPILING_PACKAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn worker_count() -> usize {
+    if COMPILING_PACKAGE.get() {
+        return 1;
+    }
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let requested = std::env::var("VESPER_NATIVE_CODEGEN_THREADS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(available);
+    requested.clamp(1, available.min(MAX_WORKERS))
+}
+
+/// Compile independent packages in input order within the native worker limit.
+/// Process- or thread-specific codegen hooks retain their calling thread.
+pub fn compile_packages<T: Sync, U: Send>(
+    inputs: &[T],
+    compile: impl Fn(&T) -> Result<Option<U>, String> + Sync,
+) -> Result<Option<Vec<U>>, String> {
+    let workers = worker_count().min(inputs.len());
+    if workers <= 1 || crate::codegen_swap::installed().any() {
+        return inputs.iter().map(compile).collect();
+    }
+    std::thread::scope(|scope| {
+        let compile = &compile;
+        let mut jobs = Vec::with_capacity(workers);
+        for chunk in inputs.chunks(inputs.len().div_ceil(workers)) {
+            jobs.push(
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        COMPILING_PACKAGE.set(true);
+                        chunk
+                            .iter()
+                            .map(compile)
+                            .collect::<Result<Option<Vec<_>>, _>>()
+                    })
+                    .map_err(|error| format!("could not start a native package worker: {error}"))?,
+            );
+        }
+        let mut objects = Vec::with_capacity(inputs.len());
+        for job in jobs {
+            let Some(batch) = job
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?
+            else {
+                return Ok(None);
+            };
+            objects.extend(batch);
+        }
+        Ok(Some(objects))
+    })
+}
+
 impl<'a> Batch<'a> {
     pub(super) fn new(functions: usize) -> Option<Self> {
-        let available = std::thread::available_parallelism().map_or(1, usize::from);
-        let requested = std::env::var("VESPER_NATIVE_CODEGEN_THREADS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(available);
-        let workers = requested.min(available).min(MAX_WORKERS);
+        let workers = worker_count();
         (workers > 1 && functions >= MIN_FUNCTIONS).then(|| Self {
             workers,
             jobs: Vec::with_capacity(workers * FUNCTIONS_PER_WORKER),

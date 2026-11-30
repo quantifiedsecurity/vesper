@@ -402,7 +402,7 @@ impl CodegenHooks {
             Family::Ffi => self.ffi,
         }
     }
-    fn any(&self) -> bool {
+    pub(crate) fn any(&self) -> bool {
         Family::ALL.iter().any(|f| self.family(*f).is_some())
             || self.export.is_some()
             || self.plan.is_some()

@@ -58,6 +58,7 @@ mod native_vector;
 #[path = "native_parallel.rs"]
 mod parallel;
 pub(crate) use native_vector::registers as vector_registers;
+pub use parallel::compile_packages;
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
 mod regions;

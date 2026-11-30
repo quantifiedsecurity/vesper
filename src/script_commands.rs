@@ -707,14 +707,16 @@ impl ArtifactCache {
         let Some(modules) = &partition.leaf_modules else {
             return Ok(None);
         };
-        let mut objects = Vec::new();
+        let interfaces = &partition.interfaces;
+        let libraries = &partition.libraries;
         // The module input fixes the leaf's NaN policy. Bind the host ISA flags
         // as well, including any additional requirements of the linked program.
         let isa = vesper::native::object_isa_optimized(context, None, true)?;
-        for (name, module) in modules {
+        let modules: Vec<_> = modules.iter().collect();
+        vesper::native::compile_packages(&modules, |&(name, module)| {
             let mut module_bytes = Vec::new();
             ciborium::into_writer(module, &mut module_bytes).map_err(|e| e.to_string())?;
-            let header = &partition.interfaces[name];
+            let header = &interfaces[name];
             let header_id = self
                 .cas
                 .put_blob(Domain::Interface, header)
@@ -741,11 +743,11 @@ impl ArtifactCache {
                 let library = export::plan_native(
                     &checked.world,
                     &public,
-                    &partition.libraries.library,
+                    &libraries.library,
                     &Default::default(),
                 )
                 .map_err(|_| "unsupported independent native ABI")?;
-                let mut expected = partition.libraries.clone();
+                let mut expected = libraries.clone();
                 expected.functions.retain(|f| public.contains(&f.name));
                 if expected != library {
                     return Err("independent native ABI differs from the linked program".into());
@@ -763,12 +765,11 @@ impl ArtifactCache {
             if !bundle.starts_with(&prefix) {
                 return Err("invalid cached native library header".into());
             }
-            objects.push(LibraryObject {
+            Ok(Some(LibraryObject {
                 bytes: bundle,
                 offset: prefix.len(),
-            });
-        }
-        Ok(Some(objects))
+            }))
+        })
     }
 
     fn input(&self, bytes: &[u8]) -> Result<ObjectId, String> {
