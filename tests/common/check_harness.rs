@@ -225,7 +225,7 @@ fn corpus_programs() -> Vec<(PathBuf, bool)> {
 
 /// The program at `path` parsed and checked, or `None` when it does not
 /// load, parse or check with no diagnostics.
-fn check_case(path: &Path, package: bool) -> Option<Case> {
+fn check_case(path: &Path, package: bool, entry: Option<&str>) -> Option<Case> {
     let (module, name) = if package {
         let a = packages::load(path).ok()?;
         if !a.ok() {
@@ -243,6 +243,14 @@ fn check_case(path: &Path, package: bool) -> Option<Case> {
         }
         (parsed.module, relative(path))
     };
+    if entry.is_some_and(|name| {
+        !module
+            .items
+            .iter()
+            .any(|item| matches!(item, vesper::ast::Item::Function(f) if f.name == name))
+    }) {
+        return None;
+    }
     let checked = check::check(&module);
     checked.diagnostics.is_empty().then_some(Case {
         name,
@@ -265,7 +273,9 @@ pub fn corpus() -> &'static [Case] {
     CORPUS.get_or_init(|| {
         // Parse and check on a few worker threads (most of a corpus test's
         // fixed cost; #1519), keeping corpus order.
-        let mut out = in_parallel(&corpus_programs(), |(p, package)| check_case(p, *package));
+        let mut out = in_parallel(&corpus_programs(), |(p, package)| {
+            check_case(p, *package, None)
+        });
         out.sort_by_key(|(i, _)| *i);
         out.into_iter().map(|(_, c)| c).collect()
     })
@@ -425,11 +435,36 @@ pub fn for_each_corpus_case(f: impl FnMut(usize, Case)) {
 /// runs a binary's tests on threads of one process), so two tests
 /// streaming at once do not double the peak.
 #[allow(dead_code)]
-pub fn for_each_corpus_case_where(keep: impl Fn(usize) -> bool, mut f: impl FnMut(usize, Case)) {
+pub fn for_each_corpus_case_where(keep: impl Fn(usize) -> bool, f: impl FnMut(usize, Case)) {
+    stream_cases(None, &CORPUS_POSITIONS, keep, f);
+}
+
+/// Stream executable cases without typechecking library-only modules.
+pub fn for_each_main_case(mut f: impl FnMut(Case)) {
+    static MAIN_POSITIONS: OnceLock<Vec<usize>> = OnceLock::new();
+    const ENTRY: &str = "main";
+    stream_cases(
+        Some(ENTRY),
+        &MAIN_POSITIONS,
+        |_| true,
+        |_, c| {
+            if c.world.functions.contains_key(ENTRY) {
+                f(c);
+            }
+        },
+    );
+}
+
+fn stream_cases(
+    entry: Option<&str>,
+    cache: &OnceLock<Vec<usize>>,
+    keep: impl Fn(usize) -> bool,
+    mut f: impl FnMut(usize, Case),
+) {
     static ONE_STREAM: Mutex<()> = Mutex::new(());
     let _one = ONE_STREAM.lock().unwrap_or_else(PoisonError::into_inner);
     let programs = corpus_programs();
-    let known = CORPUS_POSITIONS.get();
+    let known = cache.get();
     // (case index if known, program position) of each program to check.
     let jobs: Vec<(Option<usize>, usize)> = match known {
         Some(positions) => positions
@@ -463,7 +498,7 @@ pub fn for_each_corpus_case_where(keep: impl Fn(usize) -> bool, mut f: impl FnMu
                         .spawn_scoped(scope, move || {
                             let case = quietly(|| {
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    check_case(p, *package)
+                                    check_case(p, *package, entry)
                                 }))
                             })
                             .ok()
@@ -496,7 +531,7 @@ pub fn for_each_corpus_case_where(keep: impl Fn(usize) -> bool, mut f: impl FnMu
         }
     });
     if known.is_none() {
-        let _ = CORPUS_POSITIONS.set(positions);
+        let _ = cache.set(positions);
     }
 }
 

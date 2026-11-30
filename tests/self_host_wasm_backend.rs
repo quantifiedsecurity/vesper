@@ -45,13 +45,11 @@ pub fn cases() -> &'static [WasmCase] {
                 });
             }
         }
-        for_each_corpus_case(|_, c| {
-            if c.world.functions.contains_key("main") {
-                out.push(WasmCase {
-                    name: c.name,
-                    world: c.world,
-                });
-            }
+        for_each_main_case(|c| {
+            out.push(WasmCase {
+                name: c.name,
+                world: c.world,
+            })
         });
         out
     })

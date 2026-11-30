@@ -66,14 +66,12 @@ pub fn cases() -> &'static [WasmCase] {
                 });
             }
         }
-        for c in corpus() {
-            if c.world.functions.contains_key("main") {
-                out.push(WasmCase {
-                    name: c.name.clone(),
-                    world: c.world.clone(),
-                });
-            }
-        }
+        for_each_main_case(|c| {
+            out.push(WasmCase {
+                name: c.name,
+                world: c.world,
+            })
+        });
         out
     })
 }
@@ -441,13 +439,15 @@ fn declines_outside_the_subset() {
     let core = b"\0asm\x01\0\0\0";
     let good = "package vesper:program@0.1.0;\n\ninterface entry {\n  main: func() -> s64;\n}\n\nworld program {\n  export wasi:cli/run@0.2.0;\n  export entry;\n}\n";
     assert!(answer(&f.words(&wrap_input(core, good, WasmWorld::Command))).is_ok());
+    let byte_list = good.replace("s64", "list<u8>");
+    assert!(answer(&f.words(&wrap_input(core, &byte_list, WasmWorld::Command))).is_ok());
     for (wit, world) in [
         (good, WasmWorld::NexusPlugin),
         (
             &good.replace("vesper:program", "other:program") as &str,
             WasmWorld::Command,
         ),
-        (&good.replace("s64", "list<u8>"), WasmWorld::Command),
+        (&good.replace("s64", "list<%missing>"), WasmWorld::Command),
         (&good.replace("s64", "%missing"), WasmWorld::Command),
         (
             &good.replace(
