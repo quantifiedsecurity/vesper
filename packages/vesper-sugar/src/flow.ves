@@ -24,12 +24,14 @@ use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
-    k_colon, k_comma, k_eof, k_fat_arrow, k_inout, k_let, k_l_paren, k_r_paren, k_semi, k_sink
+    k_colon, k_comma, k_eof, k_fat_arrow, k_inout, k_let, k_l_brace, k_l_paren, k_r_paren, k_semi,
+    k_sink
 };
 use self::template::{
     Caps, Sk, add, b8, cap_at, inc, push_decimal, push_range, sort_in, sub, text_is, value_at, w32,
     w64
 };
+use self::matcher::{TAG_ARRAY, TAG_EXPR, TAG_VALUE_SORT, captured_tag_group};
 
 const NONE: u64 = 18446744073709551615;
 const PREFIX: Str = "fn template_body() {";
@@ -311,13 +313,16 @@ fn cap_pass(in caps: Caps, cap: u64) -> u64 {
     cap_at(in caps, cap, 2)
 }
 
+fn value_expr(in caps: Caps, cap: u64) -> bool {
+    sort_in(in caps, cap, in "expr".as_bytes())
+        || sort_in(in caps, cap, in TAG_VALUE_SORT.as_bytes())
+}
+
 // `permission(hole)`: 0 for none, else the pass; `invalid` for a place
 // whose pass does not parse.
 fn permission(in caps: Caps, in skeleton: Sk, hole: u64) -> u64 {
     let cap = hole_cap(in skeleton, hole);
-    if sort_in(in caps, cap, in "expr".as_bytes())
-        || sort_in(in caps, cap, in "expr_syntax".as_bytes())
-    {
+    if value_expr(in caps, cap) || sort_in(in caps, cap, in "expr_syntax".as_bytes()) {
         return S_IN;
     }
     if sort_in(in caps, cap, in "place".as_bytes()) {
@@ -1289,7 +1294,7 @@ fn function(
             }
         }
         let cap = hole_cap(in skeleton, id);
-        if !sort_in(in caps, cap, in "expr".as_bytes()) && !written {
+        if !value_expr(in caps, cap) && !written {
             continue;
         }
         for usage in 0..(uses.len() / 3) {
@@ -1554,12 +1559,37 @@ fn rd_push_seq(inout rendered: Rd, in bytes: ChunkSeq[u8], max: u64) -> bool {
     rd_push(inout rendered, in bytes.as_slice(), max)
 }
 
+// A spaced tag may have an alias that cannot be used as an adjacent tag.
+fn invocation_tag(in invocation: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let tokens = lex_rows(in invocation);
+    let mut head = ChunkSeq::new[u8]();
+    let mut head_end = NONE;
+    for i in 0..(tokens.len() / 3) {
+        let row = wrapping_mul(i, 3);
+        let kind = wrapping_u8(w64(in tokens, row));
+        if trivia_kind(kind) {
+            continue;
+        }
+        let start = w64(in tokens, inc(row));
+        if head_end != NONE {
+            if kind == k_l_brace() && start != head_end {
+                head.extend(in " ".as_bytes());
+            }
+            break;
+        }
+        head_end = w64(in tokens, add(row, 2));
+        push_range(inout head, in invocation, start, head_end);
+    }
+    head
+}
+
 // `Rendered::hole(h, max)`.
 fn rd_hole(
     inout rendered: Rd,
     in skeleton: Sk,
     in caps: Caps,
     in invocation: ChunkSeq[u8],
+    inout tag_head: ChunkSeq[u8],
     in tail: ChunkSeq[u8],
     hole: u64,
     max: u64
@@ -1570,8 +1600,7 @@ fn rd_hole(
     let value_start = w64(in caps.words, at);
     let value_end = w64(in caps.words, inc(at));
     let from_tail = w64(in caps.words, add(at, 2)) == 1;
-    let expr = sort_in(in caps, cap, in "expr".as_bytes())
-        || sort_in(in caps, cap, in "expr_syntax".as_bytes());
+    let expr = value_expr(in caps, cap) || sort_in(in caps, cap, in "expr_syntax".as_bytes());
     let scope = sort_in(in caps, cap, in "scope".as_bytes()) && from_tail;
     let outer_start = rendered.text.len();
     if expr && !rd_push(inout rendered, in "(".as_bytes(), max) {
@@ -1580,13 +1609,30 @@ fn rd_hole(
     if scope && !rd_push(inout rendered, in "{".as_bytes(), max) {
         return false;
     }
-    let start = rendered.text.len();
     let mut value = ChunkSeq::new[u8]();
     if from_tail {
         push_range(inout value, in tail, value_start, value_end);
     } else {
         push_range(inout value, in invocation, value_start, value_end);
     }
+    let group = if sort_in(in caps, cap, in TAG_VALUE_SORT.as_bytes()) {
+        captured_tag_group(in value)
+    } else {
+        TAG_EXPR
+    };
+    let place_start = rendered.text.len();
+    if group != TAG_EXPR {
+        if tag_head.len() == 0 {
+            tag_head = invocation_tag(in invocation);
+        }
+        if !rd_push_seq(inout rendered, in tag_head, max) {
+            return false;
+        }
+        if group == TAG_ARRAY && !rd_push(inout rendered, in "{".as_bytes(), max) {
+            return false;
+        }
+    }
+    let start = rendered.text.len();
     if !rd_push_seq(inout rendered, in value, max) {
         return false;
     }
@@ -1595,10 +1641,18 @@ fn rd_hole(
     rendered.origins.push(value_start);
     rendered.origins.push(value_end);
     rendered.origins.push(if from_tail { 1 } else { 0 });
+    if group == TAG_ARRAY && !rd_push(inout rendered, in "}".as_bytes(), max) {
+        return false;
+    }
     let pass = permission(in caps, in skeleton, hole);
     if pass != 0 {
-        rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 2))));
-        rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 3))));
+        if group != TAG_EXPR {
+            rendered.places.push(place_start);
+            rendered.places.push(rendered.text.len());
+        } else {
+            rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 2))));
+            rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 3))));
+        }
         rendered.places.push(pass);
     }
     if expr && !rd_push(inout rendered, in ")".as_bytes(), max) {
@@ -1762,6 +1816,7 @@ fn emit(
         places: ChunkSeq::new[u64]()
     };
     let mut pos: u64 = 0;
+    let mut tag_head = ChunkSeq::new[u8]();
     for rank in 0..edit_count {
         let edit = w64(in order, rank);
         let row = wrapping_mul(edit, EW);
@@ -1790,7 +1845,16 @@ fn emit(
                 return rendered;
             }
         } else if kind == ED_HOLE {
-            if !rd_hole(inout rendered, in skeleton, in caps, in invocation, in tail, a, max) {
+            if !rd_hole(
+                inout rendered,
+                in skeleton,
+                in caps,
+                in invocation,
+                inout tag_head,
+                in tail,
+                a,
+                max
+            ) {
                 return rendered;
             }
         } else if kind == ED_LAZY_USE {
@@ -1809,7 +1873,16 @@ fn emit(
             if !rd_push_seq(inout rendered, in text, max) {
                 return rendered;
             }
-            if !rd_hole(inout rendered, in skeleton, in caps, in invocation, in tail, a, max) {
+            if !rd_hole(
+                inout rendered,
+                in skeleton,
+                in caps,
+                in invocation,
+                inout tag_head,
+                in tail,
+                a,
+                max
+            ) {
                 return rendered;
             }
             let mut suffix = ChunkSeq::new[u8]();
@@ -1844,7 +1917,16 @@ fn emit(
             if !rd_push_seq(inout rendered, in text, max) {
                 return rendered;
             }
-            if !rd_hole(inout rendered, in skeleton, in caps, in invocation, in tail, a, max) {
+            if !rd_hole(
+                inout rendered,
+                in skeleton,
+                in caps,
+                in invocation,
+                inout tag_head,
+                in tail,
+                a,
+                max
+            ) {
                 return rendered;
             }
             let closer = if is_lazy {
@@ -2074,7 +2156,7 @@ pub fn render(
         let mut count: u64 = 0;
         for slot in 0..nslots {
             let hole = slot_hole(in skeleton, slot);
-            if sort_in(in caps, hole_cap(in skeleton, hole), in "expr".as_bytes()) {
+            if value_expr(in caps, hole_cap(in skeleton, hole)) {
                 count = inc(count);
                 let mut seen = false;
                 for id_index in 0..ids.len() {

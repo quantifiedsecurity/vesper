@@ -130,6 +130,7 @@ fn malformed_forms_produce_diagnostics_and_retain_all_source_text() {
         "sugar bad : infix(`.+`, additive, sideways) { rule (go) => { x } }",
         "sugar bad : stmt { rule (go $..) => {} }",
         "sugar bad : stmt { rule (go $(x)) => {} }",
+        "sugar bad : expr { rule (go $v:tag_value) => {$v} }",
         "fn f() { send req on sink ; }",
         "fn f() { let x = a .+ ; }",
         "fn f() { let x = frame |?> ; }",

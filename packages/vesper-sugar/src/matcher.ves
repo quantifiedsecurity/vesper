@@ -59,6 +59,13 @@ const S_ARGS: u8 = 8;
 const S_PATS: u8 = 9;
 const S_STMTS: u8 = 10;
 const S_ITEMS: u8 = 11;
+const S_TAG_VALUE: u8 = 12;
+pub const TAG_VALUE_SORT: Str = "tag_value";
+pub const TAG_EXPR: u8 = 0;
+const TAG_OBJECT: u8 = 1;
+pub const TAG_ARRAY: u8 = 2;
+const OPEN_BRACE_BYTE: u8 = 123;
+const OPEN_BRACKET_BYTE: u8 = 91;
 
 // `Tokens`: the significant tokens of one text (no trivia, no Eof), with
 // their byte ranges and, for an opening delimiter, the exclusive end of
@@ -450,7 +457,9 @@ fn head_kind(tok_kind: u8) -> bool {
 }
 
 fn sort_code(in text: ChunkSeq[u8], in toks: Toks, i: u64) -> u8 {
-    if text_is(in text, in toks, i, in "ident".as_bytes()) {
+    if text_is(in text, in toks, i, in TAG_VALUE_SORT.as_bytes()) {
+        S_TAG_VALUE
+    } else if text_is(in text, in toks, i, in "ident".as_bytes()) {
         S_IDENT
     } else if text_is(in text, in toks, i, in "place".as_bytes()) {
         S_PLACE
@@ -671,6 +680,54 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
     true
 }
 
+fn tag_group(in toks: Toks, start: u64, end: u64) -> u8 {
+    if start >= end || tree_end(in toks, start) != end {
+        return TAG_EXPR;
+    }
+    let opener = kind(in toks, start);
+    if opener != k_l_bracket() && opener != k_l_brace() {
+        return TAG_EXPR;
+    }
+    let close = sub(end, 1);
+    let mut i = inc(start);
+    let mut object = i == close;
+    loop {
+        if i >= close {
+            break;
+        }
+        let token = kind(in toks, i);
+        if token == k_semi() {
+            return TAG_EXPR;
+        }
+        if token == k_colon() {
+            object = true;
+        }
+        i = tree_end(in toks, i);
+    }
+    if opener == k_l_bracket() {
+        TAG_ARRAY
+    } else if object {
+        TAG_OBJECT
+    } else {
+        TAG_EXPR
+    }
+}
+
+// Reclassify a matched capture during rendering using the same token-tree boundaries.
+pub fn captured_tag_group(in value: ChunkSeq[u8]) -> u8 {
+    let first = b8(in value, 0);
+    if first != OPEN_BRACE_BYTE && first != OPEN_BRACKET_BYTE {
+        return TAG_EXPR;
+    }
+    let mut matcher = mx_new(0);
+    let mut toks = toks_empty();
+    if toks_new(in value, inout matcher, inout toks) {
+        tag_group(in toks, 0, len(in toks))
+    } else {
+        TAG_EXPR
+    }
+}
+
 // `valid_fragment`: 0 false, 1 true, 2 refused.
 fn valid_fragment(
     sort: u8,
@@ -689,6 +746,12 @@ fn valid_fragment(
     }
     let one_tree = range_end != range_start
         && tree_end(in invocation_toks, range_start) == range_end;
+    if sort == S_TAG_VALUE
+        && !sequence
+        && tag_group(in invocation_toks, range_start, range_end) != TAG_EXPR
+    {
+        return 1;
+    }
     if sort == S_IDENT {
         let tok_kind = kind(in invocation_toks, range_start);
         let ok = sub(range_end, range_start) == 1
@@ -739,7 +802,13 @@ fn valid_fragment(
     }
     let mut wrapped = ChunkSeq::new[u8]();
     let mut suffix = ChunkSeq::new[u8]();
-    if (sort == S_EXPR || sort == S_PLACE || sort == S_BLOCK || sort == S_SCOPE) && !sequence {
+    if (sort == S_EXPR
+        || sort == S_TAG_VALUE
+        || sort == S_PLACE
+        || sort == S_BLOCK
+        || sort == S_SCOPE)
+        && !sequence
+    {
         wrapped.extend(in "fn __f(){let __x = (".as_bytes());
         suffix.extend(in ");}".as_bytes());
     } else if sort == S_TY {

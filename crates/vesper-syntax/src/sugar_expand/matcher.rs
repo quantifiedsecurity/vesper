@@ -4,7 +4,7 @@ use crate::{
     lexer::{self, TokenKind as K},
     parser,
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 pub(super) type Captures = BTreeMap<String, Capture>;
 
@@ -23,6 +23,9 @@ pub(super) struct Captured {
     pub from_tail: bool,
     pub text: String,
     pub indices: Vec<usize>,
+    /// The invocation's tag head, including an import alias and any separating
+    /// space, when a collection is emitted as a nested invocation.
+    pub nested_tag: Option<Arc<str>>,
 }
 
 fn spend(work: &mut usize, n: usize) -> Result<(), String> {
@@ -91,6 +94,38 @@ impl<'a> Tokens<'a> {
             ""
         } else {
             &self.src[self.tokens[r.start].span.start..self.tokens[r.end - 1].span.end]
+        }
+    }
+
+    fn is_tag_collection(&self, r: &Range<usize>) -> bool {
+        if r.is_empty() || self.end[r.start] != r.end {
+            return false;
+        }
+        let delimiter = self.kind(r.start);
+        if !matches!(delimiter, K::LBrace | K::LBracket) {
+            return false;
+        }
+        let mut object = r.len() == 2;
+        let mut i = r.start + 1;
+        while i < r.end - 1 {
+            match self.kind(i) {
+                K::Colon => object = true,
+                // Leave typed let bindings and other block expressions alone.
+                K::Semi => return false,
+                _ => {}
+            }
+            i = self.end[i];
+        }
+        delimiter == K::LBracket || object
+    }
+
+    fn tag_head(&self) -> Arc<str> {
+        let name = self.text(0);
+        if self.kind(1) == K::LBrace && self.tokens[0].span.end < self.tokens[1].span.start {
+            // Short aliases can only start a spaced braced tag.
+            Arc::from(format!("{name} "))
+        } else {
+            Arc::from(name)
         }
     }
 }
@@ -264,10 +299,14 @@ fn valid_fragment(
     t: &Tokens<'_>,
     r: Range<usize>,
     work: &mut usize,
+    nested_tag: bool,
 ) -> Result<bool, String> {
     spend(work, r.len())?;
     if !sequence && r.is_empty() {
         return Ok(false);
+    }
+    if nested_tag {
+        return Ok(true);
     }
     let one_tree = !r.is_empty() && t.end[r.start] == r.end;
     match sort {
@@ -310,7 +349,7 @@ fn valid_fragment(
         _ => {}
     }
     let (prefix, suffix) = match sort {
-        "expr" | "expr_syntax" | "place" | "block" | "scope" if !sequence => {
+        "expr" | "expr_syntax" | "tag_value" | "place" | "block" | "scope" if !sequence => {
             ("fn __f(){let __x = (", ");}")
         }
         "ty" => ("fn __f(__x: ", "){}"),
@@ -354,8 +393,15 @@ struct State {
     pending: Option<(usize, Range<usize>)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    Input,
+    NestedTag,
+    Tail,
+}
+
 enum Event<'a> {
-    Value(&'a str, Range<usize>, bool),
+    Value(&'a str, Range<usize>, ValueKind),
     Extent(usize, usize),
 }
 
@@ -415,7 +461,9 @@ pub(super) fn match_rule(
             let Op::Hole { name, sequence } = ops[pc] else {
                 unreachable!()
             };
-            if !valid_fragment(&captures[name].sort, sequence, &t, r.clone(), work)? {
+            let sort = &captures[name].sort;
+            let nested = sort == "tag_value" && !sequence && t.is_tag_collection(&r);
+            if !valid_fragment(sort, sequence, &t, r.clone(), work, nested)? {
                 continue;
             }
             let bytes = if r.is_empty() {
@@ -427,7 +475,12 @@ pub(super) fn match_rule(
             } else {
                 t.tokens[r.start].span.start..t.tokens[r.end - 1].span.end
             };
-            s.record(Event::Value(name, bytes, false), &mut records, work)?;
+            let kind = if nested {
+                ValueKind::NestedTag
+            } else {
+                ValueKind::Input
+            };
+            s.record(Event::Value(name, bytes, kind), &mut records, work)?;
         }
         loop {
             spend(work, 1)?;
@@ -436,21 +489,25 @@ pub(super) fn match_rule(
                     break;
                 }
                 let mut log = s.log;
+                let mut tag = None;
                 while let Some(i) = log {
                     let rec = &records[i];
                     match &rec.event {
-                        Event::Value(name, span, from_tail) => {
-                            let src = if *from_tail {
+                        Event::Value(name, span, kind) => {
+                            let from_tail = *kind == ValueKind::Tail;
+                            let src = if from_tail {
                                 tail.unwrap_or("")
                             } else {
                                 invocation
                             };
                             spend(work, span.len() + rec.indices.len())?;
                             captures.get_mut(*name).unwrap().values.push(Captured {
+                                nested_tag: (*kind == ValueKind::NestedTag)
+                                    .then(|| Arc::clone(tag.get_or_insert_with(|| t.tag_head()))),
                                 text: src[span.clone()].to_owned(),
                                 indices: rec.indices.clone(),
                                 span: span.clone(),
-                                from_tail: *from_tail,
+                                from_tail,
                             });
                         }
                         Event::Extent(begin, count) => {
@@ -493,7 +550,11 @@ pub(super) fn match_rule(
                     if s.pos != limit {
                         break;
                     }
-                    s.record(Event::Value(name, 0..src.len(), true), &mut records, work)?;
+                    s.record(
+                        Event::Value(name, 0..src.len(), ValueKind::Tail),
+                        &mut records,
+                        work,
+                    )?;
                     s.pc += 1;
                 }
                 Op::Hole { name, sequence } => {

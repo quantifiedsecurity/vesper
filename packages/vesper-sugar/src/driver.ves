@@ -875,10 +875,11 @@ fn empty_surface() -> P {
 //     len, nonassoc, emits first or NONE, len, rule first, count, key
 //     first, count, import
 //   rule rows (RW): pattern first, len, head start, end, template first,
-//     len, span start, end, tail
+//     len, span start, end, tail, spaced brace offset or NONE
 //   key rows: first, len
 const DW: u64 = 14;
-const RW: u64 = 9;
+const RULE_SPACED_BRACE: u64 = 9;
+const RW: u64 = 10;
 
 struct Reg {
     pool: ChunkSeq[u8],
@@ -1189,6 +1190,16 @@ fn record_definition(
         registry.rules.push(n_start(in cst, rule));
         registry.rules.push(n_end(in cst, rule));
         registry.rules.push(if tail { 1 } else { 0 });
+        let next = w64(in pat_leaves, inc(head_index));
+        let spaced_brace = leaf_is(in cst, in src, next, in "{")
+            && leaf_e(in cst, head) < leaf_s(in cst, next);
+        registry.rules.push(
+            if spaced_brace {
+                sub(leaf_s(in cst, next), inc(pat_start))
+            } else {
+                NONE
+            }
+        );
     }
     let name_first = pool_push(
         inout registry,
@@ -2748,7 +2759,18 @@ fn expand_call(
     if def == NONE {
         return step_err(err);
     }
-    if !fits_sort(in registry, kind, def) {
+    let spaced_tag = (kind == N_SUGAR_EXPR || kind == N_SUGAR_STMT)
+        && sort_is(in registry, def, in "tag");
+    let mut compatible = fits_sort(in registry, kind, def);
+    if spaced_tag {
+        for i in 0..df(in registry, def, 10) {
+            if rf(in registry, def_rule(in registry, def, i), RULE_SPACED_BRACE) != NONE {
+                compatible = true;
+                break;
+            }
+        }
+    }
+    if !compatible {
         let mut message = ChunkSeq::new[u8]();
         cat(inout message, in "sugar `");
         cat_seq(
@@ -2832,6 +2854,10 @@ fn expand_call(
     let mut tail = ChunkSeq::new[u8]();
     for rule_index in 0..df(in registry, def, 10) {
         let rule = def_rule(in registry, def, rule_index);
+        let brace = rf(in registry, rule, RULE_SPACED_BRACE);
+        if spaced_tag && brace == NONE {
+            continue;
+        }
         let rule_tail = rf(in registry, rule, 8) == 1;
         let mut tail_len: u64 = 0;
         if rule_tail {
@@ -2846,18 +2872,15 @@ fn expand_call(
             tail = range_of(in state.src, call_end, tail_end);
             tail_len = tail.len();
         }
-        let mut pattern = pool_text(
+        let pattern = invocation_pattern(
             in registry,
-            rf(in registry, rule, 0),
-            rf(in registry, rule, 1)
+            rule,
+            alias,
+            kind == N_TAGGED_LITERAL,
+            in state.src,
+            key_start,
+            key_end
         );
-        if alias {
-            // `pattern.replace_range(rule.head_span, &key)`.
-            let mut aliased = range_of(in pattern, 0, rf(in registry, rule, 2));
-            cat_range(inout aliased, in state.src, key_start, key_end);
-            cat_range(inout aliased, in pattern, rf(in registry, rule, 3), pattern.len());
-            pattern = aliased;
-        }
         let matched = match_rule_encoded(in pattern, in invocation, rule_tail, tail_len, work);
         let status = w64(in matched, 0);
         work = w64(in matched, 1);
@@ -4261,22 +4284,31 @@ fn bootstrap_append_mapping(
     true
 }
 
-fn bootstrap_alias_pattern(
+fn invocation_pattern(
     in registry: Reg,
     rule: u64,
     alias: bool,
+    adjacent: bool,
     in source: ChunkSeq[u8],
     key_start: u64,
     key_end: u64
 ) -> ChunkSeq[u8] {
     let pattern = pool_text(in registry, rf(in registry, rule, 0), rf(in registry, rule, 1));
-    if !alias {
+    let brace = rf(in registry, rule, RULE_SPACED_BRACE);
+    let remove_gap = adjacent && brace != NONE;
+    if !alias && !remove_gap {
         return pattern;
     }
-    let mut renamed = range_of(in pattern, 0, rf(in registry, rule, 2));
-    cat_range(inout renamed, in source, key_start, key_end);
-    cat_range(inout renamed, in pattern, rf(in registry, rule, 3), pattern.len());
-    renamed
+    let head_end = rf(in registry, rule, 3);
+    let mut adjusted = if alias {
+        let mut named = range_of(in pattern, 0, rf(in registry, rule, 2));
+        cat_range(inout named, in source, key_start, key_end);
+        named
+    } else {
+        range_of(in pattern, 0, head_end)
+    };
+    cat_range(inout adjusted, in pattern, if remove_gap { brace } else { head_end }, pattern.len());
+    adjusted
 }
 
 fn bootstrap_select(
@@ -4294,10 +4326,11 @@ fn bootstrap_select(
         if rf(in registry, rule, 8) != 0 {
             return Option::None;
         }
-        let pattern = bootstrap_alias_pattern(
+        let pattern = invocation_pattern(
             in registry,
             rule,
             alias,
+            true,
             in source,
             key_start,
             key_end

@@ -14,6 +14,7 @@ impl Parser<'_> {
         self.sugar_choice(&["sugar"], "declaration keyword");
         self.lower();
         self.expect(K::Colon);
+        let tag = self.at_word(0, "tag");
         if self.at_word(0, "infix") {
             self.sugar_infix_sort();
         } else {
@@ -40,12 +41,12 @@ impl Parser<'_> {
             self.bump();
             self.trivia();
             self.builder.start_node(SUGAR_PATTERN);
-            self.sugar_decl_group(K::LParen, true, true);
+            self.sugar_decl_group(K::LParen, true, true, tag);
             self.builder.finish_node();
             self.expect(K::FatArrow);
             self.trivia();
             self.builder.start_node(SUGAR_TEMPLATE);
-            self.sugar_decl_group(K::LBrace, false, false);
+            self.sugar_decl_group(K::LBrace, false, false, tag);
             self.builder.finish_node();
             self.builder.finish_node();
         }
@@ -91,7 +92,7 @@ impl Parser<'_> {
     /// Both patterns and templates contain balanced groups. Templates are
     /// token trees: their contents need neither parse as core expressions nor
     /// resolve any of the pattern's metavariables at this stage.
-    fn sugar_decl_group(&mut self, open: K, pattern: bool, nonempty: bool) {
+    fn sugar_decl_group(&mut self, open: K, pattern: bool, nonempty: bool, tag: bool) {
         if !self.at(open) {
             self.expect(open);
             return;
@@ -113,13 +114,15 @@ impl Parser<'_> {
             let kind = self.kind();
             match kind {
                 K::Eof | K::RParen | K::RBracket | K::RBrace => break,
-                K::LParen | K::LBracket | K::LBrace => self.sugar_decl_group(kind, pattern, false),
-                K::Dollar if pattern => self.sugar_hole(false),
+                K::LParen | K::LBracket | K::LBrace => {
+                    self.sugar_decl_group(kind, pattern, false, tag)
+                }
+                K::Dollar if pattern => self.sugar_hole(false, tag),
                 _ if pattern
                     && (matches!(kind, K::In | K::Inout | K::Sink) || self.at_word(0, "out"))
                     && self.nth(1) == K::Dollar =>
                 {
-                    self.sugar_hole(true)
+                    self.sugar_hole(true, tag)
                 }
                 _ => {
                     self.bump();
@@ -130,7 +133,7 @@ impl Parser<'_> {
         self.depth -= 1;
     }
 
-    fn sugar_hole(&mut self, pass: bool) {
+    fn sugar_hole(&mut self, pass: bool, tag: bool) {
         self.trivia();
         self.builder.start_node(SUGAR_HOLE);
         if pass {
@@ -141,7 +144,7 @@ impl Parser<'_> {
             if pass {
                 self.error("a repetition cannot have a pass mode");
             }
-            self.sugar_decl_group(K::LParen, true, true);
+            self.sugar_decl_group(K::LParen, true, true, tag);
             if !matches!(self.kind(), K::Plus | K::Star)
                 && matches!(self.nth(1), K::Plus | K::Star)
                 && !self.at(K::Eof)
@@ -172,6 +175,11 @@ impl Parser<'_> {
                     &["stmts", "scope", "args", "items", "pats"],
                     "sequence hole sort",
                 );
+            } else if self.at_word(0, "tag_value") {
+                if !tag {
+                    self.error("a tag_value hole requires tag sugar");
+                }
+                self.bump();
             } else {
                 self.sugar_choice(
                     &[

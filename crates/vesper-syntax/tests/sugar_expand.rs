@@ -63,6 +63,20 @@ fn call_sugar_resolves_aliases_and_keeps_syntax_holes_in_the_template_branch() {
 }
 
 #[test]
+fn braced_tags_can_accept_spaced_calls_and_aliases() {
+    let definition = "pub sugar wrap:tag {rule(wrap { $x:expr })=>{$x}}";
+    for src in ["fn f(){ renamed { 42 } }", "fn f(){ let x = renamed{42}; }"] {
+        let expanded = expand_sugar_with_imports(src, &[("renamed", definition)])
+            .unwrap()
+            .unwrap();
+        assert!(expanded.source.contains("42"));
+        assert!(parser::parse(&expanded.source).diagnostics.is_empty());
+    }
+    let adjacent_only = "sugar wrap:tag {rule(wrap{$x:expr})=>{$x}} fn f(){wrap {42}}";
+    assert_eq!(expand_sugar(adjacent_only).unwrap_err().code, "E0141");
+}
+
+#[test]
 fn unresolved_wrong_slot_and_recursive_rules_are_diagnostics() {
     assert_eq!(
         expand_sugar("fn main(){unknown {}}").unwrap_err().code,

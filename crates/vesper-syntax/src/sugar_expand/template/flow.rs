@@ -453,7 +453,7 @@ impl Flow<'_, '_> {
         self.walk(body, None, Edge::Always, &mut names)?;
         for id in 0..self.usages.len() {
             let uses = std::mem::take(&mut self.usages[id]);
-            if self.sk.holes[id].cap.sort != "expr"
+            if !matches!(self.sk.holes[id].cap.sort.as_str(), "expr" | "tag_value")
                 && !uses.iter().any(|(k, _)| self.writes.contains(k))
             {
                 continue;
@@ -624,14 +624,14 @@ pub(super) fn render(mut sk: Skeleton<'_>) -> Result<Rendered, String> {
             || sk
                 .slots
                 .iter()
-                .filter(|s| sk.holes[s.id].cap.sort == "expr")
+                .filter(|s| matches!(sk.holes[s.id].cap.sort.as_str(), "expr" | "tag_value"))
                 .map(|s| s.id)
                 .collect::<BTreeSet<_>>()
                 .len()
                 != sk
                     .slots
                     .iter()
-                    .filter(|s| sk.holes[s.id].cap.sort == "expr")
+                    .filter(|s| matches!(sk.holes[s.id].cap.sort.as_str(), "expr" | "tag_value"))
                     .count()
         {
             return Err(

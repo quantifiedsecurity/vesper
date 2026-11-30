@@ -375,7 +375,7 @@ SugarHole      ::= HolePass? '$' LowerIdent ':' HoleSort
                  | '$' '..' LowerIdent ':' ( 'stmts' | 'scope' | 'args' | 'items' | 'pats' )
                  | '$' '(' SugarAtom+ ')' Punct? ( '*' | '+' ) ;   (* repetition *)
 HolePass       ::= 'in' | 'inout' | 'out' | 'sink' ;   (* omitted defaults to 'in' *)
-HoleSort       ::= 'ident' | 'pat' | 'ty' | 'expr' | 'expr_syntax'
+HoleSort       ::= 'ident' | 'pat' | 'ty' | 'expr' | 'expr_syntax' | 'tag_value'
                  | 'place' | 'block' | 'scope' ;
 MacroDecl      ::= 'macro' LowerIdent '{' MacroRule+ '}' ;
 ConstDecl      ::= 'const' UpperIdent ':' Type '=' Expr ';' ;  (* 'const' is contextual *)
@@ -616,7 +616,9 @@ during declaration collection and type checking.
 + *Same-line continuation.* A continuation clause (`} else {`, `} on_error(e) {`, `} and {`) must start on the same line as the `}` it follows. A `HeadWord` on a new line after `}` starts a new statement. A statement-position sugar ending in `}` needs no `;`, like `loop` and `if`.
 + *Token-tree groups.* Stage 1 keeps every `SugarGroup` as a balanced token tree. Stage 2 re-parses it by the sort of the hole it binds (`$b:block` as a `Block`, `$( ... ),*` as a field or arm list), so `emplace out pkt { magic: 1, crc: c }` and `modify_reg inout r { .txe = 1 }` need no block-shaped contents. Stylus formats a group as a block when it parses as one, and as a token tree otherwise.
 + *No word operators.* A `LowerIdent` after a complete operand always ends a header; there are no infix word operators such as `x matches p`, because choosing them would require knowing which sugars are imported.
-+ *Stage 2 classification.* Stage 2 resolves the skeleton's head word against in-scope `sugar` bindings. An unbound head raises `E0142` (`UnresolvedSugar`); a binding whose sort does not fit the slot (an `expr` sugar used as an item, or a `tag` sugar written spaced) raises `E0141` (`SugarSortMismatch`). Formatting and Chroma Tier 0 highlighting never depend on this step.
++ *Stage 2 classification.* Stage 2 resolves the skeleton's head word against in-scope `sugar` bindings. A tag rule written with a space before its opening brace, as in `rule (json { ... })`, accepts both the spaced brace phrase and the adjacent tagged literal. An unbound head raises `E0142` (`UnresolvedSugar`). A binding whose sort does not fit the slot (for example, an `expr` sugar used as an item) raises `E0141` (`SugarSortMismatch`). Formatting and Chroma Tier 0 highlighting never depend on this step.
+
+A `tag_value` hole in a tag rule has the evaluation and borrowing behavior of an `expr` hole. A complete object or array in that position inherits the enclosing tag. The matcher recognizes an empty brace group, a brace group with a top-level colon, or a bracket group. A top-level semicolon preserves ordinary expression syntax. For example, inside `json { "address": { "city": "Oslo" } }`, the field value means `json{ "city": "Oslo" }`. A bracket group such as `[1, 2]` means `json{ [1, 2] }`.
 
 *Call sugar.* Declare `sugar when : call` with a rule such as `rule (when!($test:expr_syntax, $value:expr_syntax)) => { if $test { $value } else { 0 } }`. An invocation `when!(condition, expression)` resolves in the active sugar scope, including imported aliases. Each `expr_syntax` hole is an expression from the caller, evaluated when control reaches its use in the expanded template. It can occur in a branch that never runs. Ordinary `expr` holes retain their evaluate-once behavior. The checker validates the expanded control flow and maps copied expression spans to the invocation.
 

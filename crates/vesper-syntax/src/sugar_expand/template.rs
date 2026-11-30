@@ -297,7 +297,7 @@ fn operand_span(text: &str) -> Span {
 
 fn permission(hole: &Hole<'_>) -> Result<Option<SugarPass>, String> {
     match hole.cap.sort.as_str() {
-        "expr" | "expr_syntax" => Ok(Some(SugarPass::In)),
+        "expr" | "expr_syntax" | "tag_value" => Ok(Some(SugarPass::In)),
         "place" => Ok(Some(
             hole.cap
                 .pass
@@ -313,20 +313,35 @@ fn permission(hole: &Hole<'_>) -> Result<Option<SugarPass>, String> {
 impl Rendered {
     fn hole(&mut self, h: &Hole<'_>, max: usize) -> Result<(), String> {
         let wrapping = match h.cap.sort.as_str() {
-            "expr" | "expr_syntax" => ("(", ")"),
+            "expr" | "expr_syntax" | "tag_value" => ("(", ")"),
             "scope" if h.value.from_tail => ("{", "}"),
             _ => ("", ""),
         };
         let outer_start = self.text.len();
         bounded(&mut self.text, wrapping.0, max)?;
+        let operand_start = self.text.len();
+        let nested_array = h.value.nested_tag.is_some() && h.value.text.starts_with('[');
+        if let Some(tag) = &h.value.nested_tag {
+            bounded(&mut self.text, tag, max)?;
+            if nested_array {
+                bounded(&mut self.text, "{", max)?;
+            }
+        }
         let start = self.text.len();
         bounded(&mut self.text, &h.value.text, max)?;
         let span = start..self.text.len();
         self.origins
             .push((span.clone(), h.value.span.clone(), h.value.from_tail));
+        if nested_array {
+            bounded(&mut self.text, "}", max)?;
+        }
         if let Some(p) = permission(h)? {
-            self.places
-                .push((start + h.operand.start..start + h.operand.end, p));
+            let operand = if h.value.nested_tag.is_some() {
+                operand_start..self.text.len()
+            } else {
+                start + h.operand.start..start + h.operand.end
+            };
+            self.places.push((operand, p));
         }
         bounded(&mut self.text, wrapping.1, max)?;
         self.holes.push(outer_start..self.text.len());
@@ -481,6 +496,7 @@ mod tests {
             values: values
                 .iter()
                 .map(|(path, text)| Captured {
+                    nested_tag: None,
                     text: (*text).to_owned(),
                     indices: path.to_vec(),
                     span: 0..text.len(),
@@ -569,5 +585,28 @@ mod tests {
         let out = render("read(in $p)", &caps, "fresh_", 4096).unwrap();
         assert_eq!(&out.text[out.places[0].0.clone()], "obj.field");
         assert_eq!(&out.text[out.origins[0].0.clone()], "((obj.field))");
+    }
+
+    #[test]
+    fn tag_values_preserve_blocks_and_map_nested_groups_to_the_caller() {
+        let invocation = r#"j { { let x: u64 = 3; x }, { "x": 1 }, [{}] }"#;
+        let mut work = usize::MAX;
+        let captures = super::super::matcher::match_rule(
+            "j { $($v:tag_value),* }",
+            invocation,
+            None,
+            &mut work,
+        )
+        .unwrap()
+        .unwrap();
+        let out = render("make($($v),*)", &captures, "fresh_", 4096).unwrap();
+        assert_eq!(
+            out.text,
+            r#"make(({ let x: u64 = 3; x }),(j { "x": 1 }),(j {[{}]}))"#
+        );
+        for (output, input, tail) in &out.origins {
+            assert!(!tail);
+            assert_eq!(&out.text[output.clone()], &invocation[input.clone()]);
+        }
     }
 }

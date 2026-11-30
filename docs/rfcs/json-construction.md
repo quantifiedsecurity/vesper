@@ -7,9 +7,13 @@ i64, finite binary64 numbers,
 `JsonNull {}`, or other JSON values. The array form is `json{ [a, b] }`.
 
 ```vesper
-let roles = json{ ["reader", "writer"] };
-let user = json{ "name": name, "roles": roles, "deleted": JsonNull {} };
-let expected = json{ "name": name };
+let user = json {
+    "name": name,
+    "address": { "city": "Oslo" },
+    "roles": ["reader", "writer"],
+    "deleted": JsonNull {}
+};
+let expected = json { "address": { "city": "Oslo" } };
 expect_json_includes(in user, in expected)
 ```
 
@@ -19,8 +23,9 @@ name, raise a parse error. To read a response use
 `parse_json(in bytes, limits)`. To serialize, import the `JsonWrite` trait
 and call `value.write_json(inout bytes)`.
 
-Use `json{ value }` for a scalar and nest tagged expressions to construct
-objects or arrays inline. For a collection with a runtime size, start with
+Use `json{ value }` for a scalar. Inside a JSON object or array, write
+nested objects as `{ ... }` and arrays as `[ ... ]`. For a collection
+with a runtime size, start with
 `json_object()` or `json_array()`, append with `json_field` or `json_push`,
 and call `finish_object` or `finish_array` with the desired parser limits.
 The tag uses `json_limits()` and evaluates fields and elements in source order.

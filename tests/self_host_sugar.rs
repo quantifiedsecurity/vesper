@@ -1738,6 +1738,23 @@ fn driver_speed() {
     );
 }
 
+#[test]
+fn nested_tag_values_match_in_an_imported_alias() {
+    let definition = r#"pub sugar json:tag {
+        rule (json { [$($v:tag_value),*] }) => { array($($v),*) }
+        rule (json { $($k:expr: $v:tag_value),* }) => { object($(pair($k,$v)),*) }
+    }"#;
+    let program = Program {
+        source: r#"fn f() { let x = j { "items": [{ "city": get_city() }, {}] }; }"#.into(),
+        imports: vec![("j".into(), definition.into())],
+        visible: vec![0],
+        ..Default::default()
+    };
+    let rust = rust_expand_program(&program, true);
+    assert!(matches!(rust, Expansion::Expanded { .. }), "{rust:?}");
+    assert_eq!(rust, vesper_expand_program(&program, true));
+}
+
 /// Caller hygiene on a source with one expansion and many distinct names:
 /// the name grouping stays near linear in the references.
 #[test]
