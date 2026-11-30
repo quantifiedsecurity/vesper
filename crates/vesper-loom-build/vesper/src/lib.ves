@@ -1,0 +1,186 @@
+// @vesper/loom-build: Vesper port of vesper-loom-build's build-request
+// validation: label checks, zero-limit checks and guest mount path rules
+// (Rust-exit SH6 lane 16, L7 slice 1).
+//
+// @export abi 4 options
+
+// Byte limit for labels bound into the key (matches `vesper-loom-cas`).
+const MAX_LABEL_BYTES: u64 = 4096;
+
+const BYTE_NUL: u8 = 0;
+const BYTE_LAST_C0_CONTROL: u8 = 31;
+const BYTE_DEL: u8 = 127;
+const BYTE_SLASH: u8 = 47;
+const BYTE_DOT: u8 = 46;
+const BYTE_BACKSLASH: u8 = 92;
+
+// UTF-8 lead byte of U+0080..=U+009F (the C1 controls) and the range of
+// their continuation byte.
+const UTF8_C2: u8 = 194;
+const UTF8_C1_FIRST: u8 = 128;
+const UTF8_C1_LAST: u8 = 159;
+
+// Position (1-based) of the first zero limit reported by `build_zero_limit`;
+// 0 means no limit is zero.
+const LIMIT_NONE: u64 = 0;
+const LIMIT_FUEL: u64 = 1;
+const LIMIT_MAX_MEMORY_BYTES: u64 = 2;
+const LIMIT_MAX_INSTANCES: u64 = 3;
+const LIMIT_MAX_STDIO_BYTES: u64 = 4;
+const LIMIT_MAX_OUTPUT_ENTRIES: u64 = 5;
+const LIMIT_WALL_CLOCK_BACKSTOP: u64 = 6;
+
+fn str_byte(in s: Str, i: u64) -> u8 {
+    let bytes = s.as_bytes();
+    match bytes.try_get(i) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+// `char::is_control` at byte position `i` of valid UTF-8: C0 controls,
+// DEL, and U+0080..=U+009F encoded as 0xC2 0x80..=0x9F.
+fn is_control_at(in s: Str, i: u64) -> bool {
+    let b = str_byte(in s, i);
+    if b <= BYTE_LAST_C0_CONTROL || b == BYTE_DEL {
+        return true;
+    }
+    if b == UTF8_C2 {
+        let next = str_byte(in s, wrapping_add(i, 1));
+        return next >= UTF8_C1_FIRST && next <= UTF8_C1_LAST;
+    }
+    false
+}
+
+pub fn build_label_ok(in value: Str, allow_empty: bool) -> bool {
+    let n = value.len();
+    if n == 0 {
+        return allow_empty;
+    }
+    if n > MAX_LABEL_BYTES {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        if is_control_at(in value, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+pub fn build_zero_limit(
+    fuel: u64,
+    max_memory_bytes: u64,
+    max_instances: u64,
+    max_stdio_bytes: u64,
+    max_output_entries: u64,
+    wall_clock_backstop_ns: u64
+) -> u64 {
+    if fuel == 0 {
+        return LIMIT_FUEL;
+    }
+    if max_memory_bytes == 0 {
+        return LIMIT_MAX_MEMORY_BYTES;
+    }
+    if max_instances == 0 {
+        return LIMIT_MAX_INSTANCES;
+    }
+    if max_stdio_bytes == 0 {
+        return LIMIT_MAX_STDIO_BYTES;
+    }
+    if max_output_entries == 0 {
+        return LIMIT_MAX_OUTPUT_ENTRIES;
+    }
+    if wall_clock_backstop_ns == 0 {
+        return LIMIT_WALL_CLOCK_BACKSTOP;
+    }
+    LIMIT_NONE
+}
+
+// Absolute, normalized guest path: `/` then non-empty components, none of
+// them `.` or `..`, none containing a backslash or NUL.
+pub fn build_guest_path_ok(in path: Str) -> bool {
+    let n = path.len();
+    if n < 2 || str_byte(in path, 0) != BYTE_SLASH {
+        return false;
+    }
+    let mut start: u64 = 1;
+    let mut j: u64 = 1;
+    loop {
+        if j > n {
+            break;
+        }
+        if j == n || str_byte(in path, j) == BYTE_SLASH {
+            let len = wrapping_sub(j, start);
+            if len == 0 {
+                return false;
+            }
+            let first = str_byte(in path, start);
+            if len == 1 && first == BYTE_DOT {
+                return false;
+            }
+            if len == 2
+                && first == BYTE_DOT
+                && str_byte(in path, wrapping_add(start, 1)) == BYTE_DOT
+            {
+                return false;
+            }
+            start = wrapping_add(j, 1);
+        } else {
+            let b = str_byte(in path, j);
+            if b == BYTE_BACKSLASH || b == BYTE_NUL {
+                return false;
+            }
+        }
+        j = wrapping_add(j, 1);
+    }
+    true
+}
+
+fn component_end(in path: Str, from: u64) -> u64 {
+    let n = path.len();
+    let mut j = from;
+    loop {
+        if j >= n || str_byte(in path, j) == BYTE_SLASH {
+            return j;
+        }
+        j = wrapping_add(j, 1);
+    }
+}
+
+// Whether one valid guest path's components are a prefix of the other's
+// (either way): the two mounts nest or coincide.
+pub fn build_guest_paths_overlap(in a: Str, in b: Str) -> bool {
+    let na = a.len();
+    let nb = b.len();
+    let mut pa: u64 = 1;
+    let mut pb: u64 = 1;
+    loop {
+        if pa > na || pb > nb {
+            return true;
+        }
+        let ea = component_end(in a, pa);
+        let eb = component_end(in b, pb);
+        let la = wrapping_sub(ea, pa);
+        if la != wrapping_sub(eb, pb) {
+            return false;
+        }
+        let mut k: u64 = 0;
+        loop {
+            if k >= la {
+                break;
+            }
+            if str_byte(in a, wrapping_add(pa, k)) != str_byte(in b, wrapping_add(pb, k)) {
+                return false;
+            }
+            k = wrapping_add(k, 1);
+        }
+        pa = wrapping_add(ea, 1);
+        pb = wrapping_add(eb, 1);
+    }
+}

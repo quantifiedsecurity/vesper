@@ -530,6 +530,12 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-loom-calculus:port_package"],
         ),
     ],
+    "crates/vesper-loom-build": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-loom-calculus": [
         struct(
             name = "port_package",

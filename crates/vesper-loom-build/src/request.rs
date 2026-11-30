@@ -11,13 +11,14 @@ use vesper_loom_sandbox::{
     TransportLimits, classify,
 };
 
+use crate::binding;
 use crate::error::RequestError;
 
 /// Version of [`BuildRequest`] (and of the JSON request file).
 pub const BUILD_REQUEST_VERSION: u32 = 1;
 
-/// Byte limit for labels bound into the key (matches `vesper-loom-cas`).
-const MAX_LABEL_BYTES: usize = 4096;
+/// Characters of a rejected value quoted in the error.
+const MALFORMED_VALUE_PREVIEW_CHARS: usize = 64;
 
 /// Network authority requested for the step. Only `Denied` exists in the
 /// sandbox; `Allowed` is representable so that a request asking for it is
@@ -148,12 +149,12 @@ impl BuildRequest {
     }
 
     fn check_mounts(&self) -> Result<(), RequestError> {
-        let out = guest_components(OUTPUT_GUEST_PATH)?;
-        let mut seen: Vec<(&str, Vec<&str>, PathBuf)> = Vec::new();
+        guest_path(OUTPUT_GUEST_PATH)?;
+        let mut seen: Vec<(&str, PathBuf)> = Vec::new();
         for spec in &self.inputs {
-            let parts = guest_components(&spec.guest_path)?;
+            guest_path(&spec.guest_path)?;
             label("guest path", &spec.guest_path, false)?;
-            if is_prefix(&parts, &out) || is_prefix(&out, &parts) {
+            if binding::build_guest_paths_overlap(&spec.guest_path, OUTPUT_GUEST_PATH) {
                 return Err(RequestError::MountOverlapsOutput(spec.guest_path.clone()));
             }
             let meta = std::fs::symlink_metadata(&spec.host_path).map_err(|e| {
@@ -172,8 +173,8 @@ impl BuildRequest {
                         host_path: spec.host_path.clone(),
                         reason: e.to_string(),
                     })?;
-            for (other, other_parts, other_canon) in &seen {
-                if is_prefix(other_parts, &parts) || is_prefix(&parts, other_parts) {
+            for (other, other_canon) in &seen {
+                if binding::build_guest_paths_overlap(other, &spec.guest_path) {
                     return Err(RequestError::OverlappingMounts {
                         first: (*other).to_owned(),
                         second: spec.guest_path.clone(),
@@ -186,7 +187,7 @@ impl BuildRequest {
                     });
                 }
             }
-            seen.push((&spec.guest_path, parts, canon));
+            seen.push((&spec.guest_path, canon));
         }
         Ok(())
     }
@@ -208,50 +209,46 @@ impl BuildRequest {
 }
 
 fn label(field: &'static str, value: &str, allow_empty: bool) -> Result<(), RequestError> {
-    if (!allow_empty && value.is_empty())
-        || value.len() > MAX_LABEL_BYTES
-        || value.chars().any(char::is_control)
-    {
+    if !binding::build_label_ok(value, allow_empty) {
         return Err(RequestError::Malformed {
             field,
-            value: value.chars().take(64).collect(),
+            value: value.chars().take(MALFORMED_VALUE_PREVIEW_CHARS).collect(),
         });
     }
     Ok(())
 }
 
+/// Names of the limits `build_zero_limit` reports, in its 1-based order.
+const ZERO_LIMIT_FIELDS: [&str; 6] = [
+    "fuel",
+    "max_memory_bytes",
+    "max_instances",
+    "max_stdio_bytes",
+    "max_output_entries",
+    "wall_clock_backstop",
+];
+
 fn check_limits(l: &ResourceLimits) -> Result<(), RequestError> {
-    for (field, zero) in [
-        ("fuel", l.fuel == 0),
-        ("max_memory_bytes", l.max_memory_bytes == 0),
-        ("max_instances", l.max_instances == 0),
-        ("max_stdio_bytes", l.max_stdio_bytes == 0),
-        ("max_output_entries", l.max_output_entries == 0),
-        ("wall_clock_backstop", l.wall_clock_backstop.is_zero()),
-    ] {
-        if zero {
-            return Err(RequestError::ZeroLimit(field));
-        }
+    let backstop_ns = u64::try_from(l.wall_clock_backstop.as_nanos()).unwrap_or(u64::MAX);
+    let zero = binding::build_zero_limit(
+        l.fuel,
+        l.max_memory_bytes as u64,
+        l.max_instances as u64,
+        l.max_stdio_bytes as u64,
+        l.max_output_entries as u64,
+        backstop_ns,
+    );
+    match usize::try_from(zero).ok().and_then(|k| k.checked_sub(1)) {
+        None => Ok(()),
+        Some(index) => Err(RequestError::ZeroLimit(ZERO_LIMIT_FIELDS[index])),
+    }
+}
+
+fn guest_path(path: &str) -> Result<(), RequestError> {
+    if !binding::build_guest_path_ok(path) {
+        return Err(RequestError::InvalidGuestPath(path.to_owned()));
     }
     Ok(())
-}
-
-fn guest_components(path: &str) -> Result<Vec<&str>, RequestError> {
-    let bad = || RequestError::InvalidGuestPath(path.to_owned());
-    let rest = path.strip_prefix('/').ok_or_else(bad)?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts == [""]
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['\\', '\0']))
-    {
-        return Err(bad());
-    }
-    Ok(parts)
-}
-
-fn is_prefix(a: &[&str], b: &[&str]) -> bool {
-    a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
 
 // --------------------------------------------------------------------------

@@ -39,6 +39,8 @@
 
 #![warn(missing_debug_implementations)]
 
+#[path = "../port/binding.rs"]
+mod binding;
 mod error;
 mod fsx;
 mod identity;

@@ -4,7 +4,7 @@
 //! A value that cannot be determined is emitted as the literal `unknown`,
 //! and the runner then refuses to read or publish cached results.
 //!
-//! * `VLB_BUILDER_SRC`  BLAKE3 over this crate's `Cargo.toml`, `build.rs`, `src/`.
+//! * `VLB_BUILDER_SRC`  BLAKE3 over this crate's `Cargo.toml`, `build.rs`, `src/`, `vesper/`.
 //! * `VLB_SANDBOX_SRC`  BLAKE3 over `vesper-loom-sandbox`'s `Cargo.toml`, `src/`, `wit/`.
 //! * `VLB_CAS_SRC`      BLAKE3 over `vesper-loom-cas`'s `Cargo.toml`, `src/`.
 //! * `VLB_ENGINE_DEPS`  BLAKE3 over the locked name/version/source/checksum of
@@ -49,7 +49,11 @@ fn main() {
         None => manifest.parent().map(Path::to_path_buf),
     };
 
-    let builder = tree_digest(&manifest, &["Cargo.toml", "build.rs", "src"], "builder-src");
+    let builder = tree_digest(
+        &manifest,
+        &["Cargo.toml", "build.rs", "src", "vesper"],
+        "builder-src",
+    );
     let (sandbox, cas) = match &crates {
         Some(c) => (
             tree_digest(
@@ -76,6 +80,11 @@ fn main() {
     emit("VLB_RUSTC", rustc);
     emit("VLB_HOST_TARGET", target);
     println!("cargo:rerun-if-env-changed=RUSTC");
+
+    // The Vesper port of request validation (docs/maintenance/porting-a-crate.md).
+    vesper_port_harness::Port::new("loom_build", "vesper")
+        .binding("port/binding.rs")
+        .build();
 }
 
 fn emit(name: &str, value: Option<String>) {
