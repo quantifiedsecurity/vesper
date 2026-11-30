@@ -1,0 +1,147 @@
+// Replay accepted notifications into the standard bounded UTF-16 document store.
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{get, int32, token, kind_is, bounded_u64, method_is};
+use @vesper/serde::{Doc, Kind};
+use @vesper/lsp-documents::document::{
+    Store, StoreError, Change, default_store, store_open, store_change, store_close, store_get,
+    doc_version, doc_text
+};
+use @vesper/span::{Position, Range};
+use self::source::{source_lens, Lens};
+
+const MAX_POSITION: u64 = 4294967295;
+pub struct Documents {
+    store: Store
+}
+pub fn documents() -> Documents {
+    Documents { store: default_store() }
+}
+
+fn string(in doc: Doc, in body: Slice[u8], at: u64) -> Option[String] {
+    if !kind_is(in doc, at, Kind::String) {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    decoded(in doc, in body, at, inout bytes);
+    String::from_utf8(in bytes.as_slice())
+}
+fn point(in doc: Doc, in body: Slice[u8], at: u64) -> Position {
+    Position {
+        line: wrapping_u32(
+            bounded_u64(in doc, in body, get(in doc, in body, at, in "line"), MAX_POSITION)
+                .unwrap_or(0)
+        ),
+        character: wrapping_u32(
+            bounded_u64(in doc, in body, get(in doc, in body, at, in "character"), MAX_POSITION)
+                .unwrap_or(0)
+        )
+    }
+}
+pub fn forget(inout d: Documents, in doc: Doc, in body: Slice[u8], params: u64) {
+    let td = get(in doc, in body, params, in "textDocument");
+    match string(in doc, in body, get(in doc, in body, td, in "uri")) {
+        Option::Some(uri) => {
+            handle Fail[StoreError] in {
+                let closed = store_close(inout d.store, in uri.as_str());
+            } with {
+                return v => v,
+                raise(_, _) => {},
+            }
+        },
+        Option::None => {},
+    }
+}
+pub fn observe(
+    inout d: Documents,
+    in method: Slice[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64
+) {
+    if method_is(in method, in "textDocument/didClose") {
+        forget(inout d, in doc, in body, params);
+        return;
+    }
+    let td = get(in doc, in body, params, in "textDocument");
+    let uri = match string(in doc, in body, get(in doc, in body, td, in "uri")) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let version = match int32(in doc, in body, get(in doc, in body, td, in "version")) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    let valid = handle Fail[StoreError] in {
+        if method_is(in method, in "textDocument/didOpen") {
+            match string(in doc, in body, get(in doc, in body, td, in "text")) {
+                Option::Some(v) => {
+                    let at = store_open(inout d.store, in uri.as_str(), version, in v.as_str());
+                },
+                Option::None => {},
+            }
+        } else if method_is(in method, in "textDocument/didChange") {
+            let changes = get(in doc, in body, params, in "contentChanges");
+            let mut items = ChunkSeq::new[Change]();
+            let mut c = wrapping_add(changes, 1);
+            let end = token(in doc, changes).next;
+            while c < end {
+                let text = match string(in doc, in body, get(in doc, in body, c, in "text")) {
+                    Option::Some(v) => v,
+                    Option::None => return,
+                };
+                let r = get(in doc, in body, c, in "range");
+                let len = bounded_u64(
+                    in doc,
+                    in body,
+                    get(in doc, in body, c, in "rangeLength"),
+                    MAX_POSITION
+                );
+                items.push(Change {
+                    has_range: kind_is(in doc, r, Kind::Object),
+                    range: Range {
+                        start: point(in doc, in body, get(in doc, in body, r, in "start")),
+                        end: point(in doc, in body, get(in doc, in body, r, in "end"))
+                    },
+                    has_len: len != Option::None,
+                    len: len.unwrap_or(0),
+                    text: text
+                });
+                c = token(in doc, c).next;
+            }
+            let at = store_change(inout d.store, in uri.as_str(), version, in items);
+        }
+        true
+    } with {
+        return v => v,
+        raise(e, _) => match e {
+            StoreError::SVersion => true,
+            _ => false,
+        },
+    };
+    if !valid {
+        forget(inout d, in doc, in body, params);
+    }
+}
+pub fn lookup(in d: Documents, in doc: Doc, in body: Slice[u8], params: u64) -> Option[Lens] {
+    let td = get(in doc, in body, params, in "textDocument");
+    let uri = match string(in doc, in body, get(in doc, in body, td, in "uri")) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let at = match store_get(in d.store, in uri.as_str()) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let version = get(in doc, in body, td, in "version");
+    if version != NO_TOKEN
+        && int32(in doc, in body, version) != Option::Some(doc_version(in d.store, at))
+    {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    doc_text(in d.store, at, inout bytes);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(v) => source_lens(in v.as_str()),
+        Option::None => Option::None,
+    }
+}

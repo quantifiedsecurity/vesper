@@ -18,7 +18,10 @@ use @vesper/lsp::{
     gate_new, gate_note, gate_request, new_doc, parse_envelope, perr_name, read_frame, read_limits,
     refusal, refusal_code, refusal_message, Refusal, default_limits
 };
-use @vesper/serde::Doc;
+use @vesper/serde::{Doc, Kind};
+use @vesper/lsp::commands::{get, kind_is, int32};
+use @vesper/lsp-proof-run::source::{Lens, title};
+use @vesper/lsp-proof-run::source_documents::{Documents, documents, observe, forget, lookup};
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
     lsp_engine_take, lsp_engine_tick
@@ -110,6 +113,7 @@ struct Server {
     error: ChunkSeq[u8],
     state: u64,
     gate: Gate,
+    snapshots: Documents,
     method: ChunkSeq[u8],
     client: Client
 }
@@ -260,6 +264,75 @@ fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
     }
 }
 
+const TAG_ARRAY: u64 = 6;
+const LENS_MEMBERS: u64 = 2;
+const POSITION_MEMBERS: u64 = 2;
+const COMMAND_MEMBERS: u64 = 2;
+const RANGE_MEMBERS: u64 = 2;
+const PAYLOAD_RESULT: u64 = 0;
+
+fn lens_string(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], in value: Str) {
+    words.push(TAG_STRING);
+    words.push(pool.len());
+    words.push(value.len());
+    pool.extend(in value.as_bytes());
+}
+fn lens_position(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], lens: Lens) {
+    words.push(TAG_OBJECT);
+    words.push(POSITION_MEMBERS);
+    lens_string(inout words, inout pool, in "character");
+    words.push(TAG_U64);
+    words.push(widen_u64(lens.character));
+    lens_string(inout words, inout pool, in "line");
+    words.push(TAG_U64);
+    words.push(widen_u64(lens.line));
+}
+// A resolved, information-only lens. An empty command displays the proof
+// result without asking the editor to run another verification job.
+fn answer_lens(
+    inout s: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    env: Env,
+    limits: Plimits,
+    lens: Lens
+) -> Next {
+    let mut words = ChunkSeq::new[u64]();
+    let mut pool = ChunkSeq::new[u8]();
+    words.push(Envelope::Response);
+    words.push(env.id_tag);
+    words.push(wrapping_u64(env.id_int));
+    if env.id_tag == Id::String {
+        decoded(in doc, in body, env.id, inout pool);
+    }
+    words.push(0);
+    words.push(pool.len());
+    words.push(PAYLOAD_RESULT);
+    words.push(TAG_ARRAY);
+    words.push(1);
+    words.push(TAG_OBJECT);
+    words.push(LENS_MEMBERS);
+    lens_string(inout words, inout pool, in "command");
+    words.push(TAG_OBJECT);
+    words.push(COMMAND_MEMBERS);
+    lens_string(inout words, inout pool, in "command");
+    lens_string(inout words, inout pool, in "");
+    lens_string(inout words, inout pool, in "title");
+    lens_string(inout words, inout pool, in title(lens.status));
+    lens_string(inout words, inout pool, in "range");
+    words.push(TAG_OBJECT);
+    words.push(RANGE_MEMBERS);
+    lens_string(inout words, inout pool, in "end");
+    lens_position(inout words, inout pool, lens);
+    lens_string(inout words, inout pool, in "start");
+    lens_position(inout words, inout pool, lens);
+    if encode_step(in words.as_slice(), in pool.as_slice(), limits, inout s.out) {
+        Next::NextGo
+    } else {
+        fail(inout s, in "LSP OutputLimit")
+    }
+}
+
 // Hand a frame to the engine and write what it answered.
 fn engine(inout s: Server, in body: Slice[u8]) -> Next eff [Ffi[HybridCommands]] {
     let n = lsp_engine_frame(in body);
@@ -312,6 +385,58 @@ fn method_is(in m: Slice[u8], in name: Str) -> bool {
     true
 }
 
+// Accepted document notifications produce publishDiagnostics. A rejected
+// notification instead logs an error. Never serve a proof from a mirror
+// whose state the checked-document engine has not acknowledged.
+fn acknowledged(
+    in frames: Slice[u8],
+    limits: Plimits,
+    in request: Doc,
+    in request_bytes: Slice[u8],
+    params: u64
+) -> bool {
+    let td = get(in request, in request_bytes, params, in "textDocument");
+    let key = get(in request, in request_bytes, td, in "uri");
+    let expected = int32(
+        in request,
+        in request_bytes,
+        get(in request, in request_bytes, td, in "version")
+    );
+    let mut uri = ChunkSeq::new[u8]();
+    decoded(in request, in request_bytes, key, inout uri);
+    let mut at = Cursor { pos: 0 };
+    let mut doc = new_doc();
+    while at.pos < frames.len() {
+        let rd = read_step(in frames, inout at, limits);
+        match rd.step {
+            Step::ReadFrame => {},
+            _ => return false,
+        }
+        let body = frames[rd.start..wrapping_add(rd.start, rd.len)];
+        let parsed = parse_step(inout doc, in body, limits);
+        if parsed.ok && parsed.env.kind == Envelope::Notification {
+            let mut name = ChunkSeq::new[u8]();
+            decoded(in doc, in body, parsed.env.method, inout name);
+            if method_is(in name.as_slice(), in "textDocument/publishDiagnostics") {
+                let p = parsed.env.params;
+                let field = get(in doc, in body, p, in "uri");
+                let version = int32(in doc, in body, get(in doc, in body, p, in "version"));
+                if !kind_is(in doc, field, Kind::String) || version != expected {
+                    continue;
+                }
+                let mut actual = ChunkSeq::new[u8]();
+                decoded(in doc, in body, field, inout actual);
+                match String::from_utf8(in actual.as_slice()) {
+                    Option::Some(label) => if method_is(in uri.as_slice(), in label.as_str()) {
+                        return true;
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+    }
+    false
+}
 // One frame body.
 fn frame(
     inout s: Server,
@@ -368,6 +493,13 @@ fn frame(
             Refusal::RfNone => {}
             _ => return refuse_request(inout s, in doc, in body, env, r, limits),
         }
+        if method_is(in s.method.as_slice(), in "textDocument/codeLens") {
+            match lookup(in s.snapshots, in doc, in body, env.params) {
+                Option::Some(lens) =>
+                    return answer_lens(inout s, in doc, in body, env, limits, lens),
+                Option::None => {},
+            }
+        }
         let initialize = method_is(in s.method[0..s.method.len()], "initialize");
         let shutdown = method_is(in s.method[0..s.method.len()], "shutdown");
         let next = engine(inout s, in body);
@@ -392,7 +524,27 @@ fn frame(
         env.params
     );
     match r {
-        Refusal::RfNone => engine(inout s, in body),
+        Refusal::RfNone => {
+            let track = method_is(in s.method.as_slice(), in "textDocument/didOpen")
+                || method_is(in s.method.as_slice(), in "textDocument/didChange")
+                || method_is(in s.method.as_slice(), in "textDocument/didClose");
+            let before = s.out.len();
+            let next = engine(inout s, in body);
+            if track {
+                if acknowledged(
+                    in s.out[before..s.out.len()],
+                    limits,
+                    in doc,
+                    in body,
+                    env.params
+                ) {
+                    observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+                } else {
+                    forget(inout s.snapshots, in doc, in body, env.params);
+                }
+            }
+            next
+        },
         _ => refuse_note(inout s, r, limits),
     }
 }
@@ -410,6 +562,7 @@ pub fn serve(
         error: ChunkSeq::new(),
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
+        snapshots: documents(),
         method: ChunkSeq::new(),
         client: no_client()
     };
@@ -526,6 +679,7 @@ pub fn serve_live(
         error: ChunkSeq::new(),
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
+        snapshots: documents(),
         method: ChunkSeq::new(),
         client: client
     };
