@@ -42,9 +42,10 @@ use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{ForeignSource, foreign_source, sugar_policy_exports_valid};
 use @vesper/stage2::loader::{
-    PackageGraph, discover_package_graph, discovered_vsys_paths, encode_discovered_graph
+    NativePackage, PackageGraph, discover_package_graph, discovered_native_packages,
+    discovered_vsys_paths, encode_discovered_graph
 };
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper-std/intern::{symbol_from_id};
 
 const NONE32: u32 = 4294967295;
@@ -1764,6 +1765,327 @@ pub fn foreign_inputs_with_discovery(
         r#out.push(foreign_source(tier_of(handler), in filled));
     }
     Option::Some(r#out)
+}
+
+// ----- the link plan --------------------------------------------------------
+//
+// What an executable that calls `.vsys` operations links besides its
+// object (`vsys_commands::link_objects`): the link names of the libraries
+// it calls, and the files of the packages whose `[package] objects` provide
+// a called static library. A line is `lib <name> <s|d>` (a library to link,
+// static or dynamic) or `obj <path>` (an object, C or assembly source to
+// compile first, in link order).
+const PLAN_LIB: Str = "lib ";
+const PLAN_OBJECT: Str = "obj ";
+const PLAN_STATIC: u8 = 115;
+const PLAN_DYNAMIC: u8 = 100;
+const PLAN_SPACE: u8 = 32;
+const PLAN_NEWLINE: u8 = 10;
+// A called library no manifest descriptor names (an inline `@export vsys`
+// descriptor, say): the plan cannot link it, so the exe builder declines.
+const PLAN_UNRESOLVED: Str = "unresolved ";
+// The library `vesper_std_cpu` (`ffi_lowering::cpu::LINK_NAME`) is the
+// compiler's own: nothing links it.
+const CPU_LINK_NAME: Str = "vesper_std_cpu";
+// A descriptor header's `link = "static"` and `name = "lib"`.
+const LINK_WORD: Str = "link";
+const NAME_WORD: Str = "name";
+const STATIC_TOKEN: Str = "\"static\"";
+// How far into a descriptor the header's attributes can be: `sys library
+// Name (` and then five `key = "value",` entries.
+const HEADER_SCAN_TOKENS: u64 = 40;
+const KEY_VALUE_TOKENS: u64 = 3;
+const VALUE_AT: u64 = 2;
+
+// A library's link name and whether it links statically, from its
+// descriptor's header; None when the header has neither.
+struct LibraryLink {
+    name: ChunkSeq[u8],
+    statically: bool,
+}
+
+fn library_link(in src: ChunkSeq[u8]) -> Option[LibraryLink] {
+    let ts = tokens(in src);
+    let mut name = ChunkSeq::new[u8]();
+    let mut named = false;
+    let mut statically = false;
+    let mut linked = false;
+    let limit = if ts.len() < HEADER_SCAN_TOKENS {
+        ts.len()
+    } else {
+        HEADER_SCAN_TOKENS
+    };
+    let mut i: u64 = 0;
+    loop {
+        if add(i, KEY_VALUE_TOKENS) > limit {
+            break;
+        }
+        let key = token(in ts, i);
+        let equals = token(in ts, inc(i));
+        if same_bytes(in equals, "=") {
+            let value = token(in ts, add(i, VALUE_AT));
+            if same_bytes(in key, LINK_WORD) {
+                statically = same_bytes(in value, STATIC_TOKEN);
+                linked = true;
+            } else if same_bytes(in key, NAME_WORD)
+                && !named
+                && value.len() >= add(QUOTE_BYTES, QUOTE_BYTES)
+            {
+                name = sub_bytes(in value, QUOTE_BYTES, wrapping_sub(value.len(), QUOTE_BYTES));
+                named = true;
+            }
+        }
+        i = inc(i);
+    }
+    if !named || !linked {
+        return Option::None;
+    }
+    Option::Some(LibraryLink { name: name, statically: statically })
+}
+
+// Whether `libs` has the name `name`.
+fn has_name(in libs: ChunkSeq[ChunkSeq[u8]], in name: ChunkSeq[u8]) -> bool {
+    for i in 0..libs.len() {
+        match libs.try_get(i) {
+            Option::Some(l) => {
+                if same_seq(in l, in name) {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// Mark in `matched` each entry of `called` that is `name`.
+fn mark_named(
+    in called: ChunkSeq[ChunkSeq[u8]],
+    in name: ChunkSeq[u8],
+    inout matched: ChunkSeq[bool]
+) {
+    for i in 0..called.len() {
+        match called.try_get(i) {
+            Option::Some(l) => {
+                if same_seq(in l, in name) {
+                    let ok = matched.try_set(i, true);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Whether `a` sorts before `b` byte by byte (a prefix sorts first).
+fn name_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for k in 0..n {
+        let x = u8_at(in a, k);
+        let y = u8_at(in b, k);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// The link plan of the program that calls the libraries `called` (by
+// descriptor name): the libraries to link by link name, sorted, and the
+// objects of the packages that provide the static ones.
+fn link_plan(
+    in graph: PackageGraph,
+    in target: Target,
+    in called: ChunkSeq[ChunkSeq[u8]]
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let packages = discovered_native_packages(in graph);
+    // The libraries to link: (link name, static), kept sorted by name.
+    let mut link_names = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut link_static = ChunkSeq::new[bool]();
+    let mut used = ChunkSeq::new[bool]();
+    let mut matched = ChunkSeq::new[bool]();
+    for pi in 0..packages.len() {
+        used.push(false);
+    }
+    for ci in 0..called.len() {
+        matched.push(false);
+    }
+    for pi in 0..packages.len() {
+        match packages.try_get(pi) {
+            Option::Some(package) => {
+                for vi in 0..package.vsys.len() {
+                    let path = expand_path(in token(in package.vsys, vi), in target);
+                    let text = match read_file(in path.as_slice()) {
+                        Option::Some(t) => t,
+                        Option::None => continue,
+                    };
+                    let filled = fill_descriptor(in text, in target);
+                    let d = match scan_descriptor(in filled) {
+                        Option::Some(d) => d,
+                        Option::None => continue,
+                    };
+                    if !has_name(in called, in d.name) {
+                        continue;
+                    }
+                    mark_named(in called, in d.name, inout matched);
+                    let link = match library_link(in filled) {
+                        Option::Some(l) => l,
+                        Option::None => continue,
+                    };
+                    if same_bytes(in link.name, CPU_LINK_NAME) {
+                        continue;
+                    }
+                    // A package's objects provide its own static libraries.
+                    if link.statically && package.objects.len() != 0 {
+                        let ok = used.try_set(pi, true);
+                        continue;
+                    }
+                    let mut seen = false;
+                    for k in 0..link_names.len() {
+                        let same = same_seq(in token_of(in link_names, k), in link.name)
+                            && link_static.try_get(k).unwrap_or(false) == link.statically;
+                        if same {
+                            seen = true;
+                        }
+                    }
+                    if seen {
+                        continue;
+                    }
+                    let mut link_copy = ChunkSeq::new[u8]();
+                    link_copy.extend(in link.name.as_slice());
+                    link_names.push(sink link_copy);
+                    link_static.push(link.statically);
+                    // Moved down past each later name.
+                    let mut j = wrapping_sub(link_names.len(), 1);
+                    loop {
+                        if j == 0 {
+                            break;
+                        }
+                        let here = token_of(in link_names, j);
+                        let before = token_of(in link_names, wrapping_sub(j, 1));
+                        if !name_less(in here, in before) {
+                            break;
+                        }
+                        let here_static = link_static.try_get(j).unwrap_or(false);
+                        let before_static = link_static
+                            .try_get(wrapping_sub(j, 1))
+                            .unwrap_or(false);
+                        let a = link_names.try_set(j, sink before);
+                        let b = link_names.try_set(wrapping_sub(j, 1), sink here);
+                        let c = link_static.try_set(j, before_static);
+                        let e = link_static.try_set(wrapping_sub(j, 1), here_static);
+                        j = wrapping_sub(j, 1);
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut plan = ChunkSeq::new[u8]();
+    for k in 0..link_names.len() {
+        plan.extend(in PLAN_LIB.as_bytes());
+        let lib_name = token_of(in link_names, k);
+        plan.extend(in lib_name.as_slice());
+        plan.push(PLAN_SPACE);
+        if link_static.try_get(k).unwrap_or(false) {
+            plan.push(PLAN_STATIC);
+        } else {
+            plan.push(PLAN_DYNAMIC);
+        }
+        plan.push(PLAN_NEWLINE);
+    }
+    for pi in 0..packages.len() {
+        if !used.try_get(pi).unwrap_or(false) {
+            continue;
+        }
+        match packages.try_get(pi) {
+            Option::Some(package) => {
+                for oi in 0..package.objects.len() {
+                    let raw = token(in package.objects, oi);
+                    let path = expand_path(in raw, in target);
+                    // A per-target path names a file only for a target that has
+                    // one: no such file links nothing for this entry.
+                    if !is_file_path(in path.as_slice()) {
+                        continue;
+                    }
+                    plan.extend(in PLAN_OBJECT.as_bytes());
+                    plan.extend(in path.as_slice());
+                    plan.push(PLAN_NEWLINE);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for ci in 0..called.len() {
+        if !matched.try_get(ci).unwrap_or(false) {
+            plan.extend(in PLAN_UNRESOLVED.as_bytes());
+            let missing = token_of(in called, ci);
+            plan.extend(in missing.as_slice());
+            plan.push(PLAN_NEWLINE);
+        }
+    }
+    plan
+}
+
+// Whether `plan` names a called library no descriptor supplied.
+pub fn plan_unresolved(in plan: Slice[u8]) -> bool {
+    let mut p = ChunkSeq::new[u8]();
+    p.extend(in plan);
+    let mut i: u64 = 0;
+    loop {
+        if i >= p.len() {
+            return false;
+        }
+        if starts_with_at(in p, i, PLAN_UNRESOLVED) {
+            return true;
+        }
+        // The next line.
+        loop {
+            if i >= p.len() {
+                break;
+            }
+            let b = p.try_get(i).unwrap_or(PLAN_NEWLINE);
+            i = wrapping_add(i, 1);
+            if b == PLAN_NEWLINE {
+                break;
+            }
+        }
+    }
+}
+
+// Whether `triple` is the target `link_plan_for` expands paths for on OS
+// `os` (`host_target_of`): another architecture needs other objects.
+pub fn link_target_ok(in os: Slice[u8], in triple: Slice[u8]) -> bool {
+    let mut o = ChunkSeq::new[u8]();
+    o.extend(in os);
+    let mut t = ChunkSeq::new[u8]();
+    t.extend(in triple);
+    if same_bytes(in o, OS_LINUX) {
+        return same_bytes(in t, LINUX_X86_64);
+    }
+    if same_bytes(in o, OS_MACOS) {
+        return same_bytes(in t, MACOS_AARCH64);
+    }
+    if same_bytes(in o, OS_WINDOWS) {
+        return same_bytes(in t, WINDOWS_X86_64);
+    }
+    false
+}
+
+// `link_plan` for a native build on OS `os`: the plan text, empty when the
+// OS has no `.vsys` target.
+pub fn link_plan_for(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in called: ChunkSeq[ChunkSeq[u8]]
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    match host_target_of(in os) {
+        Option::Some(target) => link_plan(in graph, in target, in called),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn token_of(in list: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+    token(in list, i)
 }
 
 // `plan_input(world, public, library, directives)` for the package at

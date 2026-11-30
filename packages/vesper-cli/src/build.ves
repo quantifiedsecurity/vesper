@@ -28,20 +28,23 @@ use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
 };
-use @vesper/export-build::{DECLINE_NONE};
+use @vesper/export-build::{DECLINE_NONE, target_os};
 use @vesper/port-builder::steps::{
     EXPORT_IO, export_step, object_step, parked_interface, request_step
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::is_windows;
 use @vesper/exe-builder::object::{
-    OBJECT_BUILT, STEP_IO, object_from_request, park_request, parked_text
+    LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request, parked_text
 };
 use @vesper-std/env::os_name;
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_stderr, write_stdout
 };
-use @vesper-std/process::{ProcCommand, arg_bytes, command_path, release, spawn, success, wait};
+use @vesper-std/process::{
+    ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
+    stderr_stream, stdio, stdout_stream, success, wait
+};
 use self::schema_build::{has_schema_steps, park_schema_request};
 
 // Exit statuses: Rust's for a failed command.
@@ -64,6 +67,35 @@ const MANIFEST: Str = "/Loom.toml";
 // The link's arguments after the object.
 const LINK_OUTPUT_FLAG: Str = "-o";
 const LINK_LIBM: Str = "-lm";
+// The link plan of a program with `.vsys` operations (@vesper/exe-builder
+// `LINK_SUFFIX`): `lib <name> <s|d>` and `obj <path>` lines.
+const PLAN_LIB: Str = "lib ";
+const PLAN_OBJECT: Str = "obj ";
+const PLAN_STATIC: u8 = 115;
+const NEWLINE_BYTE: u8 = 10;
+const SPACE_BYTE: u8 = 32;
+// The package objects' compile and the link's extra arguments
+// (`vsys_commands::package_objects`, `link_executable`).
+const COMPILE_FLAG: Str = "-c";
+const OPTIMIZE_FLAG: Str = "-O2";
+const C_SOURCE_SUFFIX: Str = ".c";
+const OBJECT_SUFFIX: Str = ".o";
+const STATIC_BEGIN: Str = "-Wl,-Bstatic";
+const STATIC_END: Str = "-Wl,-Bdynamic";
+const LINK_LIB_PREFIX: Str = "-l";
+const LINK_PTHREAD: Str = "-lpthread";
+const LINK_DL: Str = "-ldl";
+// A compiled package object beside the executable's object: `<object>.pkg<n>.o`.
+const PACKAGE_OBJECT_INFIX: Str = ".pkg";
+const OS_MACOS_NAME: Str = "macos";
+// The Rust CLI's messages for a package object that does not compile:
+// `could not invoke assembler '<linker>': <error>` and `<file>: assembler
+// '<linker>' failed:\n<stderr>`.
+const ASSEMBLER_NOT_INVOKED: Str = "could not invoke assembler '";
+const ASSEMBLER_FAILED: Str = ": assembler '";
+const ASSEMBLER_FAILED_END: Str = "' failed:\n";
+const TAB_BYTE: u8 = 9;
+const RETURN_BYTE: u8 = 13;
 
 // The targets `build` takes elsewhere: the eBPF object, the Wasm component.
 const TARGET_BPF: Str = "bpf";
@@ -256,23 +288,239 @@ fn unreadable(in input: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     }
 }
 
-// `<linker> <object> -o <path> -lm`, with the CLI's standard streams.
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_of(in s, i) != byte_of(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends_with(in s: Slice[u8], in suffix: Str) -> bool {
+    let p = suffix.as_bytes();
+    if s.len() < p.len() {
+        return false;
+    }
+    let at = wrapping_sub(s.len(), p.len());
+    for i in 0..p.len() {
+        if byte_of(in s, wrapping_add(at, i)) != byte_of(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Where the plan line that starts at `at` ends (before its newline).
+fn line_end(in plan: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i >= plan.len() || byte_of(in plan, i) == NEWLINE_BYTE {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The link plan `exe-builder` parked beside `object` (`LINK_SUFFIX`), or
+// empty when it parked none.
+fn read_plan(in object: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = beside(in object, in LINK_SUFFIX);
+    handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    }
+}
+
+// The length of `text` without its trailing white space.
+fn trimmed_len(in text: Slice[u8]) -> u64 {
+    let mut n = text.len();
+    loop {
+        if n == 0 {
+            break;
+        }
+        let b = byte_of(in text, wrapping_sub(n, 1));
+        if b != NEWLINE_BYTE && b != SPACE_BYTE && b != RETURN_BYTE && b != TAB_BYTE {
+            break;
+        }
+        n = wrapping_sub(n, 1);
+    }
+    n
+}
+
+// A package object as the link takes it, from `file`: a prebuilt object
+// as it is, else compiled beside `object` (`<object>.pkg<index>.o`) with
+// `linker` (`-O2` for C), as `vsys_commands::compile_package_object` does.
+// The status (`EXIT_OK`, else the failed command's, once its error is
+// printed) and the object's path; `compiled` says whether that file is
+// ours to remove.
+fn package_object(
+    in linker: Slice[u8],
+    in object: Slice[u8],
+    in file: Slice[u8],
+    index: u64
+) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if ends_with(in file, in OBJECT_SUFFIX) {
+        path.extend(in file);
+        return (EXIT_OK, path, false);
+    }
+    path.extend(in object);
+    path.extend(in PACKAGE_OBJECT_INFIX.as_bytes());
+    push_dec(inout path, index);
+    path.extend(in OBJECT_SUFFIX.as_bytes());
+    let mut command: ProcCommand = command_path(in linker);
+    if ends_with(in file, in C_SOURCE_SUFFIX) {
+        arg_bytes(inout command, in OPTIMIZE_FLAG.as_bytes());
+    }
+    arg_bytes(inout command, in COMPILE_FLAG.as_bytes());
+    arg_bytes(inout command, in file);
+    arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout command, in path.as_slice());
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), capture());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return (assembler_not_invoked(in linker, e), path, false),
+    };
+    let waited = wait(inout child);
+    let diagnostics = child_stderr(in child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => {
+            if success(status) {
+                (EXIT_OK, path, true)
+            } else {
+                let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                m.extend(in file);
+                m.extend(in ASSEMBLER_FAILED.as_bytes());
+                m.extend(in linker);
+                m.extend(in ASSEMBLER_FAILED_END.as_bytes());
+                let all = diagnostics.as_slice();
+                let kept = trimmed_len(in all);
+                m.extend(in all[0..kept]);
+                (error(in m.as_slice()), path, false)
+            }
+        },
+        Result::Err(e) => (assembler_not_invoked(in linker, e), path, false),
+    }
+}
+
+// `could not invoke assembler '<linker>': <error>`.
+fn assembler_not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in ASSEMBLER_NOT_INVOKED.as_bytes());
+    m.extend(in linker);
+    m.extend(in LINKER_NOT_INVOKED_END.as_bytes());
+    let text = error_text(e);
+    m.extend(in text.as_slice());
+    error(in m.as_slice())
+}
+
+// `<linker> <object> <package objects> -o <path> <libraries> -lm` as
+// `vsys_commands::link_executable` links, with the CLI's standard
+// streams: the package objects in the plan are compiled first, and a
+// program with libraries also takes `-lpthread -ldl`. `macos` says a static
+// library links as `-l<name>` there.
 fn link(
     in linker: Slice[u8],
     in object: Slice[u8],
-    in path: Slice[u8]
+    in path: Slice[u8],
+    in plan: Slice[u8],
+    macos: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut package_objects: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut compiled: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut at: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if at >= plan.len() {
+            break;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if !starts_with(in line, in PLAN_OBJECT) {
+            continue;
+        }
+        let file_at = PLAN_OBJECT.len();
+        let file = line[file_at..line.len()];
+        let (status, made, ours) = package_object(in linker, in object, in file, index);
+        index = wrapping_add(index, 1);
+        if ours {
+            let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            copy.extend(in made.as_slice());
+            compiled.push(sink copy);
+        }
+        if status != EXIT_OK {
+            remove_all(in compiled);
+            return status;
+        }
+        package_objects.push(sink made);
+    }
     let mut command: ProcCommand = command_path(in linker);
     arg_bytes(inout command, in object);
+    for i in 0..package_objects.len() {
+        match package_objects.try_get(i) {
+            Option::Some(o) => arg_bytes(inout command, in o.as_slice()),
+            Option::None => {},
+        }
+    }
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path);
+    let mut libraries = false;
+    at = 0;
+    loop {
+        if at >= plan.len() {
+            break;
+        }
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        at = wrapping_add(end, 1);
+        if !starts_with(in line, in PLAN_LIB) || line.len() <= wrapping_add(PLAN_LIB.len(), 1) {
+            continue;
+        }
+        libraries = true;
+        // `lib <name> <s|d>`: the mode is the last byte after a space.
+        let name_at = PLAN_LIB.len();
+        let name = line[name_at..wrapping_sub(line.len(), 2)];
+        let statically = byte_of(in line, wrapping_sub(line.len(), 1)) == PLAN_STATIC;
+        let mut flag: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        flag.extend(in LINK_LIB_PREFIX.as_bytes());
+        flag.extend(in name);
+        if statically && !macos {
+            arg_bytes(inout command, in STATIC_BEGIN.as_bytes());
+            arg_bytes(inout command, in flag.as_slice());
+            arg_bytes(inout command, in STATIC_END.as_bytes());
+        } else {
+            arg_bytes(inout command, in flag.as_slice());
+        }
+    }
+    if libraries && !macos {
+        arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
+        arg_bytes(inout command, in LINK_DL.as_bytes());
+    }
     arg_bytes(inout command, in LINK_LIBM.as_bytes());
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
-        Result::Err(e) => return not_invoked(in linker, e),
+        Result::Err(e) => {
+            remove_all(in compiled);
+            return not_invoked(in linker, e);
+        },
     };
     let waited = wait(inout child);
     release(sink child);
+    remove_all(in compiled);
     match waited {
         Result::Ok(status) => {
             if success(status) {
@@ -282,6 +530,16 @@ fn link(
             }
         },
         Result::Err(e) => not_invoked(in linker, e),
+    }
+}
+
+// Remove each of `paths`, quietly (the package objects compiled for a link).
+fn remove_all(in paths: ChunkSeq[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
+    for i in 0..paths.len() {
+        match paths.try_get(i) {
+            Option::Some(p) => remove_quietly(in p.as_slice()),
+            Option::None => {},
+        }
     }
 }
 
@@ -405,7 +663,18 @@ pub fn run_build(
         }
         return error(in built.error.as_slice());
     }
-    let linked = link(in linker.as_slice(), in object.as_slice(), in path.as_slice());
+    let plan = read_plan(in object.as_slice());
+    let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
+    let os = target_os(in triple.as_slice());
+    let macos = eq(in os.as_slice(), in OS_MACOS_NAME);
+    let linked = link(
+        in linker.as_slice(),
+        in object.as_slice(),
+        in path.as_slice(),
+        in plan.as_slice(),
+        macos
+    );
+    remove_quietly(in plan_path.as_slice());
     if linked != EXIT_OK {
         return linked;
     }

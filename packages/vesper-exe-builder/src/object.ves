@@ -12,7 +12,7 @@
 // exported as `main`, every other instance local), and writes the object
 // there, or an empty file when native-lib refused it.
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/export-build::target_os;
+use @vesper/export-build::{link_target_ok, plan_unresolved, target_os};
 use @vesper/export-build::native_request::{append_windows_stack_probes};
 use @vesper/export-build::calls_input::{
     CALLS_OK, CallsInput, stage2_entry_calls_input, stage2_entry_calls_input_lowered
@@ -37,11 +37,15 @@ pub const OBJECT_TRAPPED: u64 = 4;
 // The program names a capability whose backend verifier the Rust CLI
 // runs (`ConstTime`, `Realtime`, `DetFloat`); the error text says so.
 pub const OBJECT_VERIFIERS: u64 = 5;
-// The program performs foreign (`.vsys`) operations, whose host library or
-// package objects the link would need; the error text says so.
+// The program's foreign (`.vsys`) operations cannot be linked yet: an
+// inline descriptor, a non-host target, or an already-lowered (schema)
+// program. Otherwise the object is made and the link plan parked beside
+// it (`LINK_SUFFIX`).
 pub const OBJECT_FOREIGN: u64 = 6;
+const NEEDS_HOST_TARGET: Str = "build of a program with foreign operations for a target other than the host's: not yet in Stage 2's exe builder (#3911)";
+const NEEDS_MANIFEST_VSYS: Str = "build of a program with foreign operations whose library has no [package] vsys descriptor: not yet in Stage 2's exe builder (#3911)";
+const NEEDS_FOREIGN_SCHEMA: Str = "build of a schema-generated program with foreign operations: not yet in Stage 2's exe builder (#3911)";
 const NEEDS_VERIFIERS: Str = "build of a program with ConstTime, Realtime or DetFloat functions (their verifiers): not yet in Stage 2's exe builder (#2918)";
-const NEEDS_FOREIGN: Str = "build of a program with .vsys operations (its host library and package objects): not yet in Stage 2's exe builder (#2918)";
 // A phase parked its result in a file beside the object for the next
 // phase's run (`object_phase`).
 pub const OBJECT_PARKED: u64 = 7;
@@ -137,14 +141,27 @@ fn park_calls(
     if calls.declined != CALLS_OK || calls.bytes.len() == 0 {
         return park(in object, in calls.err.as_slice(), OBJECT_NO_CALLS);
     }
-    // The Rust CLI verifies the capabilities the program names, and links
-    // a program with foreign operations against its host library or
-    // package objects: neither happens here yet.
+    // The Rust CLI verifies the capabilities the program names: that does
+    // not happen here yet.
     if calls.verified {
         return park(in object, in NEEDS_VERIFIERS.as_bytes(), OBJECT_VERIFIERS);
     }
-    if calls.foreign {
-        return park(in object, in NEEDS_FOREIGN.as_bytes(), OBJECT_FOREIGN);
+    // The plan covers the manifests' descriptors for the host target only.
+    if calls.libraries.len() != 0 {
+        let os = target_os(in triple);
+        if !link_target_ok(in os.as_slice(), in triple) {
+            return park(in object, in NEEDS_HOST_TARGET.as_bytes(), OBJECT_FOREIGN);
+        }
+        if plan_unresolved(in calls.links.as_slice()) {
+            return park(in object, in NEEDS_MANIFEST_VSYS.as_bytes(), OBJECT_FOREIGN);
+        }
+    }
+    // A program that calls foreign operations is linked with its host
+    // libraries and package objects: the plan goes beside the object.
+    let link_path = beside(in object, in LINK_SUFFIX);
+    let parked = park(in link_path.as_slice(), in calls.links.as_slice(), OBJECT_BUILT);
+    if parked != OBJECT_BUILT {
+        return parked;
     }
     let req = request_of(in triple, in calls.bytes.as_slice(), calls.det_float);
     park(in object, in req.as_slice(), OBJECT_BUILT)
@@ -208,6 +225,10 @@ fn lowered_request_step(
         in ENTRY.as_bytes(),
         OPTIMIZE
     );
+    // The already-lowered path has no package graph to plan a link from.
+    if calls.libraries.len() != 0 {
+        return park(in object, in NEEDS_FOREIGN_SCHEMA.as_bytes(), OBJECT_FOREIGN);
+    }
     park_calls(in calls, in triple, in object)
 }
 
@@ -308,13 +329,17 @@ pub const PHASE_OBJECT: u64 = 6;
 pub const PHASE_FACTS: u64 = 10;
 pub const PHASE_MAIN: u64 = 11;
 const WALK_SUFFIX: Str = ".walk";
+// The link plan of a program with foreign operations: `lib <name> <s|d>`
+// and `obj <path>` lines (@vesper/export-build `link_plan`), in a file
+// beside the object.
+pub const LINK_SUFFIX: Str = ".link";
 const INLINE_SUFFIX: Str = ".inline";
 const WORDS_SUFFIX: Str = ".words";
 const FACTS_SUFFIX: Str = ".facts";
 const MAIN_SUFFIX: Str = ".main";
 
 // `object` with `suffix` appended: a phase's file beside the object.
-fn beside(in object: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+pub fn beside(in object: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     path.extend(in object);
     path.extend(in suffix.as_bytes());

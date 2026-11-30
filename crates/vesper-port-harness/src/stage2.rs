@@ -355,6 +355,54 @@ pub struct ExeOutcome {
     pub object: u64,
     /// The front end's or @vesper/native-lib's error when it declined.
     pub error: String,
+    /// What the executable links besides the object, in link order: the
+    /// libraries a program that calls `.vsys` operations names and the
+    /// objects of the packages that provide them (the link plan the exe
+    /// builder parks beside the object, [`EXE_LINK_SUFFIX`]).
+    pub link: Vec<ExeLinkInput>,
+}
+
+/// One link input of a program with `.vsys` operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExeLinkInput {
+    /// A library by link name (`-l<name>`), linked statically or not.
+    Library { name: String, statically: bool },
+    /// A package object: a C or assembly source to compile, or an object.
+    Object(PathBuf),
+}
+
+/// The file beside the object that holds the link plan
+/// (`LINK_SUFFIX` of @vesper/exe-builder): `lib <name> <s|d>` and
+/// `obj <path>` lines.
+pub const EXE_LINK_SUFFIX: &str = ".link";
+
+const LINK_LIBRARY: &str = "lib ";
+const LINK_OBJECT: &str = "obj ";
+const LINK_STATIC: &str = "s";
+
+/// The link plan of the exe builder, with the object paths it names under
+/// [`GUEST_ROOT`] mapped back to `base`.
+fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String> {
+    let mut plan = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(LINK_LIBRARY) {
+            let (name, mode) = rest
+                .rsplit_once(' ')
+                .ok_or_else(|| format!("malformed link plan line {line:?}"))?;
+            plan.push(ExeLinkInput::Library {
+                name: name.to_string(),
+                statically: mode == LINK_STATIC,
+            });
+        } else if let Some(path) = line.strip_prefix(LINK_OBJECT) {
+            let guest = Path::new(path)
+                .strip_prefix(GUEST_ROOT)
+                .map_err(|_| format!("link plan object {path} is not under {GUEST_ROOT}"))?;
+            plan.push(ExeLinkInput::Object(base.join(guest)));
+        } else {
+            return Err(format!("malformed link plan line {line:?}"));
+        }
+    }
+    Ok(plan)
 }
 
 /// Run the exe builder on one package: one run, and when that run traps
@@ -395,6 +443,12 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     let package = std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
     let status = r.scratch.join("vesper_exe.status");
     let _ = std::fs::remove_file(&status);
+    if phase.is_none() {
+        // A plan from an earlier build of this object is not this one's.
+        let mut stale = r.object.as_os_str().to_owned();
+        stale.push(EXE_LINK_SUFFIX);
+        let _ = std::fs::remove_file(stale);
+    }
     if let Some(parent) = r.object.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -425,17 +479,25 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     command.args(phase);
     let ran = crate::run(&mut command, r.wasmtime);
     let text = std::fs::read_to_string(&status);
-    match (ran, text) {
+    let mut outcome = match (ran, text) {
         (Ok(()), Ok(text)) => parse_exe_status(&text)
-            .ok_or_else(|| format!("{}: malformed status {text:?}", status.display())),
-        (Ok(()), Err(e)) => Err(format!("{}: {e}", status.display())),
+            .ok_or_else(|| format!("{}: malformed status {text:?}", status.display()))?,
+        (Ok(()), Err(e)) => return Err(format!("{}: {e}", status.display())),
         // A run that trapped in native-lib (Stage 2's memory ran out)
         // leaves a status naming that.
         (Err(e), Ok(text)) => parse_exe_status(&text)
             .filter(|o| o.object == EXE_OBJECT_TRAPPED)
-            .ok_or(e),
-        (Err(e), Err(_)) => Err(e),
+            .ok_or(e)?,
+        (Err(e), Err(_)) => return Err(e),
+    };
+    // The request run parks the link plan beside the object; a phase after
+    // it leaves it as it was.
+    let mut plan_path = r.object.as_os_str().to_owned();
+    plan_path.push(EXE_LINK_SUFFIX);
+    if let Ok(plan) = std::fs::read_to_string(&plan_path) {
+        outcome.link = parse_link_plan(&plan, &base)?;
     }
+    Ok(outcome)
 }
 
 /// The exe builder's status file: `object <reason>`, then the error text.
@@ -445,5 +507,6 @@ pub fn parse_exe_status(text: &str) -> Option<ExeOutcome> {
     Some(ExeOutcome {
         object: reason.parse().ok()?,
         error: error.to_string(),
+        link: Vec::new(),
     })
 }

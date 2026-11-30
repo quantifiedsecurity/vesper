@@ -15,7 +15,7 @@
 //! and passes, unless it runs under Bazel.
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vesper_port_harness::stage2;
+use vesper_port_harness::stage2::{self, ExeLinkInput};
 
 /// The fixtures, by directory under tests/stage2_executable, and whether
 /// their exit status is defined (a Unit `main` leaves the return register
@@ -30,11 +30,20 @@ const FIXTURES: &[(&str, bool)] = &[
     ("unreached", true),
     ("handlers", true),
 ];
+/// Fixtures with `.vsys` operations: the exe builder's link plan names the
+/// libraries and the package objects the executable links (#2918). `vesper
+/// emit --emit object` does not take `.vsys` imports, so only the two
+/// executables are compared.
+const FOREIGN_FIXTURES: &[(&str, bool)] = &[("vsys_argc", true), ("vsys_blake3", true)];
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 /// `vesper build`'s linker on this target.
 const LINKER: &str = "cc";
+/// The extensions of a package object that needs no compiling, and of a C
+/// source (`-O2`).
+const PREBUILT_OBJECT: &str = "o";
+const C_SOURCE: &str = "c";
 /// Why @vesper/exe-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
     "",
@@ -95,13 +104,57 @@ fn outcome(exe: &Path) -> Result<(Option<i32>, Vec<u8>), String> {
     Ok((out.status.code(), out.stdout))
 }
 
+/// `vesper build`'s link of `object` and the link plan's inputs
+/// (`vsys_commands::link_executable`): the package objects compiled first
+/// (`-O2` for C), then `-l<name>` for each library, `-lpthread -ldl` when
+/// there is one, and `-lm`.
+fn link(object: &Path, plan: &[ExeLinkInput], dir: &Path, exe: &Path) -> Result<(), String> {
+    let mut objects = Vec::new();
+    for (index, input) in plan.iter().enumerate() {
+        let ExeLinkInput::Object(file) = input else {
+            continue;
+        };
+        if matches!(
+            file.extension().and_then(|e| e.to_str()),
+            Some(PREBUILT_OBJECT)
+        ) {
+            objects.push(file.clone());
+            continue;
+        }
+        let compiled = dir.join(format!("package-object-{index}.o"));
+        let mut command = Command::new(LINKER);
+        if file.extension().and_then(|e| e.to_str()) == Some(C_SOURCE) {
+            command.arg("-O2");
+        }
+        checked(command.arg("-c").arg(file).arg("-o").arg(&compiled))?;
+        objects.push(compiled);
+    }
+    let mut command = Command::new(LINKER);
+    command.arg(object).args(&objects).arg("-o").arg(exe);
+    let mut libraries = false;
+    for input in plan {
+        if let ExeLinkInput::Library { name, statically } = input {
+            libraries = true;
+            if *statically {
+                command.args(["-Wl,-Bstatic", &format!("-l{name}"), "-Wl,-Bdynamic"]);
+            } else {
+                command.arg(format!("-l{name}"));
+            }
+        }
+    }
+    if libraries {
+        command.args(["-lpthread", "-ldl"]);
+    }
+    checked(command.arg("-lm"))
+}
+
 /// Builds one fixture with both compilers; `Err` names what differed.
 fn compare(
     builder: &Path,
     wasmtime: &Path,
     compiler: &Path,
     name: &str,
-    defined_status: bool,
+    (defined_status, compare_objects): (bool, bool),
     scratch: &Path,
 ) -> Result<(), String> {
     let package = fixtures().join(name);
@@ -124,21 +177,17 @@ fn compare(
         return Err(format!("declined ({why}): {}", built.error.trim_end()));
     }
     let stage2_exe = dir.join("stage2");
-    checked(
-        Command::new(LINKER)
-            .arg(&object)
-            .arg("-o")
-            .arg(&stage2_exe)
-            .arg("-lm"),
-    )?;
+    link(&object, &built.link, &dir, &stage2_exe)?;
     let rust_object = dir.join("rust.o");
-    checked(
-        Command::new(compiler)
-            .args(["emit", "--emit", "object", "--target", TRIPLE])
-            .arg(&package)
-            .arg("-o")
-            .arg(&rust_object),
-    )?;
+    if compare_objects {
+        checked(
+            Command::new(compiler)
+                .args(["emit", "--emit", "object", "--target", TRIPLE])
+                .arg(&package)
+                .arg("-o")
+                .arg(&rust_object),
+        )?;
+    }
     let rust_exe = dir.join("rust");
     checked(
         Command::new(compiler)
@@ -147,17 +196,19 @@ fn compare(
             .arg("-o")
             .arg(&rust_exe),
     )?;
-    let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
-    let theirs =
-        std::fs::read(&rust_object).map_err(|e| format!("{}: {e}", rust_object.display()))?;
-    if ours != theirs {
-        return Err(format!(
-            "objects differ ({} bytes from Stage 2, {} from Rust): {} {}",
-            ours.len(),
-            theirs.len(),
-            object.display(),
-            rust_object.display()
-        ));
+    if compare_objects {
+        let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
+        let theirs =
+            std::fs::read(&rust_object).map_err(|e| format!("{}: {e}", rust_object.display()))?;
+        if ours != theirs {
+            return Err(format!(
+                "objects differ ({} bytes from Stage 2, {} from Rust): {} {}",
+                ours.len(),
+                theirs.len(),
+                object.display(),
+                rust_object.display()
+            ));
+        }
     }
     let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
     if (defined_status && ours.0 != theirs.0) || ours.1 != theirs.1 {
@@ -193,15 +244,16 @@ fn stage2_executables_match_rust() {
     let wasmtime = stage2::wasmtime();
     let scratch = std::env::temp_dir().join(format!("vesper-stage2-exe-{}", std::process::id()));
     let mut failures = Vec::new();
-    for &(name, defined_status) in FIXTURES {
-        match compare(
-            &builder,
-            &wasmtime,
-            &compiler,
-            name,
-            defined_status,
-            &scratch,
-        ) {
+    let fixtures = FIXTURES
+        .iter()
+        .map(|&(name, status)| (name, (status, true)))
+        .chain(
+            FOREIGN_FIXTURES
+                .iter()
+                .map(|&(name, status)| (name, (status, false))),
+        );
+    for (name, checks) in fixtures {
+        match compare(&builder, &wasmtime, &compiler, name, checks, &scratch) {
             Ok(()) => eprintln!("{name}: identical"),
             Err(e) => failures.push(format!("{name}: {e}")),
         }
@@ -211,7 +263,7 @@ fn stage2_executables_match_rust() {
         failures.is_empty(),
         "{} of {} fixtures differ:\n{}",
         failures.len(),
-        FIXTURES.len(),
+        FIXTURES.len() + FOREIGN_FIXTURES.len(),
         failures.join("\n")
     );
 }
@@ -357,11 +409,18 @@ const NO_LINKER: &str = "vesper: could not invoke native linker 'cc': ";
 const OBJECT_EXTENSION: &str = "vesper.o";
 /// Fixtures the Rust-free `vesper build` declines with a message, and
 /// leaves no object for: a capability verifier the Rust CLI runs
-/// (`Realtime`), and a `.vsys` operation the link would need a host
-/// library for (@vesper-std/fs).
+/// (`Realtime`), and a `.vsys` operation Stage 2's native code does not
+/// yet cover (@vesper-std/fs).
 const DECLINED: &[&str] = &["declined_realtime", "declined_vsys"];
 /// How each declined build begins its message.
-const DECLINED_MESSAGE: &str = "vesper: build of a program with ";
+const DECLINED_MESSAGE: &str = "vesper: ";
+/// What a `.vsys` build says under WASI when a package object needs the
+/// host's C compiler.
+const NO_ASSEMBLER: &str = "vesper: could not invoke assembler 'cc': ";
+/// `.vsys` fixtures whose object the Rust-free `vesper build` writes: the
+/// link plan is the host's, so `build` ends at the missing process (a
+/// native linker, or the compiler for a package's C objects).
+const VSYS_FIXTURES: &[(&str, &str)] = &[("vsys_argc", NO_LINKER), ("vsys_blake3", NO_ASSEMBLER)];
 /// `build` arguments both `vesper`s refuse before reading any file, with
 /// the same message and status.
 const BUILD_ARGUMENT_ERRORS: &[&[&str]] = &[
@@ -391,7 +450,14 @@ fn stage2_cli(
 }
 
 /// Runs the Rust-free `vesper build` on a fixture it declines.
-fn cli_declines(wasmtime: &Path, cli: &Path, name: &str, scratch: &Path) -> Result<(), String> {
+fn cli_declines(
+    wasmtime: &Path,
+    cli: &Path,
+    name: &str,
+    expected: &str,
+    leaves_object: bool,
+    scratch: &Path,
+) -> Result<(), String> {
     let dir = scratch.join(name);
     let package = vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input"))?;
     let rel = package
@@ -409,15 +475,15 @@ fn cli_declines(wasmtime: &Path, cli: &Path, name: &str, scratch: &Path) -> Resu
         &["build", &guest_package, "-o", &out, "--target", TRIPLE],
     )?;
     let stderr = String::from_utf8_lossy(&built.stderr);
-    if !built.stdout.is_empty() || !stderr.starts_with(DECLINED_MESSAGE) {
+    if !built.stdout.is_empty() || !stderr.starts_with(expected) {
         return Err(format!(
             "not declined: {}{stderr}",
             String::from_utf8_lossy(&built.stdout)
         ));
     }
     let object = dir.join(format!("stage2.{OBJECT_EXTENSION}"));
-    if object.exists() {
-        return Err(format!("{} was left behind", object.display()));
+    if object.exists() != leaves_object {
+        return Err(format!("{} was left behind or missing", object.display()));
     }
     Ok(())
 }
@@ -551,7 +617,12 @@ fn rust_free_vesper_build_matches_rust() {
         }
     }
     for name in DECLINED {
-        if let Err(e) = cli_declines(&wasmtime, &cli, name, &scratch) {
+        if let Err(e) = cli_declines(&wasmtime, &cli, name, DECLINED_MESSAGE, false, &scratch) {
+            failures.push(format!("{name}: {e}"));
+        }
+    }
+    for &(name, expected) in VSYS_FIXTURES {
+        if let Err(e) = cli_declines(&wasmtime, &cli, name, expected, true, &scratch) {
             failures.push(format!("{name}: {e}"));
         }
     }

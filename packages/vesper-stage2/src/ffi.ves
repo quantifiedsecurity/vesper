@@ -1235,6 +1235,88 @@ fn path_sep_at(in names: Names, sym: u32) -> u64 {
     NONE64
 }
 
+// The names of the libraries `p` calls an operation of, sorted and once
+// each: what `ForeignChecked::link_names` starts from when an executable
+// links its host libraries. A callee `Ffi$Lib::op` is an operation of the
+// library `Lib`.
+pub fn called_libraries(in p: Program, in names: Names) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut libs = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..p.insts.len() {
+        let inst = p.inst(i);
+        if inst.op != Op::Call {
+            continue;
+        }
+        let callee = n32(p.op(inst.a));
+        if !names.has_prefix(callee, in EFFECT_PREFIX.as_bytes()) {
+            continue;
+        }
+        let sep = path_sep_at(in names, callee);
+        if sep == NONE64 {
+            continue;
+        }
+        bytes.clear();
+        names.write(callee, inout bytes);
+        let lib_start = EFFECT_PREFIX.len();
+        let lib = bytes[lib_start..sep];
+        let mut seen = false;
+        for k in 0..libs.len() {
+            match libs.try_get(k) {
+                Option::Some(existing) => {
+                    if !bytes_less(in lib, in existing.as_slice())
+                        && !bytes_less(in existing.as_slice(), in lib)
+                    {
+                        seen = true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if seen {
+            continue;
+        }
+        // Inserted before the first library that sorts after it.
+        let mut merged = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut placed = false;
+        for k in 0..libs.len() {
+            match libs.try_get(k) {
+                Option::Some(existing) => {
+                    if !placed && bytes_less(in lib, in existing.as_slice()) {
+                        let mut copy = ChunkSeq::new[u8]();
+                        copy.extend(in lib);
+                        merged.push(sink copy);
+                        placed = true;
+                    }
+                    let mut kept = ChunkSeq::new[u8]();
+                    kept.extend(in existing.as_slice());
+                    merged.push(sink kept);
+                },
+                Option::None => {},
+            }
+        }
+        if !placed {
+            let mut copy = ChunkSeq::new[u8]();
+            copy.extend(in lib);
+            merged.push(sink copy);
+        }
+        libs = merged;
+    }
+    libs
+}
+
+// Whether `a` sorts before `b` byte by byte (a prefix sorts first).
+fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for k in 0..n {
+        let x = a.try_get(k).unwrap_or(0);
+        let y = b.try_get(k).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
 pub fn put_foreign_facts(
     in p: Program,
     in names: Names,

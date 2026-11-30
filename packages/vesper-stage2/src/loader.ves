@@ -231,11 +231,20 @@ struct DepSpec {
     path: ChunkSeq[u8],
 }
 
+const OBJECT_LIST_END: u8 = 93;
+const OBJECT_COMMENT: u8 = 35;
+const QUOTE_BYTE: u8 = 34;
+// A TOML literal string's quote (`'`), which has no escapes.
+const LITERAL_QUOTE_BYTE: u8 = 39;
+
 struct Manifest {
     name: ChunkSeq[u8],
     deps: ChunkSeq[DepSpec],
     // `[package] vsys`: the `.vsys` files the package names (§16.3).
     vsys: ChunkSeq[ChunkSeq[u8]],
+    // `[package] objects`: the C and assembly sources and objects that
+    // provide the package's static libraries (§16.3), as written.
+    objects: ChunkSeq[ChunkSeq[u8]],
 }
 
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first), the
@@ -287,10 +296,45 @@ fn dep_before(in deps: ChunkSeq[DepSpec], i: u64, j: u64) -> bool {
     }
 }
 
+// The `objects` list that starts at `from` (after the `=`), as the quoted
+// paths up to its closing bracket, which may be on a later line; a `#`
+// comment runs to the end of its line. Where the line after the bracket
+// starts.
+fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[ChunkSeq[u8]]) -> u64 {
+    let mut at = from;
+    loop {
+        if at >= text.len() {
+            return text.len();
+        }
+        let b = byte_at(in text, at);
+        if b == OBJECT_LIST_END {
+            let nl = find_byte(in text, at, text.len(), NEWLINE);
+            return wrapping_add(nl, 1);
+        }
+        if b == OBJECT_COMMENT {
+            at = find_byte(in text, at, text.len(), NEWLINE);
+            continue;
+        }
+        if b == QUOTE_BYTE || b == LITERAL_QUOTE_BYTE {
+            let close = find_byte(in text, wrapping_add(at, 1), text.len(), b);
+            if close >= text.len() {
+                return text.len();
+            }
+            let mut path = ChunkSeq::new[u8]();
+            path.extend(in text[wrapping_add(at, 1)..close]);
+            objects.push(sink path);
+            at = wrapping_add(close, 1);
+            continue;
+        }
+        at = wrapping_add(at, 1);
+    }
+}
+
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut pkg_name = ChunkSeq::new[u8]();
     let mut deps = ChunkSeq::new[DepSpec]();
     let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -337,6 +381,10 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                         vsys.push(sink v);
                         q = wrapping_add(z, 1);
                     }
+                } else if eq_bytes(in text[ka..kz], in "objects".as_bytes()) {
+                    // A list of quoted paths that may span lines: up to
+                    // its closing bracket, `#` comments skipped.
+                    pos = read_object_list(in text, wrapping_add(eq, 1), inout objects);
                 }
             }
         } else if sec == 2 {
@@ -379,7 +427,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
             }
         }
     }
-    Manifest { name: pkg_name, deps: deps, vsys: vsys }
+    Manifest { name: pkg_name, deps: deps, vsys: vsys, objects: objects }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -494,6 +542,9 @@ struct PkgNode {
     // The `.vsys` files the manifest names (`[package] vsys`), joined to
     // the package directory, with `@TARGET@`, `@OS@` and `@ARCH@` kept.
     vsys_paths: ChunkSeq[ChunkSeq[u8]],
+    // The `[package] objects` paths the manifest names, joined to the
+    // package directory, with `@TARGET@`, `@OS@` and `@ARCH@` kept.
+    object_paths: ChunkSeq[ChunkSeq[u8]],
 }
 
 pub struct PackageGraph {
@@ -849,6 +900,13 @@ fn load_pkg_graph(
             Option::None => {},
         }
     }
+    let mut object_paths = ChunkSeq::new[ChunkSeq[u8]]();
+    for oi in 0..manifest.objects.len() {
+        match manifest.objects.try_get(oi) {
+            Option::Some(o) => object_paths.push(join_path(in norm.as_slice(), in o.as_slice())),
+            Option::None => {},
+        }
+    }
     let mut name_copy = ChunkSeq::new[u8]();
     name_copy.extend(in manifest.name.as_slice());
     let mut dir_copy = ChunkSeq::new[u8]();
@@ -860,7 +918,8 @@ fn load_pkg_graph(
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
         dep_indices: ChunkSeq::new[u64](),
         vsys_types: ChunkSeq::new[ChunkSeq[u8]](),
-        vsys_paths: ChunkSeq::new[ChunkSeq[u8]]()
+        vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
+        object_paths: ChunkSeq::new[ChunkSeq[u8]]()
     });
     let mut dep_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut dep_indices = ChunkSeq::new[u64]();
@@ -894,7 +953,8 @@ fn load_pkg_graph(
             dep_names: dep_names,
             dep_indices: dep_indices,
             vsys_types: vsys_types,
-            vsys_paths: vsys_paths
+            vsys_paths: vsys_paths,
+            object_paths: object_paths
         }
     );
     Option::Some(idx)
@@ -2461,8 +2521,6 @@ const SPAN_CONTEXT_SLOT: u64 = 2;
 const TELEMETRY_ATTR_SLOT: u64 = 3;
 const TELEMETRABLE_SLOT: u64 = 4;
 const BEACON_NONE: u64 = 999;
-// The `"` that opens a string literal.
-const QUOTE_BYTE: u8 = 34;
 // The `/` and `*` that open a block comment.
 const SLASH_BYTE: u8 = 47;
 const STAR_BYTE: u8 = 42;
@@ -2861,6 +2919,52 @@ pub fn discovered_vsys_paths(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
                         Option::None => {},
                     }
                 }
+            },
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+// One package's native inputs for a build's link: its name, its `.vsys`
+// files and its `[package] objects`, as the manifest names them (joined
+// to the package directory), in load order.
+pub struct NativePackage {
+    name: ChunkSeq[u8],
+    vsys: ChunkSeq[ChunkSeq[u8]],
+    objects: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub fn discovered_native_packages(in graph: PackageGraph) -> ChunkSeq[NativePackage] {
+    let mut r#out = ChunkSeq::new[NativePackage]();
+    for pi in 0..graph.packages.len() {
+        match graph.packages.try_get(pi) {
+            Option::Some(p) => {
+                let mut name = ChunkSeq::new[u8]();
+                name.extend(in p.name.as_slice());
+                let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
+                for vi in 0..p.vsys_paths.len() {
+                    match p.vsys_paths.try_get(vi) {
+                        Option::Some(v) => {
+                            let mut copy = ChunkSeq::new[u8]();
+                            copy.extend(in v.as_slice());
+                            vsys.push(sink copy);
+                        },
+                        Option::None => {},
+                    }
+                }
+                let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
+                for oi in 0..p.object_paths.len() {
+                    match p.object_paths.try_get(oi) {
+                        Option::Some(o) => {
+                            let mut copy = ChunkSeq::new[u8]();
+                            copy.extend(in o.as_slice());
+                            objects.push(sink copy);
+                        },
+                        Option::None => {},
+                    }
+                }
+                r#out.push(NativePackage { name: name, vsys: vsys, objects: objects });
             },
             Option::None => {},
         }
@@ -4012,7 +4116,8 @@ test {
             dep_names: ChunkSeq::new[ChunkSeq[u8]](),
             dep_indices: ChunkSeq::new[u64](),
             vsys_types: ChunkSeq::new[ChunkSeq[u8]](),
-            vsys_paths: ChunkSeq::new[ChunkSeq[u8]]()
+            vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
+            object_paths: ChunkSeq::new[ChunkSeq[u8]]()
         }
     }
 

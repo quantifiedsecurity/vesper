@@ -23,10 +23,10 @@ use @vesper/place-ir::{put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::{
-    Lowered, put_foreign_facts, put_handler_facts, stage2_lower_dir_with_discovery
+    Lowered, called_libraries, put_foreign_facts, put_handler_facts, stage2_lower_dir_with_discovery
 };
 use @vesper/stage2::loader::{PackageGraph};
-use self::{foreign_inputs_with_discovery};
+use self::{foreign_inputs_with_discovery, link_plan_for};
 
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
@@ -118,6 +118,12 @@ pub struct CallsInput {
     // whether the program performs a foreign (`.vsys`) operation, which a
     // native executable links against its host library or package objects
     foreign: bool,
+    // the libraries (by `.vsys` name) the program calls an operation of,
+    // sorted
+    libraries: ChunkSeq[ChunkSeq[u8]],
+    // the link plan of a program that calls foreign operations: the
+    // libraries to link and the objects to compile first (`link_plan`)
+    links: ChunkSeq[u8],
 }
 
 fn row_kind(kind: u8) -> u64 {
@@ -360,7 +366,9 @@ fn calls_input_of(
                 bytes: ChunkSeq::new[u8](),
                 det_float: false,
                 verified: false,
-                foreign: false
+                foreign: false,
+                libraries: ChunkSeq::new[ChunkSeq[u8]](),
+                links: ChunkSeq::new[u8]()
             };
         },
     };
@@ -380,11 +388,29 @@ fn calls_input_of(
                 bytes: ChunkSeq::new[u8](),
                 det_float: false,
                 verified: false,
-                foreign: false
+                foreign: false,
+                libraries: ChunkSeq::new[ChunkSeq[u8]](),
+                links: ChunkSeq::new[u8]()
             };
         },
     };
-    calls_input_from_lowered(inout lw, in os, in roots, optimize, library, sink err)
+    let mut input = calls_input_from_lowered(
+        inout lw,
+        in os,
+        in roots,
+        optimize,
+        library,
+        sink err
+    );
+    // A program that calls foreign operations links its host libraries and
+    // the objects of the packages that provide them.
+    if input.libraries.len() != 0 {
+        match graph {
+            Option::Some(g) => input.links = link_plan_for(in g, in os, in input.libraries),
+            Option::None => {},
+        }
+    }
+    input
 }
 
 // Encode an executable request from a program the caller has already
@@ -427,7 +453,9 @@ fn calls_input_from_lowered(
             bytes: ChunkSeq::new[u8](),
             det_float: false,
             verified: false,
-            foreign: false
+            foreign: false,
+            libraries: ChunkSeq::new[ChunkSeq[u8]](),
+            links: ChunkSeq::new[u8]()
         };
     }
     let views = element_view_spans(inout lw);
@@ -436,6 +464,7 @@ fn calls_input_from_lowered(
         || names_effect(in lw, in CONST_TIME)
         || names_effect(in lw, in REALTIME);
     let foreign = lw.foreign.order.len() != 0;
+    let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
     let effect_types = effect_types(inout lw);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
@@ -449,7 +478,9 @@ fn calls_input_from_lowered(
             bytes: ChunkSeq::new[u8](),
             det_float: false,
             verified: false,
-            foreign: false
+            foreign: false,
+            libraries: ChunkSeq::new[ChunkSeq[u8]](),
+            links: ChunkSeq::new[u8]()
         };
     }
     // The foreign-call facts after the calls section, which
@@ -468,7 +499,9 @@ fn calls_input_from_lowered(
         bytes: bytes,
         det_float: det_float,
         verified: verified,
-        foreign: foreign
+        foreign: foreign,
+        libraries: libraries,
+        links: ChunkSeq::new[u8]()
     }
 }
 
