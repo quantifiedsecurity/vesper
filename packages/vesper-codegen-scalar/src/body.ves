@@ -445,6 +445,10 @@ const WIDE_FORMS: u64 = 12;
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
 const RUNTIME_EMPTY_HEADER: u64 = 2;
+// The body allocates a `Box` (`vesper_box_alloc`, #3987).
+const RUNTIME_BOX: u64 = 8;
+// The pool label of a `Box::new` (`FipOp::BoxNew`).
+const BOX_NEW_LABEL: Str = "BoxNew";
 // A sequence header's length word (src/seq/native.rs `LEN`).
 const HEADER_LEN_OFFSET: u64 = 0;
 // The bits of a literal byte and of the word it is packed into.
@@ -519,6 +523,9 @@ pub const INST_READ_FIELD_COPY_MOVED: u64 = 131;
 pub const INST_READ_COPY: u64 = 35;
 // A struct drop slot's copy out, which leaves the slot empty.
 pub const INST_READ_COPY_MOVED: u64 = 128;
+// `Box::new` of a value that is not coerced to a trait object (#3987): the
+// box's block from `vesper_box_alloc`, then the value stored in it.
+pub const INST_BOX_NEW: u64 = 132;
 // A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
 // copies its words from the field's address into fresh zeroed storage.
 pub const INST_READ_FIELD_COPY: u64 = 36;
@@ -1087,6 +1094,10 @@ impl Gen {
         if n.kind == TyKind::Named && n.n == 1 && n.name == k.chunk_seq {
             return LANE_I64;
         }
+        // A `Box` is the address of its block, one word (#3987).
+        if self.is_box(d) {
+            return LANE_I64;
+        }
         // A slice is its view `{handle, start, len}` (#2653).
         if n.kind == TyKind::Named && n.n == 1 && n.name == k.slice {
             return self.body_product_lane(d);
@@ -1411,6 +1422,58 @@ impl Gen {
     }
 
     // The storage size of a product type (`Layout::of(..).size`).
+    // `Codegen::fip_op` of `Box::new` (#3987): the box's block of the
+    // inner type's size, then `store` of the value in it. Words, in
+    // `extra`: the block's size, then how the value is stored (as
+    // `body_write`'s `store`: STORE_AGGREGATE plus its size for a struct or
+    // enum kept in memory, else its integer kind). A value coerced to a
+    // trait object, `Box::new_in_caller` and a reused block are left to the
+    // walk.
+    fn body_box_new(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let pool = self.program.pool_row(self.program.op(i.a));
+        if !self.ctx.names.spells(pool.label, in BOX_NEW_LABEL.as_bytes())
+            || self.program.op(inc(i.a)) != 1
+        {
+            return false;
+        }
+        let base = add(i.a, CALL_ARGS);
+        if self.program.op(base) != PASS_SINK || !self.body_operand(in h, inc(base), inout ops) {
+            return false;
+        }
+        let ty = default_type(inout self.ctx.types, i.ty);
+        if !self.is_box(ty) {
+            return false;
+        }
+        let inner = default_type(inout self.ctx.types, self.ctx.types.arg(ty, 0));
+        let vty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        if inner != vty {
+            return false;
+        }
+        let lane = self.body_lane(inner);
+        let size = self.body_product_size(inner);
+        let store = if lane == LANE_PRODUCT {
+            if size == 0 || size % WORD_BYTES != 0 {
+                return false;
+            }
+            add(STORE_AGGREGATE, size)
+        } else {
+            let value_kind = self.body_kind(inner);
+            if lane != LANE_I64 || value_kind == NONE64 {
+                return false;
+            }
+            value_kind
+        };
+        extra.push(size);
+        extra.push(store);
+        true
+    }
+
     fn body_product_size(inout self, t: u32) -> u64 {
         let mark = self.layouts.mark();
         let d = default_type(inout self.ctx.types, t);
@@ -1435,6 +1498,9 @@ impl Gen {
     fn body_register(inout self, t: u32) -> bool {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
+        if self.is_box(d) {
+            return true;
+        }
         if n.kind != TyKind::Named || n.n != 0 {
             return false;
         }
@@ -3883,6 +3949,11 @@ impl Gen {
             if !self.body_data(in h, i, inout ops, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Fip {
+            kind = INST_BOX_NEW;
+            if !self.body_box_new(in h, i, inout ops, inout extra) {
+                return false;
+            }
         } else if i.op == Op::Project {
             if !self.body_operand(in h, i.a, inout ops) {
                 return false;
@@ -4121,6 +4192,7 @@ impl Gen {
         // A sequence operation reads its view and may make one
         // (`body_seq`).
         if kind != INST_DATA
+            && kind != INST_BOX_NEW
             && kind != INST_WORDS_CALL
             && kind != INST_SEQ
             && kind != INST_EXIT_SRET
@@ -6142,6 +6214,9 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Fip {
+                    uses = uses | RUNTIME_BOX;
+                }
                 if i.op != Op::Seq {
                     continue;
                 }

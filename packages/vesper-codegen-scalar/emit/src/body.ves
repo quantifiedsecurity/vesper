@@ -354,6 +354,12 @@ const SATURATED_LEN: i64 = -1;
 // (`RUNTIME_FREES`).
 const RUNTIME_GROWS: u64 = 1;
 const RUNTIME_EMPTY_HEADER: u64 = 2;
+// The body allocates a `Box` (#3987): `vesper_box_alloc`, which the walk
+// imports in a JIT and defines in a hosted object.
+const RUNTIME_BOX: u64 = 8;
+const BOX_ALLOC: Str = "vesper_box_alloc";
+// `Codegen::fip_box_alloc`'s least block size.
+const BOX_MIN_SIZE: u64 = 8;
 // The bits of a literal byte, and the bytes of a literal word.
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
@@ -436,6 +442,7 @@ const INST_READ_COPY: u64 = 35;
 // A struct drop slot moved out: its copy, then the slot left empty
 // (`seq_drop_moved`'s `DROP_MOVED_CLEAR`).
 const INST_READ_COPY_MOVED: u64 = 128;
+const INST_BOX_NEW: u64 = 132;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 const INST_RANGE_CAST: u64 = 132;
@@ -1443,6 +1450,33 @@ impl Body {
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, done, in no_args.as_slice());
         switch_to_block(inout b, done);
+    }
+
+    // `Codegen::fip_box_alloc` (#3987): a call of `vesper_box_alloc` for a
+    // block of `size` bytes (at least a word), imported in a JIT and
+    // looked up in a hosted object, which the walk defined first (the body
+    // is declined upfront otherwise). Its result, or the
+    // invalid value when the module has no such function.
+    fn box_alloc(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        size: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let reference = if module_kind(in m) == module_jit() {
+            self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
+        } else {
+            match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
+                Some(id) => import_function(inout b, inout m, id),
+                None => return Value { id: invalid() },
+            }
+        };
+        let bytes = if size < BOX_MIN_SIZE { BOX_MIN_SIZE } else { size };
+        let size_value = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(size_value.id);
+        let _ = ins_call(inout b, reference, in args.as_slice());
+        inst_result(inout b, 0)
     }
 
     // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
@@ -5581,6 +5615,34 @@ impl Body {
                 }
             }
             ptr
+        } else if kind == INST_BOX_NEW {
+            // `Codegen::fip_op` of `Box::new` (#3987): the value, the
+            // block's address from `vesper_box_alloc`, then `store` of the
+            // value in it (the words of a struct or enum kept in memory,
+            // else the coerced word).
+            let size = w.next();
+            let store = w.next();
+            let value = self.value(at64(in ops, 0));
+            let ptr = self.box_alloc(inout b, inout m, size);
+            if is_invalid(ptr) {
+                return false;
+            }
+            if store >= STORE_AGGREGATE {
+                let bytes = wrapping_sub(store, STORE_AGGREGATE);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= bytes {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
+                    ins_store(inout b, PLAIN, word, ptr, wrapping_i32(off));
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+            } else {
+                let stored = body_coerce(inout b, value, store, self.optimize);
+                ins_store(inout b, PLAIN, stored, ptr, 0);
+            }
+            ptr
         } else if kind == INST_PROJECT {
             let off = w.next();
             let flane = w.next();
@@ -6926,6 +6988,17 @@ pub fn emit_body_words(
             return DECLINED;
         }
     }
+    // `fip_box_alloc` declines a freestanding image (no box runtime).
+    // `fip_box_alloc` declines a freestanding image (no box runtime), and a
+    // hosted object defines its runtime in the first function that
+    // allocates a box: the walk does, so this body waits for it.
+    if (runtime & RUNTIME_BOX) != 0
+        && !jit
+        && (module_kind(in m) == module_freestanding()
+            || box_runtime_missing(inout m))
+    {
+        return DECLINED;
+    }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {
             return DECLINED;
@@ -7337,4 +7410,12 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
+}
+
+// Whether the module has no `vesper_box_alloc` yet.
+fn box_runtime_missing(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+    match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
+        Some(_) => false,
+        None => true,
+    }
 }

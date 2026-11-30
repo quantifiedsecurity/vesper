@@ -10034,3 +10034,58 @@ fn vesper_handlers_with_drop_slots_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `Box` allocation and patterns (the kit port's recursive tree): `grow`
+/// builds `Box::new(sink left)` nodes, `tree_sum` unpacks them.
+/// The functions of [`BOX_TREE`] the hook plans.
+const BOX_FUNCTIONS: [&str; 1] = ["grow"];
+
+const BOX_TREE: &str = "
+enum Tree {
+    Leaf(u64),
+    Node(Box[Tree], Box[Tree])
+}
+fn grow(depth: u64, at: u64) -> Tree {
+    if depth == 0 {
+        Tree::Leaf(at)
+    } else {
+        let left = grow(wrapping_sub(depth, 1), wrapping_mul(at, 2));
+        let right = grow(wrapping_sub(depth, 1), wrapping_add(wrapping_mul(at, 2), 1));
+        Tree::Node(Box::new(sink left), Box::new(sink right))
+    }
+}
+fn tree_sum(sink t: Tree) -> u64 {
+    match t {
+        Tree::Leaf(v) => v,
+        Tree::Node(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_add(tree_sum(sink a), tree_sum(sink b)),
+            },
+        },
+    }
+}
+fn main() -> u64 {
+    tree_sum(sink grow(3, 1))
+}
+";
+
+#[test]
+fn vesper_box_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(BOX_TREE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("box_tree", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("box_tree: {}; emitted {names:?}", total.summary());
+        for f in BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
