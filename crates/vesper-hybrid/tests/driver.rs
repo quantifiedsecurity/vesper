@@ -1152,6 +1152,25 @@ fn wasm_build_matches_the_rust_pass() {
         std::fs::write(&path, source).unwrap();
         files.push(path);
     }
+    // Keep each function short while reaching the default limit of 4096 instances.
+    let mut source = String::from("fn main() {\n");
+    for group in 0..128 {
+        source.push_str(&format!("group{group}();\n"));
+    }
+    source.push_str("}\n");
+    for group in 0..128 {
+        source.push_str(&format!("fn group{group}() {{\n"));
+        for leaf in 0..32 {
+            source.push_str(&format!("leaf{group}_{leaf}();\n"));
+        }
+        source.push_str("}\n");
+        for leaf in 0..32 {
+            source.push_str(&format!("fn leaf{group}_{leaf}() {{}}\n"));
+        }
+    }
+    let path = scratch.join("reachable-function-limit.ves");
+    std::fs::write(&path, source).unwrap();
+    files.push(path);
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
     let mut evaluator_runs = 0;
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
@@ -1197,6 +1216,7 @@ fn wasm_build_matches_the_rust_pass() {
             if v.output.status.success()
                 || relative.ends_with("-inout-effect-argument.ves")
                 || relative.ends_with("/generic-effect-handler.ves")
+                || relative.ends_with("/reachable-function-limit.ves")
                 || matches!(
                     relative.as_str(),
                     "tests/fixtures/integer_widths/kinds.ves"
