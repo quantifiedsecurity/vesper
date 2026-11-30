@@ -19,7 +19,9 @@ const MESSAGE_NAME: u64 = 1;
 const MESSAGE_FIELD: u64 = 2;
 const MESSAGE_NESTED: u64 = 3;
 const MESSAGE_EXTENSION: u64 = 6;
+const MESSAGE_OPTIONS: u64 = 7;
 const MESSAGE_ONEOF: u64 = 8;
+const OPTION_MAP_ENTRY: u64 = 7;
 const ONEOF_NAME: u64 = 1;
 const FIELD_NAME: u64 = 1;
 const FIELD_NUMBER: u64 = 3;
@@ -106,6 +108,7 @@ pub copy struct DescriptorLimits {
 pub copy struct DescriptorMessage {
     pub name: ByteRange,
     pub descriptor: ByteRange,
+    pub map_entry: bool,
 }
 
 pub copy struct DescriptorReference {
@@ -195,6 +198,31 @@ fn scalar(in data: Slice[u8], field: RawField) -> Option[u64] {
     match read_varint(in data, key.next) {
         Option::Some(value) => Option::Some(value.value),
         Option::None => Option::None,
+    }
+}
+
+fn read_map_entry(in bytes: Slice[u8], limits: DescriptorLimits) -> Option[bool] {
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut entry: Option[bool] = Option::None;
+    for field in record.as_slice() {
+        if field.number != OPTION_MAP_ENTRY {
+            continue;
+        }
+        if entry != Option::None {
+            return Option::None;
+        }
+        entry = match scalar(in bytes, field) {
+            Option::Some(0) => Option::Some(false),
+            Option::Some(1) => Option::Some(true),
+            _ => return Option::None,
+        };
+    }
+    match entry {
+        Option::Some(value) => Option::Some(value),
+        Option::None => Option::Some(false),
     }
 }
 
@@ -382,6 +410,7 @@ fn add_message(
         Option::None => return false,
     };
     let mut name: Option[ByteRange] = Option::None;
+    let mut map_entry: Option[bool] = Option::None;
     for field in record.as_slice() {
         if field.number == MESSAGE_EXTENSION {
             return false;
@@ -392,6 +421,22 @@ fn add_message(
             }
             name = payload(in data[descriptor.start..descriptor.end], field, descriptor.start);
             if name == Option::None {
+                return false;
+            }
+        } else if field.number == MESSAGE_OPTIONS {
+            if map_entry != Option::None {
+                return false;
+            }
+            let options = match payload(
+                in data[descriptor.start..descriptor.end],
+                field,
+                descriptor.start
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            map_entry = read_map_entry(in data[options.start..options.end], limits);
+            if map_entry == Option::None {
                 return false;
             }
         }
@@ -438,6 +483,7 @@ fn add_message(
     graph.messages.push(DescriptorMessage {
         name: full_name,
         descriptor: descriptor,
+        map_entry: map_entry == Option::Some(true),
     });
     let nested_scope = MessageScope {
         package: scope.package,
