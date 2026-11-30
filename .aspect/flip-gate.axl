@@ -8,7 +8,8 @@ _CHECKS = ["tests", "differential", "abba"]
 _NATIVE = "-C target-cpu=native"
 _MIN_EPOCHS = 6
 _USAGE = """aspect ci flip-gate -- NAME [--config FILE] [--only tests,differential,abba]
-    [--epochs N] [--threshold 1.5] [--portable] [--json FILE] [--dry-run] [--quiet]
+    [--epochs N] [--threshold 1.5] [--portable]
+    (the threshold is the speed reference the result is labeled against; it never fails the gate) [--json FILE] [--dry-run] [--quiet]
 The default configuration is flip-gate.json for the crate, package, or compiler module.
 Each command is an argument array. Command objects can add per-command environment,
 name a Cargo target path, or run a sequence of direct commands."""
@@ -337,12 +338,16 @@ def _gate(config, options, runner, rust_lines):
     else:
         result["skipped"].append("abba")
 
+    # Speed is recorded, not enforced (Matt, 2026-11-30): a ratio over the
+    # reference never fails the gate. Only a failing test, a differential
+    # difference or a benchmark that could not run fails it.
     failed = (
         any([not row["ok"] for row in result["tests"] or []]) or
         (result["differential"] != None and not result["differential"]["ok"]) or
-        any([row["decision"] in ["regression", "error"] for row in result["abba"]])
+        any([row["decision"] == "error" for row in result["abba"]])
     )
-    uncertain = result["skipped"] or any([row["decision"] != "pass" for row in result["abba"]])
+    # A dry run, or too few epochs to form an interval, records no speed.
+    uncertain = result["skipped"] or any([row["decision"] == "dry-run" or ("lower" in row and row["lower"] == None) for row in result["abba"]])
     result["verdict"] = "FAIL" if failed else ("INCONCLUSIVE" if uncertain else "PASS")
     return result, intervals
 
@@ -382,7 +387,7 @@ def _report(ctx, result, intervals, threshold):
     tests = "%d/%d pass" % (len([row for row in tests if row["ok"]]), len(tests)) if tests != None else "not run"
     diff = _describe_diff(diff)
     abba = _describe_abba(result["abba"], intervals)
-    line = "flip-gate %s: %s (bar: 0 differences, every test, 95%% upper <= %s) | tests %s | differential %s | ABBA vesper/rust %s" % (
+    line = "flip-gate %s: %s (bar: 0 differences, every test; speed is recorded, reference %s) | tests %s | differential %s | ABBA vesper/rust %s" % (
         result["name"], result["verdict"], display_ratio(threshold), tests, diff, abba,
     )
     if result["abba"] and result["rustflags"]:
@@ -489,8 +494,9 @@ def _test(ctx):
     _equal(_case(ctx, work, config, 2, ["--only", "tests,differential"])[0]["skipped"], ["abba"], "Explicitly skipped check")
     _equal(_case(ctx, work, config, 2, ["--dry-run"])[0]["abba"][0]["decision"], "dry-run", "Dry-run decision")
     for line, code, expected in [
-        ("flip-gate pairs w " + "100:200 " * 10, 1, "regression"),
-        ("flip-gate pairs w 100:120 100:130 100:140 100:150 100:160 100:170", 2, "inconclusive"),
+        # Speed over the reference is recorded and does not fail the gate.
+        ("flip-gate pairs w " + "100:200 " * 10, 0, "regression"),
+        ("flip-gate pairs w 100:120 100:130 100:140 100:150 100:160 100:170", 0, "inconclusive"),
         ("flip-gate pairs w " + "10:11 " * 5, 2, "inconclusive"),
         ("flip-gate pairs w 0:10", 1, "error"),
         ("flip-gate pairs other 10:10", 1, "error"),

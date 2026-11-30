@@ -28,6 +28,6 @@ Serialize merges that touch root `Cargo.toml`, `Cargo.lock`, or `crates/vesper-h
 
 The Typst manuscript under `docs/manuscript/` is the sole language and library specification; never edit `docs/manuscript/` without flagging the change for owner review.
 
-Flipping a crate or compiler module from Rust to Vesper requires 0 differential discrepancies across its test and corpus suites and a 95% confidence upper bound `<= 1.50x` Rust on its ABBA flip-gate benchmark (`aspect ci flip-gate`, configured in `flip-gate.json` or `scripts/ci/flip-gate/*.json`). Keep Rust as the default until a port clears both bars.
+Flipping a crate or compiler module from Rust to Vesper requires 0 differential discrepancies across its test and corpus suites (`aspect ci flip-gate`, configured in `flip-gate.json` or `scripts/ci/flip-gate/*.json`). Speed is recorded, not enforced (Matt, 2026-11-30): a port with full function and 0 diffs flips to default and deletes its Rust even above 1.50x Rust. Record its ABBA number in the PR body and in `.aspect/rust-census.axl` STATUS, and keep one speed follow-up issue open per flipped crate. Keep Rust as the default until a port has full function and 0 diffs.
 
 Record Rust-exit status updates in `.aspect/rust-census.axl`. Never edit `docs/maintenance/rust-census.md` in a feature or lane pull request; the merge gate rejects mixed changes to that file, which is refreshed only in a standalone pull request via `aspect maintenance rust-census`.
