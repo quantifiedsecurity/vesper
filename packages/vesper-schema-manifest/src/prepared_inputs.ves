@@ -1,0 +1,427 @@
+use self::plan::{Plan, read_plan};
+use self::component::{component_id};
+use self::invocation::{encode_sources};
+use self::keys::{source_blob_digest};
+use self::snapshot::{stable_tree};
+use self::derivation::{Input};
+use self::build_key::{key};
+use self::derivation::{Span, Setting};
+
+const SOURCE_DOMAIN: u8 = 1;
+const BLOB_KIND: u8 = 1;
+const OBJECT_ID_BYTES: u64 = 34;
+const SNAPSHOT_PAIR_BYTES: u64 = 68;
+const PREPARED_PREFIX_BYTES: u64 = 68;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+
+// IDs are component Artifact Blob, invocation Source Blob, then one Source
+// Tree per declared mount, in plan order. The caller retains the invocation
+// bytes to store them as the exact source blob used by the key.
+pub struct PreparedInputs {
+    pub ids: ChunkSeq[u8],
+    pub invocation: ChunkSeq[u8],
+}
+
+fn decimal_matches(in text: Slice[u8], expected: u64) -> bool {
+    if text.len() == 0 || (text.len() > 1 && text.try_get(0) == Option::Some(ASCII_ZERO)) {
+        return false;
+    }
+    let mut remaining = expected;
+    let mut index = text.len();
+    while index > 0 {
+        index = wrapping_sub(index, 1);
+        let digit = wrapping_add(ASCII_ZERO, wrapping_u8(remaining % DECIMAL_BASE));
+        if text.try_get(index) != Option::Some(digit) {
+            return false;
+        }
+        remaining = remaining / DECIMAL_BASE;
+    }
+    remaining == 0
+}
+
+// Validate the manifest-derived portions of the key before hashing it. Other
+// runtime and engine settings remain the responsibility of the caller.
+pub fn settings_match_plan(
+    in plan: Plan,
+    step_index: u64,
+    in text: Slice[u8],
+    in settings: Slice[Setting],
+    in options: Slice[Setting]
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if step.options_start > step.options_end
+        || step.options_end > plan.options.len()
+        || options.len() != wrapping_sub(step.options_end, step.options_start)
+    {
+        return false;
+    }
+    for option in options {
+        if option.key.start >= option.key.end
+            || option.key.end > text.len()
+            || option.value.start > option.value.end
+            || option.value.end > text.len()
+        {
+            return false;
+        }
+    }
+    for index in step.options_start..step.options_end {
+        let expected = match plan.options.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if expected.name.start >= expected.name.end
+            || expected.name.end > plan.text.len()
+            || expected.value.start > expected.value.end
+            || expected.value.end > plan.text.len()
+        {
+            return false;
+        }
+        let mut matches: u64 = 0;
+        for option in options {
+            if text[option.key.start..option.key.end]
+                .eq(in plan.text[expected.name.start..expected.name.end])
+                && text[option.value.start..option.value.end]
+                    .eq(in plan.text[expected.value.start..expected.value.end])
+            {
+                matches = wrapping_add(matches, 1);
+            }
+        }
+        if matches != 1 {
+            return false;
+        }
+    }
+    let mut fuel = false;
+    let mut output = false;
+    for setting in settings {
+        if setting.key.start > setting.key.end
+            || setting.key.end > text.len()
+            || setting.value.start > setting.value.end
+            || setting.value.end > text.len()
+        {
+            return false;
+        }
+        let name = text[setting.key.start..setting.key.end];
+        let value = text[setting.value.start..setting.value.end];
+        if name.eq(in "limits.fuel".as_bytes()) {
+            if fuel || !decimal_matches(in value, step.fuel_limit) {
+                return false;
+            }
+            fuel = true;
+        } else if name.eq(in "limits.max-output-bytes".as_bytes()) {
+            if output || !decimal_matches(in value, step.max_output_bytes) {
+                return false;
+            }
+            output = true;
+        }
+    }
+    fuel && output
+}
+
+// Check that a proposed key's mount records refer to the prepared tree IDs
+// and the corresponding plan guest paths. The caller must still bind the
+// component and invocation records, options, and runtime settings.
+pub fn mounts_match_plan(
+    in plan: Plan,
+    step_index: u64,
+    in text: Slice[u8],
+    in mounts: Slice[Input],
+    in prepared: PreparedInputs
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if step.mounts_start > step.mounts_end || step.mounts_end > plan.mounts.len() {
+        return false;
+    }
+    let count = wrapping_sub(step.mounts_end, step.mounts_start);
+    let prefix_bytes = PREPARED_PREFIX_BYTES;
+    if mounts.len() != count
+        || prepared.ids.len() < prefix_bytes
+        || wrapping_sub(prepared.ids.len(), prefix_bytes) / OBJECT_ID_BYTES != count
+        || wrapping_sub(prepared.ids.len(), prefix_bytes) % OBJECT_ID_BYTES != 0
+    {
+        return false;
+    }
+    for index in 0..count {
+        let expected = match plan.mounts.try_get(wrapping_add(step.mounts_start, index)) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let actual = match mounts.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if expected.guest.start > expected.guest.end
+            || expected.guest.end > plan.text.len()
+            || actual.name.start > actual.name.end
+            || actual.name.end > text.len()
+            || actual.object_offset
+                != wrapping_add(prefix_bytes, wrapping_mul(index, OBJECT_ID_BYTES))
+            || !text[actual.name.start..actual.name.end]
+                .eq(in plan.text[expected.guest.start..expected.guest.end])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// This connects prepared identities to the canonical key encoder. The caller
+// must additionally ensure runtime settings reflect the actual runtime.
+pub fn key_with_prepared_mounts(
+    in plan: Plan,
+    step_index: u64,
+    builder_version: Span,
+    target: Option[Span],
+    in text: Slice[u8],
+    in settings: Slice[Setting],
+    in options: Slice[Setting],
+    in inputs: Slice[Input],
+    in mounts: Slice[Input],
+    in prepared: PreparedInputs,
+    max_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if !mounts_match_plan(in plan, step_index, in text, in mounts, in prepared)
+        || !settings_match_plan(in plan, step_index, in text, in settings, in options)
+    {
+        return Option::None;
+    }
+    for input in inputs {
+        if input.name.start > input.name.end || input.name.end > text.len() {
+            return Option::None;
+        }
+        let name = text[input.name.start..input.name.end];
+        if (name.eq(in "component".as_bytes()) && input.object_offset != 0)
+            || (name.eq(in "invocation".as_bytes()) && input.object_offset != OBJECT_ID_BYTES)
+        {
+            return Option::None;
+        }
+    }
+    key(
+        builder_version,
+        target,
+        in text,
+        in settings,
+        in options,
+        in inputs,
+        in mounts,
+        in prepared.ids.as_slice(),
+        max_bytes
+    )
+}
+
+// Prepare deterministic identities using source-only invocation arguments.
+// `snapshot_pairs` contains two adjacent 34-byte Source Tree IDs per mount,
+// in plan order. The caller must ensure those IDs come from independent,
+// descriptor-safe captures of the corresponding host inputs. This does not
+// establish lockfile trust, verify Wasm beyond its header, or execute a step.
+pub fn prepare(
+    in plan: Plan,
+    step_index: u64,
+    in resolved_plugin: Slice[u8],
+    in expected_component_id: Slice[u8],
+    in component: Slice[u8],
+    in snapshot_pairs: Slice[u8],
+    max_component_bytes: u64,
+    max_invocation_bytes: u64,
+    max_args: u64,
+    max_mounts: u64
+) -> Option[PreparedInputs] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if step.plugin.start > step.plugin.end
+        || step.plugin.end > plan.text.len()
+        || !plan.text[step.plugin.start..step.plugin.end].eq(in resolved_plugin)
+        || step.mounts_start > step.mounts_end
+        || step.mounts_end > plan.mounts.len()
+    {
+        return Option::None;
+    }
+    let mount_count = wrapping_sub(step.mounts_end, step.mounts_start);
+    if mount_count > max_mounts
+        || snapshot_pairs.len() % SNAPSHOT_PAIR_BYTES != 0
+        || snapshot_pairs.len() / SNAPSHOT_PAIR_BYTES != mount_count
+    {
+        return Option::None;
+    }
+    // Verify all pairs before hashing or returning any prepared identity.
+    for index in 0..mount_count {
+        let first = wrapping_mul(index, SNAPSHOT_PAIR_BYTES);
+        let second = wrapping_add(first, OBJECT_ID_BYTES);
+        let end = wrapping_add(second, OBJECT_ID_BYTES);
+        if !stable_tree(in snapshot_pairs[first..second], in snapshot_pairs[second..end]) {
+            return Option::None;
+        }
+    }
+    let component_identity = match component_id(in component, max_component_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !component_identity.as_slice().eq(in expected_component_id) {
+        return Option::None;
+    }
+    let invocation = match encode_sources(in plan, step_index, max_args, max_invocation_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let invocation_digest = match source_blob_digest(
+        in invocation.as_slice(),
+        max_invocation_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut ids = ChunkSeq::new[u8]();
+    ids.extend(in component_identity.as_slice());
+    ids.push(SOURCE_DOMAIN);
+    ids.push(BLOB_KIND);
+    ids.extend(in invocation_digest.as_slice());
+    for index in 0..mount_count {
+        let first = wrapping_mul(index, SNAPSHOT_PAIR_BYTES);
+        ids.extend(in snapshot_pairs[first..wrapping_add(first, OBJECT_ID_BYTES)]);
+    }
+    Option::Some(PreparedInputs { ids: ids, invocation: invocation })
+}
+
+test {
+    fn example() -> Str {
+        "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"compile\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n"
+    }
+
+    fn test_manifest_settings_and_options() -> bool {
+        let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"compile\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\noptions={profile=\"fast\"}\n";
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let text = "limits.fuel1limits.max-output-bytes1profilefast";
+        let mut settings = ChunkSeq::new[Setting]();
+        settings
+            .push(Setting { key: Span { start: 0, end: 11 }, value: Span { start: 11, end: 12 } });
+        settings.push(Setting {
+            key: Span { start: 12, end: 35 },
+            value: Span { start: 35, end: 36 }
+        });
+        let mut options = ChunkSeq::new[Setting]();
+        options.push(Setting {
+            key: Span { start: 36, end: 43 },
+            value: Span { start: 43, end: 47 }
+        });
+        if !settings_match_plan(
+            in plan,
+            0,
+            in text.as_bytes(),
+            in settings.as_slice(),
+            in options.as_slice()
+        ) {
+            return false;
+        }
+        options.clear();
+        if settings_match_plan(
+            in plan,
+            0,
+            in text.as_bytes(),
+            in settings.as_slice(),
+            in options.as_slice()
+        ) {
+            return false;
+        }
+        decimal_matches(in "18446744073709551615".as_bytes(), 18446744073709551615)
+            && !decimal_matches(in "01".as_bytes(), 1)
+            && !decimal_matches(in "2".as_bytes(), 1)
+    }
+
+    fn test_prepares_component_invocation_and_snapshot_id() -> bool {
+        let source = example();
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let component = "\0asm\x0d\0\x01\0";
+        let id = match component_id(in component.as_bytes(), 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut pair = ChunkSeq::new[u8]();
+        pair.resize(SNAPSHOT_PAIR_BYTES, 0);
+        pair.try_set(0, 1);
+        pair.try_set(1, 2);
+        pair.try_set(OBJECT_ID_BYTES, 1);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 1), 2);
+        let prepared = match prepare(
+            in plan,
+            0,
+            in "@v/p".as_bytes(),
+            in id.as_slice(),
+            in component.as_bytes(),
+            in pair.as_slice(),
+            8,
+            256,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut mounts = ChunkSeq::new[Input]();
+        mounts.push(Input { name: Span { start: 0, end: 5 }, object_offset: 68 });
+        if !mounts_match_plan(
+            in plan,
+            0,
+            in "/in/a".as_bytes(),
+            in mounts.as_slice(),
+            in prepared
+        ) {
+            return false;
+        }
+        if mounts_match_plan(in plan, 0, in "/in/b".as_bytes(), in mounts.as_slice(), in prepared) {
+            return false;
+        }
+        mounts.clear();
+        mounts.push(Input { name: Span { start: 0, end: 5 }, object_offset: 34 });
+        if mounts_match_plan(in plan, 0, in "/in/a".as_bytes(), in mounts.as_slice(), in prepared) {
+            return false;
+        }
+        prepared.ids.len() == 102
+            && prepared.ids.try_get(OBJECT_ID_BYTES) == Option::Some(SOURCE_DOMAIN)
+            && prepared.ids.try_get(wrapping_add(OBJECT_ID_BYTES, 1)) == Option::Some(BLOB_KIND)
+            && prepared.invocation.len() > 0
+    }
+
+    fn test_rejects_mismatched_snapshots_before_hashing() -> bool {
+        let source = example();
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let component = "\0asm\x0d\0\x01\0";
+        let mut pair = ChunkSeq::new[u8]();
+        pair.resize(SNAPSHOT_PAIR_BYTES, 0);
+        pair.try_set(0, 1);
+        pair.try_set(1, 2);
+        pair.try_set(OBJECT_ID_BYTES, 1);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 1), 2);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 2), 1);
+        let empty = ChunkSeq::new[u8]();
+        prepare(
+            in plan,
+            0,
+            in "@v/p".as_bytes(),
+            in empty.as_slice(),
+            in component.as_bytes(),
+            in pair.as_slice(),
+            8,
+            256,
+            1,
+            1
+        )
+            == Option::None
+    }
+}

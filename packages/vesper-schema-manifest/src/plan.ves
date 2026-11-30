@@ -1,0 +1,372 @@
+use @vesper-std/toml::{Doc, parse};
+use self::{inspect_manifest};
+
+// Spans index Plan.text; array boundaries index the corresponding Plan list.
+pub copy struct Span {
+    pub start: u64,
+    pub end: u64
+}
+pub copy struct Mount {
+    pub host: Span,
+    pub guest: Span
+}
+pub copy struct OptionEntry {
+    pub name: Span,
+    pub value: Span
+}
+pub copy struct Step {
+    pub name: Span,
+    pub plugin: Span,
+    pub entry: Span,
+    pub module: Span,
+    pub mounts_start: u64,
+    pub mounts_end: u64,
+    pub sources_start: u64,
+    pub sources_end: u64,
+    pub effects_start: u64,
+    pub effects_end: u64,
+    pub options_start: u64,
+    pub options_end: u64,
+    pub fuel_limit: u64,
+    pub max_output_bytes: u64,
+}
+pub struct Plan {
+    pub text: ChunkSeq[u8],
+    pub steps: ChunkSeq[Step],
+    pub mounts: ChunkSeq[Mount],
+    pub sources: ChunkSeq[Span],
+    pub effects: ChunkSeq[Span],
+    pub capability_ceiling: ChunkSeq[Span],
+    pub options: ChunkSeq[OptionEntry],
+}
+
+fn append(inout text: ChunkSeq[u8], in value: Slice[u8], max_text_bytes: u64) -> Option[Span] {
+    if text.len() > max_text_bytes || value.len() > wrapping_sub(max_text_bytes, text.len()) {
+        return Option::None;
+    }
+    let start = text.len();
+    text.extend(in value);
+    Option::Some(Span { start: start, end: text.len() })
+}
+
+fn text_field(
+    in doc: Doc,
+    row: u32,
+    in key: Str,
+    inout text: ChunkSeq[u8],
+    max_text_bytes: u64
+) -> Option[Span] {
+    let id = match doc.field(row, in key) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let value = match doc.string_bytes(id) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    append(inout text, in value.as_slice(), max_text_bytes)
+}
+
+fn string_array(
+    in doc: Doc,
+    row: u32,
+    in key: Str,
+    inout text: ChunkSeq[u8],
+    inout output: ChunkSeq[Span],
+    max_items: u64,
+    max_text_bytes: u64
+) -> bool {
+    let id = match doc.field(row, in key) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let values = match doc.array_values(id) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    for value in values.as_slice() {
+        if output.len() >= max_items {
+            return false;
+        }
+        let bytes = match doc.string_bytes(value) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let span = match append(inout text, in bytes.as_slice(), max_text_bytes) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        output.push(span);
+    }
+    true
+}
+
+// Build an owned declarative plan after the preliminary validation. This is
+// not an executable BuildRequest: lock resolution, exact component hashing,
+// safe snapshots, sandboxing, and post-generation authority checks remain.
+pub fn read_plan(
+    in source: Slice[u8],
+    max_bytes: u64,
+    max_steps: u64,
+    max_items: u64,
+    max_text_bytes: u64
+) -> Option[Plan] {
+    let headers = match inspect_manifest(in source, max_bytes, max_steps) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let text = match String::from_utf8(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let doc = parse(in text.as_bytes());
+    let root = match doc.root_id() {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut plan = Plan {
+        text: ChunkSeq::new[u8](),
+        steps: ChunkSeq::new[Step](),
+        mounts: ChunkSeq::new[Mount](),
+        sources: ChunkSeq::new[Span](),
+        effects: ChunkSeq::new[Span](),
+        capability_ceiling: ChunkSeq::new[Span](),
+        options: ChunkSeq::new[OptionEntry]()
+    };
+    let rows_id = match doc.field(root, in "codegen") {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(plan),
+    };
+    let rows = match doc.array_of_tables_values(rows_id) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if rows.len() != headers.len() {
+        return Option::None;
+    }
+    if rows.len() > 0 {
+        let package = match doc.field(root, in "package") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !string_array(
+            in doc,
+            package,
+            in "capability_ceiling",
+            inout plan.text,
+            inout plan.capability_ceiling,
+            max_items,
+            max_text_bytes
+        ) {
+            return Option::None;
+        }
+    }
+    for row in rows.as_slice() {
+        let name = match text_field(in doc, row, in "name", inout plan.text, max_text_bytes) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let plugin = match text_field(in doc, row, in "plugin", inout plan.text, max_text_bytes) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let entry = match text_field(in doc, row, in "entry", inout plan.text, max_text_bytes) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let module = match text_field(
+            in doc,
+            row,
+            in "mount_module",
+            inout plan.text,
+            max_text_bytes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mounts_start = plan.mounts.len();
+        let input_id = match doc.field(row, in "inputs") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let inputs = match doc.array_values(input_id) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for item in inputs.as_slice() {
+            if plan.mounts.len() >= max_items {
+                return Option::None;
+            }
+            let host = match text_field(in doc, item, in "host", inout plan.text, max_text_bytes) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let guest = match text_field(
+                in doc,
+                item,
+                in "guest",
+                inout plan.text,
+                max_text_bytes
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            plan.mounts.push(Mount { host: host, guest: guest });
+        }
+        let sources_start = plan.sources.len();
+        if !string_array(
+            in doc,
+            row,
+            in "sources",
+            inout plan.text,
+            inout plan.sources,
+            max_items,
+            max_text_bytes
+        ) {
+            return Option::None;
+        }
+        let effects_start = plan.effects.len();
+        if !string_array(
+            in doc,
+            row,
+            in "emits_effects",
+            inout plan.text,
+            inout plan.effects,
+            max_items,
+            max_text_bytes
+        ) {
+            return Option::None;
+        }
+        let options_start = plan.options.len();
+        match doc.field(row, in "options") {
+            Option::Some(options_id) => {
+                let fields = match doc.table_fields(options_id) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                for field in fields.as_slice() {
+                    if plan.options.len() >= max_items {
+                        return Option::None;
+                    }
+                    let key = match append(
+                        inout plan.text,
+                        in field.name.as_slice(),
+                        max_text_bytes
+                    ) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    let bytes = match doc.string_bytes(field.value) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    let value = match append(inout plan.text, in bytes.as_slice(), max_text_bytes) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    plan.options.push(OptionEntry { name: key, value: value });
+                }
+            },
+            Option::None => {},
+        }
+        let fuel_id = match doc.field(row, in "fuel_limit") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let output_id = match doc.field(row, in "max_output_bytes") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let fuel = match doc.integer(fuel_id) {
+            Option::Some(value) => if value > 0 {
+                wrapping_u64(value)
+            } else {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        };
+        let output = match doc.integer(output_id) {
+            Option::Some(value) => if value > 0 {
+                wrapping_u64(value)
+            } else {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        };
+        plan.steps.push(Step {
+            name: name,
+            plugin: plugin,
+            entry: entry,
+            module: module,
+            mounts_start: mounts_start,
+            mounts_end: plan.mounts.len(),
+            sources_start: sources_start,
+            sources_end: plan.sources.len(),
+            effects_start: effects_start,
+            effects_end: plan.effects.len(),
+            options_start: options_start,
+            options_end: plan.options.len(),
+            fuel_limit: fuel,
+            max_output_bytes: output
+        });
+    }
+    Option::Some(plan)
+}
+
+test {
+    fn span_is(in text: Slice[u8], span: Span, in expected: Slice[u8]) -> bool {
+        span.start <= span.end
+            && span.end <= text.len()
+            && text[span.start..span.end].eq(in expected)
+    }
+
+    fn test_plan_retains_all_declared_step_fields() -> bool {
+        let source = "[package]\ncapability_ceiling=[\"Fail\"]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"^0.4\",wasm_step=true}\n[[codegen]]\nname=\"wire\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::wire\"\nfuel_limit=100\nmax_output_bytes=2048\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[\"Fail\"]\noptions={profile=\"explicit-presence/1\"}\n";
+        let plan = match read_plan(in source.as_bytes(), 1024, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let step = match plan.steps.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mount = match plan.mounts.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let option = match plan.options.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        step.fuel_limit == 100
+            && step.max_output_bytes == 2048
+            && step.mounts_start == 0
+            && step.mounts_end == 1
+            && step.sources_end == 1
+            && step.effects_end == 1
+            && step.options_end == 1
+            && plan.capability_ceiling.len() == 1
+            && span_is(in plan.text.as_slice(), step.name, in "wire".as_bytes())
+            && span_is(in plan.text.as_slice(), mount.guest, in "/in/proto".as_bytes())
+            && span_is(in plan.text.as_slice(), option.value, in "explicit-presence/1".as_bytes())
+    }
+
+    fn example() -> Str {
+        "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"e\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n"
+    }
+
+    fn test_plan_item_limit() -> bool {
+        let source = example();
+        read_plan(in source.as_bytes(), 512, 1, 0, 512) == Option::None
+    }
+
+    fn test_plan_text_limit() -> bool {
+        let source = example();
+        read_plan(in source.as_bytes(), 512, 1, 4, 1) == Option::None
+    }
+
+    fn test_plan_allows_empty_optional_sets() -> bool {
+        let source = example();
+        read_plan(in source.as_bytes(), 512, 1, 4, 512) != Option::None
+    }
+}

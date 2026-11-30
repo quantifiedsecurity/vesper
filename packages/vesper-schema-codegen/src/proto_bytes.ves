@@ -1,0 +1,274 @@
+use self::{valid_proto_field_number};
+use self::proto_wire::{read_key, read_varint, write_varint};
+
+const MAX_WIRE_BYTES: u64 = 2147483647;
+const ASCII_MAX: u8 = 127;
+const CONT_MIN: u8 = 128;
+const CONT_MAX: u8 = 191;
+const LEAD_TWO_MIN: u8 = 194;
+const LEAD_TWO_MAX: u8 = 223;
+const LEAD_THREE_MIN: u8 = 224;
+const LEAD_THREE_MAX: u8 = 239;
+const LEAD_FOUR_MIN: u8 = 240;
+const LEAD_FOUR_MAX: u8 = 244;
+const E0_SECOND_MIN: u8 = 160;
+const ED_SECOND_MAX: u8 = 159;
+const F0_SECOND_MIN: u8 = 144;
+const F4_SECOND_MAX: u8 = 143;
+const UTF8_SURROGATE_LEAD: u8 = 237;
+const LENGTH_WIRE_TYPE: u64 = 2;
+const FIELD_NUMBER_SHIFT: u32 = 3;
+
+pub copy struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+fn continuation(in bytes: Slice[u8], index: u64) -> bool {
+    match bytes.try_get(index) {
+        Option::Some(value) => value >= CONT_MIN && value <= CONT_MAX,
+        Option::None => false,
+    }
+}
+
+// UTF-8 validation without materializing a String. Reject overlong encodings,
+// surrogate code points, out-of-range scalars, and incomplete sequences.
+pub fn valid_utf8(in bytes: Slice[u8]) -> bool {
+    let mut pos: u64 = 0;
+    loop {
+        if pos == bytes.len() {
+            break;
+        }
+        let lead = match bytes.try_get(pos) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if lead <= ASCII_MAX {
+            pos = wrapping_add(pos, 1);
+            continue;
+        }
+        let width: u64 = if lead >= LEAD_TWO_MIN && lead <= LEAD_TWO_MAX {
+            2
+        } else if lead >= LEAD_THREE_MIN && lead <= LEAD_THREE_MAX {
+            3
+        } else if lead >= LEAD_FOUR_MIN && lead <= LEAD_FOUR_MAX {
+            4
+        } else {
+            return false;
+        };
+        if width > wrapping_sub(bytes.len(), pos) {
+            return false;
+        }
+        let second = match bytes.try_get(wrapping_add(pos, 1)) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !continuation(in bytes, wrapping_add(pos, 1))
+            || (lead == LEAD_THREE_MIN && second < E0_SECOND_MIN)
+            || (lead == UTF8_SURROGATE_LEAD && second > ED_SECOND_MAX)
+            || (lead == LEAD_FOUR_MIN && second < F0_SECOND_MIN)
+            || (lead == LEAD_FOUR_MAX && second > F4_SECOND_MAX)
+        {
+            return false;
+        }
+        let mut tail: u64 = 2;
+        loop {
+            if tail >= width {
+                break;
+            }
+            if !continuation(in bytes, wrapping_add(pos, tail)) {
+                return false;
+            }
+            tail = wrapping_add(tail, 1);
+        }
+        pos = wrapping_add(pos, width);
+    }
+    true
+}
+
+// Read a minimal length prefix and return byte offsets into the original
+// input. `check_utf8` applies to string fields; byte fields remain arbitrary.
+pub fn read_delimited(
+    in bytes: Slice[u8],
+    start: u64,
+    max_bytes: u64,
+    check_utf8: bool
+) -> Option[ByteRange] {
+    let length = match read_varint(in bytes, start) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if length.next > bytes.len()
+        || length.value > max_bytes
+        || length.value > MAX_WIRE_BYTES
+        || length.value > wrapping_sub(bytes.len(), length.next)
+    {
+        return Option::None;
+    }
+    let end = wrapping_add(length.next, length.value);
+    if check_utf8 && !valid_utf8(in bytes[length.next..end]) {
+        return Option::None;
+    }
+    Option::Some(ByteRange { start: length.next, end: end })
+}
+
+// Read exactly one string or bytes field. Empty payloads are valid and remain
+// distinguishable from an absent field because a frame is always required.
+pub fn read_field(
+    number: u64,
+    in bytes: Slice[u8],
+    max_bytes: u64,
+    check_utf8: bool
+) -> Option[ByteRange] {
+    if bytes.len() > max_bytes || bytes.len() > MAX_WIRE_BYTES {
+        return Option::None;
+    }
+    let key = match read_key(in bytes, 0) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if key.number != number || key.wire_type != LENGTH_WIRE_TYPE {
+        return Option::None;
+    }
+    let range = match read_delimited(in bytes, key.next, max_bytes, check_utf8) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if range.end != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(range)
+}
+
+// Encode an explicitly present string or bytes field. Validation happens
+// before returning any output, including when the payload is empty.
+pub fn write_field(
+    number: u64,
+    in payload: Slice[u8],
+    max_bytes: u64,
+    check_utf8: bool
+) -> Option[ChunkSeq[u8]] {
+    if !valid_proto_field_number(number)
+        || payload.len() > MAX_WIRE_BYTES
+        || payload.len() > max_bytes
+        || (check_utf8 && !valid_utf8(in payload))
+    {
+        return Option::None;
+    }
+    let key = write_varint(wrapping_shl_u64(number, FIELD_NUMBER_SHIFT) | LENGTH_WIRE_TYPE);
+    let length = write_varint(payload.len());
+    if key.len() > max_bytes || length.len() > wrapping_sub(max_bytes, key.len()) {
+        return Option::None;
+    }
+    let remaining = wrapping_sub(wrapping_sub(max_bytes, key.len()), length.len());
+    if payload.len() > remaining {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in key.as_slice());
+    output.extend(in length.as_slice());
+    output.extend(in payload);
+    if output.len() > MAX_WIRE_BYTES {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn test_explicit_empty_field() -> bool {
+        let empty = ChunkSeq::new[u8]();
+        let frame = match write_field(1, in empty.as_slice(), 2, true) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if frame.len() != 2
+            || frame.try_get(0) != Option::Some(10)
+            || frame.try_get(1) != Option::Some(0)
+        {
+            return false;
+        }
+        match read_field(1, in frame.as_slice(), 2, true) {
+            Option::Some(range) => range.start == 2 && range.end == 2,
+            Option::None => false,
+        }
+    }
+
+    fn test_string_validation_and_trailing_bytes() -> bool {
+        let mut payload = ChunkSeq::new[u8]();
+        payload.push(255);
+        if write_field(1, in payload.as_slice(), 3, true) != Option::None {
+            return false;
+        }
+        let mut frame = match write_field(1, in payload.as_slice(), 3, false) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if read_field(1, in frame.as_slice(), 3, true) != Option::None {
+            return false;
+        }
+        frame.push(0);
+        read_field(1, in frame.as_slice(), 4, false) == Option::None
+    }
+
+    fn test_utf8_truncation_and_maximum_scalar() -> bool {
+        let mut maximum = ChunkSeq::new[u8]();
+        maximum.push(244);
+        maximum.push(143);
+        maximum.push(191);
+        maximum.push(191);
+        let mut truncated = ChunkSeq::new[u8]();
+        truncated.push(226);
+        truncated.push(130);
+        let mut bad_tail = ChunkSeq::new[u8]();
+        bad_tail.push(194);
+        bad_tail.push(65);
+        valid_utf8(in maximum.as_slice())
+            && !valid_utf8(in truncated.as_slice())
+            && !valid_utf8(in bad_tail.as_slice())
+    }
+
+    fn test_utf8_boundaries() -> bool {
+        let mut good = ChunkSeq::new[u8]();
+        good.push(0);
+        good.push(240);
+        good.push(159);
+        good.push(152);
+        good.push(128);
+        if !valid_utf8(in good.as_slice()) {
+            return false;
+        }
+        let mut overlong = ChunkSeq::new[u8]();
+        overlong.push(192);
+        overlong.push(128);
+        let mut surrogate = ChunkSeq::new[u8]();
+        surrogate.push(237);
+        surrogate.push(160);
+        surrogate.push(128);
+        let mut above_max = ChunkSeq::new[u8]();
+        above_max.push(244);
+        above_max.push(144);
+        above_max.push(128);
+        above_max.push(128);
+        !valid_utf8(in overlong.as_slice())
+            && !valid_utf8(in surrogate.as_slice())
+            && !valid_utf8(in above_max.as_slice())
+    }
+
+    fn test_delimited_ranges_and_utf8() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(2);
+        bytes.push(195);
+        bytes.push(169);
+        bytes.push(42);
+        match read_delimited(in bytes.as_slice(), 0, 2, true) {
+            Option::Some(range) => if range.start != 1 || range.end != 3 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        bytes.try_set(2, 255);
+        read_delimited(in bytes.as_slice(), 0, 2, true) == Option::None
+            && read_delimited(in bytes.as_slice(), 0, 1, false) == Option::None
+            && read_delimited(in bytes.as_slice(), 0, 2, false) != Option::None
+    }
+}

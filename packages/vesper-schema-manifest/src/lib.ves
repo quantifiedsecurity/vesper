@@ -1,0 +1,250 @@
+use @vesper-std/toml::{parse, Doc};
+use self::authority::{declared_effects_within_ceiling};
+use self::dependencies::{plugins_declared};
+use self::io::{valid_step_io};
+use self::options::{valid_options};
+use self::paths::{valid_module_mount, module_mounts_overlap};
+
+pub struct StepHeader {
+    pub name: ChunkSeq[u8],
+    pub plugin: ChunkSeq[u8],
+    pub entry: ChunkSeq[u8],
+    pub mount_module: ChunkSeq[u8],
+    pub fuel_limit: u64,
+    pub max_output_bytes: u64,
+}
+
+// Preliminary manifest checks only. Successful inspection is not authority to
+// execute a step: locking, path resolution, sandboxing and generated-code type
+// checking are independent requirements.
+pub fn inspect_manifest(
+    in source: Slice[u8],
+    max_bytes: u64,
+    max_steps: u64
+) -> Option[ChunkSeq[StepHeader]] {
+    if !valid_options(in source, max_bytes, max_steps)
+        || !plugins_declared(in source, max_bytes, max_steps)
+        || !valid_step_io(in source, max_bytes, max_steps)
+        || !declared_effects_within_ceiling(in source, max_bytes, max_steps)
+    {
+        return Option::None;
+    }
+    read_step_headers(in source, max_bytes, max_steps)
+}
+
+fn required_string(in document: Doc, row: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    let id = match document.field(row, in key) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match document.string_bytes(id) {
+        Option::Some(value) => if value.len() > 0 {
+            Option::Some(value)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn required_positive(in document: Doc, row: u32, in key: Str) -> Option[u64] {
+    let id = match document.field(row, in key) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match document.integer(id) {
+        Option::Some(value) => if value > 0 {
+            Option::Some(wrapping_u64(value))
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Reads only the identifying and resource fields. This is not an execution
+// plan: inputs, sources, effects, lockfile resolution, paths and options still
+// require validation by the caller before the step can be executed.
+pub fn read_step_headers(
+    in source: Slice[u8],
+    max_bytes: u64,
+    max_steps: u64
+) -> Option[ChunkSeq[StepHeader]] {
+    if source.len() > max_bytes {
+        return Option::None;
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let document = parse(in text.as_bytes());
+    let root = match document.root_id() {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut result = ChunkSeq::new[StepHeader]();
+    let codegen = match document.field(root, in "codegen") {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(result),
+    };
+    let rows = match document.array_of_tables_values(codegen) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if rows.len() > max_steps {
+        return Option::None;
+    }
+    for row in rows.as_slice() {
+        let name = match required_string(in document, row, in "name") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for prior in rows.as_slice() {
+            if prior == row {
+                break;
+            }
+            let prior_name = match required_string(in document, prior, in "name") {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if prior_name.as_slice().eq(in name.as_slice()) {
+                return Option::None;
+            }
+        }
+        let plugin = match required_string(in document, row, in "plugin") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let entry = match required_string(in document, row, in "entry") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mount_module = match required_string(in document, row, in "mount_module") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !valid_module_mount(in mount_module.as_slice()) {
+            return Option::None;
+        }
+        for prior in rows.as_slice() {
+            if prior == row {
+                break;
+            }
+            let prior_mount = match required_string(in document, prior, in "mount_module") {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if module_mounts_overlap(in mount_module.as_slice(), in prior_mount.as_slice()) {
+                return Option::None;
+            }
+        }
+        let fuel_limit = match required_positive(in document, row, in "fuel_limit") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let max_output_bytes = match required_positive(in document, row, in "max_output_bytes") {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        result.push(StepHeader {
+            name: name,
+            plugin: plugin,
+            entry: entry,
+            mount_module: mount_module,
+            fuel_limit: fuel_limit,
+            max_output_bytes: max_output_bytes
+        });
+    }
+    Option::Some(result)
+}
+
+// This only inspects the declaration shape and count; a caller must validate
+// each entry and its capabilities before treating a step as executable.
+pub fn codegen_step_count(in source: Slice[u8], max_bytes: u64, max_steps: u64) -> Option[u64] {
+    if source.len() > max_bytes {
+        return Option::None;
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let document = parse(in text.as_bytes());
+    let root = match document.root_id() {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let codegen = match document.field(root, in "codegen") {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(0),
+    };
+    let steps = match document.array_of_tables_values(codegen) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if steps.len() > max_steps {
+        return Option::None;
+    }
+    Option::Some(steps.len())
+}
+
+test {
+    fn test_overlapping_module_mounts() -> bool {
+        let source = "[[codegen]]\nname=\"x\"\nplugin=\"p\"\nentry=\"e\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\n[[codegen]]\nname=\"y\"\nplugin=\"p\"\nentry=\"e\"\nmount_module=\"gen::x::child\"\nfuel_limit=1\nmax_output_bytes=1\n";
+        read_step_headers(in source.as_bytes(), 512, 2) == Option::None
+    }
+
+    fn test_manifest_preliminary_checks() -> bool {
+        let source = "[package]\ncapability_ceiling = [\"Fail\"]\n[build-dependencies]\n\"@vesper-codegen/protobuf\" = {version=\"^0.4\",wasm_step=true}\n[[codegen]]\nname = \"ledger\"\nplugin = \"@vesper-codegen/protobuf\"\nentry = \"compile-proto\"\nmount_module = \"gen::ledger\"\nfuel_limit = 100\nmax_output_bytes = 2048\ninputs = [{host=\"schemas/proto\",guest=\"/in/proto\"}]\nsources = [\"/in/proto/a.proto\"]\nemits_effects = [\"Fail\"]\noptions = {profile=\"explicit-presence/1\"}\n";
+        match inspect_manifest(in source.as_bytes(), 512, 1) {
+            Option::Some(steps) => steps.len() == 1,
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_invalid_utf8() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        source.push(255);
+        codegen_step_count(in source.as_slice(), 1, 1) == Option::None
+            && read_step_headers(in source.as_slice(), 1, 1) == Option::None
+    }
+
+    fn test_duplicate_step_names() -> bool {
+        let source = "[[codegen]]\nname = \"x\"\nplugin = \"p\"\nentry = \"e\"\nmount_module = \"gen::x\"\nfuel_limit = 1\nmax_output_bytes = 1\n[[codegen]]\nname = \"x\"\nplugin = \"p\"\nentry = \"e\"\nmount_module = \"gen::y\"\nfuel_limit = 1\nmax_output_bytes = 1\n";
+        read_step_headers(in source.as_bytes(), 512, 2) == Option::None
+    }
+
+    fn test_step_header() -> bool {
+        let source = "[[codegen]]\nname = \"ledger\"\nplugin = \"@vesper-codegen/protobuf\"\nentry = \"compile-proto\"\nmount_module = \"gen::ledger\"\nfuel_limit = 100\nmax_output_bytes = 2048\n";
+        match read_step_headers(in source.as_bytes(), 256, 1) {
+            Option::Some(steps) => match steps.try_get(0) {
+                Option::Some(step) =>
+                    steps.len() == 1 && step.fuel_limit == 100 && step.max_output_bytes == 2048,
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_missing_or_nonpositive_limit() -> bool {
+        let missing = "[[codegen]]\nname = \"ledger\"\n";
+        let zero = "[[codegen]]\nname = \"x\"\nplugin = \"p\"\nentry = \"e\"\nmount_module = \"gen::x\"\nfuel_limit = 0\nmax_output_bytes = 1\n";
+        if read_step_headers(in missing.as_bytes(), 256, 1) != Option::None {
+            return false;
+        }
+        read_step_headers(in zero.as_bytes(), 256, 1) == Option::None
+    }
+
+    fn test_array_of_tables_count() -> bool {
+        let source = "[package]\nname = \"demo\"\n[[codegen]]\nname = \"a\"\n[[codegen]]\nname = \"b\"\n";
+        codegen_step_count(in source.as_bytes(), 128, 2) == Option::Some(2)
+            && codegen_step_count(in source.as_bytes(), 128, 1) == Option::None
+    }
+
+    fn test_absent_and_wrong_shape() -> bool {
+        let absent = "[package]\nname = \"demo\"\n";
+        let wrong = "codegen = []\n";
+        codegen_step_count(in absent.as_bytes(), 128, 2) == Option::Some(0)
+            && codegen_step_count(in wrong.as_bytes(), 128, 2) == Option::None
+            && codegen_step_count(in absent.as_bytes(), 1, 2) == Option::None
+    }
+}

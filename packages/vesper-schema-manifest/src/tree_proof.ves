@@ -1,0 +1,238 @@
+use self::tree::{Entry, MAX_ENTRIES, encode as encode_tree};
+use self::keys::{source_blob_digest, hash_source_tree_encoding};
+use self::paths::{normalized_relative};
+
+const SOURCE_DOMAIN: u8 = 1;
+const TREE_KIND: u8 = 2;
+const FILE_KIND: u8 = 1;
+const EXECUTABLE_KIND: u8 = 2;
+const DIRECTORY_KIND: u8 = 3;
+const OBJECT_ID_BYTES: u64 = 34;
+const ID_HEADER_BYTES: u64 = 2;
+const DIGEST_BYTES: u64 = 32;
+const SLASH: u8 = 47;
+const PAIR_DIVISOR: u64 = 2;
+
+// Levels are ordered from mount root to the directory containing the file.
+// Entry and name/digest spans all address the caller's shared buffers.
+pub copy struct Level {
+    pub entries_start: u64,
+    pub entries_end: u64,
+}
+
+// Verify the entire canonical directory at every level against its parent's
+// digest, then compare the leaf blob and size. This consumes no filesystem
+// input and depends on the root ID being supplied by a trusted snapshotter.
+// Tree byte and comparison budgets apply to the complete proof, not each level.
+pub fn verify_file(
+    in relative_path: Slice[u8],
+    in contents: Slice[u8],
+    in root_id: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    in levels: Slice[Level],
+    max_depth: u64,
+    max_file_bytes: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> bool {
+    if !normalized_relative(in relative_path)
+        || contents.len() > max_file_bytes
+        || levels.len() == 0
+        || levels.len() > max_depth
+        || root_id.len() != OBJECT_ID_BYTES
+        || root_id.try_get(0) != Option::Some(SOURCE_DOMAIN)
+        || root_id.try_get(1) != Option::Some(TREE_KIND)
+    {
+        return false;
+    }
+    let mut expected = ChunkSeq::new[u8]();
+    let header = ID_HEADER_BYTES;
+    let id_end = OBJECT_ID_BYTES;
+    expected.extend(in root_id[header..id_end]);
+    let mut path_start: u64 = 0;
+    let mut level_index: u64 = 0;
+    let mut remaining_tree_bytes = max_tree_bytes;
+    let mut remaining_tree_work = max_tree_work;
+    for level in levels {
+        if level.entries_start > level.entries_end || level.entries_end > entries.len() {
+            return false;
+        }
+        let count = wrapping_sub(level.entries_end, level.entries_start);
+        if count > MAX_ENTRIES {
+            return false;
+        }
+        let mut left = count;
+        let mut right = if count == 0 {
+            0
+        } else {
+            wrapping_sub(count, 1)
+        };
+        if left % PAIR_DIVISOR == 0 {
+            left = left / PAIR_DIVISOR;
+        } else {
+            right = right / PAIR_DIVISOR;
+        }
+        let work = wrapping_mul(left, right);
+        if work > remaining_tree_work {
+            return false;
+        }
+        let encoded = match encode_tree(
+            in names,
+            in entries[level.entries_start..level.entries_end],
+            in digests,
+            remaining_tree_bytes,
+            remaining_tree_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        remaining_tree_bytes = wrapping_sub(remaining_tree_bytes, encoded.len());
+        remaining_tree_work = wrapping_sub(remaining_tree_work, work);
+        let tree = match hash_source_tree_encoding(in encoded.as_slice(), encoded.len()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !tree.as_slice().eq(in expected.as_slice()) {
+            return false;
+        }
+        let mut path_end = path_start;
+        while path_end < relative_path.len()
+            && relative_path.try_get(path_end) != Option::Some(SLASH)
+        {
+            path_end = wrapping_add(path_end, 1);
+        }
+        let last = path_end == relative_path.len();
+        if last != (wrapping_add(level_index, 1) == levels.len()) {
+            return false;
+        }
+        let mut found = false;
+        for entry in entries[level.entries_start..level.entries_end] {
+            if names[entry.name.start..entry.name.end].eq(in relative_path[path_start..path_end]) {
+                if last {
+                    if (entry.kind != FILE_KIND && entry.kind != EXECUTABLE_KIND)
+                        || entry.size != contents.len()
+                    {
+                        return false;
+                    }
+                    let blob = match source_blob_digest(in contents, max_file_bytes) {
+                        Option::Some(value) => value,
+                        Option::None => return false,
+                    };
+                    return digests[
+                        entry.digest_offset..wrapping_add(entry.digest_offset, DIGEST_BYTES)
+                    ]
+                        .eq(in blob.as_slice());
+                }
+                if entry.kind != DIRECTORY_KIND {
+                    return false;
+                }
+                expected.clear();
+                expected.extend(
+                    in digests[entry.digest_offset..wrapping_add(entry.digest_offset, DIGEST_BYTES)]
+                );
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        path_start = wrapping_add(path_end, 1);
+        level_index = wrapping_add(level_index, 1);
+    }
+    false
+}
+
+test {
+    use self::derivation::{Span};
+    use self::tree::{source_tree_digest};
+
+    fn test_nested_path_proof() -> bool {
+        let contents = "message M {}";
+        let blob = match source_blob_digest(in contents.as_bytes(), 128) {
+            Option::Some(v) => v,
+            Option::None => return false
+        };
+        let names = "dira.proto";
+        let mut digests = ChunkSeq::new[u8]();
+        digests.extend(in blob.as_slice());
+        let mut entries = ChunkSeq::new[Entry]();
+        entries.push(Entry {
+            name: Span { start: 3, end: 10 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: contents.len()
+        });
+        let child = match source_tree_digest(
+            in names.as_bytes(),
+            in entries.as_slice(),
+            in digests.as_slice(),
+            256,
+            1
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        digests.extend(in child.as_slice());
+        let mut parents = ChunkSeq::new[Entry]();
+        parents.push(Entry {
+            name: Span { start: 0, end: 3 },
+            kind: DIRECTORY_KIND,
+            digest_offset: 32,
+            size: 0
+        });
+        let root = match source_tree_digest(
+            in names.as_bytes(),
+            in parents.as_slice(),
+            in digests.as_slice(),
+            256,
+            1
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        parents.push(Entry {
+            name: Span { start: 3, end: 10 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: contents.len()
+        });
+        let mut root_id = ChunkSeq::new[u8]();
+        root_id.push(SOURCE_DOMAIN);
+        root_id.push(TREE_KIND);
+        root_id.extend(in root.as_slice());
+        let mut levels = ChunkSeq::new[Level]();
+        levels.push(Level { entries_start: 0, entries_end: 1 });
+        levels.push(Level { entries_start: 1, entries_end: 2 });
+        if !verify_file(
+            in "dir/a.proto".as_bytes(),
+            in contents.as_bytes(),
+            in root_id.as_slice(),
+            in names.as_bytes(),
+            in parents.as_slice(),
+            in digests.as_slice(),
+            in levels.as_slice(),
+            2,
+            128,
+            256,
+            1
+        ) {
+            return false;
+        }
+        ! verify_file(
+            in "dir/a.proto".as_bytes(),
+            in contents.as_bytes(),
+            in root_id.as_slice(),
+            in names.as_bytes(),
+            in parents.as_slice(),
+            in digests.as_slice(),
+            in levels.as_slice(),
+            2,
+            128,
+            127,
+            1
+        )
+    }
+}

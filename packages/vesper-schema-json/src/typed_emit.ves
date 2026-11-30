@@ -1,0 +1,261 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
+use self::schema_emit::{emit_record, required_property};
+
+const ROOT: u64 = 0;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const TAB: u8 = 9;
+const FIRST_PRINTABLE: u8 = 32;
+
+fn put_decimal(inout output: ChunkSeq[u8], number: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut remaining = number;
+    loop {
+        digits.push(wrapping_add(DIGIT_ZERO, wrapping_u8(remaining % DECIMAL_BASE)));
+        remaining = remaining / DECIMAL_BASE;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let mut index = digits.len();
+    loop {
+        if index == 0 {
+            break;
+        }
+        index = wrapping_sub(index, 1);
+        match digits.try_get(index) {
+            Option::Some(value) => output.push(value),
+            Option::None => return (),
+        }
+    }
+}
+
+// Quote a validated JSON schema as a Vesper UTF-8 text literal without
+// allowing it to inject generated code or alter the bytes passed to decoding.
+fn put_literal(inout output: ChunkSeq[u8], in text: Slice[u8]) -> bool {
+    output.push(QUOTE);
+    for byte in text {
+        if byte == QUOTE {
+            output.extend(in "\\\"".as_bytes());
+        } else if byte == BACKSLASH {
+            output.extend(in "\\\\".as_bytes());
+        } else if byte == NEWLINE {
+            output.extend(in "\\n".as_bytes());
+        } else if byte == RETURN {
+            output.extend(in "\\r".as_bytes());
+        } else if byte == TAB {
+            output.extend(in "\\t".as_bytes());
+        } else if byte < FIRST_PRINTABLE {
+            return false;
+        } else {
+            output.push(byte);
+        }
+    }
+    output.push(QUOTE);
+    true
+}
+
+// Emit a record and a typed decoder for the existing boolean-only subset.
+// The decoder uses the bounded dynamic codec, so it allocates and reparses
+// the embedded schema; this is not the manuscript's arena/SIMD decoder.
+pub fn emit_typed_decoder(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let declaration = match emit_record(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[schema.start..schema.end], limits) {
+        return Option::None;
+    }
+    let (props_ok, props_index) = lookup_checked(
+        in doc,
+        in input[schema.start..schema.end],
+        ROOT,
+        in "properties".as_bytes(),
+        budget.max_work
+    );
+    if !props_ok {
+        return Option::None;
+    }
+    let props_index = match props_index {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let props = tok(in doc.tokens, props_index);
+    match props.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (required_ok, required) = lookup_checked(
+        in doc,
+        in input[schema.start..schema.end],
+        ROOT,
+        in "required".as_bytes(),
+        budget.max_work
+    );
+    if !required_ok {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/schema-json::{JsonBudget, SourceRange};\nuse @vesper-codegen/schema-json::schema_decode::{decode_boolean_record};\n\n"
+            .as_bytes()
+    );
+    output.extend(in declaration.as_slice());
+    output.extend(in "\npub fn decode_".as_bytes());
+    output.extend(in record_name);
+    output.extend(
+        in "(in data: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64) -> Option[Schema"
+            .as_bytes()
+    );
+    output.extend(in record_name);
+    output.extend(in "] {\n    let schema = ".as_bytes());
+    if !put_literal(inout output, in input[schema.start..schema.end]) {
+        return Option::None;
+    }
+    output.extend(
+        in ";\n    let range = SourceRange { start: 0, end: schema.len() };\n    let values = match decode_boolean_record(in schema.as_bytes(), range, in data, budget, max_fields, max_declaration_bytes) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n"
+            .as_bytes()
+    );
+    let mut index = wrapping_add(props_index, 1);
+    let mut ordinal: u64 = 0;
+    loop {
+        if index >= props.next {
+            break;
+        }
+        output.extend(in "    let v".as_bytes());
+        put_decimal(inout output, ordinal);
+        output.extend(in " = match values.try_get(".as_bytes());
+        put_decimal(inout output, ordinal);
+        output.extend(
+            in ") { Option::Some(value) => value, Option::None => return Option::None };\n"
+                .as_bytes()
+        );
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+        index = tok(in doc.tokens, wrapping_add(index, 1)).next;
+        ordinal = wrapping_add(ordinal, 1);
+    }
+    output.extend(in "    Option::Some(Schema".as_bytes());
+    output.extend(in record_name);
+    output.extend(in " {\n".as_bytes());
+    index = wrapping_add(props_index, 1);
+    ordinal = 0;
+    loop {
+        if index >= props.next {
+            break;
+        }
+        let name = match decoded_string(in doc, in input[schema.start..schema.end], index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let is_required = match required_property(
+            in doc,
+            in input[schema.start..schema.end],
+            required,
+            in name.as_slice(),
+            max_fields
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        output.extend(in "        field_".as_bytes());
+        output.extend(in name.as_slice());
+        output.extend(in ": ".as_bytes());
+        if !is_required {
+            output.extend(in "if v".as_bytes());
+            put_decimal(inout output, ordinal);
+            output.extend(in ".present { Option::Some(v".as_bytes());
+        } else {
+            output.extend(in "v".as_bytes());
+        }
+        put_decimal(inout output, ordinal);
+        output.extend(in ".value".as_bytes());
+        if !is_required {
+            output.extend(in ") } else { Option::None }".as_bytes());
+        }
+        output.extend(in ",\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+        index = tok(in doc.tokens, wrapping_add(index, 1)).next;
+        ordinal = wrapping_add(ordinal, 1);
+    }
+    output.extend(in "    })\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_emits_typed_decoder_and_bounds_output() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"required\":[\"active\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let output = match emit_typed_decoder(
+            in schema.as_bytes(),
+            range,
+            in "Flag".as_bytes(),
+            budget(),
+            1,
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let expected = "use @vesper-codegen/schema-json::{JsonBudget, SourceRange};\nuse @vesper-codegen/schema-json::schema_decode::{decode_boolean_record};\n\npub copy struct SchemaFlag {\n    pub field_active: bool,\n}\n\npub fn decode_Flag(in data: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64) -> Option[SchemaFlag] {\n    let schema = \"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"active\\\":{\\\"type\\\":\\\"boolean\\\"}},\\\"required\\\":[\\\"active\\\"]}\";\n    let range = SourceRange { start: 0, end: schema.len() };\n    let values = match decode_boolean_record(in schema.as_bytes(), range, in data, budget, max_fields, max_declaration_bytes) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n    let v0 = match values.try_get(0) { Option::Some(value) => value, Option::None => return Option::None };\n    Option::Some(SchemaFlag {\n        field_active: v0.value,\n    })\n}\n";
+        output.as_slice().eq(in expected.as_bytes())
+            && emit_typed_decoder(in schema.as_bytes(), range, in "Flag".as_bytes(), budget(), 1, 1)
+                == Option::None
+    }
+
+    fn test_literal_escapes_source_delimiters() -> bool {
+        let source = "{\"x\":\"a\\nb\"}\n";
+        let expected = "\"{\\\"x\\\":\\\"a\\\\nb\\\"}\\n\"";
+        let mut output = ChunkSeq::new[u8]();
+        put_literal(inout output, in source.as_bytes())
+            && output.as_slice().eq(in expected.as_bytes())
+    }
+}

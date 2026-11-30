@@ -1,0 +1,605 @@
+use self::proto_lexer::{tokenize, ProtoToken, ProtoTokenKind};
+use self::{PROTO_MAX_FIELD_NUMBER};
+use self::proto_numbers::{parse_field_number, parse_unsigned};
+
+// A narrow message syntax reader. Unrecognized declarations are rejected, not
+// skipped; the spans remain byte offsets into the caller's source buffer.
+pub copy struct Field {
+    pub type_start: u64,
+    pub type_end: u64,
+    pub name_start: u64,
+    pub name_end: u64,
+    pub number: u64,
+    pub repeated: bool,
+}
+
+pub struct Message {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub package_start: u64,
+    pub package_end: u64,
+    pub fields: ChunkSeq[Field],
+    pub reserved_numbers: ChunkSeq[ReservedRange],
+    pub reserved_names: ChunkSeq[ReservedName],
+}
+
+// Byte offsets exclude the surrounding quotes in the schema source.
+pub copy struct ReservedName {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub copy struct ReservedRange {
+    pub first: u64,
+    pub last: u64,
+}
+
+pub copy enum Syntax {
+    Fragment,
+    Proto2,
+    Proto3,
+    Editions,
+}
+
+copy struct Header {
+    start: u64,
+    syntax: Syntax,
+    package_start: u64,
+    package_end: u64,
+}
+
+fn text_is(in source: Slice[u8], token: ProtoToken, in expected: Slice[u8]) -> bool {
+    source[token.start..token.end].eq(in expected)
+}
+
+fn is_identifier(token: ProtoToken) -> bool {
+    match token.kind {
+        ProtoTokenKind::Identifier => true,
+        _ => false,
+    }
+}
+
+fn is_number(token: ProtoToken) -> bool {
+    match token.kind {
+        ProtoTokenKind::Number => true,
+        _ => false,
+    }
+}
+
+fn is_string(token: ProtoToken) -> bool {
+    match token.kind {
+        ProtoTokenKind::StringLiteral => true,
+        _ => false,
+    }
+}
+
+// Named and qualified types need descriptor resolution; they are deliberately
+// rejected here until that resolution is available.
+fn is_scalar_type(in source: Slice[u8], token: ProtoToken) -> bool {
+    let text = source[token.start..token.end];
+    text.eq(in "double".as_bytes())
+        || text.eq(in "float".as_bytes())
+        || text.eq(in "int32".as_bytes())
+        || text.eq(in "int64".as_bytes())
+        || text.eq(in "uint32".as_bytes())
+        || text.eq(in "uint64".as_bytes())
+        || text.eq(in "sint32".as_bytes())
+        || text.eq(in "sint64".as_bytes())
+        || text.eq(in "fixed32".as_bytes())
+        || text.eq(in "fixed64".as_bytes())
+        || text.eq(in "sfixed32".as_bytes())
+        || text.eq(in "sfixed64".as_bytes())
+        || text.eq(in "bool".as_bytes())
+        || text.eq(in "string".as_bytes())
+        || text.eq(in "bytes".as_bytes())
+}
+
+fn at(in tokens: ChunkSeq[ProtoToken], index: u64) -> Option[ProtoToken] {
+    tokens.try_get(index)
+}
+
+fn token_is(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    index: u64,
+    in word: Slice[u8]
+) -> bool {
+    match at(in tokens, index) {
+        Option::Some(token) => text_is(in source, token, in word),
+        Option::None => false,
+    }
+}
+
+// Numeric reservations may include the implementation-reserved tag range;
+// unlike actual field numbers, range endpoints need only be in 1..=max.
+fn reserved_number(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken], pos: u64) -> Option[u64] {
+    let token = match at(in tokens, pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !is_number(token) {
+        return Option::None;
+    }
+    match parse_unsigned(in source[token.start..token.end]) {
+        Option::Some(value) => if value > 0 && value <= PROTO_MAX_FIELD_NUMBER {
+            Option::Some(value)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Parse `reserved 1, 4 to 7, 9 to max;`.
+fn reserved_ranges(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    start: u64,
+    inout ranges: ChunkSeq[ReservedRange]
+) -> Option[u64] {
+    let mut pos = start;
+    loop {
+        let first = match reserved_number(in source, in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        pos = wrapping_add(pos, 1);
+        let mut last = first;
+        if token_is(in source, in tokens, pos, in "to".as_bytes()) {
+            pos = wrapping_add(pos, 1);
+            last = if token_is(in source, in tokens, pos, in "max".as_bytes()) {
+                PROTO_MAX_FIELD_NUMBER
+            } else {
+                match reserved_number(in source, in tokens, pos) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                }
+            };
+            pos = wrapping_add(pos, 1);
+        }
+        if first > last {
+            return Option::None;
+        }
+        for prior in ranges.as_slice() {
+            if first <= prior.last && prior.first <= last {
+                return Option::None;
+            }
+        }
+        ranges.push(ReservedRange { first: first, last: last });
+        if token_is(in source, in tokens, pos, in ";".as_bytes()) {
+            return Option::Some(wrapping_add(pos, 1));
+        }
+        if !token_is(in source, in tokens, pos, in ",".as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+    }
+}
+
+// Accept unescaped identifier names only. Escaped spellings remain rejected
+// until the parser can resolve their exact Protobuf string-literal semantics.
+fn reserved_names(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    start: u64,
+    inout names: ChunkSeq[ReservedName]
+) -> Option[u64] {
+    let mut pos = start;
+    loop {
+        let token = match at(in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !is_string(token) || wrapping_sub(token.end, token.start) < 2 {
+            return Option::None;
+        }
+        let name = ReservedName {
+            start: wrapping_add(token.start, 1),
+            end: wrapping_sub(token.end, 1)
+        };
+        let pieces = match tokenize(in source[name.start..name.end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let part = match pieces.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if pieces.len() != 1
+            || !is_identifier(part)
+            || part.start != 0
+            || part.end != wrapping_sub(name.end, name.start)
+        {
+            return Option::None;
+        }
+        for prior in names.as_slice() {
+            if source[prior.start..prior.end].eq(in source[name.start..name.end]) {
+                return Option::None;
+            }
+        }
+        names.push(name);
+        pos = wrapping_add(pos, 1);
+        if token_is(in source, in tokens, pos, in ";".as_bytes()) {
+            return Option::Some(wrapping_add(pos, 1));
+        }
+        if !token_is(in source, in tokens, pos, in ",".as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+    }
+}
+
+// Accept a supported edition or syntax directive, followed by an optional
+// dotted package. Unsupported directives must not be skipped.
+fn message_start(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Option[Header] {
+    let mut pos: u64 = 0;
+    let mut dialect = Syntax::Fragment;
+    let mut package_start: u64 = 0;
+    let mut package_end: u64 = 0;
+    let edition = token_is(in source, in tokens, pos, in "edition".as_bytes());
+    let syntax = token_is(in source, in tokens, pos, in "syntax".as_bytes());
+    if edition || syntax {
+        if !token_is(in source, in tokens, 1, in "=".as_bytes())
+            || !token_is(in source, in tokens, 3, in ";".as_bytes())
+        {
+            return Option::None;
+        }
+        let valid_edition = edition
+            && (token_is(in source, in tokens, 2, in "\"2023\"".as_bytes())
+                || token_is(in source, in tokens, 2, in "\"2024\"".as_bytes())
+                || token_is(in source, in tokens, 2, in "'2023'".as_bytes())
+                || token_is(in source, in tokens, 2, in "'2024'".as_bytes()));
+        let valid_syntax = syntax
+            && (token_is(in source, in tokens, 2, in "\"proto2\"".as_bytes())
+                || token_is(in source, in tokens, 2, in "\"proto3\"".as_bytes())
+                || token_is(in source, in tokens, 2, in "'proto2'".as_bytes())
+                || token_is(in source, in tokens, 2, in "'proto3'".as_bytes()));
+        if !valid_edition && !valid_syntax {
+            return Option::None;
+        }
+        dialect = if edition {
+            Syntax::Editions
+        } else if token_is(in source, in tokens, 2, in "\"proto2\"".as_bytes())
+            || token_is(in source, in tokens, 2, in "'proto2'".as_bytes())
+        {
+            Syntax::Proto2
+        } else {
+            Syntax::Proto3
+        };
+        pos = 4;
+    }
+    if token_is(in source, in tokens, pos, in "package".as_bytes()) {
+        pos = wrapping_add(pos, 1);
+        loop {
+            let part = match at(in tokens, pos) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if !is_identifier(part) {
+                return Option::None;
+            }
+            if package_start == 0 {
+                package_start = part.start;
+            }
+            package_end = part.end;
+            pos = wrapping_add(pos, 1);
+            if token_is(in source, in tokens, pos, in ";".as_bytes()) {
+                pos = wrapping_add(pos, 1);
+                break;
+            }
+            if !token_is(in source, in tokens, pos, in ".".as_bytes()) {
+                return Option::None;
+            }
+            pos = wrapping_add(pos, 1);
+        }
+    }
+    Option::Some(Header {
+        start: pos,
+        syntax: dialect,
+        package_start: package_start,
+        package_end: package_end
+    })
+}
+
+// Parses one complete message containing unqualified scalar fields. A
+// missing token, duplicate name or number, unsupported construct, or trailing
+// input rejects the entire message.
+pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
+    let tokens = match tokenize(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if tokens.len() < 4 {
+        return Option::None;
+    }
+    let header = match message_start(in source, in tokens) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let start = header.start;
+    let keyword = match at(in tokens, start) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message_word = "message";
+    if !text_is(in source, keyword, in message_word.as_bytes()) {
+        return Option::None;
+    }
+    let name = match at(in tokens, wrapping_add(start, 1)) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !is_identifier(name) {
+        return Option::None;
+    }
+    let open = match at(in tokens, wrapping_add(start, 2)) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let open_text = "{";
+    if !text_is(in source, open, in open_text.as_bytes()) {
+        return Option::None;
+    }
+    let close_text = "}";
+    let equals_text = "=";
+    let semi_text = ";";
+    let mut fields = ChunkSeq::new[Field]();
+    let mut reserved_numbers = ChunkSeq::new[ReservedRange]();
+    let mut reserved_field_names = ChunkSeq::new[ReservedName]();
+    let mut pos: u64 = wrapping_add(start, 3);
+    loop {
+        let first = match at(in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if text_is(in source, first, in close_text.as_bytes()) {
+            if wrapping_add(pos, 1) != tokens.len() {
+                return Option::None;
+            }
+            break;
+        }
+        if text_is(in source, first, in "reserved".as_bytes()) {
+            let next = wrapping_add(pos, 1);
+            let next_token = match at(in tokens, next) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let end = if is_string(next_token) {
+                reserved_names(in source, in tokens, next, inout reserved_field_names)
+            } else {
+                reserved_ranges(in source, in tokens, next, inout reserved_numbers)
+            };
+            pos = match end {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            continue;
+        }
+        let repeated = text_is(in source, first, in "repeated".as_bytes());
+        let optional = text_is(in source, first, in "optional".as_bytes());
+        match header.syntax {
+            Syntax::Proto2 => if !repeated && !optional {
+                return Option::None;
+            },
+            Syntax::Editions => if optional {
+                return Option::None;
+            },
+            _ => {},
+        }
+        // Required fields need additional initialization checks and are not
+        // accepted by this subset until those semantics are implemented.
+        if repeated || optional {
+            pos = wrapping_add(pos, 1);
+        }
+        let field_type = match at(in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !is_identifier(field_type) || !is_scalar_type(in source, field_type) {
+            return Option::None;
+        }
+        let field_name = match at(in tokens, wrapping_add(pos, 1)) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let equals = match at(in tokens, wrapping_add(pos, 2)) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let number_token = match at(in tokens, wrapping_add(pos, 3)) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let semicolon = match at(in tokens, wrapping_add(pos, 4)) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !is_identifier(field_name)
+            || !text_is(in source, equals, in equals_text.as_bytes())
+            || !is_number(number_token)
+            || !text_is(in source, semicolon, in semi_text.as_bytes())
+        {
+            return Option::None;
+        }
+        let number = match parse_field_number(in source[number_token.start..number_token.end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for existing in fields.as_slice() {
+            if existing.number == number
+                || source[existing.name_start..existing.name_end]
+                    .eq(in source[field_name.start..field_name.end])
+            {
+                return Option::None;
+            }
+        }
+        fields.push(Field {
+            type_start: field_type.start,
+            type_end: field_type.end,
+            name_start: field_name.start,
+            name_end: field_name.end,
+            number: number,
+            repeated: repeated,
+        });
+        pos = wrapping_add(pos, 5);
+    }
+    for field in fields.as_slice() {
+        for range in reserved_numbers.as_slice() {
+            if field.number >= range.first && field.number <= range.last {
+                return Option::None;
+            }
+        }
+        for name in reserved_field_names.as_slice() {
+            if source[field.name_start..field.name_end].eq(in source[name.start..name.end]) {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(Message {
+        name_start: name.start,
+        name_end: name.end,
+        package_start: header.package_start,
+        package_end: header.package_end,
+        fields: fields,
+        reserved_numbers: reserved_numbers,
+        reserved_names: reserved_field_names
+    })
+}
+
+test {
+    fn test_reserved_numeric_ranges() -> bool {
+        let input = "message M { reserved 2, 4 to 7, 19000 to 19999, 20000 to max; bool a = 1; }";
+        let message = match parse_message(in input.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let last = match message.reserved_numbers.try_get(3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        message.reserved_numbers.len() == 4
+            && last.first == 20000
+            && last.last == PROTO_MAX_FIELD_NUMBER
+    }
+
+    fn test_rejects_reserved_reuse_and_bad_ranges() -> bool {
+        let before = "message M { reserved 2 to 4; bool a = 3; }";
+        let after = "message M { bool a = 3; reserved 2 to 4; }";
+        let overlap = "message M { reserved 2 to 4; reserved 4 to 8; }";
+        let reverse = "message M { reserved 8 to 2; }";
+        parse_message(in before.as_bytes()) == Option::None
+            && parse_message(in after.as_bytes()) == Option::None
+            && parse_message(in overlap.as_bytes()) == Option::None
+            && parse_message(in reverse.as_bytes()) == Option::None
+    }
+
+    fn test_reserved_names_and_collisions() -> bool {
+        let valid = "message M { reserved \"old_name\", 'other'; bool active = 1; }";
+        let before = "message M { reserved \"old_name\"; bool old_name = 1; }";
+        let after = "message M { bool old_name = 1; reserved 'old_name'; }";
+        let duplicate = "message M { reserved \"same\", 'same'; }";
+        let mixed = "message M { reserved \"name\", 2; }";
+        let escaped = "message M { reserved \"old\\x5fname\"; }";
+        let parsed = match parse_message(in valid.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        parsed.reserved_names.len() == 2
+            && parse_message(in before.as_bytes()) == Option::None
+            && parse_message(in after.as_bytes()) == Option::None
+            && parse_message(in duplicate.as_bytes()) == Option::None
+            && parse_message(in mixed.as_bytes()) == Option::None
+            && parse_message(in escaped.as_bytes()) == Option::None
+    }
+
+    fn test_optional_labels_and_dialect_restrictions() -> bool {
+        let proto2 = "syntax = \"proto2\"; message M { optional uint64 id = 1; repeated bool b = 2; }";
+        let proto3 = "syntax = \"proto3\"; message M { optional uint64 id = 1; bool b = 2; }";
+        let edition = "edition = \"2023\"; message M { optional uint64 id = 1; }";
+        let missing = "syntax = \"proto2\"; message M { uint64 id = 1; }";
+        let required = "syntax = \"proto2\"; message M { required uint64 id = 1; }";
+        let message = match parse_message(in proto2.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match message.fields.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        !field.repeated
+            && parse_message(in proto3.as_bytes()) != Option::None
+            && parse_message(in edition.as_bytes()) == Option::None
+            && parse_message(in missing.as_bytes()) == Option::None
+            && parse_message(in required.as_bytes()) == Option::None
+    }
+
+    fn test_repeated_field_preserves_cardinality() -> bool {
+        let source = "message M { repeated uint64 items = 1; bool ready = 2; }";
+        match parse_message(in source.as_bytes()) {
+            Option::Some(message) => match (message.fields.try_get(0), message.fields.try_get(1)) {
+                (Option::Some(first), Option::Some(second)) => first.repeated && !second.repeated,
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_edition_and_package_header() -> bool {
+        let source = "edition = \"2023\"; package acme.ledger.v1; message M { uint64 id = 1; }";
+        match parse_message(in source.as_bytes()) {
+            Option::Some(message) => message.fields.len() == 1,
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_unknown_edition_and_invalid_package() -> bool {
+        let edition = "edition = \"2050\"; message M {}";
+        let package = "package acme..ledger; message M {}";
+        if parse_message(in edition.as_bytes()) != Option::None {
+            return false;
+        }
+        parse_message(in package.as_bytes()) == Option::None
+    }
+
+    fn test_message_fields() -> bool {
+        let source = "message Payment { string id = 1; int64 amount = 0x2; }";
+        match parse_message(in source.as_bytes()) {
+            Option::Some(message) => {
+                if message.fields.len() != 2 {
+                    return false;
+                }
+                match message.fields.try_get(1) {
+                    Option::Some(field) => field.number == 2,
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_duplicate_and_trailing_input() -> bool {
+        let duplicate_number = "message M { int64 a = 1; int64 b = 1; }";
+        let duplicate_name = "message M { int64 a = 1; int64 a = 2; }";
+        let trailing = "message M {} message N {}";
+        match parse_message(in duplicate_number.as_bytes()) {
+            Option::Some(_) => return false,
+            Option::None => (),
+        }
+        match parse_message(in duplicate_name.as_bytes()) {
+            Option::Some(_) => return false,
+            Option::None => (),
+        }
+        match parse_message(in trailing.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_rejects_unsupported_types() -> bool {
+        let source = "message M { repeated int64 = 1; }";
+        match parse_message(in source.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}

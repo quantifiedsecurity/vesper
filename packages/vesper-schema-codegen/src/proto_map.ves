@@ -1,0 +1,717 @@
+use self::proto_emit::{emit_with_origins, emit_mixed_with_origins, emit_framed_typed_codec};
+use self::proto_message::{parse_message};
+use self::proto_wire::{write_varint, read_varint};
+use self::{valid_proto_field_number};
+
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const BACKSLASH: u8 = 92;
+const ASCII_SPACE: u8 = 32;
+const ASCII_DELETE: u8 = 127;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const FORMAT_MAGIC: Str = "VSMP\x01";
+const GUEST_PREFIX: Str = "/in/";
+
+pub struct MappedDeclaration {
+    pub source: ChunkSeq[u8],
+    pub map: ChunkSeq[u8],
+}
+
+// Path and pointer spans index the validated map bytes supplied by the
+// caller; generated offsets index the corresponding generated source.
+pub copy struct MapEntry {
+    pub generated_start: u64,
+    pub generated_end: u64,
+    pub source_line: u64,
+    pub source_byte_column: u64,
+    pub field_number: u64,
+    pub pointer_start: u64,
+    pub pointer_end: u64,
+}
+
+pub struct DecodedMap {
+    pub path_start: u64,
+    pub path_end: u64,
+    pub entries: ChunkSeq[MapEntry],
+}
+
+pub fn find_generated(in map: DecodedMap, offset: u64) -> Option[MapEntry] {
+    for entry in map.entries.as_slice() {
+        if offset < entry.generated_start {
+            break;
+        }
+        if offset < entry.generated_end {
+            return Option::Some(entry);
+        }
+    }
+    Option::None
+}
+
+fn next_integer(in bytes: Slice[u8], inout pos: u64) -> Option[u64] {
+    let item = match read_varint(in bytes, pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    pos = item.next;
+    Option::Some(item.value)
+}
+
+// Parse all records, even after a possible match, so corrupt suffixes cannot
+// be ignored by navigation consumers. This validates structure and bounds;
+// callers must still authenticate the map and source as a matched artifact.
+pub fn decode_map(
+    in bytes: Slice[u8],
+    generated_len: u64,
+    max_map_bytes: u64,
+    max_records: u64
+) -> Option[DecodedMap] {
+    if bytes.len() > max_map_bytes
+        || bytes.len() < FORMAT_MAGIC.len()
+        || !bytes[0..FORMAT_MAGIC.len()].eq(in FORMAT_MAGIC.as_bytes())
+    {
+        return Option::None;
+    }
+    let mut pos = FORMAT_MAGIC.len();
+    let path_len = match next_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if pos > bytes.len() || path_len > wrapping_sub(bytes.len(), pos) {
+        return Option::None;
+    }
+    let path_start = pos;
+    let path_end = wrapping_add(pos, path_len);
+    if !valid_guest_path(in bytes[path_start..path_end]) {
+        return Option::None;
+    }
+    pos = path_end;
+    let count = match next_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if count == 0 || count > max_records {
+        return Option::None;
+    }
+    let mut entries = ChunkSeq::new[MapEntry]();
+    let mut previous_end: u64 = 0;
+    for index in 0..count {
+        let start = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let len = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let line = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let column = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let number = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let pointer_len = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        if len == 0
+            || start < previous_end
+            || start > generated_len
+            || len > wrapping_sub(generated_len, start)
+            || line == 0
+            || column == 0
+            || (index == 0 && number != 0)
+            || (index > 0 && !valid_proto_field_number(number))
+            || pos > bytes.len()
+            || pointer_len == 0
+            || pointer_len > wrapping_sub(bytes.len(), pos)
+        {
+            return Option::None;
+        }
+        let end = wrapping_add(start, len);
+        let pointer_end = wrapping_add(pos, pointer_len);
+        if !valid_package(in bytes[pos..pointer_end]) {
+            return Option::None;
+        }
+        for prior in entries.as_slice() {
+            if index > 0 && prior.field_number == number {
+                return Option::None;
+            }
+        }
+        entries.push(MapEntry {
+            generated_start: start,
+            generated_end: end,
+            source_line: line,
+            source_byte_column: column,
+            field_number: number,
+            pointer_start: pos,
+            pointer_end: pointer_end
+        });
+        previous_end = end;
+        pos = pointer_end;
+    }
+    if pos != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(DecodedMap { path_start: path_start, path_end: path_end, entries: entries })
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn append_integer(inout output: ChunkSeq[u8], value: u64, limit: u64) -> bool {
+    let bytes = write_varint(value);
+    append(inout output, in bytes.as_slice(), limit)
+}
+
+// Restrict paths to a canonical absolute /in/ guest path. Dot segments,
+// empty components, backslashes, controls, and non-ASCII bytes are rejected.
+fn valid_guest_path(in path: Slice[u8]) -> bool {
+    if path.len() <= GUEST_PREFIX.len()
+        || !path[0..GUEST_PREFIX.len()].eq(in GUEST_PREFIX.as_bytes())
+    {
+        return false;
+    }
+    let mut start = GUEST_PREFIX.len();
+    for index in start..path.len() {
+        let byte = match path.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if byte <= ASCII_SPACE || byte >= ASCII_DELETE || byte == BACKSLASH {
+            return false;
+        }
+        if byte == SLASH {
+            if index == start
+                || path[start..index].eq(in ".".as_bytes())
+                || path[start..index].eq(in "..".as_bytes())
+            {
+                return false;
+            }
+            start = wrapping_add(index, 1);
+        }
+    }
+    start < path.len()
+        && !path[start..path.len()].eq(in ".".as_bytes())
+        && !path[start..path.len()].eq(in "..".as_bytes())
+}
+
+fn valid_package(in name: Slice[u8]) -> bool {
+    if name.len() == 0 {
+        return true;
+    }
+    let mut component_start = true;
+    for byte in name {
+        if byte == DOT {
+            if component_start {
+                return false;
+            }
+            component_start = true;
+        } else {
+            let alpha = (byte >= UPPER_A && byte <= UPPER_Z)
+                || (byte >= LOWER_A && byte <= LOWER_Z)
+                || byte == UNDERSCORE;
+            let digit = byte >= DIGIT_ZERO && byte <= DIGIT_NINE;
+            if !alpha && (component_start || !digit) {
+                return false;
+            }
+            component_start = false;
+        }
+    }
+    ! component_start
+}
+
+// VSMP version 1: magic, length-prefixed guest path, record count, then for
+// each identifier: generated start/length, one-based source line/column,
+// field number (zero for a message), and length-prefixed qualified name. All
+// integers are canonical unsigned varints. This local format is versioned;
+// compiler/LSP integration and cross-generator format agreement remain open.
+pub fn emit_mapped_declaration(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64
+) -> Option[MappedDeclaration] {
+    emit_mapped(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes,
+        0,
+        false
+    )
+}
+
+// Produce a framed typed scalar module and map the declaration identifiers
+// within that complete module, including repeated scalar fields.
+pub fn emit_mapped_framed_codec(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64
+) -> Option[MappedDeclaration] {
+    emit_mapped(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes,
+        max_output_bytes,
+        true
+    )
+}
+
+fn unique_offset(in haystack: Slice[u8], in needle: Slice[u8]) -> Option[u64] {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return Option::None;
+    }
+    let mut result: Option[u64] = Option::None;
+    for offset in 0..wrapping_add(wrapping_sub(haystack.len(), needle.len()), 1) {
+        if haystack[offset..wrapping_add(offset, needle.len())].eq(in needle) {
+            if result != Option::None {
+                return Option::None;
+            }
+            result = Option::Some(offset);
+        }
+    }
+    result
+}
+
+fn emit_mapped(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64,
+    framed: bool
+) -> Option[MappedDeclaration] {
+    if schema.len() > max_schema_bytes
+        || !valid_guest_path(in guest_path)
+        || !valid_package(in package)
+    {
+        return Option::None;
+    }
+    let parsed = match parse_message(in schema) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !schema[parsed.package_start..parsed.package_end].eq(in package) {
+        return Option::None;
+    }
+    let emitted = match if framed {
+        emit_mixed_with_origins(in schema, max_schema_bytes, max_fields)
+    } else {
+        emit_with_origins(in schema, max_schema_bytes, max_fields)
+    }
+    {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match emitted.origins.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut source = ChunkSeq::new[u8]();
+    let mut base: u64 = 0;
+    if framed {
+        source = match emit_framed_typed_codec(
+            in schema,
+            max_schema_bytes,
+            max_fields,
+            max_output_bytes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        base = match unique_offset(in source.as_slice(), in emitted.source.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+    } else {
+        source.extend(in emitted.source.as_slice());
+    }
+    let mut map = ChunkSeq::new[u8]();
+    if !append(inout map, in FORMAT_MAGIC.as_bytes(), max_map_bytes)
+        || !append_integer(inout map, guest_path.len(), max_map_bytes)
+        || !append(inout map, in guest_path, max_map_bytes)
+        || !append_integer(inout map, emitted.origins.len(), max_map_bytes)
+    {
+        return Option::None;
+    }
+    for entry in emitted.origins.as_slice() {
+        let mut pointer = ChunkSeq::new[u8]();
+        if package.len() > 0 {
+            if !append(inout pointer, in package, max_map_bytes) {
+                return Option::None;
+            }
+            if pointer.len() >= max_map_bytes {
+                return Option::None;
+            }
+            pointer.push(DOT);
+        }
+        if !append(
+            inout pointer,
+            in schema[message.source_start..message.source_end],
+            max_map_bytes
+        ) {
+            return Option::None;
+        }
+        if entry.field_number != 0 {
+            if pointer.len() >= max_map_bytes {
+                return Option::None;
+            }
+            pointer.push(DOT);
+            if !append(
+                inout pointer,
+                in schema[entry.source_start..entry.source_end],
+                max_map_bytes
+            ) {
+                return Option::None;
+            }
+        }
+        if !append_integer(inout map, wrapping_add(base, entry.generated_start), max_map_bytes)
+            || !append_integer(
+                inout map,
+                wrapping_sub(entry.generated_end, entry.generated_start),
+                max_map_bytes
+            )
+            || !append_integer(inout map, entry.source_line, max_map_bytes)
+            || !append_integer(inout map, entry.source_byte_column, max_map_bytes)
+            || !append_integer(inout map, entry.field_number, max_map_bytes)
+            || !append_integer(inout map, pointer.len(), max_map_bytes)
+            || !append(inout map, in pointer.as_slice(), max_map_bytes)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(MappedDeclaration { source: source, map: map })
+}
+
+// Recompute the supported declaration and sidecar from the trusted schema and
+// guest path, then compare exact bytes. This binds all spans and pointers to
+// those inputs, but does not itself establish trust in the schema or path.
+pub fn matches_mapped_declaration(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    in generated: Slice[u8],
+    in map: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64
+) -> bool {
+    if map.len() > max_map_bytes {
+        return false;
+    }
+    let expected = match emit_mapped_declaration(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    expected.source.as_slice().eq(in generated) && expected.map.as_slice().eq(in map)
+}
+
+pub fn matches_mapped_framed_codec(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    in generated: Slice[u8],
+    in map: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64
+) -> bool {
+    if map.len() > max_map_bytes || generated.len() > max_output_bytes {
+        return false;
+    }
+    let expected = match emit_mapped_framed_codec(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    expected.source.as_slice().eq(in generated) && expected.map.as_slice().eq(in map)
+}
+
+test {
+    fn test_map_points_into_framed_codec() -> bool {
+        let schema = "package acme;\nmessage M { repeated uint32 counts = 2; bool flag = 1; }";
+        let mapped = match emit_mapped_framed_codec(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            2,
+            512,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode_map(in mapped.map.as_slice(), mapped.source.len(), 512, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match decoded.entries.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        field.field_number == 2
+            && field.generated_start > 0
+            && mapped.source.try_get(field.generated_start) == Option::Some(112)
+            && mapped.source.try_get(wrapping_add(field.generated_start, 1)) == Option::Some(98)
+            && wrapping_sub(field.generated_end, field.generated_start) == 9
+            && matches_mapped_framed_codec(
+                in schema.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "acme".as_bytes(),
+                in mapped.source.as_slice(),
+                in mapped.map.as_slice(),
+                128,
+                2,
+                512,
+                8192
+            )
+            && emit_mapped_framed_codec(
+                in schema.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "acme".as_bytes(),
+                128,
+                2,
+                512,
+                1
+            )
+                == Option::None
+    }
+
+    fn test_binding_rejects_changed_source_and_map() -> bool {
+        let schema = "package acme;\nmessage M { bool flag = 1; }";
+        let path = "/in/a.proto";
+        let package = "acme";
+        let mut mapped = match emit_mapped_declaration(
+            in schema.as_bytes(),
+            in path.as_bytes(),
+            in package.as_bytes(),
+            128,
+            1,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !matches_mapped_declaration(
+            in schema.as_bytes(),
+            in path.as_bytes(),
+            in package.as_bytes(),
+            in mapped.source.as_slice(),
+            in mapped.map.as_slice(),
+            128,
+            1,
+            512
+        ) {
+            return false;
+        }
+        let changed_schema = "package acme;\nmessage M { bool flag = 2; }";
+        if matches_mapped_declaration(
+            in changed_schema.as_bytes(),
+            in path.as_bytes(),
+            in package.as_bytes(),
+            in mapped.source.as_slice(),
+            in mapped.map.as_slice(),
+            128,
+            1,
+            512
+        ) {
+            return false;
+        }
+        if matches_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/b.proto".as_bytes(),
+            in package.as_bytes(),
+            in mapped.source.as_slice(),
+            in mapped.map.as_slice(),
+            128,
+            1,
+            512
+        ) {
+            return false;
+        }
+        mapped.source.push(10);
+        if matches_mapped_declaration(
+            in schema.as_bytes(),
+            in path.as_bytes(),
+            in package.as_bytes(),
+            in mapped.source.as_slice(),
+            in mapped.map.as_slice(),
+            128,
+            1,
+            512
+        ) {
+            return false;
+        }
+        mapped.source.pop();
+        let last = wrapping_sub(mapped.map.len(), 1);
+        mapped.map.try_set(last, 120);
+        !matches_mapped_declaration(
+            in schema.as_bytes(),
+            in path.as_bytes(),
+            in package.as_bytes(),
+            in mapped.source.as_slice(),
+            in mapped.map.as_slice(),
+            128,
+            1,
+            512
+        )
+    }
+
+    fn test_map_decode_and_reject_corruption() -> bool {
+        let schema = "package acme;\nmessage M { bool flag = 1; }";
+        let mut mapped = match emit_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            1,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode_map(in mapped.map.as_slice(), mapped.source.len(), 512, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if decoded.path_start != 6 || decoded.path_end != 17 {
+            return false;
+        }
+        let field = match decoded.entries.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if field.generated_start != 33
+            || field.generated_end != 40
+            || field.source_line != 2
+            || field.source_byte_column != 18
+            || field.field_number != 1
+        {
+            return false;
+        }
+        if find_generated(in decoded, 33) != Option::Some(field)
+            || find_generated(in decoded, 40) != Option::None
+        {
+            return false;
+        }
+        if decode_map(in mapped.map.as_slice(), mapped.source.len(), 512, 1) != Option::None {
+            return false;
+        }
+        if decode_map(in mapped.map.as_slice(), 39, 512, 2) != Option::None {
+            return false;
+        }
+        mapped.map.push(0);
+        decode_map(in mapped.map.as_slice(), mapped.source.len(), 512, 2) == Option::None
+    }
+
+    fn test_paths_and_limits() -> bool {
+        let schema = "package acme;\nmessage M { bool flag = 1; }";
+        if emit_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/../bad".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            1,
+            512
+        )
+            != Option::None
+        {
+            return false;
+        }
+        if emit_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "a..b".as_bytes(),
+            128,
+            1,
+            512
+        )
+            != Option::None
+        {
+            return false;
+        }
+        if emit_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "other".as_bytes(),
+            128,
+            1,
+            512
+        )
+            != Option::None
+        {
+            return false;
+        }
+        if emit_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            1,
+            1
+        )
+            != Option::None
+        {
+            return false;
+        }
+        let mapped = match emit_mapped_declaration(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            1,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let expected = "VSMP\x01\x0b/in/a.proto\x02\x10\x06\x02\x09\x00\x06acme.M\x21\x07\x02\x12\x01\x0bacme.M.flag";
+        mapped.map.as_slice().eq(in expected.as_bytes())
+    }
+}

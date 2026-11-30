@@ -1,0 +1,142 @@
+// Shared, fail-closed checks for schema generation. These functions are pure:
+// the caller remains responsible for parsing schemas and enforcing the result.
+
+pub const PROTO_MAX_FIELD_NUMBER: u64 = 536870911;
+pub const PROTO_RESERVED_FIRST: u64 = 19000;
+pub const PROTO_RESERVED_LAST: u64 = 19999;
+
+// Protocol Buffers reserves zero and 19000 through 19999, inclusive.
+pub fn valid_proto_field_number(number: u64) -> bool {
+    number > 0
+        && number <= PROTO_MAX_FIELD_NUMBER
+        && (number < PROTO_RESERVED_FIRST || number > PROTO_RESERVED_LAST)
+}
+
+// Field numbers must also be distinct from active and retired numbers.
+pub fn fresh_proto_field_number(
+    number: u64,
+    in active: Slice[u64],
+    in retired: Slice[u64]
+) -> bool {
+    if !valid_proto_field_number(number) {
+        return false;
+    }
+    for existing in active {
+        if existing == number {
+            return false;
+        }
+    }
+    for existing in retired {
+        if existing == number {
+            return false;
+        }
+    }
+    true
+}
+
+// The explicit-presence signing profile accepts tags in strictly increasing
+// order. This rejects duplicates as well as noncanonical ordering.
+pub fn canonical_proto_field_order(in numbers: Slice[u64]) -> bool {
+    let mut previous: u64 = 0;
+    for number in numbers {
+        if !valid_proto_field_number(number) || number <= previous {
+            return false;
+        }
+        previous = number;
+    }
+    true
+}
+
+// A generated declaration may use only effects declared by its generator
+// step and by the package. Empty rows therefore admit no effects.
+pub fn effects_confined(
+    in used: Slice[u64],
+    in declared: Slice[u64],
+    in ceiling: Slice[u64]
+) -> bool {
+    for effect in used {
+        let mut declared_here = false;
+        let mut allowed_here = false;
+        for candidate in declared {
+            if candidate == effect {
+                declared_here = true;
+            }
+        }
+        for candidate in ceiling {
+            if candidate == effect {
+                allowed_here = true;
+            }
+        }
+        if !declared_here || !allowed_here {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    fn test_proto_field_number_boundaries() -> bool {
+        !valid_proto_field_number(0)
+            && valid_proto_field_number(1)
+            && valid_proto_field_number(18999)
+            && !valid_proto_field_number(19000)
+            && !valid_proto_field_number(19999)
+            && valid_proto_field_number(20000)
+            && valid_proto_field_number(PROTO_MAX_FIELD_NUMBER)
+            && !valid_proto_field_number(536870912)
+    }
+
+    fn test_field_history() -> bool {
+        let mut active = ChunkSeq::new[u64]();
+        let mut retired = ChunkSeq::new[u64]();
+        active.push(3);
+        retired.push(7);
+        !fresh_proto_field_number(3, in active.as_slice(), in retired.as_slice())
+            && !fresh_proto_field_number(7, in active.as_slice(), in retired.as_slice())
+            && !fresh_proto_field_number(19000, in active.as_slice(), in retired.as_slice())
+            && fresh_proto_field_number(8, in active.as_slice(), in retired.as_slice())
+    }
+
+    fn test_effects_require_both_bounds() -> bool {
+        let mut used = ChunkSeq::new[u64]();
+        let mut declared = ChunkSeq::new[u64]();
+        let mut ceiling = ChunkSeq::new[u64]();
+        used.push(1);
+        declared.push(1);
+        if effects_confined(in used.as_slice(), in declared.as_slice(), in ceiling.as_slice()) {
+            return false;
+        }
+        ceiling.push(1);
+        if !effects_confined(in used.as_slice(), in declared.as_slice(), in ceiling.as_slice()) {
+            return false;
+        }
+        used.push(2);
+        ceiling.push(2);
+        !effects_confined(in used.as_slice(), in declared.as_slice(), in ceiling.as_slice())
+    }
+
+    fn test_canonical_field_order() -> bool {
+        let mut fields = ChunkSeq::new[u64]();
+        if !canonical_proto_field_order(in fields.as_slice()) {
+            return false;
+        }
+        fields.push(1);
+        fields.push(20000);
+        if !canonical_proto_field_order(in fields.as_slice()) {
+            return false;
+        }
+        fields.push(20000);
+        if canonical_proto_field_order(in fields.as_slice()) {
+            return false;
+        }
+        let mut descending = ChunkSeq::new[u64]();
+        descending.push(2);
+        descending.push(1);
+        !canonical_proto_field_order(in descending.as_slice())
+    }
+
+    fn test_empty_effect_row() -> bool {
+        let empty = ChunkSeq::new[u64]();
+        effects_confined(in empty.as_slice(), in empty.as_slice(), in empty.as_slice())
+    }
+}

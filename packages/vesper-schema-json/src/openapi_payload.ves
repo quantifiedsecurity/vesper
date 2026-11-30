@@ -1,0 +1,360 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{
+    JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
+};
+use self::openapi::{operations, response_statuses, response_for_status};
+use self::schema_emit::{emit_record};
+use self::typed_emit::{emit_typed_decoder};
+
+const ROOT: u64 = 0;
+const REF_OBJECT_TOKENS: u64 = 3;
+
+// Resolve an inline application/json response schema or one local $ref. A
+// reference object with siblings is rejected so their semantics cannot be
+// silently dropped; external references and chained refs are unsupported.
+fn response_schema(
+    in input: Slice[u8],
+    response: SourceRange,
+    budget: JsonBudget,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[SourceRange] {
+    if response.start > response.end || response.end > input.len() {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[response.start..response.end], limits) {
+        return Option::None;
+    }
+    match tok(in doc.tokens, ROOT).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let content = match lookup(
+        in doc,
+        in input[response.start..response.end],
+        ROOT,
+        in "content".as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match tok(in doc.tokens, content).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let media = match lookup(
+        in doc,
+        in input[response.start..response.end],
+        content,
+        in "application/json".as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match tok(in doc.tokens, media).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let schema = match lookup(
+        in doc,
+        in input[response.start..response.end],
+        media,
+        in "schema".as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema_token = tok(in doc.tokens, schema);
+    match schema_token.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in input[response.start..response.end],
+        schema,
+        in "$ref".as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reference {
+        Option::Some(index) => {
+            if schema_token.next != wrapping_add(schema, REF_OBJECT_TOKENS) {
+                return Option::None;
+            }
+            let text = match decoded_string(in doc, in input[response.start..response.end], index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            resolve_fragment(
+                in input,
+                in text.as_slice(),
+                budget,
+                max_reference_bytes,
+                max_pointer_steps
+            )
+        },
+        Option::None =>
+            Option::Some(SourceRange {
+                start: wrapping_add(response.start, schema_token.start),
+                end: wrapping_add(response.start, schema_token.end)
+            }),
+    }
+}
+
+// Compose the existing partial readers into an end-to-end declaration for a
+// selected response. This supports JSON OpenAPI 3.1, local single-hop refs,
+// and the boolean-only record subset; no transport or decoder is generated.
+pub fn emit_response_record(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    status: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let found = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let operation = match found.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, operation.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let response = match response_for_status(in statuses.as_slice(), status) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema = match response_schema(
+        in input,
+        response,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    emit_record(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+}
+
+// The corresponding typed decoder uses the same partial response/schema
+// resolution rules and the allocating boolean-only codec.
+pub fn emit_response_decoder(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    status: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let found = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let operation = match found.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, operation.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let response = match response_for_status(in statuses.as_slice(), status) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema = match response_schema(
+        in input,
+        response,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    emit_typed_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+}
+
+test {
+    fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
+        if fragment.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), fragment.len()), 1) {
+            if text[index..wrapping_add(index, fragment.len())].eq(in fragment) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_response_generates_typed_decoder() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}}}}}}}";
+        let output = match emit_response_decoder(
+            in input.as_bytes(),
+            in "Flag".as_bytes(),
+            budget(),
+            0,
+            200,
+            1,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in output.as_slice(), in "pub fn decode_Flag".as_bytes())
+    }
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 4096,
+            max_depth: 32,
+            max_tokens: 512,
+            max_string_bytes: 2048,
+            max_total_string_bytes: 4096,
+            max_work: 100000,
+            max_index_bytes: 65536
+        }
+    }
+
+    fn test_local_response_schema_to_vesper() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Flag\"}}}}}}}},\"components\":{\"schemas\":{\"Flag\":{\"type\":\"object\",\"properties\":{\"ready\":{\"type\":\"boolean\"}},\"required\":[\"ready\"]}}}}";
+        let expected = "pub copy struct SchemaFlag {\n    pub field_ready: bool,\n}\n";
+        match emit_response_record(
+            in input.as_bytes(),
+            in "Flag".as_bytes(),
+            budget(),
+            0,
+            200,
+            1,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            256
+        ) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_external_and_reference_siblings() -> bool {
+        let external = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"other.json#/S\"}}}}}}}}}";
+        let siblings = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/x\",\"type\":\"object\"}}}}}}}}}";
+        emit_response_record(
+            in external.as_bytes(),
+            in "R".as_bytes(),
+            budget(),
+            0,
+            200,
+            1,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            256
+        )
+            == Option::None
+            && emit_response_record(
+                in siblings.as_bytes(),
+                in "R".as_bytes(),
+                budget(),
+                0,
+                200,
+                1,
+                1,
+                1,
+                1,
+                1,
+                64,
+                4,
+                256
+            )
+                == Option::None
+    }
+
+    fn test_inline_schema_and_absent_status() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}}}}}}}";
+        let expected = "pub copy struct SchemaR {\n    pub field_ok: Option[bool],\n}\n";
+        let actual = match emit_response_record(
+            in input.as_bytes(),
+            in "R".as_bytes(),
+            budget(),
+            0,
+            200,
+            1,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            256
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        actual.as_slice().eq(in expected.as_bytes())
+            && emit_response_record(
+                in input.as_bytes(),
+                in "R".as_bytes(),
+                budget(),
+                0,
+                404,
+                1,
+                1,
+                1,
+                1,
+                1,
+                64,
+                4,
+                256
+            )
+                == Option::None
+    }
+}

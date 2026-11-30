@@ -1,0 +1,369 @@
+use self::{PROTO_MAX_FIELD_NUMBER, valid_proto_field_number};
+use self::proto_wire::{Varint};
+
+const VARINT_PAYLOAD: u8 = 127;
+const VARINT_CONTINUE: u8 = 128;
+const VARINT_BITS: u32 = 7;
+const VARINT_MAX_BYTES: u64 = 10;
+const VARINT_FINAL_INDEX: u64 = 9;
+const VARINT_FINAL_MAX: u8 = 1;
+const FIELD_NUMBER_SHIFT: u32 = 3;
+const WIRE_MASK: u64 = 7;
+const WIRE_VARINT: u64 = 0;
+const WIRE_FIXED64: u64 = 1;
+const WIRE_LENGTH: u64 = 2;
+const WIRE_FIXED32: u64 = 5;
+const FIXED64_BYTES: u64 = 8;
+const FIXED32_BYTES: u64 = 4;
+const MAX_WIRE_BYTES: u64 = 2147483647;
+
+// Offsets include the original key, length prefix, and value. Keeping the
+// exact bytes lets callers preserve unknown fields without canonicalizing them.
+pub copy struct RawField {
+    pub number: u64,
+    pub wire_type: u64,
+    pub start: u64,
+    pub end: u64,
+    pub known: bool,
+}
+
+// Unlike explicit-presence/1, the interoperability scanner accepts
+// non-minimal varints, while rejecting overflow and truncated input.
+fn read_varint(in bytes: Slice[u8], start: u64) -> Option[Varint] {
+    let mut value: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if index >= VARINT_MAX_BYTES {
+            return Option::None;
+        }
+        let pos = wrapping_add(start, index);
+        if pos < start {
+            return Option::None;
+        }
+        let byte = match bytes.try_get(pos) {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        let payload = byte & VARINT_PAYLOAD;
+        if index == VARINT_FINAL_INDEX && payload > VARINT_FINAL_MAX {
+            return Option::None;
+        }
+        value = value
+            | wrapping_shl_u64(widen_u64(payload), wrapping_mul(wrapping_u32(index), VARINT_BITS));
+        index = wrapping_add(index, 1);
+        if byte & VARINT_CONTINUE == 0 {
+            return Option::Some(Varint { value: value, next: wrapping_add(start, index) });
+        }
+    }
+}
+
+fn field_end(in bytes: Slice[u8], wire_type: u64, start: u64) -> Option[u64] {
+    if wire_type == WIRE_VARINT {
+        return match read_varint(in bytes, start) {
+            Option::Some(value) => Option::Some(value.next),
+            Option::None => Option::None,
+        };
+    }
+    let mut payload_start = start;
+    let size = if wire_type == WIRE_FIXED64 {
+        FIXED64_BYTES
+    } else if wire_type == WIRE_FIXED32 {
+        FIXED32_BYTES
+    } else if wire_type == WIRE_LENGTH {
+        let length = match read_varint(in bytes, start) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        payload_start = length.next;
+        length.value
+    } else {
+        // Legacy groups need matched end tags and a separate nesting budget.
+        return Option::None;
+    };
+    if payload_start > bytes.len()
+        || size > wrapping_sub(bytes.len(), payload_start)
+        || size > MAX_WIRE_BYTES
+    {
+        return Option::None;
+    }
+    Option::Some(wrapping_add(payload_start, size))
+}
+
+// This scans wire occurrences, including out-of-order and repeated tags, and
+// classifies them by number. It does not yet implement typed field decoding,
+// feature resolution, legacy groups, or the complete Editions profile.
+pub fn scan(
+    in bytes: Slice[u8],
+    in known_numbers: Slice[u64],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64
+) -> Option[ChunkSeq[RawField]] {
+    if bytes.len() > max_bytes || bytes.len() > MAX_WIRE_BYTES || known_numbers.len() > max_known {
+        return Option::None;
+    }
+    let mut previous: u64 = 0;
+    for number in known_numbers {
+        if number <= previous || !valid_proto_field_number(number) {
+            return Option::None;
+        }
+        previous = number;
+    }
+    let mut fields = ChunkSeq::new[RawField]();
+    let mut pos: u64 = 0;
+    loop {
+        if pos == bytes.len() {
+            break;
+        }
+        if fields.len() >= max_fields {
+            return Option::None;
+        }
+        let key = match read_varint(in bytes, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let number = wrapping_shr_u64(key.value, FIELD_NUMBER_SHIFT);
+        let wire_type = key.value & WIRE_MASK;
+        if number == 0 || number > PROTO_MAX_FIELD_NUMBER {
+            return Option::None;
+        }
+        let end = match field_end(in bytes, wire_type, key.next) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mut known = false;
+        for expected in known_numbers {
+            if expected == number {
+                known = true;
+                break;
+            }
+        }
+        fields.push(RawField {
+            number: number,
+            wire_type: wire_type,
+            start: pos,
+            end: end,
+            known: known
+        });
+        pos = end;
+    }
+    Option::Some(fields)
+}
+
+// Copy only unknown occurrences, preserving their original bytes and order.
+// The caller must keep the same schema when passing these bytes back to
+// append_unknown; typed message decoding remains a separate operation.
+pub fn extract_unknown(
+    in bytes: Slice[u8],
+    in known_numbers: Slice[u64],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64,
+    max_unknown_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let fields = match scan(in bytes, in known_numbers, max_bytes, max_fields, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    for field in fields.as_slice() {
+        if !field.known {
+            let size = wrapping_sub(field.end, field.start);
+            if output.len() > max_unknown_bytes
+                || size > wrapping_sub(max_unknown_bytes, output.len())
+            {
+                return Option::None;
+            }
+            output.extend(in bytes[field.start..field.end]);
+        }
+    }
+    Option::Some(output)
+}
+
+// Validate each supplied stream against the same schema before appending the
+// unknown occurrences. Typed values and singular/oneof rules are the caller's
+// responsibility; this validates wire framing and rejects known-tag smuggling.
+pub fn append_unknown(
+    in known_bytes: Slice[u8],
+    in unknown_bytes: Slice[u8],
+    in known_numbers: Slice[u64],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64
+) -> Option[ChunkSeq[u8]] {
+    if known_bytes.len() > max_bytes
+        || unknown_bytes.len() > wrapping_sub(max_bytes, known_bytes.len())
+        || known_bytes.len() > MAX_WIRE_BYTES
+        || unknown_bytes.len() > wrapping_sub(MAX_WIRE_BYTES, known_bytes.len())
+    {
+        return Option::None;
+    }
+    let known_fields = match scan(
+        in known_bytes,
+        in known_numbers,
+        max_bytes,
+        max_fields,
+        max_known
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in known_fields.as_slice() {
+        if !field.known {
+            return Option::None;
+        }
+    }
+    let unknown_fields = match scan(
+        in unknown_bytes,
+        in known_numbers,
+        max_bytes,
+        wrapping_sub(max_fields, known_fields.len()),
+        max_known
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in unknown_fields.as_slice() {
+        if field.known {
+            return Option::None;
+        }
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in known_bytes);
+    output.extend(in unknown_bytes);
+    Option::Some(output)
+}
+
+test {
+    fn test_unknown_fields_survive_known_field_update() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(16);
+        input.push(128);
+        input.push(0);
+        input.push(8);
+        input.push(1);
+        input.push(26);
+        input.push(1);
+        input.push(97);
+        let mut known = ChunkSeq::new[u64]();
+        known.push(1);
+        let unknown = match extract_unknown(in input.as_slice(), in known.as_slice(), 8, 3, 1, 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if unknown.len() != 6 || unknown.try_get(1) != Option::Some(128) {
+            return false;
+        }
+        let mut updated = ChunkSeq::new[u8]();
+        updated.push(8);
+        updated.push(2);
+        let result = match append_unknown(
+            in updated.as_slice(),
+            in unknown.as_slice(),
+            in known.as_slice(),
+            8,
+            3,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let again = match extract_unknown(in result.as_slice(), in known.as_slice(), 8, 3, 1, 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        again.as_slice().eq(in unknown.as_slice()) && result.try_get(1) == Option::Some(2)
+    }
+
+    fn test_unknown_preservation_rejects_limits_and_known_smuggling() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(16);
+        input.push(1);
+        let mut known = ChunkSeq::new[u64]();
+        known.push(1);
+        if extract_unknown(in input.as_slice(), in known.as_slice(), 2, 1, 1, 1) != Option::None {
+            return false;
+        }
+        let mut fake_unknown = ChunkSeq::new[u8]();
+        fake_unknown.push(8);
+        fake_unknown.push(1);
+        let empty = ChunkSeq::new[u8]();
+        append_unknown(
+            in empty.as_slice(),
+            in fake_unknown.as_slice(),
+            in known.as_slice(),
+            2,
+            1,
+            1
+        )
+            == Option::None
+            && append_unknown(
+                in empty.as_slice(),
+                in input.as_slice(),
+                in known.as_slice(),
+                1,
+                1,
+                1
+            )
+                == Option::None
+    }
+
+    fn test_out_of_order_and_unknown_bytes_preserved() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        // Unknown field 2 contains a non-minimal varint, then known field 1.
+        bytes.push(16);
+        bytes.push(128);
+        bytes.push(0);
+        bytes.push(8);
+        bytes.push(1);
+        let mut known = ChunkSeq::new[u64]();
+        known.push(1);
+        let fields = match scan(in bytes.as_slice(), in known.as_slice(), 5, 2, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (fields.try_get(0), fields.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                !a.known
+                    && a.number == 2
+                    && a.start == 0
+                    && a.end == 3
+                    && b.known
+                    && b.start == 3
+                    && b.end == 5,
+            _ => false,
+        }
+    }
+
+    fn test_truncated_unknown_and_budgets_rejected() -> bool {
+        let known = ChunkSeq::new[u64]();
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(10);
+        bytes.push(2);
+        bytes.push(97);
+        if scan(in bytes.as_slice(), in known.as_slice(), 3, 1, 0) != Option::None {
+            return false;
+        }
+        bytes.push(98);
+        if scan(in bytes.as_slice(), in known.as_slice(), 4, 0, 0) != Option::None {
+            return false;
+        }
+        scan(in bytes.as_slice(), in known.as_slice(), 4, 1, 0) != Option::None
+    }
+
+    fn test_rejects_groups_and_varint_overflow() -> bool {
+        let known = ChunkSeq::new[u64]();
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(11);
+        if scan(in bytes.as_slice(), in known.as_slice(), 16, 1, 0) != Option::None {
+            return false;
+        }
+        bytes.clear();
+        bytes.push(8);
+        for _ in 0..9 {
+            bytes.push(255);
+        }
+        bytes.push(2);
+        scan(in bytes.as_slice(), in known.as_slice(), 16, 1, 0) == Option::None
+    }
+}

@@ -1,0 +1,593 @@
+use self::derivation::{Span, Setting, Input, encode};
+use self::keys::{hash_derivation_encoding};
+use self::paths::{valid_guest_mount, source_under_mount};
+
+const OUTPUT_ARTIFACT: u8 = 3;
+const SOURCE_DOMAIN: u8 = 1;
+const ARTIFACT_DOMAIN: u8 = 3;
+const BLOB_KIND: u8 = 1;
+const TREE_KIND: u8 = 2;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const MAX_USER_OPTIONS: u64 = 4096;
+const MAX_MOUNTS: u64 = 4096;
+const OBJECT_ID_BYTES: u64 = 34;
+
+// Frozen option names in the existing Loom build-key schema. Values and input
+// IDs are still supplied by the caller, which must snapshot and verify them.
+fn required_names() -> ChunkSeq[String] {
+    let mut names = ChunkSeq::new[String]();
+    names.push("builder.source");
+    names.push("cas.source");
+    names.push("determinism.monotonic-ns");
+    names.push("determinism.random-seed");
+    names.push("determinism.wall-clock-ns");
+    names.push("engine.dependencies");
+    names.push("engine.host-target");
+    names.push("engine.rustc");
+    names.push("limits.fuel");
+    names.push("limits.max-instances");
+    names.push("limits.max-memories");
+    names.push("limits.max-memory-bytes");
+    names.push("limits.max-output-bytes");
+    names.push("limits.max-output-entries");
+    names.push("limits.max-stdio-bytes");
+    names.push("limits.max-table-elements");
+    names.push("limits.max-tables");
+    names.push("limits.transport.max-diagnostics");
+    names.push("limits.transport.max-scopes-per-token");
+    names.push("limits.transport.max-text-bytes");
+    names.push("limits.transport.max-tokens");
+    names.push("limits.transport.max-total-scopes");
+    names.push("limits.wall-clock-backstop-ns");
+    names.push("sandbox.protocol");
+    names.push("sandbox.source");
+    names.push("sandbox.wit-blake3");
+    names.push("sandbox.wit-package");
+    names.push("vlb.key-schema");
+    names.push("vlb.network");
+    names.push("vlb.request-version");
+    names.push("vlb.step");
+    names
+}
+
+fn value_for(in text: Slice[u8], in settings: Slice[Setting], in key: Slice[u8]) -> Option[Span] {
+    for item in settings {
+        if text[item.key.start..item.key.end].eq(in key) {
+            return Option::Some(item.value);
+        }
+    }
+    Option::None
+}
+
+fn equals(in text: Slice[u8], span: Span, in value: Slice[u8]) -> bool {
+    text[span.start..span.end].eq(in value)
+}
+
+fn fixed_option(
+    in text: Slice[u8],
+    in settings: Slice[Setting],
+    in key: Str,
+    in value: Str
+) -> bool {
+    match value_for(in text, in settings, in key.as_bytes()) {
+        Option::Some(span) => equals(in text, span, in value.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn numeric(in bytes: Slice[u8]) -> bool {
+    if bytes.len() == 0 {
+        return false;
+    }
+    for byte in bytes {
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            return false;
+        }
+    }
+    if bytes.len() > 1 && bytes.try_get(0) == Option::Some(ASCII_ZERO) {
+        return false;
+    }
+    true
+}
+
+fn has_prefix(in bytes: Slice[u8], in prefix: Slice[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[0..prefix.len()].eq(in prefix)
+}
+
+fn user_key(in text: Slice[u8], key: Span) -> bool {
+    let prefix = "user.";
+    let len = wrapping_sub(key.end, key.start);
+    len >= prefix.len()
+        && text[key.start..wrapping_add(key.start, prefix.len())].eq(in prefix.as_bytes())
+}
+
+fn user_entry_matches(in text: Slice[u8], keyed: Setting, source: Setting) -> bool {
+    let prefix = "user.";
+    user_key(in text, keyed.key)
+        && text[wrapping_add(keyed.key.start, prefix.len())..keyed.key.end]
+            .eq(in text[source.key.start..source.key.end])
+        && text[keyed.value.start..keyed.value.end]
+            .eq(in text[source.value.start..source.value.end])
+}
+
+// Match both directions: omitted, extra, duplicate, and altered user options
+// must never produce a reusable derivation key.
+fn user_options_match(
+    in text: Slice[u8],
+    in settings: Slice[Setting],
+    in options: Slice[Setting]
+) -> bool {
+    let mut keyed_count: u64 = 0;
+    for setting in settings {
+        if user_key(in text, setting.key) {
+            keyed_count = wrapping_add(keyed_count, 1);
+            let mut found = false;
+            for option in options {
+                if user_entry_matches(in text, setting, option) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    if keyed_count != options.len() {
+        return false;
+    }
+    for option in options {
+        let mut found = false;
+        for setting in settings {
+            if user_entry_matches(in text, setting, option) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn mount_name_matches(in text: Slice[u8], keyed: Span, expected: Span) -> bool {
+    let prefix = "mount:";
+    let len = wrapping_sub(keyed.end, keyed.start);
+    len > prefix.len()
+        && text[keyed.start..wrapping_add(keyed.start, prefix.len())].eq(in prefix.as_bytes())
+        && text[wrapping_add(keyed.start, prefix.len())..keyed.end]
+            .eq(in text[expected.start..expected.end])
+}
+
+fn same_object(in ids: Slice[u8], a: u64, b: u64) -> bool {
+    ids[a..wrapping_add(a, OBJECT_ID_BYTES)].eq(in ids[b..wrapping_add(b, OBJECT_ID_BYTES)])
+}
+
+// Inputs are validated by the canonical encoder before this check; expected
+// mount spans and IDs are checked by `key` before calling it.
+fn mounts_match(
+    in text: Slice[u8],
+    in inputs: Slice[Input],
+    in mounts: Slice[Input],
+    in ids: Slice[u8]
+) -> bool {
+    let mut count: u64 = 0;
+    for input in inputs {
+        let prefix = "mount:";
+        let len = wrapping_sub(input.name.end, input.name.start);
+        if len >= prefix.len()
+            && text[input.name.start..wrapping_add(input.name.start, prefix.len())]
+                .eq(in prefix.as_bytes())
+        {
+            count = wrapping_add(count, 1);
+            let mut found = false;
+            for mount in mounts {
+                if mount_name_matches(in text, input.name, mount.name)
+                    && same_object(in ids, input.object_offset, mount.object_offset)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    if count != mounts.len() {
+        return false;
+    }
+    for mount in mounts {
+        let mut found = false;
+        for input in inputs {
+            if mount_name_matches(in text, input.name, mount.name)
+                && same_object(in ids, input.object_offset, mount.object_offset)
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+// Reject missing identity, policy, and resource fields before building a key.
+// Source digests, the invocation and mount IDs must be produced and verified
+// by the eventual snapshot/runner; this function does not perform any I/O.
+pub fn key(
+    builder_version: Span,
+    target: Option[Span],
+    in text: Slice[u8],
+    in settings: Slice[Setting],
+    in user_options: Slice[Setting],
+    in inputs: Slice[Input],
+    in mounts: Slice[Input],
+    in ids: Slice[u8],
+    max_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    // Append the fixed builder name to a private buffer so its span is not a
+    // caller-controlled label. Other spans retain their original offsets.
+    let mut all_text = ChunkSeq::new[u8]();
+    if text.len() > max_bytes
+        || user_options.len() > MAX_USER_OPTIONS
+        || mounts.len() > MAX_MOUNTS
+    {
+        return Option::None;
+    }
+    if builder_version.start > builder_version.end || builder_version.end > text.len() {
+        return Option::None;
+    }
+    match target {
+        Option::Some(span) => if span.start > span.end || span.end > text.len() {
+            return Option::None;
+        },
+        Option::None => (),
+    }
+    for item in settings {
+        if item.key.start > item.key.end
+            || item.key.end > text.len()
+            || item.value.start > item.value.end
+            || item.value.end > text.len()
+        {
+            return Option::None;
+        }
+    }
+    for item in user_options {
+        if item.key.start >= item.key.end
+            || item.key.end > text.len()
+            || item.value.start > item.value.end
+            || item.value.end > text.len()
+        {
+            return Option::None;
+        }
+    }
+    for item in inputs {
+        if item.name.start > item.name.end || item.name.end > text.len() {
+            return Option::None;
+        }
+    }
+    let mut mount_index: u64 = 0;
+    for mount in mounts {
+        if mount.name.start > mount.name.end || mount.name.end > text.len() {
+            return Option::None;
+        }
+        if !valid_guest_mount(in text[mount.name.start..mount.name.end]) {
+            return Option::None;
+        }
+        let end = wrapping_add(mount.object_offset, OBJECT_ID_BYTES);
+        if end < mount.object_offset || end > ids.len() {
+            return Option::None;
+        }
+        if ids.try_get(mount.object_offset) != Option::Some(SOURCE_DOMAIN)
+            || ids.try_get(wrapping_add(mount.object_offset, 1)) != Option::Some(TREE_KIND)
+        {
+            return Option::None;
+        }
+        let mut previous_index: u64 = 0;
+        for prior in mounts {
+            if previous_index == mount_index {
+                break;
+            }
+            if text[mount.name.start..mount.name.end].eq(in text[prior.name.start..prior.name.end])
+                || source_under_mount(
+                    in text[mount.name.start..mount.name.end],
+                    in text[prior.name.start..prior.name.end]
+                )
+                || source_under_mount(
+                    in text[prior.name.start..prior.name.end],
+                    in text[mount.name.start..mount.name.end]
+                )
+            {
+                return Option::None;
+            }
+            previous_index = wrapping_add(previous_index, 1);
+        }
+        mount_index = wrapping_add(mount_index, 1);
+    }
+    all_text.extend(in text);
+    let builder_start = all_text.len();
+    all_text.extend(in "vesper-loom-build".as_bytes());
+    let builder = Span { start: builder_start, end: all_text.len() };
+    let encoded = match encode(
+        OUTPUT_ARTIFACT,
+        builder,
+        builder_version,
+        target,
+        in all_text.as_slice(),
+        in settings,
+        in inputs,
+        in ids,
+        max_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !user_options_match(in text, in settings, in user_options) {
+        return Option::None;
+    }
+    if !mounts_match(in text, in inputs, in mounts, in ids) {
+        return Option::None;
+    }
+    let names = required_names();
+    for name in names {
+        let span = match value_for(in text, in settings, in name.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = text[span.start..span.end];
+        if value.len() == 0 || value.eq(in "unknown".as_bytes()) {
+            return Option::None;
+        }
+        if (has_prefix(in name.as_bytes(), in "limits".as_bytes())
+            || name.as_bytes().eq(in "sandbox.protocol".as_bytes()))
+            && !numeric(in value)
+        {
+            return Option::None;
+        }
+    }
+    if !fixed_option(in all_text.as_slice(), in settings, in "vlb.key-schema", in "1")
+        || !fixed_option(in all_text.as_slice(), in settings, in "vlb.request-version", in "1")
+        || !fixed_option(in all_text.as_slice(), in settings, in "vlb.step", in "build-script")
+        || !fixed_option(in all_text.as_slice(), in settings, in "vlb.network", in "denied")
+        || !fixed_option(in all_text.as_slice(), in settings, in "determinism.monotonic-ns", in "0")
+        || !fixed_option(in all_text.as_slice(), in settings, in "determinism.random-seed", in "0")
+        || !fixed_option(
+            in all_text.as_slice(),
+            in settings,
+            in "determinism.wall-clock-ns",
+            in "0"
+        )
+    {
+        return Option::None;
+    }
+    let mut component = false;
+    let mut invocation = false;
+    for item in inputs {
+        let name = text[item.name.start..item.name.end];
+        let domain = ids.try_get(item.object_offset);
+        let kind = ids.try_get(wrapping_add(item.object_offset, 1));
+        if name.eq(in "component".as_bytes()) {
+            if domain != Option::Some(ARTIFACT_DOMAIN) || kind != Option::Some(BLOB_KIND) {
+                return Option::None;
+            }
+            component = true;
+        } else if name.eq(in "invocation".as_bytes()) {
+            if domain != Option::Some(SOURCE_DOMAIN) || kind != Option::Some(BLOB_KIND) {
+                return Option::None;
+            }
+            invocation = true;
+        } else {
+            let prefix = "mount:";
+            if name.len() <= prefix.len()
+                || !name[0..prefix.len()].eq(in prefix.as_bytes())
+                || !valid_guest_mount(in name[prefix.len()..name.len()])
+                || domain != Option::Some(SOURCE_DOMAIN)
+                || kind != Option::Some(TREE_KIND)
+            {
+                return Option::None;
+            }
+        }
+    }
+    if !component || !invocation {
+        return Option::None;
+    }
+    hash_derivation_encoding(in encoded.as_slice(), max_bytes)
+}
+
+test {
+    fn test_mounts_match_paths_and_digests() -> bool {
+        let text = "mount:/in/a/in/a";
+        let mut inputs = ChunkSeq::new[Input]();
+        inputs.push(Input { name: Span { start: 0, end: 11 }, object_offset: 0 });
+        let mut mounts = ChunkSeq::new[Input]();
+        mounts.push(Input { name: Span { start: 11, end: 16 }, object_offset: 34 });
+        let mut ids = ChunkSeq::new[u8]();
+        ids.resize(68, 0);
+        ids.try_set(0, SOURCE_DOMAIN);
+        ids.try_set(1, TREE_KIND);
+        ids.try_set(34, SOURCE_DOMAIN);
+        ids.try_set(35, TREE_KIND);
+        if !mounts_match(
+            in text.as_bytes(),
+            in inputs.as_slice(),
+            in mounts.as_slice(),
+            in ids.as_slice()
+        ) {
+            return false;
+        }
+        ids.try_set(36, 1);
+        if mounts_match(
+            in text.as_bytes(),
+            in inputs.as_slice(),
+            in mounts.as_slice(),
+            in ids.as_slice()
+        ) {
+            return false;
+        }
+        ids.try_set(36, 0);
+        mounts.clear();
+        !mounts_match(
+            in text.as_bytes(),
+            in inputs.as_slice(),
+            in mounts.as_slice(),
+            in ids.as_slice()
+        )
+    }
+
+    fn test_user_option_completeness() -> bool {
+        let text = "user.foofoovalbaduser.";
+        let mut settings = ChunkSeq::new[Setting]();
+        settings
+            .push(Setting { key: Span { start: 0, end: 8 }, value: Span { start: 11, end: 14 } });
+        let mut options = ChunkSeq::new[Setting]();
+        options
+            .push(Setting { key: Span { start: 8, end: 11 }, value: Span { start: 11, end: 14 } });
+        if !user_options_match(in text.as_bytes(), in settings.as_slice(), in options.as_slice()) {
+            return false;
+        }
+        options.try_set(
+            0,
+            Setting { key: Span { start: 8, end: 11 }, value: Span { start: 14, end: 17 } }
+        );
+        if user_options_match(in text.as_bytes(), in settings.as_slice(), in options.as_slice()) {
+            return false;
+        }
+        options.try_set(
+            0,
+            Setting { key: Span { start: 8, end: 11 }, value: Span { start: 11, end: 14 } }
+        );
+        options
+            .push(Setting { key: Span { start: 8, end: 11 }, value: Span { start: 11, end: 14 } });
+        if user_options_match(in text.as_bytes(), in settings.as_slice(), in options.as_slice()) {
+            return false;
+        }
+        options.clear();
+        settings.clear();
+        settings.push(Setting {
+            key: Span { start: 17, end: 22 },
+            value: Span { start: 11, end: 14 }
+        });
+        !user_options_match(in text.as_bytes(), in settings.as_slice(), in options.as_slice())
+    }
+
+    fn test_limit_decimal_spelling() -> bool {
+        let zero = "0";
+        let valid = "12345";
+        let leading = "01";
+        let negative = "-1";
+        numeric(in zero.as_bytes())
+            && numeric(in valid.as_bytes())
+            && !numeric(in leading.as_bytes())
+            && !numeric(in negative.as_bytes())
+    }
+
+    fn add(inout text: ChunkSeq[u8], in value: Str) -> Span {
+        let start = text.len();
+        text.extend(in value.as_bytes());
+        Span { start: start, end: text.len() }
+    }
+
+    fn test_complete_key_changes_with_component() -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        let version = add(inout text, in "1.0");
+        let names = required_names();
+        let mut settings = ChunkSeq::new[Setting]();
+        let mut user_options = ChunkSeq::new[Setting]();
+        for name in names {
+            if name.as_bytes().eq(in "vlb.key-schema".as_bytes()) {
+                let keyed_name = add(inout text, in "user.profile");
+                let option_name = add(inout text, in "profile");
+                let option_value = add(inout text, in "explicit-presence/1");
+                settings.push(Setting { key: keyed_name, value: option_value });
+                user_options.push(Setting { key: option_name, value: option_value });
+            }
+            let key_span = add(inout text, in name.as_str());
+            let value = if name.as_bytes().eq(in "vlb.network".as_bytes()) {
+                "denied"
+            } else if name.as_bytes().eq(in "vlb.step".as_bytes()) {
+                "build-script"
+            } else if has_prefix(in name.as_bytes(), in "determinism".as_bytes()) {
+                "0"
+            } else {
+                "1"
+            };
+            let value_span = add(inout text, in value.as_str());
+            settings.push(Setting { key: key_span, value: value_span });
+        }
+        let component = add(inout text, in "component");
+        let invocation = add(inout text, in "invocation");
+        let mut inputs = ChunkSeq::new[Input]();
+        let mounts = ChunkSeq::new[Input]();
+        inputs.push(Input { name: component, object_offset: 0 });
+        inputs.push(Input { name: invocation, object_offset: 34 });
+        let mut ids = ChunkSeq::new[u8]();
+        ids.resize(68, 0);
+        ids.try_set(0, ARTIFACT_DOMAIN);
+        ids.try_set(1, BLOB_KIND);
+        ids.try_set(34, SOURCE_DOMAIN);
+        ids.try_set(35, BLOB_KIND);
+        let first = match key(
+            version,
+            Option::None,
+            in text.as_slice(),
+            in settings.as_slice(),
+            in user_options.as_slice(),
+            in inputs.as_slice(),
+            in mounts.as_slice(),
+            in ids.as_slice(),
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        ids.try_set(2, 1);
+        let second = match key(
+            version,
+            Option::None,
+            in text.as_slice(),
+            in settings.as_slice(),
+            in user_options.as_slice(),
+            in inputs.as_slice(),
+            in mounts.as_slice(),
+            in ids.as_slice(),
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        !first.as_slice().eq(in second.as_slice())
+    }
+
+    fn test_incomplete_key_rejected() -> bool {
+        let text = "vcomponentinvocation";
+        let settings = ChunkSeq::new[Setting]();
+        let user_options = ChunkSeq::new[Setting]();
+        let mut inputs = ChunkSeq::new[Input]();
+        let mounts = ChunkSeq::new[Input]();
+        inputs.push(Input { name: Span { start: 1, end: 10 }, object_offset: 0 });
+        inputs.push(Input { name: Span { start: 10, end: 20 }, object_offset: 34 });
+        let mut ids = ChunkSeq::new[u8]();
+        ids.resize(68, 0);
+        ids.try_set(0, ARTIFACT_DOMAIN);
+        ids.try_set(1, BLOB_KIND);
+        ids.try_set(34, SOURCE_DOMAIN);
+        ids.try_set(35, BLOB_KIND);
+        key(
+            Span { start: 0, end: 1 },
+            Option::None,
+            in text.as_bytes(),
+            in settings.as_slice(),
+            in user_options.as_slice(),
+            in inputs.as_slice(),
+            in mounts.as_slice(),
+            in ids.as_slice(),
+            4096
+        )
+            == Option::None
+    }
+}

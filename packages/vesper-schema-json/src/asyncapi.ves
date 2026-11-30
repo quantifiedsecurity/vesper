@@ -1,0 +1,532 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{
+    JsonBudget, Family, SourceRange, classify, parsed, lookup, lookup_checked, decoded_string,
+    resolve_fragment
+};
+
+const ROOT: u64 = 0;
+
+pub copy enum AsyncAction {
+    Send,
+    Receive,
+}
+
+pub copy struct AsyncOperation {
+    pub action: AsyncAction,
+    pub operation_name: SourceRange,
+    pub channel: SourceRange,
+    // A raw operation-level messages array; callers must resolve and validate
+    // every entry against the channel before using a selected message.
+    pub message_selection: Option[SourceRange],
+}
+
+// String ranges include their JSON quotes. A missing or null address means
+// the address is determined at runtime; an empty string remains present.
+pub copy struct AsyncChannel {
+    pub name: SourceRange,
+    pub object: SourceRange,
+    pub address: Option[SourceRange],
+}
+
+pub copy struct ChannelMessage {
+    pub name: SourceRange,
+    pub object: SourceRange,
+    pub schema_format: Option[SourceRange],
+}
+
+// Read inline channel message entries and optional schemaFormat strings.
+// References are rejected until reference resolution is wired into message
+// lowering. The payload and protocol bindings are not validated here.
+pub fn channel_messages(
+    in input: Slice[u8],
+    channel: SourceRange,
+    budget: JsonBudget,
+    max_messages: u64
+) -> Option[ChunkSeq[ChannelMessage]] {
+    if channel.start > channel.end || channel.end > input.len() {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[channel.start..channel.end], limits) {
+        return Option::None;
+    }
+    match tok(in doc.tokens, ROOT).kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let (checked, messages_index) = lookup_checked(
+        in doc,
+        in input[channel.start..channel.end],
+        ROOT,
+        in "messages".as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[ChannelMessage]();
+    let messages_index = match messages_index {
+        Option::Some(value) => value,
+        Option::None => return Option::Some(result),
+    };
+    let messages = tok(in doc.tokens, messages_index);
+    match messages.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let mut index = wrapping_add(messages_index, 1);
+    loop {
+        if index >= messages.next {
+            break;
+        }
+        if result.len() >= max_messages {
+            return Option::None;
+        }
+        let name = tok(in doc.tokens, index);
+        let value_index = wrapping_add(index, 1);
+        let value = tok(in doc.tokens, value_index);
+        match value.kind {
+            Kind::Object => {},
+            _ => return Option::None,
+        }
+        let (ref_ok, reference) = lookup_checked(
+            in doc,
+            in input[channel.start..channel.end],
+            value_index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        );
+        if !ref_ok || reference != Option::None {
+            return Option::None;
+        }
+        let (format_ok, format_index) = lookup_checked(
+            in doc,
+            in input[channel.start..channel.end],
+            value_index,
+            in "schemaFormat".as_bytes(),
+            budget.max_work
+        );
+        if !format_ok {
+            return Option::None;
+        }
+        let format = match format_index {
+            Option::Some(found) => {
+                let item = tok(in doc.tokens, found);
+                match item.kind {
+                    Kind::String =>
+                        Option::Some(SourceRange {
+                            start: wrapping_add(channel.start, item.start),
+                            end: wrapping_add(channel.start, item.end)
+                        }),
+                    _ => return Option::None,
+                }
+            },
+            Option::None => Option::None,
+        };
+        result.push(ChannelMessage {
+            name: SourceRange {
+                start: wrapping_add(channel.start, name.start),
+                end: wrapping_add(channel.start, name.end)
+            },
+            object: SourceRange {
+                start: wrapping_add(channel.start, value.start),
+                end: wrapping_add(channel.start, value.end)
+            },
+            schema_format: format
+        });
+        index = value.next;
+    }
+    Option::Some(result)
+}
+
+fn read_channels(
+    in doc: Doc,
+    in input: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64
+) -> Option[ChunkSeq[AsyncChannel]] {
+    let channels_index = match lookup(
+        in doc,
+        in input,
+        ROOT,
+        in "channels".as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let channels = tok(in doc.tokens, channels_index);
+    match channels.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let mut result = ChunkSeq::new[AsyncChannel]();
+    let mut index = wrapping_add(channels_index, 1);
+    loop {
+        if index >= channels.next {
+            break;
+        }
+        if result.len() >= max_channels {
+            return Option::None;
+        }
+        let name = tok(in doc.tokens, index);
+        let value_index = wrapping_add(index, 1);
+        let value = tok(in doc.tokens, value_index);
+        match value.kind {
+            Kind::Object => {},
+            _ => return Option::None,
+        }
+        let (checked, reference) = lookup_checked(
+            in doc,
+            in input,
+            value_index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        );
+        if !checked || reference != Option::None {
+            return Option::None;
+        }
+        let (address_checked, address_index) = lookup_checked(
+            in doc,
+            in input,
+            value_index,
+            in "address".as_bytes(),
+            budget.max_work
+        );
+        if !address_checked {
+            return Option::None;
+        }
+        let address = match address_index {
+            Option::Some(found) => {
+                let address_token = tok(in doc.tokens, found);
+                match address_token.kind {
+                    Kind::String =>
+                        Option::Some(SourceRange {
+                            start: address_token.start,
+                            end: address_token.end
+                        }),
+                    Kind::Null => Option::None,
+                    _ => return Option::None,
+                }
+            },
+            Option::None => Option::None,
+        };
+        result.push(AsyncChannel {
+            name: SourceRange { start: name.start, end: name.end },
+            object: SourceRange { start: value.start, end: value.end },
+            address: address
+        });
+        index = value.next;
+    }
+    Option::Some(result)
+}
+
+// Extract channel names, objects and optional addresses, without validating
+// channel messages, bindings, parameters, or external references.
+pub fn channels(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64
+) -> Option[ChunkSeq[AsyncChannel]] {
+    if classify(in input, budget) != Option::Some(Family::AsyncApi30) {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    read_channels(in doc, in input, budget, max_channels)
+}
+
+// Extract a bounded subset of AsyncAPI 3.0 operations whose `channel` is a
+// local reference to an object directly in `channels`. This does not validate
+// message selections, protocol bindings, external references, YAML, or produce
+// code. Operation-level message selections are returned for later validation.
+pub fn operations(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64,
+    max_operations: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> Option[ChunkSeq[AsyncOperation]] {
+    if classify(in input, budget) != Option::Some(Family::AsyncApi30) {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    let channel_ranges = match read_channels(in doc, in input, budget, max_channels) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let operations_index = match lookup(
+        in doc,
+        in input,
+        ROOT,
+        in "operations".as_bytes(),
+        budget.max_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let items = tok(in doc.tokens, operations_index);
+    match items.kind {
+        Kind::Object => {},
+        _ => return Option::None,
+    }
+    let mut result = ChunkSeq::new[AsyncOperation]();
+    let mut index = wrapping_add(operations_index, 1);
+    loop {
+        if index >= items.next {
+            break;
+        }
+        if result.len() >= max_operations {
+            return Option::None;
+        }
+        let name = tok(in doc.tokens, index);
+        let operation_index = wrapping_add(index, 1);
+        let operation = tok(in doc.tokens, operation_index);
+        match operation.kind {
+            Kind::Object => {},
+            _ => return Option::None,
+        }
+        let (messages_checked, selected_messages) = lookup_checked(
+            in doc,
+            in input,
+            operation_index,
+            in "messages".as_bytes(),
+            budget.max_work
+        );
+        if !messages_checked {
+            return Option::None;
+        }
+        let message_selection = match selected_messages {
+            Option::Some(selected_index) => {
+                let selected = tok(in doc.tokens, selected_index);
+                match selected.kind {
+                    Kind::Array =>
+                        Option::Some(SourceRange { start: selected.start, end: selected.end }),
+                    _ => return Option::None,
+                }
+            },
+            Option::None => Option::None,
+        };
+        let action_index = match lookup(
+            in doc,
+            in input,
+            operation_index,
+            in "action".as_bytes(),
+            budget.max_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let action_text = match decoded_string(in doc, in input, action_index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let action = if action_text.as_slice().eq(in "send".as_bytes()) {
+            AsyncAction::Send
+        } else if action_text.as_slice().eq(in "receive".as_bytes()) {
+            AsyncAction::Receive
+        } else {
+            return Option::None;
+        };
+        let channel_ref_index = match lookup(
+            in doc,
+            in input,
+            operation_index,
+            in "channel".as_bytes(),
+            budget.max_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let channel_ref = tok(in doc.tokens, channel_ref_index);
+        match channel_ref.kind {
+            Kind::Object => {},
+            _ => return Option::None,
+        }
+        let ref_index = match lookup(
+            in doc,
+            in input,
+            channel_ref_index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let reference = match decoded_string(in doc, in input, ref_index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let channel = match resolve_fragment(
+            in input,
+            in reference.as_slice(),
+            budget,
+            max_reference_bytes,
+            max_pointer_steps
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mut found = false;
+        for declared in channel_ranges.as_slice() {
+            if declared.object.start == channel.start && declared.object.end == channel.end {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+        result.push(AsyncOperation {
+            action: action,
+            operation_name: SourceRange { start: name.start, end: name.end },
+            channel: channel,
+            message_selection: message_selection
+        });
+        index = operation.next;
+    }
+    Option::Some(result)
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_channel_message_schema_format() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"orders\":{\"messages\":{\"created\":{\"schemaFormat\":\"application/schema+json;version=2020-12\"},\"updated\":{}}}}}";
+        let items = match channels(in input.as_bytes(), budget(), 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let channel = match items.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let messages = match channel_messages(in input.as_bytes(), channel.object, budget(), 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (messages.try_get(0), messages.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                messages.len() == 2
+                    && a.schema_format != Option::None
+                    && b.schema_format == Option::None,
+            _ => false,
+        }
+    }
+
+    fn test_channel_message_rejects_refs_and_bad_format() -> bool {
+        let reference = "{\"messages\":{\"x\":{\"$ref\":\"#/components/messages/X\"}}}";
+        let bad = "{\"messages\":{\"x\":{\"schemaFormat\":42}}}";
+        channel_messages(
+            in reference.as_bytes(),
+            SourceRange { start: 0, end: reference.len() },
+            budget(),
+            1
+        )
+            == Option::None
+            && channel_messages(
+                in bad.as_bytes(),
+                SourceRange { start: 0, end: bad.len() },
+                budget(),
+                1
+            )
+                == Option::None
+    }
+
+    fn test_extracts_optional_channel_addresses() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{\"address\":\"orders/{id}\"},\"b\":{\"address\":null},\"c\":{\"address\":\"\"},\"d\":{}}}";
+        let result = match channels(in input.as_bytes(), budget(), 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (result.try_get(0), result.try_get(1), result.try_get(2), result.try_get(3)) {
+            (Option::Some(a), Option::Some(b), Option::Some(c), Option::Some(d)) =>
+                a.address != Option::None
+                    && b.address == Option::None
+                    && c.address != Option::None
+                    && d.address == Option::None,
+            _ => false,
+        }
+    }
+
+    fn test_rejects_invalid_channel_addresses() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{\"address\":7}}}";
+        let reference = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{\"$ref\":\"#/x\"}}}";
+        channels(in input.as_bytes(), budget(), 1) == Option::None
+            && channels(in reference.as_bytes(), budget(), 1) == Option::None
+    }
+
+    fn test_collects_send_and_receive() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"orders/event\":{\"address\":\"orders\"}},\"operations\":{\"publish\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/orders~1event\"}},\"consume\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/orders~1event\"}}}}";
+        let ops = match operations(in input.as_bytes(), budget(), 1, 2, 64, 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match (ops.try_get(0), ops.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                ops.len() == 2
+                    && a.action == AsyncAction::Send
+                    && b.action == AsyncAction::Receive
+                    && a.channel.start == b.channel.start,
+            _ => false,
+        }
+    }
+
+    fn test_rejects_wrong_target_and_invalid_action() -> bool {
+        let wrong = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/operations/x\"}}}}";
+        let bad_action = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"publish\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        operations(in wrong.as_bytes(), budget(), 1, 1, 64, 4) == Option::None
+            && operations(in bad_action.as_bytes(), budget(), 1, 1, 64, 4) == Option::None
+    }
+
+    fn test_channel_operation_and_reference_budgets() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"a\":{}},\"operations\":{\"x\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/a\"}}}}";
+        operations(in input.as_bytes(), budget(), 0, 1, 64, 4) == Option::None
+            && operations(in input.as_bytes(), budget(), 1, 0, 64, 4) == Option::None
+            && operations(in input.as_bytes(), budget(), 1, 1, 2, 4) == Option::None
+    }
+}

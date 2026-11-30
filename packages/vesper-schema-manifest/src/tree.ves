@@ -1,0 +1,378 @@
+use self::derivation::{Span};
+use self::keys::{hash_source_tree_encoding, source_blob_digest};
+
+pub const MAX_ENTRIES: u64 = 1048576;
+const MAX_NAME_BYTES: u64 = 255;
+const DIGEST_BYTES: u64 = 32;
+const HEADER_BYTES: u64 = 16;
+const ENTRY_FIXED_BYTES: u64 = 43;
+const FILE_KIND: u8 = 1;
+const EXECUTABLE_KIND: u8 = 2;
+const DIRECTORY_KIND: u8 = 3;
+const UPPERCASE_DELTA: u8 = 32;
+const BYTE_BITS: u64 = 8;
+const U16_BYTES: u64 = 2;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+const HEX_NIBBLE_BITS: u32 = 4;
+const HEX_NIBBLE_MASK: u8 = 15;
+
+enum Ascii: _ {
+    Space = 32,
+    Dot = 46,
+    Zero = 48,
+    Nine = 57,
+    A = 65,
+    C = 67,
+    L = 76,
+    M = 77,
+    N = 78,
+    O = 79,
+    P = 80,
+    R = 82,
+    T = 84,
+    U = 85,
+    X = 88,
+    UpperZ = 90,
+    LowerA = 97,
+    LowerZ = 122,
+    Delete = 127,
+}
+
+pub copy struct Entry {
+    pub name: Span,
+    pub kind: u8,
+    pub digest_offset: u64,
+    pub size: u64,
+}
+
+fn upper(byte: u8) -> u8 {
+    if byte >= Ascii::LowerA && byte <= Ascii::LowerZ {
+        wrapping_sub(byte, UPPERCASE_DELTA)
+    } else {
+        byte
+    }
+}
+
+fn get(in data: Slice[u8], index: u64) -> u8 {
+    match data.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => 0
+    }
+}
+
+// Deliberately restrict to ASCII until Unicode case folding is available in
+// this path. This is narrower than the CAS format and rejects rather than
+// misidentifying a name on a case-insensitive host.
+fn valid_name(in name: Slice[u8]) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME_BYTES {
+        return false;
+    }
+    let last = get(in name, wrapping_sub(name.len(), 1));
+    if last == Ascii::Dot || last == Ascii::Space {
+        return false;
+    }
+    let forbidden = "<>:\"/\\|?*";
+    for byte in name {
+        if byte < Ascii::Space || byte >= Ascii::Delete {
+            return false;
+        }
+        for bad in forbidden.as_bytes() {
+            if byte == bad {
+                return false;
+            }
+        }
+    }
+    let mut stem: u64 = 0;
+    loop {
+        if stem == name.len() || get(in name, stem) == Ascii::Dot {
+            break;
+        }
+        stem = wrapping_add(stem, 1);
+    }
+    let a = upper(get(in name, 0));
+    let b = upper(get(in name, 1));
+    let c = upper(get(in name, 2));
+    if stem == 3 {
+        if (a == Ascii::C && b == Ascii::O && c == Ascii::N)
+            || (a == Ascii::P && b == Ascii::R && c == Ascii::N)
+            || (a == Ascii::A && b == Ascii::U && c == Ascii::X)
+            || (a == Ascii::N && b == Ascii::U && c == Ascii::L)
+        {
+            return false;
+        }
+    }
+    if stem == 4 {
+        let digit = get(in name, 3);
+        if ((a == Ascii::C && b == Ascii::O && c == Ascii::M)
+            || (a == Ascii::L && b == Ascii::P && c == Ascii::T))
+            && digit >= Ascii::Zero
+            && digit <= Ascii::Nine
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn strictly_before(in names: Slice[u8], a: Span, b: Span) -> bool {
+    let mut x = a.start;
+    let mut y = b.start;
+    loop {
+        if x == a.end || y == b.end {
+            return x == a.end && y != b.end;
+        }
+        let left = get(in names, x);
+        let right = get(in names, y);
+        if left != right {
+            return left < right;
+        }
+        x = wrapping_add(x, 1);
+        y = wrapping_add(y, 1);
+    }
+}
+
+fn folded_equal(in names: Slice[u8], a: Span, b: Span) -> bool {
+    if wrapping_sub(a.end, a.start) != wrapping_sub(b.end, b.start) {
+        return false;
+    }
+    for index in 0..wrapping_sub(a.end, a.start) {
+        if upper(get(in names, wrapping_add(a.start, index)))
+            != upper(get(in names, wrapping_add(b.start, index)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_le(inout output: ChunkSeq[u8], value: u64, width: u64) {
+    for index in 0..width {
+        output.push(wrapping_u8(wrapping_shr_u64(
+            value,
+            wrapping_u32(wrapping_mul(index, BYTE_BITS))
+        )));
+    }
+}
+
+// Encodes one sorted directory. Digests must already have been verified by
+// the snapshotter; this function performs no filesystem access. `max_work`
+// bounds the pairwise case-collision comparisons.
+pub fn encode(
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    max_bytes: u64,
+    max_work: u64
+) -> Option[ChunkSeq[u8]] {
+    if entries.len() > MAX_ENTRIES || max_bytes < HEADER_BYTES {
+        return Option::None;
+    }
+    let mut total = HEADER_BYTES;
+    let mut work: u64 = 0;
+    let mut index: u64 = 0;
+    let mut previous = Span { start: 0, end: 0 };
+    for entry in entries {
+        if entry.name.start > entry.name.end
+            || entry.name.end > names.len()
+            || !valid_name(in names[entry.name.start..entry.name.end])
+        {
+            return Option::None;
+        }
+        if index > 0 && !strictly_before(in names, previous, entry.name) {
+            return Option::None;
+        }
+        if entry.kind != FILE_KIND
+            && entry.kind != EXECUTABLE_KIND
+            && entry.kind != DIRECTORY_KIND
+        {
+            return Option::None;
+        }
+        if entry.kind == DIRECTORY_KIND && entry.size != 0 {
+            return Option::None;
+        }
+        let digest_end = wrapping_add(entry.digest_offset, DIGEST_BYTES);
+        if digest_end < entry.digest_offset || digest_end > digests.len() {
+            return Option::None;
+        }
+        for prior_index in 0..index {
+            if work >= max_work {
+                return Option::None;
+            }
+            work = wrapping_add(work, 1);
+            let prior = match entries.try_get(prior_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if folded_equal(in names, prior.name, entry.name) {
+                return Option::None;
+            }
+        }
+        let name_len = wrapping_sub(entry.name.end, entry.name.start);
+        if total > max_bytes || ENTRY_FIXED_BYTES > wrapping_sub(max_bytes, total) {
+            return Option::None;
+        }
+        total = wrapping_add(total, ENTRY_FIXED_BYTES);
+        if name_len > wrapping_sub(max_bytes, total) {
+            return Option::None;
+        }
+        total = wrapping_add(total, name_len);
+        previous = entry.name;
+        index = wrapping_add(index, 1);
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "VLTR".as_bytes());
+    put_le(inout output, 1, U32_BYTES);
+    put_le(inout output, entries.len(), U64_BYTES);
+    for entry in entries {
+        put_le(inout output, wrapping_sub(entry.name.end, entry.name.start), U16_BYTES);
+        output.extend(in names[entry.name.start..entry.name.end]);
+        output.push(entry.kind);
+        output.extend(
+            in digests[entry.digest_offset..wrapping_add(entry.digest_offset, DIGEST_BYTES)]
+        );
+        put_le(inout output, entry.size, U64_BYTES);
+    }
+    Option::Some(output)
+}
+
+pub fn source_tree_digest(
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    max_bytes: u64,
+    max_work: u64
+) -> Option[ChunkSeq[u8]] {
+    let encoding = match encode(in names, in entries, in digests, max_bytes, max_work) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    hash_source_tree_encoding(in encoding.as_slice(), max_bytes)
+}
+
+test {
+    fn test_tree_limits_and_entry_validation() -> bool {
+        let names = "ab";
+        let mut digests = ChunkSeq::new[u8]();
+        digests.resize(DIGEST_BYTES, 0);
+        let mut entries = ChunkSeq::new[Entry]();
+        entries.push(Entry {
+            name: Span { start: 0, end: 1 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: 0
+        });
+        entries.push(Entry {
+            name: Span { start: 1, end: 2 },
+            kind: DIRECTORY_KIND,
+            digest_offset: 0,
+            size: 0
+        });
+        if encode(in names.as_bytes(), in entries.as_slice(), in digests.as_slice(), 256, 0)
+            != Option::None
+        {
+            return false;
+        }
+        if encode(in names.as_bytes(), in entries.as_slice(), in digests.as_slice(), 16, 1)
+            != Option::None
+        {
+            return false;
+        }
+        entries.try_set(
+            1,
+            Entry {
+                name: Span { start: 1, end: 2 },
+                kind: DIRECTORY_KIND,
+                digest_offset: 0,
+                size: 1
+            }
+        );
+        encode(in names.as_bytes(), in entries.as_slice(), in digests.as_slice(), 256, 1)
+            == Option::None
+    }
+
+    fn test_golden_source_tree() -> bool {
+        let first = "fn main() {}\n";
+        let second = "#!/bin/sh\n";
+        let first_digest = match source_blob_digest(in first.as_bytes(), 13) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let second_digest = match source_blob_digest(in second.as_bytes(), 10) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut digests = ChunkSeq::new[u8]();
+        digests.extend(in first_digest.as_slice());
+        digests.extend(in second_digest.as_slice());
+        let names = "main.vsprun.sh";
+        let mut entries = ChunkSeq::new[Entry]();
+        entries.push(Entry {
+            name: Span { start: 0, end: 8 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: 13
+        });
+        entries.push(Entry {
+            name: Span { start: 8, end: 14 },
+            kind: EXECUTABLE_KIND,
+            digest_offset: 32,
+            size: 10
+        });
+        let hash = match source_tree_digest(
+            in names.as_bytes(),
+            in entries.as_slice(),
+            in digests.as_slice(),
+            256,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let expected = "2482ff30792f107f7e939990c1ab45197a413626d177cb96d4b38e5612d146d5";
+        let digits = "0123456789abcdef";
+        if hash.len() != DIGEST_BYTES {
+            return false;
+        }
+        for index in 0..hash.len() {
+            let byte = match hash.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return false
+            };
+            let high = digits.as_bytes().try_get(widen_u64(wrapping_shr_u8(byte, HEX_NIBBLE_BITS)));
+            let low = digits.as_bytes().try_get(widen_u64(byte & HEX_NIBBLE_MASK));
+            if high != expected.as_bytes().try_get(wrapping_mul(index, 2))
+                || low != expected.as_bytes().try_get(wrapping_add(wrapping_mul(index, 2), 1))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_rejects_case_collision_and_reserved_name() -> bool {
+        let names = "Filefile";
+        let mut entries = ChunkSeq::new[Entry]();
+        entries.push(Entry {
+            name: Span { start: 0, end: 4 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: 0
+        });
+        entries.push(Entry {
+            name: Span { start: 4, end: 8 },
+            kind: FILE_KIND,
+            digest_offset: 0,
+            size: 0
+        });
+        let mut digests = ChunkSeq::new[u8]();
+        digests.resize(DIGEST_BYTES, 0);
+        if encode(in names.as_bytes(), in entries.as_slice(), in digests.as_slice(), 256, 1)
+            != Option::None
+        {
+            return false;
+        }
+        let reserved = "COM1.txt";
+        !valid_name(in reserved.as_bytes())
+    }
+}

@@ -1,0 +1,186 @@
+// Byte ranges in tokens refer directly to the input, so diagnostics and
+// generated provenance maps can point back to the schema without rewriting it.
+pub copy enum ProtoTokenKind {
+    Identifier,
+    Number,
+    StringLiteral,
+    Symbol,
+}
+
+pub copy struct ProtoToken {
+    pub kind: ProtoTokenKind,
+    pub start: u64,
+    pub end: u64,
+}
+
+enum Byte: _ {
+    Tab = 9,
+    Newline = 10,
+    Return = 13,
+    Space = 32,
+    DoubleQuote = 34,
+    SingleQuote = 39,
+    Slash = 47,
+    Star = 42,
+    Backslash = 92,
+    Zero = 48,
+    Nine = 57,
+    UpperA = 65,
+    UpperZ = 90,
+    LowerA = 97,
+    LowerZ = 122,
+    Underscore = 95,
+    LeftBrace = 123,
+    RightBrace = 125,
+    LeftBracket = 91,
+    RightBracket = 93,
+    LeftParen = 40,
+    RightParen = 41,
+    Equal = 61,
+    Semicolon = 59,
+    Comma = 44,
+    Dot = 46,
+    Minus = 45,
+    Plus = 43,
+    Colon = 58,
+    Less = 60,
+    Greater = 62,
+}
+
+fn byte(in source: Slice[u8], index: u64) -> u8 {
+    match source.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+
+fn letter(c: u8) -> bool {
+    (c >= Byte::UpperA && c <= Byte::UpperZ)
+        || (c >= Byte::LowerA && c <= Byte::LowerZ)
+        || c == Byte::Underscore
+}
+
+fn digit(c: u8) -> bool {
+    c >= Byte::Zero && c <= Byte::Nine
+}
+
+fn symbol(c: u8) -> bool {
+    c == Byte::LeftBrace
+        || c == Byte::RightBrace
+        || c == Byte::LeftBracket
+        || c == Byte::RightBracket
+        || c == Byte::LeftParen
+        || c == Byte::RightParen
+        || c == Byte::Equal
+        || c == Byte::Semicolon
+        || c == Byte::Comma
+        || c == Byte::Dot
+        || c == Byte::Minus
+        || c == Byte::Plus
+        || c == Byte::Colon
+        || c == Byte::Less
+        || c == Byte::Greater
+}
+
+// Reject malformed or unterminated strings and comments instead of emitting
+// partial output. Number spelling and escape semantics are validated later.
+pub fn tokenize(in source: Slice[u8]) -> Option[ChunkSeq[ProtoToken]] {
+    let mut tokens = ChunkSeq::new[ProtoToken]();
+    let mut pos: u64 = 0;
+    loop {
+        if pos >= source.len() {
+            break;
+        }
+        let c = byte(in source, pos);
+        let next = byte(in source, wrapping_add(pos, 1));
+        if c == Byte::Space || c == Byte::Tab || c == Byte::Newline || c == Byte::Return {
+            pos = wrapping_add(pos, 1);
+        } else if c == Byte::Slash && next == Byte::Slash {
+            pos = wrapping_add(pos, 2);
+            loop {
+                if pos >= source.len() || byte(in source, pos) == Byte::Newline {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+        } else if c == Byte::Slash && next == Byte::Star {
+            pos = wrapping_add(pos, 2);
+            let mut closed = false;
+            loop {
+                if pos >= source.len() {
+                    break;
+                }
+                if byte(in source, pos) == Byte::Star
+                    && byte(in source, wrapping_add(pos, 1)) == Byte::Slash
+                {
+                    pos = wrapping_add(pos, 2);
+                    closed = true;
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            if !closed {
+                return Option::None;
+            }
+        } else if letter(c) || digit(c) {
+            let start = pos;
+            let kind = if letter(c) {
+                ProtoTokenKind::Identifier
+            } else {
+                ProtoTokenKind::Number
+            };
+            pos = wrapping_add(pos, 1);
+            loop {
+                if pos >= source.len()
+                    || !(letter(byte(in source, pos)) || digit(byte(in source, pos)))
+                {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            tokens.push(ProtoToken { kind: kind, start: start, end: pos });
+        } else if c == Byte::DoubleQuote || c == Byte::SingleQuote {
+            let start = pos;
+            pos = wrapping_add(pos, 1);
+            let mut closed = false;
+            loop {
+                if pos >= source.len() {
+                    break;
+                }
+                let current = byte(in source, pos);
+                if current == c {
+                    pos = wrapping_add(pos, 1);
+                    closed = true;
+                    break;
+                }
+                if current == Byte::Newline || current == Byte::Return {
+                    return Option::None;
+                }
+                if current == Byte::Backslash {
+                    pos = wrapping_add(pos, 1);
+                    if pos >= source.len()
+                        || byte(in source, pos) == Byte::Newline
+                        || byte(in source, pos) == Byte::Return
+                    {
+                        return Option::None;
+                    }
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            if !closed {
+                return Option::None;
+            }
+            tokens.push(ProtoToken { kind: ProtoTokenKind::StringLiteral, start: start, end: pos });
+        } else if symbol(c) {
+            tokens.push(ProtoToken {
+                kind: ProtoTokenKind::Symbol,
+                start: pos,
+                end: wrapping_add(pos, 1)
+            });
+            pos = wrapping_add(pos, 1);
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(tokens)
+}
