@@ -4,7 +4,7 @@
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use self::ast_lower::{
-    HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
+    I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
 };
 use self::region_flow::{builtin_region};
 use self::guards::{guarded_arms_cover};
@@ -3479,20 +3479,25 @@ fn literal_fits(in tc: Tc, in a: Ast, eid: u64, ty: u32) -> bool {
     if lit.kind != X_LITERAL || (lit.a != Lit::Int && lit.a != Lit::WideInt) {
         return false;
     }
+    // Place IR represents signed integers in two's complement. Recover the
+    // magnitude before applying an explicit negation or checking a target.
+    let encoded_negative = lit.a == Lit::Int && lit.c >= I128_SIGN_WORD;
+    let (lo, hi) = if encoded_negative {
+        (0 -% lit.b, if lit.b == 0 { 0 -% lit.c } else { ~lit.c })
+    } else {
+        (lit.b, lit.c)
+    };
+    let negative = (lo != 0 || hi != 0) && negative != encoded_negative;
     let named = tc.types.kind(ty) == TyKind::Named && tc.types.arity(ty) == 0;
     if named && tc.types.name(ty) == tc.world.k.u128_ {
-        return !negative || (lit.b == 0 && lit.c == 0);
+        return !negative;
     }
     if named && tc.types.name(ty) == tc.world.k.i128_ {
-        // The high word stays below the sign bit (`-2^127` aside).
-        return lit.c < I128_SIGN_WORD;
+        return hi < I128_SIGN_WORD || (negative && hi == I128_SIGN_WORD && lo == 0);
     }
     let (bits, signed) = int_kind(in tc.types, in tc.world, ty);
-    bits != 0 && int_fits(lit.b, lit.c, negative, bits, signed)
+    bits != 0 && int_fits(lo, hi, negative, bits, signed)
 }
-
-// The high word of 2^127, where an `i128`'s magnitude stops fitting.
-const I128_SIGN_WORD: u64 = 0x8000000000000000;
 
 fn is_float_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {

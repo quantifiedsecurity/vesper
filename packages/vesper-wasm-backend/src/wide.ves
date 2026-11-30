@@ -1,11 +1,7 @@
-// `u128` in the port (manuscript §3.2). The plan gives a `u128` the shape
-// of the tuple `(u64, u64)` (low word, high word): a pointer to a
-// 16-byte block, so storage, moves, `==`, copies and evacuation are the
-// tuple's. The operations @vesper/front and the prelude's
-// `checked_add_u128`/`checked_mul_u128` use are lowered here: literals,
-// `widen_u128`, `wrapping_u64`, `wrapping_u8`, `+`, `wrapping_add`, `wrapping_mul`,
-// `/`, `%`, `<<`, `>>`, `|` and the orderings. Anything else on a `u128` (and every
-// `i128`) is refused (sites 248 and 249).
+// Stage 2 wide integers (manuscript §3.2) share the representation of a
+// `(u64, u64)` tuple: a pointer to a block holding low and high words.
+// Storage, moves, equality, copies and evacuation use the tuple layout.
+// This module lowers the scalar operations on those words.
 
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{u32_at};
@@ -51,6 +47,16 @@ const OP_I64_EXTEND_I32_U: u8 = 173;
 const LOW32: u64 = 4294967295;
 const HIGH_WORD_U128_MAX: u64 = 18446744073709551615;
 const HIGH_WORD_I128_MAX: u64 = 9223372036854775807;
+const WIDE_BITS: u64 = 128;
+const WIDE_AMOUNT_MASK: i64 = 127;
+const WRAP_SHIFT_LEFT: Str = "<<%";
+const WRAP_SHIFT_RIGHT: Str = ">>%";
+const SAT_ADD: Str = "+|";
+const SAT_SUB: Str = "-|";
+const SAT_MUL: Str = "*|";
+const WIDE_ARITH_WRAPPING: u8 = 0;
+const WIDE_ARITH_CHECKED: u8 = 1;
+const WIDE_ARITH_SATURATING: u8 = 2;
 const OP_I64_XOR: u8 = 133;
 const SC_I64: u8 = 0;
 const SC_U64: u8 = 1;
@@ -481,23 +487,16 @@ impl L {
             return false;
         }
         let signed = self.is_i128(lhs_ty);
-        let right = self.is_op(op_sym, ">>");
-        if right || self.is_op(op_sym, "<<") {
-            let amount = if self.is_u128(rhs_ty) {
-                // a 128-bit amount: its low word, or 128 (out of range) when
-                // the high word is set
-                let amount_word = self.local();
-                word(inout self.cur_fn.code, rhs, 0);
-                self.cur_fn.code.i64_const(128);
-                word(inout self.cur_fn.code, rhs, 1);
-                self.cur_fn.code.op(OP_I64_EQZ);
-                self.cur_fn.code.op(OP_SELECT);
-                self.cur_fn.code.set(amount_word);
-                amount_word
+        let (shift, right, wrap_shift) = self.wide_shift_operation(op_sym);
+        if shift {
+            let amount = if wrap_shift {
+                self.masked_wide_amount(rhs, rhs_ty)
+            } else if self.is_u128(rhs_ty) {
+                self.wide_count_word(rhs, true)
             } else {
                 rhs
             };
-            self.wide_shift(dest_val, lhs, amount, right, signed);
+            self.wide_shift(dest_val, lhs, amount, right, signed, !wrap_shift);
         } else if self.is_op(op_sym, "rotate_left") || self.is_op(op_sym, "rotate_right") {
             self.wide_rotate(dest_val, lhs, rhs, rhs_ty, self.is_op(op_sym, "rotate_right"));
         } else if self.is_op(op_sym, "&") || self.is_op(op_sym, "|") || self.is_op(op_sym, "^") {
@@ -520,18 +519,30 @@ impl L {
             self.cur_fn.code.set(hi);
             let result = self.wide_block(lo, hi);
             self.set_value(dest_val, result);
-        } else if self.is_op(op_sym, "wrapping_add") || self.is_op(op_sym, "+") {
-            self.wide_add(dest_val, lhs, rhs, self.is_op(op_sym, "+"), signed);
-        } else if self.is_op(op_sym, "wrapping_sub") || self.is_op(op_sym, "-") {
-            self.wide_sub(dest_val, lhs, rhs, self.is_op(op_sym, "-"), signed);
-        } else if self.is_op(op_sym, "wrapping_mul") || self.is_op(op_sym, "*") {
+        } else if self.is_op(op_sym, "wrapping_add")
+            || self.is_op(op_sym, "+")
+            || self.is_op(op_sym, SAT_ADD)
+        {
+            let mode = self.wide_arithmetic_mode(op_sym, "+", SAT_ADD);
+            self.wide_add(dest_val, lhs, rhs, mode, signed);
+        } else if self.is_op(op_sym, "wrapping_sub")
+            || self.is_op(op_sym, "-")
+            || self.is_op(op_sym, SAT_SUB)
+        {
+            let mode = self.wide_arithmetic_mode(op_sym, "-", SAT_SUB);
+            self.wide_sub(dest_val, lhs, rhs, mode, signed);
+        } else if self.is_op(op_sym, "wrapping_mul")
+            || self.is_op(op_sym, "*")
+            || self.is_op(op_sym, SAT_MUL)
+        {
+            let mode = self.wide_arithmetic_mode(op_sym, "*", SAT_MUL);
             let helper = self.wide_helper(0);
             let result = self.alloc_block(16);
             self.cur_fn.code.get(result);
             self.cur_fn.code.get(lhs);
             self.cur_fn.code.get(rhs);
             self.cur_fn.code.call(helper);
-            if self.is_op(op_sym, "*") {
+            if mode != WIDE_ARITH_WRAPPING {
                 let lhs_lo = self.word_of(lhs, 0);
                 let lhs_hi = self.word_of(lhs, 1);
                 self.cur_fn.code.get(lhs_lo);
@@ -553,7 +564,14 @@ impl L {
                     self.is_i128_min(rhs_lo, rhs_hi);
                     self.cur_fn.code.op(OP_I32_AND);
                     self.cur_fn.code.open(OP_IF);
-                    self.raise_overflow();
+                    if mode == WIDE_ARITH_SATURATING {
+                        let max_lo = self.const_local(HIGH_WORD_U128_MAX);
+                        let max_hi = self.const_local(HIGH_WORD_I128_MAX);
+                        self.store(result, 0, max_lo);
+                        self.store(result, 8, max_hi);
+                    } else {
+                        self.raise_overflow();
+                    }
                     self.cur_fn.code.op(OP_END);
                 }
                 let divrem = self.wide_helper(1);
@@ -624,7 +642,20 @@ impl L {
                 self.cur_fn.code.op(OP_I64_NE);
                 self.cur_fn.code.op(OP_I32_OR);
                 self.cur_fn.code.open(OP_IF);
-                self.raise_overflow();
+                if mode == WIDE_ARITH_SATURATING {
+                    let sign = self.local();
+                    self.cur_fn.code.get(lhs_hi);
+                    self.cur_fn.code.get(rhs_hi);
+                    self.cur_fn.code.op(OP_I64_XOR);
+                    self.cur_fn.code.set(sign);
+                    let lo = self.local();
+                    let hi = self.local();
+                    self.wide_clamp(lo, hi, sign, signed, false);
+                    self.store(result, 0, lo);
+                    self.store(result, 8, hi);
+                } else {
+                    self.raise_overflow();
+                }
                 self.cur_fn.code.op(OP_END);
                 self.cur_fn.code.op(OP_END);
             }
@@ -743,12 +774,51 @@ impl L {
         true
     }
 
+    fn wide_arithmetic_mode(in self, op: u32, checked: Str, saturating: Str) -> u8 {
+        if self.is_op(op, saturating) {
+            WIDE_ARITH_SATURATING
+        } else if self.is_op(op, checked) {
+            WIDE_ARITH_CHECKED
+        } else {
+            WIDE_ARITH_WRAPPING
+        }
+    }
+
+    fn wide_clamp(inout self, lo: u32, hi: u32, sign: u32, signed: bool, unsigned_underflow: bool) {
+        if signed {
+            self.cur_fn.code.get(sign);
+            self.cur_fn.code.i64_const(0);
+            self.cur_fn.code.op(OP_I64_LT_S);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.i64_const(0);
+            self.cur_fn.code.set(lo);
+            self.cur_fn.code.u64_const(HIGH_WORD_I128_MAX +% 1);
+            self.cur_fn.code.set(hi);
+            self.cur_fn.code.op(OP_ELSE);
+            self.cur_fn.code.u64_const(HIGH_WORD_U128_MAX);
+            self.cur_fn.code.set(lo);
+            self.cur_fn.code.u64_const(HIGH_WORD_I128_MAX);
+            self.cur_fn.code.set(hi);
+            self.cur_fn.code.op(OP_END);
+        } else {
+            let word = if unsigned_underflow {
+                0
+            } else {
+                HIGH_WORD_U128_MAX
+            };
+            self.cur_fn.code.u64_const(word);
+            self.cur_fn.code.set(lo);
+            self.cur_fn.code.u64_const(word);
+            self.cur_fn.code.set(hi);
+        }
+    }
+
     fn wide_add(
         inout self,
         dest_val: u64,
         lhs: u32,
         rhs: u32,
-        checked: bool,
+        mode: u8,
         signed: bool
     ) eff [Fail[WErr]] {
         let lhs_lo = self.word_of(lhs, 0);
@@ -774,7 +844,7 @@ impl L {
         self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
         self.cur_fn.code.op(OP_I64_ADD);
         self.cur_fn.code.set(hi);
-        if checked {
+        if mode != WIDE_ARITH_WRAPPING {
             if signed {
                 self.cur_fn.code.get(lhs_hi);
                 self.cur_fn.code.get(rhs_hi);
@@ -797,7 +867,11 @@ impl L {
                 self.cur_fn.code.op(OP_I32_OR);
             }
             self.cur_fn.code.open(OP_IF);
-            self.raise_overflow();
+            if mode == WIDE_ARITH_SATURATING {
+                self.wide_clamp(lo, hi, lhs_hi, signed, false);
+            } else {
+                self.raise_overflow();
+            }
             self.cur_fn.code.op(OP_END);
         }
         let result = self.wide_block(lo, hi);
@@ -809,7 +883,7 @@ impl L {
         dest_val: u64,
         lhs: u32,
         rhs: u32,
-        checked: bool,
+        mode: u8,
         signed: bool
     ) eff [Fail[WErr]] {
         let lhs_lo = self.word_of(lhs, 0);
@@ -831,7 +905,7 @@ impl L {
         self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
         self.cur_fn.code.op(OP_I64_SUB);
         self.cur_fn.code.set(hi);
-        if checked {
+        if mode != WIDE_ARITH_WRAPPING {
             if signed {
                 self.cur_fn.code.get(lhs_hi);
                 self.cur_fn.code.get(rhs_hi);
@@ -856,11 +930,50 @@ impl L {
                 self.cur_fn.code.op(OP_I32_OR);
             }
             self.cur_fn.code.open(OP_IF);
-            self.raise_overflow();
+            if mode == WIDE_ARITH_SATURATING {
+                self.wide_clamp(lo, hi, lhs_hi, signed, true);
+            } else {
+                self.raise_overflow();
+            }
             self.cur_fn.code.op(OP_END);
         }
         let result = self.wide_block(lo, hi);
         self.set_value(dest_val, result);
+    }
+
+    pub fn wide_shift_operation(in self, op: u32) -> (bool, bool, bool) {
+        let wrap_left = self.is_op(op, WRAP_SHIFT_LEFT);
+        let wrap_right = self.is_op(op, WRAP_SHIFT_RIGHT);
+        let right = wrap_right || self.is_op(op, ">>");
+        (right || wrap_left || self.is_op(op, "<<"), right, wrap_left || wrap_right)
+    }
+
+    pub fn wide_count_word(inout self, amount: u32, checked: bool) -> u32 {
+        let count = self.local();
+        word(inout self.cur_fn.code, amount, 0);
+        if checked {
+            // A set high word makes a checked count out of range for every
+            // integer kind, including a negative i128 count.
+            self.cur_fn.code.u64_const(WIDE_BITS);
+            word(inout self.cur_fn.code, amount, 1);
+            self.cur_fn.code.op(OP_I64_EQZ);
+            self.cur_fn.code.op(OP_SELECT);
+        }
+        self.cur_fn.code.set(count);
+        count
+    }
+
+    fn masked_wide_amount(inout self, amount: u32, amount_ty: u32) -> u32 {
+        let masked = self.local();
+        if self.is_u128(amount_ty) {
+            word(inout self.cur_fn.code, amount, 0);
+        } else {
+            self.cur_fn.code.get(amount);
+        }
+        self.cur_fn.code.i64_const(WIDE_AMOUNT_MASK);
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.set(masked);
+        masked
     }
 
     fn wide_rotate(
@@ -871,22 +984,16 @@ impl L {
         amount_ty: u32,
         right: bool
     ) {
+        let raw_shift = self.masked_wide_amount(amount, amount_ty);
         let shift = self.local();
-        if self.is_u128(amount_ty) {
-            word(inout self.cur_fn.code, amount, 0);
-        } else {
-            self.cur_fn.code.get(amount);
-        }
-        self.cur_fn.code.i64_const(127);
-        self.cur_fn.code.op(OP_I64_AND);
         if right {
-            let raw_shift = self.local();
-            self.cur_fn.code.set(raw_shift);
-            self.cur_fn.code.i64_const(128);
+            self.cur_fn.code.u64_const(WIDE_BITS);
             self.cur_fn.code.get(raw_shift);
             self.cur_fn.code.op(OP_I64_SUB);
-            self.cur_fn.code.i64_const(127);
+            self.cur_fn.code.i64_const(WIDE_AMOUNT_MASK);
             self.cur_fn.code.op(OP_I64_AND);
+        } else {
+            self.cur_fn.code.get(raw_shift);
         }
         self.cur_fn.code.set(shift);
         let value_lo = self.word_of(value, 0);
@@ -952,21 +1059,24 @@ impl L {
         self.set_value(dest_val, result);
     }
 
-    // Shifts raise Fail[ArithOverflow] unless k < 128.
+    // Checked shifts raise Fail[ArithOverflow] unless the count is in range.
     fn wide_shift(
         inout self,
         dest_val: u64,
         value: u32,
         amount: u32,
         right: bool,
-        signed: bool
+        signed: bool,
+        checked: bool
     ) eff [Fail[WErr]] {
-        self.cur_fn.code.get(amount);
-        self.cur_fn.code.u64_const(128);
-        self.cur_fn.code.op(OP_I64_GE_U);
-        self.cur_fn.code.open(OP_IF);
-        self.raise_overflow();
-        self.cur_fn.code.op(OP_END);
+        if checked {
+            self.cur_fn.code.get(amount);
+            self.cur_fn.code.u64_const(WIDE_BITS);
+            self.cur_fn.code.op(OP_I64_GE_U);
+            self.cur_fn.code.open(OP_IF);
+            self.raise_overflow();
+            self.cur_fn.code.op(OP_END);
+        }
         let (first, second, shift, cross) = if right {
             (
                 self.word_of(value, 1),

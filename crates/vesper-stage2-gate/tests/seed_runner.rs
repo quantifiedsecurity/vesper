@@ -1668,6 +1668,47 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_executes_wide_integer_surface_operators() {
+    with_large_stack(|| {
+        let dir = fresh("wide-integer-operators");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn unsigned(a: u128, b: u128) -> (u128, u128, u128) { (a +| b, a -| b, a *| b) }
+fn signed(a: i128, b: i128) -> (i128, i128, i128) { (a +| b, a -| b, a *| b) }
+fn left(a: u128, amount: i16) -> u128 { a <<% amount }
+fn right(a: i128, amount: u128) -> i128 { a >>% amount }
+fn narrow(a: u8, amount: u128) -> u8 { a <<% amount }
+fn checked(a: u8, amount: i128) -> u8 eff [Fail[ArithOverflow]] { a >> amount }
+fn main() -> u64 {
+    let umax = 340282366920938463463374607431768211455u128;
+    let imax = 170141183460469231731687303715884105727i128;
+    let imin = -170141183460469231731687303715884105728i128;
+    let count = 18446744073709551617u128;
+    let (ua, _, um) = unsigned(umax, 2);
+    let (_, us, _) = unsigned(1, umax);
+    let (ia, _, _) = signed(imax, 2);
+    let (_, is_, im) = signed(imin, 2);
+    let (_, _, forward) = signed(imin, -1);
+    let (_, _, reverse) = signed(-1, imin);
+    let (_, _, normal) = signed(-3, 14);
+    let rejected = handle Fail[ArithOverflow] in { checked(42, imin) } with {
+        return _value => false,
+        raise(_error, _resume) => true,
+    };
+    if ua == umax && um == umax && us == 0 && ia == imax && is_ == imin && im == imin
+        && forward == imax && reverse == imax && normal == -42 && left(21, -127i16) == 42
+        && right(-84, count) == -42 && narrow(21, count) == 42u8 && rejected
+    { 42 } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "wide-integer-operators", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn stage2_matches_inclusive_integer_ranges() {
     with_large_stack(|| {
         let dir = fresh("range-patterns");
