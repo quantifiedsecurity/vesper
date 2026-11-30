@@ -12,8 +12,8 @@
 //! [`FrameError::UnknownType`]; frames not permitted in the packet type
 //! (RFC 9000 §12.4, Table 3) are [`FrameError::NotAllowed`].
 
-// Constants, helpers and layouts that only the Rust implementation
-// (src/reference/) reads.
+// Wire constants and layouts kept as the documented format; the Vesper
+// package (vesper/src/frame.ves) is the reader.
 #![allow(dead_code)]
 
 use crate::varint::Reader;

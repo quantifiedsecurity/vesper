@@ -2,7 +2,6 @@
 
 // Under export ABI v3 a filter crosses as its Vesper-layout mirror; the
 // filters inside `Bbrv3` are lent in place with the controller.
-#[cfg(feature = "vesper-port")]
 use crate::port::repr::{CycleMax as CycleMirror, WindowedMax as Mirror};
 
 /// Kathleen Nichols' windowed running maximum (three samples), as in Linux
@@ -29,71 +28,6 @@ impl WindowedMax {
     }
 }
 
-#[cfg(not(feature = "vesper-port"))]
-impl WindowedMax {
-    /// A filter holding `value` at `time`.
-    #[must_use]
-    pub const fn new(time: u64, value: u64) -> Self {
-        Self {
-            t0: time,
-            v0: value,
-            t1: time,
-            v1: value,
-            t2: time,
-            v2: value,
-        }
-    }
-
-    const fn sample(&self, i: usize) -> (u64, u64) {
-        match i {
-            0 => (self.t0, self.v0),
-            1 => (self.t1, self.v1),
-            _ => (self.t2, self.v2),
-        }
-    }
-
-    fn set(&mut self, i: usize, (t, v): (u64, u64)) {
-        match i {
-            0 => (self.t0, self.v0) = (t, v),
-            1 => (self.t1, self.v1) = (t, v),
-            _ => (self.t2, self.v2) = (t, v),
-        }
-    }
-
-    /// Add a sample and return the windowed maximum.
-    pub fn update(&mut self, window: u64, time: u64, value: u64) -> u64 {
-        let sample = (time, value);
-        if value >= self.sample(0).1 || time.saturating_sub(self.sample(2).0) > window {
-            *self = Self::new(time, value);
-            return value;
-        }
-        if value >= self.sample(1).1 {
-            self.set(1, sample);
-            self.set(2, sample);
-        } else if value >= self.sample(2).1 {
-            self.set(2, sample);
-        }
-        let dt = time.saturating_sub(self.sample(0).0);
-        if dt > window {
-            self.set(0, self.sample(1));
-            self.set(1, self.sample(2));
-            self.set(2, sample);
-            if time.saturating_sub(self.sample(0).0) > window {
-                self.set(0, self.sample(1));
-                self.set(1, self.sample(2));
-                self.set(2, sample);
-            }
-        } else if self.sample(1).0 == self.sample(0).0 && dt > window / 4 {
-            self.set(1, sample);
-            self.set(2, sample);
-        } else if self.sample(2).0 == self.sample(1).0 && dt > window / 2 {
-            self.set(2, sample);
-        }
-        self.sample(0).1
-    }
-}
-
-#[cfg(feature = "vesper-port")]
 impl WindowedMax {
     /// A filter holding `value` at `time`.
     #[must_use]
@@ -119,35 +53,6 @@ pub struct CycleMax {
     pub(crate) current: u64,
 }
 
-#[cfg(not(feature = "vesper-port"))]
-impl CycleMax {
-    /// Current maximum over both slots.
-    #[must_use]
-    pub const fn get(&self) -> u64 {
-        if self.previous > self.current {
-            self.previous
-        } else {
-            self.current
-        }
-    }
-
-    /// Record a sample in the current cycle.
-    pub fn update(&mut self, value: u64) -> u64 {
-        if value > self.current {
-            self.current = value;
-        }
-        self.get()
-    }
-
-    /// Start a new cycle: the current slot becomes the previous one.
-    pub fn advance(&mut self) -> u64 {
-        self.previous = self.current;
-        self.current = 0;
-        self.get()
-    }
-}
-
-#[cfg(feature = "vesper-port")]
 impl CycleMax {
     /// Current maximum over both slots.
     #[must_use]
@@ -177,33 +82,6 @@ impl CycleMax {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SplitMix64(pub u64);
 
-/// SplitMix64 increment (the golden-ratio "gamma").
-#[cfg(not(feature = "vesper-port"))]
-const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-/// SplitMix64 finalizer multipliers.
-#[cfg(not(feature = "vesper-port"))]
-const SPLITMIX_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
-#[cfg(not(feature = "vesper-port"))]
-const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
-
-#[cfg(not(feature = "vesper-port"))]
-impl SplitMix64 {
-    /// Next 64-bit output.
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX_MUL_1);
-        z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX_MUL_2);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform in `0..bound` (`bound > 0`), by rejection-free multiply-high.
-    pub fn below(&mut self, bound: u64) -> u64 {
-        ((self.next_u64() as u128 * bound as u128) >> 64) as u64
-    }
-}
-
-#[cfg(feature = "vesper-port")]
 impl SplitMix64 {
     /// Next 64-bit output.
     pub fn next_u64(&mut self) -> u64 {

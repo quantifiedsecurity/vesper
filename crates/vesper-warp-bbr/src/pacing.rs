@@ -10,87 +10,11 @@
 /// Nanoseconds per second.
 pub const NANOS_PER_SEC: u64 = 1_000_000_000;
 
-/// Delay, in nanoseconds, that pacing `bytes` at `rate_bytes_per_sec` takes.
-///
-/// The result is `ceil(bytes * 10^9 / rate)`, so a paced flow never exceeds
-/// the configured rate; it falls short of it by less than one nanosecond per
-/// packet. The product is computed in `u128`. Because `bytes <= u32::MAX`,
-/// the quotient is at most `4.3 * 10^18 < u64::MAX`, so it is exact.
-///
-/// A zero rate is defined as "infinitely slow": the delay saturates to
-/// `u64::MAX`, which makes every later departure saturate at `u64::MAX`.
-/// The controller never sets a zero pacing rate (it floors at one byte per
-/// second), so this case is only reachable through this pure function.
-#[cfg(not(feature = "vesper-port"))]
-#[must_use]
-pub const fn pacing_delay_ns(bytes: u32, rate_bytes_per_sec: u64) -> u64 {
-    if rate_bytes_per_sec == 0 {
-        return u64::MAX;
-    }
-    let numerator = bytes as u128 * NANOS_PER_SEC as u128;
-    let delay = numerator.div_ceil(rate_bytes_per_sec as u128);
-    if delay > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        delay as u64
-    }
-}
-
-/// One earliest-departure-time step.
-///
-/// Returns `(launch, next)` where `launch = max(now, prev_next)` and
-/// `next = launch.saturating_add(delay)`. Saturation at `u64::MAX` is the
-/// documented behaviour at the end of the clock; it keeps both results
-/// monotone (`bbrv3_edt_launch_monotonic` in `lean/WarpBbr.lean`).
-#[cfg(not(feature = "vesper-port"))]
-#[must_use]
-pub const fn edt_step(prev_next_ns: u64, now_ns: u64, delay_ns: u64) -> (u64, u64) {
-    let launch = if now_ns > prev_next_ns {
-        now_ns
-    } else {
-        prev_next_ns
-    };
-    (launch, launch.saturating_add(delay_ns))
-}
-
-/// The §35.5 congestion-window clamp, widened to `u64` so the bounds are
-/// exact: the result lies in `[4 * mss, max(inflight_hi, 4 * mss)]`.
-///
-/// `inflight_hi == u64::MAX` means "no upper bound yet".
-#[cfg(not(feature = "vesper-port"))]
-#[must_use]
-pub const fn clamp_target_cwnd(cwnd: u64, mss: u32, inflight_hi: u64) -> u64 {
-    let floor = mss as u64 * 4;
-    let ceiling = if inflight_hi > floor {
-        inflight_hi
-    } else {
-        floor
-    };
-    let raised = if cwnd > floor { cwnd } else { floor };
-    if raised < ceiling { raised } else { ceiling }
-}
-
-/// The congestion-window send guard: a new in-flight packet may be sent only
-/// while `bytes_in_flight < cwnd`.
-///
-/// If every send passes this guard and no packet exceeds `max_packet`, then
-/// right after each send `bytes_in_flight < cwnd + max_packet`
-/// (`send_respects_cwnd` in `lean/WarpBbr.lean`). This is a statement about
-/// send transitions only: after the window is cut below the current flight,
-/// in-flight bytes can exceed `cwnd + max_packet`, and the guard then blocks
-/// every send until enough data is acknowledged or declared lost.
-#[cfg(not(feature = "vesper-port"))]
-#[must_use]
-pub const fn send_allowed(bytes_in_flight: u64, cwnd: u64) -> bool {
-    bytes_in_flight < cwnd
-}
-
 // The Vesper build (`vesper-port`): the same four functions, in
 // `vesper/src/bbr.ves`.
 
 /// Delay, in nanoseconds, that pacing `bytes` at `rate_bytes_per_sec`
 /// takes: `ceil(bytes * 10^9 / rate)`, `u64::MAX` for a zero rate.
-#[cfg(feature = "vesper-port")]
 #[must_use]
 pub fn pacing_delay_ns(bytes: u32, rate_bytes_per_sec: u64) -> u64 {
     crate::port::pacing_delay_ns(bytes, rate_bytes_per_sec)
@@ -98,7 +22,6 @@ pub fn pacing_delay_ns(bytes: u32, rate_bytes_per_sec: u64) -> u64 {
 
 /// One earliest-departure-time step: `(launch, next)` with
 /// `launch = max(now, prev_next)` and `next = launch.saturating_add(delay)`.
-#[cfg(feature = "vesper-port")]
 #[must_use]
 pub fn edt_step(prev_next_ns: u64, now_ns: u64, delay_ns: u64) -> (u64, u64) {
     crate::port::edt_step(prev_next_ns, now_ns, delay_ns)
@@ -106,14 +29,12 @@ pub fn edt_step(prev_next_ns: u64, now_ns: u64, delay_ns: u64) -> (u64, u64) {
 
 /// The §35.5 congestion-window clamp to
 /// `[4 * mss, max(inflight_hi, 4 * mss)]`.
-#[cfg(feature = "vesper-port")]
 #[must_use]
 pub fn clamp_target_cwnd(cwnd: u64, mss: u32, inflight_hi: u64) -> u64 {
     crate::port::clamp_target_cwnd(cwnd, mss, inflight_hi)
 }
 
 /// The congestion-window send guard: `bytes_in_flight < cwnd`.
-#[cfg(feature = "vesper-port")]
 #[must_use]
 pub fn send_allowed(bytes_in_flight: u64, cwnd: u64) -> bool {
     crate::port::send_allowed(bytes_in_flight, cwnd)

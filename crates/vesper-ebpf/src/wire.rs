@@ -106,93 +106,15 @@ pub mod eth_ipv4_tcp {
     pub const URGENT_PTR: usize = 52;
 }
 
-#[cfg(not(feature = "vesper-port"))]
-fn be16(b: &[u8], at: usize) -> u16 {
-    u16::from_be_bytes([b[at], b[at + 1]])
-}
-
-#[cfg(not(feature = "vesper-port"))]
-fn be32(b: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
 impl WireFrame for EthIpv4TcpWire {
     const SIZE: usize = 54;
 
-    #[cfg(feature = "vesper-port")]
     fn encode(&self) -> Vec<u8> {
         crate::port::eth_encode(self)
     }
 
-    #[cfg(not(feature = "vesper-port"))]
-    fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(Self::SIZE);
-        b.extend_from_slice(&self.dst_mac);
-        b.extend_from_slice(&self.src_mac);
-        b.extend_from_slice(&self.ether_type.to_be_bytes());
-        b.push(self.ver_ihl);
-        b.push(self.tos);
-        b.extend_from_slice(&self.total_len.to_be_bytes());
-        b.extend_from_slice(&self.ident.to_be_bytes());
-        b.extend_from_slice(&self.frag_off.to_be_bytes());
-        b.push(self.ttl);
-        b.push(self.proto);
-        b.extend_from_slice(&self.ip_checksum.to_be_bytes());
-        b.extend_from_slice(&self.src_ipv4.to_be_bytes());
-        b.extend_from_slice(&self.dst_ipv4.to_be_bytes());
-        b.extend_from_slice(&self.src_port.to_be_bytes());
-        b.extend_from_slice(&self.dst_port.to_be_bytes());
-        b.extend_from_slice(&self.seq_num.to_be_bytes());
-        b.extend_from_slice(&self.ack_num.to_be_bytes());
-        b.extend_from_slice(&self.data_offset_flags.to_be_bytes());
-        b.extend_from_slice(&self.window_size.to_be_bytes());
-        b.extend_from_slice(&self.tcp_checksum.to_be_bytes());
-        b.extend_from_slice(&self.urgent_ptr.to_be_bytes());
-        debug_assert_eq!(b.len(), Self::SIZE);
-        b
-    }
-
-    #[cfg(feature = "vesper-port")]
     fn decode(b: &[u8]) -> Result<Self, WireError> {
         crate::port::eth_decode(b)
-    }
-
-    #[cfg(not(feature = "vesper-port"))]
-    fn decode(b: &[u8]) -> Result<Self, WireError> {
-        use eth_ipv4_tcp as o;
-        if b.len() < Self::SIZE {
-            return Err(WireError::Short {
-                need: Self::SIZE,
-                got: b.len(),
-            });
-        }
-        let mut dst_mac = [0; 6];
-        dst_mac.copy_from_slice(&b[0..6]);
-        let mut src_mac = [0; 6];
-        src_mac.copy_from_slice(&b[6..12]);
-        Ok(Self {
-            dst_mac,
-            src_mac,
-            ether_type: be16(b, o::ETHER_TYPE),
-            ver_ihl: b[o::VER_IHL],
-            tos: b[o::TOS],
-            total_len: be16(b, o::TOTAL_LEN),
-            ident: be16(b, o::IDENT),
-            frag_off: be16(b, o::FRAG_OFF),
-            ttl: b[o::TTL],
-            proto: b[o::PROTO],
-            ip_checksum: be16(b, o::IP_CHECKSUM),
-            src_ipv4: be32(b, o::SRC_IPV4),
-            dst_ipv4: be32(b, o::DST_IPV4),
-            src_port: be16(b, o::SRC_PORT),
-            dst_port: be16(b, o::DST_PORT),
-            seq_num: be32(b, o::SEQ_NUM),
-            ack_num: be32(b, o::ACK_NUM),
-            data_offset_flags: be16(b, o::DATA_OFFSET_FLAGS),
-            window_size: be16(b, o::WINDOW_SIZE),
-            tcp_checksum: be16(b, o::TCP_CHECKSUM),
-            urgent_ptr: be16(b, o::URGENT_PTR),
-        })
     }
 }
 
@@ -217,43 +139,13 @@ pub mod syn_drop_alert {
 impl WireFrame for SynDropAlertWire {
     const SIZE: usize = 16;
 
-    #[cfg(feature = "vesper-port")]
     fn encode(&self) -> Vec<u8> {
         let mut out = [0; Self::SIZE];
         crate::port::ffi::wire_alert_encode_into(*self, &mut out);
         out.to_vec()
     }
 
-    #[cfg(not(feature = "vesper-port"))]
-    fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(Self::SIZE);
-        b.extend_from_slice(&self.src_ipv4.to_be_bytes());
-        b.extend_from_slice(&self.dst_port.to_be_bytes());
-        b.extend_from_slice(&self.tcp_flags.to_be_bytes());
-        b.extend_from_slice(&self.observed_pps.to_le_bytes());
-        b
-    }
-
-    #[cfg(feature = "vesper-port")]
     fn decode(b: &[u8]) -> Result<Self, WireError> {
         crate::port::ffi::wire_alert_decode(b)
-    }
-
-    #[cfg(not(feature = "vesper-port"))]
-    fn decode(b: &[u8]) -> Result<Self, WireError> {
-        if b.len() < Self::SIZE {
-            return Err(WireError::Short {
-                need: Self::SIZE,
-                got: b.len(),
-            });
-        }
-        let mut pps = [0u8; 8];
-        pps.copy_from_slice(&b[8..16]);
-        Ok(Self {
-            src_ipv4: be32(b, 0),
-            dst_port: be16(b, 4),
-            tcp_flags: be16(b, 6),
-            observed_pps: u64::from_le_bytes(pps),
-        })
     }
 }

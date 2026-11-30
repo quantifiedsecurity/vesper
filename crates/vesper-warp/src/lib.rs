@@ -31,23 +31,16 @@
 //! congestion-control event adapters (recovery → BBRv3 for QUIC, and the
 //! TCP lane's controller trait → BBRv3).
 //!
-//! Port (wave P3b lane 4, #1066): with the non-default `vesper-port`
-//! feature, [`varint`], [`packet_number`], [`header`], [`frame`] and
-//! [`ack`] forward to the Vesper package in `vesper/` through the committed
-//! binding (`port/binding.rs`); the Rust implementations of those modules
-//! are frozen in `src/reference/`. Rust stays the default build.
+//! Port (wave P3b lane 4, #1066): [`varint`], [`packet_number`], [`header`],
+//! [`frame`], [`ack`], [`recovery`], [`stream`] and the keyed token part of
+//! [`lifecycle`] forward to the Vesper package in `vesper/` through the
+//! committed binding (`port/binding.rs`). The Vesper build is the only
+//! implementation; the `vesper-port` feature is a no-op kept for callers.
 #![deny(unsafe_code)]
 
 /// The Vesper build of the ported modules (`vesper/src/*.ves`).
 mod ported;
-/// The Rust implementation of the remaining unflipped modules, built without
-/// `vesper-port`.
-#[cfg(not(feature = "vesper-port"))]
-mod reference;
-#[cfg(feature = "vesper-port")]
 use ported as imp;
-#[cfg(not(feature = "vesper-port"))]
-use reference as imp;
 
 pub mod ack;
 pub mod cc;

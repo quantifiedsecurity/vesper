@@ -29,10 +29,9 @@
 //! Only QUIC version 1 is supported. Other versions are a typed error;
 //! Version Negotiation (version 0) is parsed and serialized.
 
-// Constants, helpers and layouts that only the Rust implementation
-// (src/reference/) reads.
+// Wire constants and layouts kept as the documented format; the Vesper
+// package (vesper/src/header.ves) is the reader.
 #![allow(dead_code)]
-
 use crate::packet_number::{PnLen, TruncatedPn};
 use crate::varint::VarIntError;
 use crate::{PacketType, TransportErrorCode};

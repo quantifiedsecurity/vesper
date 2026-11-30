@@ -6,6 +6,10 @@
 //! draft's "Infinity" for volume and rate bounds. Products are computed in
 //! `u128` and saturate to `u64::MAX`; differences of counters saturate at 0.
 
+// Draft constants kept as the documented parameters; the Vesper package
+// (vesper/src/*.ves) reads its own copies.
+#![allow(dead_code)]
+
 use crate::events::{BbrError, CongestionEvent};
 use crate::filter::{CycleMax, WindowedMax};
 use crate::pacing::NANOS_PER_SEC;
@@ -40,54 +44,39 @@ pub const BETA: u64 = 700;
 /// `BBR.Headroom` = 0.15.
 pub const HEADROOM: u64 = 150;
 /// `BBR.PacingMarginPercent` = 1.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const PACING_MARGIN_PERCENT: u64 = 1;
 /// Full-pipe growth threshold 1.25.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const FULL_BW_GROWTH: u64 = 1250;
 /// Rounds without growth before the pipe is full.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const FULL_BW_COUNT: u32 = 3;
 /// `BBR.StartupFullLossCnt` = 6.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const STARTUP_FULL_LOSS_CNT: u64 = 6;
 /// `BBR.MinRTTFilterLen` = 10 s.
 pub const MIN_RTT_FILTER_LEN_NS: u64 = 10 * NANOS_PER_SEC;
 /// `BBR.ProbeRTTDuration` = 200 ms.
 pub const PROBE_RTT_DURATION_NS: u64 = 200_000_000;
 /// `BBR.ExtraAckedFilterLen` = 10 rounds.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const EXTRA_ACKED_FILTER_LEN: u64 = 10;
 /// Maximum send quantum, 64 KiB.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const MAX_SEND_QUANTUM: u64 = 64 * 1024;
 /// Lower bound of the randomized ProbeBW wait, 2 s.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const PROBE_WAIT_BASE_NS: u64 = 2 * NANOS_PER_SEC;
 /// Width of the randomized ProbeBW wait, 1 s.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const PROBE_WAIT_RANGE_NS: u64 = NANOS_PER_SEC;
 /// Cap on Reno-coexistence rounds.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const RENO_ROUNDS_CAP: u64 = 63;
 /// Cap on `bw_probe_up_rounds`, so `1 << rounds` stays in range.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const MAX_PROBE_UP_ROUNDS: u32 = 30;
 /// The smoothed RTT assumed before there is a sample, 1 ms.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const DEFAULT_SRTT_NS: u64 = 1_000_000;
 /// `pacing_rate / MILLIS_PER_SEC` is one millisecond of data.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const MILLIS_PER_SEC: u64 = 1000;
 /// RFC 9002 §7.2 initial window floor:
 /// `min(10 * smss, max(INITIAL_WINDOW_FLOOR_BYTES, 2 * smss))`.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const INITIAL_WINDOW_FLOOR_BYTES: u64 = 14_720;
 /// The largest accepted sender maximum segment size.
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const MAX_SMSS: u32 = 65_535;
 /// The default seed of the ProbeBW wait generator (`b"bbr3warp"`).
-#[cfg_attr(feature = "vesper-port", allow(dead_code))]
 pub const DEFAULT_PROBE_SEED: u64 = 0x6262_7233_7761_7270;
 
 /// `BBR.state`.
@@ -261,22 +250,8 @@ macro_rules! bbrv3_fields {
     };
 }
 
-// The fields are `pub(crate)`; their names and types match the Vesper
-// `Bbrv3` in `vesper/src/types.ves`.
-#[cfg(not(feature = "vesper-port"))]
-bbrv3_fields! {
-    /// BBRv3 controller and EDT pacer for one flow (§35.5 `Bbrv3FlowState`).
-    ///
-    /// Sans-IO: every input carries a caller-supplied virtual nanosecond time,
-    /// and the controller never reads a clock or allocates. Rejected inputs
-    /// return [`BbrError`] and leave the state unchanged.
-    #[derive(Clone, Debug)]
-    pub struct Bbrv3
-}
-
 // The Rust value of the Vesper `Bbrv3`, which the binding converts to and
 // from `crate::port::repr::Bbrv3` (it is `crate::port_types::Bbrv3`).
-#[cfg(feature = "vesper-port")]
 bbrv3_fields! {
     #[derive(Clone, Debug)]
     pub(crate) struct Bbrv3Value
@@ -291,7 +266,6 @@ bbrv3_fields! {
 // The Vesper build keeps the state in the binding's `#[repr(C)]` mirror of
 // the Vesper `Bbrv3` (export ABI v3, #934), so every call lends it to
 // Vesper in place instead of converting 70 words in and out.
-#[cfg(feature = "vesper-port")]
 #[derive(Clone)]
 pub struct Bbrv3 {
     pub(crate) m: crate::port::repr::Bbrv3,
@@ -299,124 +273,6 @@ pub struct Bbrv3 {
 
 /// The §35.5 name for the controller.
 pub type Bbrv3FlowState = Bbrv3;
-
-// The field getters; the Vesper build's read the mirror (`bbr/forward.rs`).
-#[cfg(not(feature = "vesper-port"))]
-impl Bbrv3 {
-    /// `C.pacing_rate` in bytes per second (always `>= 1`).
-    #[must_use]
-    pub const fn pacing_rate_bytes_per_sec(&self) -> u64 {
-        self.pacing_rate
-    }
-
-    /// `C.send_quantum` in bytes.
-    #[must_use]
-    pub const fn send_quantum_bytes(&self) -> u64 {
-        self.send_quantum
-    }
-
-    /// `C.next_send_time`: the earliest departure for the next packet.
-    #[must_use]
-    pub const fn next_edt_ns(&self) -> u64 {
-        self.next_edt_ns
-    }
-
-    /// `C.inflight`.
-    #[must_use]
-    pub const fn bytes_in_flight(&self) -> u64 {
-        self.inflight
-    }
-
-    /// `BBR.state`.
-    #[must_use]
-    pub const fn state(&self) -> BbrState {
-        self.bbr_state
-    }
-
-    /// `BBR.max_bw`.
-    #[must_use]
-    pub const fn max_bw(&self) -> u64 {
-        self.max_bw
-    }
-
-    /// `BBR.bw = min(max_bw, bw_shortterm)`.
-    #[must_use]
-    pub const fn bw(&self) -> u64 {
-        self.bw
-    }
-
-    /// `BBR.min_rtt` (`None` = Infinity).
-    #[must_use]
-    pub const fn min_rtt_ns(&self) -> Option<u64> {
-        self.min_rtt_ns
-    }
-
-    /// `BBR.bdp` as last computed.
-    #[must_use]
-    pub const fn bdp_bytes(&self) -> u64 {
-        self.bdp
-    }
-
-    /// `BBR.full_bw_reached`.
-    #[must_use]
-    pub const fn full_bw_reached(&self) -> bool {
-        self.full_bw_reached
-    }
-
-    /// `BBR.round_count`.
-    #[must_use]
-    pub const fn round_count(&self) -> u64 {
-        self.round_count
-    }
-
-    /// `BBR.cycle_count`.
-    #[must_use]
-    pub const fn cycle_count(&self) -> u64 {
-        self.cycle_count
-    }
-
-    /// `BBR.pacing_gain`, per mille.
-    #[must_use]
-    pub const fn pacing_gain(&self) -> u64 {
-        self.pacing_gain
-    }
-
-    /// `BBR.cwnd_gain`, per mille.
-    #[must_use]
-    pub const fn cwnd_gain(&self) -> u64 {
-        self.cwnd_gain
-    }
-
-    /// `BBR.extra_acked`.
-    #[must_use]
-    pub const fn extra_acked(&self) -> u64 {
-        self.extra_acked
-    }
-
-    /// `C.delivered`.
-    #[must_use]
-    pub const fn delivered_bytes(&self) -> u64 {
-        self.delivered
-    }
-
-    /// `C.lost`.
-    #[must_use]
-    pub const fn lost_bytes(&self) -> u64 {
-        self.lost
-    }
-
-    /// Whether loss recovery is in progress.
-    #[must_use]
-    pub const fn in_recovery(&self) -> bool {
-        self.in_recovery
-    }
-
-    /// The rate sample of the last ACK that delivered data.
-    #[must_use]
-    pub const fn last_rate_sample(&self) -> RateSample {
-        self.rs
-    }
-}
 
 impl Bbrv3 {
     /// Dispatch a contract [`CongestionEvent`] at `now_ns`.
@@ -431,33 +287,11 @@ impl Bbrv3 {
     }
 }
 
-// The implementation: Rust (`bbr/reference.rs`) by default, the Vesper port
-// (`vesper/src/bbr.ves`, through `bbr/forward.rs`) under `vesper-port`.
-#[cfg(not(feature = "vesper-port"))]
-mod reference;
-
-#[cfg(feature = "vesper-port")]
 mod forward;
 
 // Helpers the unit tests call directly.
-#[cfg(all(test, feature = "vesper-port"))]
+#[cfg(test)]
 use forward::{inflight_at_loss, mul_gain};
-#[cfg(all(test, not(feature = "vesper-port")))]
-use reference::{inflight_at_loss, mul_gain};
-
-// The unit tests read and write fields by name through these: the Rust
-// build's are the struct itself, the Vesper build's (`bbr/forward.rs`)
-// convert from and to the mirror.
-#[cfg(all(test, not(feature = "vesper-port")))]
-impl Bbrv3 {
-    fn fields(&self) -> &Self {
-        self
-    }
-
-    fn fields_mut(&mut self) -> &mut Self {
-        self
-    }
-}
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,0 @@
-//! The Rust reference implementation of the ported modules. It is frozen
-//! (bug fixes only, #1066) and compiled only without `vesper-port`.
-
-pub(crate) mod lifecycle;
-pub(crate) mod packet;
-pub(crate) mod recovery;

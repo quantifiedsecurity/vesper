@@ -21,19 +21,16 @@
 //! statements about its own transcription of [`pacing`]'s functions, not
 //! about this Rust code.
 //!
-//! # Two builds
+//! # Implementation
 //!
-//! The implementation is being ported to Vesper (port wave P1 lane 10,
-//! #907). By default the crate builds its Rust implementation; with the
-//! `vesper-port` feature every function with logic forwards to the Vesper
+//! The implementation is Vesper (port wave P1 lane 10, #907; flipped to the
+//! default 2026-11-30): every function with logic forwards to the Vesper
 //! source in `vesper/src/bbr.ves`, compiled by `vesper build --lib`, through
-//! the generated binding `port/binding.rs`. The public API and the tests are
-//! the same for both builds.
+//! the generated binding `port/binding.rs`. The `vesper-port` feature is a
+//! no-op kept for callers and port checks.
 
-// The Rust build has no unsafe code at all; the Vesper build's only unsafe
-// code is the generated binding's foreign calls.
-#![cfg_attr(not(feature = "vesper-port"), forbid(unsafe_code))]
-#![cfg_attr(feature = "vesper-port", deny(unsafe_code))]
+// The crate's only unsafe code is the generated binding's foreign calls.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod bbr;
@@ -56,7 +53,6 @@ pub use pacing::{clamp_target_cwnd, edt_step, pacing_delay_ns, send_allowed};
 
 // Generated and committed, but kept outside src/ so that formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
-#[cfg(feature = "vesper-port")]
 #[allow(unsafe_code, missing_docs)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
@@ -66,7 +62,6 @@ mod port;
 /// (`rust_types` in build.rs). They are the crate's own types, except that
 /// the Vesper `Bbrv3` is `Bbrv3Value`: the public `Bbrv3` of this build holds
 /// the binding's mirror instead (export ABI v3).
-#[cfg(feature = "vesper-port")]
 mod port_types {
     pub(crate) use crate::bbr::Bbrv3Value as Bbrv3;
     pub(crate) use crate::{
@@ -78,7 +73,6 @@ mod port_types {
 /// The Vesper side's `BbrError`: the configuration message is a code (0:
 /// `smss` out of range, 1: `initial_cwnd` below `smss`), because a
 /// `&'static str` cannot cross the export ABI.
-#[cfg(feature = "vesper-port")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BbrFault {
     InvalidConfig(u64),
@@ -92,9 +86,8 @@ pub(crate) enum BbrFault {
     CounterOverflow,
 }
 
-/// One ACK's state between the calls of `Bbrv3::on_ack` under
-/// `vesper-port` (the Vesper `AckProgress`).
-#[cfg(feature = "vesper-port")]
+/// One ACK's state between the calls of `Bbrv3::on_ack` (the Vesper
+/// `AckProgress`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AckProgress {
     rs: RateSample,
@@ -107,8 +100,4 @@ pub(crate) struct AckProgress {
 }
 
 /// Which implementation this build runs.
-pub const IMPLEMENTATION: &str = if cfg!(feature = "vesper-port") {
-    "vesper"
-} else {
-    "rust"
-};
+pub const IMPLEMENTATION: &str = "vesper";

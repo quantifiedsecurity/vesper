@@ -35,7 +35,7 @@ pub mod program;
 pub mod scalar;
 #[path = "engine/verifier.rs"]
 pub mod verifier;
-#[path = "../../src/wire.rs"]
+#[path = "engine/wire.rs"]
 pub mod wire;
 
 pub use builder::{

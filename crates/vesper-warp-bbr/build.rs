@@ -1,40 +1,36 @@
-//! Under `vesper-port`, compile the Vesper port into a static library and
+//! Compile the Vesper port into a static library and
 //! check the committed binding (see docs/maintenance/porting-a-crate.md).
 //!
 //! The port is one compilation unit split into parts (`vesper fmt` formats
 //! files of at most 8192 tokens), concatenated here in the order that
 //! `vesper/Loom.toml` documents; BUILD.bazel does the same for Bazel.
-#[cfg(feature = "vesper-port")]
 const PARTS: &[&str] = &[
     "types", "arith", "pacing", "init", "inputs", "model", "probe", "control",
 ];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(feature = "vesper-port")]
-    {
-        let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let mut unit = String::new();
-        for part in PARTS {
-            let path = dir.join("vesper/src").join(format!("{part}.ves"));
-            println!("cargo:rerun-if-changed={}", path.display());
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            unit.push_str(&text);
-            unit.push('\n');
-        }
-        let source = out.join("warp_bbr.ves");
-        std::fs::write(&source, unit).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
-        let port = vesper_port_harness::Port::new("bbr", &source)
-            .binding("port/binding.rs")
-            .rust_types("crate::port_types");
-        #[cfg(feature = "vesper-port-divergent")]
-        let port = DIVERGENT_EDITS
-            .iter()
-            .fold(port, |port, (from, to)| port.edit(from, to));
-        port.build();
+    let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mut unit = String::new();
+    for part in PARTS {
+        let path = dir.join("vesper/src").join(format!("{part}.ves"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        unit.push_str(&text);
+        unit.push('\n');
     }
+    let source = out.join("warp_bbr.ves");
+    std::fs::write(&source, unit).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+    let port = vesper_port_harness::Port::new("bbr", &source)
+        .binding("port/binding.rs")
+        .rust_types("crate::port_types");
+    #[cfg(feature = "vesper-port-divergent")]
+    let port = DIVERGENT_EDITS
+        .iter()
+        .fold(port, |port, (from, to)| port.edit(from, to));
+    port.build();
 }
 
 /// The divergence check: one deliberate change per ported module (mirrored
