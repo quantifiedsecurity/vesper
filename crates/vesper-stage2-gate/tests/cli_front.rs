@@ -76,8 +76,11 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// The progress meter: at least this many cases must be answered (not
 /// declined), all of them as the shipped compiler answers. Raise it as the
-/// front end grows.
-const MIN_ANSWERED: usize = 3463;
+/// front end grows. It was 3463 until #3029 (checked diagnostics) made the
+/// checker decline three sources it used to answer, each in 4 cases:
+/// lockstep/reject_type_mismatch.ves, lockstep/reject_unknown_operation.ves
+/// and self_host_check/linear_temporary.ves (all under tests/fixtures).
+const MIN_ANSWERED: usize = 3451;
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
