@@ -3508,3 +3508,234 @@ pub fn tuf_parse_signatures(
     blob.extend(in bytes.as_slice());
     SIGS_OK
 }
+
+// ---------------------------------------------------------------------------
+// Timestamp and snapshot metadata: `Signed<Timestamp>` and `Signed<Snapshot>`
+// of `tough` share one shape, `version`, `expires` and a `meta` map of
+// `Metafile { length?, hashes?, version }`. Names and values are read from the
+// raw document (a file name is not NFC-normalized as in the canonical form);
+// the canonical form supplies the signed payload and refuses floats.
+
+const META_OK: u64 = 0;
+const META_INVALID: u64 = 1;
+
+const META_HAS_LENGTH: u64 = 1;
+const META_HAS_HASHES: u64 = 2;
+const META_HEAD_WORDS: u64 = 4;
+const META_ENTRY_WORDS: u64 = 5;
+
+fn mt_scalar_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = src.len();
+    let mut i = pos;
+    loop {
+        if i >= n {
+            return n;
+        }
+        let b = at_u8(in src, i);
+        if b == BYTE_COMMA
+            || b == BYTE_RBRACE
+            || b == BYTE_RBRACKET
+            || b == BYTE_SPACE
+            || b == BYTE_TAB
+            || b == BYTE_LF
+            || b == BYTE_CR
+        {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn mt_is_null(in src: ChunkSeq[u8], pos: u64) -> bool {
+    kd_lit_eq(in src, pos, mt_scalar_end(in src, pos), in "null")
+}
+
+// A raw JSON `u64` (digits only; zero allowed).
+fn mt_u64(in src: ChunkSeq[u8], pos: u64, inout v: u64) -> bool {
+    let end = mt_scalar_end(in src, pos);
+    if end == wrapping_add(pos, 1) && at_u8(in src, pos) == BYTE_ZERO {
+        v = 0;
+        return true;
+    }
+    rt_nonzero_u64(in src, pos, end, inout v)
+}
+
+// The decoded text of the raw string at `pos` appended to `text`.
+fn mt_string(in src: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) -> bool {
+    if at_u8(in src, pos) != BYTE_QUOTE {
+        return false;
+    }
+    let mut err: u64 = CANON_OK;
+    canon_decode_string(in src, pos, inout text, inout err);
+    err == CANON_OK
+}
+
+// Parses a timestamp or snapshot document. On `META_OK`: `nums` holds
+// version, expires length, payload length and entry count, then per entry the
+// name length, version, `META_HAS_*` flags, length and hash length; `blob`
+// holds the canonical `signed` payload, the `expires` text, then per entry its
+// name and `sha256` bytes. An explicit `null` `length` or `hashes` is refused:
+// `tough` signs the re-serialized role, which leaves such a member out, so a
+// signature over the canonical bytes here could not match.
+pub fn tuf_parse_meta_role(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 {
+    let top = canon_skip_ws(in doc, 0);
+    let mut count: u64 = 0;
+    let signed = kd_raw_member(in doc, top, in "signed", inout count);
+    if signed == KD_NONE || count != 1 {
+        return META_INVALID;
+    }
+    let _sigs = kd_raw_member(in doc, top, in "signatures", inout count);
+    if count != 1 {
+        return META_INVALID;
+    }
+    let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
+    if spec == KD_NONE || count != 1 || at_u8(in doc, spec) != BYTE_QUOTE {
+        return META_INVALID;
+    }
+    let ver = kd_raw_member(in doc, signed, in "version", inout count);
+    let mut version: u64 = 0;
+    if ver == KD_NONE
+        || count != 1
+        || !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version)
+    {
+        return META_INVALID;
+    }
+    let exp = kd_raw_member(in doc, signed, in "expires", inout count);
+    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout expires) {
+        return META_INVALID;
+    }
+    let meta = kd_raw_member(in doc, signed, in "meta", inout count);
+    if meta == KD_NONE || count != 1 || at_u8(in doc, meta) != BYTE_LBRACE {
+        return META_INVALID;
+    }
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return META_INVALID;
+    }
+    let csigned = kd_member(in c, 0, in "signed");
+    if csigned == KD_NONE {
+        return META_INVALID;
+    }
+    let payload = rt_copy(in c, csigned, kd_skip_value(in c, csigned));
+
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut entry_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut hashes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut hash_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i = rt_raw_first(in doc, meta);
+    loop {
+        if i == KD_NONE {
+            break;
+        }
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut file = 0;
+        i = rt_raw_entry(in doc, i, inout name, inout file);
+        if at_u8(in doc, file) != BYTE_LBRACE {
+            return META_INVALID;
+        }
+        let fver = kd_raw_member(in doc, file, in "version", inout count);
+        let mut file_version: u64 = 0;
+        if fver == KD_NONE
+            || count != 1
+            || !rt_nonzero_u64(in doc, fver, mt_scalar_end(in doc, fver), inout file_version)
+        {
+            return META_INVALID;
+        }
+        let mut flags: u64 = 0;
+        let mut length: u64 = 0;
+        let flen = kd_raw_member(in doc, file, in "length", inout count);
+        if count > 1 {
+            return META_INVALID;
+        }
+        if flen != KD_NONE && mt_is_null(in doc, flen) {
+            return META_INVALID;
+        }
+        if flen != KD_NONE {
+            if !mt_u64(in doc, flen, inout length) {
+                return META_INVALID;
+            }
+            flags = META_HAS_LENGTH;
+        }
+        let fhash = kd_raw_member(in doc, file, in "hashes", inout count);
+        if count > 1 {
+            return META_INVALID;
+        }
+        let mut sha: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if fhash != KD_NONE && mt_is_null(in doc, fhash) {
+            return META_INVALID;
+        }
+        if fhash != KD_NONE {
+            if at_u8(in doc, fhash) != BYTE_LBRACE {
+                return META_INVALID;
+            }
+            let fsha = kd_raw_member(in doc, fhash, in "sha256", inout count);
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if fsha == KD_NONE
+                || count != 1
+                || !mt_string(in doc, fsha, inout text)
+                || !kd_hex_decode(in text, inout sha)
+            {
+                return META_INVALID;
+            }
+            flags = flags | META_HAS_HASHES;
+        }
+        // A name given twice is refused (`tough` would keep the last entry).
+        let mut e: u64 = 0;
+        let mut start: u64 = 0;
+        let mut slot = KD_NONE;
+        loop {
+            if e >= name_ends.len() {
+                break;
+            }
+            let end = at_u64(in name_ends, e);
+            if wrapping_sub(end, start) == name.len()
+                && bytes_eq_at(in names, start, in name, 0, name.len())
+            {
+                slot = e;
+            }
+            start = end;
+            e = wrapping_add(e, 1);
+        }
+        if slot != KD_NONE {
+            return META_INVALID;
+        }
+        names.extend(in name.as_slice());
+        name_ends.push(names.len());
+        hashes.extend(in sha.as_slice());
+        hash_ends.push(hashes.len());
+        entry_nums.push(name.len());
+        entry_nums.push(file_version);
+        entry_nums.push(flags);
+        entry_nums.push(length);
+        entry_nums.push(sha.len());
+    }
+    nums.push(version);
+    nums.push(expires.len());
+    nums.push(payload.len());
+    nums.push(entry_nums.len() / META_ENTRY_WORDS);
+    nums.extend(in entry_nums.as_slice());
+    blob.extend(in payload.as_slice());
+    blob.extend(in expires.as_slice());
+    let mut k: u64 = 0;
+    let mut n_start: u64 = 0;
+    let mut h_start: u64 = 0;
+    loop {
+        if k >= name_ends.len() {
+            break;
+        }
+        let n_end = at_u64(in name_ends, k);
+        let h_end = at_u64(in hash_ends, k);
+        blob.extend(in names[n_start..n_end]);
+        blob.extend(in hashes[h_start..h_end]);
+        n_start = n_end;
+        h_start = h_end;
+        k = wrapping_add(k, 1);
+    }
+    META_OK
+}

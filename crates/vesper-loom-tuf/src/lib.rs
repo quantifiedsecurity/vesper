@@ -538,6 +538,44 @@ pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
     }
 }
 
+/// `expires` as `tough` serializes it when it re-serializes a role to check
+/// its signatures: the fewest of 0, 3, 6 or 9 fractional digits that keep the
+/// value, always `Z`.
+fn expires_text(ts: jiff::Timestamp) -> String {
+    const MILLI: i32 = 1_000_000;
+    const MICRO: i32 = 1_000;
+    let nanos = ts.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % MILLI == 0 {
+        3
+    } else if nanos % MICRO == 0 {
+        6
+    } else {
+        9
+    };
+    format!("{ts:.precision$}")
+}
+
+/// The signed payload with `expires` in the form `tough` signs. The field is
+/// found by its canonical text (`"expires":"..."`, first occurrence); a form
+/// that already matches is left alone, so any other occurrence only makes a
+/// signature fail to verify, never verify.
+fn normalize_expires(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
+    let normalized = expires_text(ts);
+    if normalized == raw {
+        return payload;
+    }
+    let field = format!("\"expires\":\"{raw}\"").into_bytes();
+    let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
+        return payload;
+    };
+    let mut out = payload[..at].to_vec();
+    out.extend_from_slice(format!("\"expires\":\"{normalized}\"").as_bytes());
+    out.extend_from_slice(&payload[at + field.len()..]);
+    out
+}
+
 /// A decoded `keys` entry of root or delegation metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedKey {
@@ -642,9 +680,11 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
     let mut rest = blob.as_slice();
     let payload = take(&mut rest, payload_len)?;
     let expires = String::from_utf8(take(&mut rest, expires_len)?).map_err(|_| bad())?;
-    let expires: jiff::Timestamp = expires
+    let parsed_expires: jiff::Timestamp = expires
         .parse()
         .map_err(|e| TufError(format!("invalid root expiry: {e}")))?;
+    let payload = normalize_expires(payload, &expires, parsed_expires);
+    let expires = parsed_expires;
     let kinds = &nums[ROOT_HEAD_WORDS..ROOT_HEAD_WORDS + key_count];
     let lens = &nums[ROOT_HEAD_WORDS + key_count..ROOT_HEAD_WORDS + 2 * key_count];
     let mut ids = Vec::with_capacity(key_count);
@@ -814,6 +854,123 @@ pub fn verify_root_update(current: &ParsedRoot, new_doc: &[u8]) -> Result<Parsed
         return fail("root version is not the next version");
     }
     Ok(new)
+}
+
+/// One `meta` entry of a timestamp or snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaFile {
+    pub name: String,
+    pub version: u64,
+    pub length: Option<u64>,
+    /// Hex-decoded `hashes.sha256`, of any length.
+    pub sha256: Option<Vec<u8>>,
+}
+
+/// The `signed` part of a timestamp or snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMetaRole {
+    pub version: u64,
+    pub expires: jiff::Timestamp,
+    /// The canonical bytes of `signed`, which the signatures cover.
+    pub payload: Vec<u8>,
+    pub files: Vec<MetaFile>,
+}
+
+const META_OK: u64 = 0;
+const META_HEAD_WORDS: usize = 4;
+const META_ENTRY_WORDS: usize = 5;
+const META_HAS_LENGTH: u64 = 1;
+const META_HAS_HASHES: u64 = 2;
+
+/// Parses a timestamp or snapshot document with `@vesper/loom-tuf`, as
+/// `tough` reads `Signed<Timestamp>` and `Signed<Snapshot>`. A `meta` name
+/// given twice is refused (`tough` keeps the last entry), and so is an
+/// explicit `null` `length` or `hashes`.
+pub fn parse_meta_role(doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
+    let bad = || TufError("invalid metadata".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_meta_role(doc, &mut nums, &mut blob) != META_OK
+        || nums.len() < META_HEAD_WORDS
+    {
+        return Err(bad());
+    }
+    let (version, expires_len, payload_len, count) = (
+        nums[0],
+        nums[1] as usize,
+        nums[2] as usize,
+        nums[3] as usize,
+    );
+    if nums.len() != META_HEAD_WORDS + META_ENTRY_WORDS * count
+        || blob.len() < payload_len + expires_len
+    {
+        return Err(bad());
+    }
+    let (payload, rest) = blob.split_at(payload_len);
+    let (expires, mut rest) = rest.split_at(expires_len);
+    let raw_expires = std::str::from_utf8(expires).map_err(|_| bad())?;
+    let expires: jiff::Timestamp = raw_expires
+        .parse()
+        .map_err(|e| TufError(format!("invalid expiry: {e}")))?;
+    let payload = normalize_expires(payload.to_vec(), raw_expires, expires);
+    let mut files = Vec::with_capacity(count);
+    for entry in nums[META_HEAD_WORDS..].chunks(META_ENTRY_WORDS) {
+        let (name_len, file_version, flags, length, sha_len) = (
+            entry[0] as usize,
+            entry[1],
+            entry[2],
+            entry[3],
+            entry[4] as usize,
+        );
+        if rest.len() < name_len + sha_len {
+            return Err(bad());
+        }
+        let (name, tail) = rest.split_at(name_len);
+        let (sha, tail) = tail.split_at(sha_len);
+        rest = tail;
+        files.push(MetaFile {
+            name: String::from_utf8(name.to_vec()).map_err(|_| bad())?,
+            version: file_version,
+            length: (flags & META_HAS_LENGTH != 0).then_some(length),
+            sha256: (flags & META_HAS_HASHES != 0).then(|| sha.to_vec()),
+        });
+    }
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(ParsedMetaRole {
+        version,
+        expires,
+        payload,
+        files,
+    })
+}
+
+fn verify_meta_role(
+    root: &ParsedRoot,
+    role: RootRole,
+    doc: &[u8],
+) -> Result<ParsedMetaRole, TufError> {
+    let parsed = parse_meta_role(doc)?;
+    let sigs = parse_signatures(doc)?;
+    verify_role_signatures(&parsed.payload, root.role(role), &root.keys, &sigs)?;
+    Ok(parsed)
+}
+
+/// Checks a timestamp against the root, as `tough`'s `load_timestamp`
+/// does before any version or expiry check: signed by the timestamp role,
+/// and `meta` holds exactly one entry, `snapshot.json`.
+pub fn verify_timestamp(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
+    let parsed = verify_meta_role(root, RootRole::Timestamp, doc)?;
+    if parsed.files.len() != 1 || parsed.files[0].name != "snapshot.json" {
+        return fail("timestamp meta must hold exactly snapshot.json");
+    }
+    Ok(parsed)
+}
+
+/// Checks a snapshot's signatures against the root's snapshot role.
+pub fn verify_snapshot(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
+    verify_meta_role(root, RootRole::Snapshot, doc)
 }
 
 /// Validates JSON depth, node count, and collection bounds without building a DOM.

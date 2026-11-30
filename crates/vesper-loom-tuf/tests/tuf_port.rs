@@ -1909,10 +1909,7 @@ fn root_case(rng: &mut Xorshift, key_docs: &[(String, String)]) -> (Vec<u8>, boo
         }
         _ => {}
     }
-    (
-        doc.into_bytes(),
-        expires == NORMALIZED_EXPIRES && ty == "\"root\"",
-    )
+    (doc.into_bytes(), ty == "\"root\"")
 }
 
 #[test]
@@ -2384,4 +2381,352 @@ fn abba_root_chain_step() {
         pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
     }
     println!("flip-gate pairs root_chain_step {}", pairs.join(" "));
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp and snapshot against `tough`.
+
+const META_CASES: usize = 3000;
+const META_SEED: u64 = 0x6c07_8965_a2f1_9d3b;
+
+type MetaSummary = (
+    u64,
+    jiff::Timestamp,
+    BTreeMap<String, (u64, Option<u64>, Option<Vec<u8>>)>,
+);
+
+fn meta_entry(rng: &mut Xorshift, clean: bool) -> (String, String) {
+    let names = [
+        "snapshot.json",
+        "targets.json",
+        "\u{e9}.json",
+        "e\u{301}.json",
+        "a/b.json",
+        "",
+    ];
+    let name = if clean {
+        names[rng.below(2) as usize]
+    } else {
+        pick(rng, &names)
+    };
+    let version = pick(
+        rng,
+        if clean {
+            &["1", "5"]
+        } else {
+            &["1", "5", "0", "-1", "1.5", "\"2\"", "18446744073709551615"]
+        },
+    );
+    let mut fields = vec![format!("\"version\":{version}")];
+    match if clean { rng.below(2) } else { rng.below(8) } {
+        0 => {}
+        1 => fields.push("\"length\":10".into()),
+        2 => fields.push("\"length\":null".into()),
+        3 => fields.push("\"length\":-1".into()),
+        4 => fields.push("\"length\":1.5".into()),
+        5 => fields.push("\"length\":18446744073709551616".into()),
+        6 => fields.push("\"length\":0".into()),
+        _ => fields.push("\"length\":7,\"length\":8".into()),
+    }
+    match if clean { rng.below(2) } else { rng.below(9) } {
+        0 => {}
+        1 => fields.push("\"hashes\":{\"sha256\":\"abcd\"}".into()),
+        2 => fields.push("\"hashes\":null".into()),
+        3 => fields.push("\"hashes\":{\"sha256\":\"zz\"}".into()),
+        4 => fields.push("\"hashes\":{\"sha256\":\"ab\",\"sha512\":\"00\"}".into()),
+        5 => fields.push("\"hashes\":{}".into()),
+        6 => fields.push("\"hashes\":5".into()),
+        7 => fields.push("\"hashes\":{\"sha256\":\"ab\",\"sha256\":\"cd\"}".into()),
+        _ => fields.push("\"hashes\":{\"SHA256\":\"ab\"}".into()),
+    }
+    if !clean && rng.below(8) == 0 {
+        fields.push("\"extra\":[1,{\"a\":true}]".into());
+    }
+    (name.to_string(), format!("{{{}}}", fields.join(",")))
+}
+
+fn meta_case(
+    rng: &mut Xorshift,
+    kind: &str,
+    root_sign: &SignKey,
+    other: &SignKey,
+) -> (Vec<u8>, bool) {
+    use tough::schema::{Role, Signed, Snapshot, Timestamp};
+    let clean = rng.below(2) == 0;
+    let count = if kind == "timestamp" && clean {
+        1
+    } else {
+        rng.below(4)
+    };
+    let entries: Vec<String> = (0..count)
+        .map(|_| {
+            let (name, body) = meta_entry(rng, clean);
+            format!("{}:{body}", json_escape(&name))
+        })
+        .collect();
+    let version = pick(
+        rng,
+        if clean {
+            &["3"]
+        } else {
+            &["3", "1", "0", "-2", "1.5", "\"4\""]
+        },
+    );
+    let expires = pick(
+        rng,
+        if clean {
+            &[NORMALIZED_EXPIRES]
+        } else {
+            &[NORMALIZED_EXPIRES, "2030-01-01T00:00:00.5Z", "nope"]
+        },
+    );
+    let spec = pick(
+        rng,
+        if clean {
+            &["\"1.0.0\""]
+        } else {
+            &["\"1.0.0\"", "2"]
+        },
+    );
+    let extra = if !clean && rng.below(6) == 0 {
+        ",\"x\":{\"b\":1}"
+    } else {
+        ""
+    };
+    let signed = format!(
+        "{{\"_type\":\"{kind}\",\"spec_version\":{spec},\"version\":{version},\"expires\":\"{expires}\",\"meta\":{{{}}}{extra}}}",
+        entries.join(",")
+    );
+    let probe = format!("{{\"signed\":{signed},\"signatures\":[]}}");
+    let payload = if kind == "timestamp" {
+        serde_json::from_str::<Signed<Timestamp>>(&probe)
+            .ok()
+            .and_then(|p| p.signed.canonical_form().ok())
+    } else {
+        serde_json::from_str::<Signed<Snapshot>>(&probe)
+            .ok()
+            .and_then(|p| p.signed.canonical_form().ok())
+    }
+    .unwrap_or_else(|| b"unsignable".to_vec());
+    let signer = if !clean && rng.below(8) == 0 {
+        other
+    } else {
+        root_sign
+    };
+    let mut sig = (signer.sign)(&payload);
+    if !clean && rng.below(8) == 0 {
+        sig[0] ^= 1;
+    }
+    let sigs = format!(
+        "[{{\"keyid\":\"{}\",\"sig\":\"{}\"}}]",
+        signer.id,
+        hex::encode(&sig)
+    );
+    let doc = format!("{{\"signed\":{signed},\"signatures\":{sigs}}}");
+    (doc.into_bytes(), true)
+}
+
+fn reference_meta(
+    root: &tough::schema::Signed<tough::schema::Root>,
+    kind: &str,
+    doc: &[u8],
+) -> Option<(MetaSummary, Vec<u8>)> {
+    use tough::schema::{Metafile, Role, Signed, Snapshot, Timestamp};
+    let files = |meta: &std::collections::HashMap<String, Metafile>| {
+        meta.iter()
+            .map(|(name, m)| {
+                (
+                    name.clone(),
+                    (
+                        m.version.get(),
+                        m.length,
+                        m.hashes.as_ref().map(|h| h.sha256.to_vec()),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    if kind == "timestamp" {
+        let t: Signed<Timestamp> = serde_json::from_slice(doc).ok()?;
+        root.signed.verify_role(&t).ok()?;
+        if t.signed.meta.len() != 1 || !t.signed.meta.contains_key("snapshot.json") {
+            return None;
+        }
+        Some((
+            (
+                t.signed.version.get(),
+                t.signed.expires,
+                files(&t.signed.meta),
+            ),
+            t.signed.canonical_form().ok()?,
+        ))
+    } else {
+        let s: Signed<Snapshot> = serde_json::from_slice(doc).ok()?;
+        root.signed.verify_role(&s).ok()?;
+        Some((
+            (
+                s.signed.version.get(),
+                s.signed.expires,
+                files(&s.signed.meta),
+            ),
+            s.signed.canonical_form().ok()?,
+        ))
+    }
+}
+
+fn port_meta(
+    root: &vesper_loom_tuf::ParsedRoot,
+    kind: &str,
+    doc: &[u8],
+) -> Option<(MetaSummary, Vec<u8>)> {
+    let parsed = if kind == "timestamp" {
+        vesper_loom_tuf::verify_timestamp(root, doc).ok()?
+    } else {
+        vesper_loom_tuf::verify_snapshot(root, doc).ok()?
+    };
+    let files = parsed
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), (f.version, f.length, f.sha256.clone())))
+        .collect();
+    Some(((parsed.version, parsed.expires, files), parsed.payload))
+}
+
+#[test]
+fn timestamp_and_snapshot_match_tough() {
+    use tough::schema::{Root, Signed};
+    let pool = sign_keys();
+    let root_text = format!(
+        "{{\"signed\":{},\"signatures\":[]}}",
+        signed_root_text(1, &[0, 1], &[0], 1, &pool)
+    );
+    let tough_root: Signed<Root> = serde_json::from_str(&root_text).unwrap();
+    let port_root = vesper_loom_tuf::parse_root_document(root_text.as_bytes()).unwrap();
+    let mut rng = Xorshift(META_SEED);
+    let (mut accepted, mut diffs, mut payloads) = (0usize, 0usize, 0usize);
+    for case in 0..META_CASES {
+        let kind = if case % 2 == 0 {
+            "timestamp"
+        } else {
+            "snapshot"
+        };
+        let (doc, normalized) = meta_case(&mut rng, kind, &pool[0], &pool[1]);
+        // `tough` keeps the last of two `meta` entries of one name and accepts a
+        // `null` length or hashes; the port refuses both.
+        let text = String::from_utf8_lossy(&doc).into_owned();
+        let repeats_name = [
+            "snapshot.json",
+            "targets.json",
+            "\u{e9}.json",
+            "a/b.json",
+            "",
+        ]
+        .iter()
+        .any(|n| text.matches(&format!("{}:{{", json_escape(n))).count() > 1);
+        if repeats_name || text.contains("null") {
+            continue;
+        }
+        let expected = reference_meta(&tough_root, kind, &doc);
+        let got = port_meta(&port_root, kind, &doc);
+        let same = match (&expected, &got) {
+            (None, None) => true,
+            (Some((a, pa)), Some((b, pb))) => {
+                accepted += 1;
+                if normalized {
+                    payloads += 1;
+                    a == b && pa == pb
+                } else {
+                    a == b
+                }
+            }
+            _ => false,
+        };
+        if !same {
+            diffs += 1;
+            if diffs <= 5 {
+                eprintln!(
+                    "case {case} {kind}: {text}\n  tough {:?}\n  port  {:?}",
+                    expected.as_ref().map(|e| &e.0),
+                    got.as_ref().map(|e| &e.0)
+                );
+            }
+        }
+    }
+    println!(
+        "meta cases {META_CASES} accepted {accepted} payload-checked {payloads} diffs {diffs}"
+    );
+    assert_eq!(diffs, 0);
+    assert!(accepted > META_CASES / 20, "too few accepted: {accepted}");
+}
+
+const ABBA_META_OPS: usize = 8;
+const ABBA_META_ENTRIES: usize = 48;
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_snapshot() {
+    use tough::schema::{Role, Root, Signed, Snapshot};
+    let pool = sign_keys();
+    let root_text = format!(
+        "{{\"signed\":{},\"signatures\":[]}}",
+        signed_root_text(1, &[0, 1], &[0], 1, &pool)
+    );
+    let tough_root: Signed<Root> = serde_json::from_str(&root_text).unwrap();
+    let port_root = vesper_loom_tuf::parse_root_document(root_text.as_bytes()).unwrap();
+    let entries: Vec<String> = (0..ABBA_META_ENTRIES)
+        .map(|i| {
+            format!(
+                "\"role-{i}.json\":{{\"version\":{},\"length\":{},\"hashes\":{{\"sha256\":\"{}\"}}}}",
+                i + 1,
+                1000 + i,
+                "ab".repeat(32)
+            )
+        })
+        .collect();
+    let signed = format!(
+        "{{\"_type\":\"snapshot\",\"spec_version\":\"1.0.0\",\"version\":9,\"expires\":\"{NORMALIZED_EXPIRES}\",\"meta\":{{{}}}}}",
+        entries.join(",")
+    );
+    let probe: Signed<Snapshot> =
+        serde_json::from_str(&format!("{{\"signed\":{signed},\"signatures\":[]}}")).unwrap();
+    let sig = (pool[0].sign)(&probe.signed.canonical_form().unwrap());
+    let doc = format!(
+        "{{\"signed\":{signed},\"signatures\":[{{\"keyid\":\"{}\",\"sig\":\"{}\"}}]}}",
+        pool[0].id,
+        hex::encode(sig)
+    );
+    let bytes = doc.as_bytes();
+    let run_rust = || {
+        for _ in 0..ABBA_META_OPS {
+            assert!(black_box(reference_meta(&tough_root, "snapshot", black_box(bytes))).is_some());
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_META_OPS {
+            assert!(black_box(port_meta(&port_root, "snapshot", black_box(bytes))).is_some());
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs snapshot_meta {}", pairs.join(" "));
 }
