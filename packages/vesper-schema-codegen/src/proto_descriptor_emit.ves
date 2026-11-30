@@ -77,6 +77,248 @@ fn append_type(
     append(inout output, in name.as_bytes(), limit)
 }
 
+fn decoder_scalar(kind: u64) -> (String, String) {
+    match kind {
+        DescriptorTypeCode::Bool => ("Bool", "item.value != 0"),
+        DescriptorTypeCode::Int32 => ("I32", "wrapping_i32(item.value)"),
+        DescriptorTypeCode::Int64 => ("I64", "wrapping_i64(item.value)"),
+        DescriptorTypeCode::Sint32 => ("S32", "wrapping_i32(item.value)"),
+        DescriptorTypeCode::Sint64 => ("S64", "wrapping_i64(item.value)"),
+        DescriptorTypeCode::Sfixed32 => ("SFixed32", "wrapping_i32(item.value)"),
+        DescriptorTypeCode::Sfixed64 => ("SFixed64", "wrapping_i64(item.value)"),
+        DescriptorTypeCode::Uint32 => ("U32", "wrapping_u32(item.value)"),
+        DescriptorTypeCode::Uint64 => ("U64", "item.value"),
+        DescriptorTypeCode::Fixed32 => ("Fixed32", "wrapping_u32(item.value)"),
+        DescriptorTypeCode::Fixed64 => ("Fixed64", "item.value"),
+        DescriptorTypeCode::Float => ("Fixed32", "from_bits_f32(wrapping_u32(item.value))"),
+        DescriptorTypeCode::Double => ("Fixed64", "from_bits_f64(item.value)"),
+        _ => ("", ""),
+    }
+}
+
+fn append_decode_case(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in graph: DescriptorGraph,
+    field: RecordFieldLayout,
+    limit: u64
+) -> bool {
+    let mut number = ChunkSeq::new[u8]();
+    emit_decimal(inout number, field.field.number);
+    if !append(inout source, in "            ".as_bytes(), limit)
+        || !append(inout source, in number.as_slice(), limit)
+        || !append(inout source, in " => {\n".as_bytes(), limit)
+    {
+        return false;
+    }
+    match field.message {
+        Option::Some(child) => {
+            if !append(
+                inout source,
+                in "                if key.wire_type != LENGTH_WIRE_TYPE { return Option::None; }\n                let item = match read_delimited(in bytes, key.next, max_bytes, false) { Option::Some(value) => value, Option::None => return Option::None };\n                let value = match decode_payload_"
+                    .as_bytes(),
+                limit
+            )
+                || !append_name(inout source, in graph, child.target, limit)
+                || !append(
+                    inout source,
+                    in "(in bytes[item.start..item.end], max_bytes, wrapping_sub(depth_left, 1), inout remaining) { Option::Some(value) => value, Option::None => return Option::None };\n                offset = item.end;\n"
+                        .as_bytes(),
+                    limit
+                )
+            {
+                return false;
+            }
+        },
+        Option::None => {
+            let (kind, value) = decoder_scalar(field.field.kind);
+            if kind.len() == 0
+                || !append(
+                    inout source,
+                    in "                let kind = ScalarKind::".as_bytes(),
+                    limit
+                )
+                || !append(inout source, in kind.as_bytes(), limit)
+                || !append(
+                    inout source,
+                    in ";\n                if key.wire_type != wire_type(kind) { return Option::None; }\n                let item = match read_scalar(kind, in bytes, key.next) { Option::Some(value) => value, Option::None => return Option::None };\n                let value = "
+                        .as_bytes(),
+                    limit
+                )
+                || !append(inout source, in value.as_bytes(), limit)
+                || !append(
+                    inout source,
+                    in ";\n                offset = item.next;\n".as_bytes(),
+                    limit
+                )
+            {
+                return false;
+            }
+        },
+    }
+    let name = field.field.name;
+    append(inout source, in "                record.field_".as_bytes(), limit)
+        && append(inout source, in descriptors[name.start..name.end], limit)
+        && append(inout source, in " = Option::Some(value);\n            },\n".as_bytes(), limit)
+}
+
+fn append_decoder_headers(
+    inout source: ChunkSeq[u8],
+    in graph: DescriptorGraph,
+    id: u32,
+    limit: u64
+) -> bool {
+    append(inout source, in "\npub fn decode_".as_bytes(), limit)
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[".as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "] {\n    let mut remaining = max_fields;\n    decode_payload_".as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "(in bytes, max_bytes, HARD_DEPTH, inout remaining)\n}\n\npub fn decode_frame_"
+                .as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[(".as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in ", u64)] {\n    let frame = match read_delimited(in bytes, 0, max_bytes, false) { Option::Some(value) => value, Option::None => return Option::None };\n    match decode_"
+                .as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "(in bytes[frame.start..frame.end], max_bytes, max_fields) { Option::Some(value) => Option::Some((value, frame.end)), Option::None => Option::None }\n}\n\nfn decode_payload_"
+                .as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "(in bytes: Slice[u8], max_bytes: u64, depth_left: u64, inout remaining: u64) -> Option["
+                .as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(
+            inout source,
+            in "] {\n    if bytes.len() > max_bytes || depth_left == 0 { return Option::None; }\n    let mut record = "
+                .as_bytes(),
+            limit
+        )
+        && append_name(inout source, in graph, id, limit)
+        && append(inout source, in " {\n".as_bytes(), limit)
+}
+
+// Emit typed explicit-presence decoders and their record declarations.
+// Framed decoders return the decoded record and the first unconsumed offset.
+pub fn emit_descriptor_decoders(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_fields: u64,
+    max_cycle_work: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let layout = match plan_descriptor_records(
+        in descriptors,
+        descriptor_limits,
+        max_fields,
+        max_cycle_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let records = match records_for_layout(in descriptors, in layout, max_output_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut source = ChunkSeq::new[u8]();
+    if !append(
+        inout source,
+        in "use @vesper-codegen/core::proto_wire::{read_key};\nuse @vesper-codegen/core::proto_bytes::{read_delimited, LENGTH_WIRE_TYPE};\nuse @vesper-codegen/core::proto_scalar_codec::{ScalarKind, read_scalar, wire_type};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n"
+            .as_bytes(),
+        max_output_bytes
+    )
+        || !append(inout source, in records.as_slice(), max_output_bytes)
+    {
+        return Option::None;
+    }
+    let mut first: u64 = 0;
+    for ordinal in 0..layout.graph.messages.len() {
+        let id = wrapping_u32(ordinal);
+        if !append_decoder_headers(inout source, in layout.graph, id, max_output_bytes) {
+            return Option::None;
+        }
+        let mut end = first;
+        while end < layout.fields.len() {
+            let field = match layout.fields.try_get(end) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if field.field.parent != id {
+                break;
+            }
+            let name = field.field.name;
+            if !append(inout source, in "        field_".as_bytes(), max_output_bytes)
+                || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
+                || !append(inout source, in ": Option::None,\n".as_bytes(), max_output_bytes)
+            {
+                return Option::None;
+            }
+            end = wrapping_add(end, 1);
+        }
+        if !append(
+            inout source,
+            in "    };\n    let mut offset: u64 = 0;\n    let mut previous: u64 = 0;\n    while offset < bytes.len() {\n        if remaining == 0 { return Option::None; }\n        remaining = wrapping_sub(remaining, 1);\n        let key = match read_key(in bytes, offset) { Option::Some(value) => value, Option::None => return Option::None };\n        if key.number <= previous { return Option::None; }\n        previous = key.number;\n        match key.number {\n"
+                .as_bytes(),
+            max_output_bytes
+        ) {
+            return Option::None;
+        }
+        for index in first..end {
+            let field = match layout.fields.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if !append_decode_case(
+                inout source,
+                in descriptors,
+                in layout.graph,
+                field,
+                max_output_bytes
+            ) {
+                return Option::None;
+            }
+        }
+        first = end;
+        if !append(
+            inout source,
+            in "            _ => return Option::None,\n        }\n    }\n    Option::Some(record)\n}\n"
+                .as_bytes(),
+            max_output_bytes
+        ) {
+            return Option::None;
+        }
+    }
+    Option::Some(source)
+}
+
 // Emit copy record declarations for the explicit-presence profile's
 // singular primitive and inline message fields. The schema must be closed
 // over its message references. Layouts requiring boxing, oneofs, sequences,
@@ -428,5 +670,38 @@ test {
         let repeated = "\x0a\x1a\x12\x01\x70\x22\x15\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x69\x74\x65\x6d\x73\x18\x01\x20\x03\x28\x05";
         emit_descriptor_records(in recursive.as_bytes(), limits(), 4, 16, 256) == Option::None
             && emit_descriptor_records(in repeated.as_bytes(), limits(), 4, 16, 256) == Option::None
+    }
+
+    fn contains_decoder_text(in source: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > source.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(source.len(), needle.len()), 1) {
+            if source[index..wrapping_add(index, needle.len())].eq(in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emits_typed_nested_and_framed_decoders() -> bool {
+        let descriptor = "\x0a\x46\x22\x2c\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x63\x6f\x75\x6e\x74\x18\x02\x20\x01\x28\x0d\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x01\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x01\x28\x08";
+        let input = descriptor.as_bytes();
+        let source = match emit_descriptor_decoders(in input, limits(), 3, 16, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains_decoder_text(in source.as_slice(), in "pub fn decode_frame_Proto_pRoot".as_bytes())
+            && contains_decoder_text(
+                in source.as_slice(),
+                in "let value = match decode_payload_Proto_pChild".as_bytes()
+            )
+            && contains_decoder_text(
+                in source.as_slice(),
+                in "record.field_count = Option::Some(value)".as_bytes()
+            )
+            && emit_descriptor_decoders(in input, limits(), 3, 16, source.len()) != Option::None
+            && emit_descriptor_decoders(in input, limits(), 3, 16, wrapping_sub(source.len(), 1))
+                == Option::None
     }
 }
