@@ -14,10 +14,10 @@ use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/hybrid-native-backend::elf::{text_object};
-use @vesper/hybrid-native-backend::macho::{write_x86_text};
+use @vesper/hybrid-native-backend::macho::{write_text};
 use @vesper/hybrid-native-backend::aarch64::{
     ARGUMENT_REGISTERS as AARCH64_ARGUMENTS, call_layout as aarch64_call_layout,
-    encode as encode_aarch64
+    encode_target as encode_aarch64
 };
 use @vesper/hybrid-native-backend::scalar::{
     ADD, AND, BLOCK_LABEL, BLOCK_RETURN, BRANCH_BLOCK, CALL, CALL_ARGUMENT, CALL_FLOAT, COMPARE,
@@ -45,7 +45,7 @@ use @vesper/place-ir-lower::lower::{FIELD_PATH_SEPARATOR, L};
 use @vesper/hybrid-native-backend::scalar::{
     CALL_STACK_ARGUMENT, CALL_VOID, DISP32_MASK, FLOAT_LOAD, FLOAT_STORE32, FLOAT_STORE64,
     FUNCTION_GOT, INDIRECT_CALL, STACK_ARGUMENT, LOAD, STACK_ADDRESS, STORE_QWORD,
-    ROTATE_LEFT_REGISTER, ROTATE_RIGHT, ROTATE_RIGHT_REGISTER
+    ROTATE_LEFT_REGISTER, ROTATE_RIGHT, ROTATE_RIGHT_REGISTER, ZERO_EXTEND
 };
 use @vesper/hybrid-native-backend::scalar::{
     COMPARE_BYTE_IMMEDIATE, COMPARE_DWORD_IMMEDIATE, COMPARE_WORD_IMMEDIATE
@@ -198,6 +198,7 @@ copy struct LocalValue {
 struct Function {
     integer_registers: u64,
     aarch64: bool,
+    arm_darwin_export: bool,
     arguments: u64,
     gp_arguments: u64,
     incoming_stack_arguments: u64,
@@ -6322,13 +6323,29 @@ fn clause_value(
 }
 
 fn machine_return(value: u64, inout m: Function) -> bool {
+    let kind = m.machine_result();
+    let width = abi_width(kind);
+    let returned = if m.arm_darwin_export && width != 0 && width < DWORD_BITS {
+        m.record(
+            if is_signed(kind) {
+                SIGN_EXTEND
+            } else {
+                ZERO_EXTEND
+            },
+            value,
+            width,
+            DWORD_BITS
+        )
+    } else {
+        value
+    };
     if !m.labeled() {
         if is_float(m.machine_result()) {
             let _ = m.record(FLOAT_RETURN, 0, 0, 0);
         }
-        return m.words.try_set(RETURN_VALUE, value);
+        return m.words.try_set(RETURN_VALUE, returned);
     }
-    let _ = m.record(BLOCK_RETURN, value, 0, 0);
+    let _ = m.record(BLOCK_RETURN, returned, 0, 0);
     true
 }
 
@@ -6941,10 +6958,49 @@ fn lower_entry(in low: L, inout m: Function) -> bool {
     }
     // AAPCS64 stack loads belong to the same entry prefix as FP arguments.
     let mut stack_start = NO_VALUE;
-    for slot in 0..m.incoming_stack_arguments {
-        let value = m.record(STACK_ARGUMENT, wrapping_mul(slot, HOME_BYTES), 0, QWORD_BITS);
-        if slot == 0 {
-            stack_start = value;
+    if m.incoming_stack_arguments != 0 {
+        if m.arm_darwin_export {
+            let mut gp = if is_aggregate(m.machine_result()) {
+                1
+            } else {
+                0
+            };
+            let mut floating: u64 = 0;
+            let mut offset: u64 = 0;
+            for arg in 0..m.arguments {
+                let kind = m.home_kind(arg);
+                if is_float(kind) {
+                    floating = inc(floating);
+                    if floating <= XMM_ARGUMENTS {
+                        continue;
+                    }
+                } else {
+                    gp = inc(gp);
+                    if gp <= m.integer_registers {
+                        continue;
+                    }
+                }
+                let width = if is_aggregate(kind) || kind == ScalarKind::Unit {
+                    QWORD_BITS
+                } else {
+                    abi_width(kind)
+                };
+                let bytes = width / BYTE_BITS;
+                let mask = wrapping_sub(bytes, 1);
+                offset = add(offset, mask) & (low_bits_mask(QWORD_BITS) ^ mask);
+                let value = m.record(STACK_ARGUMENT, offset, 0, width);
+                if stack_start == NO_VALUE {
+                    stack_start = value;
+                }
+                offset = add(offset, bytes);
+            }
+        } else {
+            for slot in 0..m.incoming_stack_arguments {
+                let value = m.record(STACK_ARGUMENT, wrapping_mul(slot, HOME_BYTES), 0, QWORD_BITS);
+                if slot == 0 {
+                    stack_start = value;
+                }
+            }
         }
     }
     let mut gp: u64 = 0;
@@ -7035,6 +7091,8 @@ fn lower_function(
     operation: Option[TailOperation],
     continuation_return: u64,
     aarch64: bool,
+    arm_darwin: bool,
+    arm_darwin_export: bool,
     inout graph: CallGraph,
     inout calls: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
@@ -7042,6 +7100,9 @@ fn lower_function(
         return ChunkSeq::new[u8]();
     }
     let result = scalar_kind(in low, f.result);
+    if arm_darwin_export && result == ScalarKind::Function {
+        return ChunkSeq::new[u8]();
+    }
     let operation_environment = match operation {
         Option::Some(op) =>
             (op.captures.count != 0 || op.state_kind != ScalarKind::Unsupported)
@@ -7050,6 +7111,7 @@ fn lower_function(
     };
     let mut m = Function {
         aarch64: aarch64,
+        arm_darwin_export: arm_darwin_export,
         integer_registers: if aarch64 {
             AARCH64_ARGUMENTS
         } else {
@@ -7106,6 +7168,9 @@ fn lower_function(
     for arg in 0..f.param_count {
         let param = low.ast.param(add(f.param_start, arg));
         let kind = scalar_kind(in low, param.ty);
+        if arm_darwin_export && kind == ScalarKind::Function {
+            return ChunkSeq::new[u8]();
+        }
         m.parameters.push(kind);
         m.inout_parameters.push(param.pass == TyPass::Inout);
         if param.pass == TyPass::Inout || !is_float(kind) {
@@ -7192,7 +7257,7 @@ fn lower_function(
         }
     }
     if aarch64 {
-        encode_aarch64(in m.words.as_slice(), true, inout calls)
+        encode_aarch64(in m.words.as_slice(), true, arm_darwin, inout calls)
     } else {
         encode_block(in m.words.as_slice(), true, inout calls)
     }
@@ -7221,6 +7286,7 @@ pub enum NativeTarget: _ {
     X86Elf = 0,
     ArmElf = 1,
     X86MachO = 2,
+    ArmMachO = 3,
 }
 
 pub fn compile_object(
@@ -7229,7 +7295,8 @@ pub fn compile_object(
     in name: Slice[u8],
     target_format: u8
 ) -> ChunkSeq[u8] {
-    let aarch64 = target_format == NativeTarget::ArmElf;
+    let arm_darwin = target_format == NativeTarget::ArmMachO;
+    let aarch64 = arm_darwin || target_format == NativeTarget::ArmElf;
     let entry_index = low.ast.fn_index(entry);
     if entry_index >= low.ast.fns.len()
         || !sysv_signature(in low, low.ast.function(entry_index), Option::None)
@@ -7251,13 +7318,17 @@ pub fn compile_object(
     };
     graph.indices.resize(low.ast.fns.len(), NO_VALUE);
     let _ = graph.discover(entry_index);
+    if arm_darwin {
+        // Calls and function values inside the object use the private ABI.
+        let _ = graph.indices.try_set(entry_index, NO_VALUE);
+    }
     let mut object = text_object(aarch64);
     let mut symbol: u64 = 0;
     loop {
         let target = match graph.pending.try_get(symbol) {
             Option::Some(next) => next,
-            Option::None => return if target_format == NativeTarget::X86MachO {
-                write_x86_text(in object)
+            Option::None => return if arm_darwin || target_format == NativeTarget::X86MachO {
+                write_text(in object)
             } else {
                 object.write()
             },
@@ -7289,6 +7360,8 @@ pub fn compile_object(
             target.operation,
             target.continuation_return,
             aarch64,
+            arm_darwin,
+            arm_darwin && symbol == 0,
             inout graph,
             inout calls
         );
@@ -7299,7 +7372,8 @@ pub fn compile_object(
             for i in 0..low.ctx.names.size(f.name) {
                 spelling.push(low.ctx.names.byte(f.name, i));
             }
-            if target.handler.is_some()
+            if (arm_darwin && index == entry_index)
+                || target.handler.is_some()
                 || target.operation.is_some()
                 || target.continuation_return != NO_VALUE
             {

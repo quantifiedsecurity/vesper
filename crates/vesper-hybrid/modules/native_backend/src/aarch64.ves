@@ -96,6 +96,7 @@ const FP_RESULT: u32 = 0;
 const PAIRED_RESULTS: u64 = 2;
 const ZERO: u32 = 31;
 const SP: u32 = 31;
+const FRAME_POINTER: u32 = 29;
 const LINK_REGISTER: u32 = 30;
 const STACK_ALIGNMENT: u64 = 16;
 const HOME_WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
@@ -389,6 +390,7 @@ copy struct SavedRegisters {
     mask: u32,
     first: u32,
     offset: u64,
+    frame_record: u64,
 }
 
 copy struct HomeCell {
@@ -2782,6 +2784,9 @@ fn emit_epilogue(
     if link_slot != NO_VALUE {
         memory(inout output, true, QWORD_BITS, SP, LINK_REGISTER, link_slot);
     }
+    if callee.frame_record != NO_VALUE {
+        memory(inout output, true, QWORD_BITS, SP, FRAME_POINTER, callee.frame_record);
+    }
     frame_registers(inout output, in callee, true);
     if spill_mode {
         restores.push(output.len());
@@ -2959,7 +2964,7 @@ fn emit_call(
     let save_base = call_save_slot(frame_bytes, 0);
     frame_registers(
         inout r#out,
-        in SavedRegisters { mask: save, first: 0, offset: save_base },
+        in SavedRegisters { mask: save, first: 0, offset: save_base, frame_record: NO_VALUE },
         false
     );
     // Copy stack and floating inputs before the GP shuffle changes their sources.
@@ -3057,7 +3062,7 @@ fn emit_call(
     }
     frame_registers(
         inout r#out,
-        in SavedRegisters { mask: used, first: 0, offset: save_base },
+        in SavedRegisters { mask: used, first: 0, offset: save_base, frame_record: NO_VALUE },
         true
     );
     Option::Some(result)
@@ -3158,6 +3163,15 @@ pub fn encode(
     allow_relocations: bool,
     inout relocations: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
+    encode_target(in words, allow_relocations, false, inout relocations)
+}
+
+pub fn encode_target(
+    in words: Slice[u64],
+    allow_relocations: bool,
+    darwin: bool,
+    inout relocations: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
     let mut allocation = Allocation::RegisterHomes;
     let mut long_tables = false;
     let mut use_callee_registers = true;
@@ -3170,6 +3184,7 @@ pub fn encode(
             long_tables,
             use_callee_registers,
             allow_relocations,
+            darwin,
             inout retry,
             inout references
         );
@@ -3194,6 +3209,7 @@ fn encode_pass(
     long_tables: bool,
     use_callee_registers: bool,
     allow_relocations: bool,
+    darwin: bool,
     inout retry: Option[Retry],
     inout relocations: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
@@ -3650,11 +3666,6 @@ fn encode_pass(
     if has_calls {
         callee_mask = callee_mask | home_mask;
     }
-    let callee = SavedRegisters {
-        mask: callee_mask,
-        first: FIRST_CALLEE_REGISTER,
-        offset: local_bytes
-    };
     let callee_slots = if callee_mask == 0 {
         0
     } else {
@@ -3664,8 +3675,30 @@ fn encode_pass(
         ))
     };
     let callee_bytes = align_up(wrapping_mul(callee_slots, HOME_WORD_BYTES), STACK_ALIGNMENT);
-    let call_base = wrapping_add(local_bytes, callee_bytes);
-    let link_slot = if has_calls { call_base } else { NO_VALUE };
+    let saved_end = wrapping_add(local_bytes, callee_bytes);
+    let frame_record = if darwin && has_calls {
+        align_up(saved_end, STACK_ALIGNMENT)
+    } else {
+        NO_VALUE
+    };
+    let callee = SavedRegisters {
+        mask: callee_mask,
+        first: FIRST_CALLEE_REGISTER,
+        offset: local_bytes,
+        frame_record: frame_record
+    };
+    let call_base = if frame_record != NO_VALUE {
+        wrapping_add(frame_record, STACK_ALIGNMENT)
+    } else {
+        saved_end
+    };
+    let link_slot = if frame_record != NO_VALUE {
+        wrapping_add(frame_record, HOME_WORD_BYTES)
+    } else if has_calls {
+        call_base
+    } else {
+        NO_VALUE
+    };
     let frame_bytes = if has_calls {
         wrapping_add(call_base, call_frame_bytes())
     } else {
@@ -3683,6 +3716,11 @@ fn encode_pass(
     }
     if has_calls {
         memory(inout r#out, false, QWORD_BITS, SP, LINK_REGISTER, link_slot);
+    }
+    if frame_record != NO_VALUE {
+        memory(inout r#out, false, QWORD_BITS, SP, FRAME_POINTER, frame_record);
+        let displacement = arithmetic_immediate(frame_record).unwrap_or(0);
+        push32(inout r#out, ADD_IMM | displacement | sh(SP, RN_SHIFT) | FRAME_POINTER);
     }
     frame_registers(inout r#out, in callee, false);
     let register_mask = if spill_mode {

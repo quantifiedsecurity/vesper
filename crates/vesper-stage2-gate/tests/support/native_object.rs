@@ -259,7 +259,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              let mut value = seed;\n\
              let prior = value;\n\
              let done = apply_delta(inout value, (), delta, active);\n\
-             apply_delta(value, done, 1, true);\n\
+             apply_delta(inout value, done, 1, true);\n\
              wrapping_add(wrapping_mul(prior, 3), value)\n\
          }\n\
          fn tuple_tick(inout state: i64) -> i64 {\n\
@@ -270,12 +270,15 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          fn twice_field(value: i64) -> i64 { wrapping_mul(value, 2) }\n\
          pub fn tuple_value(a: i64, b: i64, flag: bool) -> i64 {\n\
              let mut state = a;\n\
-             let tuple = (tuple_tick(state), b, tuple_tick(state));\n\
+             let tuple = (tuple_tick(inout state), b, tuple_tick(inout state));\n\
              let alias = tuple;\n\
              if flag {\n\
                  let (first, _, last) = alias;\n\
                  wrapping_add(wrapping_mul(first, 5), last)\n\
-             } else { wrapping_sub(twice_field(alias.1), state) }\n\
+             } else {\n\
+                 let (_, middle, _) = alias;\n\
+                 wrapping_sub(twice_field(middle), state)\n\
+             }\n\
          }\n\
          copy struct FieldValues { left: i64, right: i64, bias: i64 }\n\
          linear struct NativeTicket { id: i64 }\n\
@@ -285,7 +288,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          }\n\
          pub fn record_value(a: i64, b: i64, flag: bool) -> i64 {\n\
              let mut state = consume_ticket(sink NativeTicket { id: a });\n\
-             let record = FieldValues { right: tuple_tick(state), bias: b, left: tuple_tick(state) };\n\
+             let record = FieldValues { right: tuple_tick(inout state), bias: b, left: tuple_tick(inout state) };\n\
              let alias = record;\n\
              if flag { wrapping_add(twice_field(alias.left), alias.bias) }\n\
              else { wrapping_sub(alias.right, alias.left) }\n\
@@ -303,12 +306,12 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              double = double * scale;\n\
          }\n\
          pub fn scalar_inout(inout byte: i8, inout active: bool, inout single: f32, inout double: f64, step: f32, scale: f64, change: bool) -> u64 {\n\
-             if change { step_scalars(byte, active, single, double, step, scale); };\n\
+             if change { step_scalars(inout byte, inout active, inout single, inout double, step, scale); };\n\
              let mut local = byte;\n\
              let mut flipped = active;\n\
              let mut s = single;\n\
              let mut d = double;\n\
-             step_scalars(local, flipped, s, d, step, scale);\n\
+             step_scalars(inout local, inout flipped, inout s, inout d, step, scale);\n\
              if flipped { to_bits_f64(d) } else {\n\
                  let bits: u32 = to_bits_f32(s);\n\
                  wrapping_add(widen_u64(bits), wrapping_u64(widen_i64(local)))\n\
@@ -364,9 +367,9 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          }\n\
          pub fn aggregate_calls(seed: i64, choose: bool, sample: f32) -> u64 {\n\
              let mut state = seed;\n\
-             let first = sample_cells(state, 2, sample, choose);\n\
-             let (short, changed) = pair_cells(state, 5);\n\
-             let last = sample_cells(state, 19, sample, !choose);\n\
+             let first = sample_cells(inout state, 2, sample, choose);\n\
+             let (short, changed) = pair_cells(inout state, 5);\n\
+             let last = sample_cells(inout state, 19, sample, !choose);\n\
              if first.active {\n\
                  let bits: u32 = to_bits_f32(first.sample);\n\
                  wrapping_add(widen_u64(bits), wrapping_u64(widen_i64(last.tag)))\n\
@@ -763,6 +766,46 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             ..
         }
     )));
+    let arm_target = "aarch64-apple-darwin";
+    assert_eq!(compile_with(&["calls", "--target", arm_target]), 0);
+    let mac_bytes = std::fs::read(&object).unwrap();
+    let mac = object::File::parse(mac_bytes.as_slice()).unwrap();
+    assert_eq!(mac.format(), object::BinaryFormat::MachO);
+    assert_eq!(mac.architecture(), object::Architecture::Aarch64);
+    assert!(mac.symbol_by_name("_calls").unwrap().is_global());
+    let text = mac.section_by_name("__text").unwrap();
+    assert_eq!(text.align(), 4);
+    assert_eq!(text.relocations().count(), 4);
+    assert!(text.relocations().all(|(_, reloc)| matches!(
+        reloc.flags(),
+        object::RelocationFlags::MachO {
+            r_type: object::macho::ARM64_RELOC_BRANCH26,
+            r_pcrel: true,
+            r_length: 2,
+        }
+    )));
+    assert_eq!(
+        compile_with(&["mixed_stack_call", "--target", arm_target]),
+        0
+    );
+    assert_eq!(compile_with(&["mixed_stack", "--target", arm_target]), 0);
+    assert_eq!(compile_with(&["add_one", "--target", arm_target]), 0);
+    let mac_bytes = std::fs::read(&object).unwrap();
+    let mac = object::File::parse(mac_bytes.as_slice()).unwrap();
+    let text = mac.section_by_name("__text").unwrap();
+    for (kind, pc_relative) in [
+        (object::macho::ARM64_RELOC_GOT_LOAD_PAGE21, true),
+        (object::macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12, false),
+    ] {
+        assert!(text.relocations().any(|(_, reloc)| {
+            reloc.flags()
+                == object::RelocationFlags::MachO {
+                    r_type: kind,
+                    r_pcrel: pc_relative,
+                    r_length: 2,
+                }
+        }));
+    }
     assert_eq!(
         compile("stack_args"),
         0,
@@ -1577,7 +1620,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          pub fn early(flag: bool) -> i64 {\n\
              let ticket = Ticket { id: 1 };\n\
              if flag { return 0; }\n\
-             consume(ticket)\n\
+             consume(sink ticket)\n\
          }\n",
     )
     .unwrap();
