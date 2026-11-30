@@ -72,6 +72,17 @@ pub(super) fn register(_r: &mut Registry) {
         must(vesper_syntax::sugar_expand::install_sugar_expand(
             VESPER_SUGAR,
         ));
+        // SAFETY: this is the Vesper port of the strict macro-source parser,
+        // built with the hybrid's bundled source and exact limits.
+        must(unsafe {
+            vesper_syntax::macro_source::install_macro_source_rows(sugar_binding::macro_source_rows)
+        });
+        must(vesper::forge_frontend::install_macro_test_input(
+            |source, include_tests| {
+                let bytes = sugar_binding::macro_test_input(source, u64::from(include_tests));
+                String::from_utf8(bytes).expect("Forge preprocessing preserves UTF-8")
+            },
+        ));
     }
 }
 
