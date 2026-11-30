@@ -1,0 +1,220 @@
+use self::proto_enum_decl::{parse};
+use self::proto_emit::{emit_decimal};
+
+const TYPE_PREFIX: Str = "ProtoEnum_";
+const VARIANT_PREFIX: Str = "Value_";
+const UNKNOWN_PREFIX: Str = "UnknownWire_";
+const VARIANT_SEPARATOR: Str = "_";
+const FUNCTION_PREFIX: Str = "proto_enum_";
+const MINUS: u8 = 45;
+
+fn number(inout output: ChunkSeq[u8], value: i32) {
+    if value < 0 {
+        output.push(MINUS);
+        emit_decimal(inout output, wrapping_u64(wrapping_sub(0, widen_i64(value))));
+    } else {
+        emit_decimal(inout output, widen_u64(wrapping_u32(value)));
+    }
+}
+
+fn type_name(inout output: ChunkSeq[u8], in source: Slice[u8], start: u64, end: u64) {
+    output.extend(in TYPE_PREFIX.as_bytes());
+    output.extend(in source[start..end]);
+}
+
+fn variant(
+    inout output: ChunkSeq[u8],
+    in source: Slice[u8],
+    enum_start: u64,
+    enum_end: u64,
+    start: u64,
+    end: u64
+) {
+    output.extend(in VARIANT_PREFIX.as_bytes());
+    output.extend(in source[enum_start..enum_end]);
+    output.extend(in VARIANT_SEPARATOR.as_bytes());
+    output.extend(in source[start..end]);
+}
+
+fn unknown_variant(inout output: ChunkSeq[u8], in source: Slice[u8], start: u64, end: u64) {
+    output.extend(in UNKNOWN_PREFIX.as_bytes());
+    output.extend(in source[start..end]);
+}
+
+fn function_name(inout output: ChunkSeq[u8], in source: Slice[u8], start: u64, end: u64) {
+    output.extend(in FUNCTION_PREFIX.as_bytes());
+    output.extend(in source[start..end]);
+}
+
+// Emit a standalone interoperable representation. The current compiler lacks
+// open-enum syntax, so this uses a payload variant to retain unknown numbers;
+// it does not yet provide the open-enum interface evolution guarantees.
+pub fn emit(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_members: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let schema = match parse(in source, max_members) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_interop::{read_varint};\nuse @vesper-codegen/core::proto_scalar_codec::{int32_wire_encode};\nuse @vesper-codegen/core::proto_wire::{write_varint};\n\npub copy enum "
+            .as_bytes()
+    );
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in " {\n".as_bytes());
+    for member in schema.members.as_slice() {
+        output.extend(in "    ".as_bytes());
+        variant(
+            inout output,
+            in source,
+            schema.name_start,
+            schema.name_end,
+            member.name_start,
+            member.name_end
+        );
+        output.extend(in ",\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    ".as_bytes());
+    unknown_variant(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "(i32),\n}\n\npub fn ".as_bytes());
+    function_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "_from_number(value: i32) -> ".as_bytes());
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in " {\n".as_bytes());
+    for member in schema.members.as_slice() {
+        output.extend(in "    if value == ".as_bytes());
+        number(inout output, member.number);
+        output.extend(in " { return ".as_bytes());
+        type_name(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "::".as_bytes());
+        variant(
+            inout output,
+            in source,
+            schema.name_start,
+            schema.name_end,
+            member.name_start,
+            member.name_end
+        );
+        output.extend(in "; }\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "    ".as_bytes());
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "::".as_bytes());
+    unknown_variant(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "(value)\n}\n\npub fn ".as_bytes());
+    function_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "_to_number(value: ".as_bytes());
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in ") -> i32 {\n    match value {\n".as_bytes());
+    for member in schema.members.as_slice() {
+        output.extend(in "        ".as_bytes());
+        type_name(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "::".as_bytes());
+        variant(
+            inout output,
+            in source,
+            schema.name_start,
+            schema.name_end,
+            member.name_start,
+            member.name_end
+        );
+        output.extend(in " => ".as_bytes());
+        number(inout output, member.number);
+        output.extend(in ",\n".as_bytes());
+        if output.len() > max_output_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "        ".as_bytes());
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "::".as_bytes());
+    unknown_variant(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "(value) => value,\n    }\n}\n\npub fn ".as_bytes());
+    function_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "_decode(in bytes: Slice[u8], start: u64) -> Option[(".as_bytes());
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(
+        in ", u64)] {\n    match read_varint(in bytes, start) {\n        Option::Some(item) => Option::Some(("
+            .as_bytes()
+    );
+    function_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(
+        in "_from_number(wrapping_i32(item.value)), item.next)),\n        Option::None => Option::None,\n    }\n}\n\npub fn "
+            .as_bytes()
+    );
+    function_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "_encode(value: ".as_bytes());
+    type_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in ") -> ChunkSeq[u8] {\n    write_varint(int32_wire_encode(".as_bytes());
+    function_name(inout output, in source, schema.name_start, schema.name_end);
+    output.extend(in "_to_number(value)))\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn contains(in text: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > text.len() {
+            return false;
+        }
+        for start in 0..wrapping_add(wrapping_sub(text.len(), needle.len()), 1) {
+            if text[start..wrapping_add(start, needle.len())].eq(in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emit_known_alias_and_unknown() -> bool {
+        let source = "syntax = \"proto3\"; enum State { ZERO = 0; LOW = -2147483648; ALSO = -2147483648; option allow_alias = true; }";
+        let output = match emit(in source.as_bytes(), 256, 3, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in output.as_slice(), in "pub copy enum ProtoEnum_State".as_bytes())
+            && contains(
+                in output.as_slice(),
+                in "Value_State_LOW,\n    Value_State_ALSO,\n    UnknownWire_State(i32)".as_bytes()
+            )
+            && contains(
+                in output.as_slice(),
+                in "if value == -2147483648 { return ProtoEnum_State::Value_State_LOW; }".as_bytes()
+            )
+            && contains(
+                in output.as_slice(),
+                in "ProtoEnum_State::Value_State_ALSO => -2147483648".as_bytes()
+            )
+            && contains(
+                in output.as_slice(),
+                in "ProtoEnum_State::UnknownWire_State(value) => value".as_bytes()
+            )
+            && contains(
+                in output.as_slice(),
+                in "int32_wire_encode(proto_enum_State_to_number(value))".as_bytes()
+            )
+    }
+
+    fn test_limits_and_invalid_schema() -> bool {
+        let source = "syntax = \"proto3\"; enum State { ZERO = 0; }";
+        let invalid = "syntax = \"proto3\"; enum State { ZERO = 1; }";
+        emit(in source.as_bytes(), 2, 1, 4096) == Option::None
+            && emit(in source.as_bytes(), 128, 0, 4096) == Option::None
+            && emit(in source.as_bytes(), 128, 1, 2) == Option::None
+            && emit(in invalid.as_bytes(), 128, 1, 4096) == Option::None
+    }
+}
