@@ -1,0 +1,349 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, parsed, lookup_checked, decoded_string, resolve_fragment};
+use self::schema_emit::{emit_record};
+
+const ROOT: u64 = 0;
+const PROPERTIES: Str = "properties";
+const PROPERTIES_POINTER: Str = "/properties/";
+const RECORD_PREFIX: Str = "pub copy struct ";
+const RECORD_NAME_PREFIX: Str = "Schema";
+const FIELD_PREFIX: Str = "    pub field_";
+const FIELD_DECLARATION_PREFIX: Str = "    pub ";
+const FIELD_NAME_PREFIX: Str = "field_";
+const NEWLINE: u8 = 10;
+const GUEST_PREFIX: Str = "/in/";
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const ASCII_SPACE: u8 = 32;
+const ASCII_DELETE: u8 = 127;
+
+// Pointer offsets index MappedRecord.pointers, and generated ranges index its
+// source. The paths and pointers are bound to the supplied JSON document.
+pub copy struct JsonOrigin {
+    pub generated_start: u64,
+    pub generated_end: u64,
+    pub source_line: u64,
+    pub source_byte_column: u64,
+    pub pointer_start: u64,
+    pub pointer_end: u64,
+}
+
+pub struct MappedRecord {
+    pub source: ChunkSeq[u8],
+    pub guest_path: ChunkSeq[u8],
+    pub pointers: ChunkSeq[u8],
+    pub origins: ChunkSeq[JsonOrigin],
+}
+
+fn valid_guest_path(in path: Slice[u8]) -> bool {
+    if path.len() <= GUEST_PREFIX.len()
+        || !path[0..GUEST_PREFIX.len()].eq(in GUEST_PREFIX.as_bytes())
+    {
+        return false;
+    }
+    let mut component = GUEST_PREFIX.len();
+    for index in component..path.len() {
+        let byte = match path.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if byte <= ASCII_SPACE || byte >= ASCII_DELETE || byte == BACKSLASH {
+            return false;
+        }
+        if byte == SLASH {
+            if index == component
+                || path[component..index].eq(in ".".as_bytes())
+                || path[component..index].eq(in "..".as_bytes())
+            {
+                return false;
+            }
+            component = wrapping_add(index, 1);
+        }
+    }
+    component < path.len()
+        && !path[component..path.len()].eq(in ".".as_bytes())
+        && !path[component..path.len()].eq(in "..".as_bytes())
+}
+
+fn find(in source: Slice[u8], in needle: Slice[u8], start: u64) -> Option[u64] {
+    if start > source.len() || needle.len() > wrapping_sub(source.len(), start) {
+        return Option::None;
+    }
+    let mut cursor = start;
+    loop {
+        if needle.len() > wrapping_sub(source.len(), cursor) {
+            return Option::None;
+        }
+        if source[cursor..wrapping_add(cursor, needle.len())].eq(in needle) {
+            return Option::Some(cursor);
+        }
+        cursor = wrapping_add(cursor, 1);
+    }
+}
+
+fn line_column(in source: Slice[u8], offset: u64) -> (u64, u64) {
+    let mut line: u64 = 1;
+    let mut column: u64 = 1;
+    for byte in source[0..offset] {
+        if byte == NEWLINE {
+            line = wrapping_add(line, 1);
+            column = 1;
+        } else {
+            column = wrapping_add(column, 1);
+        }
+    }
+    (line, column)
+}
+
+// Emit provenance for the supported Boolean object declaration. Every
+// pointer is resolved against the original input before it is returned. This
+// in-memory representation is not yet a serialized .ves.map sidecar.
+pub fn emit_mapped_record(
+    in input: Slice[u8],
+    in schema_pointer: Slice[u8],
+    in guest_path: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_pointer_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64,
+    max_text_bytes: u64
+) -> Option[MappedRecord] {
+    if !valid_guest_path(in guest_path) || guest_path.len() > max_text_bytes {
+        return Option::None;
+    }
+    let schema = match resolve_fragment(
+        in input,
+        in schema_pointer,
+        budget,
+        max_pointer_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let source = match emit_record(
+        in input,
+        schema,
+        in record_name,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let source_schema = input[schema.start..schema.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source_schema, limits) {
+        return Option::None;
+    }
+    let (checked, props) = lookup_checked(
+        in doc,
+        in source_schema,
+        ROOT,
+        in PROPERTIES.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let props = match props {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let object = tok(in doc.tokens, props);
+    match object.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    }
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in guest_path);
+    let mut pointers = ChunkSeq::new[u8]();
+    if schema_pointer.len() > wrapping_sub(max_text_bytes, guest_path.len()) {
+        return Option::None;
+    }
+    pointers.extend(in schema_pointer);
+    let mut origins = ChunkSeq::new[JsonOrigin]();
+    let generated_start = RECORD_PREFIX.len();
+    let generated_end = wrapping_add(
+        generated_start,
+        wrapping_add(RECORD_NAME_PREFIX.len(), record_name.len())
+    );
+    if generated_end > source.len() {
+        return Option::None;
+    }
+    let (line, column) = line_column(in input, schema.start);
+    origins.push(JsonOrigin {
+        generated_start: generated_start,
+        generated_end: generated_end,
+        source_line: line,
+        source_byte_column: column,
+        pointer_start: 0,
+        pointer_end: pointers.len()
+    });
+    let mut cursor = generated_end;
+    let mut index = wrapping_add(props, 1);
+    loop {
+        if index >= object.next {
+            break;
+        }
+        let key = tok(in doc.tokens, index);
+        let name = match decoded_string(in doc, in source_schema, index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let marker = match find(in source.as_slice(), in FIELD_PREFIX.as_bytes(), cursor) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let start = wrapping_add(marker, FIELD_DECLARATION_PREFIX.len());
+        let end = wrapping_add(wrapping_add(start, FIELD_NAME_PREFIX.len()), name.len());
+        if end > source.len() {
+            return Option::None;
+        }
+        let pointer_start = pointers.len();
+        let mut pointer = ChunkSeq::new[u8]();
+        pointer.extend(in schema_pointer);
+        pointer.extend(in PROPERTIES_POINTER.as_bytes());
+        pointer.extend(in name.as_slice());
+        if pointer.len() > max_pointer_bytes
+            || pointers.len() > wrapping_sub(max_text_bytes, guest_path.len())
+            || pointer.len()
+                > wrapping_sub(wrapping_sub(max_text_bytes, guest_path.len()), pointers.len())
+        {
+            return Option::None;
+        }
+        let target = match resolve_fragment(
+            in input,
+            in pointer.as_slice(),
+            budget,
+            max_pointer_bytes,
+            max_pointer_steps
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let value = tok(in doc.tokens, wrapping_add(index, 1));
+        if target.start != wrapping_add(schema.start, value.start)
+            || target.end != wrapping_add(schema.start, value.end)
+        {
+            return Option::None;
+        }
+        pointers.extend(in pointer.as_slice());
+        let (line, column) = line_column(in input, wrapping_add(schema.start, key.start));
+        origins.push(JsonOrigin {
+            generated_start: start,
+            generated_end: end,
+            source_line: line,
+            source_byte_column: column,
+            pointer_start: pointer_start,
+            pointer_end: pointers.len()
+        });
+        cursor = end;
+        index = value.next;
+    }
+    Option::Some(MappedRecord {
+        source: source,
+        guest_path: path,
+        pointers: pointers,
+        origins: origins
+    })
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_record_origins_resolve_escaped_properties() -> bool {
+        let input = "{\n\"components\":{\n\"schemas\":{\n\"Item\":{\n\"type\":\"object\",\n\"properties\":{\n\"\\u0061\":{\"type\":\"boolean\"},\n\"b\":{\"type\":\"boolean\"}\n}}}}}";
+        let mapped = match emit_mapped_record(
+            in input.as_bytes(),
+            in "#/components/schemas/Item".as_bytes(),
+            in "/in/schema.json".as_bytes(),
+            in "Item".as_bytes(),
+            budget(),
+            2,
+            128,
+            8,
+            512,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match mapped.origins.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        mapped.origins.len() == 3
+            && field.source_line == 7
+            && mapped.source[field.generated_start..field.generated_end].eq(in "field_a".as_bytes())
+            && mapped
+                .pointers[field.pointer_start..field.pointer_end]
+                .eq(in "#/components/schemas/Item/properties/a".as_bytes())
+    }
+
+    fn test_record_origins_fail_closed_on_path_pointer_and_limits() -> bool {
+        let input = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"}}}";
+        emit_mapped_record(
+            in input.as_bytes(),
+            in "#".as_bytes(),
+            in "/in/../x".as_bytes(),
+            in "Item".as_bytes(),
+            budget(),
+            1,
+            128,
+            8,
+            512,
+            512
+        )
+            == Option::None
+            && emit_mapped_record(
+                in input.as_bytes(),
+                in "#/missing".as_bytes(),
+                in "/in/x".as_bytes(),
+                in "Item".as_bytes(),
+                budget(),
+                1,
+                128,
+                8,
+                512,
+                512
+            )
+                == Option::None
+            && emit_mapped_record(
+                in input.as_bytes(),
+                in "#".as_bytes(),
+                in "/in/x".as_bytes(),
+                in "Item".as_bytes(),
+                budget(),
+                1,
+                128,
+                8,
+                512,
+                8
+            )
+                == Option::None
+    }
+}
