@@ -1,0 +1,211 @@
+// Finite observations of an immutable slice. An arbitrary assignment to the
+// observed words extends to an array exactly when equal indices agree.
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::word_proof::{input_bit, predicate, opposite, conjunction};
+use self::boolean_contract::Parser;
+use @vesper/front::kinds::{k_l_bracket, k_r_paren, k_eof};
+use @vesper/front::lex::{token_sym, trivia_kind};
+pub const MAX_READS: u64 = 8;
+pub struct Memory {
+    first: u64,
+    roots: ChunkSeq[u64],
+    indices: ChunkSeq[ChunkSeq[u64]],
+    pub consistent: u64
+}
+pub fn empty(first: u64, truth: u64) -> Memory {
+    Memory {
+        first: first,
+        roots: ChunkSeq::new[u64](),
+        indices: ChunkSeq::new[ChunkSeq[u64]](),
+        consistent: truth
+    }
+}
+pub fn demand(in p: Parser, start: u64, end: u64) -> u64 {
+    let mut previous = end;
+    let mut count: u64 = 0;
+    for i in start..end {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
+        }
+        if k == k_l_bracket() && previous != end {
+            let mut possible = p.tokens.kind.try_get(previous) == Option::Some(k_r_paren());
+            for j in 0..p.params.len() {
+                if p.sequence_params.try_get(j) == Option::Some(true)
+                    && p.params.try_get(j) == Option::Some(token_sym(in p.tokens, previous))
+                {
+                    possible = true;
+                }
+            }
+            if possible && count < MAX_READS {
+                count = wrapping_add(count, 1);
+            }
+        }
+        previous = i;
+    }
+    count
+}
+fn bits(first: u64, id: u64, width: u64) -> ChunkSeq[u64] {
+    let base = wrapping_add(first, wrapping_mul(id, width));
+    let mut value = ChunkSeq::new[u64]();
+    for j in 0..width {
+        value.push(input_bit(wrapping_add(base, j)));
+    }
+    value
+}
+pub fn observe(
+    inout m: Memory,
+    inout g: Builder,
+    root: u64,
+    in index: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    let width = index.len();
+    let count = m.roots.len();
+    for i in 0..count {
+        if m.roots.try_get(i) != Option::Some(root) {
+            continue;
+        }
+        match m.indices.try_get(i) {
+            Option::Some(other) => if same_index(in other, in index) {
+                return Option::Some(bits(m.first, i, width));
+            },
+            Option::None => return Option::None,
+        }
+    }
+    let used = match checked_mul_u64(wrapping_add(count, 1), width) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if width == 0
+        || count >= MAX_READS
+        || m.first > g.inputs
+        || used > wrapping_sub(g.inputs, m.first)
+    {
+        return Option::None;
+    }
+    let value = bits(m.first, count, width);
+    for i in 0..count {
+        if m.roots.try_get(i) != Option::Some(root) {
+            continue;
+        }
+        match m.indices.try_get(i) {
+            Option::Some(other) => {
+                let eq_index = match predicate(inout g, in index, in other, false) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let before = bits(m.first, i, width);
+                let eq_value = match predicate(inout g, in value, in before, false) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let conflict = match conjunction(inout g, eq_index, opposite(eq_value)) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                m.consistent = match conjunction(inout g, m.consistent, opposite(conflict)) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+            },
+            Option::None => return Option::None,
+        }
+    }
+    let mut saved = ChunkSeq::new[u64]();
+    saved.extend(in index.as_slice());
+    m.indices.push(sink saved);
+    m.roots.push(root);
+    Option::Some(value)
+}
+fn same_index(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+// Two in-range observations suffice to instantiate the validated pointwise
+// order law. With unsigned indices, i < j and j < len also establish i < len.
+pub fn sorted(
+    inout m: Memory,
+    inout g: Builder,
+    root: u64,
+    width: u64,
+    inout premises: ChunkSeq[u64],
+    gate_limit: u64
+) -> bool {
+    let length = bits(0, root, width);
+    for i in 0..m.roots.len() {
+        if m.roots.try_get(i) != Option::Some(root) {
+            continue;
+        }
+        for j in 0..m.roots.len() {
+            if i == j || m.roots.try_get(j) != Option::Some(root) {
+                continue;
+            }
+            if g.left.len() > gate_limit {
+                return false;
+            }
+            let left = match m.indices.try_get(i) {
+                Option::Some(v) => {
+                    let mut copy = ChunkSeq::new[u64]();
+                    copy.extend(in v.as_slice());
+                    copy
+                },
+                Option::None => return false,
+            };
+            let right = match m.indices.try_get(j) {
+                Option::Some(v) => {
+                    let mut copy = ChunkSeq::new[u64]();
+                    copy.extend(in v.as_slice());
+                    copy
+                },
+                Option::None => return false,
+            };
+            let ordered = match predicate(inout g, in left, in right, true) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let bounded = match predicate(inout g, in right, in length, true) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let lower = bits(m.first, i, width);
+            let upper = bits(m.first, j, width);
+            let reversed = match predicate(inout g, in upper, in lower, true) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let domain = match conjunction(inout g, ordered, bounded) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let violation = match conjunction(inout g, domain, reversed) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            m.consistent = match conjunction(inout g, m.consistent, opposite(violation)) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let mut prior = false;
+            let mut fits = false;
+            for known in premises {
+                if known == ordered {
+                    prior = true;
+                }
+                if known == bounded {
+                    fits = true;
+                }
+            }
+            if prior && fits {
+                premises.push(opposite(reversed));
+            }
+        }
+    }
+    true
+}

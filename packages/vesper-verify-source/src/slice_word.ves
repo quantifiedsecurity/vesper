@@ -1,0 +1,154 @@
+// Slice parameters contribute their immutable lengths to the source word graph.
+use self::boolean_contract::{Parser, take, take_word};
+use @vesper/front::kinds::{k_dot, k_l_paren, k_r_paren};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/place-ir::{Tag, PoolKind};
+pub const SLICE: Str = "Slice";
+const LEN: Str = "len";
+const VIEW: Str = "view";
+pub const BOUNDS_TYPE: Str = "RuntimeError";
+const SLICE_GET: Str = "SliceGet";
+const GET_ARGUMENTS: u64 = 2;
+pub const GET_WORDS: u64 = 10;
+pub const INDEX_VALUE: u64 = 7;
+const SLICE_LEN: Str = "SliceLen";
+const VALUE_OFFSET: u64 = 3;
+const ROOT_OFFSET: u64 = 4;
+const PATH_OFFSET: u64 = 5;
+const ARG_PASS: u64 = 2;
+pub const LENGTH_WORDS: u64 = 6;
+
+pub fn length(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !take(inout p, k_dot()) {
+        return false;
+    }
+    if take_word(inout p, in src, in VIEW)
+        && !(take(inout p, k_l_paren()) && take(inout p, k_r_paren()) && take(inout p, k_dot()))
+    {
+        return false;
+    }
+    take_word(inout p, in src, in LEN) && take(inout p, k_l_paren()) && take(inout p, k_r_paren())
+}
+pub fn parameter(in l: L, ty: u64, width: u64) -> bool {
+    if ty >= l.ctx.types.nodes.len() {
+        return false;
+    }
+    let node = l.ctx.types.node(wrapping_u32(ty));
+    if node.kind != TyKind::Named
+        || node.n != 1
+        || !l.ctx.names.spells(node.name, in SLICE.as_bytes())
+    {
+        return false;
+    }
+    match l.ctx.types.items.try_get(widen_u64(node.a)) {
+        Option::Some(element) => self::place_word::typed_width(in l, widen_u64(element)) == width,
+        Option::None => false,
+    }
+}
+pub fn receiver(
+    in l: L,
+    at: u64,
+    get: bool,
+    in values: ChunkSeq[u64],
+    in roots: ChunkSeq[u64]
+) -> Option[u64] {
+    let count = if get { GET_ARGUMENTS } else { 1 };
+    let value = wrapping_add(at, VALUE_OFFSET);
+    let root = wrapping_add(at, ROOT_OFFSET);
+    let path = wrapping_add(at, PATH_OFFSET);
+    let pass = wrapping_add(at, ARG_PASS);
+    if l.program.tag(at) != Tag::Pool
+        || l.program.op(at) >= l.program.pool.len()
+        || l.program.op(wrapping_add(at, 1)) != count
+        || l.program.tag(pass) != Tag::Raw
+        || l.program.op(pass) != TyPass::In
+        || l.program.tag(value) != Tag::Value
+        || l.program.tag(root) != Tag::OptName
+        || l.program.op(root) == 0
+        || l.program.tag(path) != Tag::Path
+        || l.program.path(l.program.op(path)).n != 0
+    {
+        return Option::None;
+    }
+    let row = l.program.pool_row(l.program.op(at));
+    if row.kind != PoolKind::MakeSeq
+        || !(
+            if get {
+                l.ctx.names.spells(row.label, in SLICE_GET.as_bytes())
+            } else {
+                l.ctx.names.spells(row.label, in SLICE_LEN.as_bytes())
+            }
+        )
+    {
+        return Option::None;
+    }
+    let receiver = wrapping_sub(l.program.op(root), 1);
+    for i in 0..values.len() {
+        if values.try_get(i) == Option::Some(l.program.op(value))
+            && roots.try_get(i) == Option::Some(receiver)
+        {
+            return Option::Some(receiver);
+        }
+    }
+    Option::None
+}
+
+pub fn index_start(inout p: Parser, in src: Slice[u8]) -> bool {
+    if take(inout p, k_dot())
+        && !(take_word(inout p, in src, in VIEW)
+            && take(inout p, k_l_paren())
+            && take(inout p, k_r_paren()))
+    {
+        return false;
+    }
+    take(inout p, @vesper/front::kinds::k_l_bracket())
+}
+pub fn end_index(inout p: Parser, in src: Slice[u8]) -> bool {
+    if take(inout p, k_dot())
+        && !(take_word(inout p, in src, in VIEW)
+            && take(inout p, k_l_paren())
+            && take(inout p, k_r_paren()))
+    {
+        return false;
+    }
+    take(inout p, @vesper/front::kinds::k_r_bracket())
+}
+pub fn ordered_receiver(
+    inout p: Parser,
+    in src: Slice[u8],
+    law: self::ordered_sequence::OrderLaw
+) -> Option[u64] {
+    if !law.word {
+        return Option::None;
+    }
+    for sym in p.params {
+        if law.symbol == sym {
+            return Option::None;
+        }
+    }
+    self::boolean_contract::advance(inout p);
+    if !take(inout p, k_l_paren())
+        || self::boolean_contract::kind(in p) != @vesper/front::kinds::k_lower()
+    {
+        return Option::None;
+    }
+    let symbol = @vesper/front::lex::token_sym(in p.tokens, p.pos);
+    self::boolean_contract::advance(inout p);
+    if !take(inout p, k_dot())
+        || !take_word(inout p, in src, in VIEW)
+        || !take(inout p, k_l_paren())
+        || !take(inout p, k_r_paren())
+        || !take(inout p, k_r_paren())
+    {
+        return Option::None;
+    }
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(symbol)
+            && p.sequence_params.try_get(i) == Option::Some(true)
+        {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}

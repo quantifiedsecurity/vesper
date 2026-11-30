@@ -3,6 +3,43 @@ use @vesper/cert::word_range::{
     RangeOp, Operation, same, excludes_reverse, successor_bound, interpolation
 };
 const MAX_OPERATIONS: u64 = 128;
+// A positive AIG conjunction entails each child. Stop at comparison outputs
+// and complemented gates, where descending could lose the path polarity.
+pub fn path_premises(in g: Builder, activation: u64, budget: u64, inout facts: ChunkSeq[u64]) {
+    let mut pending = ChunkSeq::new[u64]();
+    pending.push(activation);
+    let mut cursor: u64 = 0;
+    while cursor < pending.len() && cursor < budget {
+        let wire = pending.try_get(cursor).unwrap_or(0);
+        cursor = wrapping_add(cursor, 1);
+        let mut compared = false;
+        for op in g.operations {
+            if op.kind != RangeOp::UnsignedLess {
+                continue;
+            }
+            if op.result.try_get(0) == Option::Some(wire)
+                || op.result.try_get(0) == Option::Some(wire ^ 1)
+            {
+                facts.push(wire);
+                compared = true;
+                break;
+            }
+        }
+        let variable = wire / self::dpll::LITERAL_RADIX;
+        if compared || wire % self::dpll::LITERAL_RADIX != 0 || variable <= g.inputs {
+            continue;
+        }
+        let at = wrapping_sub(wrapping_sub(variable, g.inputs), 1);
+        match g.left.try_get(at) {
+            Option::Some(v) => pending.push(v),
+            Option::None => return,
+        }
+        match g.right.try_get(at) {
+            Option::Some(v) => pending.push(v),
+            Option::None => return,
+        }
+    }
+}
 fn copied(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
     let mut bits_copy = ChunkSeq::new[u64]();
     bits_copy.extend(in bits.as_slice());
@@ -81,6 +118,71 @@ fn consequence(
     }
     false
 }
+copy struct KnownOrder {
+    op: u64,
+    strict: bool
+}
+fn known_orders(in g: Builder, in requirements: ChunkSeq[u64]) -> ChunkSeq[KnownOrder] {
+    let mut orders = ChunkSeq::new[KnownOrder]();
+    for i in 0..g.operations.len() {
+        match g.operations.try_get(i) {
+            Option::Some(op) => {
+                if op.kind != RangeOp::UnsignedLess {
+                    continue;
+                }
+                let out_wire = op.result.try_get(0).unwrap_or(0);
+                for req in requirements {
+                    if req == out_wire || req == (out_wire ^ 1) {
+                        orders.push(KnownOrder { op: i, strict: req == out_wire });
+                        break;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    orders
+}
+fn transitive(
+    in g: Builder,
+    in requirements: ChunkSeq[u64],
+    in goal: Operation,
+    strict: bool,
+    budget: u64
+) -> bool {
+    let known = known_orders(in g, in requirements);
+    let mut remaining = budget;
+    for first in known {
+        for second in known {
+            if remaining == 0 {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            match g.operations.try_get(first.op) {
+                Option::Some(a) => match g.operations.try_get(second.op) {
+                    Option::Some(b) =>
+                        if @vesper/cert::word_range::ordered_chain(
+                            g.inputs,
+                            in g.left,
+                            in g.right,
+                            in a,
+                            first.strict,
+                            in b,
+                            second.strict,
+                            in goal,
+                            strict
+                        )
+                    {
+                        return true;
+                    },
+                    Option::None => {},
+                },
+                Option::None => {},
+            }
+        }
+    }
+    false
+}
 pub fn implied(in g: Builder, in requirements: ChunkSeq[u64], goal: u64, budget: u64) -> bool {
     let mut remaining = budget;
     for compared in g.operations {
@@ -90,6 +192,9 @@ pub fn implied(in g: Builder, in requirements: ChunkSeq[u64], goal: u64, budget:
         let wire = compared.result.try_get(0).unwrap_or(0);
         if wire != goal && (wire ^ 1) != goal {
             continue;
+        }
+        if transitive(in g, in requirements, in compared, wire == goal, remaining) {
+            return true;
         }
         for guard in g.operations {
             if guard.kind != RangeOp::UnsignedLess {
@@ -115,9 +220,8 @@ struct Intermediate {
     mid: ChunkSeq[u64],
     hi: ChunkSeq[u64]
 }
-// An intermediate sum feeding a second sum can need a comparison never
-// written in the source. Candidate selection is purely heuristic. Only the
-// checker may discharge that comparison under an original requirement.
+// An index or successor computed from a midpoint can need a comparison
+// with the upper endpoint that was never written in the source.
 fn upper_candidate(
     in g: Builder,
     guard: u64,
@@ -155,7 +259,7 @@ fn upper_pair(
         return Option::None;
     }
     for next in g.operations {
-        if next.kind == RangeOp::Sum
+        if (next.kind == RangeOp::Sum || next.kind == RangeOp::UnsignedLess)
             && (same(in sum.result, in next.a) || same(in sum.result, in next.b))
         {
             return Option::Some(Intermediate {

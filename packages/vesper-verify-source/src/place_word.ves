@@ -39,6 +39,11 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 struct State {
+    first_head: u64,
+    bounds_effect: bool,
+    slice_roots: ChunkSeq[u64],
+    read_values: ChunkSeq[u64],
+    read_roots: ChunkSeq[u64],
     spec: self::word_loop::Spec,
     loop_roots: ChunkSeq[u64],
     entered: bool,
@@ -58,7 +63,7 @@ struct State {
     overflow_effect: bool,
     visits: u64
 }
-fn typed_width(in l: L, ty: u64) -> u64 {
+pub fn typed_width(in l: L, ty: u64) -> u64 {
     if ty >= l.ctx.types.nodes.len() {
         return 0;
     }
@@ -98,6 +103,9 @@ pub fn result_word(
     inout g: Builder,
     base: u64,
     overflow_effect: bool,
+    bounds_effect: bool,
+    inout memory: self::word_memory::Memory,
+    in slices: ChunkSeq[bool],
     sink mutable_bindings: ChunkSeq[u64],
     sink spec: self::word_loop::Spec,
     inout returns: u64,
@@ -118,13 +126,22 @@ pub fn result_word(
     }
     let mut roots = ChunkSeq::new[u64]();
     let mut slots = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut slice_roots = ChunkSeq::new[u64]();
     for i in 0..arity {
         let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
         if l.program.tag(at) != Tag::Name
             || l.program.op(wrapping_add(at, PARAM_PASS_OFFSET)) != TyPass::In
             || l.program.op(wrapping_add(at, PARAM_PROJECTIONS_OFFSET)) != 0
-            || typed_width(in l, l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET))) != width
         {
+            return Option::None;
+        }
+        let ty = l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET));
+        if slices.try_get(i) == Option::Some(true) {
+            if !self::slice_word::parameter(in l, ty, width) {
+                return Option::None;
+            }
+            slice_roots.push(l.program.op(at));
+        } else if typed_width(in l, ty) != width {
             return Option::None;
         }
         roots.push(l.program.op(at));
@@ -137,6 +154,11 @@ pub fn result_word(
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
     let mut state = State {
+        first_head: wrapping_mul(width, arity),
+        bounds_effect: bounds_effect,
+        slice_roots: slice_roots,
+        read_values: ChunkSeq::new[u64](),
+        read_roots: ChunkSeq::new[u64](),
         spec: spec,
         loop_roots: ChunkSeq::new[u64](),
         entered: false,
@@ -156,7 +178,7 @@ pub fn result_word(
         overflow_effect: overflow_effect,
         visits: 0
     };
-    let value = path(in l, inout state, inout g, inout safety, 0, opposite(falsity));
+    let value = path(in l, inout state, inout g, inout memory, inout safety, 0, opposite(falsity));
     if (state.spec.invariants.len() != 0) {
         if !state.entered {
             return Option::None;
@@ -252,7 +274,7 @@ fn loop_step(
     }
     state.entered = true;
     let mut fresh = ChunkSeq::new[u64]();
-    let first = wrapping_sub(g.inputs, current.len());
+    let first = state.first_head;
     for root in state.loop_roots {
         let mut bits = ChunkSeq::new[u64]();
         for bit in 0.. state.width {
@@ -298,6 +320,7 @@ fn path(
     in l: L,
     inout state: State,
     inout g: Builder,
+    inout memory: self::word_memory::Memory,
     inout safety: ChunkSeq[Goal],
     id: u64,
     input_path: u64
@@ -344,10 +367,11 @@ fn path(
         let checked = adding || subtracting;
         let dividing = binary && l.ctx.names.spells(symbol, in DIVIDE.as_bytes());
         if (checked && !state.overflow_effect)
-            || (inst.fallible != 0 && !checked && !dividing)
+            || (inst.fallible != 0 && !checked && !dividing && inst.op != Op::Seq)
             || (inst.has_token != 0
                 && !checked
                 && !dividing
+                && inst.op != Op::Seq
                 && inst.op != Op::Bind
                 && inst.op != Op::Write
                 && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
@@ -450,10 +474,97 @@ fn path(
             if mode != TyPass::In && mode != TyPass::Sink {
                 return Option::None;
             }
+            let mut slice = false;
+            for root in state.slice_roots {
+                if root == l.program.op(at) {
+                    slice = true;
+                    break;
+                }
+            }
+            if slice {
+                if mode != TyPass::In
+                    || !self::slice_word::parameter(in l, widen_u64(inst.ty), state.width)
+                {
+                    return Option::None;
+                }
+                state.read_values.push(widen_u64(inst.dest));
+                state.read_roots.push(l.program.op(at));
+                continue;
+            }
             bits = match ssa(in state.roots, in state.slots, l.program.op(at)) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+        } else if inst.op == Op::Seq {
+            let get = inst.n == self::slice_word::GET_WORDS;
+            if (!get && (inst.n != self::slice_word::LENGTH_WORDS || inst.fallible != 0))
+                || (get && !state.bounds_effect)
+                || typed_width(in l, widen_u64(inst.ty)) != state.width
+            {
+                return Option::None;
+            }
+            let root = match self::slice_word::receiver(
+                in l,
+                at,
+                get,
+                in state.read_values,
+                in state.read_roots
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let length = match ssa(in state.roots, in state.slots, root) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if get {
+                let position = wrapping_add(at, self::slice_word::INDEX_VALUE);
+                if l.program.tag(position) != Tag::Value
+                    || l.program.op(wrapping_sub(position, 1)) != TyPass::Sink
+                {
+                    return Option::None;
+                }
+                let index = match ssa(in state.keys, in state.words, l.program.op(position)) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let bound = match predicate(inout g, in index, in length, true) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if !obligation(
+                    inout g,
+                    inout safety,
+                    enabled,
+                    bound,
+                    wrapping_add(state.base, inst.s0),
+                    wrapping_add(state.base, inst.s1),
+                    REFUTED
+                ) {
+                    return Option::None;
+                }
+                let mut parameter = state.roots.len();
+                for j in 0.. state.roots.len() {
+                    if state.roots.try_get(j) == Option::Some(root) {
+                        parameter = j;
+                        break;
+                    }
+                }
+                if parameter == state.roots.len() {
+                    return Option::None;
+                }
+                bits = match self::word_memory::observe(
+                    inout memory,
+                    inout g,
+                    parameter,
+                    in index
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+            } else {
+                bits = length;
+            }
         } else if inst.op == Op::Const {
             if inst.n != LITERAL_WORDS
                 || (l.program.op(at) != Lit::Int && l.program.op(at) != Lit::WideInt)
@@ -542,6 +653,7 @@ fn path(
                     failure: REFUTED,
                     wire: opposite(active),
                     unconditional_wire: opposite(overflow),
+                    activation: enabled,
                     start: wrapping_add(state.base, inst.s0),
                     end: wrapping_add(state.base, inst.s1)
                 });
@@ -603,7 +715,7 @@ fn path(
             state.keys.push(l.program.op(param));
             state.words.push(sink bits);
         }
-        return path(in l, inout state, inout g, inout safety, target, enabled);
+        return path(in l, inout state, inout g, inout memory, inout safety, target, enabled);
     }
     if ((state.spec.invariants.len() != 0) && !state.entered)
         || block.term != Term::Branch
@@ -650,7 +762,15 @@ fn path(
     let before_yes = state.return_count;
     let registers = state.keys.len();
     let locals = state.roots.len();
-    let yes = match path(in l, inout state, inout g, inout safety, l.program.op(yes_at), yes_path) {
+    let yes = match path(
+        in l,
+        inout state,
+        inout g,
+        inout memory,
+        inout safety,
+        l.program.op(yes_at),
+        yes_path
+    ) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -660,7 +780,15 @@ fn path(
     state.writable.truncate(locals);
     state.slots.truncate(locals);
     let before_no = state.return_count;
-    let no = match path(in l, inout state, inout g, inout safety, l.program.op(no_at), no_path) {
+    let no = match path(
+        in l,
+        inout state,
+        inout g,
+        inout memory,
+        inout safety,
+        l.program.op(no_at),
+        no_path
+    ) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -733,6 +861,7 @@ fn obligation(
         failure: failure,
         wire: opposite(bad),
         unconditional_wire: wire,
+        activation: on_path,
         start: start,
         end: end
     });
