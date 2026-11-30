@@ -132,6 +132,12 @@ impl Checker<'_> {
         if !place || pass == Pass::In || expr.span.is_empty() {
             return;
         }
+        if pass == Pass::Sink
+            && matches!(&expr.kind, crate::ast::ExprKind::Name(name)
+                if name.starts_with(crate::dyn_fn::HOISTED_VALUE_PREFIX))
+        {
+            return;
+        }
         MARKERS.with(|slot| {
             let mut active = slot.borrow_mut();
             let Some(markers) = active.as_mut() else {

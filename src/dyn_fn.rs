@@ -45,6 +45,7 @@ pub const CALL: &str = "call";
 pub const HIDDEN_TRAIT: &str = "__FnObject";
 /// Prefix of the hidden struct of a closure lowered to an object.
 pub const HIDDEN_CLOSURE: &str = "__Closure";
+pub(crate) const HOISTED_VALUE_PREFIX: &str = "$arg_value";
 
 /// The kind and signature of a function-object type `dyn Fn(..)` (not
 /// boxed): `Named(dyn, [Named(Fn, [Function{..}])])`.
@@ -94,6 +95,14 @@ fn trivial(e: &Expr) -> bool {
         ExprKind::Literal(_) | ExprKind::Name(_) => true,
         ExprKind::Field(base, _) => trivial(base),
         ExprKind::Index(base, index) => trivial(base) && trivial(index),
+        _ => false,
+    }
+}
+
+fn argument_place(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Field(base, _) | ExprKind::Index(base, _) => argument_place(base),
         _ => false,
     }
 }
@@ -673,6 +682,8 @@ impl Lowering<'_> {
         for (i, a) in args.iter_mut().enumerate() {
             let want = wants[i].clone();
             let lend_mut = lends[i];
+            let place = argument_place(&a.expr);
+            let argument_span = a.expr.span.clone();
             self.lower(&mut a.expr, env, want.as_ref());
             self.origin = call_span.clone();
             if !lend_mut
@@ -682,14 +693,17 @@ impl Lowering<'_> {
             {
                 // An argument before a hoisted closure is evaluated first
                 // too, so the closure captures what it left behind.
-                let name = format!("$arg{}", a.expr.span.start);
+                let prefix = if place { "$arg" } else { HOISTED_VALUE_PREFIX };
+                let name = format!("{prefix}{}", a.expr.span.start);
                 let value = std::mem::replace(&mut a.expr.kind, ExprKind::Name(name.clone()));
                 let value = Expr {
                     kind: value,
                     span: a.expr.span.clone(),
                 };
+                self.origin = argument_span;
                 a.expr.span = self.span();
                 let pat_span = self.span();
+                self.origin = call_span.clone();
                 hoisted.push(Statement::Let {
                     pat: Pattern {
                         integer_kind: None,

@@ -66,7 +66,7 @@ fn main() -> i64 {{
         let mut s: ChunkSeq[i64] = ChunkSeq::new[i64]();
         s.push(1);
         s.push(2);
-        take(s, 3)
+        take(sink s, 3)
     }} with {{
         return x => x,
         note(v, k) => k(wrapping_add(v, 10)),
@@ -92,7 +92,7 @@ fn main() -> i64 {{
             s.push(i);
             let mut items: ChunkSeq[i64] = ChunkSeq::new[i64]();
             items.push(7);
-            take(s, Box::new(P {{ v: i }}), Bag {{ items: items, n: 100 }}, i)
+            take(sink s, Box::new(P {{ v: i }}), Bag {{ items: items, n: 100 }}, i)
         }} with {{
             return (x, n) => wrapping_add(x, n),
             note(v, n, k) => k(wrapping_mul(v, 2), wrapping_add(n, 1)),
@@ -113,7 +113,7 @@ fn a_statically_called_callee_drops_its_unconsumed_sink_sequence() {
 fn main() -> i64 {{
     let mut s: ChunkSeq[i64] = ChunkSeq::new[i64]();
     s.push(1);
-    take(s, 3)
+    take(sink s, 3)
 }}
 "
     );

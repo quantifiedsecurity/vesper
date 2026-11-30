@@ -80,9 +80,9 @@ pub(super) fn generated(
         };
         let h = t.name();
         let text = format!(
-            "fn drop_handle(sink h: {h}) eff [Ffi[{library}]] {{ {library}::{symbol}(h) }}\n\
+            "fn drop_handle(sink h: {h}) eff [Ffi[{library}]] {{ {library}::{symbol}(sink h) }}\n\
              fn drop_option(sink o: Option[{h}]) eff [Ffi[{library}]] {{\n\
-                 match o {{ Some(h) => {library}::{symbol}(h), None => () }}\n\
+                 match o {{ Some(h) => {library}::{symbol}(sink h), None => () }}\n\
              }}\n"
         );
         let parsed = crate::integer_widths::parse_at(&text, base);

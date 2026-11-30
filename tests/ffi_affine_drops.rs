@@ -61,14 +61,14 @@ pub fn scope() -> u64 eff [Ffi[Res]] {
 // Closed explicitly: nothing to release.
 pub fn closed() -> u64 eff [Ffi[Res]] {
     let p = open(2);
-    Res::res_close(p)
+    Res::res_close(sink p)
 }
 
 // Closed on one branch, released on the other.
 fn branch(n: u64) -> u64 eff [Ffi[Res]] {
     let p = open(n);
     if n > 1 {
-        Res::res_close(p)
+        Res::res_close(sink p)
     } else {
         5
     }
@@ -144,7 +144,7 @@ pub fn wildcard() -> u64 eff [Ffi[Res]] {
 
 // A handle argument evaluated before a branching argument is the call's.
 fn take(sink p: Probe, n: u64) -> u64 eff [Ffi[Res]] {
-    wrapping_add(Res::res_close(p), n)
+    wrapping_add(Res::res_close(sink p), n)
 }
 fn crossing(flag: bool) -> u64 eff [Ffi[Res]] {
     take(open(12), if flag { 2 } else { 3 })
@@ -544,7 +544,7 @@ fn a_live_handle_may_not_cross_an_abortable_effect() {
         "copy struct Bad { n: u64 }\n\
          fn risky(n: u64) -> u64 eff [Fail[Bad]] { if n > 3 { Fail::raise(Bad { n: n }) } else { n } }\n\
          fn f(sink p: Probe) -> u64 eff [Ffi[Res], Fail[Bad]] {\n\
-             let m = Res::res_close(p);\n\
+             let m = Res::res_close(sink p);\n\
              wrapping_add(risky(4), m)\n\
          }",
         &imports(("x86_64-unknown-linux-gnu", "sysv64"), ZERO),
@@ -560,7 +560,7 @@ fn a_handle_consumed_inside_a_handled_body_that_may_abort_is_refused() {
         "copy struct Bad { n: u64 }\n\
          fn risky(n: u64) -> u64 eff [Fail[Bad]] { if n > 3 { Fail::raise(Bad { n: n }) } else { n } }\n\
          fn f(sink p: Probe) -> u64 eff [Ffi[Res]] {\n\
-             handle Fail[Bad] in { let n = risky(4); Res::res_close(p) } with { return v => v, raise(e, k) => 0, }\n\
+             handle Fail[Bad] in { let n = risky(4); Res::res_close(sink p) } with { return v => v, raise(e, k) => 0, }\n\
          }",
     );
     assert!(codes(&e).contains(&"E0402"), "{e}");
@@ -573,7 +573,7 @@ fn a_struct_whose_handle_was_closed_may_cross_an_abortable_effect() {
          copy struct Bad { n: u64 }\n\
          fn risky(n: u64) -> u64 eff [Fail[Bad]] { if n > 3 { Fail::raise(Bad { n: n }) } else { n } }\n\
          fn f(sink h: Holder) -> u64 eff [Ffi[Res], Fail[Bad]] {\n\
-             let c = Res::res_close(h.p);\n\
+             let c = Res::res_close(sink h.p);\n\
              wrapping_add(risky(c), h.n)\n\
          }",
         &imports(("x86_64-unknown-linux-gnu", "sysv64"), ZERO),
@@ -592,7 +592,7 @@ fn handles_that_no_drop_point_can_release_are_refused() {
     // A handle moved into a closure.
     let e = refused(
         "fn f(sink p: Probe) -> u64 eff [Ffi[Res]] {\n\
-             let c = || eff [Ffi[Res]] { Res::res_close(p) };\n\
+             let c = || eff [Ffi[Res]] { Res::res_close(sink p) };\n\
              1\n\
          }",
     );

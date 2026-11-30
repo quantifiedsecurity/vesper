@@ -30,6 +30,12 @@ use @vesper-std/intern::{symbol_from_id};
 use @vesper-std/arena::{idx_from_raw};
 
 const NONE: u32 = 4294967295;
+const X_LITERAL: u8 = 1;
+const X_NAME: u8 = 2;
+const X_FIELD: u8 = 7;
+const X_INDEX: u8 = 8;
+const HOISTED_PLACE_PREFIX: Str = "$arg";
+const HOISTED_VALUE_PREFIX: Str = "$arg_value";
 
 // ---------------------------------------------------------------- uses_fn_objects
 
@@ -475,7 +481,7 @@ fn erase(inout ctx: D, ast_ty: u32) -> u32 {
         return named(inout ctx, ctx.known.dyn_, args);
     }
     let node = ty(in ctx, ast_ty);
-    if node.kind == 1 || node.kind == 2 {
+    if node.kind == X_LITERAL || node.kind == X_NAME {
         let list = if node.kind == 1 { node.b } else { node.a };
         let len = ll(in ctx, list);
         let mut words = ChunkSeq::with_capacity[u32](len);
@@ -868,14 +874,14 @@ fn type_of(in ctx: D, expr: u32) -> u32 {
     if node.kind == 2 {
         return env_get(in ctx, node.a);
     }
-    if node.kind == 7 {
+    if node.kind == X_FIELD {
         let base_ty = type_of(in ctx, node.a);
         if base_ty == NONE {
             return NONE;
         }
         return field_type(in ctx, type_name(in ctx, base_ty), node.b);
     }
-    if node.kind == 8 {
+    if node.kind == X_INDEX {
         let base_ty = type_of(in ctx, node.a);
         if base_ty == NONE {
             return NONE;
@@ -1142,6 +1148,17 @@ fn trivial(in ctx: D, expr: u32) -> bool {
     false
 }
 
+fn argument_place(in ctx: D, expr: u32) -> bool {
+    let node = ex(in ctx, expr);
+    if node.kind == X_NAME {
+        return true;
+    }
+    if node.kind == X_FIELD || node.kind == X_INDEX {
+        return argument_place(in ctx, node.a);
+    }
+    false
+}
+
 // ---------------------------------------------------------------- lowering
 
 // `Lowering::function`.
@@ -1370,7 +1387,7 @@ fn hoist(inout ctx: D, expr: u32, in prefix: Str, mutable: bool, inout stmts: Ch
     let name = intern_buf(inout ctx);
     let value = new_ex(inout ctx, old);
     let start = span(inout ctx);
-    set_ex(inout ctx, expr, exn(2, start, inc32(start), name, NONE, NONE));
+    set_ex(inout ctx, expr, exn(X_NAME, start, inc32(start), name, NONE, NONE));
     let pat_start = span(inout ctx);
     let pat = new_pat(inout ctx, 2, pat_start, inc32(pat_start), name, NONE, NONE);
     let stmt = new_stmt(
@@ -1392,10 +1409,10 @@ fn call(inout ctx: D, expr: u32) {
     let call_end = node.end;
     let callee_node = ex(in ctx, callee);
     let mut callee_object = false;
-    if callee_node.kind == 2 || callee_node.kind == 8 {
+    if callee_node.kind == X_NAME || callee_node.kind == X_INDEX {
         let callee_ty = type_of(in ctx, callee);
         callee_object = callee_ty != NONE && any_fn_sig(in ctx, callee_ty) != NONE;
-    } else if callee_node.kind == 7 {
+    } else if callee_node.kind == X_FIELD {
         let receiver_ty = type_of(in ctx, callee_node.a);
         let has_method = receiver_ty != NONE
             && method(in ctx, tname(in ctx, receiver_ty), callee_node.b) != NONE;
@@ -1446,12 +1463,21 @@ fn call(inout ctx: D, expr: u32) {
         let arg = arg_at(in ctx, la(in ctx, node.c, i));
         let want = u32_at(in wants, i);
         let lend_mut = u8_at(in lends, i) == 1;
+        let place = argument_place(in ctx, arg.expr);
+        let authored = ex(in ctx, arg.expr);
         lower(inout ctx, arg.expr, want);
         set_origin(inout ctx, call_start, call_end);
         if !lend_mut && arg.pass != 1 && has_lend && i < last_lend && !trivial(in ctx, arg.expr) {
             // An argument before a hoisted closure is evaluated first too,
             // so the closure captures what it left behind.
-            hoist(inout ctx, arg.expr, in "$arg", false, inout hoisted);
+            set_origin(inout ctx, authored.start, authored.end);
+            let prefix = if place {
+                HOISTED_PLACE_PREFIX
+            } else {
+                HOISTED_VALUE_PREFIX
+            };
+            hoist(inout ctx, arg.expr, prefix, false, inout hoisted);
+            set_origin(inout ctx, call_start, call_end);
             continue;
         }
         if lend_mut {

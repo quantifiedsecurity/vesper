@@ -110,7 +110,7 @@ pub fn bump(inout c: Counter, step: Step) -> u64 eff [Ffi[Probe]] {
 }
 
 pub fn close(sink c: Counter) -> u64 eff [Ffi[Probe]] {
-    Probe::probe_close(c)
+    Probe::probe_close(sink c)
 }
 ";
 
@@ -130,7 +130,7 @@ pub fn main() -> u64 eff [Ffi[Probe]] {
         Option::Some(c) => {
             let mut c = c;
             twice(inout c);
-            close(c)
+            close(sink c)
         },
         Option::None => 0,
     }
@@ -269,7 +269,7 @@ fn every_importer_names_the_same_type() {
          fn both(inout c: Counter) -> u64 eff [Ffi[Probe]] {\n    ten(inout c)\n}\n\n\
          pub fn main() -> u64 eff [Ffi[Probe]] {\n    \
          match start() {\n        Option::Some(c) => {\n            let mut c = c;\n            \
-         both(inout c);\n            close(c)\n        },\n        Option::None => 0,\n    }\n}\n",
+         both(inout c);\n            close(sink c)\n        },\n        Option::None => 0,\n    }\n}\n",
     );
     assert_eq!(messages(&app), Vec::<String>::new());
     if host_jit() {
@@ -367,9 +367,9 @@ fn a_package_imports_cranelift_handles() {
         "use @vesper/cranelift::{Builder, Data, Module, Object};\n\n\
          pub fn pointer_type(in m: Module) -> u32 eff [Ffi[Cranelift]] {\n    \
          Cranelift::vcl_module_pointer_type(in m)\n}\n\n\
-         pub fn drop_builder(sink b: Builder) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_builder_free(b);\n}\n\n\
-         pub fn drop_data(sink d: Data) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_data_free(d);\n}\n\n\
-         pub fn drop_object(sink o: Object) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_object_free(o);\n}\n",
+         pub fn drop_builder(sink b: Builder) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_builder_free(sink b);\n}\n\n\
+         pub fn drop_data(sink d: Data) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_data_free(sink d);\n}\n\n\
+         pub fn drop_object(sink o: Object) eff [Ffi[Cranelift]] {\n    Cranelift::vcl_object_free(sink o);\n}\n",
     );
     let user = t.0.join("user");
     let p = vesper::packages::load(&user).unwrap();

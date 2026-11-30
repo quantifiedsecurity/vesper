@@ -224,6 +224,18 @@ fn review_fixes_for_function_objects() {
 fn main() -> i64 { let mut n: i64 = 0; run({ n = 1; 10 }, inout || n) }
 ";
     assert_eq!(execute(order), "11");
+    let fresh = "affine struct Payload { amount: u64 }
+fn run(sink payload: Payload, inout f: dyn FnMut() -> u64) -> u64 {
+    payload.amount +% f()
+}
+fn main() -> u64 { run(Payload { amount: 40 }, inout || 2) }
+";
+    assert_eq!(execute(fresh), "42");
+    let local = fresh.replace(
+        "run(Payload { amount: 40 }, inout || 2)",
+        "let p = Payload { amount: 40 }; run(p, inout || 2)",
+    );
+    rejects(&local, "E0314");
     // A `FnOnce` body may mutate the captures it owns.
     let once = "fn mk() -> Box[dyn FnOnce() -> i64] {
     let mut n: i64 = 4;
