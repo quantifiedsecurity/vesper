@@ -309,6 +309,8 @@ fn checked_arithmetic_matches_the_evaluator() {
         "let a: i64 = -9223372036854775808; wrapping_sub(a, 1)",
         "let a: i64 = 4611686018427387904; wrapping_mul(a, 4)",
         "let a: i64 = -8; let n: u8 = 65; a >>% n",
+        "let a: u32 = 2147483648; let n: i64 = 4294967297; (a >>% n) as| i64",
+        "let a: u32 = 3; let n: i64 = -1; (a <<% n) as| i64",
         "let a: i64 = -9223372036854775808; a *| -1",
         "let x: i64 = -1; if x as| u8 == 0 { 1 } else { 0 }",
         "let x: u64 = 18446744073709551615; x as| i64",

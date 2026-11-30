@@ -805,6 +805,16 @@ fn wrapping_word_arithmetic_runs_like_the_evaluator() {
              add(2147483647, 1) == -2147483648 && sub(-2147483648, 1) == 2147483647
                  && mul(1073741824, 2) == -2147483648
          }",
+        "fn left(x: u32, n: i64) -> u32 { x <<% n }
+         fn right(x: u32, n: i64) -> u32 { x >>% n }
+         fn signed_left(x: i32, n: i64) -> i32 { x <<% n }
+         fn signed_right(x: i32, n: i64) -> i32 { x >>% n }
+         fn full_width(x: i64, n: i64) -> i64 { x >>% n }
+         fn main() -> bool {
+             left(3, -1) == 2147483648 && right(2147483648, 4294967297) == 1073741824
+                 && signed_left(1, 31) == -2147483648 && signed_right(-8, 33) == -4
+                 && signed_right(-8, -1) == -1 && full_width(-8, 65) == -4
+         }",
     ]);
 }
 
