@@ -38,6 +38,7 @@ use @vesper/cranelift::{
     batch_binary_imm,
     batch_convert,
     batch_icmp_imm,
+    batch_iconst,
     batch_ref,
     batch_select,
     batch_store,
@@ -519,28 +520,48 @@ fn vx_bitmask(
     lanes: u32
 ) -> Value eff [Ffi[Cranelift]] {
     let chunks = vx_load_chunks(inout builder, ptr, elem, lanes, true);
-    let per = widen_u64(lanes_per_chunk(elem));
-    let mut acc = ins_iconst(inout builder, vx_i64(), 0);
-    for chunk_index in 0..chunks.len() {
+    let word = vx_i64();
+    if chunks.len() <= 1 {
+        let zero = ins_iconst(inout builder, word, 0);
+        if chunks.len() == 0 {
+            return zero;
+        }
         let bits = ins_convert(
             inout builder,
             Cv::VhighBits,
-            vx_i64(),
-            vx_chunk(in chunks.as_slice(), chunk_index)
+            word,
+            vx_chunk(in chunks.as_slice(), 0)
         );
-        let shifted = if chunk_index == 0 {
-            bits
-        } else {
-            ins_binary_imm(
-                inout builder,
-                BinImm::IshlImm,
-                bits,
-                wrapping_i64(wrapping_mul(per, chunk_index))
-            )
-        };
-        acc = ins_binary(inout builder, Bin::Bor, acc, shifted);
+        return ins_binary(inout builder, Bin::Bor, zero, bits);
     }
-    acc
+    let per = widen_u64(lanes_per_chunk(elem));
+    let mut batch = ChunkSeq::new[u64]();
+    batch_iconst(inout batch, word, 0);
+    let mut acc: u32 = 0;
+    let mut next: u32 = 1;
+    for chunk_index in 0..chunks.len() {
+        let chunk = vx_chunk(in chunks.as_slice(), chunk_index);
+        batch_convert(inout batch, Cv::VhighBits, word, batch_value(chunk));
+        let mut bits = next;
+        next = wrapping_add(next, 1);
+        if chunk_index != 0 {
+            batch_binary_imm(
+                inout batch,
+                BinImm::IshlImm,
+                batch_ref(bits),
+                wrapping_i64(wrapping_mul(per, chunk_index))
+            );
+            bits = next;
+            next = wrapping_add(next, 1);
+        }
+        batch_binary(inout batch, Bin::Bor, batch_ref(acc), batch_ref(bits));
+        acc = next;
+        next = wrapping_add(next, 1);
+    }
+    let mut results = ChunkSeq::with_capacity[u32](widen_u64(next));
+    results.resize(widen_u64(next), 0);
+    let _emitted = emit(inout builder, in batch.as_slice(), inout results[..]);
+    vx_chunk(in results.as_slice(), widen_u64(acc))
 }
 
 // Lanes available from `offset` below `len`: `len - offset`, or 0.
