@@ -518,19 +518,22 @@ fn check_handlers(port: &Entry) {
         assert_eq!(ours.component, rust.component);
     }
 
-    // Keep the full abort frame pointer when the internal heap is memory64.
+    // Both abort frames and continuation records use full memory64 pointers.
     const FIRST_MEMORY64_PAGE_LIMIT: u32 = 65_537;
-    let checked = vesper::check::check(&vesper::parser::parse(ABORT).module);
-    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     let options = WasmOptions {
         max_memory_pages: FIRST_MEMORY64_PAGE_LIMIT,
+        effects: EffectLowering::Portable,
         ..WasmOptions::default()
     };
-    let artifact = compile_with(&checked.world, "main", &options, |input| port.words(input))
-        .expect("Vesper compiles the memory64 handler");
-    let got = run_main(&artifact.component, false);
-    let expected = evaluate(&checked.world);
-    assert!(same_run(&got, &expected), "memory64: {got} vs {expected}");
+    for source in [ABORT, RESUMPTIONS] {
+        let checked = vesper::check::check(&vesper::parser::parse(source).module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let artifact = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles the memory64 handler");
+        let got = run_main(&artifact.component, false);
+        let expected = evaluate(&checked.world);
+        assert!(same_run(&got, &expected), "memory64: {got} vs {expected}");
+    }
 }
 
 fn check_clock(port: &Entry) {

@@ -418,7 +418,7 @@ impl<'a> Lowerer<'a> {
         let heap = b.global(0);
         b.set_heap_global(heap);
         let abort = b.global_i32(0);
-        let cps = b.global(0);
+        let cps = b.global_i32(0);
         let tail_mark = b.global(0);
         let env = plan.keys.iter().map(|k| (k.clone(), b.global(0))).collect();
         let alloc = b.declare("$alloc", &[ValType::I64], &[ValType::I64]);
@@ -2044,12 +2044,10 @@ impl<'a> Lowerer<'a> {
                 }
                 HandlerMode::Cps => {
                     let pending = self.hfns[i].pending_offset;
-                    let fresh = |locals: &mut Vec<ValType>| {
-                        locals.push(ValType::I64);
-                        nparams + locals.len() as u32 - 1
-                    };
-                    let (r, rec, zero) =
-                        (fresh(&mut locals), fresh(&mut locals), fresh(&mut locals));
+                    let r = nparams + locals.len() as u32;
+                    let rec = r + 1;
+                    let zero = rec + 1;
+                    locals.extend([ValType::I64, ValType::I32, ValType::I64]);
                     self.save_env(&mut code, env_save);
                     self.restore_env_frame(&mut code, frame, i);
                     self.call_clause(
@@ -2068,15 +2066,12 @@ impl<'a> Lowerer<'a> {
                         // The prefix resumed: keep its suffix, return the
                         // resumed value to the body.
                         I::GlobalGet(self.cps),
-                        I::I64Eqz,
-                        I::I32Eqz,
                         I::If(BlockType::Empty),
                         I::GlobalGet(self.cps),
                         I::LocalSet(rec),
-                        I::I64Const(0),
+                        I::I32Const(0),
                         I::GlobalSet(self.cps),
                         I::LocalGet(rec),
-                        I::I32WrapI64,
                         I::LocalGet(frame),
                         I::I32WrapI64,
                         I::I64Load(mem(pending)),
@@ -2084,6 +2079,7 @@ impl<'a> Lowerer<'a> {
                         I::LocalGet(frame),
                         I::I32WrapI64,
                         I::LocalGet(rec),
+                        I::I64ExtendI32U,
                         I::I64Store(mem(pending)),
                         I::LocalGet(r),
                         I::Return,
@@ -2590,7 +2586,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                     I::I64Store(mem(S_LOCALS + layout::SLOT_BYTES * slot as u64)),
                 ]);
             }
-            seq.extend([I::LocalGet(rec), I::GlobalSet(self.l.cps)]);
+            seq.extend([I::LocalGet(rec), I::I32WrapI64, I::GlobalSet(self.l.cps)]);
             self.code.splice(at..at, seq);
         }
         let mut pro = vec![
