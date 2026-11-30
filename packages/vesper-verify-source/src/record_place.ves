@@ -5,6 +5,7 @@ use self::boolean_contract::{Report, unlocated};
 use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
 use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::lower::L;
+use @vesper/check-data::types::TyKind;
 const MAX_VISITS: u64 = 64;
 const RIGHT: u64 = 2;
 const READ_WORDS: u64 = 4;
@@ -26,9 +27,18 @@ const RAISE_PATTERNS: u64 = 2;
 const BLOCK_HEADER: u64 = 4;
 const EDGE_WORDS: u64 = 2;
 const WORD_BITS: u64 = 64;
+const RESULT_TYPE: Str = "Result";
+const RESULT_OK: Str = "Result::Ok";
+const RESULT_ERR: Str = "Result::Err";
+const RESULT_TYPE_ARGS: u32 = 2;
+const RESULT_FIELDS: u64 = 4;
+const PAYLOAD_FIELD: Str = "0";
+const PAYLOAD_WORD: u64 = 3;
+const TRY_WORDS: u64 = 1;
 const DOT: u8 = 46;
 copy enum Value {
     Word(u64),
+    ResultWord(u64, bool),
     Guard(Inequality),
     Marker,
     Unit,
@@ -36,7 +46,7 @@ copy enum Value {
 }
 copy struct Local {
     symbol: u64,
-    term: u64
+    value: Value
 }
 struct Frame {
     locals: ChunkSeq[Local],
@@ -100,6 +110,51 @@ fn graph(in l: L, sym: u32) -> Option[FnRow] {
         }
     }
     Option::None
+}
+fn result_type(in l: L, ty: u32) -> bool {
+    if widen_u64(ty) >= l.ctx.types.nodes.len() {
+        return false;
+    }
+    let node = l.ctx.types.node(ty);
+    if node.kind != TyKind::Named
+        || node.n != RESULT_TYPE_ARGS
+        || !l.ctx.names.spells(node.name, in RESULT_TYPE.as_bytes())
+    {
+        return false;
+    }
+    for i in 0..widen_u64(RESULT_TYPE_ARGS) {
+        let arg = l.ctx.types.items.try_get(wrapping_add(widen_u64(node.a), i)).unwrap_or(0);
+        if self::place_word::typed_width(in l, widen_u64(arg)) != WORD_BITS {
+            return false;
+        }
+    }
+    true
+}
+fn result_word(in l: L, in state: Frame, inst: InstRow) -> Value {
+    let at = inst.a;
+    let count = wrapping_add(at, 1);
+    let field = wrapping_add(at, RIGHT);
+    let payload = wrapping_add(at, PAYLOAD_WORD);
+    if inst.n != RESULT_FIELDS
+        || !result_type(in l, inst.ty)
+        || l.program.tag(at) != Tag::Name
+        || l.program.tag(count) != Tag::Raw
+        || l.program.op(count) != 1
+        || l.program.tag(field) != Tag::Name
+        || !l.ctx.names.spells(wrapping_u32(l.program.op(field)), in PAYLOAD_FIELD.as_bytes())
+        || l.program.tag(payload) != Tag::Value
+    {
+        return Value::MissingRecordPlace;
+    }
+    let constructor = wrapping_u32(l.program.op(at));
+    let ok = l.ctx.names.spells(constructor, in RESULT_OK.as_bytes());
+    if !ok && !l.ctx.names.spells(constructor, in RESULT_ERR.as_bytes()) {
+        return Value::MissingRecordPlace;
+    }
+    match register(in state, l.program.op(payload)) {
+        Value::Word(term) => Value::ResultWord(term, ok),
+        _ => Value::MissingRecordPlace,
+    }
 }
 
 // Admit a stateless lexical Fail[u64] handler with two empty wildcard
@@ -246,8 +301,10 @@ fn walk(
                     return unlocated(INVALID);
                 }
             }
-            match register(in state, root) {
-                Value::Word(term) => state.locals.push(Local { symbol: symbol, term: term }),
+            let value = register(in state, root);
+            match value {
+                Value::Word(_) | Value::ResultWord(_, _) =>
+                    state.locals.push(Local { symbol: symbol, value: value }),
                 _ => return unlocated(INVALID),
             }
             continue;
@@ -304,12 +361,21 @@ fn walk(
         }
         let value = if inst.op == Op::Read
             && inst.n == READ_WORDS
+            && l.program.tag(at) == Tag::Name
+            && l.program.tag(first) == Tag::Path
             && l.program.op(wrapping_add(at, CALL_ARG)) == 0
-            && self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS
         {
+            let word = self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS;
+            if !word && !result_type(in l, inst.ty) {
+                return unlocated(INVALID);
+            }
             let slot = index(in l, in layout, in src, root, l.program.op(first), false);
             match state.slots.try_get(slot) {
-                Option::Some(v) => Value::Word(v),
+                Option::Some(v) => if word {
+                    Value::Word(v)
+                } else {
+                    return unlocated(INVALID);
+                },
                 Option::None => {
                     let path = l.program.op(first);
                     if path >= l.program.path_count() || l.program.path(path).n != 0 {
@@ -318,12 +384,13 @@ fn walk(
                     let mut term = Value::MissingRecordPlace;
                     for local in state.locals {
                         if local.symbol == root {
-                            term = Value::Word(local.term);
+                            term = local.value;
                             break;
                         }
                     }
                     match term {
-                        Value::Word(value) => Value::Word(value),
+                        Value::Word(_) if word => term,
+                        Value::ResultWord(_, _) if !word => term,
                         _ => return unlocated(INVALID),
                     }
                 },
@@ -400,6 +467,31 @@ fn walk(
             && self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS
         {
             Value::Word(literal(inout a, l.program.op(first)))
+        } else if inst.op == Op::Try
+            && inst.n == TRY_WORDS
+            && l.program.tag(at) == Tag::Value
+            && self::place_word::typed_width(in l, widen_u64(inst.ty)) == WORD_BITS
+            && (layout.scalar_error || cursor.caught)
+        {
+            match register(in state, root) {
+                Value::ResultWord(term, ok) => if ok {
+                    Value::Word(term)
+                } else {
+                    exits.push(Exit {
+                        slots: state.slots,
+                        guard: state.guard,
+                        raised: true,
+                        error: Option::Some(term)
+                    });
+                    return unlocated(VERIFIED);
+                },
+                _ => return unlocated(INVALID),
+            }
+        } else if inst.op == Op::Data && inst.n == RESULT_FIELDS {
+            match result_word(in l, in state, inst) {
+                Value::ResultWord(term, ok) => Value::ResultWord(term, ok),
+                _ => return unlocated(INVALID),
+            }
         } else if inst.op == Op::Data && inst.n == RIGHT && l.program.op(first) == 0 {
             match layout.marker {
                 Option::Some(marker) => if !named(in l, root, in src, marker) {
