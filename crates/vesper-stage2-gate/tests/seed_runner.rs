@@ -412,6 +412,57 @@ fn main() -> u64 {
         );
         let error = build(&compiler, &dir, "handled-live-linear", &invalid).unwrap_err();
         assert!(error.contains("E0302"), "{error}");
+
+        let consumed_result = r#"
+linear struct Ticket { id: u64 }
+effect Tick { fn pulse() -> u64; }
+fn answer(value: Option[u64]) -> Option[u64] {
+    handle Tick in {
+        let n = value?;
+        let ticket = Ticket { id: n };
+        ticket
+    } with {
+        return ticket => { let Ticket { id } = ticket; },
+        pulse(k) => k(1),
+    };
+    Option::Some(42)
+}
+fn main() -> u64 { answer(Option::Some(1)).unwrap_or(0) }
+"#;
+        let component = build(&compiler, &dir, "handled-result-moves", consumed_result).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let aborting = r#"
+linear struct Ticket { id: u64 }
+effect Stop { fn stop() -> Never; }
+fn answer(value: Option[u64]) -> Option[u64] {
+    handle Stop in {
+        let n = value?;
+        Stop::stop();
+    } with {
+        return _ => (),
+        stop(k) => (),
+    };
+    let ticket = Ticket { id: 42 };
+    let Ticket { id } = ticket;
+    Option::Some(id)
+}
+fn main() -> u64 { answer(Option::Some(1)).unwrap_or(0) }
+"#;
+        let component = build(&compiler, &dir, "handled-abort-returns", aborting).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = aborting.replace(
+            "let Ticket { id } = ticket;\n    Option::Some(id)",
+            "let n = value?;\n    let Ticket { id } = ticket;\n    Option::Some(id +% n)",
+        );
+        let error = build(&compiler, &dir, "live-linear-after-handler", &invalid).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
     });
 }
 

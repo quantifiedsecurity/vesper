@@ -883,6 +883,10 @@ pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
     let program = crate::ir::lower_world(world);
     let mut functions = vec![];
     for f in world.functions.values() {
+        // Scalar reads are already literals in the checked definitions.
+        if crate::arrays::scalar_constant(f).is_some() {
+            continue;
+        }
         if let Some(nodes) =
             crate::lean_ir::extract_function_nodes(world, &program.functions[&f.name])
         {

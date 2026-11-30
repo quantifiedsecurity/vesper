@@ -35,6 +35,19 @@ fn lean() -> Option<String> {
         .map(|_| compiler)
 }
 
+#[test]
+fn folded_scalar_constants_extract_without_getters() {
+    let source =
+        "const LIMIT: u64 = 40; const UNUSED: bool = true; fn main() -> u64 { LIMIT +% 2 }";
+    let report = lean::extract_report(&world(source)).unwrap();
+    assert_eq!(report.totality.get("main"), Some(&Totality::Total));
+    for module in [&report.module, &report.proof_module] {
+        let text = module.render().unwrap();
+        assert!(text.contains("40"), "{text}");
+        assert!(!text.contains("const$"), "{text}");
+    }
+}
+
 /// Extract `source`, check the reported totality and the evaluator's `main`,
 /// then compile the extraction with `proofs` and audit every theorem.
 fn proves(source: &str, proofs: &str, totality: &[(&str, Totality)], main: &str) {
