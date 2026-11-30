@@ -380,6 +380,38 @@ fn main() -> u64 {
         );
         let error = build(&compiler, &dir, "closure-live-linear", &invalid).unwrap_err();
         assert!(error.contains("E0302"), "{error}");
+
+        let handled = r#"
+linear struct Ticket { id: u64 }
+effect Tick { fn pulse() -> u64; }
+fn answer(value: Option[u64]) -> Option[u64] {
+    handle tick: Tick in {
+        let ticket = Ticket { id: 1 };
+        let Ticket { id } = ticket;
+        let x = value?;
+        Option::Some(x +% id +% tick.pulse())
+    } with {
+        pulse(k) => k(1),
+    }
+}
+fn main() -> u64 {
+    match (answer(Option::Some(40)), answer(Option::None)) {
+        (Option::Some(n), Option::None) => n,
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "handled-option-exit", handled).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = handled.replace(
+            "let Ticket { id } = ticket;\n        let x = value?;",
+            "let x = value?;\n        let Ticket { id } = ticket;",
+        );
+        let error = build(&compiler, &dir, "handled-live-linear", &invalid).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
     });
 }
 
