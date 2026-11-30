@@ -1394,6 +1394,7 @@ fn main() -> u64 {
     let signed: (i8, i8, i8) = (-6, -128, 31);
     match (a +% b, true, signed) { (RESULT, ENABLED, (LOW, WRAPPED, MASK)) => RESULT, _ => 0 }
 }
+#[test]
 "#,
         );
         std::fs::write(
@@ -1477,6 +1478,42 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E0200"), "{label}: {error}");
         }
+    });
+}
+#[test]
+fn stage2_validates_constant_initializers() {
+    with_large_stack(|| {
+        let dir = fresh("constant-initializers");
+        let compiler = stage_a(&dir);
+        let aggregate = r#"
+copy struct Answer { words: (u64, u64) }
+const PART: u64 = { let n: u64 = 20; n };
+const VALUE: Answer = Answer { words: (PART, 22) };
+fn main() -> u64 {
+    let (a, b) = VALUE.words;
+    a +% b
+}
+"#;
+        let component = build(&compiler, &dir, "constant-aggregate", aggregate).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let runtime_call = r#"
+fn ordinary() -> u64 { 42 }
+const VALUE: u64 = ordinary();
+fn main() -> u64 { VALUE }
+"#;
+        let error = build(&compiler, &dir, "constant-runtime-call", runtime_call).unwrap_err();
+        assert!(error.contains("E1541"), "{error}");
+        let cycle = r#"
+const FIRST: u64 = SECOND;
+const SECOND: u64 = FIRST;
+fn main() -> u64 { 42 }
+"#;
+        let error = build(&compiler, &dir, "constant-cycle", cycle).unwrap_err();
+        assert!(error.contains("E1541"), "{error}");
+        assert!(error.contains("cyclic"), "{error}");
     });
 }
 

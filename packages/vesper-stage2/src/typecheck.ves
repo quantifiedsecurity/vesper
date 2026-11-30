@@ -24,7 +24,7 @@ use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
     substitute_row, vars_new
 };
-use @vesper/check-data::util::{copy_seq, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::util::{copy_seq, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Known, SpanRow, World, bounds_new, constructor, field_step, mode_of, world_new
 };
@@ -2872,6 +2872,7 @@ fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: C
     }
 }
 const CALL_ARG_STRIDE: u64 = 2;
+const BLOCK_STATEMENT_WORDS: u64 = 3;
 
 fn call_arg_expr(in a: Ast, e: Ex, ai: u64) -> u64 {
     u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, CALL_ARG_STRIDE), 1)))
@@ -5375,6 +5376,205 @@ fn check_fixed_constant_initializer(inout tc: Tc, in a: Ast, f: FnR, actual: u32
     }
 }
 
+copy struct ConstantEdge {
+    target: u64,
+    span: (u64, u64),
+}
+
+copy struct ConstantFrame {
+    function: u64,
+    next: u64,
+    end: u64,
+}
+
+enum ConstantState: _ {
+    Unseen = 0,
+    Active = 1,
+    Checked = 2,
+}
+
+// Only the expression forms that can be evaluated without running a
+// user function. The assembler has already resolved cross-module names.
+fn invalid_constant_expr(
+    inout tc: Tc,
+    in a: Ast,
+    id: u64,
+    inout bindings: ChunkSeq[u32],
+    inout edges: ChunkSeq[ConstantEdge]
+) -> Option[(u64, u64)] {
+    if id == NONE64 {
+        return Option::None;
+    }
+    let e = a.ex(id);
+    let span = (e.s0, e.s1);
+    if e.kind == X_LITERAL {
+        return Option::None;
+    }
+    if e.kind == X_NAME {
+        for i in 0..bindings.len() {
+            if u32_at(in bindings, i) == n32(e.a) {
+                return Option::None;
+            }
+        }
+        let (adt, _, _) = ctor_info(inout tc, n32(e.a), NONE32);
+        return if adt == NONE32 {
+            Option::Some(span)
+        } else {
+            Option::None
+        };
+    }
+    if e.kind == X_FIELD || e.kind == X_UNARY {
+        let value = if e.kind == X_FIELD { e.a } else { e.b };
+        return invalid_constant_expr(inout tc, in a, value, inout bindings, inout edges);
+    }
+    if e.kind == X_INDEX || e.kind == X_BINARY {
+        let (left, right) = if e.kind == X_INDEX {
+            (e.a, e.b)
+        } else {
+            (e.b, e.c)
+        };
+        let error = invalid_constant_expr(inout tc, in a, left, inout bindings, inout edges);
+        if error.is_some() {
+            return error;
+        }
+        return invalid_constant_expr(inout tc, in a, right, inout bindings, inout edges);
+    }
+    if e.kind == X_BLOCK {
+        let mark = bindings.len();
+        for i in 0..e.n {
+            let at = wrapping_add(e.a, wrapping_mul(i, BLOCK_STATEMENT_WORDS));
+            let value = a.x(wrapping_add(at, 2));
+            let pat = a.pt(a.x(wrapping_add(at, 1)));
+            if a.x(at) == 0 || pat.kind != Pat::Bind {
+                let value = a.ex(value);
+                return Option::Some((value.s0, value.s1));
+            }
+            let error = invalid_constant_expr(inout tc, in a, value, inout bindings, inout edges);
+            if error.is_some() {
+                return error;
+            }
+            bindings.push(n32(pat.a));
+        }
+        let error = invalid_constant_expr(inout tc, in a, e.b, inout bindings, inout edges);
+        bindings.truncate(mark);
+        return error;
+    }
+    if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if callee.kind != X_NAME {
+            return Option::Some(span);
+        }
+        let name = n32(callee.a);
+        if e.n == 0 && tc.names.is_constant(name) {
+            let target = a.fn_index(name);
+            if target != NONE64 {
+                edges.push(ConstantEdge { target: target, span: span });
+                return Option::None;
+            }
+        }
+        let (adt, _, _) = ctor_info(inout tc, name, NONE32);
+        if adt == NONE32 {
+            return Option::Some(span);
+        }
+    } else if e.kind != X_TUPLE && e.kind != X_STRUCT {
+        return Option::Some(span);
+    }
+    for i in 0..e.n {
+        let child = if e.kind == X_TUPLE {
+            a.x(wrapping_add(e.a, i))
+        } else {
+            call_arg_expr(in a, e, i)
+        };
+        let error = invalid_constant_expr(inout tc, in a, child, inout bindings, inout edges);
+        if error.is_some() {
+            return error;
+        }
+    }
+    Option::None
+}
+
+fn report_constant_initializer(inout errors: ChunkSeq[u8], in message: Str, span: (u64, u64)) {
+    let (start, end) = span;
+    errors.extend(in message.as_bytes());
+    push_decimal(inout errors, start);
+    errors.extend(in "..".as_bytes());
+    push_decimal(inout errors, end);
+    errors.push(b'\n');
+}
+
+fn check_constant_initializers(inout tc: Tc, in a: Ast, inout errors: ChunkSeq[u8]) {
+    let mut edges = ChunkSeq::new[ConstantEdge]();
+    let mut bindings = ChunkSeq::new[u32]();
+    let mut offsets = ChunkSeq::new[u64]();
+    for i in 0..a.fns.len() {
+        offsets.push(edges.len());
+        let f = a.function(i);
+        // The reachability filter clears has_body before code generation
+        // but keeps the initializer tree for declaration validation.
+        if f.body != NONE64 && tc.names.is_constant(f.name) {
+            let error = invalid_constant_expr(inout tc, in a, f.body, inout bindings, inout edges);
+            if let Option::Some(span) = error {
+                report_constant_initializer(
+                    inout errors,
+                    in "E1541 initializer is not a constant expression at ",
+                    span
+                );
+                return;
+            }
+        }
+    }
+    if edges.len() == 0 {
+        return;
+    }
+    offsets.push(edges.len());
+    let mut states = ChunkSeq::new[u8]();
+    states.resize(a.fns.len(), ConstantState::Unseen);
+    let mut path = ChunkSeq::new[ConstantFrame]();
+    for i in 0..a.fns.len() {
+        if u8_at(in states, i) != ConstantState::Unseen {
+            continue;
+        }
+        let start = u64_at(in offsets, i);
+        let end = u64_at(in offsets, wrapping_add(i, 1));
+        if start == end {
+            continue;
+        }
+        let _ = states.try_set(i, ConstantState::Active);
+        path.push(ConstantFrame { function: i, next: start, end: end });
+        while let Option::Some(frame) = path.pop() {
+            if frame.next == frame.end {
+                let _ = states.try_set(frame.function, ConstantState::Checked);
+                continue;
+            }
+            let edge = match edges.try_get(frame.next) {
+                Option::Some(edge) => edge,
+                Option::None => return,
+            };
+            path.push(ConstantFrame {
+                function: frame.function,
+                next: wrapping_add(frame.next, 1),
+                end: frame.end
+            });
+            if u8_at(in states, edge.target) == ConstantState::Active {
+                report_constant_initializer(
+                    inout errors,
+                    in "E1541 constant has a cyclic initializer at ",
+                    edge.span
+                );
+                return;
+            }
+            if u8_at(in states, edge.target) == ConstantState::Unseen {
+                let _ = states.try_set(edge.target, ConstantState::Active);
+                path.push(ConstantFrame {
+                    function: edge.target,
+                    next: u64_at(in offsets, edge.target),
+                    end: u64_at(in offsets, wrapping_add(edge.target, 1))
+                });
+            }
+        }
+    }
+}
+
 fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.lit_never.clear();
     push_scope(inout tc);
@@ -5833,6 +6033,7 @@ pub fn typecheck_ast_traits(
 ) {
     check_handler_groups(in a, inout region_errors);
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
+    check_constant_initializers(inout tc, in a, inout region_errors);
     if a.projs.len() != 0 {
         // Keep the fixed bitmap in the permanent arena while calls are checked.
         tc.projected_methods.resize(a.exs.len(), false);

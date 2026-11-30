@@ -113,6 +113,18 @@ copy struct ConditionalBinding {
     end: u64
 }
 
+// A declaration in this module's value namespace. The initializer and
+// annotation are source AST indices. The function index keeps the
+// existing checked representation available to the downstream backends.
+pub copy struct ConstantDecl {
+    name: u32,
+    ty: u32,
+    initializer: u32,
+    function: u32,
+    literal: u32,
+    untyped: bool,
+}
+
 // The lowering state.
 pub struct L {
     // The front end's parse: tokens, CST events, `halted`.
@@ -136,14 +148,7 @@ pub struct L {
     stk: ChunkSeq[u32],
     // `pending_bounds`: BoundNode indices.
     pending: ChunkSeq[u32],
-    // Names of the module's constants, and the literal (Lit index) of each
-    // or NONE (`const_literal`).
-    consts: ChunkSeq[u32],
-    const_functions: ChunkSeq[u32],
-    const_lits: ChunkSeq[u32],
-    // 1 for an untyped value enum member (`enum E: _`), whose uses are its
-    // literal.
-    const_untyped: ChunkSeq[u8],
+    constants: ChunkSeq[ConstantDecl],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -1726,10 +1731,7 @@ fn const_item(inout l: L, start: u64) -> u32 {
     l.buf.push_str(in "const$");
     push_name(inout l, name);
     let fname = intern_buf(inout l);
-    l.consts.push(name);
     let cl = const_lit(inout l, value);
-    l.const_lits.push(cl);
-    l.const_untyped.push(0);
     let vs = espan_start(in l, value);
     let ve = espan_end(in l, value);
     let body = mk(inout l, 5, vs, ve, 0, value, none());
@@ -1745,7 +1747,14 @@ fn const_item(inout l: L, start: u64) -> u32 {
         start: n32(start),
         end: n32(end)
     });
-    l.const_functions.push(f.raw());
+    l.constants.push(ConstantDecl {
+        name: name,
+        ty: result,
+        initializer: value,
+        function: f.raw(),
+        literal: cl,
+        untyped: false
+    });
     f.raw()
 }
 
@@ -2291,11 +2300,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
         l.buf.push_str(in "const$");
         push_name(inout l, full);
         let fname = intern_buf(inout l);
-        l.consts.push(full);
         let cl = const_lit(inout l, value);
-        l.const_lits.push(cl);
-        let mark: u8 = if untyped { 1 } else { 0 };
-        l.const_untyped.push(mark);
         let vs = espan_start(in l, value);
         let ve = espan_end(in l, value);
         let body = mk(inout l, 5, vs, ve, 0, value, none());
@@ -2311,7 +2316,14 @@ fn value_enum(inout l: L, name: u32) -> u32 {
             start: n32(start),
             end: n32(end)
         });
-        l.const_functions.push(f.raw());
+        l.constants.push(ConstantDecl {
+            name: full,
+            ty: repr,
+            initializer: value,
+            function: f.raw(),
+            literal: cl,
+            untyped: untyped
+        });
         let it = item_node(inout l, 2, f.raw());
         if first == none() {
             first = it;
@@ -5030,10 +5042,25 @@ fn constant_references(in l: L, expr: u32, inout refs: ChunkSeq[u32]) {
     }
 }
 
-fn operand(in l: L, row: u64, kind: u32) -> ConstantOperand {
-    let literal = lit_at(in l.ast, u32_at(in l.const_lits, row));
+fn constant_at(in l: L, row: u64) -> ConstantDecl {
+    match l.constants.try_get(row) {
+        Option::Some(declaration) => declaration,
+        Option::None =>
+            ConstantDecl {
+                name: none(),
+                ty: none(),
+                initializer: none(),
+                function: none(),
+                literal: none(),
+                untyped: false,
+            },
+    }
+}
+
+fn operand(in l: L, declaration: ConstantDecl) -> ConstantOperand {
+    let literal = lit_at(in l.ast, declaration.literal);
     ConstantOperand {
-        kind: kind,
+        kind: type_name(in l.ast, declaration.ty),
         literal_kind: if literal.kind == LIT_BOOL || (literal.kind == LIT_INT && literal.hi == 0) {
             literal.kind
         } else {
@@ -5048,7 +5075,7 @@ fn operand(in l: L, row: u64, kind: u32) -> ConstantOperand {
 // operand by symbol, and a completed row releases only its dependents.
 fn fold_local_constants(inout l: L) {
     let ops = fold_operators(inout l.ast.names);
-    let count = l.consts.len();
+    let count = l.constants.len();
     let mut known = ChunkSeq::new[ConstantOperand]();
     let mut rows = ChunkSeq::new[u32]();
     rows.resize(l.ast.names.len(), none());
@@ -5059,22 +5086,20 @@ fn fold_local_constants(inout l: L) {
     let mut ready = ChunkSeq::new[u32]();
     let mut refs = ChunkSeq::new[u32]();
     for i in 0..count {
-        let symbol = u32_at(in l.consts, i);
-        rows.try_set(w(symbol), n32(i));
-        let f = fn_at(in l, u32_at(in l.const_functions, i));
-        let kind = type_name(in l.ast, f.result);
-        let initial = operand(in l, i, kind);
-        set_operand(inout known, symbol, initial);
+        let declaration = constant_at(in l, i);
+        rows.try_set(w(declaration.name), n32(i));
+        let initial = operand(in l, declaration);
+        set_operand(inout known, declaration.name, initial);
     }
     for i in 0..count {
         let mut dependencies: u32 = 0;
-        if u32_at(in l.const_lits, i) == none() {
-            let f = fn_at(in l, u32_at(in l.const_functions, i));
+        let declaration = constant_at(in l, i);
+        if declaration.literal == none() {
             refs.clear();
-            constant_references(in l, f.body, inout refs);
+            constant_references(in l, declaration.initializer, inout refs);
             for j in 0..refs.len() {
                 let target = u32_at(in rows, w(u32_at(in refs, j)));
-                if target == none() || u32_at(in l.const_lits, w(target)) != none() {
+                if target == none() || constant_at(in l, w(target)).literal != none() {
                     continue;
                 }
                 let next = u32_at(in first_edge, w(target));
@@ -5092,13 +5117,19 @@ fn fold_local_constants(inout l: L) {
     while cursor < ready.len() {
         let row = w(u32_at(in ready, cursor));
         cursor = inc(cursor);
-        let f = fn_at(in l, u32_at(in l.const_functions, row));
-        let literal = const_pattern_lit(inout l, f.body, f.result, in ops, in known);
+        let mut declaration = constant_at(in l, row);
+        let literal = const_pattern_lit(
+            inout l,
+            declaration.initializer,
+            declaration.ty,
+            in ops,
+            in known
+        );
         if literal != none() {
-            l.const_lits.try_set(row, literal);
-            let kind = type_name(in l.ast, f.result);
-            let value = operand(in l, row, kind);
-            set_operand(inout known, u32_at(in l.consts, row), value);
+            declaration.literal = literal;
+            l.constants.try_set(row, declaration);
+            let value = operand(in l, declaration);
+            set_operand(inout known, declaration.name, value);
         }
         let mut edge = u32_at(in first_edge, row);
         while edge != none() {
@@ -5147,7 +5178,7 @@ pub fn fold_constant_body(inout ast: Ast, body: u32, literal: u32) {
 // `lower_const_uses`: every use `NAME` of a constant this module declares
 // becomes a call of `const$NAME` (with an empty callee span).
 fn lower_const_uses(inout l: L) {
-    if l.consts.len() == 0 {
+    if l.constants.len() == 0 {
         return;
     }
     fold_local_constants(inout l);
@@ -5159,16 +5190,17 @@ fn lower_const_uses(inout l: L) {
     lit_of.resize(l.ast.names.len(), none());
     let mut untyped_of = ChunkSeq::new[u8]();
     untyped_of.resize(l.ast.names.len(), 0);
-    for i in 0..l.consts.len() {
-        let c = widen_u64(u32_at(in l.consts, i));
+    for i in 0..l.constants.len() {
+        let declaration = constant_at(in l, i);
+        let c = w(declaration.name);
         is_const.try_set(c, 1);
-        let literal = u32_at(in l.const_lits, i);
+        let literal = declaration.literal;
         lit_of.try_set(c, literal);
         if literal != none() {
-            let f = fn_at(in l, u32_at(in l.const_functions, i));
+            let f = fn_at(in l, declaration.function);
             fold_constant_body(inout l.ast, f.body, literal);
         }
-        untyped_of.try_set(c, u8_at(in l.const_untyped, i));
+        untyped_of.try_set(c, if declaration.untyped { 1 } else { 0 });
     }
     let n = l.ast.exprs.len();
     for i in 0..n {
@@ -5279,10 +5311,7 @@ pub fn lower_source_perm(
     let et = lex(in "".as_bytes(), inout ed);
     let ep = parse_tokens(in "".as_bytes(), et, ed, 0, 0);
     let out_ast = ast_clone_in_heap(in raw.ast, inout tmp);
-    let out_consts = copy_seq[u32](in raw.consts);
-    let out_const_lits = copy_seq[u32](in raw.const_lits);
-    let out_const_functions = copy_seq[u32](in raw.const_functions);
-    let out_const_untyped = copy_seq[u8](in raw.const_untyped);
+    let out_constants = copy_seq[ConstantDecl](in raw.constants);
     let out_s = Syms {
         widen_character: raw.s.widen_character,
         widen_byte: raw.s.widen_byte,
@@ -5321,10 +5350,7 @@ pub fn lower_source_perm(
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
-        consts: out_consts,
-        const_functions: out_const_functions,
-        const_lits: out_const_lits,
-        const_untyped: out_const_untyped,
+        constants: out_constants,
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -5390,10 +5416,7 @@ fn lower_core_source(in source: Str, include_tests: bool, defer_constants: bool)
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
-        consts: ChunkSeq::new[u32](),
-        const_functions: ChunkSeq::new[u32](),
-        const_lits: ChunkSeq::new[u32](),
-        const_untyped: ChunkSeq::new[u8](),
+        constants: ChunkSeq::new[ConstantDecl](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -5488,10 +5511,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
-        consts: ChunkSeq::new[u32](),
-        const_functions: ChunkSeq::new[u32](),
-        const_lits: ChunkSeq::new[u32](),
-        const_untyped: ChunkSeq::new[u8](),
+        constants: ChunkSeq::new[ConstantDecl](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
