@@ -1,10 +1,11 @@
 // Interpret the immutable word instructions of a checked, isolated function.
 // Each SSA entry holds a little-endian word of checked Boolean circuit wires.
 use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED};
-use @vesper/place-ir::{Op, Lit, Pat, Tag, Term};
+use @vesper/place-ir::{BlockRow, FnRow, Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir-lower::lower::{L, verification_handler_state};
-use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::bitvec::{Builder, select_word};
+use @vesper/cert::bitvec::check_select;
 use @vesper/sundance::word_proof::{
     combine, Operator, input_bit, opposite, predicate, word_predicate, conjunction
 };
@@ -48,6 +49,7 @@ const INCOMING_WORDS: u64 = 2;
 const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
+const DIAMOND_PREDECESSORS: u64 = 2;
 struct State {
     result_width: u64,
     bound_index: u64,
@@ -246,7 +248,16 @@ pub fn return_paths(
         projected_body: projected_body,
         visits: 0
     };
-    if path(in l, inout state, inout g, inout memory, inout safety, 0, opposite(falsity))
+    if path(
+        in l,
+        inout state,
+        inout g,
+        inout memory,
+        inout safety,
+        0,
+        opposite(falsity),
+        Option::None
+    )
         != Option::Some(true)
         || (state.spec.invariants.len() != 0 && !state.entered)
         || state.outcomes.len() == 0
@@ -414,6 +425,102 @@ fn record_return(inout state: State, enabled: u64, sink value: ChunkSeq[u64]) ->
     Option::Some(true)
 }
 
+// A straight-line arm may observe immutable words and construct checked
+// arithmetic obligations. Its local state must agree with the other arm.
+fn diamond_arm(in l: L, f: FnRow, id: u64, entry: u64) -> Option[BlockRow] {
+    if id >= f.bc || id == entry {
+        return Option::None;
+    }
+    let b = l.program.block(wrapping_add(f.b0, id));
+    let predecessor = wrapping_add(b.ha, INCOMING_WORDS);
+    if b.hn != wrapping_add(HEADER_WORDS, INCOMING_WORDS)
+        || l.program.op(wrapping_add(b.ha, 1)) != 1
+        || l.program.tag(predecessor) != Tag::Block
+        || l.program.op(predecessor) != entry
+        || l.program.op(wrapping_sub(wrapping_add(b.ha, b.hn), 1)) != 0
+        || b.term != Term::Jump
+        || b.tn != wrapping_add(JUMP_PREFIX, 1)
+        || l.program.tag(b.ta) != Tag::Block
+        || l.program.op(wrapping_add(b.ta, 1)) != 1
+    {
+        return Option::None;
+    }
+    for i in b.i0..wrapping_add(b.i0, b.ic) {
+        let op = l.program.inst(i).op;
+        if op != Op::Read && op != Op::Const && op != Op::Binary {
+            return Option::None;
+        }
+    }
+    Option::Some(b)
+}
+
+fn diamond_join(in l: L, f: FnRow, entry: u64, yes: u64, no: u64) -> Option[(u64, u64)] {
+    if yes == no {
+        return Option::None;
+    }
+    let left = match diamond_arm(in l, f, yes, entry) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let right = match diamond_arm(in l, f, no, entry) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let target = l.program.op(left.ta);
+    if l.program.op(right.ta) != target
+        || target >= f.bc
+        || target == entry
+        || target == yes
+        || target == no
+    {
+        return Option::None;
+    }
+    let join = l.program.block(wrapping_add(f.b0, target));
+    let header = wrapping_add(HEADER_WORDS, wrapping_mul(DIAMOND_PREDECESSORS, INCOMING_WORDS));
+    let first = wrapping_add(join.ha, INCOMING_WORDS);
+    let second = wrapping_add(first, INCOMING_WORDS);
+    let parameter = wrapping_add(join.ha, header);
+    if join.hn != wrapping_add(header, 1)
+        || l.program.op(wrapping_add(join.ha, 1)) != DIAMOND_PREDECESSORS
+        || l.program.tag(first) != Tag::Block
+        || l.program.tag(second) != Tag::Block
+        || l.program.tag(parameter) != Tag::Value
+        || l.program.op(wrapping_sub(parameter, 1)) != 1
+    {
+        return Option::None;
+    }
+    let p = l.program.op(first);
+    let q = l.program.op(second);
+    if (p == yes && q == no) || (p == no && q == yes) {
+        Option::Some((target, l.program.op(parameter)))
+    } else {
+        Option::None
+    }
+}
+
+fn diamond_value(
+    in l: L,
+    inout state: State,
+    inout g: Builder,
+    inout memory: self::word_memory::Memory,
+    inout safety: ChunkSeq[Goal],
+    arm: u64,
+    guard: u64,
+    join: u64,
+    parameter: u64
+) -> Option[ChunkSeq[u64]] {
+    let registers = state.keys.len();
+    if path(in l, inout state, inout g, inout memory, inout safety, arm, guard, Option::Some(join))
+        != Option::Some(true)
+    {
+        return Option::None;
+    }
+    let bits = ssa(in state.keys, in state.words, parameter);
+    state.keys.truncate(registers);
+    state.words.truncate(registers);
+    bits
+}
+
 fn path(
     in l: L,
     inout state: State,
@@ -421,7 +528,8 @@ fn path(
     inout memory: self::word_memory::Memory,
     inout safety: ChunkSeq[Goal],
     id: u64,
-    input_path: u64
+    input_path: u64,
+    stop: Option[u64]
 ) -> Option[bool] {
     let mut enabled = input_path;
     let f = l.program.function(0);
@@ -932,7 +1040,10 @@ fn path(
             state.keys.push(l.program.op(param));
             state.words.push(sink bits);
         }
-        return path(in l, inout state, inout g, inout memory, inout safety, target, enabled);
+        if stop == Option::Some(target) {
+            return Option::Some(true);
+        }
+        return path(in l, inout state, inout g, inout memory, inout safety, target, enabled, stop);
     }
     if ((state.spec.invariants.len() != 0) && !state.entered)
         || block.term != Term::Branch
@@ -976,10 +1087,66 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    let yes = l.program.op(yes_at);
+    let no = l.program.op(no_at);
+    if state.spec.invariants.len() == 0
+        && state.slice_roots.len() == 0
+        && state.result_width == state.width
+    {
+        if let Option::Some((join, parameter)) = diamond_join(in l, f, id, yes, no) {
+            let a = match diamond_value(
+                in l,
+                inout state,
+                inout g,
+                inout memory,
+                inout safety,
+                yes,
+                yes_path,
+                join,
+                parameter
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let b = match diamond_value(
+                in l,
+                inout state,
+                inout g,
+                inout memory,
+                inout safety,
+                no,
+                no_path,
+                join,
+                parameter
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let merged = match select_word(inout g, condition, in a, in b) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if !check_select(g.inputs, in g.left, in g.right, condition, in a, in b, in merged) {
+                return Option::None;
+            }
+            state.keys.push(parameter);
+            state.words.push(sink merged);
+            return path(
+                in l,
+                inout state,
+                inout g,
+                inout memory,
+                inout safety,
+                join,
+                enabled,
+                stop
+            );
+        }
+    }
     let registers = state.keys.len();
     let locals = state.roots.len();
     let reads = state.read_values.len();
-    if path(in l, inout state, inout g, inout memory, inout safety, l.program.op(yes_at), yes_path)
+    if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, stop)
         != Option::Some(true)
     {
         return Option::None;
@@ -991,7 +1158,7 @@ fn path(
     state.roots.truncate(locals);
     state.writable.truncate(locals);
     state.slots.truncate(locals);
-    path(in l, inout state, inout g, inout memory, inout safety, l.program.op(no_at), no_path)
+    path(in l, inout state, inout g, inout memory, inout safety, no, no_path, stop)
 }
 fn comparison_wire(
     in l: L,
