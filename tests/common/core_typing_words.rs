@@ -849,6 +849,62 @@ pub fn rust_failure_ops(w: &World, (a, b): (usize, usize)) -> BTreeSet<FailureOp
 pub const RELATED_ROW: &str = "L";
 pub const HELP_ROW: &str = "N";
 
+/// A checked function's call instantiation (`K start end` then a tab
+/// before each variable's name and its type, calls.rs of core typing).
+pub const CALL_ROW: &str = "K";
+
+/// One call's instantiation: the span and the (name, type) pairs sorted by
+/// name, as `World::calls` keeps them.
+pub type CallRow = ((usize, usize), Vec<(String, String)>);
+
+/// The `K` rows of Vesper's text, sorted by span (a later row for a span
+/// replaces an earlier one, as `calls.insert` does).
+pub fn vesper_calls(text: &str) -> Vec<CallRow> {
+    let mut rows: BTreeMap<(usize, usize), Vec<(String, String)>> = BTreeMap::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("K ") else {
+            continue;
+        };
+        let mut fields = rest.split('\t');
+        let span: Vec<usize> = fields
+            .next()
+            .unwrap()
+            .split(' ')
+            .map(|n| n.parse().unwrap())
+            .collect();
+        let rest: Vec<&str> = fields.collect();
+        let mut vars: Vec<(String, String)> = rest
+            .chunks(2)
+            .map(|p| (p[0].to_string(), p[1].to_string()))
+            .collect();
+        vars.sort();
+        rows.insert((span[0], span[1]), vars);
+    }
+    rows.into_iter().collect()
+}
+
+/// Rust's `World::calls` rows inside the checked functions' spans, as
+/// `vesper_calls` reads them.
+pub fn rust_calls(w: &World, checked: &[(usize, usize)]) -> Vec<CallRow> {
+    let mut out: BTreeMap<(usize, usize), Vec<(String, String)>> = BTreeMap::new();
+    for &(a, b) in checked {
+        for ((s, t), vars) in w.calls.range((a, 0)..) {
+            if *s > b {
+                break;
+            }
+            if *t <= b {
+                out.insert(
+                    (*s, *t),
+                    vars.iter()
+                        .map(|(n, ty)| (n.clone(), format!("{ty:?}")))
+                        .collect(),
+                );
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// An effect requirement core typing does not follow to its diagnostics
 /// (`U effect`, unhandled.ves).
 pub const UNHANDLED_ROW: &str = "U";
@@ -895,7 +951,8 @@ pub fn vesper_types(text: &str) -> (String, Vec<(usize, usize)>, usize) {
             // (`vesper_failure_ops`), a diagnostic's related labels and
             // help (report.ves), and an effect requirement left to Rust
             // (unhandled.ves).
-            "R" | "H" | PARTIAL_ROW | OVERFLOW_ROW | RELATED_ROW | HELP_ROW | UNHANDLED_ROW => {}
+            "R" | "H" | CALL_ROW | PARTIAL_ROW | OVERFLOW_ROW | RELATED_ROW | HELP_ROW
+            | UNHANDLED_ROW => {}
             _ => panic!("unexpected line {line}"),
         }
     }

@@ -311,6 +311,43 @@ fn failure_ops_match_rust() {
     assert!(ops > 0 && computed == ops);
 }
 
+/// Every checked function's call instantiations (`World::calls`) are the
+/// ones the Rust checker recorded.
+#[test]
+fn call_instantiations_match_rust() {
+    let f = package().entry("core_typing_exprs", true);
+    let (mut rows, mut bad) = (0, 0);
+    for c in corpus() {
+        let text = f.text(&exprs_input(&c.world, &c.module));
+        let (_, checked, _) = vesper_types(&text);
+        // A call with no generics to instantiate (an intrinsic, say) adds
+        // nothing to the capability rules: rows with variables only.
+        let generic = |rows: Vec<CallRow>| -> Vec<CallRow> {
+            rows.into_iter()
+                .filter(|(_, vars)| !vars.is_empty())
+                .collect()
+        };
+        let v = generic(vesper_calls(&text));
+        let r = generic(rust_calls(&c.world, &checked));
+        rows += r.len();
+        if v != r {
+            bad += 1;
+            if bad <= 8 {
+                let first = v.iter().zip(&r).find(|(a, b)| a != b);
+                eprintln!(
+                    "calls: {}: {} Vesper rows, {} Rust rows, first difference {first:?}",
+                    c.name,
+                    v.len(),
+                    r.len()
+                );
+            }
+        }
+    }
+    eprintln!("calls: {bad} worlds differ over {rows} call rows");
+    assert_eq!(bad, 0);
+    assert!(rows > 0);
+}
+
 #[test]
 fn function_results_match_rust() {
     let f = package().entry("core_typing_exprs", true);

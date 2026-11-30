@@ -228,6 +228,14 @@ const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
 const EXTRA_ROW_TYPE: u64 = 2;
 const EXTRA_ROW_WIDTH: u64 = 3;
+// A call row (`Ck::calls`): start, end, variable count.
+const CALL_ROW_COUNT: u64 = 2;
+const CALL_ROW_WIDTH: u64 = 3;
+// A call variable in `Ck::call_vars`: its name symbol, then its type.
+const CALL_VAR_WIDTH: u64 = 2;
+const CALL_VAR_NAME: u64 = 0;
+const CALL_VAR_TYPE: u64 = 1;
+const TAB: u8 = 9;
 
 // Unary operator codes.
 const U_NOT: u32 = 1;
@@ -496,6 +504,14 @@ pub struct Ck {
     next_spans: ChunkSeq[u64],
     next_types: ChunkSeq[u32],
     next_used: ChunkSeq[u32],
+    // `World::calls`: the generic instantiation of each call span. Rows are
+    // (start, end, variable count) in `calls` and (name, type) pairs in
+    // `call_vars`; `fn_calls` and `fn_call_vars` hold the function being
+    // checked and move to the round's rows once it is checked.
+    calls: ChunkSeq[u64],
+    call_vars: ChunkSeq[u32],
+    fn_calls: ChunkSeq[u64],
+    fn_call_vars: ChunkSeq[u32],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
     // `world.moves` of closures and handlers (moves.ves).
@@ -619,6 +635,10 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         next_spans: ChunkSeq::new[u64](),
         next_types: ChunkSeq::new[u32](),
         next_used: ChunkSeq::new[u32](),
+        calls: ChunkSeq::new[u64](),
+        call_vars: ChunkSeq::new[u32](),
+        fn_calls: ChunkSeq::new[u64](),
+        fn_call_vars: ChunkSeq::new[u32](),
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
         lent_closure: NONE64,
@@ -5505,11 +5525,58 @@ fn apply_args(
         expect_type(inout ck, target, u32_at(in actuals, i), arg_ex.start, arg_ex.end);
         constrain_literals(inout ck, arg.expr, target);
     }
+    record_call(inout ck, ex.start, ex.end, in vars);
     for i in 0..w(sig.generic_count) {
         let generic = ck.gen(add(w(sig.generic_start), i));
         check_bound(inout ck, generic, in vars, ex.start, ex.end);
     }
     substitute(inout ck.ctx.types, sig.result, in vars)
+}
+
+// `World::calls`: the instantiation `vars` of the call at `start..end`,
+// kept for the function being checked.
+fn record_call(inout ck: Ck, start: u64, end: u64, in vars: Vars) {
+    ck.fn_calls.push(start);
+    ck.fn_calls.push(end);
+    ck.fn_calls.push(vars.keys.len());
+    for i in 0..vars.keys.len() {
+        ck.fn_call_vars.push(u32_at(in vars.keys, i));
+        ck.fn_call_vars.push(u32_at(in vars.vals, i));
+    }
+}
+
+// The `K` rows of the checked function's calls (`start end`, then a tab
+// before each variable's name and its type), which also join the round's
+// calls.
+fn write_calls(inout ck: Ck) {
+    let mut at: u64 = 0;
+    for r in 0..ck.fn_calls.len() / CALL_ROW_WIDTH {
+        let row = wrapping_mul(r, CALL_ROW_WIDTH);
+        let count = u64_at(in ck.fn_calls, add(row, CALL_ROW_COUNT));
+        put(inout ck.r#out, "K ");
+        put_u64(inout ck.r#out, u64_at(in ck.fn_calls, row));
+        ck.r#out.push(32);
+        put_u64(inout ck.r#out, u64_at(in ck.fn_calls, add(row, 1)));
+        for j in 0..count {
+            let var = add(at, wrapping_mul(j, CALL_VAR_WIDTH));
+            let key = u32_at(in ck.fn_call_vars, add(var, CALL_VAR_NAME));
+            let val = u32_at(in ck.fn_call_vars, add(var, CALL_VAR_TYPE));
+            ck.r#out.push(TAB);
+            ck.ctx.names.write(key, inout ck.r#out);
+            ck.r#out.push(TAB);
+            debug_type(in ck.ctx.types, in ck.ctx.names, val, inout ck.r#out);
+        }
+        ck.r#out.push(10);
+        at = add(at, wrapping_mul(count, CALL_VAR_WIDTH));
+    }
+    for i in 0..ck.fn_calls.len() {
+        let v = u64_at(in ck.fn_calls, i);
+        ck.calls.push(v);
+    }
+    for i in 0..ck.fn_call_vars.len() {
+        let v = u32_at(in ck.fn_call_vars, i);
+        ck.call_vars.push(v);
+    }
 }
 
 // ----- functions -------------------------------------------------------------
@@ -5553,6 +5620,8 @@ fn run_body(
     ck.loops.truncate(0);
     ck.loop_values.truncate(0);
     ck.extra_rows.truncate(0);
+    ck.fn_calls.truncate(0);
+    ck.fn_call_vars.truncate(0);
     ck.handler_caps.truncate(0);
     ck.handlers = 0;
     ck.no_return = 0;
@@ -5685,6 +5754,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         ck.r#out.push(10);
     }
     write_ops(inout ck);
+    write_calls(inout ck);
 }
 
 // The task: the function table, then each checked function (name, span,
@@ -5722,6 +5792,8 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
         ck.next_spans.truncate(0);
         ck.next_types.truncate(0);
         ck.next_used.truncate(0);
+        ck.calls.truncate(0);
+        ck.call_vars.truncate(0);
         moves_clear(inout ck.moves);
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..fn_count {
