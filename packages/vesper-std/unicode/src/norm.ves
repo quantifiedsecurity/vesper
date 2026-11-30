@@ -148,28 +148,68 @@ pub fn push_decomposed(inout buf: ChunkSeq[u64], c: u64) {
     }
 }
 
+const CLASS_COUNT: u64 = 256;
+
+// Stable-sort `buf[start..end]` by combining class: a counting sort, linear
+// in the run and the 256 classes, so a long run of marks cannot cost more.
+fn sort_run(inout buf: ChunkSeq[u64], start: u64, end: u64) {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    starts.resize(wrapping_add(CLASS_COUNT, 1), 0);
+    for k in start..end {
+        let slot = wrapping_add(ccc(at(in buf.as_slice(), k)), 1);
+        let count = wrapping_add(at(in starts.as_slice(), slot), 1);
+        starts[? slot] = count;
+    }
+    // `starts[c]` becomes the first output position of class `c`.
+    for c in 1..wrapping_add(CLASS_COUNT, 1) {
+        let before = at(in starts.as_slice(), wrapping_sub(c, 1));
+        let total = wrapping_add(at(in starts.as_slice(), c), before);
+        starts[? c] = total;
+    }
+    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sorted.resize(wrapping_sub(end, start), 0);
+    for k in start..end {
+        let c = at(in buf.as_slice(), k);
+        let cc = ccc(c);
+        let pos = at(in starts.as_slice(), cc);
+        sorted[? pos] = c;
+        starts[? cc] = wrapping_add(pos, 1);
+    }
+    for k in 0..sorted.len() {
+        let c = at(in sorted.as_slice(), k);
+        buf[? wrapping_add(start, k)] = c;
+    }
+}
+
 // Put each run of combining marks in `buf` into canonical order: stable
 // by combining class.
 fn canonical_order(inout buf: ChunkSeq[u64]) {
     let n = buf.len();
-    let mut i: u64 = 1;
+    let mut i: u64 = 0;
     while i < n {
-        let c = at(in buf, i);
-        let cc = ccc(c);
-        if cc != 0 {
+        if ccc(at(in buf.as_slice(), i)) == 0 {
+            i = wrapping_add(i, 1);
+        } else {
+            // The run of marks from `i`, and whether it is already ordered.
             let mut j = i;
-            while j > 0 {
-                let prev = at(in buf, wrapping_sub(j, 1));
-                if ccc(prev) > cc {
-                    buf[? j] = prev;
-                    j = wrapping_sub(j, 1);
-                } else {
+            let mut last: u64 = 0;
+            let mut ordered = true;
+            while j < n {
+                let cc = ccc(at(in buf.as_slice(), j));
+                if cc == 0 {
                     break;
                 }
+                if cc < last {
+                    ordered = false;
+                }
+                last = cc;
+                j = wrapping_add(j, 1);
             }
-            buf[? j] = c;
+            if !ordered {
+                sort_run(inout buf, i, j);
+            }
+            i = j;
         }
-        i = wrapping_add(i, 1);
     }
 }
 
@@ -390,6 +430,30 @@ test {
     // @case maybe_but_normal(in "\u{1161}", true)
     fn test_is_nfc(in input: Str, expected: bool) -> bool {
         is_nfc(in input.as_bytes()) == expected
+    }
+
+    // A long run of marks in reverse class order sorts in linear time (counting sort):
+    // 50 U+0301 (class 230) then 50 U+0323 (class 220) become 50
+    // U+0323 then 50 U+0301.
+    fn test_long_mark_run() -> bool {
+        let marks: u64 = 50;
+        let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut want: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        input.push(97);
+        want.push(97);
+        for _ in 0..marks {
+            encode_into(inout input, 769);
+        }
+        for _ in 0..marks {
+            encode_into(inout input, 803);
+            encode_into(inout want, 803);
+        }
+        for _ in 0..marks {
+            encode_into(inout want, 769);
+        }
+        let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        nfd_into(in input.as_slice(), inout got);
+        same_bytes(in got.as_slice(), in want.as_slice())
     }
 
     // Bytes that are not UTF-8 pass through unchanged.

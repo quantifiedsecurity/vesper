@@ -68,6 +68,24 @@ const MAX_STEP: u32 = 2;
 /// The most chars of one special mapping, which three 21-bit fields hold.
 const MAX_SPECIAL_CHARS: usize = 3;
 
+/// The `;`-separated columns of a UnicodeData.txt record.
+const DATA_CODE_POINT: usize = 0;
+const DATA_CCC: usize = 3;
+const DATA_DECOMPOSITION: usize = 5;
+const DATA_SIMPLE_UPPER: usize = 12;
+const DATA_SIMPLE_LOWER: usize = 13;
+const DATA_COLUMNS: usize = 14;
+/// The columns of the property files (`range ; property ; value`).
+const PROP_RANGE: usize = 0;
+const PROP_NAME: usize = 1;
+const PROP_VALUE: usize = 2;
+/// The columns of a SpecialCasing.txt record
+/// (`code ; lower ; title ; upper ; condition`).
+const SPECIAL_CODE_POINT: usize = 0;
+const SPECIAL_LOWER: usize = 1;
+const SPECIAL_UPPER: usize = 3;
+const SPECIAL_CONDITION: usize = 4;
+
 type Mapping = Vec<u32>;
 
 struct Ucd {
@@ -135,29 +153,29 @@ fn parse(dir: &Path) -> Ucd {
     let data = std::fs::read_to_string(dir.join("UnicodeData.txt")).expect("UnicodeData.txt");
     for line in data.lines() {
         let f: Vec<&str> = line.split(';').collect();
-        if f.len() < 14 {
+        if f.len() < DATA_COLUMNS {
             continue;
         }
-        let cp = hex(f[0]);
-        let ccc: u8 = f[3].parse().expect("ccc");
+        let cp = hex(f[DATA_CODE_POINT]);
+        let ccc: u8 = f[DATA_CCC].parse().expect("ccc");
         if ccc != 0 {
             u.ccc.insert(cp, ccc);
         }
         // A `<tag>` prefix marks a compatibility mapping.
-        if !f[5].is_empty() && !f[5].starts_with('<') {
-            u.canonical.insert(cp, hex_list(f[5]));
+        if !f[DATA_DECOMPOSITION].is_empty() && !f[DATA_DECOMPOSITION].starts_with('<') {
+            u.canonical.insert(cp, hex_list(f[DATA_DECOMPOSITION]));
         }
-        if !f[12].is_empty() {
-            u.simple_upper.insert(cp, hex(f[12]));
+        if !f[DATA_SIMPLE_UPPER].is_empty() {
+            u.simple_upper.insert(cp, hex(f[DATA_SIMPLE_UPPER]));
         }
-        if !f[13].is_empty() {
-            u.simple_lower.insert(cp, hex(f[13]));
+        if !f[DATA_SIMPLE_LOWER].is_empty() {
+            u.simple_lower.insert(cp, hex(f[DATA_SIMPLE_LOWER]));
         }
     }
     for line in read(dir, "DerivedNormalizationProps.txt").lines() {
         let Some(f) = fields(line) else { continue };
-        let range = code_range(f[0]);
-        match (f[1], f.get(2).copied()) {
+        let range = code_range(f[PROP_RANGE]);
+        match (f[PROP_NAME], f.get(PROP_VALUE).copied()) {
             ("Full_Composition_Exclusion", None) => u.composition_excluded.extend(range),
             ("NFC_QC", Some("N")) => range.for_each(|c| {
                 u.nfc_qc.insert(c, QC_NO);
@@ -172,18 +190,18 @@ fn parse(dir: &Path) -> Ucd {
     for line in read(dir, "SpecialCasing.txt").lines() {
         let Some(f) = fields(line) else { continue };
         // Conditional entries (language or context) have a fifth field.
-        if f.len() > 4 && !f[4].is_empty() {
+        if f.len() > SPECIAL_CONDITION && !f[SPECIAL_CONDITION].is_empty() {
             continue;
         }
-        let cp = hex(f[0]);
-        u.special_lower.insert(cp, hex_list(f[1]));
-        u.special_upper.insert(cp, hex_list(f[3]));
+        let cp = hex(f[SPECIAL_CODE_POINT]);
+        u.special_lower.insert(cp, hex_list(f[SPECIAL_LOWER]));
+        u.special_upper.insert(cp, hex_list(f[SPECIAL_UPPER]));
     }
     for line in read(dir, "DerivedCoreProperties.txt").lines() {
         let Some(f) = fields(line) else { continue };
-        match f[1] {
-            "Cased" => u.cased.extend(code_range(f[0])),
-            "Case_Ignorable" => u.case_ignorable.extend(code_range(f[0])),
+        match f[PROP_NAME] {
+            "Cased" => u.cased.extend(code_range(f[PROP_RANGE])),
+            "Case_Ignorable" => u.case_ignorable.extend(code_range(f[PROP_RANGE])),
             _ => {}
         }
     }
