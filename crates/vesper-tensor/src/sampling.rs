@@ -19,9 +19,9 @@
 // The port-backed build (src/port.rs) replaces some Rust bodies, leaving
 // their helpers unused there.
 #![cfg_attr(feature = "vesper-port", allow(dead_code, unused_imports))]
-use crate::Error;
 #[cfg(not(feature = "vesper-port"))]
 use crate::ops::{argmax, softmax};
+use crate::Error;
 
 /// The xorshift64* output multiplier (Vigna, "An experimental exploration of
 /// Marsaglia's xorshift generators", 2016), as in `run.c`.

@@ -3,8 +3,7 @@
 //! frozen Rust seed copy, over generated interface pairs. Only the
 //! port-backed package runs it (the seed package lists its tests and leaves
 //! this one out); on the seed it would compare the Rust code with itself.
-//! It needs the port, so it builds only with the `vesper-port` feature.
-#![cfg(feature = "vesper-port")]
+//! It runs the port-backed package against the seed.
 use std::collections::{BTreeMap, BTreeSet};
 use vesper_semver::*;
 

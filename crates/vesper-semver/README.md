@@ -1,12 +1,11 @@
 # Source interfaces and release-version policy
 
-> **Frozen (port wave P1 lane 15, [#912](https://github.com/robot-head/vesper/issues/912)).**
-> The Rust code takes bug fixes only. This package is the port-backed build:
-> with the `vesper-port` feature, `compare`, `Projection::is_subset_of` and
-> `check_release` run the Vesper port in `vesper/` (`@vesper/semver`). The port
-> is above the 1.5x flip bar, so the Rust code stays the default until it
-> reaches performance parity. The compiler links the Rust seed copy `seed/`
-> (package `vesper-semver-seed`). See
+> **Flipped (port wave P1 lane 15, [#912](https://github.com/robot-head/vesper/issues/912); default 2026-11-30, [#4279](https://github.com/robot-head/vesper/issues/4279)).**
+> `compare`, `Projection::is_subset_of` and `check_release` run the Vesper
+> port in `vesper/` (`@vesper/semver`); the package has no Rust
+> implementation. The port runs 1.5-2.3x the Rust code, and the owner waived
+> the 1.5x bar. The compiler links the frozen Rust seed copy `seed/` (package
+> `vesper-semver-seed`, which holds the Rust engine). See
 > [the lane report](../../docs/parallel-results/port-p1-semver.md).
 
 `compare(old, new)` conservatively classifies the supported source-interface fragment as patch, minor, major or unknown. Its compatibility result remains independent of package version numbers. See [package workflows](../../docs/package-workflows.md) for the interface fragment and its limits.
