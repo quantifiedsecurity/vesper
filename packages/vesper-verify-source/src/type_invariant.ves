@@ -1,0 +1,933 @@
+// A record with an Invariant implementation is observed through its checked
+// Boolean fields. Scalarization gives each field a distinct Place IR root.
+// Original executable code keeps its nominal record layout.
+use self::boolean_contract::{
+    Parser, Report, advance, take_word, spells, kind, erase_span, unlocated,
+    file_report_with_receipts
+};
+use self::MAX_BOOLEAN_PARAMETERS;
+use @vesper/front::Tokens;
+use @vesper/front::lex::{token_sym, trivia_kind};
+use @vesper/front::util::w32;
+use @vesper/front::kinds::{k_eof, k_upper, k_lower, k_l_brace, k_r_brace, k_int};
+use @vesper/check-data::util::push_decimal;
+use @vesper/coma::contract::{VERIFIED, INVALID};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/check-lower-input::ir_check_from_source;
+pub const TRAIT: Str = "Invariant";
+const PREDICATE: Str = "invariant";
+const TWO_VARIANTS: u64 = 2;
+const SCALAR: u64 = 18446744073709551615;
+const IR_CLEAN_WORDS: u64 = 2;
+const IR_PRODUCED: u64 = 1;
+const IR_DIAGNOSTIC_COUNT: u64 = 1;
+const ENTRY: Str = "invariant_checked";
+pub fn detected(in tokens: Tokens, in src: Slice[u8]) -> bool {
+    let mut previous = tokens.kind.len();
+    for i in 0..tokens.kind.len() {
+        let k = tokens.kind.try_get(i).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
+        }
+        if previous < tokens.kind.len()
+            && self::boolean_contract::token_spells(in tokens, previous, in src, in "impl")
+            && self::boolean_contract::token_spells(in tokens, i, in src, in TRAIT)
+        {
+            return true;
+        }
+        previous = i;
+    }
+    false
+}
+copy struct Span {
+    start: u64,
+    end: u64
+}
+copy struct Token {
+    negated: bool,
+    start: u64,
+    end: u64,
+    field: u64
+}
+struct Layout {
+    enumeration: bool,
+    name: u32,
+    fields: ChunkSeq[u32],
+    predicate: ChunkSeq[Token],
+    declaration: Span
+}
+copy struct Param {
+    name: u32,
+    layout: u64,
+    base: u64,
+    writable: bool
+}
+struct Text {
+    bytes: ChunkSeq[u8],
+    ranges: ChunkSeq[OriginRange]
+}
+copy struct OriginRange {
+    start: u64,
+    end: u64,
+    original_start: u64,
+    original_end: u64
+}
+fn text() -> Text {
+    Text { bytes: ChunkSeq::new[u8](), ranges: ChunkSeq::new[OriginRange]() }
+}
+fn append(inout buf: Text, in bytes: Slice[u8], source: Span) {
+    if bytes.len() == 0 {
+        return;
+    }
+    let start = buf.bytes.len();
+    buf.bytes.extend(in bytes);
+    buf.ranges.push(OriginRange {
+        start: start,
+        end: buf.bytes.len(),
+        original_start: source.start,
+        original_end: source.end
+    });
+}
+fn literal(inout buf: Text, in word: Str, source: Span) {
+    append(inout buf, in word.as_bytes(), source);
+}
+fn start(in p: Parser) -> u64 {
+    w32(in p.tokens.start, p.pos)
+}
+fn scalar(inout buf: Text, index: u64, source: Span) {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in "v".as_bytes());
+    push_decimal(inout bytes, index);
+    append(inout buf, in bytes.as_slice(), source);
+}
+fn symbol(inout p: Parser, upper: bool) -> Option[u32] {
+    if kind(in p) != (if upper { k_upper() } else { k_lower() }) {
+        return Option::None;
+    }
+    let n = token_sym(in p.tokens, p.pos);
+    advance(inout p);
+    Option::Some(n)
+}
+fn index(in names: ChunkSeq[u32], key: u32) -> u64 {
+    for i in 0..names.len() {
+        if names.try_get(i) == Option::Some(key) {
+            return i;
+        }
+    }
+    SCALAR
+}
+fn lookup(in layouts: ChunkSeq[Layout], key: u32) -> u64 {
+    for i in 0..layouts.len() {
+        match layouts.try_get(i) {
+            Option::Some(v) => {
+                if v.name == key {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    SCALAR
+}
+fn record(
+    enumeration: bool,
+    inout p: Parser,
+    in src: Slice[u8],
+    inout layouts: ChunkSeq[Layout]
+) -> bool {
+    let name = match symbol(inout p, true) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if lookup(in layouts, name) != SCALAR || !take_word(inout p, in src, in "{") {
+        return false;
+    }
+    let mut fields = ChunkSeq::new[u32]();
+    while spells(in p, in src, in "}") == false {
+        let public = take_word(inout p, in src, in "pub");
+        let field = match symbol(inout p, enumeration) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if index(in fields, field) != SCALAR
+            || fields.len() >= MAX_BOOLEAN_PARAMETERS
+            || (!enumeration
+                && (!take_word(inout p, in src, in ":") || !take_word(inout p, in src, in "bool")))
+        {
+            return false;
+        }
+        fields.push(field);
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    if (enumeration && fields.len() != TWO_VARIANTS)
+        || fields.len() == 0
+        || !take_word(inout p, in src, in "}")
+    {
+        return false;
+    }
+    layouts.push(Layout {
+        enumeration: enumeration,
+        name: name,
+        fields: fields,
+        predicate: ChunkSeq::new[Token](),
+        declaration: Span { start: 0, end: 0 }
+    });
+    true
+}
+fn width(in layout: Layout) -> u64 {
+    if layout.enumeration {
+        1
+    } else {
+        layout.fields.len()
+    }
+}
+fn comparison(inout p: Parser, in src: Slice[u8], in layout: Layout) -> Option[bool] {
+    let equal = take_word(inout p, in src, in "==");
+    if !equal && !take_word(inout p, in src, in "!=") {
+        return Option::None;
+    }
+    if symbol(inout p, true) != Option::Some(layout.name) || !take_word(inout p, in src, in "::") {
+        return Option::None;
+    }
+    let v = match symbol(inout p, true) {
+        Option::Some(n) => index(in layout.fields, n),
+        Option::None => return Option::None,
+    };
+    if v == SCALAR {
+        return Option::None;
+    }
+    Option::Some(equal == (v == 0))
+}
+fn logical(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in "(")
+        || take_word(inout p, in src, in ")")
+        || take_word(inout p, in src, in "!")
+        || take_word(inout p, in src, in "&&")
+        || take_word(inout p, in src, in "||")
+        || take_word(inout p, in src, in "==")
+        || take_word(inout p, in src, in "!=")
+        || take_word(inout p, in src, in "true")
+        || take_word(inout p, in src, in "false")
+}
+fn predicate(inout p: Parser, in src: Slice[u8], inout layout: Layout, origin: u64) -> bool {
+    if layout.predicate.len() != 0
+        || !take_word(inout p, in src, in "{")
+        || !take_word(inout p, in src, in "@")
+        || !take_word(inout p, in src, in "logic")
+    {
+        return false;
+    }
+    if take_word(inout p, in src, in "(")
+        && (!take_word(inout p, in src, in "open") || !take_word(inout p, in src, in ")"))
+    {
+        return false;
+    }
+    if !take_word(inout p, in src, in "fn")
+        || !take_word(inout p, in src, in PREDICATE)
+        || !take_word(inout p, in src, in "(")
+        || !take_word(inout p, in src, in "in")
+        || !take_word(inout p, in src, in "self")
+        || !take_word(inout p, in src, in ")")
+        || !take_word(inout p, in src, in "->")
+        || !take_word(inout p, in src, in "bool")
+        || !take_word(inout p, in src, in "{")
+    {
+        return false;
+    }
+    while spells(in p, in src, in "}") == false {
+        let first = start(in p);
+        let mut negated = false;
+        let field = if take_word(inout p, in src, in "self") {
+            if layout.enumeration {
+                negated = match comparison(inout p, in src, in layout) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                0
+            } else {
+                if !take_word(inout p, in src, in ".") {
+                    return false;
+                }
+                let key = match symbol(inout p, false) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                let i = index(in layout.fields, key);
+                if i == SCALAR {
+                    return false;
+                }
+                i
+            }
+        } else if logical(inout p, in src) {
+            SCALAR
+        } else {
+            return false;
+        };
+        layout
+            .predicate
+            .push(Token { start: first, end: p.last_end, field: field, negated: negated });
+    }
+    if layout.predicate.len() == 0
+        || !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "}")
+    {
+        return false;
+    }
+    layout.declaration = Span { start: origin, end: p.last_end };
+    true
+}
+fn emit_predicate(inout buf: Text, in layout: Layout, base: u64, in src: Slice[u8], at: Span) {
+    literal(inout buf, in " ( ", at);
+    for t in layout.predicate {
+        if t.field == SCALAR {
+            append(inout buf, in src[t.start..t.end], at);
+        } else {
+            if t.negated {
+                literal(inout buf, in "!", at);
+            }
+            scalar(inout buf, wrapping_add(base, t.field), at);
+        }
+        literal(inout buf, in " ", at);
+    }
+    literal(inout buf, in ") ", at);
+}
+fn checked(in buf: Text, budget: u64, inout receipts: Receipts) -> Report {
+    let source = match String::from_utf8(in buf.bytes.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    let r = file_report_with_receipts(in source.as_str(), budget, inout receipts);
+    if r.status == VERIFIED {
+        return r;
+    }
+    let mut first = r.start;
+    let mut last = r.end;
+    for span in buf.ranges {
+        if span.start <= r.start && r.start < span.end {
+            first = span.original_start;
+        }
+        if span.start < r.end && r.end <= span.end {
+            last = span.original_end;
+        }
+    }
+    Report { status: r.status, start: first, end: last }
+}
+fn parameters(inout buf: Text, base: u64, count: u64, writable: bool, at: Span) {
+    for j in 0..count {
+        let id = wrapping_add(base, j);
+        if id != 0 {
+            literal(inout buf, in ",", at);
+        }
+        if writable {
+            literal(inout buf, in "inout ", at);
+        }
+        scalar(inout buf, id, at);
+        literal(inout buf, in ":bool", at);
+    }
+}
+fn inhabited(
+    in layout: Layout,
+    in src: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let at = layout.declaration;
+    let mut buf = text();
+    literal(inout buf, in "fn inhabited(", at);
+    parameters(inout buf, 0, width(in layout), false, at);
+    literal(inout buf, in ")->bool requires ", at);
+    emit_predicate(inout buf, in layout, 0, in src, at);
+    literal(inout buf, in " ensures result {true}", at);
+    let r = checked(in buf, budget, inout receipts);
+    Report { status: r.status, start: at.start, end: at.end }
+}
+fn entry(in params: ChunkSeq[Param], name: u32) -> Option[Param] {
+    for arg in params {
+        if arg.name == name {
+            return Option::Some(arg);
+        }
+    }
+    Option::None
+}
+// Translate a formal or field by resolved symbol. Whole-record uses are
+// rejected so a scalar proof cannot miss an alias, write or observation.
+fn term(
+    inout p: Parser,
+    in src: Slice[u8],
+    in params: ChunkSeq[Param],
+    in layouts: ChunkSeq[Layout],
+    inout buf: Text,
+    spec: bool
+) -> bool {
+    let first = start(in p);
+    if logical(inout p, in src)
+        || (spec
+            && (take_word(inout p, in src, in "result") || take_word(inout p, in src, in "old")))
+    {
+        let at = Span { start: first, end: p.last_end };
+        append(inout buf, in src[first..p.last_end], at);
+        literal(inout buf, in " ", at);
+        return true;
+    }
+    if !spec && kind(in p) == k_upper() {
+        let name = match symbol(inout p, true) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !take_word(inout p, in src, in "::") {
+            return false;
+        }
+        let variant = match symbol(inout p, true) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match layouts.try_get(lookup(in layouts, name)) {
+            Option::Some(layout) => {
+                let n = index(in layout.fields, variant);
+                if !layout.enumeration || n == SCALAR {
+                    return false;
+                }
+                let at = Span { start: first, end: p.last_end };
+                if n == 0 {
+                    literal(inout buf, in "false ", at);
+                } else {
+                    literal(inout buf, in "true ", at);
+                }
+            },
+            Option::None => return false,
+        }
+        return true;
+    }
+    let key = match symbol(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let arg = match entry(in params, key) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if arg.layout == SCALAR {
+        scalar(inout buf, arg.base, Span { start: first, end: p.last_end });
+    } else {
+        let projection = take_word(inout p, in src, in ".");
+        match layouts.try_get(arg.layout) {
+            Option::Some(layout) => {
+                if !projection && layout.enumeration {
+                    let negated = if spec {
+                        match comparison(inout p, in src, in layout) {
+                            Option::Some(v) => v,
+                            Option::None => return false,
+                        }
+                    } else {
+                        false
+                    };
+                    let at = Span { start: first, end: p.last_end };
+                    if negated {
+                        literal(inout buf, in "!", at);
+                    }
+                    scalar(inout buf, arg.base, at);
+                } else if !projection {
+                    return false;
+                } else if spec && take_word(inout p, in src, in PREDICATE) {
+                    if !take_word(inout p, in src, in "(") || !take_word(inout p, in src, in ")") {
+                        return false;
+                    }
+                    emit_predicate(
+                        inout buf,
+                        in layout,
+                        arg.base,
+                        in src,
+                        Span { start: first, end: p.last_end }
+                    );
+                } else {
+                    if layout.enumeration {
+                        return false;
+                    }
+                    let field = match symbol(inout p, false) {
+                        Option::Some(n) => index(in layout.fields, n),
+                        Option::None => return false,
+                    };
+                    if field == SCALAR {
+                        return false;
+                    }
+                    scalar(
+                        inout buf,
+                        wrapping_add(arg.base, field),
+                        Span { start: first, end: p.last_end }
+                    );
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    literal(inout buf, in " ", Span { start: first, end: p.last_end });
+    true
+}
+fn boundary(
+    inout buf: Text,
+    in params: ChunkSeq[Param],
+    in layouts: ChunkSeq[Layout],
+    in src: Slice[u8],
+    in clause: Str,
+    only_writable: bool,
+    at: Span
+) {
+    for arg in params {
+        if (only_writable && !arg.writable) || arg.layout == SCALAR {
+            continue;
+        }
+        match layouts.try_get(arg.layout) {
+            Option::Some(layout) => {
+                literal(inout buf, in clause, at);
+                emit_predicate(inout buf, in layout, arg.base, in src, at);
+            },
+            Option::None => {},
+        }
+    }
+}
+fn parse_formals(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layouts: ChunkSeq[Layout],
+    inout params: ChunkSeq[Param],
+    inout buf: Text
+) -> bool {
+    if !take_word(inout p, in src, in "(") {
+        return false;
+    }
+    let mut arity = 0u64;
+    let mut nominal = false;
+    loop {
+        let first = start(in p);
+        let writable = take_word(inout p, in src, in "inout");
+        let borrowed = !writable && take_word(inout p, in src, in "in");
+        if spells(in p, in src, in "result") || spells(in p, in src, in "old") {
+            return false;
+        }
+        let name = match symbol(inout p, false) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match entry(in params, name) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        if !take_word(inout p, in src, in ":") {
+            return false;
+        }
+        let layout = if take_word(inout p, in src, in "bool") {
+            SCALAR
+        } else {
+            let t = match symbol(inout p, true) {
+                Option::Some(v) => lookup(in layouts, v),
+                Option::None => return false,
+            };
+            if t == SCALAR {
+                return false;
+            }
+            nominal = true;
+            t
+        };
+        let count = if layout == SCALAR {
+            1
+        } else {
+            match layouts.try_get(layout) {
+                Option::Some(v) => {
+                    if v.predicate.len() == 0 {
+                        return false;
+                    }
+                    width(in v)
+                },
+                Option::None => return false,
+            }
+        };
+        params.push(Param { name: name, layout: layout, base: arity, writable: writable });
+        parameters(inout buf, arity, count, writable, Span { start: first, end: p.last_end });
+        arity = wrapping_add(arity, count);
+        if arity > MAX_BOOLEAN_PARAMETERS {
+            return false;
+        }
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    nominal && take_word(inout p, in src, in ")")
+}
+fn user_clauses(
+    inout p: Parser,
+    in src: Slice[u8],
+    in params: ChunkSeq[Param],
+    in layouts: ChunkSeq[Layout],
+    inout buf: Text,
+    inout erased: ChunkSeq[u8]
+) -> bool {
+    while spells(in p, in src, in "requires")
+        || spells(in p, in src, in "ensures")
+        || spells(in p, in src, in PREDICATE)
+    {
+        let first = start(in p);
+        advance(inout p);
+        let at = Span { start: first, end: p.last_end };
+        append(inout buf, in src[first..p.last_end], at);
+        literal(inout buf, in " ", at);
+        let mut any = false;
+        while(
+            spells(in p, in src, in "requires")
+                || spells(in p, in src, in "ensures")
+                || spells(in p, in src, in PREDICATE)
+                || spells(in p, in src, in "{")
+                || spells(in p, in src, in "decreases")
+        )
+            == false
+        {
+            if !term(inout p, in src, in params, in layouts, inout buf, true) {
+                return false;
+            }
+            any = true;
+        }
+        if !any {
+            return false;
+        }
+        erase_span(inout erased, first, p.last_end);
+    }
+    true
+}
+fn rank_constant(inout p: Parser, in src: Slice[u8], inout buf: Text) -> bool {
+    let first = start(in p);
+    let negative = take_word(inout p, in src, in "-");
+    if kind(in p) != k_int() {
+        return false;
+    }
+    advance(inout p);
+    append(inout buf, in src[first..p.last_end], Span { start: first, end: p.last_end });
+    true
+}
+fn ranking(
+    inout p: Parser,
+    in src: Slice[u8],
+    in params: ChunkSeq[Param],
+    in layouts: ChunkSeq[Layout],
+    inout buf: Text,
+    first: u64
+) -> bool {
+    let head = Span { start: first, end: p.last_end };
+    literal(inout buf, in " decreases ", head);
+    if !take_word(inout p, in src, in "if") {
+        return rank_constant(inout p, in src, inout buf);
+    }
+    literal(inout buf, in " if ", head);
+    while spells(in p, in src, in "{") == false {
+        if !term(inout p, in src, in params, in layouts, inout buf, true) {
+            return false;
+        }
+    }
+    if !take_word(inout p, in src, in "{") {
+        return false;
+    }
+    literal(inout buf, in " { ", head);
+    if !rank_constant(inout p, in src, inout buf)
+        || !take_word(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "else")
+        || !take_word(inout p, in src, in "{")
+    {
+        return false;
+    }
+    literal(inout buf, in " } else { ", head);
+    if !rank_constant(inout p, in src, inout buf) || !take_word(inout p, in src, in "}") {
+        return false;
+    }
+    literal(inout buf, in " } ", Span { start: first, end: p.last_end });
+    true
+}
+fn routine(
+    inout p: Parser,
+    in src: Slice[u8],
+    in layouts: ChunkSeq[Layout],
+    inout erased: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let bad = unlocated(INVALID);
+    let origin = start(in p);
+    if symbol(inout p, false) == Option::None {
+        return bad;
+    }
+    let mut buf = text();
+    let signature = Span { start: origin, end: p.last_end };
+    literal(inout buf, in "fn ", signature);
+    literal(inout buf, in ENTRY, signature);
+    literal(inout buf, in "(", signature);
+    let mut params = ChunkSeq::new[Param]();
+    if !parse_formals(inout p, in src, in layouts, inout params, inout buf) {
+        return bad;
+    }
+    let returns_bool = if take_word(inout p, in src, in "->") {
+        if take_word(inout p, in src, in "bool") {
+            true
+        } else if take_word(inout p, in src, in "Unit") {
+            false
+        } else {
+            return bad;
+        }
+    } else {
+        false
+    };
+    let at = Span { start: origin, end: p.last_end };
+    if returns_bool {
+        literal(inout buf, in ")->bool ", at);
+    } else {
+        literal(inout buf, in ")->Unit ", at);
+    }
+    if take_word(inout p, in src, in "eff")
+        && (!take_word(inout p, in src, in "[") || !take_word(inout p, in src, in "]"))
+    {
+        return bad;
+    }
+    boundary(inout buf, in params, in layouts, in src, in " requires ", false, at);
+    if !user_clauses(inout p, in src, in params, in layouts, inout buf, inout erased) {
+        return bad;
+    }
+    // Always give read-only routines a totality obligation as well.
+    literal(inout buf, in " ensures true ", at);
+    boundary(inout buf, in params, in layouts, in src, in " ensures ", true, at);
+    if !take_word(inout p, in src, in "{") {
+        return bad;
+    }
+    literal(inout buf, in " { ", at);
+    let mut depth = 1u64;
+    while depth != 0 {
+        let first = start(in p);
+        if take_word(inout p, in src, in "let") {
+            let mutable = take_word(inout p, in src, in "mut");
+            let name = match symbol(inout p, false) {
+                Option::Some(v) => v,
+                Option::None => return bad,
+            };
+            match entry(in params, name) {
+                Option::Some(_) => return bad,
+                Option::None => {},
+            }
+            if !take_word(inout p, in src, in ":")
+                || !take_word(inout p, in src, in "bool")
+                || !take_word(inout p, in src, in "=")
+            {
+                return bad;
+            }
+            let span = Span { start: first, end: p.last_end };
+            if mutable {
+                literal(inout buf, in " let mut ", span);
+            } else {
+                literal(inout buf, in " let ", span);
+            }
+            let local = wrapping_add(MAX_BOOLEAN_PARAMETERS, params.len());
+            scalar(inout buf, local, span);
+            literal(inout buf, in ":bool = ", span);
+            params.push(Param { name: name, layout: SCALAR, base: local, writable: mutable });
+            continue;
+        }
+        if take_word(inout p, in src, in "while") {
+            let head = Span { start: first, end: p.last_end };
+            literal(inout buf, in " while ", head);
+            while(
+                spells(in p, in src, in "{")
+                    || spells(in p, in src, in PREDICATE)
+                    || spells(in p, in src, in "decreases")
+            )
+                == false
+            {
+                if !term(inout p, in src, in params, in layouts, inout buf, false) {
+                    return bad;
+                }
+            }
+            boundary(inout buf, in params, in layouts, in src, in " invariant ", false, head);
+            if !user_clauses(inout p, in src, in params, in layouts, inout buf, inout erased) {
+                return bad;
+            }
+            let rank_start = start(in p);
+            if take_word(inout p, in src, in "decreases") {
+                if !ranking(inout p, in src, in params, in layouts, inout buf, rank_start) {
+                    return bad;
+                }
+                erase_span(inout erased, rank_start, p.last_end);
+            }
+            if !spells(in p, in src, in "{") {
+                return bad;
+            }
+            continue;
+        }
+        if take_word(inout p, in src, in "{") {
+            depth = wrapping_add(depth, 1);
+        } else if take_word(inout p, in src, in "}") {
+            depth = wrapping_sub(depth, 1);
+        } else if !(take_word(inout p, in src, in "if")
+            || take_word(inout p, in src, in "else")
+            || take_word(inout p, in src, in ";")
+            || take_word(inout p, in src, in "=")
+            || take_word(inout p, in src, in "return"))
+        {
+            if !term(inout p, in src, in params, in layouts, inout buf, false) {
+                return bad;
+            }
+            continue;
+        }
+        let token = Span { start: first, end: p.last_end };
+        append(inout buf, in src[first..p.last_end], token);
+        literal(inout buf, in " ", token);
+    }
+    checked(in buf, budget, inout receipts)
+}
+copy struct Deferred {
+    origin: u64,
+    pos: u64,
+    last: u64,
+    end: u64
+}
+fn defer(inout p: Parser, origin: u64) -> Option[Deferred] {
+    let pos = p.pos;
+    let last = p.last_end;
+    while kind(in p) != k_l_brace() {
+        if kind(in p) == k_eof() {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    let mut depth = 0u64;
+    loop {
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        }
+        if kind(in p) == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        if kind(in p) == k_eof() {
+            return Option::None;
+        }
+        advance(inout p);
+        if depth == 0 {
+            break;
+        }
+    }
+    Option::Some(Deferred { origin: origin, pos: pos, last: last, end: p.last_end })
+}
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in selected: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts
+) -> Report {
+    let bad = unlocated(INVALID);
+    let mut layouts = ChunkSeq::new[Layout]();
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    let mut impls = ChunkSeq::new[Deferred]();
+    let mut routines = ChunkSeq::new[Deferred]();
+    let mut found = false;
+    while kind(in p) != k_eof() {
+        let origin = start(in p);
+        let public = take_word(inout p, in src, in "pub");
+        let mode = take_word(inout p, in src, in "copy") || take_word(inout p, in src, in "affine");
+        let enumeration = take_word(inout p, in src, in "enum");
+        if enumeration || take_word(inout p, in src, in "struct") {
+            if !record(enumeration, inout p, in src, inout layouts) {
+                return bad;
+            }
+            continue;
+        }
+        if mode {
+            return bad;
+        }
+        if take_word(inout p, in src, in "impl") {
+            if public
+                || !take_word(inout p, in src, in TRAIT)
+                || !take_word(inout p, in src, in "for")
+            {
+                return bad;
+            }
+            match defer(inout p, origin) {
+                Option::Some(v) => impls.push(v),
+                Option::None => return bad,
+            }
+        } else if take_word(inout p, in src, in "fn") {
+            match defer(inout p, origin) {
+                Option::Some(v) => routines.push(v),
+                Option::None => return bad,
+            }
+        } else {
+            return bad;
+        }
+    }
+    for item in impls {
+        p.pos = item.pos;
+        p.last_end = item.last;
+        let origin = item.origin;
+        let name = match symbol(inout p, true) {
+            Option::Some(v) => v,
+            Option::None => return bad,
+        };
+        let i = lookup(in layouts, name);
+        let mut layout = Layout {
+            enumeration: false,
+            name: name,
+            fields: ChunkSeq::new[u32](),
+            predicate: ChunkSeq::new[Token](),
+            declaration: Span { start: origin, end: origin }
+        };
+        match layouts.try_get(i) {
+            Option::Some(known) => {
+                if known.predicate.len() != 0 {
+                    return bad;
+                }
+                layout.enumeration = known.enumeration;
+                layout.fields.extend(in known.fields.as_slice());
+            },
+            Option::None => return bad,
+        }
+        if !predicate(inout p, in src, inout layout, origin) {
+            return bad;
+        }
+        let r = inhabited(in layout, in src, budget, inout receipts);
+        if r.status != VERIFIED {
+            return r;
+        }
+        let set = layouts.try_set(i, sink layout);
+        if p.last_end != item.end {
+            return bad;
+        }
+        erase_span(inout erased, origin, p.last_end);
+    }
+    for item in routines {
+        p.pos = item.pos;
+        p.last_end = item.last;
+        if spells(in p, in src, in selected) {
+            found = true;
+        }
+        let r = routine(inout p, in src, in layouts, inout erased, budget, inout receipts);
+        if r.status != VERIFIED {
+            return r;
+        }
+    }
+    if impls.len() == 0 || (!all && !found) {
+        return bad;
+    }
+    let executable = match String::from_utf8(in erased.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return bad,
+    };
+    let words = ir_check_from_source(in executable.as_str());
+    if words.len() != IR_CLEAN_WORDS
+        || words.try_get(0) != Option::Some(IR_PRODUCED)
+        || words.try_get(IR_DIAGNOSTIC_COUNT) != Option::Some(0)
+    {
+        return bad;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    unlocated(VERIFIED)
+}
