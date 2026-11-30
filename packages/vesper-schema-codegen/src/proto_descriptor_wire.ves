@@ -1,0 +1,287 @@
+use self::proto_bytes::{LENGTH_WIRE_TYPE, read_delimited};
+use self::proto_descriptor_graph::{DescriptorCardinality, DescriptorTypeCode, HARD_DEPTH};
+use self::proto_descriptor_layout::{DescriptorRecordLayout, RecordFieldLayout, MessageStorage};
+use self::proto_nested_wire::{NestedWireLimits};
+use self::proto_scalar_codec::{ScalarKind, read_scalar, wire_type};
+use self::proto_wire::{read_key};
+
+copy enum FieldEncoding {
+    CanonicalScalar(ScalarKind),
+    CanonicalBytes(bool),
+    CanonicalChild(u32),
+}
+
+copy struct WireField {
+    parent: u32,
+    number: u64,
+    encoding: FieldEncoding,
+}
+
+fn field_encoding(field: RecordFieldLayout) -> Option[FieldEncoding] {
+    if field.field.cardinality == DescriptorCardinality::RepeatedElements
+        || field.field.oneof_index != Option::None
+    {
+        return Option::None;
+    }
+    match field.message {
+        Option::Some(message) => {
+            if message.storage != MessageStorage::InlineMessage {
+                return Option::None;
+            }
+            return Option::Some(FieldEncoding::CanonicalChild(message.target));
+        },
+        Option::None => (),
+    }
+    let kind = match field.field.kind {
+        DescriptorTypeCode::Bool => ScalarKind::Bool,
+        DescriptorTypeCode::Uint32 => ScalarKind::U32,
+        DescriptorTypeCode::Uint64 => ScalarKind::U64,
+        DescriptorTypeCode::Int32 => ScalarKind::I32,
+        DescriptorTypeCode::Int64 => ScalarKind::I64,
+        DescriptorTypeCode::Sint32 => ScalarKind::S32,
+        DescriptorTypeCode::Sint64 => ScalarKind::S64,
+        DescriptorTypeCode::Fixed32 | DescriptorTypeCode::Float => ScalarKind::Fixed32,
+        DescriptorTypeCode::Fixed64 | DescriptorTypeCode::Double => ScalarKind::Fixed64,
+        DescriptorTypeCode::Sfixed32 => ScalarKind::SFixed32,
+        DescriptorTypeCode::Sfixed64 => ScalarKind::SFixed64,
+        DescriptorTypeCode::String => return Option::Some(FieldEncoding::CanonicalBytes(true)),
+        DescriptorTypeCode::Bytes => return Option::Some(FieldEncoding::CanonicalBytes(false)),
+        _ => return Option::None,
+    };
+    Option::Some(FieldEncoding::CanonicalScalar(kind))
+}
+
+copy struct Remaining {
+    fields: u64,
+    lookups: u64,
+}
+
+fn find_field(
+    in schema: Slice[WireField],
+    parent: u32,
+    number: u64,
+    inout remaining: Remaining
+) -> Option[FieldEncoding] {
+    for field in schema {
+        if remaining.lookups == 0 {
+            return Option::None;
+        }
+        remaining.lookups = wrapping_sub(remaining.lookups, 1);
+        if field.parent == parent && field.number == number {
+            return Option::Some(field.encoding);
+        }
+    }
+    Option::None
+}
+
+fn visit(
+    in schema: Slice[WireField],
+    message: u32,
+    in bytes: Slice[u8],
+    depth: u64,
+    limits: NestedWireLimits,
+    inout remaining: Remaining
+) -> bool {
+    if depth > limits.max_depth || depth > HARD_DEPTH {
+        return false;
+    }
+    let mut pos: u64 = 0;
+    let mut previous: u64 = 0;
+    while pos < bytes.len() {
+        if remaining.fields == 0 {
+            return false;
+        }
+        remaining.fields = wrapping_sub(remaining.fields, 1);
+        let key = match read_key(in bytes, pos) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if key.number <= previous {
+            return false;
+        }
+        previous = key.number;
+        let encoding = match find_field(in schema, message, key.number, inout remaining) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match encoding {
+            FieldEncoding::CanonicalScalar(kind) => {
+                if key.wire_type != wire_type(kind) {
+                    return false;
+                }
+                let value = match read_scalar(kind, in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                pos = value.next;
+            },
+            FieldEncoding::CanonicalBytes(text) => {
+                if key.wire_type != LENGTH_WIRE_TYPE {
+                    return false;
+                }
+                let value = match read_delimited(in bytes, key.next, limits.max_bytes, text) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                pos = value.end;
+            },
+            FieldEncoding::CanonicalChild(child) => {
+                if key.wire_type != LENGTH_WIRE_TYPE {
+                    return false;
+                }
+                let value = match read_delimited(in bytes, key.next, limits.max_bytes, false) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if !visit(
+                    in schema,
+                    child,
+                    in bytes[value.start..value.end],
+                    wrapping_add(depth, 1),
+                    limits,
+                    inout remaining
+                ) {
+                    return false;
+                }
+                pos = value.end;
+            },
+        }
+    }
+    true
+}
+
+// Check an unframed explicit-presence/1 payload against a layout produced by
+// plan_descriptor_records. This subset supports singular primitive and inline
+// message fields. Limits cover the whole tree, including the root at depth one.
+pub fn validate_descriptor_message(
+    in layout: DescriptorRecordLayout,
+    root: u32,
+    in bytes: Slice[u8],
+    limits: NestedWireLimits
+) -> bool {
+    if widen_u64(root) >= layout.graph.messages.len()
+        || bytes.len() > limits.max_bytes
+        || limits.max_depth == 0
+        || layout.fields.len() > limits.max_reference_work
+    {
+        return false;
+    }
+    let mut schema = ChunkSeq::new[WireField]();
+    for field in layout.fields.as_slice() {
+        let encoding = match field_encoding(field) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        schema.push(WireField {
+            parent: field.field.parent,
+            number: field.field.number,
+            encoding: encoding
+        });
+    }
+    let mut remaining = Remaining {
+        fields: limits.max_occurrences,
+        lookups: wrapping_sub(limits.max_reference_work, schema.len()),
+    };
+    visit(in schema.as_slice(), root, in bytes, 1, limits, inout remaining)
+}
+
+// Return the first byte after one validated length-delimited frame. The
+// caller keeps the original buffer and can handle the trailing bytes.
+pub fn validate_descriptor_frame(
+    in layout: DescriptorRecordLayout,
+    root: u32,
+    in bytes: Slice[u8],
+    limits: NestedWireLimits
+) -> Option[u64] {
+    let frame = match read_delimited(in bytes, 0, limits.max_bytes, false) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !validate_descriptor_message(in layout, root, in bytes[frame.start..frame.end], limits) {
+        return Option::None;
+    }
+    Option::Some(frame.end)
+}
+
+test {
+    use self::proto_descriptor_graph::{DescriptorLimits};
+    use self::proto_descriptor_layout::{plan_descriptor_records};
+
+    fn layout() -> Option[DescriptorRecordLayout] {
+        let descriptor = "\x0a\x46\x22\x25\x0a\x01\x52\x12\x0d\x0a\x05\x63\x6f\x75\x6e\x74\x18\x02\x20\x01\x28\x0d\x12\x11\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x01\x28\x0b\x32\x02\x2e\x43\x22\x1d\x0a\x01\x43\x12\x0a\x0a\x02\x6f\x6b\x18\x01\x20\x01\x28\x08\x12\x0c\x0a\x04\x74\x65\x78\x74\x18\x02\x20\x01\x28\x09";
+        let limits = DescriptorLimits {
+            max_bytes: 128,
+            max_fields_per_record: 8,
+            max_messages: 2,
+            max_message_depth: 2,
+            max_references: 1,
+            max_name_bytes: 16,
+            max_name_lookups: 16,
+        };
+        plan_descriptor_records(in descriptor.as_bytes(), limits, 4, 8)
+    }
+
+    fn wire_limits() -> NestedWireLimits {
+        NestedWireLimits { max_bytes: 16, max_depth: 2, max_occurrences: 4, max_reference_work: 14 }
+    }
+
+    fn test_validates_nested_wire_with_total_budgets() -> bool {
+        let layout = match layout() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let data = "\x0a\x05\x08\x00\x12\x01\x78\x10\x00";
+        let mut limits = wire_limits();
+        if !validate_descriptor_message(in layout, 0, in data.as_bytes(), limits) {
+            return false;
+        }
+        limits.max_reference_work = 13;
+        if validate_descriptor_message(in layout, 0, in data.as_bytes(), limits) {
+            return false;
+        }
+        limits = wire_limits();
+        limits.max_occurrences = 3;
+        if validate_descriptor_message(in layout, 0, in data.as_bytes(), limits) {
+            return false;
+        }
+        limits = wire_limits();
+        limits.max_depth = 1;
+        !validate_descriptor_message(in layout, 0, in data.as_bytes(), limits)
+    }
+
+    fn test_rejects_noncanonical_fields_in_children() -> bool {
+        let layout = match layout() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let duplicate = "\x0a\x04\x08\x00\x08\x01";
+        let descending = "\x0a\x05\x12\x01\x78\x08\x00";
+        let unknown = "\x0a\x02\x18\x00";
+        let wrong_wire = "\x0a\x03\x0a\x01\x78";
+        let invalid_bool = "\x0a\x02\x08\x02";
+        let limits = wire_limits();
+        let mut non_minimal = ChunkSeq::new[u8]();
+        non_minimal.extend(in "\x0a\x03\x08".as_bytes());
+        non_minimal.push(128);
+        non_minimal.push(0);
+        !validate_descriptor_message(in layout, 0, in duplicate.as_bytes(), limits)
+            && !validate_descriptor_message(in layout, 0, in descending.as_bytes(), limits)
+            && !validate_descriptor_message(in layout, 0, in unknown.as_bytes(), limits)
+            && !validate_descriptor_message(in layout, 0, in wrong_wire.as_bytes(), limits)
+            && !validate_descriptor_message(in layout, 0, in invalid_bool.as_bytes(), limits)
+            && !validate_descriptor_message(in layout, 0, in non_minimal.as_slice(), limits)
+    }
+
+    fn test_validates_one_frame_and_preserves_tail_offset() -> bool {
+        let layout = match layout() {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let framed = "\x02\x10\x00tail";
+        let truncated = "\x03\x10\x00";
+        validate_descriptor_frame(in layout, 0, in framed.as_bytes(), wire_limits())
+            == Option::Some(3)
+            && validate_descriptor_frame(in layout, 0, in truncated.as_bytes(), wire_limits())
+                == Option::None
+    }
+}
