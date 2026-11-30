@@ -9,8 +9,9 @@ use @vesper/driver::{parse, parsed_ok, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
-use @vesper/check-lower-input::{emit_ir_input_words, post_checks_from_source};
-use @vesper/ast::{StmtNode, none, type_at};
+use @vesper/check-lower-input::{emit_ir_input_words, optimizer_types, post_checks_from_source};
+use @vesper/optimize::{optimize_checked};
+use @vesper/ast::{Ast, StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{put_ast_words};
 use super::{read_args, value};
@@ -210,6 +211,19 @@ const TYPE_INFER: u8 = 5;
 // source expanded no sugar: their count, 0.
 const NO_SUGAR_ORIGINS: u64 = 0;
 
+// The parse of `text` after the AST optimizer (`optimize::optimize`:
+// checked arithmetic rewritten and folded, `let` types inferred), or None
+// when the checker does not type the source in Vesper yet or a `let` has a
+// type the AST cannot spell yet.
+fn optimized_ast(in text: Str, sink ast: Ast) -> Option[Ast] {
+    let (ast, codes, inferred) = match optimizer_types(in text, sink ast) {
+        Option::Some(t) => (t.ast, t.codes, t.inferred),
+        Option::None => return Option::None,
+    };
+    let (ast, changed) = optimize_checked(sink ast, in codes, in inferred);
+    Option::Some(ast)
+}
+
 // `words` from index `from` appended to `out` as bytes.
 fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64], from: u64) {
     for i in from..words.len() {
@@ -229,19 +243,27 @@ fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64], from: u64
 // `hir_module_input` encodes the parse (@vesper/driver-front's `emit_hir`
 // reads it). The shipped compiler runs the AST optimizer before it emits
 // the module (`optimize::rules` rewrites checked arithmetic, folds
-// `wrapping_` calls, ...), which this pass does not, so the pass answers
-// only under `--no-ast-opt` (or `--no-opt`). The module is the checked one,
-// whose `let` bindings carry their inferred types, so a `let` without a
-// type is `NOT_YET`, as are a sugar expansion and the test blocks.
+// `wrapping_` calls, infers a `let`'s type, ...); `optimized_ast` is that
+// pass, which answers when the checker types the source in Vesper. The
+// module's `let` bindings carry types, so a `let` without one is `NOT_YET`,
+// as are a sugar expansion and the test blocks.
 fn hir_input(inout s: HostSession) -> i64 {
-    if s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
+    if s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
-    let ast = lower_source(in text.as_str()).ast;
+    let parsed = lower_source(in text.as_str()).ast;
+    let ast = if s.ast_optimize {
+        match optimized_ast(in text.as_str(), sink parsed) {
+            Option::Some(a) => a,
+            Option::None => return not_yet(inout s),
+        }
+    } else {
+        parsed
+    };
     for i in 0..ast.stmts.len() {
         let st = match ast.stmts.at(i) {
             Option::Some(st) => st,

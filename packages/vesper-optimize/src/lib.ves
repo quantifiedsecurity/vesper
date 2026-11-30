@@ -12,7 +12,7 @@
 // - search.ves: the proof producer of src/optimize/certificate.rs
 //   (`propose_rewrite`) on `@vesper/egraph`.
 
-use @vesper/ast::{ArgNode, expr_at, list_at, list_len, lit_at, none};
+use @vesper/ast::{Ast, ArgNode, ExprNode, expr_at, list_at, list_len, lit_at, none};
 use @vesper/egraph::{math_rules};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -525,4 +525,128 @@ fn propose_cases(in bytes: Slice[u8], in text: Str, split: bool, mode: u8) -> Ch
         output.push(10);
     }
     pack_text(in output)
+}
+
+// ------------------------------------------------------------ checked modules
+
+// `WitnessLimits::default()`.
+const DEFAULT_MAX_TERMS: u64 = 4096;
+const DEFAULT_MAX_PROOFS: u64 = 8192;
+const DEFAULT_MAX_INPUT_NODES: u64 = 512;
+const DEFAULT_MAX_OUTPUT_NODES: u64 = 1024;
+const DEFAULT_MAX_DEPTH: u64 = 64;
+const DEFAULT_MAX_VARIABLES: u64 = 128;
+const DEFAULT_MAX_NAME_BYTES: u64 = 16384;
+const DEFAULT_MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_MAX_WORK: u64 = 2000000;
+// The smallest non-zero capacity Rust's `Vec` grows to for an element of
+// more than one byte, and its growth factor.
+const MIN_PUSHED_CAPACITY: u64 = 4;
+const CAPACITY_GROWTH: u64 = 2;
+// `@vesper/ast` expression kinds whose capacities the optimizer charges.
+const KIND_NAME: u8 = 2;
+const KIND_CALL: u8 = 6;
+const KIND_BINARY: u8 = 11;
+// The words per row of the `types` and `inferred` columns of
+// `optimize_checked`: start, end and the code or the AST type.
+const CHECKED_ROW_WORDS: u64 = 3;
+// The offsets of a row's end span and of its code or AST type.
+const ROW_END: u64 = 1;
+const ROW_PAYLOAD: u64 = 2;
+
+pub fn default_budget() -> Budget {
+    Budget {
+        max_terms: DEFAULT_MAX_TERMS,
+        max_proofs: DEFAULT_MAX_PROOFS,
+        max_input_nodes: DEFAULT_MAX_INPUT_NODES,
+        max_output_nodes: DEFAULT_MAX_OUTPUT_NODES,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_variables: DEFAULT_MAX_VARIABLES,
+        max_name_bytes: DEFAULT_MAX_NAME_BYTES,
+        max_metadata_bytes: DEFAULT_MAX_METADATA_BYTES,
+        max_work: DEFAULT_MAX_WORK,
+        work: 0,
+        metadata: 0,
+        names: 0
+    }
+}
+
+// The capacity of a vector the parser filled by `n` pushes.
+fn pushed_capacity(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut cap = MIN_PUSHED_CAPACITY;
+    while cap < n {
+        cap = wrapping_mul(cap, CAPACITY_GROWTH);
+    }
+    cap
+}
+
+fn name_len(in ast: Ast, sym: u32) -> u64 {
+    let (start, end) = ast.names.span(symbol_from_id(sym));
+    wrapping_sub(end, start)
+}
+
+// `optimize::optimize` of a checked module from its parse: `ast`, the
+// checked expression types as (start, end, code) rows sorted by span
+// (`TypeRow` codes), and the inferred `let` types as (start, end, AST type)
+// rows sorted by span. The source's string and vector capacities are those
+// the Rust parser leaves (a name's text, an operator's text, pushed vectors),
+// which only the witness budget's metadata charge reads. The answer is the
+// module and whether it changed.
+pub fn optimize_checked(
+    sink ast: Ast,
+    in codes: ChunkSeq[u64],
+    in inferred: ChunkSeq[u64]
+) -> (Ast, bool) {
+    let count = ast.exprs.len();
+    let mut primary = ChunkSeq::with_capacity[u64](count);
+    let mut args = ChunkSeq::with_capacity[u64](count);
+    for i in 0..count {
+        let node = match ast.exprs.at(i) {
+            Option::Some(n) => n,
+            Option::None => ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 },
+        };
+        if node.kind == KIND_NAME {
+            primary.push(name_len(in ast, node.a));
+            args.push(0);
+        } else if node.kind == KIND_BINARY {
+            primary.push(name_len(in ast, node.a));
+            args.push(0);
+        } else if node.kind == KIND_CALL {
+            primary.push(pushed_capacity(widen_u64(list_len(in ast, node.b))));
+            args.push(pushed_capacity(widen_u64(list_len(in ast, node.c))));
+        } else {
+            primary.push(0);
+            args.push(0);
+        }
+    }
+    let mut types: ChunkSeq[TypeRow] = ChunkSeq::new[TypeRow]();
+    for i in 0..(codes.len() / CHECKED_ROW_WORDS) {
+        let at = wrapping_mul(i, CHECKED_ROW_WORDS);
+        types.push(TypeRow {
+            start: wrapping_u32(codes.try_get(at).unwrap_or(0)),
+            end: wrapping_u32(codes.try_get(wrapping_add(at, ROW_END)).unwrap_or(0)),
+            code: wrapping_u8(codes.try_get(wrapping_add(at, ROW_PAYLOAD)).unwrap_or(0))
+        });
+    }
+    let mut known: ChunkSeq[InferredType] = ChunkSeq::new[InferredType]();
+    for i in 0..(inferred.len() / CHECKED_ROW_WORDS) {
+        let at = wrapping_mul(i, CHECKED_ROW_WORDS);
+        known.push(InferredType {
+            start: wrapping_u32(inferred.try_get(at).unwrap_or(0)),
+            end: wrapping_u32(inferred.try_get(wrapping_add(at, ROW_END)).unwrap_or(0)),
+            ty: wrapping_u32(inferred.try_get(wrapping_add(at, ROW_PAYLOAD)).unwrap_or(0))
+        });
+    }
+    let (ast, changed, proposed, checked) = optimize_module(
+        sink ast,
+        sink types,
+        sink known,
+        sink primary,
+        sink args,
+        default_budget()
+    );
+    (ast, changed)
 }

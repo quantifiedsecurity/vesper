@@ -47,12 +47,14 @@
 // tests/self_host_check_atomics_input.rs the atomics checks' diagnostics to
 // Rust's (`atomics_from_source` and its mutants).
 
+use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
 use @vesper/check-collect::{Collected, checked_collected, region_active};
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
-use @vesper/check-data::types::{Types, TyKind};
+use @vesper/check-data::types::{Types, TyKind, default_type};
+use @vesper/check-data::world::{find_span};
 use @vesper/check-data::util::{copy_seq, push_decimal};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
@@ -920,4 +922,173 @@ pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
         Option::None => return Option::None,
     };
     lowered_world(inout t, inout code)
+}
+
+// ---------------------------------------------------------------- AST optimizer
+
+// `TypeRow` codes of @vesper/optimize's `read_types`: 1-4 `u8`, `u32`,
+// `u64` and `i64`, 5 an integer literal type, 6 any other type.
+const CODE_U8: u64 = 1;
+const CODE_U32: u64 = 2;
+const CODE_U64: u64 = 3;
+const CODE_I64: u64 = 4;
+const CODE_INT_LITERAL: u64 = 5;
+const CODE_OTHER: u64 = 6;
+// The words per row of `OptimizerTypes::codes` and `inferred`: start, end
+// and the code or the AST type.
+pub const OPTIMIZER_ROW_WORDS: u64 = 3;
+// `@vesper/ast` type kinds written for an inferred `let` type.
+const AST_TYPE_NAMED: u8 = 1;
+const AST_TYPE_TUPLE: u8 = 2;
+// `@vesper/ast` statement kind of a `let` and type kind of an inferred type.
+const AST_STMT_LET: u8 = 1;
+const AST_TYPE_INFER: u8 = 5;
+
+// What `optimize::optimize` reads of the checked module (`TypeMap`): the
+// parse (`ast`, with the types it wrote for the `let`s the checker
+// inferred), each checked expression's type code as (start, end, code)
+// rows sorted by span, and the inferred types as (start, end, AST type)
+// rows sorted by span.
+pub struct OptimizerTypes {
+    ast: Ast,
+    codes: ChunkSeq[u64],
+    inferred: ChunkSeq[u64]
+}
+
+fn code_of(inout ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
+    let node = ctx.types.node(ty);
+    if node.kind == TyKind::Lit {
+        return CODE_INT_LITERAL;
+    }
+    if node.kind != TyKind::Named || node.n != 0 {
+        return CODE_OTHER;
+    }
+    if node.name == u8_name {
+        CODE_U8
+    } else if node.name == u32_name {
+        CODE_U32
+    } else if node.name == ctx.types.s_u64 {
+        CODE_U64
+    } else if node.name == ctx.types.s_i64 {
+        CODE_I64
+    } else {
+        CODE_OTHER
+    }
+}
+
+// A list of `words` in the AST's pool; list 0 is the empty one.
+fn ast_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
+    let n = words.len();
+    if n == 0 {
+        return 0;
+    }
+    let first = wrapping_u32(ast.pool.len());
+    for i in 0..n {
+        match words.try_get(i) {
+            Option::Some(v) => ast.pool.push(v),
+            Option::None => {}
+        }
+    }
+    let list = ast.lists.alloc(ListRef { first: first, len: wrapping_u32(n) });
+    list.raw()
+}
+
+// The AST type of checker type `ty`, or `none()` for one the optimizer's
+// `let` annotations do not write yet (functions, rows, literals, inferred).
+fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
+    let node = ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return none();
+    }
+    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(node.n) {
+        let arg = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
+        if arg == none() {
+            return none();
+        }
+        args.push(arg);
+    }
+    let list = ast_list(inout ast, in args);
+    if node.kind == TyKind::Tuple {
+        let id = ast.types.alloc(TypeNode { kind: AST_TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 });
+        return id.raw();
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ctx.names.write(node.name, inout text);
+    let spelled = match String::from_utf8(in text.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return none(),
+    };
+    let name = ast.names.intern(in spelled.as_str()).id();
+    let id = ast.types.alloc(TypeNode { kind: AST_TYPE_NAMED, a: name, b: list, c: 0, d: 0 });
+    id.raw()
+}
+
+// The types `optimize::optimize` reads for `source` and its parse `ast`
+// (the module with no sugar expansion), or None when the checker does not
+// type the source in Vesper yet or a `let` is inferred a type the AST
+// cannot spell yet.
+pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
+    let mut code = PRODUCED;
+    let mut t = match typed(in source, inout code) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let mut ast = ast;
+    let u8_name = t.ck.ctx.names.intern(in "u8".as_bytes());
+    let u32_name = t.ck.ctx.names.intern(in "u32".as_bytes());
+    let count = t.ck.ctx.world.expr_types.len();
+    let mut codes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
+        count,
+        OPTIMIZER_ROW_WORDS
+    ));
+    for i in 0..count {
+        let row = match t.ck.ctx.world.expr_types.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        };
+        codes.push(row.start);
+        codes.push(row.end);
+        codes.push(code_of(inout t.ck.ctx, row.ty, u8_name, u32_name));
+    }
+    // The `let`s with no written type, by the row of their value's span.
+    let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
+    wanted.resize(count, false);
+    for i in 0..ast.stmts.len() {
+        let st = match ast.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => return Option::None,
+        };
+        if st.kind != AST_STMT_LET || type_at(in ast, st.ty).kind != AST_TYPE_INFER {
+            continue;
+        }
+        let value = expr_at(in ast, st.value);
+        let row = find_span(
+            in t.ck.ctx.world.expr_types,
+            widen_u64(value.start),
+            widen_u64(value.end)
+        );
+        if row < count {
+            wanted.try_set(row, true);
+        }
+    }
+    let mut inferred: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        if !wanted.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let row = match t.ck.ctx.world.expr_types.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => return Option::None,
+        };
+        let defaulted = default_type(inout t.ck.ctx.types, row.ty);
+        let spelled = ast_type(in t.ck.ctx, inout ast, defaulted);
+        if spelled == none() {
+            return Option::None;
+        }
+        inferred.push(row.start);
+        inferred.push(row.end);
+        inferred.push(widen_u64(spelled));
+    }
+    Option::Some(OptimizerTypes { ast: ast, codes: codes, inferred: inferred })
 }
