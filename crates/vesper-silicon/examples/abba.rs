@@ -22,6 +22,8 @@
 //!   every source configured, then 256 rounds of wire changes and claims.
 //! - `imsic`: a 2,047-identity IMSIC file: every identity enabled, then
 //!   256 rounds of MSIs and claims.
+//! - `prologue`: `measure_x86_64` and `measure_aarch64` over a 12-instruction
+//!   prologue in each encoding, 64 times.
 //! - `hazard-ops`: `check_ops` over a 256-operation trace of reads, consumes,
 //!   writes and modifies of the vendor RP2040 registers.
 
@@ -32,6 +34,26 @@ const JH7110: &[u8] = include_bytes!("../fixtures/dtb/jh7110-starfive-visionfive
 const IMSIC: &[u8] = include_bytes!("../fixtures/dtb/qemu-riscv64-virt-aplic-imsic.dtb");
 const UART: &str = "/soc/serial@10000000";
 const RP2040: &str = include_str!("../fixtures/rp2040/RP2040.svd");
+/// x86_64 prologue: endbr64, push rbp, mov rbp,rsp, sub rsp,0x40, two
+/// register saves, then a `ret` that ends the prologue.
+const X86_PROLOGUE: &[u8] = &[
+    0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x89, 0x44, 0x24,
+    0x08, 0x4c, 0x89, 0x64, 0x24, 0x10, 0xc3,
+];
+/// AArch64 prologue: paciasp, stp x29,x30, mov x29,sp, stp x19,x20 (pre),
+/// sub sp,sp,#0x40, movz/sub-by-x16 for a large frame, then `ret`.
+const ARM_PROLOGUE: [u32; 8] = [
+    0xd503_233f,
+    0xa9bf_7bfd,
+    0x9100_03fd,
+    0xa9bf_53f3,
+    0xd101_03ff,
+    0x5280_0810,
+    0xcb30_63ff,
+    0xd65f_03c0,
+];
+/// Measurements per `prologue` run.
+const PROLOGUE_REPEATS: u64 = 64;
 /// Operations in one `hazard-ops` trace.
 const HAZARD_OPS: usize = 256;
 /// Operand values are 32-bit words.
@@ -40,13 +62,17 @@ const LOW_WORD: u64 = 0xffff_ffff;
 macro_rules! workloads {
     ($m:ident, $s:ident) => {
         mod $m {
-            use super::{HAZARD_OPS, IMSIC, JH7110, LOW_WORD, RP2040, UART};
+            use super::{
+                ARM_PROLOGUE, HAZARD_OPS, IMSIC, JH7110, LOW_WORD, PROLOGUE_REPEATS, RP2040, UART,
+                X86_PROLOGUE,
+            };
             use std::sync::OnceLock;
             use $s::aia::{AplicDomain, ISEL_EIE0, ImsicFile};
             use $s::dtb::{DeviceTree, MemRange, Platform};
             use $s::hazard::{MmioOp, check_ops};
             use $s::intc::{Ctl, Privilege, RiscvIntc};
             use $s::ledger::Ledger;
+            use $s::prologue::{measure_aarch64, measure_x86_64};
             use $s::svd::DeviceModel;
 
             pub fn dtb_parse(_: u64) -> u64 {
@@ -107,6 +133,19 @@ macro_rules! workloads {
                     let idc = (x >> 8) & 1;
                     acc += u64::from(d.read32(base + 0x4000 + 32 * idc + 0x1c).unwrap());
                     acc += u64::from(d.idc_asserted(idc as usize));
+                }
+                acc
+            }
+
+            pub fn prologue(seed: u64) -> u64 {
+                let arm: Vec<u8> = ARM_PROLOGUE.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut acc = 0u64;
+                for k in 0..PROLOGUE_REPEATS {
+                    let cut = ((seed + k) % 3) as usize;
+                    let x = measure_x86_64(&X86_PROLOGUE[cut..]);
+                    let a = measure_aarch64(&arm);
+                    acc += u64::from(x.total().unwrap_or(0)) + u64::from(a.total().unwrap_or(0));
+                    acc += u64::from(x.instructions) + u64::from(a.instructions);
                 }
                 acc
             }
@@ -178,7 +217,7 @@ workloads!(port_build, vesper_silicon);
 
 type Work = fn(u64) -> u64;
 
-const WORKLOADS: [(&str, Work, Work); 6] = [
+const WORKLOADS: [(&str, Work, Work); 7] = [
     ("dtb-parse", rust_build::dtb_parse, port_build::dtb_parse),
     (
         "dtb-platform",
@@ -192,6 +231,7 @@ const WORKLOADS: [(&str, Work, Work); 6] = [
         port_build::aplic_direct,
     ),
     ("imsic", rust_build::imsic, port_build::imsic),
+    ("prologue", rust_build::prologue, port_build::prologue),
     ("hazard-ops", rust_build::hazard_ops, port_build::hazard_ops),
 ];
 

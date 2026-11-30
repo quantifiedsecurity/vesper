@@ -9,6 +9,27 @@
 //! caller cross-checks the result against Cranelift's own frame layout and
 //! rejects a mismatch.
 
+// The port-backed measurers of x86_64 and AArch64 (prologue.ves).
+#[cfg(vesper_port)]
+use crate::binding;
+
+#[cfg(vesper_port)]
+mod port {
+    use super::MeasuredPrologue;
+    use crate::binding::repr::Prologue;
+
+    /// The counters the port returns, as the Rust build's struct.
+    pub(super) fn measure(p: Prologue) -> MeasuredPrologue {
+        MeasuredPrologue {
+            call_push_bytes: p.call_push_bytes as u32,
+            frame_record_bytes: p.frame_record_bytes as u32,
+            clobber_push_bytes: p.clobber_push_bytes as u32,
+            sp_sub_bytes: p.sp_sub_bytes as u32,
+            instructions: p.instructions as u32,
+        }
+    }
+}
+
 /// Stack bytes consumed by one activation, measured from machine code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeasuredPrologue {
@@ -37,6 +58,18 @@ impl MeasuredPrologue {
 
 /// x86_64: `push rbp; mov rbp, rsp; sub rsp, imm; mov [rsp+off], reg...`.
 pub fn measure_x86_64(code: &[u8]) -> MeasuredPrologue {
+    #[cfg(vesper_port)]
+    {
+        port::measure(binding::prologue_x86_64(code))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        measure_x86_64_rust(code)
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn measure_x86_64_rust(code: &[u8]) -> MeasuredPrologue {
     let mut m = MeasuredPrologue {
         call_push_bytes: 8,
         frame_record_bytes: 0,
@@ -86,6 +119,7 @@ pub fn measure_x86_64(code: &[u8]) -> MeasuredPrologue {
 
 /// Recognises `mov qword [rsp + disp8/disp32], r64` (with optional REX.R/B)
 /// and `movdqu [rsp + disp], xmm`, the forms Cranelift's x64 clobber save uses.
+#[cfg(not(vesper_port))]
 fn x64_clobber_store_len(b: &[u8]) -> Option<usize> {
     // Integer: REX.W(+R) 89 modrm(sib=rsp) sib=0x24 disp
     let (prefix, body) = match b.first()? {
@@ -110,6 +144,7 @@ fn x64_clobber_store_len(b: &[u8]) -> Option<usize> {
 }
 
 /// modrm with rm=100 (SIB) and SIB=0x24 (base rsp, no index).
+#[cfg(not(vesper_port))]
 fn modrm_rsp_disp(b: &[u8]) -> Option<usize> {
     let modrm = *b.first()?;
     if modrm & 0x07 != 0x04 || *b.get(1)? != 0x24 {
@@ -126,6 +161,18 @@ fn modrm_rsp_disp(b: &[u8]) -> Option<usize> {
 /// AArch64: `[paciasp|bti] stp x29, x30, [sp, #-16]!; mov x29, sp;
 /// stp/str ..., [sp, #-n]!; sub sp, sp, #imm | movz/movk x16 + sub sp, sp, x16`.
 pub fn measure_aarch64(code: &[u8]) -> MeasuredPrologue {
+    #[cfg(vesper_port)]
+    {
+        port::measure(binding::prologue_aarch64(code))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        measure_aarch64_rust(code)
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn measure_aarch64_rust(code: &[u8]) -> MeasuredPrologue {
     let mut m = MeasuredPrologue {
         call_push_bytes: 0,
         frame_record_bytes: 0,

@@ -48,4 +48,9 @@ const EDITS: &[(&str, &str)] = &[
         "if !consume && any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
         "if any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
     ),
+    // prologue.ves: `mov rbp, rsp` is skipped one byte short.
+    (
+        "i = wrapping_add(i, MOV_RBP_RSP_LEN);",
+        "i = wrapping_add(i, 2);",
+    ),
 ];

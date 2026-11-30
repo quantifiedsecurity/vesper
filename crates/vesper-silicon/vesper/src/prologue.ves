@@ -1,0 +1,302 @@
+// Module prologue of @vesper/silicon (see lib.ves): the x86_64 and AArch64
+// prologue measurers of src/prologue.rs (`measure_x86_64`,
+// `measure_aarch64`). Both read the machine code Cranelift emitted and sum
+// every stack-pointer decrement up to the first instruction that is not
+// part of a recognised prologue, in the Rust build's order and with its
+// saturating u32 sums.
+
+use self::Prologue;
+
+const U32_MAX: u64 = 4294967295;
+const BYTE_MASK: u64 = 255;
+const NO_BYTE: u64 = 256;
+const NO_LEN: u64 = 18446744073709551615;
+
+// x86_64 encodings.
+const X64_RETURN_ADDRESS_BYTES: u64 = 8;
+const X64_PUSH_BYTES: u64 = 8;
+const ENDBR64_LEN: u64 = 4;
+const ENDBR64_OP_2: u64 = 0x1e;
+const ENDBR64_OP_3: u64 = 0xfa;
+const MOV_RBP_RSP_MODRM: u64 = 0xe5;
+const OP_PUSH_RBP: u64 = 0x55;
+const MOV_RBP_RSP_LEN: u64 = 3;
+const SUB_RSP_IMM8_LEN: u64 = 4;
+const SUB_RSP_IMM32_LEN: u64 = 7;
+const SUB_RSP_PREFIX_0: u64 = 0x48;
+const SUB_RSP_IMM8_OP: u64 = 0x83;
+const SUB_RSP_IMM32_OP: u64 = 0x81;
+const SUB_RSP_MODRM: u64 = 0xec;
+const REX_W: u64 = 0x48;
+const REX_WR: u64 = 0x4c;
+const REX_R: u64 = 0x44;
+const PREFIX_F3: u64 = 0xf3;
+const OP_MOV_STORE: u64 = 0x89;
+const OP_TWO_BYTE: u64 = 0x0f;
+const OP_MOVDQU_STORE: u64 = 0x7f;
+const MODRM_RM_MASK: u64 = 7;
+const MODRM_RM_SIB: u64 = 4;
+const SIB_RSP: u64 = 0x24;
+const SIGN_BIT_8: u64 = 128;
+const SIGN_BIT_32: u64 = 2147483648;
+
+fn sat32(n: u64) -> u64 {
+    if n > U32_MAX { U32_MAX } else { n }
+}
+
+// The byte at `i`, or NO_BYTE past the end.
+fn at(in code: Slice[u8], i: u64) -> u64 {
+    match code.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => NO_BYTE,
+    }
+}
+
+// Whether `code[i..]` starts with the bytes `a b c` (`n` of them, 3 or 4).
+fn starts3(in code: Slice[u8], i: u64, a: u64, b: u64, c: u64) -> bool {
+    at(in code, i) == a
+        && at(in code, wrapping_add(i, 1)) == b
+        && at(in code, wrapping_add(i, 2)) == c
+}
+
+fn le32(in code: Slice[u8], i: u64) -> u64 {
+    at(in code, i)
+        | (at(in code, wrapping_add(i, 1)) << 8)
+        | (at(in code, wrapping_add(i, 2)) << 16)
+        | (at(in code, wrapping_add(i, 3)) << 24)
+}
+
+// x64_modrm_rsp_disp at `i` with `len` bytes left: the length of
+// `modrm 24 disp`, or NO_LEN.
+fn modrm_rsp_disp(in code: Slice[u8], i: u64, len: u64) -> u64 {
+    let modrm = at(in code, i);
+    if modrm == NO_BYTE || (modrm & MODRM_RM_MASK) != MODRM_RM_SIB {
+        return NO_LEN;
+    }
+    if at(in code, wrapping_add(i, 1)) != SIB_RSP {
+        return NO_LEN;
+    }
+    let mode = modrm >> 6;
+    if mode == 0 {
+        2
+    } else if mode == 1 {
+        if len >= 3 { 3 } else { NO_LEN }
+    } else if mode == 2 {
+        if len >= 6 { 6 } else { NO_LEN }
+    } else {
+        NO_LEN
+    }
+}
+
+// x64_clobber_store_len of `code[i..]` (`len` bytes): the instruction length
+// of `mov [rsp + disp], r64` or `movdqu [rsp + disp], xmm`, or NO_LEN.
+fn clobber_store_len(in code: Slice[u8], i: u64, len: u64) -> u64 {
+    let first = at(in code, i);
+    if first == REX_W || first == REX_WR {
+        if at(in code, wrapping_add(i, 1)) != OP_MOV_STORE {
+            return NO_LEN;
+        }
+        let l = modrm_rsp_disp(in code, wrapping_add(i, 2), wrapping_sub(len, 2));
+        if l == NO_LEN {
+            return NO_LEN;
+        }
+        return wrapping_add(2, l);
+    }
+    if first == PREFIX_F3 {
+        let mut k: u64 = 1;
+        if at(in code, wrapping_add(i, 1)) == REX_R {
+            k = 2;
+        }
+        if at(in code, wrapping_add(i, k)) != OP_TWO_BYTE {
+            return NO_LEN;
+        }
+        if at(in code, wrapping_add(i, wrapping_add(k, 1))) != OP_MOVDQU_STORE {
+            return NO_LEN;
+        }
+        let l = modrm_rsp_disp(
+            in code,
+            wrapping_add(i, wrapping_add(k, 2)),
+            wrapping_sub(len, wrapping_add(k, 2))
+        );
+        if l == NO_LEN {
+            return NO_LEN;
+        }
+        return wrapping_add(wrapping_add(k, 2), l);
+    }
+    NO_LEN
+}
+
+pub fn m_measure_x86_64(in code: Slice[u8]) -> Prologue {
+    let total = code.len();
+    let mut frame: u64 = 0;
+    let mut sub: u64 = 0;
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        let left = if i >= total {
+            0
+        } else {
+            wrapping_sub(total, i)
+        };
+        if at(in code, i) == PREFIX_F3
+            && at(in code, wrapping_add(i, 1)) == OP_TWO_BYTE
+            && at(in code, wrapping_add(i, 2)) == ENDBR64_OP_2
+            && at(in code, wrapping_add(i, 3)) == ENDBR64_OP_3
+        {
+            i = wrapping_add(i, ENDBR64_LEN);
+        } else if at(in code, i) == OP_PUSH_RBP {
+            frame = sat32(wrapping_add(frame, X64_PUSH_BYTES));
+            i = wrapping_add(i, 1);
+        } else if starts3(in code, i, REX_W, OP_MOV_STORE, MOV_RBP_RSP_MODRM) {
+            i = wrapping_add(i, MOV_RBP_RSP_LEN);
+        } else if left >= SUB_RSP_IMM8_LEN
+            && starts3(in code, i, SUB_RSP_PREFIX_0, SUB_RSP_IMM8_OP, SUB_RSP_MODRM)
+        {
+            let imm = at(in code, wrapping_add(i, 3));
+            if imm >= SIGN_BIT_8 {
+                break;
+            }
+            sub = sat32(wrapping_add(sub, imm));
+            i = wrapping_add(i, SUB_RSP_IMM8_LEN);
+        } else if left >= SUB_RSP_IMM32_LEN
+            && starts3(in code, i, SUB_RSP_PREFIX_0, SUB_RSP_IMM32_OP, SUB_RSP_MODRM)
+        {
+            let imm = le32(in code, wrapping_add(i, 3));
+            if imm >= SIGN_BIT_32 {
+                break;
+            }
+            sub = sat32(wrapping_add(sub, imm));
+            i = wrapping_add(i, SUB_RSP_IMM32_LEN);
+        } else {
+            let l = clobber_store_len(in code, i, left);
+            if l == NO_LEN {
+                break;
+            }
+            i = wrapping_add(i, l);
+        }
+        count = wrapping_add(count, 1);
+    }
+    Prologue {
+        call_push_bytes: X64_RETURN_ADDRESS_BYTES,
+        frame_record_bytes: frame,
+        clobber_push_bytes: 0,
+        sp_sub_bytes: sub,
+        instructions: count
+    }
+}
+
+// AArch64 encodings (instruction words and masks).
+const INSN_BYTES: u64 = 4;
+const PACIASP: u64 = 0xd503233f;
+const PACIBSP: u64 = 0xd503237f;
+const BTI_MASK: u64 = 0xffffff3f;
+const BTI: u64 = 0xd503241f;
+const STP_FP_LR_PRE: u64 = 0xa9bf7bfd;
+const FRAME_RECORD_BYTES: u64 = 16;
+const MOV_FP_SP: u64 = 0x910003fd;
+const STP_PRE_MASK: u64 = 0xffc00000;
+const STP_X_PRE: u64 = 0xa9800000;
+const STP_D_PRE: u64 = 0x6d800000;
+const STR_PRE_MASK: u64 = 0xffe00c00;
+const STR_X_PRE: u64 = 0xf8000c00;
+const STR_D_PRE: u64 = 0xfc000c00;
+const SUB_SP_MASK: u64 = 0xff800000;
+const SUB_SP_IMM: u64 = 0xd1000000;
+const MOVZ_MASK: u64 = 0x7f80001f;
+const MOVZ_X16: u64 = 0x52800010;
+const MOVK_X16: u64 = 0x72800010;
+const SUB_SP_X16: u64 = 0xcb3063ff;
+const REG_SP: u64 = 31;
+const REG_MASK: u64 = 31;
+const IMM7_MASK: u64 = 0x7f;
+const IMM7_SIGN: u64 = 0x40;
+const IMM7_RANGE: u64 = 0x80;
+const IMM7_SCALE: u64 = 8;
+const IMM9_MASK: u64 = 0x1ff;
+const IMM9_SIGN: u64 = 0x100;
+const IMM9_RANGE: u64 = 0x200;
+const IMM12_MASK: u64 = 0xfff;
+const IMM16_MASK: u64 = 0xffff;
+const IMM12_SHIFT_BIT: u64 = 22;
+const IMM12_SHIFT: u64 = 12;
+const HW_MASK: u64 = 3;
+const HW_BITS: u64 = 16;
+
+pub fn m_measure_aarch64(in code: Slice[u8]) -> Prologue {
+    let words = code.len() / INSN_BYTES;
+    let mut frame: u64 = 0;
+    let mut clobber: u64 = 0;
+    let mut sub: u64 = 0;
+    let mut count: u64 = 0;
+    let mut x16_known = false;
+    let mut x16: u64 = 0;
+    for k in 0..words {
+        let w = le32(in code, wrapping_mul(k, INSN_BYTES));
+        let rn = (w >> 5) & REG_MASK;
+        if w == PACIASP || w == PACIBSP || (w & BTI_MASK) == BTI {} else if w == STP_FP_LR_PRE {
+            frame = sat32(wrapping_add(frame, FRAME_RECORD_BYTES));
+        } else if w == MOV_FP_SP {} else if (w & STP_PRE_MASK) == STP_X_PRE
+            || (w & STP_PRE_MASK) == STP_D_PRE
+        {
+            if rn != REG_SP {
+                break;
+            }
+            let imm7 = (w >> 15) & IMM7_MASK;
+            if (imm7 & IMM7_SIGN) == 0 {
+                break;
+            }
+            clobber = sat32(wrapping_add(
+                clobber,
+                wrapping_mul(wrapping_sub(IMM7_RANGE, imm7), IMM7_SCALE)
+            ));
+        } else if (w & STR_PRE_MASK) == STR_X_PRE || (w & STR_PRE_MASK) == STR_D_PRE {
+            if rn != REG_SP {
+                break;
+            }
+            let imm9 = (w >> 12) & IMM9_MASK;
+            if (imm9 & IMM9_SIGN) == 0 {
+                break;
+            }
+            clobber = sat32(wrapping_add(clobber, wrapping_sub(IMM9_RANGE, imm9)));
+        } else if (w & SUB_SP_MASK) == SUB_SP_IMM && rn == REG_SP && (w & REG_MASK) == REG_SP {
+            let imm12 = (w >> 10) & IMM12_MASK;
+            let shift = if ((w >> IMM12_SHIFT_BIT) & 1) == 1 {
+                IMM12_SHIFT
+            } else {
+                0
+            };
+            sub = sat32(wrapping_add(sub, wrapping_shl_u64(imm12, wrapping_u32(shift))));
+        } else if (w & MOVZ_MASK) == MOVZ_X16 {
+            let hw = (w >> 21) & HW_MASK;
+            x16 = wrapping_shl_u64((w >> 5) & IMM16_MASK, wrapping_u32(wrapping_mul(HW_BITS, hw)));
+            x16_known = true;
+        } else if (w & MOVZ_MASK) == MOVK_X16 {
+            let hw = (w >> 21) & HW_MASK;
+            if !x16_known {
+                break;
+            }
+            let at_hw = wrapping_mul(HW_BITS, hw);
+            let keep = ~wrapping_shl_u64(IMM16_MASK, wrapping_u32(at_hw));
+            x16 = (x16 & keep) | wrapping_shl_u64((w >> 5) & IMM16_MASK, wrapping_u32(at_hw));
+        } else if w == SUB_SP_X16 {
+            if !x16_known {
+                break;
+            }
+            x16_known = false;
+            if x16 > U32_MAX {
+                break;
+            }
+            sub = sat32(wrapping_add(sub, x16));
+        } else {
+            break;
+        }
+        count = wrapping_add(count, 1);
+    }
+    Prologue {
+        call_push_bytes: 0,
+        frame_record_bytes: frame,
+        clobber_push_bytes: clobber,
+        sp_sub_bytes: sub,
+        instructions: count
+    }
+}

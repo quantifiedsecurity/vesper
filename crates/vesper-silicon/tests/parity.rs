@@ -908,3 +908,103 @@ fn hazard_traces_match() {
     eprintln!("{total} hazard findings compared");
     assert!(total > 500, "only {total} findings");
 }
+
+// ------------------------------------------------------------------ prologue
+
+/// Random code buffers per architecture.
+const PROLOGUE_BUFFERS: u64 = 4000;
+/// Most pieces in one random buffer.
+const PROLOGUE_PIECES: u64 = 10;
+/// One piece in this many is raw noise bytes.
+const PROLOGUE_NOISE_ONE_IN: u64 = 6;
+
+/// Byte sequences of the x86_64 prologue forms and near misses.
+fn x86_piece(seed: &mut u64, out: &mut Vec<u8>) {
+    let r = rng(seed);
+    let disp = (r >> 16) as u8;
+    match r % 12 {
+        0 => out.extend([0xf3, 0x0f, 0x1e, 0xfa]),
+        1 => out.push(0x55),
+        2 => out.extend([0x48, 0x89, 0xe5]),
+        3 => out.extend([0x48, 0x83, 0xec, disp]),
+        4 => out.extend([
+            0x48,
+            0x81,
+            0xec,
+            disp,
+            (r >> 24) as u8,
+            (r >> 32) as u8,
+            (r >> 40) as u8,
+        ]),
+        5 => out.extend([0x48, 0x89, 0x44, 0x24, disp]),
+        6 => out.extend([0x4c, 0x89, 0x64, 0x24, disp]),
+        7 => out.extend([0x48, 0x89, 0x84, 0x24, disp, 0, 0, (r >> 24) as u8]),
+        8 => out.extend([0xf3, 0x44, 0x0f, 0x7f, 0x7c, 0x24, disp]),
+        9 => out.extend([0xf3, 0x0f, 0x7f, 0x04, 0x24]),
+        10 => out.extend([0x48, 0x89, 0x04, 0x24]),
+        _ => out.extend((0..1 + (r >> 8) % 6).map(|k| (r >> (k * 8)) as u8)),
+    }
+}
+
+/// Instruction words of the AArch64 prologue forms, with random operands.
+fn arm_word(seed: &mut u64) -> u32 {
+    let r = rng(seed);
+    let imm = (r >> 8) as u32;
+    let rn = if r.is_multiple_of(5) {
+        (r >> 40) as u32 & 31
+    } else {
+        31
+    };
+    match r % 14 {
+        0 => 0xd503_233f,
+        1 => 0xd503_237f,
+        2 => 0xd503_241f | ((imm & 3) << 6),
+        3 => 0xa9bf_7bfd,
+        4 => 0x9100_03fd,
+        5 => 0xa980_0000 | ((imm & 0x7f) << 15) | (rn << 5) | (imm >> 24 & 31),
+        6 => 0x6d80_0000 | ((imm & 0x7f) << 15) | (rn << 5),
+        7 => 0xf800_0c00 | ((imm & 0x1ff) << 12) | (rn << 5),
+        8 => 0xfc00_0c00 | ((imm & 0x1ff) << 12) | (rn << 5),
+        9 => 0xd100_03ff | ((imm & 0x7ff) << 10) | (imm >> 20 & 1) << 22,
+        10 => 0x5280_0010 | ((imm & 0xffff) << 5) | ((imm >> 20 & 3) << 21),
+        11 => 0x7280_0010 | ((imm & 0xffff) << 5) | ((imm >> 20 & 3) << 21),
+        12 => 0xcb30_63ff,
+        _ => imm,
+    }
+}
+
+#[test]
+fn prologue_measurers_match() {
+    let mut seed = 0x9a01_0610_u64;
+    let mut measured = 0;
+    for _ in 0..PROLOGUE_BUFFERS {
+        let mut x86 = Vec::new();
+        let mut arm = Vec::new();
+        for _ in 0..1 + rng(&mut seed) % PROLOGUE_PIECES {
+            if rng(&mut seed).is_multiple_of(PROLOGUE_NOISE_ONE_IN) {
+                x86.push(rng(&mut seed) as u8);
+            } else {
+                x86_piece(&mut seed, &mut x86);
+            }
+            arm.extend(arm_word(&mut seed).to_le_bytes());
+        }
+        // A buffer cut mid-instruction.
+        if rng(&mut seed).is_multiple_of(4) {
+            x86.truncate(x86.len().saturating_sub(1 + (rng(&mut seed) % 3) as usize));
+            arm.truncate(arm.len().saturating_sub((rng(&mut seed) % 4) as usize));
+        }
+        let (px, rx) = (
+            port::prologue::measure_x86_64(&x86),
+            rust::prologue::measure_x86_64(&x86),
+        );
+        assert_eq!(format!("{px:?}"), format!("{rx:?}"), "x86_64 {x86:02x?}");
+        let (pa, ra) = (
+            port::prologue::measure_aarch64(&arm),
+            rust::prologue::measure_aarch64(&arm),
+        );
+        assert_eq!(format!("{pa:?}"), format!("{ra:?}"), "aarch64 {arm:02x?}");
+        measured += u64::from(rx.instructions) + u64::from(ra.instructions);
+    }
+    eprintln!("{measured} prologue instructions compared");
+    assert!(measured > 10_000, "only {measured} instructions");
+}

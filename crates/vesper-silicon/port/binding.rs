@@ -417,6 +417,23 @@ impl Abi for PlicHdr {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prologue { pub call_push_bytes: u64, pub frame_record_bytes: u64, pub clobber_push_bytes: u64, pub sp_sub_bytes: u64, pub instructions: u64 }
+
+impl Abi for Prologue {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.call_push_bytes, &mut out[0..]);
+        Abi::put(&self.frame_record_bytes, &mut out[1..]);
+        Abi::put(&self.clobber_push_bytes, &mut out[2..]);
+        Abi::put(&self.sp_sub_bytes, &mut out[3..]);
+        Abi::put(&self.instructions, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        Prologue { call_push_bytes: Abi::get(&words[0..]), frame_record_bytes: Abi::get(&words[1..]), clobber_push_bytes: Abi::get(&words[2..]), sp_sub_bytes: Abi::get(&words[3..]), instructions: Abi::get(&words[4..]) }
+    }
+}
+
 /// Owned handle of a Vesper `Aplic` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_silicon_Aplic_drop`.
 pub struct Aplic {
@@ -973,6 +990,17 @@ pub mod repr {
         pub en_off: u64,
     }
 
+    /// Mirror of the Vesper copy struct `Prologue` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Prologue {
+        pub call_push_bytes: u64,
+        pub frame_record_bytes: u64,
+        pub clobber_push_bytes: u64,
+        pub sp_sub_bytes: u64,
+        pub instructions: u64,
+    }
+
 }
 
 // The mirror of `AplicHdr` has exactly the Vesper layout.
@@ -1327,6 +1355,37 @@ impl repr::PlicHdr {
     }
 }
 
+// The mirror of `Prologue` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::Prologue>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::Prologue>() == 8);
+    assert!(core::mem::offset_of!(repr::Prologue, call_push_bytes) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::Prologue, frame_record_bytes) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::Prologue, clobber_push_bytes) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::Prologue, sp_sub_bytes) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::Prologue, instructions) == 4 * 8);
+};
+
+// SAFETY: `repr::Prologue` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::Prologue {
+    const WORDS: usize = 5;
+}
+
+impl repr::Prologue {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &Prologue) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> Prologue {
+        <Prologue as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<AiaFault as Abi>::WORDS == 3);
 const _: () = assert!(<AplicHdr as Abi>::WORDS == 20);
@@ -1343,6 +1402,7 @@ const _: () = assert!(<Msi as Abi>::WORDS == 2);
 const _: () = assert!(<MsiCfg as Abi>::WORDS == 8);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<PlicHdr as Abi>::WORDS == 6);
+const _: () = assert!(<Prologue as Abi>::WORDS == 5);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
@@ -1441,6 +1501,8 @@ unsafe extern "C" {
     fn vesper_silicon_imsic_top(f: *mut u64) -> i64;
     fn vesper_silicon_imsic_topei(f: *mut u64) -> i64;
     fn vesper_silicon_msi_address(c: *mut u64, supervisor: i64, hart: i64, guest: i64) -> i64;
+    fn vesper_silicon_prologue_aarch64(result: *mut u64, code: *mut u64) -> i64;
+    fn vesper_silicon_prologue_x86_64(result: *mut u64, code: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `silicon`.
@@ -2359,6 +2421,26 @@ pub fn msi_address(c: &repr::MsiCfg, supervisor: bool, hart: u64, guest: u64) ->
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_silicon_msi_address((c as *const repr::MsiCfg).cast_mut().cast::<u64>(), supervisor as i64, hart as i64, guest as i64) };
     raw as u64
+}
+
+/// Calls `prologue_aarch64` of the Vesper library `silicon` (`vesper_silicon_prologue_aarch64`).
+pub fn prologue_aarch64(code: &[u8]) -> repr::Prologue {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_silicon_prologue_aarch64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(code, |view_code| unsafe { vesper_silicon_prologue_aarch64(result.as_mut_ptr(), view_code) });
+    vesper_port_abi::mirror_from_words::<repr::Prologue>(&result[0..])
+}
+
+/// Calls `prologue_x86_64` of the Vesper library `silicon` (`vesper_silicon_prologue_x86_64`).
+pub fn prologue_x86_64(code: &[u8]) -> repr::Prologue {
+    let mut result = [0u64; 5];
+    // SAFETY: `vesper_silicon_prologue_x86_64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(code, |view_code| unsafe { vesper_silicon_prologue_x86_64(result.as_mut_ptr(), view_code) });
+    vesper_port_abi::mirror_from_words::<repr::Prologue>(&result[0..])
 }
 
 impl Aplic {
