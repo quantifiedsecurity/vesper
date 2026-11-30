@@ -156,12 +156,19 @@ enum LoanStepKind: _ {
     Field = 0,
     Interval = 1,
     UnknownIndex = 2,
+    // A range whose bounds are not both literals; names shared between one
+    // range's end and another's start still prove the two disjoint (§13).
+    NamedInterval = 3,
 }
 
 copy struct LoanStep {
     kind: u8,
     start: u64,
     end: u64,
+    // For `NamedInterval`: the name symbol of each bound, or NONE64 when the
+    // bound is not a bare name. `start`/`end` hold literal bounds or NONE64.
+    start_name: u64,
+    end_name: u64,
 }
 
 copy struct CatchFrame {
@@ -532,7 +539,13 @@ fn place_root(in a: Ast, id: u64) -> u32 {
 }
 
 fn loan_field(symbol: u32) -> LoanStep {
-    LoanStep { kind: LoanStepKind::Field, start: w(symbol), end: 0 }
+    LoanStep {
+        kind: LoanStepKind::Field,
+        start: w(symbol),
+        end: 0,
+        start_name: NONE64,
+        end_name: NONE64
+    }
 }
 
 fn literal_index(value: Ex) -> u64 {
@@ -543,20 +556,59 @@ fn literal_index(value: Ex) -> u64 {
     }
 }
 
+fn bound_name(value: Ex) -> u64 {
+    if value.kind == X_NAME {
+        w(n32(value.a))
+    } else {
+        NONE64
+    }
+}
+
 fn loan_index(in names: Names, in a: Ast, value: Ex) -> LoanStep {
     if value.kind == X_BINARY && names.spells(n32(value.a), in "..".as_bytes()) {
-        let start = literal_index(a.ex(value.b));
-        let end = literal_index(a.ex(value.c));
+        let low = a.ex(value.b);
+        let high = a.ex(value.c);
+        let start = literal_index(low);
+        let end = literal_index(high);
         if start < end && end != NONE64 {
-            return LoanStep { kind: LoanStepKind::Interval, start: start, end: end };
+            return LoanStep {
+                kind: LoanStepKind::Interval,
+                start: start,
+                end: end,
+                start_name: NONE64,
+                end_name: NONE64
+            };
+        }
+        let start_name = bound_name(low);
+        let end_name = bound_name(high);
+        if start_name != NONE64 || end_name != NONE64 {
+            return LoanStep {
+                kind: LoanStepKind::NamedInterval,
+                start: start,
+                end: end,
+                start_name: start_name,
+                end_name: end_name
+            };
         }
     } else {
         let index = literal_index(value);
         if index != NONE64 {
-            return LoanStep { kind: LoanStepKind::Interval, start: index, end: inc(index) };
+            return LoanStep {
+                kind: LoanStepKind::Interval,
+                start: index,
+                end: inc(index),
+                start_name: NONE64,
+                end_name: NONE64
+            };
         }
     }
-    LoanStep { kind: LoanStepKind::UnknownIndex, start: 0, end: 0 }
+    LoanStep {
+        kind: LoanStepKind::UnknownIndex,
+        start: 0,
+        end: 0,
+        start_name: NONE64,
+        end_name: NONE64
+    }
 }
 
 fn argument_place(in names: Names, in a: Ast, id: u64, inout path: ChunkSeq[LoanStep]) -> u32 {
@@ -592,6 +644,24 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
     }
 }
 
+// Whether `first` ends where `second` starts or before: a shared bound name
+// (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
+fn named_ends_before(first: LoanStep, second: LoanStep) -> bool {
+    (first.end_name != NONE64 && first.end_name == second.start_name)
+        || (first.end != NONE64 && second.start != NONE64 && first.end <= second.start)
+}
+
+// The same range: each bound is known (a literal or a name) and equal.
+fn same_named_interval(left: LoanStep, right: LoanStep) -> bool {
+    let known = (left.start != NONE64 || left.start_name != NONE64)
+        && (left.end != NONE64 || left.end_name != NONE64);
+    known
+        && left.start == right.start
+        && left.end == right.end
+        && left.start_name == right.start_name
+        && left.end_name == right.end_name
+}
+
 fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
     let count = if path.len() < loan.count {
         path.len()
@@ -609,6 +679,13 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
             if left.kind == LoanStepKind::Field {
                 if left.start != right.start {
                     return false;
+                }
+            } else if left.kind == LoanStepKind::NamedInterval {
+                if named_ends_before(left, right) || named_ends_before(right, left) {
+                    return false;
+                }
+                if !same_named_interval(left, right) {
+                    return true;
                 }
             } else {
                 if left.end <= right.start || right.end <= left.start {
