@@ -1,0 +1,344 @@
+use self::{valid_proto_field_number};
+use self::proto_interop::{scan, read_varint, MAX_WIRE_BYTES};
+use self::proto_bytes::{ByteRange, valid_utf8, write_field, LENGTH_WIRE_TYPE};
+
+pub copy enum ByteKind {
+    TextValue,
+    BinaryValue
+}
+pub copy struct ByteField {
+    pub number: u64,
+    pub kind: ByteKind
+}
+
+// Each present range points into the same wire input passed to decode; callers
+// must retain that input for the lifetime of the returned ranges.
+pub struct DecodedBytes {
+    pub values: ChunkSeq[Option[ByteRange]],
+    pub unknown: ChunkSeq[u8],
+}
+
+fn numbers(in schema: Slice[ByteField], max_known: u64) -> Option[ChunkSeq[u64]] {
+    if schema.len() > max_known {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    let mut previous: u64 = 0;
+    for item in schema {
+        if item.number <= previous || !valid_proto_field_number(item.number) {
+            return Option::None;
+        }
+        previous = item.number;
+        result.push(item.number);
+    }
+    Option::Some(result)
+}
+
+// Accept interoperable non-minimal key and length varints. A later matching
+// occurrence replaces an earlier one; mismatched wire types stay unknown.
+pub fn decode(
+    in bytes: Slice[u8],
+    in schema: Slice[ByteField],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64,
+    max_value_bytes: u64,
+    max_unknown_bytes: u64
+) -> Option[DecodedBytes] {
+    let descriptor = match numbers(in schema, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let fields = match scan(in bytes, in descriptor.as_slice(), max_bytes, max_fields, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut values = ChunkSeq::new[Option[ByteRange]]();
+    values.resize(schema.len(), Option::None);
+    let mut unknown = ChunkSeq::new[u8]();
+    for field in fields.as_slice() {
+        let mut handled = false;
+        for index in 0..schema.len() {
+            let item = match schema.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if item.number == field.number && field.wire_type == LENGTH_WIRE_TYPE {
+                let key = match read_varint(in bytes, field.start) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                let length = match read_varint(in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if length.next > field.end
+                    || length.value > max_value_bytes
+                    || length.value != wrapping_sub(field.end, length.next)
+                {
+                    return Option::None;
+                }
+                if item.kind == ByteKind::TextValue
+                    && !valid_utf8(in bytes[length.next..field.end])
+                {
+                    return Option::None;
+                }
+                let range = ByteRange { start: length.next, end: field.end };
+                if !values.try_set(index, Option::Some(range)) {
+                    return Option::None;
+                }
+                handled = true;
+                break;
+            }
+        }
+        if !handled {
+            let size = wrapping_sub(field.end, field.start);
+            if unknown.len() > max_unknown_bytes
+                || size > wrapping_sub(max_unknown_bytes, unknown.len())
+            {
+                return Option::None;
+            }
+            unknown.extend(in bytes[field.start..field.end]);
+        }
+    }
+    Option::Some(DecodedBytes { values: values, unknown: unknown })
+}
+
+// Ranges index `data`; the output uses minimal framing while preserving the
+// supplied unknown bytes. Matching known length-delimited tags are rejected
+// from unknown bytes to prevent a later occurrence overriding known values.
+pub fn encode(
+    in data: Slice[u8],
+    in schema: Slice[ByteField],
+    in values: Slice[Option[ByteRange]],
+    in unknown: Slice[u8],
+    max_bytes: u64,
+    max_fields: u64,
+    max_known: u64,
+    max_value_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if schema.len() != values.len() {
+        return Option::None;
+    }
+    let descriptor = match numbers(in schema, max_known) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let mut output = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    for index in 0..schema.len() {
+        let item = match schema.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let value = match values.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        match value {
+            Option::Some(range) => {
+                if range.start > range.end
+                    || range.end > data.len()
+                    || wrapping_sub(range.end, range.start) > max_value_bytes
+                    || count >= max_fields
+                {
+                    return Option::None;
+                }
+                count = wrapping_add(count, 1);
+                if output.len() > max_bytes {
+                    return Option::None;
+                }
+                let field = match write_field(
+                    item.number,
+                    in data[range.start..range.end],
+                    wrapping_sub(max_bytes, output.len()),
+                    item.kind == ByteKind::TextValue
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                output.extend(in field.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    if output.len() > MAX_WIRE_BYTES
+        || unknown.len() > wrapping_sub(MAX_WIRE_BYTES, output.len())
+        || unknown.len() > wrapping_sub(max_bytes, output.len())
+    {
+        return Option::None;
+    }
+    let fields = match scan(
+        in unknown,
+        in descriptor.as_slice(),
+        max_bytes,
+        wrapping_sub(max_fields, count),
+        max_known
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in fields.as_slice() {
+        if field.known && field.wire_type == LENGTH_WIRE_TYPE {
+            return Option::None;
+        }
+    }
+    output.extend(in unknown);
+    Option::Some(output)
+}
+
+test {
+    fn test_limits_and_invalid_descriptors() -> bool {
+        let mut schema = ChunkSeq::new[ByteField]();
+        schema.push(ByteField { number: 1, kind: ByteKind::BinaryValue });
+        let mut wire = ChunkSeq::new[u8]();
+        wire.push(10);
+        wire.push(2);
+        wire.push(97);
+        wire.push(98);
+        if decode(in wire.as_slice(), in schema.as_slice(), 4, 1, 1, 1, 0) != Option::None {
+            return false;
+        }
+        let mut values = ChunkSeq::new[Option[ByteRange]]();
+        values.push(Option::Some(ByteRange { start: 2, end: 4 }));
+        let empty = ChunkSeq::new[u8]();
+        if encode(
+            in wire.as_slice(),
+            in schema.as_slice(),
+            in values.as_slice(),
+            in empty.as_slice(),
+            4,
+            1,
+            1,
+            1
+        )
+            != Option::None
+        {
+            return false;
+        }
+        let invalid = ByteRange { start: 3, end: 5 };
+        if !values.try_set(0, Option::Some(invalid)) {
+            return false;
+        }
+        if encode(
+            in wire.as_slice(),
+            in schema.as_slice(),
+            in values.as_slice(),
+            in empty.as_slice(),
+            4,
+            1,
+            1,
+            2
+        )
+            != Option::None
+        {
+            return false;
+        }
+        schema.push(ByteField { number: 1, kind: ByteKind::TextValue });
+        decode(in empty.as_slice(), in schema.as_slice(), 0, 0, 2, 0, 0) == Option::None
+    }
+    fn test_bytes_and_text_preserve_empty_and_unknown_fields() -> bool {
+        let mut schema = ChunkSeq::new[ByteField]();
+        schema.push(ByteField { number: 1, kind: ByteKind::TextValue });
+        schema.push(ByteField { number: 2, kind: ByteKind::BinaryValue });
+        let mut wire = ChunkSeq::new[u8]();
+        wire.push(138);
+        wire.push(0);
+        wire.push(129);
+        wire.push(0);
+        wire.push(97);
+        wire.push(10);
+        wire.push(0); // last text occurrence is explicitly empty
+        wire.push(18);
+        wire.push(1);
+        wire.push(255);
+        wire.push(8);
+        wire.push(5); // known number with mismatched wire type
+        let decoded = match decode(in wire.as_slice(), in schema.as_slice(), 16, 4, 2, 1, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let text = match decoded.values.try_get(0) {
+            Option::Some(Option::Some(value)) => value,
+            _ => return false
+        };
+        let bytes = match decoded.values.try_get(1) {
+            Option::Some(Option::Some(value)) => value,
+            _ => return false
+        };
+        if text.start != text.end
+            || wrapping_sub(bytes.end, bytes.start) != 1
+            || decoded.unknown.len() != 2
+        {
+            return false;
+        }
+        let output = match encode(
+            in wire.as_slice(),
+            in schema.as_slice(),
+            in decoded.values.as_slice(),
+            in decoded.unknown.as_slice(),
+            16,
+            3,
+            2,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut expected = ChunkSeq::new[u8]();
+        expected.push(10);
+        expected.push(0);
+        expected.push(18);
+        expected.push(1);
+        expected.push(255);
+        expected.push(8);
+        expected.push(5);
+        output.as_slice().eq(in expected.as_slice())
+    }
+
+    fn test_rejects_bad_utf8_ranges_and_unknown_smuggling() -> bool {
+        let mut schema = ChunkSeq::new[ByteField]();
+        schema.push(ByteField { number: 1, kind: ByteKind::TextValue });
+        let mut bad = ChunkSeq::new[u8]();
+        bad.push(10);
+        bad.push(1);
+        bad.push(255);
+        if decode(in bad.as_slice(), in schema.as_slice(), 3, 1, 1, 1, 0) != Option::None {
+            return false;
+        }
+        let mut values = ChunkSeq::new[Option[ByteRange]]();
+        values.push(Option::Some(ByteRange { start: 2, end: 3 }));
+        let empty = ChunkSeq::new[u8]();
+        if encode(
+            in bad.as_slice(),
+            in schema.as_slice(),
+            in values.as_slice(),
+            in empty.as_slice(),
+            3,
+            1,
+            1,
+            1
+        )
+            != Option::None
+        {
+            return false;
+        }
+        values.clear();
+        values.push(Option::None);
+        let mut smuggled = ChunkSeq::new[u8]();
+        smuggled.push(10);
+        smuggled.push(0);
+        encode(
+            in empty.as_slice(),
+            in schema.as_slice(),
+            in values.as_slice(),
+            in smuggled.as_slice(),
+            2,
+            1,
+            1,
+            1
+        )
+            == Option::None
+            && decode(in bad.as_slice(), in schema.as_slice(), 2, 1, 1, 1, 0) == Option::None
+    }
+}
