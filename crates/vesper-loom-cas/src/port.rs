@@ -16,6 +16,9 @@ use crate::tree::{EntryKind, MAX_TREE_ENTRIES, Tree};
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
+/// The derivation error enum, which the `@vesper/loom-cas-codec` package defines.
+use binding::vesper__loom_2cas_2codec__DrvErr as DrvErr;
+
 fn word(n: usize) -> u64 {
     n as u64
 }
@@ -245,8 +248,8 @@ fn truncated(value: &str) -> String {
 /// The crate's error for a failed `drv_encode`/`drv_decode`. `label` is the
 /// text of the string an InvalidLabel names (`info2` locates it in a
 /// decoded encoding).
-fn drv_error(e: binding::DrvErr, info: u64, label: impl FnOnce() -> String) -> DerivationError {
-    use binding::DrvErr as E;
+fn drv_error(e: DrvErr, info: u64, label: impl FnOnce() -> String) -> DerivationError {
+    use DrvErr as E;
     let field = || FIELDS[(info >> 32) as usize];
     match e {
         E::BadMagic => DerivationError::BadMagic,
@@ -325,7 +328,7 @@ pub(crate) fn drv_decode(bytes: &[u8]) -> Result<DerivationInputs, DerivationErr
     let (mut info, mut info2) = (0, 0);
     let words = match binding::drv_decode(bytes, &mut info, &mut info2) {
         Ok(w) => w,
-        Err(binding::DrvErr::StringNotUtf8) => {
+        Err(DrvErr::StringNotUtf8) => {
             return Err(DerivationError::InvalidLabel {
                 field: "string",
                 value: name(bytes, info, info2),

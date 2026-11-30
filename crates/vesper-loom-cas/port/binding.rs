@@ -6,7 +6,7 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum DrvErr {
+pub enum vesper__loom_2cas_2codec__DrvErr {
     BadMagic,
     UnsupportedSchema,
     Truncated,
@@ -22,89 +22,89 @@ pub enum DrvErr {
     StringNotUtf8,
 }
 
-impl Abi for DrvErr {
+impl Abi for vesper__loom_2cas_2codec__DrvErr {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            DrvErr::BadMagic => {
+            vesper__loom_2cas_2codec__DrvErr::BadMagic => {
                 out[0] = 0;
             }
-            DrvErr::UnsupportedSchema => {
+            vesper__loom_2cas_2codec__DrvErr::UnsupportedSchema => {
                 out[0] = 1;
             }
-            DrvErr::Truncated => {
+            vesper__loom_2cas_2codec__DrvErr::Truncated => {
                 out[0] = 2;
             }
-            DrvErr::TrailingBytes => {
+            vesper__loom_2cas_2codec__DrvErr::TrailingBytes => {
                 out[0] = 3;
             }
-            DrvErr::SourceOutputDomain => {
+            vesper__loom_2cas_2codec__DrvErr::SourceOutputDomain => {
                 out[0] = 4;
             }
-            DrvErr::UnknownDomain => {
+            vesper__loom_2cas_2codec__DrvErr::UnknownDomain => {
                 out[0] = 5;
             }
-            DrvErr::InvalidLabel => {
+            vesper__loom_2cas_2codec__DrvErr::InvalidLabel => {
                 out[0] = 6;
             }
-            DrvErr::NoInputs => {
+            vesper__loom_2cas_2codec__DrvErr::NoInputs => {
                 out[0] = 7;
             }
-            DrvErr::TooManyEntries => {
+            vesper__loom_2cas_2codec__DrvErr::TooManyEntries => {
                 out[0] = 8;
             }
-            DrvErr::NotSorted => {
+            vesper__loom_2cas_2codec__DrvErr::NotSorted => {
                 out[0] = 9;
             }
-            DrvErr::InvalidObjectId => {
+            vesper__loom_2cas_2codec__DrvErr::InvalidObjectId => {
                 out[0] = 10;
             }
-            DrvErr::StringTooLong => {
+            vesper__loom_2cas_2codec__DrvErr::StringTooLong => {
                 out[0] = 11;
             }
-            DrvErr::StringNotUtf8 => {
+            vesper__loom_2cas_2codec__DrvErr::StringNotUtf8 => {
                 out[0] = 12;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => DrvErr::BadMagic,
-            1 => DrvErr::UnsupportedSchema,
-            2 => DrvErr::Truncated,
-            3 => DrvErr::TrailingBytes,
-            4 => DrvErr::SourceOutputDomain,
-            5 => DrvErr::UnknownDomain,
-            6 => DrvErr::InvalidLabel,
-            7 => DrvErr::NoInputs,
-            8 => DrvErr::TooManyEntries,
-            9 => DrvErr::NotSorted,
-            10 => DrvErr::InvalidObjectId,
-            11 => DrvErr::StringTooLong,
-            12 => DrvErr::StringNotUtf8,
-            tag => panic!("invalid DrvErr tag {tag} from Vesper"),
+            0 => vesper__loom_2cas_2codec__DrvErr::BadMagic,
+            1 => vesper__loom_2cas_2codec__DrvErr::UnsupportedSchema,
+            2 => vesper__loom_2cas_2codec__DrvErr::Truncated,
+            3 => vesper__loom_2cas_2codec__DrvErr::TrailingBytes,
+            4 => vesper__loom_2cas_2codec__DrvErr::SourceOutputDomain,
+            5 => vesper__loom_2cas_2codec__DrvErr::UnknownDomain,
+            6 => vesper__loom_2cas_2codec__DrvErr::InvalidLabel,
+            7 => vesper__loom_2cas_2codec__DrvErr::NoInputs,
+            8 => vesper__loom_2cas_2codec__DrvErr::TooManyEntries,
+            9 => vesper__loom_2cas_2codec__DrvErr::NotSorted,
+            10 => vesper__loom_2cas_2codec__DrvErr::InvalidObjectId,
+            11 => vesper__loom_2cas_2codec__DrvErr::StringTooLong,
+            12 => vesper__loom_2cas_2codec__DrvErr::StringNotUtf8,
+            tag => panic!("invalid vesper__loom_2cas_2codec__DrvErr tag {tag} from Vesper"),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum IdErr {
+pub enum vesper__loom_2cas_2codec__IdErr {
     Invalid,
 }
 
-impl Abi for IdErr {
+impl Abi for vesper__loom_2cas_2codec__IdErr {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            IdErr::Invalid => {
+            vesper__loom_2cas_2codec__IdErr::Invalid => {
                 out[0] = 0;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => IdErr::Invalid,
-            tag => panic!("invalid IdErr tag {tag} from Vesper"),
+            0 => vesper__loom_2cas_2codec__IdErr::Invalid,
+            tag => panic!("invalid vesper__loom_2cas_2codec__IdErr tag {tag} from Vesper"),
         }
     }
 }
@@ -142,9 +142,9 @@ impl<'a> Reader<'a> {
 pub mod repr {
 }
 
-const _: () = assert!(<DrvErr as Abi>::WORDS == 1);
-const _: () = assert!(<IdErr as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__loom_2cas_2codec__DrvErr as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__loom_2cas_2codec__IdErr as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_loom_cas_seq_new(capacity: i64, stride: i64) -> i64;
@@ -204,7 +204,7 @@ pub fn derivation_hash(enc: &[u8]) -> Vec<u8> {
 }
 
 /// Calls `digest_from_hex` of the Vesper library `loom_cas` (`vesper_loom_cas_digest_from_hex`).
-pub fn digest_from_hex(text: &[u8]) -> Result<Vec<u8>, IdErr> {
+pub fn digest_from_hex(text: &[u8]) -> Result<Vec<u8>, vesper__loom_2cas_2codec__IdErr> {
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_loom_cas_digest_from_hex` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -212,13 +212,13 @@ pub fn digest_from_hex(text: &[u8]) -> Result<Vec<u8>, IdErr> {
     let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_loom_cas_digest_from_hex(view_text, fail.as_mut_ptr()) });
     match fail[0] {
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
-        1 => Err(<IdErr as Abi>::get(&fail[1..])),
+        1 => Err(<vesper__loom_2cas_2codec__IdErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_loom_cas_digest_from_hex"),
     }
 }
 
 /// Calls `drv_decode` of the Vesper library `loom_cas` (`vesper_loom_cas_drv_decode`).
-pub fn drv_decode(bytes: &[u8], info: &mut u64, info2: &mut u64) -> Result<Vec<u64>, DrvErr> {
+pub fn drv_decode(bytes: &[u8], info: &mut u64, info2: &mut u64) -> Result<Vec<u64>, vesper__loom_2cas_2codec__DrvErr> {
     let mut arg_info = [0u64; <u64 as Abi>::WORDS];
     Abi::put(&*info, &mut arg_info);
     let mut arg_info2 = [0u64; <u64 as Abi>::WORDS];
@@ -232,13 +232,13 @@ pub fn drv_decode(bytes: &[u8], info: &mut u64, info2: &mut u64) -> Result<Vec<u
     *info2 = <u64 as Abi>::get(&arg_info2);
     match fail[0] {
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }),
-        1 => Err(<DrvErr as Abi>::get(&fail[1..])),
+        1 => Err(<vesper__loom_2cas_2codec__DrvErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_loom_cas_drv_decode"),
     }
 }
 
 /// Calls `drv_encode` of the Vesper library `loom_cas` (`vesper_loom_cas_drv_encode`).
-pub fn drv_encode(domain: u8, has_target: bool, n_options: u64, n_inputs: u64, strs: &[u8], ends: &[u64], ids: &[u8], info: &mut u64) -> Result<Vec<u8>, DrvErr> {
+pub fn drv_encode(domain: u8, has_target: bool, n_options: u64, n_inputs: u64, strs: &[u8], ends: &[u64], ids: &[u8], info: &mut u64) -> Result<Vec<u8>, vesper__loom_2cas_2codec__DrvErr> {
     let mut arg_info = [0u64; <u64 as Abi>::WORDS];
     Abi::put(&*info, &mut arg_info);
     let mut fail = [0u64; 2];
@@ -249,13 +249,13 @@ pub fn drv_encode(domain: u8, has_target: bool, n_options: u64, n_inputs: u64, s
     *info = <u64 as Abi>::get(&arg_info);
     match fail[0] {
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
-        1 => Err(<DrvErr as Abi>::get(&fail[1..])),
+        1 => Err(<vesper__loom_2cas_2codec__DrvErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_loom_cas_drv_encode"),
     }
 }
 
 /// Calls `drv_key` of the Vesper library `loom_cas` (`vesper_loom_cas_drv_key`).
-pub fn drv_key(domain: u8, has_target: bool, n_options: u64, n_inputs: u64, strs: &[u8], ends: &[u64], ids: &[u8], info: &mut u64) -> Result<Vec<u8>, DrvErr> {
+pub fn drv_key(domain: u8, has_target: bool, n_options: u64, n_inputs: u64, strs: &[u8], ends: &[u64], ids: &[u8], info: &mut u64) -> Result<Vec<u8>, vesper__loom_2cas_2codec__DrvErr> {
     let mut arg_info = [0u64; <u64 as Abi>::WORDS];
     Abi::put(&*info, &mut arg_info);
     let mut fail = [0u64; 2];
@@ -266,7 +266,7 @@ pub fn drv_key(domain: u8, has_target: bool, n_options: u64, n_inputs: u64, strs
     *info = <u64 as Abi>::get(&arg_info);
     match fail[0] {
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
-        1 => Err(<DrvErr as Abi>::get(&fail[1..])),
+        1 => Err(<vesper__loom_2cas_2codec__DrvErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_loom_cas_drv_key"),
     }
 }
@@ -299,7 +299,7 @@ pub fn object_digest(domain: u8, kind: u8, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Calls `parse_object_id` of the Vesper library `loom_cas` (`vesper_loom_cas_parse_object_id`).
-pub fn parse_object_id(text: &[u8]) -> Result<Vec<u8>, IdErr> {
+pub fn parse_object_id(text: &[u8]) -> Result<Vec<u8>, vesper__loom_2cas_2codec__IdErr> {
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_loom_cas_parse_object_id` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -307,7 +307,7 @@ pub fn parse_object_id(text: &[u8]) -> Result<Vec<u8>, IdErr> {
     let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_loom_cas_parse_object_id(view_text, fail.as_mut_ptr()) });
     match fail[0] {
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
-        1 => Err(<IdErr as Abi>::get(&fail[1..])),
+        1 => Err(<vesper__loom_2cas_2codec__IdErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_loom_cas_parse_object_id"),
     }
 }

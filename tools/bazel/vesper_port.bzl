@@ -179,8 +179,8 @@ def _vesper_port_object_impl(ctx):
             # A deliberately divergent port: the whole closure copied with its
             # relative layout (path dependencies are relative paths), and
             # the replacements applied to `edit_src`.
-            if ctx.file.edit_src == None or ctx.file.edit_src not in info.srcs:
-                fail("edits on a package need edit_src, one file of the root package")
+            if ctx.file.edit_src == None or ctx.file.edit_src not in inputs:
+                fail("edits on a package need edit_src, one file of the package or its dependencies")
             root = ctx.label.name + "_tree/"
             copies = []
             for f in inputs:
@@ -266,7 +266,7 @@ vesper_port_object = rule(
     attrs = {
         "edit_src": attr.label(
             allow_single_file = [".ves"],
-            doc = "With `package` and `edits`: the root-package file the edits apply to.",
+            doc = "With `package` and `edits`: the file of the package closure the edits apply to.",
         ),
         "edits": attr.string_dict(doc = "Exact text replacements applied to the source first."),
         "library": attr.string(mandatory = True, doc = "Symbol prefix (`vesper_<library>_<fn>`)."),
