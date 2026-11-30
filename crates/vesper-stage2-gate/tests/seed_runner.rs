@@ -453,6 +453,21 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let view = r#"fn main() -> u64 {
+    let mut xs = ChunkSeq[u64]::new();
+    xs.push(41);
+    match (inout xs).try_get_mut(0) {
+        Some(n) => { n = n +% 1; },
+        None => {},
+    }
+    xs.try_get(0).unwrap_or(0)
+}"#;
+        let tiled = r#"tiled(8) copy struct Row { hot v: u64 }
+fn main() -> u64 {
+    let mut xs = TiledSeq[Row]::new();
+    (in xs).push(Row { v: 42 });
+    xs.len()
+}"#;
         for (name, wrong) in [
             (
                 "inherent-receiver",
@@ -461,6 +476,17 @@ fn main() -> u64 {
             (
                 "primitive-receiver",
                 source.replace("(inout values)", "(in values)"),
+            ),
+            (
+                "mutable-element-receiver",
+                view.replace("(inout xs)", "(in xs)"),
+            ),
+            ("tiled-push-receiver", tiled.to_owned()),
+            (
+                "tiled-length-receiver",
+                tiled
+                    .replace("(in xs).push", "(inout xs).push")
+                    .replace("xs.len()", "(sink xs).len()"),
             ),
         ] {
             let error = build(&compiler, &dir, name, &wrong).unwrap_err();

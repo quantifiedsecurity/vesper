@@ -364,7 +364,6 @@ impl Checker<'_> {
             );
             return Some(self.slice_view(base, None, env, span, method == "as_slice_mut"));
         }
-        self.check_receiver_mode(base, op.receiver_pass());
         let arity = match op {
             SeqOp::Len
             | SeqOp::SliceLen
@@ -431,7 +430,9 @@ impl Checker<'_> {
             );
         }
         let loan_base = self.loans.len();
-        self.seq_receiver(base, env, element_view.unwrap_or(op.receiver_pass()));
+        let receiver_pass = element_view.unwrap_or(op.receiver_pass());
+        self.check_receiver_mode(base, receiver_pass);
+        self.seq_receiver(base, env, receiver_pass);
         // The view's source stays borrowed `in` while the arguments are
         // evaluated, so they cannot move or update it.
         if view.is_some()

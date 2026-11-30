@@ -90,6 +90,19 @@ impl Flow<'_, '_> {
         shorthand: bool,
         alternatives: &[(String, String)],
     ) {
+        if let Some(choices) = p.alternatives() {
+            if let Some(((_, first), rest)) = choices.split_first() {
+                let start = env.len();
+                self.pattern_using(first, env, false, alternatives);
+                let end = env.len();
+                let bindings = env[start..end].to_vec();
+                for (_, choice) in rest {
+                    self.pattern_using(choice, env, false, &bindings);
+                    env.truncate(end);
+                }
+            }
+            return;
+        }
         match &p.kind {
             PatternKind::Bind(n) if !n.starts_with(self.sk.mark) && self.slice(&p.span) == n => {
                 let fresh = alternatives
@@ -356,17 +369,10 @@ impl Flow<'_, '_> {
             }
             ExprKind::Match { value, arms } => {
                 self.walk(value, parent, Edge::Always, env)?;
-                // The parser lowers an or-pattern to multiple arms sharing the
-                // same source body. All alternatives introduce the same bindings.
-                for alternatives in arms.chunk_by(|a, b| a.1.span == b.1.span) {
-                    let (p, x) = &alternatives[0];
-                    self.pattern(p, env, false);
-                    self.walk(x, parent, Edge::Branch, env)?;
-                    let bindings = env.split_off(outer);
-                    for (other, _) in &alternatives[1..] {
-                        self.pattern_using(other, env, false, &bindings);
-                        env.truncate(outer);
-                    }
+                for (pattern, body) in arms {
+                    self.pattern(pattern, env, false);
+                    self.walk(body, parent, Edge::Branch, env)?;
+                    env.truncate(outer);
                 }
             }
             ExprKind::Closure { params, body, .. } => {
