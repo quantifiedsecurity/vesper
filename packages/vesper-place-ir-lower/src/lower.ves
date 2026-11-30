@@ -3640,38 +3640,17 @@ fn flush(inout l: L, func: FnR) {
         }
         outgoing.push(token);
     }
-    // Incoming tokens: the edges in source order, each terminator's
-    // targets in order (its block-tagged words), grouped by target.
-    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut edge_starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](inc(block_count));
-    edge_starts.resize(inc(block_count), 0);
+    // Count incoming edges to reserve the right number of pairs per header.
+    let mut incoming: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](block_count);
+    incoming.resize(block_count, 0);
     for block_id in 0..block_count {
         let block_row = bk(in l, block_id);
         for j in block_row.term_start..add(block_row.term_start, block_row.term_count) {
             if u8_at(in l.operand_tags, j) == Tag::Block {
                 let target = sop(in l, j);
-                edges.push(target);
-                edges.push(block_id);
-                let ok = edge_starts.try_set(inc(target), inc(u64_at(in edge_starts, inc(target))));
+                let ok = incoming.try_set(target, inc(u64_at(in incoming, target)));
             }
         }
-    }
-    for block_id in 0..block_count {
-        let ok = edge_starts.try_set(
-            inc(block_id),
-            add(u64_at(in edge_starts, block_id), u64_at(in edge_starts, inc(block_id)))
-        );
-    }
-    let edge_count = edges.len() / 2;
-    let mut edge_fill = copy_words(in edge_starts);
-    let mut edge_src: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](edge_count);
-    edge_src.resize(edge_count, 0);
-    for k in 0..edge_count {
-        let target = u64_at(in edges, wrapping_mul(k, 2));
-        let source = u64_at(in edges, inc(wrapping_mul(k, 2)));
-        let slot = u64_at(in edge_fill, target);
-        let ok = edge_src.try_set(slot, source);
-        let ok2 = edge_fill.try_set(target, inc(slot));
     }
     // The function row.
     let header_start = l.program.ops.len();
@@ -3682,13 +3661,12 @@ fn flush(inout l: L, func: FnR) {
         let block_row = bk(in l, block_id);
         let block_header_start = l.program.ops.len();
         put_p(inout l, block_id, Tag::Raw);
-        let edge_start = u64_at(in edge_starts, block_id);
-        let edge_end = u64_at(in edge_starts, inc(block_id));
-        put_p(inout l, wrapping_sub(edge_end, edge_start), Tag::Raw);
-        for k in edge_start..edge_end {
-            let source = u64_at(in edge_src, k);
-            put_p(inout l, source, Tag::Block);
-            put_p(inout l, u64_at(in outgoing, source), Tag::Raw);
+        let edge_count = u64_at(in incoming, block_id);
+        put_p(inout l, edge_count, Tag::Raw);
+        let ok = incoming.try_set(block_id, l.program.ops.len());
+        for _ in 0..edge_count {
+            put_p(inout l, 0, Tag::Block);
+            put_p(inout l, 0, Tag::Raw);
         }
         put_p(inout l, u64_at(in outgoing, block_id), Tag::Raw);
         if block_row.param == NONE32 {
@@ -3735,6 +3713,23 @@ fn flush(inout l: L, func: FnR) {
             ta: term_start,
             tn: wrapping_sub(l.program.ops.len(), term_start)
         });
+    }
+    // Visit each terminator again to fill the reserved pairs in source order.
+    for block_id in 0..block_count {
+        let block_row = bk(in l, block_id);
+        let token = u64_at(in outgoing, block_id);
+        for j in block_row.term_start..add(block_row.term_start, block_row.term_count) {
+            if u8_at(in l.operand_tags, j) == Tag::Block {
+                let target = sop(in l, j);
+                if target < block_count {
+                    let source_at = u64_at(in incoming, target);
+                    let token_at = inc(source_at);
+                    let source_set = l.program.ops.try_set(source_at, block_id);
+                    let token_set = l.program.ops.try_set(token_at, token);
+                    let cursor_set = incoming.try_set(target, inc(token_at));
+                }
+            }
+        }
     }
     // The trailer: no fip side tables at lowering.
     let trailer_start = l.program.ops.len();
