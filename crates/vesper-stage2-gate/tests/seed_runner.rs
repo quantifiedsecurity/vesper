@@ -783,6 +783,29 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+
+        let primitive = r#"
+fn main() -> u64 {
+    let mut left = 1u64;
+    let mut right = 41u64;
+    swap(inout left, inout right);
+    wrapping_add(in left, in right)
+}
+"#;
+        let missing = primitive.replace("swap(inout left", "swap(left");
+        let error = build(&compiler, &dir, "swap-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 mutating argument needs inout"),
+            "{error}"
+        );
+        let wrong = primitive.replace("wrapping_add(in left", "wrapping_add(sink left");
+        let error = build(&compiler, &dir, "arithmetic-marked", &wrong).unwrap_err();
+        assert!(error.contains("E0308 argument mode"), "{error}");
+        let component = build(&compiler, &dir, "primitive-markers", primitive).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 

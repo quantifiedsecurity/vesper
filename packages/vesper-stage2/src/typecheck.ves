@@ -101,6 +101,9 @@ const LITERAL_PROBE_ROUNDS: u64 = 4;
 const LITERAL_RESERVE: u64 = 1024;
 // `fill(start, end, value)`, Rust's `FillRange`; `copy_within` takes as many.
 const SEQ_FILL_RANGE_ARGS: u64 = 3;
+const SWAP_OPERATION: Str = "swap";
+const REPLACE_OPERATION: Str = "replace";
+const CHUNK_SEQ_FINISH_OPERATION: Str = "ChunkSeq::finish";
 const REPLACE_VALUE_ARG: u64 = 1;
 
 copy struct ConstantTypeFault {
@@ -1811,9 +1814,9 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     if lookup_var(in tc, name) != NONE32 {
         return Option::None;
     }
-    let swap = is_op(in tc, name, in "swap");
-    let replace = is_op(in tc, name, in "replace");
-    let finish = is_op(in tc, name, in "ChunkSeq::finish");
+    let swap = is_op(in tc, name, in SWAP_OPERATION);
+    let replace = is_op(in tc, name, in REPLACE_OPERATION);
+    let finish = is_op(in tc, name, in CHUNK_SEQ_FINISH_OPERATION);
     if !(swap || replace || finish) {
         return Option::None;
     }
@@ -1826,6 +1829,7 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     let first = call_arg_expr(in a, e, 0);
     let first_ty = check_expr(inout tc, in a, first, tc.infer_ty);
     let first_pass = if finish { TyPass::Sink } else { TyPass::Inout };
+    check_argument_mode(inout tc, in a, e, 0, first_pass, first_ty);
     match site {
         Option::Some(site) => check_sugar_resolved_place(inout tc, in a, site, first, first_pass),
         Option::None => {},
@@ -1838,6 +1842,8 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     } else {
         let second = call_arg_expr(in a, e, 1);
         let second_ty = check_expr(inout tc, in a, second, first_ty);
+        let mode = if swap { TyPass::Inout } else { TyPass::Sink };
+        check_argument_mode(inout tc, in a, e, REPLACE_VALUE_ARG, mode, second_ty);
         let pass = if swap {
             TyPass::Inout
         } else {
@@ -2935,6 +2941,8 @@ fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty:
     } else if pass == TyPass::Inout {
         tc.passing_mode_fault = Option::Some((site, PassingFault::MissingInout));
     } else if pass == TyPass::Sink
+        && ty != NONE32
+        && tc.types.kind(ty) != TyKind::Infer
         && call_argument_is_place(in tc, in a, value)
         && projected_argument_pass(inout tc, in a, pass, ty) == TyPass::Sink
     {
@@ -3583,6 +3591,7 @@ fn check_math_call(inout tc: Tc, in a: Ast, e: Ex, callee: Ex, expected: u32) ->
         }
     }
     for i in 0..e.n {
+        check_argument_mode(inout tc, in a, e, i, TyPass::In, ty);
         if i != typed {
             let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, i), ty);
         }
@@ -4859,9 +4868,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let at1 = check_expr(inout tc, in a, av1, tc.infer_ty);
                                 let av0 = call_arg_expr(in a, e, 0);
                                 arg0_ty = check_expr(inout tc, in a, av0, at1);
+                                check_argument_mode(inout tc, in a, e, 0, TyPass::In, arg0_ty);
+                                check_argument_mode(inout tc, in a, e, 1, TyPass::In, at1);
                             } else {
-                                let finish = is_op(in tc, cname, in "ChunkSeq::finish");
-                                let replace = is_op(in tc, cname, in "replace");
+                                let swap = is_op(in tc, cname, in SWAP_OPERATION);
+                                let finish = is_op(in tc, cname, in CHUNK_SEQ_FINISH_OPERATION);
+                                let replace = is_op(in tc, cname, in REPLACE_OPERATION);
                                 for ai in 0..e.n {
                                     let av = call_arg_expr(in a, e, ai);
                                     let mut pt = tc.infer_ty;
@@ -4918,6 +4930,27 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     } else {
                                         check_expr(inout tc, in a, av, pt)
                                     };
+                                    if is_builtin {
+                                        check_argument_mode(inout tc, in a, e, ai, TyPass::In, at);
+                                    } else if swap || (replace && ai == 0) {
+                                        check_argument_mode(
+                                            inout tc,
+                                            in a,
+                                            e,
+                                            ai,
+                                            TyPass::Inout,
+                                            at
+                                        );
+                                    } else if consumes && adt == NONE32 {
+                                        check_argument_mode(
+                                            inout tc,
+                                            in a,
+                                            e,
+                                            ai,
+                                            TyPass::Sink,
+                                            at
+                                        );
+                                    }
                                     if ai == 0 {
                                         arg0_ty = at;
                                     }
@@ -4966,10 +4999,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 && e.m == 1
                             {
                                 named1(inout tc, tc.world.k.tiled_seq, n32(u64_at(in a.xs, e.c)))
-                            } else if is_op(in tc, cname, in "swap") {
+                            } else if is_op(in tc, cname, in SWAP_OPERATION) {
                                 // The place primitives (`SeqOp::Swap`, `SeqOp::Replace`).
                                 tc.unit_ty
-                            } else if is_op(in tc, cname, in "replace") {
+                            } else if is_op(in tc, cname, in REPLACE_OPERATION) {
                                 arg0_ty
                             } else if is_op(in tc, cname, in "String::new") {
                                 tc.types.named0(tc.names.intern(in "String".as_bytes()))
@@ -5116,7 +5149,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 || is_op(in tc, mname, in "reserve")
                                 || is_op(in tc, mname, in "fill")
                                 || is_op(in tc, mname, in "fill_range")
-                                || is_op(in tc, mname, in "swap")
+                                || is_op(in tc, mname, in SWAP_OPERATION)
                                 || is_op(in tc, mname, in "push_str")
                             {
                                 tc.unit_ty
@@ -5137,7 +5170,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let sl_nm = tc.names.intern(in "Slice".as_bytes());
                                 named1(inout tc, sl_nm, a0)
                             } else if (is_op(in tc, mname, in "get_or")
-                                || is_op(in tc, mname, in "replace"))
+                                || is_op(in tc, mname, in REPLACE_OPERATION))
                                 && tc.types.arity(bt) > 0
                             {
                                 tc.types.arg(bt, 0)
@@ -6634,7 +6667,7 @@ fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
         if is_op(in tc, m, in "extract") {
             return (VI_EXTRACT, 0);
         }
-        if is_op(in tc, m, in "replace") {
+        if is_op(in tc, m, in REPLACE_OPERATION) {
             return (VI_REPLACE, 0);
         }
         if is_op(in tc, m, in "shuffle") {
