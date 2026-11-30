@@ -1,4 +1,5 @@
 use self::proto_enum_decl::{parse};
+use self::proto_enum_features::{EnumType, parse_edition, resolve};
 use self::proto_emit::{emit_decimal};
 
 const TYPE_PREFIX: Str = "ProtoEnum_";
@@ -58,10 +59,21 @@ pub fn emit(
     if source.len() > max_source_bytes {
         return Option::None;
     }
-    let schema = match parse(in source, max_members) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
+    let (schema, enum_type) = match parse_edition(in source, max_source_bytes, max_members) {
+        Option::Some(value) => (value.declaration, value.enum_type),
+        Option::None => {
+            let parsed = match parse(in source, max_members) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let kind = match resolve(parsed.syntax, Option::None, Option::None) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            (parsed, kind)
+        },
     };
+    let open = enum_type == EnumType::OpenEnum;
     let mut output = ChunkSeq::new[u8]();
     output.extend(
         in "use @vesper-codegen/core::proto_interop::{read_varint};\nuse @vesper-codegen/core::proto_scalar_codec::{int32_wire_encode};\nuse @vesper-codegen/core::proto_wire::{write_varint};\n\npub copy enum "
@@ -84,17 +96,29 @@ pub fn emit(
             return Option::None;
         }
     }
-    output.extend(in "    ".as_bytes());
-    unknown_variant(inout output, in source, schema.name_start, schema.name_end);
-    output.extend(in "(i32),\n}\n\npub fn ".as_bytes());
+    if open {
+        output.extend(in "    ".as_bytes());
+        unknown_variant(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "(i32),\n".as_bytes());
+    }
+    output.extend(in "}\n\npub fn ".as_bytes());
     function_name(inout output, in source, schema.name_start, schema.name_end);
     output.extend(in "_from_number(value: i32) -> ".as_bytes());
+    if !open {
+        output.extend(in "Option[".as_bytes());
+    }
     type_name(inout output, in source, schema.name_start, schema.name_end);
+    if !open {
+        output.extend(in "]".as_bytes());
+    }
     output.extend(in " {\n".as_bytes());
     for member in schema.members.as_slice() {
         output.extend(in "    if value == ".as_bytes());
         number(inout output, member.number);
         output.extend(in " { return ".as_bytes());
+        if !open {
+            output.extend(in "Option::Some(".as_bytes());
+        }
         type_name(inout output, in source, schema.name_start, schema.name_end);
         output.extend(in "::".as_bytes());
         variant(
@@ -105,16 +129,24 @@ pub fn emit(
             member.name_start,
             member.name_end
         );
+        if !open {
+            output.extend(in ")".as_bytes());
+        }
         output.extend(in "; }\n".as_bytes());
         if output.len() > max_output_bytes {
             return Option::None;
         }
     }
     output.extend(in "    ".as_bytes());
-    type_name(inout output, in source, schema.name_start, schema.name_end);
-    output.extend(in "::".as_bytes());
-    unknown_variant(inout output, in source, schema.name_start, schema.name_end);
-    output.extend(in "(value)\n}\n\npub fn ".as_bytes());
+    if open {
+        type_name(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "::".as_bytes());
+        unknown_variant(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "(value)".as_bytes());
+    } else {
+        output.extend(in "Option::None".as_bytes());
+    }
+    output.extend(in "\n}\n\npub fn ".as_bytes());
     function_name(inout output, in source, schema.name_start, schema.name_end);
     output.extend(in "_to_number(value: ".as_bytes());
     type_name(inout output, in source, schema.name_start, schema.name_end);
@@ -138,23 +170,36 @@ pub fn emit(
             return Option::None;
         }
     }
-    output.extend(in "        ".as_bytes());
-    type_name(inout output, in source, schema.name_start, schema.name_end);
-    output.extend(in "::".as_bytes());
-    unknown_variant(inout output, in source, schema.name_start, schema.name_end);
-    output.extend(in "(value) => value,\n    }\n}\n\npub fn ".as_bytes());
+    if open {
+        output.extend(in "        ".as_bytes());
+        type_name(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "::".as_bytes());
+        unknown_variant(inout output, in source, schema.name_start, schema.name_end);
+        output.extend(in "(value) => value,\n".as_bytes());
+    }
+    output.extend(in "    }\n}\n\npub fn ".as_bytes());
     function_name(inout output, in source, schema.name_start, schema.name_end);
     output.extend(in "_decode(in bytes: Slice[u8], start: u64) -> Option[(".as_bytes());
     type_name(inout output, in source, schema.name_start, schema.name_end);
     output.extend(
-        in ", u64)] {\n    match read_varint(in bytes, start) {\n        Option::Some(item) => Option::Some(("
+        in ", u64)] {\n    match read_varint(in bytes, start) {\n        Option::Some(item) => "
             .as_bytes()
     );
+    if open {
+        output.extend(in "Option::Some((".as_bytes());
+    } else {
+        output.extend(in "match ".as_bytes());
+    }
     function_name(inout output, in source, schema.name_start, schema.name_end);
-    output.extend(
-        in "_from_number(wrapping_i32(item.value)), item.next)),\n        Option::None => Option::None,\n    }\n}\n\npub fn "
-            .as_bytes()
-    );
+    if open {
+        output.extend(in "_from_number(wrapping_i32(item.value)), item.next)),\n".as_bytes());
+    } else {
+        output.extend(
+            in "_from_number(wrapping_i32(item.value)) {\n            Option::Some(value) => Option::Some((value, item.next)),\n            Option::None => Option::None,\n        },\n"
+                .as_bytes()
+        );
+    }
+    output.extend(in "        Option::None => Option::None,\n    }\n}\n\npub fn ".as_bytes());
     function_name(inout output, in source, schema.name_start, schema.name_end);
     output.extend(in "_encode(value: ".as_bytes());
     type_name(inout output, in source, schema.name_start, schema.name_end);
@@ -216,5 +261,28 @@ test {
             && emit(in source.as_bytes(), 128, 0, 4096) == Option::None
             && emit(in source.as_bytes(), 128, 1, 2) == Option::None
             && emit(in invalid.as_bytes(), 128, 1, 4096) == Option::None
+    }
+
+    fn test_edition_enum_override_changes_wire_acceptance() -> bool {
+        let closed = "edition = \"2024\"; option features.enum_type = OPEN; enum State { option features.enum_type = CLOSED; ZERO = 0; }";
+        let reopened = "edition = \"2023\"; option features.enum_type = CLOSED; enum State { option features.enum_type = OPEN; ZERO = 0; }";
+        let closed_output = match emit(in closed.as_bytes(), 256, 1, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let open_output = match emit(in reopened.as_bytes(), 256, 1, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(
+            in closed_output.as_slice(),
+            in "_from_number(value: i32) -> Option[ProtoEnum_State]".as_bytes()
+        )
+            && contains(
+                in closed_output.as_slice(),
+                in "Option::Some(ProtoEnum_State::Value_State_ZERO)".as_bytes()
+            )
+            && !contains(in closed_output.as_slice(), in "UnknownWire_State".as_bytes())
+            && contains(in open_output.as_slice(), in "UnknownWire_State(i32)".as_bytes())
     }
 }
