@@ -235,41 +235,34 @@ pub fn emit_descriptor_decoders(
     max_cycle_work: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    let layout = match plan_descriptor_records(
+    emit_descriptor_module(
         in descriptors,
         descriptor_limits,
         max_fields,
-        max_cycle_work
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    let records = match records_for_layout(in descriptors, in layout, max_output_bytes) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    let mut source = ChunkSeq::new[u8]();
-    if !append(
-        inout source,
-        in "use @vesper-codegen/core::proto_wire::{read_key};\nuse @vesper-codegen/core::proto_bytes::{read_delimited, LENGTH_WIRE_TYPE};\nuse @vesper-codegen/core::proto_scalar_codec::{ScalarKind, read_scalar, wire_type};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n"
-            .as_bytes(),
-        max_output_bytes
+        max_cycle_work,
+        0,
+        max_output_bytes,
+        CodecOutput::DescriptorDecoder
     )
-        || !append(inout source, in records.as_slice(), max_output_bytes)
-    {
-        return Option::None;
-    }
+}
+
+fn append_decoders(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in layout: DescriptorRecordLayout,
+    max_output_bytes: u64
+) -> bool {
     let mut first: u64 = 0;
     for ordinal in 0..layout.graph.messages.len() {
         let id = wrapping_u32(ordinal);
         if !append_decoder_headers(inout source, in layout.graph, id, max_output_bytes) {
-            return Option::None;
+            return false;
         }
         let mut end = first;
         while end < layout.fields.len() {
             let field = match layout.fields.try_get(end) {
                 Option::Some(value) => value,
-                Option::None => return Option::None,
+                Option::None => return false,
             };
             if field.field.parent != id {
                 break;
@@ -279,7 +272,7 @@ pub fn emit_descriptor_decoders(
                 || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
                 || !append(inout source, in ": Option::None,\n".as_bytes(), max_output_bytes)
             {
-                return Option::None;
+                return false;
             }
             end = wrapping_add(end, 1);
         }
@@ -289,12 +282,12 @@ pub fn emit_descriptor_decoders(
                 .as_bytes(),
             max_output_bytes
         ) {
-            return Option::None;
+            return false;
         }
         for index in first..end {
             let field = match layout.fields.try_get(index) {
                 Option::Some(value) => value,
-                Option::None => return Option::None,
+                Option::None => return false,
             };
             if !append_decode_case(
                 inout source,
@@ -303,7 +296,7 @@ pub fn emit_descriptor_decoders(
                 field,
                 max_output_bytes
             ) {
-                return Option::None;
+                return false;
             }
         }
         if !append(
@@ -311,12 +304,12 @@ pub fn emit_descriptor_decoders(
             in "            _ => return Option::None,\n        }\n    }\n".as_bytes(),
             max_output_bytes
         ) {
-            return Option::None;
+            return false;
         }
         for index in first..end {
             let field = match layout.fields.try_get(index) {
                 Option::Some(value) => value,
-                Option::None => return Option::None,
+                Option::None => return false,
             };
             let name = field.field.name;
             if field.field.cardinality == DescriptorCardinality::SingularRequired
@@ -328,15 +321,15 @@ pub fn emit_descriptor_decoders(
                         max_output_bytes
                     ))
             {
-                return Option::None;
+                return false;
             }
         }
         first = end;
         if !append(inout source, in "    Option::Some(record)\n}\n".as_bytes(), max_output_bytes) {
-            return Option::None;
+            return false;
         }
     }
-    Option::Some(source)
+    true
 }
 
 // Emit copy record declarations for the explicit-presence profile's
@@ -507,6 +500,53 @@ pub fn emit_descriptor_encoders(
     max_order_work: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    emit_descriptor_module(
+        in descriptors,
+        descriptor_limits,
+        max_fields,
+        max_cycle_work,
+        max_order_work,
+        max_output_bytes,
+        CodecOutput::DescriptorEncoder
+    )
+}
+
+// Emit both canonical codec directions and a single shared set of record
+// declarations. The generated module also exposes framed decoding.
+pub fn emit_descriptor_codec(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_fields: u64,
+    max_cycle_work: u64,
+    max_order_work: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_descriptor_module(
+        in descriptors,
+        descriptor_limits,
+        max_fields,
+        max_cycle_work,
+        max_order_work,
+        max_output_bytes,
+        CodecOutput::DescriptorCodec
+    )
+}
+
+copy enum CodecOutput {
+    DescriptorEncoder,
+    DescriptorDecoder,
+    DescriptorCodec,
+}
+
+fn emit_descriptor_module(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_fields: u64,
+    max_cycle_work: u64,
+    max_order_work: u64,
+    max_output_bytes: u64,
+    mode: CodecOutput
+) -> Option[ChunkSeq[u8]] {
     let layout = match plan_descriptor_records(
         in descriptors,
         descriptor_limits,
@@ -520,17 +560,40 @@ pub fn emit_descriptor_encoders(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    let imports = match mode {
+        CodecOutput::DescriptorEncoder =>
+            "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind, append_scalar_field};\nuse @vesper-codegen/core::proto_bytes::{write_field};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n",
+        CodecOutput::DescriptorDecoder =>
+            "use @vesper-codegen/core::proto_wire::{read_key};\nuse @vesper-codegen/core::proto_bytes::{read_delimited, LENGTH_WIRE_TYPE};\nuse @vesper-codegen/core::proto_scalar_codec::{ScalarKind, read_scalar, wire_type};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n",
+        CodecOutput::DescriptorCodec =>
+            "use @vesper-codegen/core::proto_wire::{read_key};\nuse @vesper-codegen/core::proto_bytes::{read_delimited, write_field, LENGTH_WIRE_TYPE};\nuse @vesper-codegen/core::proto_scalar_codec::{ScalarKind, append_scalar_field, read_scalar, wire_type};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n",
+    };
     let mut source = ChunkSeq::new[u8]();
-    if !append(
-        inout source,
-        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind, append_scalar_field};\nuse @vesper-codegen/core::proto_bytes::{write_field};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n"
-            .as_bytes(),
-        max_output_bytes
-    )
+    if !append(inout source, in imports.as_bytes(), max_output_bytes)
         || !append(inout source, in records.as_slice(), max_output_bytes)
+        || (mode != CodecOutput::DescriptorDecoder
+            && !append_encoders(
+                inout source,
+                in descriptors,
+                in layout,
+                max_order_work,
+                max_output_bytes
+            ))
+        || (mode != CodecOutput::DescriptorEncoder
+            && !append_decoders(inout source, in descriptors, in layout, max_output_bytes))
     {
         return Option::None;
     }
+    Option::Some(source)
+}
+
+fn append_encoders(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in layout: DescriptorRecordLayout,
+    max_order_work: u64,
+    max_output_bytes: u64
+) -> bool {
     let mut work = max_order_work;
     let mut first: u64 = 0;
     for ordinal in 0..layout.graph.messages.len() {
@@ -560,13 +623,13 @@ pub fn emit_descriptor_encoders(
                 max_output_bytes
             )
         {
-            return Option::None;
+            return false;
         }
         let mut end = first;
         while end < layout.fields.len() {
             let field = match layout.fields.try_get(end) {
                 Option::Some(value) => value,
-                Option::None => return Option::None,
+                Option::None => return false,
             };
             if field.field.parent != id {
                 break;
@@ -578,12 +641,12 @@ pub fn emit_descriptor_encoders(
             let mut next: Option[RecordFieldLayout] = Option::None;
             for index in first..end {
                 if work == 0 {
-                    return Option::None;
+                    return false;
                 }
                 work = wrapping_sub(work, 1);
                 let field = match layout.fields.try_get(index) {
                     Option::Some(value) => value,
-                    Option::None => return Option::None,
+                    Option::None => return false,
                 };
                 if field.field.number > previous {
                     match next {
@@ -596,7 +659,7 @@ pub fn emit_descriptor_encoders(
             }
             let field = match next {
                 Option::Some(value) => value,
-                Option::None => return Option::None,
+                Option::None => return false,
             };
             if !append_field_encoder(
                 inout source,
@@ -605,21 +668,46 @@ pub fn emit_descriptor_encoders(
                 field,
                 max_output_bytes
             ) {
-                return Option::None;
+                return false;
             }
             previous = field.field.number;
         }
         first = end;
         if !append(inout source, in "    Option::Some(output)\n}\n".as_bytes(), max_output_bytes) {
-            return Option::None;
+            return false;
         }
     }
-    Option::Some(source)
+    true
 }
 
 test {
+    fn required_descriptor() -> Str {
+        "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x02\x28\x08"
+    }
+
+    fn test_combined_codec_uses_shared_records() -> bool {
+        let descriptor = required_descriptor();
+        let input = descriptor.as_bytes();
+        let source = match emit_descriptor_codec(in input, limits(), 2, 16, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = source.as_slice();
+        let declaration = "pub copy struct Proto_pRoot".as_bytes();
+        let after_declaration = match position(in bytes, in declaration) {
+            Option::Some(index) => wrapping_add(index, declaration.len()),
+            Option::None => return false,
+        };
+        position(in bytes[after_declaration..bytes.len()], in declaration) == Option::None
+            && contains_decoder_text(in bytes, in "pub fn encode_Proto_pRoot".as_bytes())
+            && contains_decoder_text(in bytes, in "pub fn decode_Proto_pRoot".as_bytes())
+            && contains_decoder_text(in bytes, in "pub fn decode_frame_Proto_pRoot".as_bytes())
+            && emit_descriptor_codec(in input, limits(), 2, 16, 2, wrapping_sub(source.len(), 1))
+                == Option::None
+    }
+
     fn test_required_fields_emit_presence_checks() -> bool {
-        let descriptor = "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x02\x28\x08";
+        let descriptor = required_descriptor();
         let input = descriptor.as_bytes();
         let encoder = match emit_descriptor_encoders(in input, limits(), 2, 16, 2, 8192) {
             Option::Some(value) => value,
