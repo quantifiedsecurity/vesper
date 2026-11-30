@@ -1,0 +1,172 @@
+// These are lexical checks only. Filesystem snapshotting must separately
+// prevent symlink escapes and races when resolving host paths.
+enum Byte: _ {
+    Nul = 0,
+    Dot = 46,
+    Slash = 47,
+    Colon = 58,
+    Backslash = 92,
+    Underscore = 95,
+    Zero = 48,
+    Nine = 57,
+    LowerA = 97,
+    LowerZ = 122,
+}
+
+// A restricted mount spelling: a generated root followed by one or more
+// lowercase module identifiers. The compiler must still resolve names and
+// reject reserved words and collisions with hand-written modules.
+pub fn valid_module_mount(in path: Slice[u8]) -> bool {
+    let prefix = "gen::";
+    let prefix_bytes = prefix.as_bytes();
+    if path.len() <= prefix_bytes.len() || !path[0..prefix_bytes.len()].eq(in prefix_bytes) {
+        return false;
+    }
+    let mut index = prefix_bytes.len();
+    let mut first = true;
+    loop {
+        if index >= path.len() {
+            break;
+        }
+        let current = match path.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if current == Byte::Colon {
+            if first || path.try_get(wrapping_add(index, 1)) != Option::Some(Byte::Colon) {
+                return false;
+            }
+            first = true;
+            index = wrapping_add(index, 2);
+            continue;
+        }
+        let letter = current >= Byte::LowerA && current <= Byte::LowerZ;
+        let digit = current >= Byte::Zero && current <= Byte::Nine;
+        if !letter && (first || (!digit && current != Byte::Underscore)) {
+            return false;
+        }
+        first = false;
+        index = wrapping_add(index, 1);
+    }
+    ! first
+}
+
+// Exact and ancestor mounts overlap because both claim the same module tree.
+pub fn module_mounts_overlap(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() == b.len() {
+        return a.eq(in b);
+    }
+    if a.len() < b.len() {
+        b[0..a.len()].eq(in a)
+            && b.try_get(a.len()) == Option::Some(Byte::Colon)
+            && b.try_get(wrapping_add(a.len(), 1)) == Option::Some(Byte::Colon)
+    } else {
+        a[0..b.len()].eq(in b)
+            && a.try_get(b.len()) == Option::Some(Byte::Colon)
+            && a.try_get(wrapping_add(b.len(), 1)) == Option::Some(Byte::Colon)
+    }
+}
+
+fn component_is_dot(in path: Slice[u8], start: u64, end: u64) -> bool {
+    let len = wrapping_sub(end, start);
+    if len == 1 {
+        path.try_get(start) == Option::Some(Byte::Dot)
+    } else if len == 2 {
+        path.try_get(start) == Option::Some(Byte::Dot)
+            && path.try_get(wrapping_add(start, 1)) == Option::Some(Byte::Dot)
+    } else {
+        false
+    }
+}
+
+// Require a nonempty slash-separated relative path with no empty, dot, or
+// parent components, Windows drive separators, backslashes, or NUL bytes.
+pub fn normalized_relative(in path: Slice[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    let mut start: u64 = 0;
+    for index in 0..path.len() {
+        let byte = match path.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if byte == Byte::Nul || byte == Byte::Backslash || byte == Byte::Colon {
+            return false;
+        }
+        if byte == Byte::Slash {
+            if index == start || component_is_dot(in path, start, index) {
+                return false;
+            }
+            start = wrapping_add(index, 1);
+        }
+    }
+    start < path.len() && !component_is_dot(in path, start, path.len())
+}
+
+// Guest schema mounts live below /in. The mount itself must name a child;
+// allowing /in directly would make overlapping mounts ambiguous.
+pub fn valid_guest_mount(in path: Slice[u8]) -> bool {
+    let prefix = "/in/";
+    let prefix_bytes = prefix.as_bytes();
+    if path.len() <= prefix_bytes.len() || !path[0..prefix_bytes.len()].eq(in prefix_bytes) {
+        return false;
+    }
+    normalized_relative(in path[prefix_bytes.len()..path.len()])
+}
+
+// Require a source strictly below the mount and a component boundary. This
+// deliberately does not perform filesystem access or resolve symlinks.
+pub fn source_under_mount(in source: Slice[u8], in mount: Slice[u8]) -> bool {
+    if !valid_guest_mount(in mount)
+        || !valid_guest_mount(in source)
+        || source.len() <= mount.len()
+    {
+        return false;
+    }
+    if source.try_get(mount.len()) != Option::Some(Byte::Slash) {
+        return false;
+    }
+    source[0..mount.len()].eq(in mount)
+}
+
+test {
+    fn test_module_mounts() -> bool {
+        let good = "gen::ledger_v1";
+        let nested = "gen::ledger_v1::types";
+        let sibling = "gen::ledger_v10";
+        let invalid = "gen::../escape";
+        valid_module_mount(in good.as_bytes())
+            && valid_module_mount(in nested.as_bytes())
+            && !valid_module_mount(in invalid.as_bytes())
+            && module_mounts_overlap(in good.as_bytes(), in nested.as_bytes())
+            && !module_mounts_overlap(in good.as_bytes(), in sibling.as_bytes())
+    }
+
+    fn test_relative_paths() -> bool {
+        let good = "schemas/proto";
+        let parent = "schemas/../secret";
+        let dot = "schemas/./proto";
+        let double = "schemas//proto";
+        let absolute = "/schemas/proto";
+        let windows = "C:\\schemas";
+        normalized_relative(in good.as_bytes())
+            && !normalized_relative(in parent.as_bytes())
+            && !normalized_relative(in dot.as_bytes())
+            && !normalized_relative(in double.as_bytes())
+            && !normalized_relative(in absolute.as_bytes())
+            && !normalized_relative(in windows.as_bytes())
+    }
+
+    fn test_guest_containment() -> bool {
+        let mount = "/in/proto";
+        let inside = "/in/proto/a.proto";
+        let prefix_only = "/in/protobuf/a.proto";
+        let escape = "/in/proto/../secret";
+        valid_guest_mount(in mount.as_bytes())
+            && source_under_mount(in inside.as_bytes(), in mount.as_bytes())
+            && !source_under_mount(in prefix_only.as_bytes(), in mount.as_bytes())
+            && !source_under_mount(in escape.as_bytes(), in mount.as_bytes())
+            && !source_under_mount(in mount.as_bytes(), in mount.as_bytes())
+    }
+}

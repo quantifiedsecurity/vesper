@@ -1,0 +1,142 @@
+use @vesper-codegen/planning::plan::{Plan};
+use @vesper-codegen/planning::protobuf_request::{ProtobufRequest, prepare_protobuf_request};
+use @vesper/loom-calculus::lock_graph::{locked_root_selects};
+
+pub copy struct RequestLimits {
+    pub lock_bytes: u64,
+    pub component_bytes: u64,
+    pub request_bytes: u64,
+}
+
+// The caller supplies a build dependency resolution and trusted admission
+// metadata for the component. The lock pins the plugin version and manifest
+// requirement. Artifact admission binds that release to an exact component ID.
+pub fn prepare_locked_protobuf_request(
+    in plan: Plan,
+    step_index: u64,
+    in package_dir: Slice[u8],
+    in lock: Slice[u8],
+    in admitted_plugin: Slice[u8],
+    in admitted_version: Slice[u8],
+    in admitted_component_id: Slice[u8],
+    in component: Slice[u8],
+    limits: RequestLimits
+) -> Option[ProtobufRequest] {
+    if component.len() > limits.component_bytes {
+        return Option::None;
+    }
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let requirement = step.plugin_requirement;
+    if requirement.start >= requirement.end
+        || requirement.end > plan.text.len()
+        || !locked_root_selects(
+            in lock,
+            in admitted_plugin,
+            in plan.text[requirement.start..requirement.end],
+            in admitted_version,
+            limits.lock_bytes
+        )
+    {
+        return Option::None;
+    }
+    prepare_protobuf_request(
+        in plan,
+        step_index,
+        in package_dir,
+        in admitted_plugin,
+        in admitted_component_id,
+        in component,
+        limits.component_bytes,
+        limits.request_bytes
+    )
+}
+
+test {
+    use @vesper-codegen/planning::plan::{read_plan};
+    use @vesper-codegen/planning::protobuf_invocation::{PLUGIN};
+
+    const MANIFEST: Str = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"0.4\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=123\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"explicit-presence/1\"}\n";
+    const COMPONENT: Str = "\0asm\x0d\0\x01\0";
+    // Artifact Blob ID over the eight-byte component fixture.
+    const COMPONENT_ID: [u8; 34] = [
+        0x03, 0x01, 0xd6, 0x11, 0xb5, 0xb4, 0x24, 0x07, 0xa4, 0x84, 0x2b, 0x7a, 0x0c, 0x8c, 0xe6,
+        0xbd, 0xbe, 0xbf, 0x65, 0x0e, 0xe3, 0x8b, 0x0f, 0x4b, 0x90, 0xba, 0x59, 0x99, 0x96, 0x9e,
+        0x89, 0x4b, 0x6a, 0xe2,
+    ];
+    const VERSION: Str = "0.4.2";
+    const LOCK: Str = "{\"schema_version\":1,\"roots\":[{\"name\":\"@vesper-codegen/protobuf\",\"version\":\"^0.4\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@vesper-codegen/protobuf\",\"version\":\"0.4.2\",\"edition\":\"2026\"}}}]}"; // json-literal-allow: Loom.lock wire fixture
+
+    fn fixture_id() -> ChunkSeq[u8] {
+        let mut id = ChunkSeq::new[u8]();
+        for byte in COMPONENT_ID {
+            id.push(byte);
+        }
+        id
+    }
+
+    fn test_locked_request_accepts_selected_release() -> bool {
+        let plan = match read_plan(in MANIFEST.as_bytes(), MANIFEST.len(), 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let limits = RequestLimits {
+            lock_bytes: LOCK.len(),
+            component_bytes: COMPONENT.len(),
+            request_bytes: 1024,
+        };
+        let id = fixture_id();
+        let locked = match prepare_locked_protobuf_request(
+            in plan,
+            0,
+            in "/package".as_bytes(),
+            in LOCK.as_bytes(),
+            in PLUGIN.as_bytes(),
+            in VERSION.as_bytes(),
+            in id.as_slice(),
+            in COMPONENT.as_bytes(),
+            limits
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        locked.request.len() > 0 && locked.component.as_slice().eq(in COMPONENT.as_bytes())
+    }
+
+    fn rejects(in version: Str, in component: Str) -> bool {
+        let plan = match read_plan(in MANIFEST.as_bytes(), MANIFEST.len(), 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let limits = RequestLimits {
+            lock_bytes: LOCK.len(),
+            component_bytes: component.len(),
+            request_bytes: 1024,
+        };
+        let id = fixture_id();
+        match prepare_locked_protobuf_request(
+            in plan,
+            0,
+            in "/package".as_bytes(),
+            in LOCK.as_bytes(),
+            in PLUGIN.as_bytes(),
+            in version.as_bytes(),
+            in id.as_slice(),
+            in component.as_bytes(),
+            limits
+        ) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_locked_request_rejects_a_different_release() -> bool {
+        rejects(in "0.4.3", in COMPONENT)
+    }
+
+    fn test_locked_request_rejects_different_component_bytes() -> bool {
+        rejects(in VERSION, in "\0asm\x0d\0\x01\0\0")
+    }
+}

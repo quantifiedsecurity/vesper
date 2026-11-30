@@ -1,0 +1,223 @@
+use self::component::{matches_resolved_component};
+use self::invocation::{append, string};
+use self::paths::{normalized_relative, valid_guest_mount};
+use self::plan::{Plan, Span};
+use self::protobuf_invocation::{step_arguments};
+use @vesper-std/fmt::{write_u64};
+
+pub const REQUEST_COMPONENT_FILE: Str = "component.wasm";
+pub const REQUEST_FILE: Str = "request.json";
+const REQUEST_VERSION: u64 = 1;
+
+pub struct ProtobufRequest {
+    pub component: ChunkSeq[u8],
+    pub request: ChunkSeq[u8],
+}
+
+fn whole(in text: Slice[u8]) -> Span {
+    Span { start: 0, end: text.len() }
+}
+
+fn number(inout output: ChunkSeq[u8], value: u64, limit: u64) -> bool {
+    let mut digits = ChunkSeq::new[u8]();
+    write_u64(inout digits, value);
+    append(inout output, in digits.as_slice(), limit)
+}
+
+fn mount(
+    inout output: ChunkSeq[u8],
+    in plan: Plan,
+    index: u64,
+    in package_dir: Slice[u8],
+    limit: u64
+) -> bool {
+    let mount = match plan.mounts.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if mount.host.start >= mount.host.end
+        || mount.host.end > plan.text.len()
+        || mount.guest.start >= mount.guest.end
+        || mount.guest.end > plan.text.len()
+    {
+        return false;
+    }
+    let relative = plan.text[mount.host.start..mount.host.end];
+    if !normalized_relative(in relative)
+        || !valid_guest_mount(in plan.text[mount.guest.start..mount.guest.end])
+    {
+        return false;
+    }
+    let mut host = ChunkSeq::new[u8]();
+    append(inout host, in package_dir, limit)
+        && append(inout host, in "/".as_bytes(), limit)
+        && append(inout host, in relative, limit)
+        && append(inout output, in "{\"guest_path\":".as_bytes(), limit)
+        && string(inout output, in plan.text.as_slice(), mount.guest, true, limit)
+        && append(inout output, in ",\"host_path\":".as_bytes(), limit)
+        && string(inout output, in host.as_slice(), whole(in host.as_slice()), true, limit)
+        && append(inout output, in "}".as_bytes(), limit)
+}
+
+// Prepare the two files for one Protobuf runner request. The trusted lock
+// resolver supplies the plugin name and artifact identity. The caller writes
+// both files to a private staging directory, then invokes vesper-loom-build.
+// package_dir is the manifest root, absolute or relative to that request.
+pub fn prepare_protobuf_request(
+    in plan: Plan,
+    step_index: u64,
+    in package_dir: Slice[u8],
+    in resolved_plugin: Slice[u8],
+    in expected_component_id: Slice[u8],
+    in component: Slice[u8],
+    max_component_bytes: u64,
+    max_request_bytes: u64
+) -> Option[ProtobufRequest] {
+    let (protobuf, args) = match step_arguments(in plan, step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if package_dir.len() == 0
+        || step.mounts_start >= step.mounts_end
+        || step.mounts_end > plan.mounts.len()
+        || step.fuel_limit == 0
+        || step.max_output_bytes == 0
+        || !matches_resolved_component(
+            in plan,
+            step_index,
+            in resolved_plugin,
+            in expected_component_id,
+            in component,
+            max_component_bytes
+        )
+    {
+        return Option::None;
+    }
+    let limit = max_request_bytes;
+    let component_span = Span { start: 0, end: REQUEST_COMPONENT_FILE.len() };
+    let mut request_bytes = ChunkSeq::new[u8]();
+    if !append(inout request_bytes, in "{\"version\":".as_bytes(), limit)
+        || !number(inout request_bytes, REQUEST_VERSION, limit)
+        || !append(inout request_bytes, in ",\"component\":".as_bytes(), limit)
+        || !string(
+            inout request_bytes,
+            in REQUEST_COMPONENT_FILE.as_bytes(),
+            component_span,
+            true,
+            limit
+        )
+        || !append(inout request_bytes, in ",\"entry\":".as_bytes(), limit)
+        || !string(inout request_bytes, in plan.text.as_slice(), protobuf.entry, true, limit)
+        || !append(inout request_bytes, in ",\"args\":[".as_bytes(), limit)
+    {
+        return Option::None;
+    }
+    let mut first = true;
+    for arg in args.as_slice() {
+        if (!first && !append(inout request_bytes, in ",".as_bytes(), limit))
+            || !string(inout request_bytes, in plan.text.as_slice(), arg, false, limit)
+        {
+            return Option::None;
+        }
+        first = false;
+    }
+    if !append(inout request_bytes, in "],\"inputs\":[".as_bytes(), limit) {
+        return Option::None;
+    }
+    for index in step.mounts_start..step.mounts_end {
+        if (index != step.mounts_start && !append(inout request_bytes, in ",".as_bytes(), limit))
+            || !mount(inout request_bytes, in plan, index, in package_dir, limit)
+        {
+            return Option::None;
+        }
+    }
+    if !append(inout request_bytes, in "],\"options\":{".as_bytes(), limit) {
+        return Option::None;
+    }
+    // read_step has validated the range and uniqueness of these options.
+    for index in step.options_start..step.options_end {
+        let option = match plan.options.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if (index != step.options_start && !append(inout request_bytes, in ",".as_bytes(), limit))
+            || !string(inout request_bytes, in plan.text.as_slice(), option.name, true, limit)
+            || !append(inout request_bytes, in ":".as_bytes(), limit)
+            || !string(inout request_bytes, in plan.text.as_slice(), option.value, true, limit)
+        {
+            return Option::None;
+        }
+    }
+    if !append(inout request_bytes, in "},\"limits\":{\"fuel\":".as_bytes(), limit)
+        || !number(inout request_bytes, step.fuel_limit, limit)
+        || !append(inout request_bytes, in ",\"max_output_bytes\":".as_bytes(), limit)
+        || !number(inout request_bytes, step.max_output_bytes, limit)
+        || !append(inout request_bytes, in "},\"network\":\"denied\"}".as_bytes(), limit)
+    {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in component);
+    Option::Some(ProtobufRequest { component: bytes, request: request_bytes })
+}
+
+test {
+    use self::component::{component_id};
+    use self::plan::{read_plan};
+    use self::protobuf_invocation::{PLUGIN};
+
+    fn test_prepares_runner_request_bound_to_the_resolved_artifact() -> bool {
+        let manifest = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=123\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"explicit-presence/1\"}\n";
+        let plan = match read_plan(in manifest.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let component = "\0asm\x0d\0\x01\0";
+        let id = match component_id(in component.as_bytes(), 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let request = match prepare_protobuf_request(
+            in plan,
+            0,
+            in "/package".as_bytes(),
+            in PLUGIN.as_bytes(),
+            in id.as_slice(),
+            in component.as_bytes(),
+            8,
+            1024
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let expected = "{\"version\":1,\"component\":\"component.wasm\",\"entry\":\"compile-proto\",\"args\":[\"/in/proto/a.proto\",\"explicit-presence/1\"],\"inputs\":[{\"guest_path\":\"/in/proto\",\"host_path\":\"/package/schemas\"}],\"options\":{\"profile\":\"explicit-presence/1\"},\"limits\":{\"fuel\":123,\"max_output_bytes\":8192},\"network\":\"denied\"}"; // json-literal-allow: canonical request file wire bytes
+        request.request.as_slice().eq(in expected.as_bytes())
+            && request.component.as_slice().eq(in component.as_bytes())
+            && prepare_protobuf_request(
+                in plan,
+                0,
+                in "/package".as_bytes(),
+                in PLUGIN.as_bytes(),
+                in id.as_slice(),
+                in component.as_bytes(),
+                8,
+                wrapping_sub(request.request.len(), 1)
+            )
+                == Option::None
+            && prepare_protobuf_request(
+                in plan,
+                0,
+                in "/package".as_bytes(),
+                in "@other/plugin".as_bytes(),
+                in id.as_slice(),
+                in component.as_bytes(),
+                8,
+                1024
+            )
+                == Option::None
+    }
+}

@@ -49,9 +49,10 @@ use self::traits::{
     trait_info_new
 };
 use self::sugar_policy::{
-    POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan, caller_supplied,
-    captured_value_fault, contains, diagnose_policy_fault, effect_failure, empty_inputs,
-    failure_row, has_policy_at, primitive_failure, resolved_place_failure, resolved_span
+    CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
+    caller_supplied, codegen_effect_denied, has_codegen_policy_at, captured_value_fault, contains,
+    diagnose_policy_fault, effect_failure, empty_inputs, failure_row, has_policy_at,
+    primitive_failure, resolved_place_failure, resolved_span
 };
 
 const NONE32: u32 = 4294967295;
@@ -1741,7 +1742,7 @@ fn check_sugar_effect_operation(
             let _ = check_expr(inout tc, in a, argument, tc.infer_ty);
         }
     }
-    if tc.sugar.policies.regions.len() != 0 {
+    if tc.sugar.policies.regions.len() != 0 || has_codegen_policy_at(in tc.sugar, e.s0) {
         let mut args = ChunkSeq::new[u32]();
         for i in 0..generics.len() {
             let ty = inferred.get(u32_at(in generics, i));
@@ -1880,6 +1881,9 @@ fn note_sugar_violation(inout tc: Tc, violation: u64) {
 }
 
 fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
+    if codegen_effect_denied(in tc.sugar, in tc.names, in tc.types, e.s0, e.s1, actual) {
+        note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
+    }
     if tc.sugar.policies.regions.len() == 0 {
         return;
     }
@@ -2034,6 +2038,9 @@ fn is_foreign_op(in tc: Tc, sym: u32) -> bool {
 // (`$open`) records the argument's own type, which ffi.ves
 // `close_foreign_ops` reads the slice lengths from.
 fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
+    if has_codegen_policy_at(in tc.sugar, e.s0) {
+        note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
+    }
     let open = tc.names.intern(in OPEN_TYPE.as_bytes());
     for ai in 0..e.n {
         let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
@@ -2839,7 +2846,7 @@ fn check_fn_call(
             }
         }
     }
-    if tc.sugar.policies.regions.len() != 0 {
+    if tc.sugar.policies.regions.len() != 0 || has_codegen_policy_at(in tc.sugar, e.s0) {
         let call_row = substitute_row(inout tc.types, f.effects, in vars);
         check_sugar_call_row(inout tc, e, call_row);
     }
@@ -3611,7 +3618,7 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
             let concrete = tc.types.named(result, in args);
             constrain_literals(inout tc, in a, e.a, concrete);
         }
-        if !early && sugar_applies(inout tc, e) {
+        if !early && (sugar_applies(inout tc, e) || has_codegen_policy_at(in tc.sugar, e.s0)) {
             let actual = failure_row(inout tc.names, inout tc.types, error);
             check_sugar_call_row(inout tc, e, actual);
         }
@@ -4692,7 +4699,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
                         }
                     }
-                    if tc.region_active {
+                    if tc.region_active || has_codegen_policy_at(in tc.sugar, e.s0) {
                         let callable = lookup_var(in tc, cname);
                         if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
@@ -5047,7 +5054,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     Option::None => {},
                                 }
                             }
-                            if sugar_applies(inout tc, e) {
+                            if sugar_applies(inout tc, e)
+                                || has_codegen_policy_at(in tc.sugar, e.s0)
+                            {
                                 let callable = field_step(
                                     inout tc.types,
                                     inout tc.names,
@@ -5205,12 +5214,19 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return rty;
                         },
                     }
-                } else if ce.kind == X_INDEX || sugar_applies(inout tc, e) {
+                } else if ce.kind == X_INDEX
+                    || sugar_applies(inout tc, e)
+                    || has_codegen_policy_at(in tc.sugar, e.s0)
+                {
                     let callable = check_expr(inout tc, in a, e.a, tc.infer_ty);
                     if tc.types.kind(callable) == TyKind::Fn {
                         if sugar_applies(inout tc, e) {
                             certify_sugar_call(inout tc, eid);
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        }
+                        if has_codegen_policy_at(in tc.sugar, e.s0) {
+                            let row = tc.types.node(callable).r2;
+                            check_sugar_call_row(inout tc, e, row);
                         }
                         return check_value_call(inout tc, in a, callable, e);
                     }
@@ -5224,6 +5240,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         for ai in 0..e.n {
             let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
             let _at = check_expr(inout tc, in a, av, tc.infer_ty);
+        }
+        if has_codegen_policy_at(in tc.sugar, e.s0) {
+            note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
         }
         expected
     } else {

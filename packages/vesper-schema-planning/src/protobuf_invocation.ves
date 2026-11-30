@@ -1,0 +1,234 @@
+use self::invocation::{encode};
+use self::plan::{Plan, Span};
+use @vesper-codegen/protobuf-contract::{
+    EDITIONS_WIRE_PROFILE, EXPLICIT_PRESENCE_PROFILE, valid_guest_path
+};
+
+pub const PLUGIN: Str = "@vesper-codegen/protobuf";
+const ENTRY: Str = "compile-proto";
+const PROFILE_OPTION: Str = "profile";
+const UNKNOWN_POLICY_OPTION: Str = "unknown_policy";
+const PRESERVE_UNKNOWN_POLICY: Str = "preserve";
+const MAX_PROTO_OPTIONS: u64 = 2;
+const SOURCE_ARG: u64 = 0;
+const PROFILE_ARG: u64 = 1;
+const POLICY_ARG: u64 = 2;
+const REQUIRED_ARGS: u64 = POLICY_ARG;
+const MAX_ARGS: u64 = REQUIRED_ARGS + 1;
+
+pub copy struct ProtobufArguments {
+    pub source: Span,
+    pub profile: Span,
+    pub unknown_policy: Option[Span],
+}
+
+fn argument(in text: Slice[u8], in args: Slice[Span], index: u64) -> Option[Span] {
+    match args.try_get(index) {
+        Option::Some(value) if value.start < value.end && value.end <= text.len() =>
+            Option::Some(value),
+        _ => Option::None,
+    }
+}
+
+// Validate an already lifted compile-proto entry and argument list. Returned
+// spans index the supplied UTF-8 argument text. The caller owns input I/O.
+pub fn decode_protobuf_args(
+    in entry: Slice[u8],
+    in text: Slice[u8],
+    in args: Slice[Span]
+) -> Option[ProtobufArguments] {
+    if !entry.eq(in ENTRY.as_bytes()) || args.len() < REQUIRED_ARGS || args.len() > MAX_ARGS {
+        return Option::None;
+    }
+    let source = match argument(in text, in args, SOURCE_ARG) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !valid_guest_path(in text[source.start..source.end]) {
+        return Option::None;
+    }
+    let profile = match argument(in text, in args, PROFILE_ARG) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let name = text[profile.start..profile.end];
+    let editions = name.eq(in EDITIONS_WIRE_PROFILE.as_bytes());
+    if !editions && !name.eq(in EXPLICIT_PRESENCE_PROFILE.as_bytes()) {
+        return Option::None;
+    }
+    let policy = if args.len() == MAX_ARGS {
+        let span = match argument(in text, in args, POLICY_ARG) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !editions || !text[span.start..span.end].eq(in PRESERVE_UNKNOWN_POLICY.as_bytes()) {
+            return Option::None;
+        }
+        Option::Some(span)
+    } else {
+        Option::None
+    };
+    Option::Some(ProtobufArguments { source: source, profile: profile, unknown_policy: policy })
+}
+
+pub copy struct ProtobufStep {
+    pub entry: Span,
+    pub source: Span,
+    pub profile: Span,
+    pub unknown_policy: Option[Span],
+    pub max_output_bytes: u64,
+}
+
+pub fn read_step(in plan: Plan, step_index: u64) -> Option[ProtobufStep] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if step.plugin.start > step.plugin.end
+        || step.plugin.end > plan.text.len()
+        || step.entry.start > step.entry.end
+        || step.entry.end > plan.text.len()
+        || !plan.text[step.plugin.start..step.plugin.end].eq(in PLUGIN.as_bytes())
+        || !plan.text[step.entry.start..step.entry.end].eq(in ENTRY.as_bytes())
+        || step.sources_start > step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.options_start > step.options_end
+        || step.options_end > plan.options.len()
+        || wrapping_sub(step.options_end, step.options_start) > MAX_PROTO_OPTIONS
+    {
+        return Option::None;
+    }
+    let source = match plan.sources.try_get(step.sources_start) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if source.start > source.end || source.end > plan.text.len() {
+        return Option::None;
+    }
+    let mut profile: Option[Span] = Option::None;
+    let mut unknown_policy: Option[Span] = Option::None;
+    for index in step.options_start..step.options_end {
+        let item = match plan.options.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        if item.name.start > item.name.end
+            || item.name.end > plan.text.len()
+            || item.value.start > item.value.end
+            || item.value.end > plan.text.len()
+        {
+            return Option::None;
+        }
+        if plan.text[item.name.start..item.name.end].eq(in PROFILE_OPTION.as_bytes()) {
+            if profile != Option::None {
+                return Option::None;
+            }
+            profile = Option::Some(item.value);
+        } else if plan.text[item.name.start..item.name.end]
+            .eq(in UNKNOWN_POLICY_OPTION.as_bytes())
+        {
+            if unknown_policy != Option::None
+                || !plan
+                    .text[item.value.start..item.value.end]
+                    .eq(in PRESERVE_UNKNOWN_POLICY.as_bytes())
+            {
+                return Option::None;
+            }
+            unknown_policy = Option::Some(item.value);
+        } else {
+            return Option::None;
+        }
+    }
+    let profile = match profile {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let editions = plan.text[profile.start..profile.end].eq(in EDITIONS_WIRE_PROFILE.as_bytes());
+    if unknown_policy != Option::None && !editions {
+        return Option::None;
+    }
+    Option::Some(ProtobufStep {
+        entry: step.entry,
+        source: source,
+        profile: profile,
+        unknown_policy: unknown_policy,
+        max_output_bytes: step.max_output_bytes,
+    })
+}
+
+// The compile-proto guest receives the source path and profile, followed by
+// the optional unknown-field policy. The order does not depend on TOML order.
+pub fn encode_protobuf_step(
+    in plan: Plan,
+    step_index: u64,
+    max_args: u64,
+    max_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let (step, args) = match step_arguments(in plan, step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    encode(in plan.text.as_slice(), step.entry, in args.as_slice(), max_args, max_bytes)
+}
+
+pub fn step_arguments(in plan: Plan, step_index: u64) -> Option[(ProtobufStep, ChunkSeq[Span])] {
+    let step = match read_step(in plan, step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut args = ChunkSeq::new[Span]();
+    args.push(step.source);
+    args.push(step.profile);
+    match step.unknown_policy {
+        Option::Some(policy) => args.push(policy),
+        Option::None => (),
+    }
+    if decode_protobuf_args(
+        in plan.text[step.entry.start..step.entry.end],
+        in plan.text.as_slice(),
+        in args.as_slice()
+    )
+        == Option::None
+    {
+        return Option::None;
+    }
+    Option::Some((step, args))
+}
+
+test {
+    fn test_guest_arguments_reject_paths_outside_input_and_incompatible_policies() -> bool {
+        let text = "/in/a.proto/in/../a.protoexplicit-presence/1preserve";
+        let source = Span { start: 0, end: "/in/a.proto".len() };
+        let bad = Span { start: source.end, end: wrapping_add(source.end, "/in/../a.proto".len()) };
+        let profile = Span {
+            start: bad.end,
+            end: wrapping_add(bad.end, EXPLICIT_PRESENCE_PROFILE.len()),
+        };
+        let policy = Span { start: profile.end, end: text.len() };
+        let mut args = ChunkSeq::new[Span]();
+        args.push(source);
+        args.push(profile);
+        if decode_protobuf_args(in ENTRY.as_bytes(), in text.as_bytes(), in args.as_slice())
+            == Option::None
+            || decode_protobuf_args(
+                in "other-entry".as_bytes(),
+                in text.as_bytes(),
+                in args.as_slice()
+            )
+                != Option::None
+        {
+            return false;
+        }
+        args.try_set(SOURCE_ARG, bad);
+        if decode_protobuf_args(in ENTRY.as_bytes(), in text.as_bytes(), in args.as_slice())
+            != Option::None
+        {
+            return false;
+        }
+        args.try_set(SOURCE_ARG, source);
+        args.push(policy);
+        decode_protobuf_args(in ENTRY.as_bytes(), in text.as_bytes(), in args.as_slice())
+            == Option::None
+    }
+}

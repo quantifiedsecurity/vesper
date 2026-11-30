@@ -1,0 +1,181 @@
+use self::{valid_proto_field_number, valid_guest_path};
+use self::wire::{read_varint};
+
+pub const POINTER_SEPARATOR: u8 = 46;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UNDERSCORE: u8 = 95;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+pub const FORMAT_MAGIC: Str = "VSMP\x01";
+
+// Path and pointer spans index the validated map bytes supplied by the
+// caller; generated offsets index the corresponding generated source.
+pub copy struct MapEntry {
+    pub generated_start: u64,
+    pub generated_end: u64,
+    pub source_line: u64,
+    pub source_byte_column: u64,
+    pub field_number: u64,
+    pub pointer_start: u64,
+    pub pointer_end: u64,
+}
+
+pub struct DecodedMap {
+    pub path_start: u64,
+    pub path_end: u64,
+    pub entries: ChunkSeq[MapEntry],
+}
+
+pub fn find_generated(in map: DecodedMap, offset: u64) -> Option[MapEntry] {
+    for entry in map.entries.as_slice() {
+        if offset < entry.generated_start {
+            break;
+        }
+        if offset < entry.generated_end {
+            return Option::Some(entry);
+        }
+    }
+    Option::None
+}
+
+fn next_integer(in bytes: Slice[u8], inout pos: u64) -> Option[u64] {
+    let item = match read_varint(in bytes, pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    pos = item.next;
+    Option::Some(item.value)
+}
+
+// Parse all records, even after a possible match, so corrupt suffixes cannot
+// be ignored by navigation consumers. This validates structure and bounds;
+// callers must still authenticate the map and source as a matched artifact.
+pub fn decode_map(
+    in bytes: Slice[u8],
+    generated_len: u64,
+    max_map_bytes: u64,
+    max_records: u64
+) -> Option[DecodedMap] {
+    if bytes.len() > max_map_bytes
+        || bytes.len() < FORMAT_MAGIC.len()
+        || !bytes[0..FORMAT_MAGIC.len()].eq(in FORMAT_MAGIC.as_bytes())
+    {
+        return Option::None;
+    }
+    let mut pos = FORMAT_MAGIC.len();
+    let path_len = match next_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if pos > bytes.len() || path_len > wrapping_sub(bytes.len(), pos) {
+        return Option::None;
+    }
+    let path_start = pos;
+    let path_end = wrapping_add(pos, path_len);
+    if !valid_guest_path(in bytes[path_start..path_end]) {
+        return Option::None;
+    }
+    pos = path_end;
+    let count = match next_integer(in bytes, inout pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if count == 0 || count > max_records {
+        return Option::None;
+    }
+    let mut entries = ChunkSeq::new[MapEntry]();
+    let mut previous_end: u64 = 0;
+    for index in 0..count {
+        let start = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let len = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let line = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let column = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let number = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        let pointer_len = match next_integer(in bytes, inout pos) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        if len == 0
+            || start < previous_end
+            || start > generated_len
+            || len > wrapping_sub(generated_len, start)
+            || line == 0
+            || column == 0
+            || (index == 0 && number != 0)
+            || (index > 0 && !valid_proto_field_number(number))
+            || pos > bytes.len()
+            || pointer_len == 0
+            || pointer_len > wrapping_sub(bytes.len(), pos)
+        {
+            return Option::None;
+        }
+        let end = wrapping_add(start, len);
+        let pointer_end = wrapping_add(pos, pointer_len);
+        if !valid_package(in bytes[pos..pointer_end]) {
+            return Option::None;
+        }
+        for prior in entries.as_slice() {
+            if index > 0 && prior.field_number == number {
+                return Option::None;
+            }
+        }
+        entries.push(MapEntry {
+            generated_start: start,
+            generated_end: end,
+            source_line: line,
+            source_byte_column: column,
+            field_number: number,
+            pointer_start: pos,
+            pointer_end: pointer_end
+        });
+        previous_end = end;
+        pos = pointer_end;
+    }
+    if pos != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(DecodedMap { path_start: path_start, path_end: path_end, entries: entries })
+}
+
+pub fn valid_package(in name: Slice[u8]) -> bool {
+    if name.len() == 0 {
+        return true;
+    }
+    let mut component_start = true;
+    for byte in name {
+        if byte == POINTER_SEPARATOR {
+            if component_start {
+                return false;
+            }
+            component_start = true;
+        } else {
+            let alpha = (byte >= UPPER_A && byte <= UPPER_Z)
+                || (byte >= LOWER_A && byte <= LOWER_Z)
+                || byte == UNDERSCORE;
+            let digit = byte >= DIGIT_ZERO && byte <= DIGIT_NINE;
+            if !alpha && (component_start || !digit) {
+                return false;
+            }
+            component_start = false;
+        }
+    }
+    ! component_start
+}

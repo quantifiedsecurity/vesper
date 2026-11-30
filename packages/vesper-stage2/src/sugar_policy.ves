@@ -6,6 +6,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, default_type};
+use self::codegen_policy::{CodegenBounds, permits_codegen_row};
 use @vesper/check-core-typing::ints::{Lit as IntLit, fits, int_bits, int_unsigned};
 use @vesper/place-ir::codes::{Lit};
 use @vesper/check-data::world::{bounds_new, mode_of};
@@ -65,7 +66,8 @@ pub copy struct PolicyRegion {
 pub enum PolicyFailureKind: _ {
     Metadata = 1,
     Access = 2,
-    Effect = 3
+    Effect = 3,
+    CodegenEffect = 4,
 }
 
 pub copy struct PolicyFailure {
@@ -79,6 +81,9 @@ const POLICY_FAILURE_KIND_BITS: u32 = 2;
 const POLICY_FAILURE_KIND_MASK: u64 = 3;
 pub const POLICY_OK: u64 = 0;
 pub const POLICY_BAD_METADATA: u64 = 1;
+// No sugar fault uses a zero kind.
+pub const CODEGEN_EFFECT_DENIED: u64 = 4;
+const MODULE_SPAN_SHIFT: u32 = 32;
 
 fn policy_fault(kind: u8, region: u64) -> u64 {
     wrapping_shl_u64(wrapping_add(region, 1), POLICY_FAILURE_KIND_BITS) | widen_u64(kind)
@@ -87,6 +92,12 @@ fn policy_fault(kind: u8, region: u64) -> u64 {
 fn materialize_policy_fault(in policies: SugarPolicies, failure: u64) -> Option[PolicyFailure] {
     if failure == POLICY_OK {
         return Option::None;
+    }
+    if failure == CODEGEN_EFFECT_DENIED {
+        return Option::Some(PolicyFailure {
+            kind: PolicyFailureKind::CodegenEffect,
+            origin: Option::None
+        });
     }
     let indexed_region = wrapping_shr_u64(failure, POLICY_FAILURE_KIND_BITS);
     let origin = if indexed_region == 0 {
@@ -132,6 +143,12 @@ pub struct PolicyInputs {
     module_files: ChunkSeq[u64],
     file_bases: ChunkSeq[u64],
     rows: ChunkSeq[u32],
+    generated: ChunkSeq[GeneratedPolicy],
+}
+
+pub copy struct GeneratedPolicy {
+    module: u64,
+    bounds: CodegenBounds,
 }
 
 pub fn empty_inputs() -> PolicyInputs {
@@ -144,7 +161,8 @@ pub fn empty_inputs() -> PolicyInputs {
         },
         module_files: ChunkSeq::new[u64](),
         file_bases: ChunkSeq::new[u64](),
-        rows: ChunkSeq::new[u32]()
+        rows: ChunkSeq::new[u32](),
+        generated: ChunkSeq::new[GeneratedPolicy](),
     }
 }
 
@@ -198,7 +216,8 @@ pub fn policy_inputs(
         policies: policies,
         module_files: modules,
         file_bases: bases,
-        rows: ChunkSeq::new[u32]()
+        rows: ChunkSeq::new[u32](),
+        generated: ChunkSeq::new[GeneratedPolicy](),
     })
 }
 
@@ -229,7 +248,41 @@ pub fn copy_inputs(in src: PolicyInputs) -> PolicyInputs {
     r#out.rows.extend(in src.rows.as_slice());
     r#out.module_files.extend(in src.module_files.as_slice());
     r#out.file_bases.extend(in src.file_bases.as_slice());
+    r#out.generated.extend(in src.generated.as_slice());
     r#out
+}
+
+fn codegen_bounds_at(in src: PolicyInputs, offset: u64) -> Option[CodegenBounds] {
+    let module = offset >> MODULE_SPAN_SHIFT;
+    for generated in src.generated.as_slice() {
+        if generated.module == module {
+            return Option::Some(generated.bounds);
+        }
+    }
+    Option::None
+}
+
+pub fn has_codegen_policy_at(in src: PolicyInputs, offset: u64) -> bool {
+    match codegen_bounds_at(in src, offset) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn codegen_effect_denied(
+    in src: PolicyInputs,
+    in names: Names,
+    in types: Types,
+    start: u64,
+    end: u64,
+    row: u32
+) -> bool {
+    match codegen_bounds_at(in src, start) {
+        Option::Some(bounds) =>
+            (start >> MODULE_SPAN_SHIFT) != (end >> MODULE_SPAN_SHIFT)
+                || !permits_codegen_row(in names, in types, bounds, row),
+        Option::None => has_codegen_policy_at(in src, end),
+    }
 }
 
 pub fn has_policy_at(in src: PolicyInputs, start: u64) -> bool {
@@ -1175,14 +1228,33 @@ fn emitted_row(
     if region.emits_start > region.emits_end || region.emits_end > policies.emitted_text.len() {
         return Option::None;
     }
-    let (ast, effects) = match parse_emitted_signature(
-        in policies.emitted_text[region.emits_start..region.emits_end]
-    ) {
+    resolve_closed_effect_header(
+        in policies.emitted_text[region.emits_start..region.emits_end],
+        region.author_module,
+        inout assembly,
+        inout names,
+        inout types
+    )
+}
+
+// Resolve an effect header in the defining module's namespace without
+// introducing any new declarations. An absent header is the empty row.
+pub fn resolve_closed_effect_header(
+    in header: Slice[u8],
+    author_module: u64,
+    inout assembly: Assembly,
+    inout names: Names,
+    inout types: Types
+) -> Option[u32] {
+    if header.len() == 0 {
+        return Option::Some(types.empty_row);
+    }
+    let (ast, effects) = match parse_emitted_signature(in header) {
         Option::Some(parsed) => parsed,
         Option::None => return Option::None,
     };
     let mut resolved = ast;
-    if !resolve_sugar_effect_row(inout assembly, region.author_module, inout resolved, effects) {
+    if !resolve_sugar_effect_row(inout assembly, author_module, inout resolved, effects) {
         return Option::None;
     }
     closed_row(in resolved, effects, inout names, inout types)

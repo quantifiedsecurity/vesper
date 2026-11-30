@@ -1,0 +1,115 @@
+use @vesper-codegen/locked-request::{RequestLimits};
+use @vesper-codegen/planning::plan::{read_plan};
+use @vesper-codegen/scheduler::{
+    AdmittedProtobuf, RunDirectories, ScheduleError, execute_protobuf_plan
+};
+use @vesper-codegen/stage2::{LoweredProtobuf, ProtobufHandoffError, lower_protobuf_outputs};
+use @vesper/stage2::{ForeignSource};
+use @vesper-std/fs::{IoError, read_path_limit, remove_dir_all};
+
+const MANIFEST_SUFFIX: Str = "/Loom.toml";
+
+pub copy struct ProtobufBuildLimits {
+    pub max_manifest_bytes: u64,
+    pub max_steps: u64,
+    pub max_plan_items: u64,
+    pub max_plan_text_bytes: u64,
+    pub request: RequestLimits,
+}
+
+pub enum ProtobufBuildError {
+    ProtobufManifestRead(IoError),
+    ProtobufManifestPlan,
+    ProtobufScheduleFailed(ScheduleError),
+    ProtobufLoweringFailed(ProtobufHandoffError, Option[IoError]),
+    ProtobufWorkspaceCleanup(IoError),
+}
+
+fn package_manifest(
+    in directories: RunDirectories,
+    limit: u64
+) -> Result[ChunkSeq[u8], ProtobufBuildError] eff [Ffi[StdFs]] {
+    let read_limit = wrapping_add(limit, 1);
+    if read_limit == 0 {
+        return Result::Err(ProtobufBuildError::ProtobufManifestPlan);
+    }
+    let mut path = String::new();
+    path.push_str(in directories.package_dir.as_str());
+    path.push_str(in MANIFEST_SUFFIX);
+    handle Fail[IoError] in {
+        read_path_limit(in path.as_bytes(), read_limit)
+    } with {
+        return bytes => Result::Ok(bytes),
+        raise(error, _resume) => Result::Err(ProtobufBuildError::ProtobufManifestRead(error)),
+    }
+}
+
+fn cleanup_workspace(in path: Str) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in path)
+    } with {
+        return _ => Option::None,
+        raise(error, _resume) => Option::Some(error),
+    }
+}
+
+// Plan the package, run its locked Protobuf generators, and lower it with
+// their in-memory modules. The host supplies the build-resolution lock and
+// independently admitted release. Use a fresh workspace with the runner
+// cache outside it. Returned source and provenance remain available after
+// the workspace is removed.
+pub fn lower_locked_protobuf_package(
+    in directories: RunDirectories,
+    in lock: Slice[u8],
+    in release: AdmittedProtobuf,
+    in os: Slice[u8],
+    in foreign: ChunkSeq[ForeignSource],
+    limits: ProtobufBuildLimits
+) -> Result[LoweredProtobuf, ProtobufBuildError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let manifest = match package_manifest(in directories, limits.max_manifest_bytes) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let plan = match read_plan(
+        in manifest.as_slice(),
+        limits.max_manifest_bytes,
+        limits.max_steps,
+        limits.max_plan_items,
+        limits.max_plan_text_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(ProtobufBuildError::ProtobufManifestPlan),
+    };
+    let outputs = match execute_protobuf_plan(
+        in plan,
+        in lock,
+        in release,
+        in directories,
+        limits.request
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(ProtobufBuildError::ProtobufScheduleFailed(error)),
+    };
+    let result = lower_protobuf_outputs(
+        in directories.package_dir.as_bytes(),
+        in os,
+        in foreign,
+        in plan,
+        in outputs.as_slice()
+    );
+    // The scheduler creates no directory when the plan is empty. A failed
+    // scheduler call handles its own scratch and never reaches this point.
+    let cleanup = if plan.steps.len() == 0 {
+        Option::None
+    } else {
+        cleanup_workspace(in directories.workspace.as_str())
+    };
+    match result {
+        Result::Ok(value) => match cleanup {
+            Option::Some(error) => Result::Err(ProtobufBuildError::ProtobufWorkspaceCleanup(error)),
+            Option::None => Result::Ok(value),
+        },
+        Result::Err(error) =>
+            Result::Err(ProtobufBuildError::ProtobufLoweringFailed(error, cleanup)),
+    }
+}

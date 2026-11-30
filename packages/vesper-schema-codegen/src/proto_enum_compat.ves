@@ -1,0 +1,352 @@
+use self::proto_bytes::{ByteRange};
+use self::proto_enum_features::{EnumType};
+use self::proto_descriptor_graph::{
+    DescriptorEnum, DescriptorEnumReservation, DescriptorEnumValue, DescriptorLimits,
+    read_descriptor_graph, read_descriptor_enums_with_reservations
+};
+
+pub copy struct EnumAuditLimits {
+    pub descriptor: DescriptorLimits,
+    pub max_enums: u64,
+    pub max_values: u64,
+    pub max_reservations: u64,
+    pub max_comparisons: u64,
+}
+
+// Compare enum declarations, default values, canonical aliases and reserved
+// names and numbers. Existing closed enums must retain the same numeric set.
+pub fn compatible_descriptor_enum_values(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    limits: EnumAuditLimits
+) -> bool {
+    let old_graph = match read_descriptor_graph(in baseline, limits.descriptor) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_graph = match read_descriptor_graph(in candidate, limits.descriptor) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let old = match read_descriptor_enums_with_reservations(
+        in baseline,
+        in old_graph,
+        limits.descriptor,
+        limits.max_enums,
+        limits.max_values,
+        limits.max_reservations
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new = match read_descriptor_enums_with_reservations(
+        in candidate,
+        in new_graph,
+        limits.descriptor,
+        limits.max_enums,
+        limits.max_values,
+        limits.max_reservations
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut work = limits.max_comparisons;
+    for previous in old.declarations {
+        let mut found = false;
+        for current in new.declarations {
+            if work == 0 {
+                return false;
+            }
+            work = wrapping_sub(work, 1);
+            if same_name(
+                in old.names.as_slice(),
+                previous.name,
+                in new.names.as_slice(),
+                current.name
+            ) {
+                if !preserves_enum(in baseline, in previous, in candidate, in current, inout work) {
+                    return false;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserves_enum(
+    in baseline: Slice[u8],
+    in old: DescriptorEnum,
+    in candidate: Slice[u8],
+    in new: DescriptorEnum,
+    inout work: u64
+) -> bool {
+    if old.enum_type != new.enum_type {
+        return false;
+    }
+    match (old.values.try_get(0), new.values.try_get(0)) {
+        (Option::Some(a), Option::Some(b)) if a.number == b.number => {
+            if !same_name(in baseline, a.name, in candidate, b.name) {
+                return false;
+            }
+        },
+        _ => return false,
+    }
+
+    let retained = new.values.as_slice();
+    let reserved = new.reservations.as_slice();
+    for previous in old.values.as_slice() {
+        match first_number(in retained, previous.number, inout work) {
+            Option::Some(Option::Some(canonical)) => {
+                match first_number(in old.values.as_slice(), previous.number, inout work) {
+                    Option::Some(Option::Some(prior)) => {
+                        if !same_name(in baseline, prior.name, in candidate, canonical.name) {
+                            return false;
+                        }
+                    },
+                    _ => return false,
+                }
+            },
+            Option::Some(Option::None) => {
+                if old.enum_type == EnumType::ClosedEnum
+                    || !covers_numbers(in reserved, previous.number, previous.number, inout work)
+                {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        match named_value(in baseline, previous.name, in candidate, in retained, inout work) {
+            Option::Some(Option::Some(value)) if value.number == previous.number => (),
+            Option::Some(Option::None) => {
+                if !reserves_name(
+                    in baseline,
+                    previous.name,
+                    in candidate,
+                    in reserved,
+                    inout work
+                ) {
+                    return false;
+                }
+            },
+            _ => return false,
+        }
+    }
+
+    if old.enum_type == EnumType::ClosedEnum {
+        for current in retained {
+            match first_number(in old.values.as_slice(), current.number, inout work) {
+                Option::Some(Option::Some(_)) => (),
+                _ => return false,
+            }
+        }
+    }
+
+    for prior in old.reservations.as_slice() {
+        let kept = match prior {
+            DescriptorEnumReservation::ReservedEnumName(name) =>
+                reserves_name(in baseline, name, in candidate, in reserved, inout work),
+            DescriptorEnumReservation::ReservedEnumNumbers(first, last) =>
+                covers_numbers(in reserved, first, last, inout work),
+        };
+        if !kept {
+            return false;
+        }
+    }
+    true
+}
+
+// The outer option signals whether the comparison budget was exhausted.
+fn first_number(
+    in values: Slice[DescriptorEnumValue],
+    number: i32,
+    inout work: u64
+) -> Option[Option[DescriptorEnumValue]] {
+    for value in values {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        if value.number == number {
+            return Option::Some(Option::Some(value));
+        }
+    }
+    Option::Some(Option::None)
+}
+
+fn named_value(
+    in baseline: Slice[u8],
+    name: ByteRange,
+    in candidate: Slice[u8],
+    in values: Slice[DescriptorEnumValue],
+    inout work: u64
+) -> Option[Option[DescriptorEnumValue]] {
+    for value in values {
+        if work == 0 {
+            return Option::None;
+        }
+        work = wrapping_sub(work, 1);
+        if same_name(in baseline, name, in candidate, value.name) {
+            return Option::Some(Option::Some(value));
+        }
+    }
+    Option::Some(Option::None)
+}
+
+fn reserves_name(
+    in baseline: Slice[u8],
+    name: ByteRange,
+    in candidate: Slice[u8],
+    in reservations: Slice[DescriptorEnumReservation],
+    inout work: u64
+) -> bool {
+    for reservation in reservations {
+        if work == 0 {
+            return false;
+        }
+        work = wrapping_sub(work, 1);
+        match reservation {
+            DescriptorEnumReservation::ReservedEnumName(value) =>
+                if same_name(in baseline, name, in candidate, value)
+            {
+                return true;
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn covers_numbers(
+    in reservations: Slice[DescriptorEnumReservation],
+    first: i32,
+    last: i32,
+    inout work: u64
+) -> bool {
+    let mut next = first;
+    loop {
+        let mut covered_to: Option[i32] = Option::None;
+        for reservation in reservations {
+            if work == 0 {
+                return false;
+            }
+            work = wrapping_sub(work, 1);
+            match reservation {
+                DescriptorEnumReservation::ReservedEnumNumbers(start, end) if start <= next
+                    && next <= end =>
+                {
+                    covered_to = Option::Some(end);
+                    break;
+                },
+                _ => (),
+            }
+        }
+        match covered_to {
+            Option::Some(end) if end >= last => return true,
+            Option::Some(end) => next = wrapping_add(end, 1),
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+fn same_name(in baseline: Slice[u8], a: ByteRange, in candidate: Slice[u8], b: ByteRange) -> bool {
+    baseline[a.start..a.end].eq(in candidate[b.start..b.end])
+}
+
+test {
+    fn test_enum_audit_accepts_reserved_removal_and_split_history() -> bool {
+        let old = "\x0a\x35\x2a\x2b\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x09\x0a\x05\x53\x54\x41\x4c\x45\x10\x01\x22\x04\x08\x0a\x10\x0c\x2a\x0a\x48\x49\x53\x54\x4f\x52\x49\x43\x41\x4c\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let candidate = "\x0a\x46\x2a\x3c\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x07\x0a\x03\x4e\x45\x57\x10\x02\x22\x04\x08\x01\x10\x01\x2a\x05\x53\x54\x41\x4c\x45\x22\x04\x08\x0a\x10\x0a\x22\x04\x08\x0b\x10\x0c\x2a\x0a\x48\x49\x53\x54\x4f\x52\x49\x43\x41\x4c\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let budget = limits();
+        let mut exhausted = budget;
+        exhausted.max_comparisons = 1;
+        compatible_descriptor_enum_values(in old.as_bytes(), in candidate.as_bytes(), budget)
+            && !compatible_descriptor_enum_values(
+                in old.as_bytes(),
+                in candidate.as_bytes(),
+                exhausted
+            )
+    }
+
+    fn test_enum_audit_rejects_gaps_and_unreserved_removals() -> bool {
+        let old = "\x0a\x35\x2a\x2b\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x09\x0a\x05\x53\x54\x41\x4c\x45\x10\x01\x22\x04\x08\x0a\x10\x0c\x2a\x0a\x48\x49\x53\x54\x4f\x52\x49\x43\x41\x4c\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let gap = "\x0a\x46\x2a\x3c\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x07\x0a\x03\x4e\x45\x57\x10\x02\x22\x04\x08\x01\x10\x01\x2a\x05\x53\x54\x41\x4c\x45\x22\x04\x08\x0a\x10\x0a\x22\x04\x08\x0c\x10\x0c\x2a\x0a\x48\x49\x53\x54\x4f\x52\x49\x43\x41\x4c\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let missing_name = "\x0a\x30\x2a\x26\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x22\x04\x08\x01\x10\x01\x22\x04\x08\x0a\x10\x0c\x2a\x0a\x48\x49\x53\x54\x4f\x52\x49\x43\x41\x4c\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let missing_number = "\x0a\x31\x2a\x27\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x2a\x05\x53\x54\x41\x4c\x45\x22\x04\x08\x0a\x10\x0c\x2a\x0a\x48\x49\x53\x54\x4f\x52\x49\x43\x41\x4c\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let budget = limits();
+        !compatible_descriptor_enum_values(in old.as_bytes(), in gap.as_bytes(), budget)
+            && !compatible_descriptor_enum_values(
+                in old.as_bytes(),
+                in missing_name.as_bytes(),
+                budget
+            )
+            && !compatible_descriptor_enum_values(
+                in old.as_bytes(),
+                in missing_number.as_bytes(),
+                budget
+            )
+    }
+
+    fn test_enum_audit_preserves_default_and_canonical_alias() -> bool {
+        let old = "\x0a\x2e\x2a\x2c\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x0d\x0a\x09\x43\x41\x4e\x4f\x4e\x49\x43\x41\x4c\x10\x01\x12\x09\x0a\x05\x41\x4c\x49\x41\x53\x10\x01\x1a\x02\x10\x01";
+        let alias_removed = "\x0a\x26\x2a\x24\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x0d\x0a\x09\x43\x41\x4e\x4f\x4e\x49\x43\x41\x4c\x10\x01\x2a\x05\x41\x4c\x49\x41\x53";
+        let alias_swapped = "\x0a\x2e\x2a\x2c\x0a\x01\x45\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x09\x0a\x05\x41\x4c\x49\x41\x53\x10\x01\x12\x0d\x0a\x09\x43\x41\x4e\x4f\x4e\x49\x43\x41\x4c\x10\x01\x1a\x02\x10\x01";
+        let default_changed = "\x0a\x2e\x2a\x2c\x0a\x01\x45\x12\x0d\x0a\x09\x43\x41\x4e\x4f\x4e\x49\x43\x41\x4c\x10\x01\x12\x09\x0a\x05\x53\x54\x41\x52\x54\x10\x00\x12\x09\x0a\x05\x41\x4c\x49\x41\x53\x10\x01\x1a\x02\x10\x01";
+        let budget = limits();
+        compatible_descriptor_enum_values(in old.as_bytes(), in alias_removed.as_bytes(), budget)
+            && !compatible_descriptor_enum_values(
+                in old.as_bytes(),
+                in alias_swapped.as_bytes(),
+                budget
+            )
+            && !compatible_descriptor_enum_values(
+                in old.as_bytes(),
+                in default_changed.as_bytes(),
+                budget
+            )
+    }
+
+    fn test_enum_audit_rejects_closed_numeric_changes_and_openness_changes() -> bool {
+        let closed = "\x0a\x0f\x2a\x0d\x0a\x01\x45\x12\x08\x0a\x04\x5a\x45\x52\x4f\x10\x00";
+        let closed_added = "\x0a\x18\x2a\x16\x0a\x01\x45\x12\x08\x0a\x04\x5a\x45\x52\x4f\x10\x00\x12\x07\x0a\x03\x4f\x4e\x45\x10\x01";
+        let closed_reserved = "\x0a\x1a\x2a\x18\x0a\x01\x45\x12\x08\x0a\x04\x5a\x45\x52\x4f\x10\x00\x22\x04\x08\x01\x10\x01\x2a\x03\x4f\x4e\x45";
+        let open = "\x0a\x17\x2a\x0d\x0a\x01\x45\x12\x08\x0a\x04\x5a\x45\x52\x4f\x10\x00\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let open_added = "\x0a\x20\x2a\x16\x0a\x01\x45\x12\x08\x0a\x04\x5a\x45\x52\x4f\x10\x00\x12\x07\x0a\x03\x4f\x4e\x45\x10\x01\x62\x06\x70\x72\x6f\x74\x6f\x33";
+        let budget = limits();
+        !compatible_descriptor_enum_values(in closed.as_bytes(), in closed_added.as_bytes(), budget)
+            && !compatible_descriptor_enum_values(
+                in closed_added.as_bytes(),
+                in closed_reserved.as_bytes(),
+                budget
+            )
+            && !compatible_descriptor_enum_values(in closed.as_bytes(), in open.as_bytes(), budget)
+            && compatible_descriptor_enum_values(
+                in open.as_bytes(),
+                in open_added.as_bytes(),
+                budget
+            )
+    }
+
+    fn limits() -> EnumAuditLimits {
+        EnumAuditLimits {
+            descriptor: DescriptorLimits {
+                max_bytes: 256,
+                max_fields_per_record: 16,
+                max_messages: 4,
+                max_message_depth: 4,
+                max_references: 4,
+                max_name_bytes: 64,
+                max_name_lookups: 64
+            },
+            max_enums: 2,
+            max_values: 4,
+            max_reservations: 8,
+            max_comparisons: 128
+        }
+    }
+}

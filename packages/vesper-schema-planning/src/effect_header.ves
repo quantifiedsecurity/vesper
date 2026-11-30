@@ -1,0 +1,119 @@
+use self::plan::{Span};
+
+const ROW_PREFIX: Str = "eff [";
+const ROW_SEPARATOR: Str = ", ";
+const ROW_SUFFIX: Str = "]";
+
+enum CapabilityByte: _ {
+    UpperA = 65,
+    UpperZ = 90,
+    LowerA = 97,
+    LowerZ = 122,
+    Zero = 48,
+    Nine = 57,
+    Open = 91,
+    Close = 93,
+    Comma = 44,
+    Colon = 58,
+    Underscore = 95,
+    Package = 64,
+    Slash = 47,
+    Dash = 45,
+    Dot = 46,
+}
+
+// A Loom capability starts with an uppercase name and may have balanced type
+// arguments. Only commas inside those arguments can be part of one entry.
+// The Stage 2 parser subsequently checks the effect and type syntax.
+fn single_capability(in name: Slice[u8]) -> bool {
+    let first = match name.try_get(0) {
+        Option::Some(byte) => byte,
+        Option::None => return false,
+    };
+    if first < CapabilityByte::UpperA || first > CapabilityByte::UpperZ {
+        return false;
+    }
+    let mut depth: u64 = 0;
+    let mut previous = first;
+    for byte in name {
+        if previous == CapabilityByte::Slash && byte == CapabilityByte::Slash {
+            return false;
+        }
+        if byte == CapabilityByte::Open {
+            depth = wrapping_add(depth, 1);
+        } else if byte == CapabilityByte::Close {
+            if depth == 0 || previous == CapabilityByte::Open {
+                return false;
+            }
+            depth = wrapping_sub(depth, 1);
+        } else if !(byte >= CapabilityByte::UpperA && byte <= CapabilityByte::UpperZ)
+            && !(byte >= CapabilityByte::LowerA && byte <= CapabilityByte::LowerZ)
+            && !(byte >= CapabilityByte::Zero && byte <= CapabilityByte::Nine)
+            && !(byte == CapabilityByte::Comma && depth != 0)
+            && byte != CapabilityByte::Colon
+            && byte != CapabilityByte::Underscore
+            && byte != CapabilityByte::Package
+            && byte != CapabilityByte::Slash
+            && byte != CapabilityByte::Dash
+            && byte != CapabilityByte::Dot
+        {
+            return false;
+        }
+        previous = byte;
+    }
+    depth == 0
+}
+
+// Preserve manifest entry boundaries when translating them into compiler
+// syntax. A malformed entry cannot close the row or add another capability.
+pub fn encode_effect_header(in text: Slice[u8], in entries: Slice[Span]) -> Option[String] {
+    let mut header = String::new();
+    if entries.len() == 0 {
+        return Option::Some(header);
+    }
+    header.push_str(in ROW_PREFIX);
+    let mut first = true;
+    for entry in entries {
+        if entry.start >= entry.end || entry.end > text.len() {
+            return Option::None;
+        }
+        let name = text[entry.start..entry.end];
+        if !single_capability(in name) {
+            return Option::None;
+        }
+        let name = match String::from_utf8(in name) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !first {
+            header.push_str(in ROW_SEPARATOR);
+        }
+        header.push_str(in name.as_str());
+        first = false;
+    }
+    header.push_str(in ROW_SUFFIX);
+    Option::Some(header)
+}
+
+test {
+    fn test_nested_argument_commas_stay_inside_one_capability() -> bool {
+        let text = "AuditFail[Pair[Left,Right]]";
+        let mut entries = ChunkSeq::new[Span]();
+        entries.push(Span { start: 0, end: "Audit".len() });
+        entries.push(Span { start: "Audit".len(), end: text.len() });
+        match encode_effect_header(in text.as_bytes(), in entries.as_slice()) {
+            Option::Some(row) =>
+                row.as_bytes().eq(in "eff [Audit, Fail[Pair[Left,Right]]]".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_capability_entries_cannot_inject_a_grant() -> bool {
+        !single_capability(in "Audit,Net".as_bytes())
+            && !single_capability(in "Audit]".as_bytes())
+            && !single_capability(in "Audit[".as_bytes())
+            && !single_capability(in "Audit[]".as_bytes())
+            && !single_capability(in "Audit/**/".as_bytes())
+            && !single_capability(in "Audit//".as_bytes())
+    }
+}

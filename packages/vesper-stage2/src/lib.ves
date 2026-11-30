@@ -44,9 +44,14 @@ use self::ffi::{
     Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_none,
     foreign_read, rename_foreign_calls
 };
-use self::loader::{PackageGraph, encode_discovered_graph, load_package_graph_bytes_full};
+use self::loader::{
+    PackageGraph, discover_package_graph, encode_discovered_graph,
+    encode_discovered_graph_generated, load_package_graph_bytes_full
+};
+pub use self::loader::{GeneratedModule};
+use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
-    PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
+    GeneratedPolicy, PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
     explicit_access_valid, has_failure, policy_inputs, resolve_rows
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
@@ -57,6 +62,9 @@ use self::region_signatures::{check_region_signatures};
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
+const INVALID_GENERATED_MODULE: Str = "invalid generated module or conflicting mount";
+const INVALID_CODEGEN_BOUNDS: Str = "invalid generated module authority bounds";
+const CODEGEN_EFFECT_MESSAGE: Str = "generated module uses effects outside its authority bounds";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
 const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
 const PATTERN_REST_CHECK: Str = "E0211 invalid named rest or unsupported field ownership in a Stage 2 pattern";
@@ -277,6 +285,8 @@ pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) e
 fn write_policy_diagnostic(problem: PolicyFailure, inout msg: ChunkSeq[u8]) {
     if problem.kind == PolicyFailureKind::Access {
         msg.extend(in "E0143: sugar rule exceeds the caller's place access".as_bytes());
+    } else if problem.kind == PolicyFailureKind::CodegenEffect {
+        msg.extend(in CODEGEN_EFFECT_MESSAGE.as_bytes());
     } else if problem.kind == PolicyFailureKind::Effect {
         msg.extend(in "E0144: sugar rule introduces an effect outside its emits row".as_bytes());
     } else {
@@ -518,6 +528,123 @@ pub fn stage2_lower_dir_with_discovery(
     in discovered: Option[PackageGraph],
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    lower_dir_with_modules(
+        in root_dir,
+        in os,
+        in foreign_sources,
+        in root_extra,
+        in discovered,
+        in generated,
+        inout err
+    )
+}
+
+// Native hosts can hand the checked front end in-memory generated sources
+// and the two trusted effect headers recorded in the package's build plan.
+pub fn stage2_lower_dir_with_codegen(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in foreign_sources: ChunkSeq[ForeignSource],
+    in generated: ChunkSeq[GeneratedModule],
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let discovered: Option[PackageGraph] = Option::None;
+    lower_dir_with_modules(
+        in root_dir,
+        in os,
+        in foreign_sources,
+        in NO_ROOT_EXTRA.as_bytes(),
+        in discovered,
+        in generated,
+        inout err
+    )
+}
+
+fn load_codegen_graph(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    in generated: ChunkSeq[GeneratedModule],
+    inout indices: ChunkSeq[u64]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let graph = discover_package_graph(in root_dir)?;
+    encode_discovered_graph_generated(
+        in graph,
+        in os,
+        in root_extra,
+        true,
+        in generated,
+        inout indices
+    )
+}
+
+fn install_codegen_policies(
+    in generated: ChunkSeq[GeneratedModule],
+    in indices: ChunkSeq[u64],
+    in mods: ChunkSeq[AssembledModule],
+    inout assembly: Assembly,
+    inout names: Names,
+    inout types: Types,
+    inout policies: PolicyInputs,
+    inout err: ChunkSeq[u8]
+) -> bool {
+    if generated.len() != indices.len() {
+        err.extend(in INVALID_CODEGEN_BOUNDS.as_bytes());
+        return false;
+    }
+    for i in 0..generated.len() {
+        let module_index = u64_at(in indices, i);
+        match generated.try_get(i) {
+            Option::Some(source) => {
+                let bounds = match resolve_codegen_bounds(
+                    in source.step_effects.as_bytes(),
+                    in source.package_ceiling.as_bytes(),
+                    0,
+                    inout assembly,
+                    inout names,
+                    inout types
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => {
+                        err.extend(in INVALID_CODEGEN_BOUNDS.as_bytes());
+                        return false;
+                    },
+                };
+                let permitted = match mods.try_get(module_index) {
+                    Option::Some(module) =>
+                        permits_codegen_annotations(
+                            in module.ast,
+                            inout names,
+                            inout types,
+                            bounds
+                        ),
+                    Option::None => false,
+                };
+                if !permitted {
+                    err.extend(in CODEGEN_EFFECT_MESSAGE.as_bytes());
+                    return false;
+                }
+                policies.generated.push(GeneratedPolicy { module: module_index, bounds: bounds });
+            },
+            Option::None => {
+                err.extend(in INVALID_CODEGEN_BOUNDS.as_bytes());
+                return false;
+            },
+        }
+    }
+    true
+}
+
+fn lower_dir_with_modules(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in foreign_sources: ChunkSeq[ForeignSource],
+    in root_extra: Slice[u8],
+    in discovered: Option[PackageGraph],
+    in generated: ChunkSeq[GeneratedModule],
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] eff [Ffi[StdFs]] {
     // The `.vsys` imports (ffi.ves), as `ffi_lowering::check_module` reads them.
     let mut foreign = if foreign_sources.len() == 0 {
         foreign_none()
@@ -530,16 +657,20 @@ pub fn stage2_lower_dir_with_discovery(
             },
         }
     };
-    let encoded = match load_graph_compact_with(
-        in root_dir,
-        in os,
-        in root_extra,
-        true,
-        in discovered
-    ) {
+    let mut generated_indices = ChunkSeq::new[u64]();
+    let graph = if generated.len() == 0 {
+        load_graph_compact_with(in root_dir, in os, in root_extra, true, in discovered)
+    } else {
+        load_codegen_graph(in root_dir, in os, in root_extra, in generated, inout generated_indices)
+    };
+    let encoded = match graph {
         Option::Some(b) => b,
         Option::None => {
-            err.extend(in "load_package_graph".as_bytes());
+            if generated.len() == 0 {
+                err.extend(in "load_package_graph".as_bytes());
+            } else {
+                err.extend(in INVALID_GENERATED_MODULE.as_bytes());
+            }
             return Option::None;
         },
     };
@@ -604,6 +735,18 @@ pub fn stage2_lower_dir_with_discovery(
     let mut types0 = types_seed;
     if !resolve_rows(inout sugar, inout a, inout names0, inout types0) {
         err.extend(in INVALID_SUGAR_POLICY.as_bytes());
+        return Option::None;
+    }
+    if !install_codegen_policies(
+        in generated,
+        in generated_indices,
+        in mods,
+        inout a,
+        inout names0,
+        inout types0,
+        inout sugar,
+        inout err
+    ) {
         return Option::None;
     }
     let meta = assembly_metadata(sink a);

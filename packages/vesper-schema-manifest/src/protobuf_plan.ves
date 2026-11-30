@@ -1,22 +1,17 @@
-use self::plan::{Plan, read_plan};
+use self::plan::{Plan, Span as InvocationSpan, read_plan};
 use self::prepared_inputs::{PreparedInputs};
 use self::paths::{source_under_mount};
 use self::tree::{Entry, source_tree_digest};
 use self::tree_proof::{Level, verify_file};
 use self::keys::{source_blob_digest};
+use self::protobuf_invocation::{read_step, decode_protobuf_args};
 use @vesper-codegen/core::proto_message::{parse_message, normalized_package};
 use @vesper-codegen/core::proto_plugin::{
-    compile_explicit_presence, compile_editions_wire, EDITIONS_WIRE_PROFILE, CompileLimits,
-    CompileOutput
+    compile_explicit_presence, compile_editions_wire, compile_editions_enum, EDITIONS_WIRE_PROFILE,
+    CompileLimits, CompileOutput
 };
 use @vesper-codegen/core::proto_interop_repeated::{normalized_editions_source};
 
-const PLUGIN: Str = "@vesper-codegen/protobuf";
-const ENTRY: Str = "compile-proto";
-const PROFILE_OPTION: Str = "profile";
-const UNKNOWN_POLICY_OPTION: Str = "unknown_policy";
-const PRESERVE_UNKNOWN_POLICY: Str = "preserve";
-const MAX_PROTO_OPTIONS: u64 = 2;
 const OBJECT_ID_BYTES: u64 = 34;
 const OBJECT_ID_HEADER_BYTES: u64 = 2;
 const PREPARED_PREFIX_BYTES: u64 = 68;
@@ -360,121 +355,71 @@ pub fn compile_one(
     in schema: Slice[u8],
     limits: CompileLimits
 ) -> Result[CompileOutput, PlanCompileError] {
-    let step = match plan.steps.try_get(step_index) {
+    if schema.len() > limits.max_schema_bytes {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let step = match read_step(in plan, step_index) {
         Option::Some(value) => value,
         Option::None => return Result::Err(PlanCompileError::InvalidPlan),
     };
-    if step.plugin.start > step.plugin.end
-        || step.plugin.end > plan.text.len()
-        || step.entry.start > step.entry.end
-        || step.entry.end > plan.text.len()
-        || !plan.text[step.plugin.start..step.plugin.end].eq(in PLUGIN.as_bytes())
-        || !plan.text[step.entry.start..step.entry.end].eq(in ENTRY.as_bytes())
-        || step.sources_start > step.sources_end
-        || step.sources_end > plan.sources.len()
-        || wrapping_sub(step.sources_end, step.sources_start) != 1
-        || step.options_start > step.options_end
-        || step.options_end > plan.options.len()
-        || wrapping_sub(step.options_end, step.options_start) > MAX_PROTO_OPTIONS
-        || schema.len() > limits.max_schema_bytes
-    {
-        return Result::Err(PlanCompileError::InvalidPlan);
-    }
-    let source = match plan.sources.try_get(step.sources_start) {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
-    };
-    if source.start > source.end || source.end > plan.text.len() {
-        return Result::Err(PlanCompileError::InvalidPlan);
-    }
-    let mut profile_index: Option[u64] = Option::None;
-    let mut preserve = false;
-    for index in step.options_start..step.options_end {
-        let item = match plan.options.try_get(index) {
-            Option::Some(value) => value,
-            Option::None => return Result::Err(PlanCompileError::InvalidPlan)
-        };
-        if item.name.start > item.name.end
-            || item.name.end > plan.text.len()
-            || item.value.start > item.value.end
-            || item.value.end > plan.text.len()
-        {
-            return Result::Err(PlanCompileError::InvalidPlan);
-        }
-        if plan.text[item.name.start..item.name.end].eq(in PROFILE_OPTION.as_bytes()) {
-            if profile_index != Option::None {
-                return Result::Err(PlanCompileError::InvalidPlan);
-            }
-            profile_index = Option::Some(index);
-        } else if plan.text[item.name.start..item.name.end]
-            .eq(in UNKNOWN_POLICY_OPTION.as_bytes())
-        {
-            if preserve
-                || !plan
-                    .text[item.value.start..item.value.end]
-                    .eq(in PRESERVE_UNKNOWN_POLICY.as_bytes())
-            {
-                return Result::Err(PlanCompileError::InvalidPlan);
-            }
-            preserve = true;
-        } else {
-            return Result::Err(PlanCompileError::InvalidPlan);
-        }
-    }
-    let index = match profile_index {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(PlanCompileError::InvalidPlan)
-    };
-    let option = match plan.options.try_get(index) {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(PlanCompileError::InvalidPlan)
-    };
-    let editions = plan.text[option.value.start..option.value.end]
-        .eq(in EDITIONS_WIRE_PROFILE.as_bytes());
-    if preserve && !editions {
-        return Result::Err(PlanCompileError::InvalidPlan);
-    }
-    let mut parse_input = ChunkSeq::new[u8]();
-    if editions {
-        parse_input = match normalized_editions_source(
-            in schema,
-            limits.max_schema_bytes,
-            limits.max_fields
-        ) {
-            Option::Some(value) => value,
-            Option::None => return Result::Err(PlanCompileError::CompileFailed),
-        };
-    } else {
-        parse_input.extend(in schema);
-    }
-    let parsed = match parse_message(in parse_input.as_slice()) {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(PlanCompileError::CompileFailed),
-    };
-    let package = match normalized_package(in parse_input.as_slice(), in parsed) {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(PlanCompileError::CompileFailed),
-    };
+    let profile = plan.text[step.profile.start..step.profile.end];
     let mut bounded = limits;
     if step.max_output_bytes < bounded.max_total_output_bytes {
         bounded.max_total_output_bytes = step.max_output_bytes;
     }
-    let result = if editions {
-        compile_editions_wire(
-            in plan.text[option.value.start..option.value.end],
+    compile_source(in profile, in plan.text[step.source.start..step.source.end], in schema, bounded)
+}
+
+// Compile from lifted guest arguments and bytes read from the validated source
+// path. The sandbox boundary supplies the effective limits and owns file I/O.
+pub fn compile_protobuf_arguments(
+    in entry: Slice[u8],
+    in text: Slice[u8],
+    in args: Slice[InvocationSpan],
+    in schema: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, PlanCompileError] {
+    if schema.len() > limits.max_schema_bytes {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let request = match decode_protobuf_args(in entry, in text, in args) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    compile_source(
+        in text[request.profile.start..request.profile.end],
+        in text[request.source.start..request.source.end],
+        in schema,
+        limits
+    )
+}
+
+fn compile_source(
+    in profile: Slice[u8],
+    in path: Slice[u8],
+    in schema: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, PlanCompileError] {
+    let result = if profile.eq(in EDITIONS_WIRE_PROFILE.as_bytes()) {
+        let package = match normalized_editions_source(
             in schema,
-            in plan.text[source.start..source.end],
-            in package.as_slice(),
-            bounded
-        )
+            limits.max_schema_bytes,
+            limits.max_fields
+        ) {
+            Option::Some(value) => message_package(in value.as_slice()),
+            Option::None => Option::None,
+        };
+        match package {
+            Option::Some(value) =>
+                compile_editions_wire(in profile, in schema, in path, in value.as_slice(), limits),
+            Option::None => compile_editions_enum(in profile, in schema, in path, limits),
+        }
     } else {
-        compile_explicit_presence(
-            in plan.text[option.value.start..option.value.end],
-            in schema,
-            in plan.text[source.start..source.end],
-            in package.as_slice(),
-            bounded
-        )
+        let package = match message_package(in schema) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(PlanCompileError::CompileFailed),
+        };
+        compile_explicit_presence(in profile, in schema, in path, in package.as_slice(), limits)
     };
     match result {
         Result::Ok(value) => Result::Ok(value),
@@ -482,8 +427,17 @@ pub fn compile_one(
     }
 }
 
+fn message_package(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let parsed = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    normalized_package(in source, in parsed)
+}
+
 test {
     use self::derivation::{Span};
+    use @vesper-codegen/core::proto_map::{decode_map};
 
     fn test_output_verifier_rejects_untrusted_root() -> bool {
         let text = manifest();
@@ -638,8 +592,12 @@ test {
         }
     }
 
+    fn editions_manifest() -> Str {
+        "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={unknown_policy=\"preserve\",profile=\"editions-wire/1\"}\n"
+    }
+
     fn test_plan_compiles_editions_schema() -> bool {
-        let text = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={unknown_policy=\"preserve\",profile=\"editions-wire/1\"}\n";
+        let text = editions_manifest();
         let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -656,6 +614,93 @@ test {
             Result::Ok(value) => value.source.len() > 0 && value.source_map.len() > 0,
             Result::Err(_) => false,
         }
+    }
+
+    fn editions_enum_schema() -> Str {
+        "edition = \"2024\";\npackage acme /* note */ . ledger;\noption features.enum_type = CLOSED;\nenum Status { READY = 1; }"
+    }
+
+    fn test_plan_compiles_editions_enum_with_source_provenance() -> bool {
+        let text = editions_manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = editions_enum_schema();
+        let mut limits = CompileLimits {
+            max_schema_bytes: 256,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8192,
+        };
+        let output = match compile_one(in plan, 0, in schema.as_bytes(), limits) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let map = match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let entry = match map.entries.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        limits.max_total_output_bytes = output.source.len();
+        entry.source_line == 4
+            && entry.source_byte_column == 6
+            && output
+                .source[entry.generated_start..entry.generated_end]
+                .eq(in "ProtoEnum_Status".as_bytes())
+            && output.source_map[map.path_start..map.path_end].eq(in "/in/proto/a.proto".as_bytes())
+            && output
+                .source_map[entry.pointer_start..entry.pointer_end]
+                .eq(in "acme.ledger.Status".as_bytes())
+            && compile_one(in plan, 0, in schema.as_bytes(), limits)
+                == Result::Err(PlanCompileError::CompileFailed)
+    }
+
+    fn test_guest_compiles_same_editions_enum_artifacts_as_plan() -> bool {
+        let text = editions_manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = editions_enum_schema();
+        let limits = CompileLimits {
+            max_schema_bytes: 256,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8192,
+        };
+        let output = match compile_one(in plan, 0, in schema.as_bytes(), limits) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let step = match read_step(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let policy = match step.unknown_policy {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut args = ChunkSeq::new[InvocationSpan]();
+        args.push(step.source);
+        args.push(step.profile);
+        args.push(policy);
+        let guest = match compile_protobuf_arguments(
+            in plan.text[step.entry.start..step.entry.end],
+            in plan.text.as_slice(),
+            in args.as_slice(),
+            in schema.as_bytes(),
+            limits
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        output_matches(in output, in guest.source.as_slice(), in guest.source_map.as_slice())
     }
 
     fn test_plan_rejects_unsupported_unknown_policy() -> bool {

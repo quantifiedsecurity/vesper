@@ -1,0 +1,91 @@
+use @vesper-codegen/outputs::{ProtobufMount, MountLoadError, load_protobuf_mounts};
+use @vesper-codegen/planning::effect_header::{encode_effect_header};
+use @vesper-codegen/planning::plan::{Plan};
+use @vesper/stage2::{ForeignSource, GeneratedModule, Lowered, stage2_lower_dir_with_codegen};
+
+pub struct LoweredProtobuf {
+    pub program: Lowered,
+    // Keep the original generated text and its decoded provenance available.
+    pub mounts: ChunkSeq[ProtobufMount],
+}
+
+pub enum ProtobufHandoffError {
+    InvalidProtobufMount(MountLoadError),
+    InvalidProtobufCeiling,
+    InvalidProtobufStepGrant(u64),
+    ProtobufCompilerDiagnostic(ChunkSeq[u8]),
+}
+
+fn owned(in text: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in text);
+    result
+}
+
+fn compiler_modules(
+    in plan: Plan,
+    in mounts: ChunkSeq[ProtobufMount]
+) -> Result[ChunkSeq[GeneratedModule], ProtobufHandoffError] {
+    let ceiling = match encode_effect_header(
+        in plan.text.as_slice(),
+        in plan.capability_ceiling.as_slice()
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(ProtobufHandoffError::InvalidProtobufCeiling),
+    };
+    let mut modules = ChunkSeq::new[GeneratedModule]();
+    let mut index: u64 = 0;
+    for mount in mounts {
+        let step = match plan.steps.try_get(index) {
+            Option::Some(value) => value,
+            Option::None =>
+                return Result::Err(ProtobufHandoffError::InvalidProtobufStepGrant(index)),
+        };
+        if step.effects_start > step.effects_end || step.effects_end > plan.effects.len() {
+            return Result::Err(ProtobufHandoffError::InvalidProtobufStepGrant(index));
+        }
+        let effects = match encode_effect_header(
+            in plan.text.as_slice(),
+            in plan.effects[step.effects_start..step.effects_end]
+        ) {
+            Option::Some(value) => value,
+            Option::None =>
+                return Result::Err(ProtobufHandoffError::InvalidProtobufStepGrant(index)),
+        };
+        modules.push(sink GeneratedModule {
+            path: owned(in mount.module.as_str()),
+            source: owned(in mount.source.as_str()),
+            step_effects: effects,
+            package_ceiling: owned(in ceiling.as_str()),
+        });
+        index = wrapping_add(index, 1);
+    }
+    Result::Ok(modules)
+}
+
+// Consume the scheduler's output directories in the original plan order. The
+// caller supplies the same owning package and trusted plan used to schedule
+// them. Stage 2 compares these mount names with its discovered package graph,
+// so collisions are checked against the compiler's actual inputs.
+pub fn lower_protobuf_outputs(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    in foreign: ChunkSeq[ForeignSource],
+    in plan: Plan,
+    in outputs: Slice[String]
+) -> Result[LoweredProtobuf, ProtobufHandoffError] eff [Ffi[StdFs]] {
+    let handwritten = ChunkSeq::new[String]();
+    let mounts = match load_protobuf_mounts(in plan, in outputs, in handwritten.as_slice()) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(ProtobufHandoffError::InvalidProtobufMount(error)),
+    };
+    let modules = match compiler_modules(in plan, in mounts) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut diagnostics = ChunkSeq::new[u8]();
+    match stage2_lower_dir_with_codegen(in root, in os, in foreign, in modules, inout diagnostics) {
+        Option::Some(program) => Result::Ok(LoweredProtobuf { program: program, mounts: mounts }),
+        Option::None => Result::Err(ProtobufHandoffError::ProtobufCompilerDiagnostic(diagnostics)),
+    }
+}

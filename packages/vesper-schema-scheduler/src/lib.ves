@@ -1,0 +1,207 @@
+use @vesper-codegen/locked-request::{RequestLimits, prepare_locked_protobuf_request};
+use @vesper-codegen/planning::plan::{Plan};
+use @vesper-codegen/planning::protobuf_request::{REQUEST_COMPONENT_FILE, REQUEST_FILE};
+use @vesper-std/fmt::text::{push_u64};
+use @vesper-std/fs::{
+    IoError, canonicalize, create_dir_mode, create_dir, create_new, remove_file, remove_dir_all
+};
+use @vesper-std/process::{
+    ExitStatus, command, arg, stdio, stdin_stream, stdout_stream, null, spawn, wait, success,
+    release
+};
+
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+const STEP_DIRECTORY_PREFIX: Str = "step-";
+const OUTPUT_DIRECTORY: Str = "out";
+const RUN: Str = "run";
+const CACHE_FLAG: Str = "--cache";
+const REQUEST_FLAG: Str = "--request";
+const OUTPUT_FLAG: Str = "--out";
+
+pub struct RunDirectories {
+    pub package_dir: String,
+    pub cache_dir: String,
+    pub workspace: String,
+    pub runner: String,
+}
+
+// Supplied by trusted artifact admission. The bytes are checked against the
+// artifact ID and the named release must match the plan and build lock.
+pub struct AdmittedProtobuf {
+    pub name: String,
+    pub version: String,
+    pub artifact_id: ChunkSeq[u8],
+    pub component: ChunkSeq[u8],
+}
+
+pub copy enum ScheduleError {
+    NonUtf8PackageDirectory,
+    InvalidLockedStep(u64),
+    ScheduleIo(IoError),
+    RunnerStart(u64, IoError),
+    RunnerWait(u64, IoError),
+    RunnerExit(u64, ExitStatus),
+    ScheduleCleanup(IoError),
+}
+
+fn join(in root: Str, in leaf: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in root);
+    path.push_str(in "/");
+    path.push_str(in leaf);
+    path
+}
+
+fn step_dir(in root: Str, index: u64) -> String {
+    let mut path = join(in root, in STEP_DIRECTORY_PREFIX);
+    push_u64(inout path, index);
+    path
+}
+
+fn run_step(
+    in directories: RunDirectories,
+    index: u64,
+    in request: Str,
+    in output: Str
+) -> Result[(), ScheduleError] eff [Ffi[StdProcess]] {
+    let mut process = command(in directories.runner.as_str());
+    arg(inout process, in RUN);
+    arg(inout process, in CACHE_FLAG);
+    arg(inout process, in directories.cache_dir.as_str());
+    arg(inout process, in REQUEST_FLAG);
+    arg(inout process, in request);
+    arg(inout process, in OUTPUT_FLAG);
+    arg(inout process, in output);
+    stdio(inout process, stdin_stream(), null());
+    stdio(inout process, stdout_stream(), null());
+    let mut child = match spawn(sink process) {
+        Result::Ok(value) => value,
+        Result::Err(value) => return Result::Err(ScheduleError::RunnerStart(index, value)),
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) if success(status) => Result::Ok(()),
+        Result::Ok(status) => Result::Err(ScheduleError::RunnerExit(index, status)),
+        Result::Err(value) => Result::Err(ScheduleError::RunnerWait(index, value)),
+    }
+}
+
+fn run_in_workspace(
+    in plan: Plan,
+    in lock: Slice[u8],
+    in release: AdmittedProtobuf,
+    in directories: RunDirectories,
+    in package_dir: Slice[u8],
+    limits: RequestLimits
+) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for index in 0..plan.steps.len() {
+        let request = match prepare_locked_protobuf_request(
+            in plan,
+            index,
+            in package_dir,
+            in lock,
+            in release.name.as_bytes(),
+            in release.version.as_bytes(),
+            in release.artifact_id.as_slice(),
+            in release.component.as_slice(),
+            limits
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(ScheduleError::InvalidLockedStep(index)),
+        };
+        let dir = step_dir(in directories.workspace.as_str(), index);
+        create_dir(in dir.as_str());
+        let component_path = join(in dir.as_str(), in REQUEST_COMPONENT_FILE);
+        let request_path = join(in dir.as_str(), in REQUEST_FILE);
+        create_new(in component_path.as_str(), in request.component.as_slice());
+        create_new(in request_path.as_str(), in request.request.as_slice());
+    }
+    let mut outputs = ChunkSeq::new[String]();
+    for index in 0..plan.steps.len() {
+        let dir = step_dir(in directories.workspace.as_str(), index);
+        let request_path = join(in dir.as_str(), in REQUEST_FILE);
+        let output = join(in dir.as_str(), in OUTPUT_DIRECTORY);
+        match run_step(in directories, index, in request_path.as_str(), in output.as_str()) {
+            Result::Ok(()) => (),
+            Result::Err(value) => return Result::Err(value),
+        }
+        let component_path = join(in dir.as_str(), in REQUEST_COMPONENT_FILE);
+        remove_file(in component_path.as_str());
+        remove_file(in request_path.as_str());
+        outputs.push(sink output);
+    }
+    Result::Ok(outputs)
+}
+
+fn cleanup_failed_run(
+    in workspace: Str,
+    original: ScheduleError
+) -> ScheduleError eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in workspace);
+        original
+    } with {
+        return value => value,
+        raise(error, _resume) => ScheduleError::ScheduleCleanup(error),
+    }
+}
+
+// Run the package's Protobuf plan in declaration order. Each output directory
+// corresponds to the same index in plan.steps. The workspace must be absent
+// under a trusted, stable parent directory, with the cache outside it. The
+// workspace is owned by the caller after success. Failed runs clean up the
+// workspace and preserve cache entries for retry. An empty plan needs no
+// directory or runner.
+pub fn execute_protobuf_plan(
+    in plan: Plan,
+    in lock: Slice[u8],
+    in release: AdmittedProtobuf,
+    in directories: RunDirectories,
+    limits: RequestLimits
+) -> Result[ChunkSeq[String], ScheduleError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if plan.steps.len() == 0 {
+        return Result::Ok(ChunkSeq::new[String]());
+    }
+    let canonical: Result[ChunkSeq[u8], ScheduleError] = handle Fail[IoError] in {
+        canonicalize(in directories.package_dir.as_str())
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _resume) => Result::Err(ScheduleError::ScheduleIo(error)),
+    };
+    let canonical = match canonical {
+        Result::Ok(value) => value,
+        Result::Err(value) => return Result::Err(value),
+    };
+    if String::from_utf8(in canonical.as_slice()) == Option::None {
+        return Result::Err(ScheduleError::NonUtf8PackageDirectory);
+    }
+    let created: Result[(), ScheduleError] = handle Fail[IoError] in {
+        create_dir_mode(in directories.workspace.as_str(), PRIVATE_DIRECTORY_MODE)
+    } with {
+        return _ => Result::Ok(()),
+        raise(error, _resume) => Result::Err(ScheduleError::ScheduleIo(error)),
+    };
+    match created {
+        Result::Ok(()) => (),
+        Result::Err(value) => return Result::Err(value),
+    }
+    let result: Result[ChunkSeq[String], ScheduleError] = handle Fail[IoError] in {
+        run_in_workspace(
+            in plan,
+            in lock,
+            in release,
+            in directories,
+            in canonical.as_slice(),
+            limits
+        )
+    } with {
+        return value => value,
+        raise(error, _resume) => Result::Err(ScheduleError::ScheduleIo(error)),
+    };
+    match result {
+        Result::Ok(outputs) => Result::Ok(outputs),
+        Result::Err(value) =>
+            Result::Err(cleanup_failed_run(in directories.workspace.as_str(), value)),
+    }
+}

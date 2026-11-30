@@ -9,10 +9,11 @@
 use self::{GNode, GraphRun, L, Snap};
 use self::decode::{new_l, decode_tables, decode_solution};
 use self::solve::{solve};
-use self::util::{Code, dep, diag, gnode, man, none, req, sedge, ssel, soff, slen, sw, ver};
-use self::lock_json::{solution_from_json, name_ok};
+use self::util::{Code, dep, diag, gnode, man, none, req, root, sedge, ssel, soff, slen, sw, ver};
+use self::lock_json::{solution_from_json, name_ok, req_display};
 use self::lock_words::{solution_words};
 use self::manifest_toml::{json_str, put_dec};
+use self::semver_text::{SCmp, parse_req};
 
 // `GraphRun::status`.
 pub const GRAPH_OK: u64 = 0;
@@ -779,6 +780,116 @@ pub fn graph_focus_error(in name: Slice[u8]) -> ChunkSeq[u8] {
     e
 }
 
+fn solve_lock(in canonical: Slice[u8]) -> (L, u64) {
+    let (words, text, nroots) = solution_words(in canonical);
+    let mut l = new_l(in words.as_slice(), in text.as_slice());
+    decode_tables(inout l);
+    decode_solution(inout l);
+    solve(inout l);
+    (l, nroots)
+}
+
+// Check an independently admitted release against a root of a locked build
+// resolution. Compare the canonical requirement as well as the exact version
+// so a snapshot produced for a stale dependency declaration is rejected.
+pub fn locked_root_selects(
+    in lock: Slice[u8],
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+    in version: Slice[u8],
+    max_lock_bytes: u64
+) -> bool {
+    if lock.len() > max_lock_bytes {
+        return false;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    let mut comparators = ChunkSeq::new[SCmp]();
+    if !parse_req(inout message, in requirement, 0, requirement.len(), inout comparators) {
+        return false;
+    }
+    let display = req_display(in requirement, in comparators);
+    let (ok, canonical) = solution_from_json(in lock);
+    if !ok {
+        return false;
+    }
+    let (l, nroots) = solve_lock(in canonical.as_slice());
+    let s = snap(in l);
+    if nroots == 0 || s.diag_n != 0 || !s.graph {
+        return false;
+    }
+    for i in 0..nroots {
+        let r = root(in l, i);
+        if same_bytes(in l, r.name, in name)
+            && same_bytes(in l, req(in l, r.req).text, in display.as_slice())
+        {
+            for j in 0..s.node_n {
+                let node = gnode(in l, wrapping_add(s.node_at, j));
+                if node.name == r.name {
+                    let mut selected = ChunkSeq::new[u8]();
+                    put_ver(inout selected, in l, node_ver(in l, node));
+                    return selected.as_slice().eq(in version);
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+test {
+    fn lock() -> Str {
+        "{\"schema_version\":1,\"roots\":[{\"name\":\"@vesper-codegen/protobuf\",\"version\":\"^0.4\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@vesper-codegen/protobuf\",\"version\":\"0.4.2+build.1\",\"edition\":\"2026\"}}},{\"manifest\":{\"package\":{\"name\":\"@test/unused\",\"version\":\"0.4.2+build.1\",\"edition\":\"2026\"}}}]}"
+        // json-literal-allow: Loom.lock wire fixture
+    }
+
+    fn selects(in name: Str, in requirement: Str, in version: Str) -> bool {
+        locked_root_selects(
+            in lock().as_bytes(),
+            in name.as_bytes(),
+            in requirement.as_bytes(),
+            in version.as_bytes(),
+            lock().len()
+        )
+    }
+
+    fn test_locked_root_accepts_canonical_requirement_and_exact_build() -> bool {
+        selects(in "@vesper-codegen/protobuf", in "0.4", in "0.4.2+build.1")
+    }
+
+    fn test_locked_root_rejects_stale_requirements() -> bool {
+        !selects(in "@vesper-codegen/protobuf", in ">=0.4", in "0.4.2+build.1")
+    }
+
+    fn test_locked_root_rejects_missing_build_metadata() -> bool {
+        !selects(in "@vesper-codegen/protobuf", in "^0.4", in "0.4.2")
+    }
+
+    fn test_locked_root_rejects_unused_selection() -> bool {
+        !selects(in "@test/unused", in "^0.4", in "0.4.2+build.1")
+    }
+
+    fn test_locked_root_rejects_oversized_lock() -> bool {
+        !locked_root_selects(
+            in lock().as_bytes(),
+            in "@vesper-codegen/protobuf".as_bytes(),
+            in "^0.4".as_bytes(),
+            in "0.4.2+build.1".as_bytes(),
+            wrapping_sub(lock().len(), 1)
+        )
+    }
+
+    fn test_locked_root_rejects_invalid_resolution() -> bool {
+        let missing = "{\"schema_version\":1,\"roots\":[{\"name\":\"@vesper-codegen/protobuf\",\"version\":\"^0.4\"}],\"packages\":[]}"; // json-literal-allow: Loom.lock wire fixture
+        !locked_root_selects(
+            in missing.as_bytes(),
+            in "@vesper-codegen/protobuf".as_bytes(),
+            in "^0.4".as_bytes(),
+            in "0.4.2+build.1".as_bytes(),
+            missing.len()
+        )
+    }
+}
+
 // `vesper graph` on the bytes of a Loom.lock, after the option checks
 // (`graph_focus_error`, --json with --dot) and the file read.
 pub fn graph_run(
@@ -789,18 +900,18 @@ pub fn graph_run(
     json: bool,
     dot: bool
 ) -> GraphRun {
-    let mut run = GraphRun { status: GRAPH_OK, r#out: ChunkSeq::new[u8](), err: ChunkSeq::new[u8]() };
+    let mut run = GraphRun {
+        status: GRAPH_OK,
+        r#out: ChunkSeq::new[u8](),
+        err: ChunkSeq::new[u8]()
+    };
     let (ok, canonical) = solution_from_json(in lock);
     if !ok {
         run.status = GRAPH_BAD_LOCKFILE;
         run.err.extend(in canonical.as_slice());
         return run;
     }
-    let (words, text, nroots) = solution_words(in canonical.as_slice());
-    let mut l = new_l(in words.as_slice(), in text.as_slice());
-    decode_tables(inout l);
-    decode_solution(inout l);
-    solve(inout l);
+    let (l, nroots) = solve_lock(in canonical.as_slice());
     let s = snap(in l);
     if nroots == 0 || s.diag_n != 0 || !s.graph {
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();

@@ -1,6 +1,7 @@
 use self::plan::{Plan, read_plan};
 use self::component::{component_id};
 use self::invocation::{encode_sources};
+use self::protobuf_invocation::{PLUGIN as PROTOBUF_PLUGIN, encode_protobuf_step};
 use self::keys::{source_blob_digest};
 use self::snapshot::{stable_tree};
 use self::derivation::{Input};
@@ -267,7 +268,12 @@ pub fn prepare(
     if !component_identity.as_slice().eq(in expected_component_id) {
         return Option::None;
     }
-    let invocation = match encode_sources(in plan, step_index, max_args, max_invocation_bytes) {
+    let invocation = match if resolved_plugin.eq(in PROTOBUF_PLUGIN.as_bytes()) {
+        encode_protobuf_step(in plan, step_index, max_args, max_invocation_bytes)
+    } else {
+        encode_sources(in plan, step_index, max_args, max_invocation_bytes)
+    }
+    {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -393,6 +399,49 @@ test {
             && prepared.ids.try_get(OBJECT_ID_BYTES) == Option::Some(SOURCE_DOMAIN)
             && prepared.ids.try_get(wrapping_add(OBJECT_ID_BYTES, 1)) == Option::Some(BLOB_KIND)
             && prepared.invocation.len() > 0
+    }
+
+    fn test_prepared_protobuf_invocation_binds_profile_and_unknown_policy() -> bool {
+        let text = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={unknown_policy=\"preserve\",profile=\"editions-wire/1\"}\n";
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let component = "\0asm\x0d\0\x01\0";
+        let id = match component_id(in component.as_bytes(), 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut pair = ChunkSeq::new[u8]();
+        pair.resize(SNAPSHOT_PAIR_BYTES, 0);
+        pair.try_set(0, 1);
+        pair.try_set(1, 2);
+        pair.try_set(OBJECT_ID_BYTES, 1);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 1), 2);
+        let prepared = match prepare(
+            in plan,
+            0,
+            in PROTOBUF_PLUGIN.as_bytes(),
+            in id.as_slice(),
+            in component.as_bytes(),
+            in pair.as_slice(),
+            8,
+            256,
+            3,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let expected = "{\"protocol_version\":1,\"step\":\"BuildScript\",\"entry\":\"compile-proto\",\"args\":[\"/in/proto/a.proto\",\"editions-wire/1\",\"preserve\"],\"tokens\":[]}"; // json-literal-allow: canonical invocation wire bytes
+        let digest = match source_blob_digest(in expected.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let digest_start = wrapping_sub(PREPARED_PREFIX_BYTES, digest.len());
+        prepared.invocation.as_slice().eq(in expected.as_bytes())
+            && prepared.ids[digest_start..PREPARED_PREFIX_BYTES].eq(in digest.as_slice())
+            && encode_protobuf_step(in plan, 0, 2, 256) == Option::None
     }
 
     fn test_rejects_mismatched_snapshots_before_hashing() -> bool {

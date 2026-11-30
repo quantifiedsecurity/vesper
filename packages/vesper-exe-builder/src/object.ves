@@ -14,12 +14,15 @@
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/export-build::target_os;
 use @vesper/export-build::native_request::{append_windows_stack_probes};
-use @vesper/export-build::calls_input::{CALLS_OK, stage2_entry_calls_input};
+use @vesper/export-build::calls_input::{
+    CALLS_OK, CallsInput, stage2_entry_calls_input, stage2_entry_calls_input_lowered
+};
 use @vesper/native-lib::{
     executable_inline_apply, executable_inline_input, executable_inline_words, executable_object,
     executable_facts, executable_main, executable_object_walked, executable_walk,
     executable_walk_hoist
 };
+use @vesper/stage2::{Lowered};
 use @vesper-std/fs::{IoError, read_path, write_path};
 
 // The object was written.
@@ -122,6 +125,14 @@ fn request_step(
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
     let calls = stage2_entry_calls_input(in root, in os.as_slice(), in ENTRY.as_bytes(), OPTIMIZE);
+    park_calls(in calls, in triple, in object)
+}
+
+fn park_calls(
+    in calls: CallsInput,
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
     // An empty input (no front end ran) declines too.
     if calls.declined != CALLS_OK || calls.bytes.len() == 0 {
         return park(in object, in calls.err.as_slice(), OBJECT_NO_CALLS);
@@ -166,6 +177,38 @@ pub fn park_request(
         stage2_heap_reset(scratch);
     }
     reason
+}
+
+// Park the same request for a checked program supplied by the caller.
+// Encoding consumes information in the lowering tables. The caller owns
+// their lifetime and any heap mark that encompasses the prior lowering.
+pub fn park_lowered_request(
+    sink program: Lowered,
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    let reason = lowered_request_step(sink program, in triple, in object);
+    if scratch != NO_HEAP_MARK {
+        stage2_heap_reset(scratch);
+    }
+    reason
+}
+
+fn lowered_request_step(
+    sink program: Lowered,
+    in triple: Slice[u8],
+    in object: Slice[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let os = target_os(in triple);
+    let mut lowered = program;
+    let calls = stage2_entry_calls_input_lowered(
+        inout lowered,
+        in os.as_slice(),
+        in ENTRY.as_bytes(),
+        OPTIMIZE
+    );
+    park_calls(in calls, in triple, in object)
 }
 
 // The text `park_request` parked at `object` (the front end's error after

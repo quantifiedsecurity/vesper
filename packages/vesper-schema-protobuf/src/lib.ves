@@ -1,0 +1,154 @@
+use @vesper-codegen/core::proto_plugin::{
+    CompileLimits, CompileOutput, SOURCE_OUTPUT_PATH, MAP_OUTPUT_PATH
+};
+use @vesper-codegen/manifest::plan::{Span};
+use @vesper-codegen/manifest::protobuf_invocation::{decode_protobuf_args};
+use @vesper-codegen/manifest::protobuf_plan::{compile_protobuf_arguments, PlanCompileError};
+use @vesper-codegen/protobuf-contract::{GUEST_MAX_FIELDS};
+use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, remove_staged};
+
+const OUTPUT_PREFIX: Str = "/out/";
+const OWNER_READ_WRITE_MODE: u32 = 384;
+const LOOM_SOURCE_OUTPUT_LIMIT: u64 = 1048576;
+const LOOM_MAP_OUTPUT_LIMIT: u64 = 65536;
+const LOOM_SUCCESS: u32 = 0;
+const LOOM_FAILURE: u32 = 1;
+
+pub copy enum GuestError {
+    InvalidInvocation,
+    InputReadFailed,
+    InvalidInput,
+    GuestCompileFailed,
+    OutputWriteFailed,
+}
+
+fn append_arg(inout text: ChunkSeq[u8], inout args: ChunkSeq[Span], in bytes: Slice[u8]) {
+    let start = text.len();
+    text.extend(in bytes);
+    args.push(Span { start: start, end: text.len() });
+}
+
+// Stage 2's four-string command entry for the Loom canonical ABI adapter.
+// Loom also enforces the build request's fuel, memory, and output limits.
+pub fn loom_step(
+    in entry: String,
+    in source: String,
+    in profile: String,
+    in policy: String
+) -> u32 eff [Ffi[StdFs]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut args = ChunkSeq::new[Span]();
+    append_arg(inout text, inout args, in source.as_bytes());
+    append_arg(inout text, inout args, in profile.as_bytes());
+    if policy.len() != 0 {
+        append_arg(inout text, inout args, in policy.as_bytes());
+    }
+    let limits = CompileLimits {
+        max_schema_bytes: 65536,
+        max_fields: GUEST_MAX_FIELDS,
+        max_map_bytes: LOOM_MAP_OUTPUT_LIMIT,
+        max_source_bytes: LOOM_SOURCE_OUTPUT_LIMIT,
+        max_total_output_bytes: LOOM_SOURCE_OUTPUT_LIMIT + LOOM_MAP_OUTPUT_LIMIT,
+    };
+    match run(in entry.as_bytes(), in text.as_slice(), in args.as_slice(), limits) {
+        Result::Ok(()) => LOOM_SUCCESS,
+        Result::Err(_) => LOOM_FAILURE,
+    }
+}
+
+fn output_path(in name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in OUTPUT_PREFIX.as_bytes());
+    path.extend(in name.as_bytes());
+    path
+}
+
+fn write_outputs(in output: CompileOutput) -> bool eff [Ffi[StdFs]] {
+    let source_path = output_path(in SOURCE_OUTPUT_PATH);
+    let map_path = output_path(in MAP_OUTPUT_PATH);
+    let wrote_source = handle Fail[IoError] in {
+        create_staged(
+            in source_path.as_slice(),
+            in output.source.as_slice(),
+            OWNER_READ_WRITE_MODE
+        );
+        true
+    } with {
+        return value => value,
+        raise(_error, _resume) => false,
+    };
+    if !wrote_source {
+        return false;
+    }
+    let wrote_map = handle Fail[IoError] in {
+        create_staged(
+            in map_path.as_slice(),
+            in output.source_map.as_slice(),
+            OWNER_READ_WRITE_MODE
+        );
+        true
+    } with {
+        return value => value,
+        raise(_error, _resume) => false,
+    };
+    if !wrote_map {
+        remove_staged(in source_path.as_slice());
+    }
+    wrote_map
+}
+
+// Run the lifted guest arguments inside Loom's filesystem view. Inputs come
+// from read-only snapshots under /in; only the two module artifacts use /out.
+pub fn run(
+    in entry: Slice[u8],
+    in text: Slice[u8],
+    in args: Slice[Span],
+    limits: CompileLimits
+) -> Result[(), GuestError] eff [Ffi[StdFs]] {
+    let request = match decode_protobuf_args(in entry, in text, in args) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(GuestError::InvalidInvocation),
+    };
+    let cap = wrapping_add(limits.max_schema_bytes, 1);
+    let read_limit = if cap == 0 {
+        limits.max_schema_bytes
+    } else {
+        cap
+    };
+    let opened = match handle Fail[IoError] in {
+        Option::Some(read_nofollow_limit(
+            in text[request.source.start..request.source.end],
+            read_limit
+        ))
+    } with {
+        return value => value,
+        raise(_error, _resume) => Option::None,
+    }
+    {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(GuestError::InputReadFailed),
+    };
+    if !opened.id.regular
+        || opened.id.size > limits.max_schema_bytes
+        || opened.bytes.len() != opened.id.size
+    {
+        return Result::Err(GuestError::InvalidInput);
+    }
+    let output = match compile_protobuf_arguments(
+        in entry,
+        in text,
+        in args,
+        in opened.bytes.as_slice(),
+        limits
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(PlanCompileError::InvalidPlan) =>
+            return Result::Err(GuestError::InvalidInvocation),
+        Result::Err(PlanCompileError::CompileFailed) =>
+            return Result::Err(GuestError::GuestCompileFailed),
+    };
+    if !write_outputs(in output) {
+        return Result::Err(GuestError::OutputWriteFailed);
+    }
+    Result::Ok(())
+}

@@ -1,7 +1,8 @@
 use self::proto_cycles::{MessageReference, box_recursive_fields};
 use self::proto_descriptor_graph::{
     DescriptorField, DescriptorGraph, DescriptorLimits, DescriptorTypeCode, read_descriptor_fields,
-    read_descriptor_graph
+    read_descriptor_graph, DescriptorEnum, DescriptorEnumReference, DescriptorEnums,
+    read_descriptor_enums
 };
 
 pub copy enum MessageStorage {
@@ -24,16 +25,17 @@ pub copy struct MessageFieldLayout {
 pub copy struct RecordFieldLayout {
     pub field: DescriptorField,
     pub message: Option[MessageFieldLayout],
+    pub enum_reference: Option[DescriptorEnumReference],
 }
 
 pub struct DescriptorRecordLayout {
     pub graph: DescriptorGraph,
     pub fields: ChunkSeq[RecordFieldLayout],
+    pub enums: DescriptorEnums,
 }
 
-// Join the message storage decisions with the full named field list. Both
-// projections traverse the same descriptors in order, so no name lookup or
-// per-field search is needed here.
+// Join message storage decisions and enum references with the named fields.
+// Each projection traverses the same descriptors in order.
 pub fn plan_descriptor_records(
     in descriptors: Slice[u8],
     descriptor_limits: DescriptorLimits,
@@ -54,7 +56,29 @@ pub fn plan_descriptor_records(
         Option::None => return Option::None,
     };
     let mut result = ChunkSeq::new[RecordFieldLayout]();
+    let mut enums = DescriptorEnums {
+        names: ChunkSeq::new[u8](),
+        declarations: ChunkSeq::new[DescriptorEnum](),
+        references: ChunkSeq::new[DescriptorEnumReference](),
+    };
+    for field in fields.as_slice() {
+        if field.kind == DescriptorTypeCode::Enum {
+            // Each enum and value occupies at least one descriptor byte.
+            enums = match read_descriptor_enums(
+                in descriptors,
+                in layout.graph,
+                descriptor_limits,
+                descriptor_limits.max_bytes,
+                descriptor_limits.max_bytes
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            break;
+        }
+    }
     let mut reference_index: u64 = 0;
+    let mut enum_index: u64 = 0;
     for field in fields.as_slice() {
         let message = if field.kind == DescriptorTypeCode::Message {
             let reference = match layout.graph.references.try_get(reference_index) {
@@ -73,12 +97,29 @@ pub fn plan_descriptor_records(
         } else {
             Option::None
         };
-        result.push(RecordFieldLayout { field: field, message: message });
+        let enum_reference = if field.kind == DescriptorTypeCode::Enum {
+            let reference = match enums.references.try_get(enum_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if reference.parent != field.parent || reference.field_number != field.number {
+                return Option::None;
+            }
+            enum_index = wrapping_add(enum_index, 1);
+            Option::Some(reference)
+        } else {
+            Option::None
+        };
+        result.push(RecordFieldLayout {
+            field: field,
+            message: message,
+            enum_reference: enum_reference
+        });
     }
-    if reference_index != layout.graph.references.len() {
+    if reference_index != layout.graph.references.len() || enum_index != enums.references.len() {
         return Option::None;
     }
-    Option::Some(DescriptorRecordLayout { graph: layout.graph, fields: result })
+    Option::Some(DescriptorRecordLayout { graph: layout.graph, fields: result, enums: enums })
 }
 
 // Repeated fields already store their elements indirectly, so only singular

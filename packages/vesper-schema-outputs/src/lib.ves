@@ -1,0 +1,189 @@
+use @vesper-codegen/planning::paths::{module_mounts_overlap, valid_module_mount};
+use @vesper-codegen/planning::plan::{Plan};
+use @vesper-codegen/planning::protobuf_invocation::{read_step};
+use @vesper-codegen/protobuf-contract::{SOURCE_OUTPUT_PATH, MAP_OUTPUT_PATH, GUEST_MAX_MAP_RECORDS};
+use @vesper-codegen/protobuf-contract::source_map::{DecodedMap, decode_map};
+use @vesper-std/fs::{IoError, kind_dir, kind_file, read_nofollow_limit, symlink_metadata_path};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
+
+pub struct ProtobufMount {
+    pub module: String,
+    pub source: String,
+    pub source_map: Option[ProtobufProvenance],
+}
+
+pub struct ProtobufProvenance {
+    // Path and pointer spans in the decoded map index these exact bytes.
+    pub bytes: ChunkSeq[u8],
+    pub map: DecodedMap,
+}
+
+struct OutputSources {
+    source: String,
+    source_map: Option[ProtobufProvenance],
+}
+
+pub copy enum MountLoadError {
+    MountOutputCount,
+    InvalidMountName(u64),
+    ConflictingMount(u64),
+    InvalidMountOutput(u64),
+    MountReadError(u64, IoError),
+}
+
+fn read_entry(
+    in output: Slice[u8],
+    in entries: Entries,
+    index: u64,
+    bytes_left: u64
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let limit = wrapping_add(bytes_left, 1);
+    if limit == 0 {
+        return Option::None;
+    }
+    let path = entry_join(in output, in entries, index);
+    let opened = read_nofollow_limit(in path.as_slice(), limit);
+    if !opened.id.regular || opened.id.size > bytes_left || opened.bytes.len() != opened.id.size {
+        return Option::None;
+    }
+    Option::Some(opened.bytes)
+}
+
+fn read_output(
+    in output: Slice[u8],
+    in schema: Slice[u8],
+    max_bytes: u64
+) -> Option[OutputSources] eff [Ffi[StdFs], Fail[IoError]] {
+    if symlink_metadata_path(in output).kind != kind_dir() {
+        return Option::None;
+    }
+    let entries = list_dir_path(in output);
+    let mut source_index: Option[u64] = Option::None;
+    let mut map_index: Option[u64] = Option::None;
+    for index in 0..entry_count(in entries) {
+        if entry_kind(in entries, index) != kind_file() {
+            return Option::None;
+        }
+        let name = match entry_path(in entries, index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if name.as_bytes().eq(in SOURCE_OUTPUT_PATH.as_bytes()) && source_index == Option::None {
+            source_index = Option::Some(index);
+        } else if name.as_bytes().eq(in MAP_OUTPUT_PATH.as_bytes()) && map_index == Option::None {
+            map_index = Option::Some(index);
+        } else {
+            return Option::None;
+        }
+    }
+    let source_index = match source_index {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let bytes = match read_entry(in output, in entries, source_index, max_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let source = match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let source_map = match map_index {
+        Option::Some(index) =>
+            match read_entry(in output, in entries, index, wrapping_sub(max_bytes, bytes.len()))
+        {
+            Option::Some(value) => {
+                let decoded = match decode_map(
+                    in value.as_slice(),
+                    source.len(),
+                    value.len(),
+                    GUEST_MAX_MAP_RECORDS
+                ) {
+                    Option::Some(map) => map,
+                    Option::None => return Option::None,
+                };
+                if !value[decoded.path_start..decoded.path_end].eq(in schema) {
+                    return Option::None;
+                }
+                Option::Some(ProtobufProvenance { bytes: value, map: decoded })
+            },
+            Option::None => return Option::None,
+        },
+        Option::None => Option::None,
+    };
+    Option::Some(OutputSources { source: source, source_map: source_map })
+}
+
+// Load the scheduler's Protobuf outputs in plan order before passing generated
+// source to the compiler. Directory parents must remain stable while read.
+// Handwritten names are package-relative, such as "gen::legacy". The compiler
+// still needs to parse and type-check the generated source under the step's
+// authority bound. Provenance coordinates refer to the declared input.
+pub fn load_protobuf_mounts(
+    in plan: Plan,
+    in outputs: Slice[String],
+    in handwritten: Slice[String]
+) -> Result[ChunkSeq[ProtobufMount], MountLoadError] eff [Ffi[StdFs]] {
+    if outputs.len() != plan.steps.len() {
+        return Result::Err(MountLoadError::MountOutputCount);
+    }
+    let mut mounts = ChunkSeq::new[ProtobufMount]();
+    for index in 0..plan.steps.len() {
+        let step = match plan.steps.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(MountLoadError::InvalidMountName(index)),
+        };
+        if step.module.start >= step.module.end || step.module.end > plan.text.len() {
+            return Result::Err(MountLoadError::InvalidMountName(index));
+        }
+        let name = plan.text[step.module.start..step.module.end];
+        if !valid_module_mount(in name) {
+            return Result::Err(MountLoadError::InvalidMountName(index));
+        }
+        for existing in handwritten {
+            if module_mounts_overlap(in name, in existing.as_bytes()) {
+                return Result::Err(MountLoadError::ConflictingMount(index));
+            }
+        }
+        for existing in mounts {
+            if module_mounts_overlap(in name, in existing.module.as_bytes()) {
+                return Result::Err(MountLoadError::ConflictingMount(index));
+            }
+        }
+        let module = match String::from_utf8(in name) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(MountLoadError::InvalidMountName(index)),
+        };
+        let protobuf = match read_step(in plan, index) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(MountLoadError::InvalidMountOutput(index)),
+        };
+        let result: Result[OutputSources, MountLoadError] = handle Fail[IoError] in {
+            match outputs.try_get(index) {
+                Option::Some(path) =>
+                    read_output(
+                        in path.as_bytes(),
+                        in plan.text[protobuf.source.start..protobuf.source.end],
+                        step.max_output_bytes
+                    ),
+                Option::None => Option::None,
+            }
+        } with {
+            return value => match value {
+                Option::Some(files) => Result::Ok(files),
+                Option::None => Result::Err(MountLoadError::InvalidMountOutput(index)),
+            },
+            raise(error, _resume) => Result::Err(MountLoadError::MountReadError(index, error)),
+        };
+        match result {
+            Result::Ok(files) =>
+                mounts.push(sink ProtobufMount {
+                    module: module,
+                    source: files.source,
+                    source_map: files.source_map
+                }),
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    Result::Ok(mounts)
+}

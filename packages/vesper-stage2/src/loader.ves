@@ -8,6 +8,7 @@ use @vesper/preludes::{
     atomics_source, option_source, strings_source, telemetrable_source, trace_source
 };
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_traits_wanted};
+use self::codegen_policy::{codegen_source_problem};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
     SugarDeclarationSpan, SugarImportSpan, expand_bootstrap_module, expand_module,
@@ -584,6 +585,136 @@ struct ModEntry {
     segs: ChunkSeq[ChunkSeq[u8]],
     file: u64,
     text: ChunkSeq[u8],
+}
+
+// Generated source with the trusted effect headers from the owning build plan.
+pub struct GeneratedModule {
+    pub path: String,
+    pub source: String,
+    pub step_effects: String,
+    pub package_ceiling: String,
+}
+
+const GENERATED_NAMESPACE: Str = "gen";
+const MODULE_SEPARATOR: Str = "::";
+const GENERATED_DISPLAY_PREFIX: Str = "$generated/";
+const ASCII_LOWER_FIRST: u8 = b'a';
+const ASCII_LOWER_LAST: u8 = b'z';
+const ASCII_DIGIT_FIRST: u8 = b'0';
+const ASCII_DIGIT_LAST: u8 = b'9';
+const ASCII_UNDERSCORE: u8 = b'_';
+const MODULE_COLON: u8 = b':';
+
+fn generated_segments(in path: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut start: u64 = 0;
+    loop {
+        let end = find_byte(in path, start, path.len(), MODULE_COLON);
+        if start >= end {
+            return Option::None;
+        }
+        let first = byte_at(in path, start);
+        if first < ASCII_LOWER_FIRST || first > ASCII_LOWER_LAST {
+            return Option::None;
+        }
+        for i in wrapping_add(start, 1)..end {
+            let ch = byte_at(in path, i);
+            if !(ch >= ASCII_LOWER_FIRST && ch <= ASCII_LOWER_LAST)
+                && !(ch >= ASCII_DIGIT_FIRST && ch <= ASCII_DIGIT_LAST)
+                && ch != ASCII_UNDERSCORE
+            {
+                return Option::None;
+            }
+        }
+        if segs.len() == 0 && !eq_bytes(in path[start..end], in GENERATED_NAMESPACE.as_bytes()) {
+            return Option::None;
+        }
+        let mut segment = ChunkSeq::new[u8]();
+        segment.extend(in path[start..end]);
+        segs.push(sink segment);
+        if end == path.len() {
+            break;
+        }
+        start = wrapping_add(end, MODULE_SEPARATOR.len());
+        if start > path.len() || !eq_bytes(in path[end..start], in MODULE_SEPARATOR.as_bytes()) {
+            return Option::None;
+        }
+    }
+    if segs.len() <= 1 {
+        Option::None
+    } else {
+        Option::Some(segs)
+    }
+}
+
+fn generated_path_conflicts(in mods: ChunkSeq[ModEntry], in segs: ChunkSeq[ChunkSeq[u8]]) -> bool {
+    for existing in mods {
+        if existing.pkg != 0 || existing.segs.len() == 0 {
+            continue;
+        }
+        let shared = if existing.segs.len() < segs.len() {
+            existing.segs.len()
+        } else {
+            segs.len()
+        };
+        let mut overlap = true;
+        for i in 0..shared {
+            let same = match existing.segs.try_get(i) {
+                Option::Some(a) => match segs.try_get(i) {
+                    Option::Some(b) => same_seg(in a, in b),
+                    Option::None => return true,
+                },
+                Option::None => return true,
+            };
+            if !same {
+                overlap = false;
+                break;
+            }
+        }
+        if overlap {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_generated_modules(
+    in generated: ChunkSeq[GeneratedModule],
+    inout indices: ChunkSeq[u64],
+    inout base: u64,
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry]
+) -> bool {
+    if generated.len() == 0 {
+        return true;
+    }
+    match mods.try_get(0) {
+        Option::Some(root) if root.pkg == 0 && root.segs.len() == 0 => (),
+        _ => return false,
+    }
+    for module in generated {
+        let segs = match generated_segments(in module.path.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if generated_path_conflicts(in mods, in segs)
+            || codegen_source_problem(in module.source.as_str()) != Option::None
+        {
+            return false;
+        }
+        let mut display = ChunkSeq::new[u8]();
+        display.extend(in GENERATED_DISPLAY_PREFIX.as_bytes());
+        display.extend(in module.path.as_bytes());
+        display.extend(in SOURCE_SUFFIX.as_bytes());
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in module.source.as_bytes());
+        let file = files.len();
+        files.push(sink FileEntry { display: display, base: base });
+        base = wrapping_add(base, wrapping_add(source.len(), 1));
+        indices.push(mods.len());
+        mods.push(sink ModEntry { pkg: 0, segs: segs, file: file, text: source });
+    }
+    true
 }
 
 fn find_pkg_by_dir(in pkgs: ChunkSeq[PkgNode], in dir: Slice[u8]) -> Option[u64] {
@@ -1763,13 +1894,17 @@ fn emit_checked_intrinsic(inout r#out: ChunkSeq[u8], fam: u64, ki: u64) {
             );
         }
     } else if !signed && bits <= 32 {
-        r#out.extend(in "let p: u64 = wrapping_mul(widen_u64(a), widen_u64(b)); if p > ".as_bytes());
+        r#out.extend(
+            in "let p: u64 = wrapping_mul(widen_u64(a), widen_u64(b)); if p > ".as_bytes()
+        );
         r#out.extend(in kind_max_str(ki).as_bytes());
         r#out.extend(in " { Option::None } else { Option::Some(wrapping_".as_bytes());
         r#out.extend(in k.as_bytes());
         r#out.extend(in "(p)) }".as_bytes());
     } else if signed && bits <= 32 {
-        r#out.extend(in "let p: i64 = wrapping_mul(widen_i64(a), widen_i64(b)); if p < ".as_bytes());
+        r#out.extend(
+            in "let p: i64 = wrapping_mul(widen_i64(a), widen_i64(b)); if p < ".as_bytes()
+        );
         r#out.extend(in kind_min_str(ki).as_bytes());
         r#out.extend(in " || p > ".as_bytes());
         r#out.extend(in kind_max_str(ki).as_bytes());
@@ -2828,6 +2963,28 @@ pub fn encode_discovered_graph(
     in root_extra: Slice[u8],
     traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let mut indices = ChunkSeq::new[u64]();
+    encode_discovered_graph_generated(
+        in graph,
+        in os,
+        in root_extra,
+        traits,
+        in generated,
+        inout indices
+    )
+}
+
+// The checked lowering entry point uses the returned module indices to
+// install the effect bounds before type checking the generated modules.
+pub fn encode_discovered_graph_generated(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    in generated: ChunkSeq[GeneratedModule],
+    inout indices: ChunkSeq[u64]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
     let mut source_dirs = ChunkSeq::new[ChunkSeq[u8]]();
@@ -2934,6 +3091,15 @@ pub fn encode_discovered_graph(
             }
         }
         scan_idx = wrapping_add(scan_idx, 1);
+    }
+    if !add_generated_modules(
+        in generated,
+        inout indices,
+        inout base_off,
+        inout files,
+        inout mods
+    ) {
+        return Option::None;
     }
     let mut sp_segs = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sp_seg = ChunkSeq::new[u8]();

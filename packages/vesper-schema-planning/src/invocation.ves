@@ -1,0 +1,156 @@
+use self::derivation::{Span as LabelSpan, valid_text};
+use self::plan::{Plan, Span, read_plan};
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+
+pub fn append(inout output: ChunkSeq[u8], in text: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || text.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in text);
+    true
+}
+
+// BuildRequest labels forbid Unicode control characters, so only quote and
+// backslash need JSON escaping after valid_text has checked the UTF-8 input.
+pub fn string(
+    inout output: ChunkSeq[u8],
+    in text: Slice[u8],
+    span: Span,
+    nonempty: bool,
+    limit: u64
+) -> bool {
+    let label = LabelSpan { start: span.start, end: span.end };
+    if !valid_text(in text, label, nonempty) || output.len() >= limit {
+        return false;
+    }
+    output.push(QUOTE);
+    for byte in text[span.start..span.end] {
+        if byte == QUOTE || byte == BACKSLASH {
+            if output.len() >= limit {
+                return false;
+            }
+            output.push(BACKSLASH);
+        }
+        if output.len() >= limit {
+            return false;
+        }
+        output.push(byte);
+    }
+    if output.len() >= limit {
+        return false;
+    }
+    output.push(QUOTE);
+    true
+}
+
+// Encode the sandbox transport's BuildScript Invocation in its established
+// JSON field order. Arguments are supplied explicitly; this does not perform
+// component classification, transport-limit validation, or execution.
+pub fn encode(
+    in text: Slice[u8],
+    entry: Span,
+    in args: Slice[Span],
+    max_args: u64,
+    max_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if args.len() > max_args {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    if !append(
+        inout output,
+        in "{\"protocol_version\":1,\"step\":\"BuildScript\",\"entry\":".as_bytes(),
+        max_bytes
+    )
+        || !string(inout output, in text, entry, true, max_bytes)
+        || !append(inout output, in ",\"args\":[".as_bytes(), max_bytes)
+    {
+        return Option::None;
+    }
+    let mut first = true;
+    for arg in args {
+        if !first && !append(inout output, in ",".as_bytes(), max_bytes) {
+            return Option::None;
+        }
+        if !string(inout output, in text, arg, false, max_bytes) {
+            return Option::None;
+        }
+        first = false;
+    }
+    if !append(inout output, in "],\"tokens\":[]}".as_bytes(), max_bytes) {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// A convenience encoding in which declared sources are the complete argument
+// list. A component with a different CLI contract must supply its own args.
+pub fn encode_sources(
+    in plan: Plan,
+    step_index: u64,
+    max_args: u64,
+    max_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if step.sources_start > step.sources_end || step.sources_end > plan.sources.len() {
+        return Option::None;
+    }
+    encode(
+        in plan.text.as_slice(),
+        step.entry,
+        in plan.sources[step.sources_start..step.sources_end],
+        max_args,
+        max_bytes
+    )
+}
+
+test {
+    fn test_plan_sources_form_invocation_arguments() -> bool {
+        let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"compile\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n";
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let labels = "compile/in/a/x";
+        let entry = Span { start: 0, end: "compile".len() };
+        let mut arguments = ChunkSeq::new[Span]();
+        arguments.push(Span { start: entry.end, end: labels.len() });
+        let expected = match encode(in labels.as_bytes(), entry, in arguments.as_slice(), 1, 256) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match encode_sources(in plan, 0, 1, 256) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        }
+    }
+
+    fn test_canonical_field_order_and_escaping() -> bool {
+        let text = "run/a\"b\\c";
+        let entry = Span { start: 0, end: 3 };
+        let mut args = ChunkSeq::new[Span]();
+        args.push(Span { start: 3, end: text.len() });
+        let expected = "{\"protocol_version\":1,\"step\":\"BuildScript\",\"entry\":\"run\",\"args\":[\"/a\\\"b\\\\c\"],\"tokens\":[]}"; // json-literal-allow: canonical invocation wire bytes
+        match encode(in text.as_bytes(), entry, in args.as_slice(), 1, 256) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_bad_labels_and_limits() -> bool {
+        let text = "run\n";
+        let entry = Span { start: 0, end: 3 };
+        let mut args = ChunkSeq::new[Span]();
+        args.push(Span { start: 3, end: 4 });
+        if encode(in text.as_bytes(), entry, in args.as_slice(), 1, 256) != Option::None {
+            return false;
+        }
+        args.clear();
+        encode(in text.as_bytes(), entry, in args.as_slice(), 0, 1) == Option::None
+    }
+}

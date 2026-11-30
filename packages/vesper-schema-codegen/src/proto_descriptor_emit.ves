@@ -4,13 +4,14 @@ use self::proto_descriptor_graph::{
 use self::proto_descriptor_layout::{
     DescriptorRecordLayout, RecordFieldLayout, MessageStorage, plan_descriptor_records
 };
-use self::proto_emit::{emit_decimal};
+use self::proto_emit::{emit_decimal, append_qualified_name};
+use self::proto_bytes::{ByteRange};
+use self::proto_enum_emit::{
+    append_descriptor_enum_source, append_descriptor_enum_type, append_descriptor_enum_function
+};
+use self::proto_enum_features::{EnumType};
 
-const DOT: u8 = 46;
-const UNDERSCORE: u8 = 95;
 const NAME_PREFIX: Str = "Proto";
-const DOT_ESCAPE: Str = "_p";
-const UNDERSCORE_ESCAPE: Str = "_u";
 
 fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
     if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
@@ -30,23 +31,7 @@ fn append_name(inout output: ChunkSeq[u8], in graph: DescriptorGraph, id: u32, l
     if !append(inout output, in NAME_PREFIX.as_bytes(), limit) {
         return false;
     }
-    for byte in graph.names[message.name.start..message.name.end] {
-        if byte == DOT {
-            if !append(inout output, in DOT_ESCAPE.as_bytes(), limit) {
-                return false;
-            }
-        } else if byte == UNDERSCORE {
-            if !append(inout output, in UNDERSCORE_ESCAPE.as_bytes(), limit) {
-                return false;
-            }
-        } else {
-            if output.len() >= limit {
-                return false;
-            }
-            output.push(byte);
-        }
-    }
-    true
+    append_qualified_name(inout output, in graph.names[message.name.start..message.name.end], limit)
 }
 
 fn append_type(
@@ -75,6 +60,54 @@ fn append_type(
         _ => return false,
     };
     append(inout output, in name.as_bytes(), limit)
+}
+
+fn append_record_field_type(
+    inout output: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in graph: DescriptorGraph,
+    field: RecordFieldLayout,
+    limit: u64
+) -> bool {
+    if field.enum_reference == Option::None {
+        return append_type(inout output, in graph, field, limit);
+    }
+    match field.field.type_name {
+        Option::Some(name) =>
+            append_descriptor_enum_type(inout output, in descriptors[name.start..name.end], limit),
+        Option::None => false,
+    }
+}
+
+fn append_enum_decoder(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    name: ByteRange,
+    enum_type: EnumType,
+    limit: u64
+) -> bool {
+    let (prefix, suffix) = if enum_type == EnumType::OpenEnum {
+        ("                let value = ", "_from_number(value);\n")
+    } else {
+        (
+            "                let value = match ",
+            "_from_number(value) { Option::Some(value) => value, Option::None => return Option::None };\n"
+        )
+    };
+    append(inout source, in prefix.as_bytes(), limit)
+        && append_descriptor_enum_function(
+            inout source,
+            in descriptors[name.start..name.end],
+            limit
+        )
+        && append(inout source, in suffix.as_bytes(), limit)
+}
+
+fn singular_scalar_kind(field: RecordFieldLayout) -> u64 {
+    if field.enum_reference != Option::None {
+        return DescriptorTypeCode::Int32;
+    }
+    field.field.kind
 }
 
 fn decoder_scalar(kind: u64) -> (String, String) {
@@ -172,7 +205,7 @@ fn append_decode_case(
             }
         },
         Option::None => {
-            let (kind, value) = decoder_scalar(field.field.kind);
+            let (kind, value) = decoder_scalar(singular_scalar_kind(field));
             if kind.len() == 0
                 || !append(
                     inout source,
@@ -194,6 +227,21 @@ fn append_decode_case(
                 )
             {
                 return false;
+            }
+            if let Option::Some(reference) = field.enum_reference {
+                let name = match field.field.type_name {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if !append_enum_decoder(
+                    inout source,
+                    in descriptors,
+                    name,
+                    reference.enum_type,
+                    limit
+                ) {
+                    return false;
+                }
             }
         },
     }
@@ -386,9 +434,9 @@ fn append_decoders(
     true
 }
 
-// Emit records for singular primitives, inline messages, and packed scalars.
-// Layouts requiring boxing, oneofs, repeated messages, enum resolution, or
-// region-backed strings and bytes are rejected.
+// Emit records for singular primitives, resolved enums, inline messages,
+// and packed primitive scalars. Layouts requiring boxing, oneofs, repeated
+// messages or enums, or region-backed strings and bytes are rejected.
 pub fn emit_descriptor_records(
     in descriptors: Slice[u8],
     descriptor_limits: DescriptorLimits,
@@ -424,6 +472,14 @@ fn records_for_layout(
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
     let mut source = ChunkSeq::new[u8]();
+    if !append_descriptor_enum_source(
+        inout source,
+        in descriptors,
+        in layout.enums,
+        max_output_bytes
+    ) {
+        return Option::None;
+    }
     let mut field_index: u64 = 0;
     let keyword = if has_packed {
         "pub struct "
@@ -449,12 +505,18 @@ fn records_for_layout(
             let name = field.field.name;
             let repeated = field.field.cardinality == DescriptorCardinality::RepeatedElements;
             let container = if repeated { ": ChunkSeq[" } else { ": Option[" };
-            if (repeated && field.message != Option::None)
+            if (repeated && (field.message != Option::None || field.enum_reference != Option::None))
                 || field.field.oneof_index != Option::None
                 || !append(inout source, in "    pub field_".as_bytes(), max_output_bytes)
                 || !append(inout source, in descriptors[name.start..name.end], max_output_bytes)
                 || !append(inout source, in container.as_bytes(), max_output_bytes)
-                || !append_type(inout source, in layout.graph, field, max_output_bytes)
+                || !append_record_field_type(
+                    inout source,
+                    in descriptors,
+                    in layout.graph,
+                    field,
+                    max_output_bytes
+                )
                 || !append(inout source, in "],\n".as_bytes(), max_output_bytes)
             {
                 return Option::None;
@@ -578,7 +640,23 @@ fn append_field_encoder(
             }
         },
         Option::None => {
-            let args = scalar_arguments(field.field.kind);
+            if field.enum_reference != Option::None {
+                let name = match field.field.type_name {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if !append(inout source, in "            let value = ".as_bytes(), limit)
+                    || !append_descriptor_enum_function(
+                        inout source,
+                        in descriptors[name.start..name.end],
+                        limit
+                    )
+                    || !append(inout source, in "_to_number(value);\n".as_bytes(), limit)
+                {
+                    return false;
+                }
+            }
+            let args = scalar_arguments(singular_scalar_kind(field));
             if args.len() == 0
                 || !append(
                     inout source,
@@ -819,6 +897,60 @@ fn append_encoders(
 }
 
 test {
+    fn test_descriptor_codec_emits_singular_enum_fields() -> bool {
+        let input = "\x0aI\x224\x0a\x04Task\x12\x17\x0a\x05state\x18\x01 \x01(\x0e2\x08.q.State\x12\x13\x0a\x04mode\x18\x02 \x01(\x0e2\x05.Mode*\x11\x0a\x04Mode\x12\x09\x0a\x05READY\x10\x01\x0a\x1e\x12\x01q*\x11\x0a\x05State\x12\x08\x0a\x04ZERO\x10\x00b\x06proto3";
+        let missing = "\x0aI\x224\x0a\x04Task\x12\x17\x0a\x05state\x18\x01 \x01(\x0e2\x08.q.State\x12\x13\x0a\x04mode\x18\x02 \x01(\x0e2\x05.Task*\x11\x0a\x04Mode\x12\x09\x0a\x05READY\x10\x01\x0a\x1e\x12\x01q*\x11\x0a\x05State\x12\x08\x0a\x04ZERO\x10\x00b\x06proto3";
+        let output = match emit_descriptor_codec(in input.as_bytes(), limits(), 2, 16, 4, 16384) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains_decoder_text(
+            in output.as_slice(),
+            in "pub field_state: Option[ProtoEnum__pq_pState]".as_bytes()
+        )
+            && contains_decoder_text(
+                in output.as_slice(),
+                in "let value = proto_enum__pq_pState_from_number(value);".as_bytes()
+            )
+            && contains_decoder_text(
+                in output.as_slice(),
+                in "let value = match proto_enum__pMode_from_number(value)".as_bytes()
+            )
+            && contains_decoder_text(
+                in output.as_slice(),
+                in "let value = proto_enum__pMode_to_number(value);".as_bytes()
+            )
+            && emit_descriptor_codec(in missing.as_bytes(), limits(), 2, 16, 4, 16384)
+                == Option::None
+    }
+
+    fn test_descriptor_codec_combines_singular_enums_and_packed_scalars() -> bool {
+        let descriptor = "\x0aX\x22C\x0a\x04Task\x12\x17\x0a\x05state\x18\x01 \x01(\x0e2\x08.q.State\x12\x13\x0a\x04mode\x18\x02 \x01(\x0e2\x05.Mode\x12\x0d\x0a\x05items\x18\x03\x20\x03\x28\x11*\x11\x0a\x04Mode\x12\x09\x0a\x05READY\x10\x01\x0a\x1e\x12\x01q*\x11\x0a\x05State\x12\x08\x0a\x04ZERO\x10\x00b\x06proto3";
+        let source = match emit_descriptor_codec(
+            in descriptor.as_bytes(),
+            limits(),
+            3,
+            16,
+            9,
+            16384
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = source.as_slice();
+        contains_decoder_text(in bytes, in "pub field_items: ChunkSeq[i32]".as_bytes())
+            && contains_decoder_text(
+                in bytes,
+                in "pub field_state: Option[ProtoEnum__pq_pState]".as_bytes()
+            )
+            && contains_decoder_text(in bytes, in "proto_enum__pMode_to_number(value)".as_bytes())
+            && contains_decoder_text(in bytes, in "write_scalar(ScalarKind::S32".as_bytes())
+            && contains_decoder_text(
+                in bytes,
+                in "record.field_items.push(wrapping_i32(item.value))".as_bytes()
+            )
+    }
+
     fn required_descriptor() -> Str {
         "\x0a\x37\x22\x1d\x0a\x04\x52\x6f\x6f\x74\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x02\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x02\x28\x08"
     }
