@@ -331,7 +331,7 @@ impl Port {
             rust_types: self.types_path.as_deref(),
             scratch: &out.join("stage2"),
         };
-        let outcome = stage2::build(&request);
+        let outcome = stage2::build_cached(&request, &out.join("vesper-port-cas"));
         let built = matches!(outcome, Ok(o) if o.built());
         if !built && std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {
             println!(

@@ -126,16 +126,29 @@ pub fn build_precompiled(r: &Request<'_>) -> Result<Outcome, String> {
     build_port(r, true)
 }
 
-fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
-    std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
+fn prepare_package(r: &Request<'_>, input: &Path) -> Result<PathBuf, String> {
     // Regular files only: the builder reads its input through a WASI
     // preopen, which refuses absolute symlinks (Bazel's sandbox inputs).
-    let package = if crate::is_package(r.package) {
-        let copy = crate::copy_package(r.package, &r.scratch.join("input"))?;
-        std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))?
+    if crate::is_package(r.package) {
+        let copy = crate::copy_package(r.package, input)?;
+        std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))
     } else {
-        wrap_file(r.package, r.library, &r.scratch.join("wrapped"))?
-    };
+        wrap_file(r.package, r.library, input)
+    }
+}
+
+fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
+    std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
+    let input = r.scratch.join(if crate::is_package(r.package) {
+        "input"
+    } else {
+        "wrapped"
+    });
+    let package = prepare_package(r, &input)?;
+    run_prepared(r, precompiled, &package)
+}
+
+fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Outcome, String> {
     let status = r.scratch.join(format!("vesper_{}.status", r.library));
     let _ = std::fs::remove_file(&status);
     for out in [r.object, r.interface, r.binding] {
@@ -147,7 +160,7 @@ fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
         .into_iter()
         .map(absolute)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut dirs = crate::package_closure(&package)?;
+    let mut dirs = crate::package_closure(package)?;
     dirs.extend(
         outputs
             .iter()
@@ -165,7 +178,7 @@ fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
         .arg(format!("{}::{GUEST_ROOT}", base.display()))
         .args(["--argv0", "port-builder"])
         .arg(r.builder)
-        .arg(guest(&package)?)
+        .arg(guest(package)?)
         .arg(r.library)
         .arg(r.target);
     for out in &outputs {
@@ -189,6 +202,9 @@ fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
         (Err(e), Err(_)) => Err(e),
     }
 }
+
+mod cache;
+pub(crate) use cache::build_cached;
 
 /// The status file's two reasons.
 pub fn parse_status(text: &str) -> Option<Outcome> {
