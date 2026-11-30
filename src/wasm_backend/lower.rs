@@ -152,6 +152,8 @@ const STDOUT_CHUNK_BYTES: i64 = 4096;
 const STREAM_RESULT_BYTES: i64 = 16;
 /// Locals of a host dispatch function beyond its parameters.
 const HOST_DISPATCH_LOCALS: u32 = 5;
+/// Stream handle, result area and current byte address.
+const STDOUT_I32_LOCALS: u32 = 3;
 
 // Beacon trace records (see `host::BEACON_WIT`). A `SpanContext` is
 // `[trace_id_hi, trace_id_lo, span_id, flags]` in both the uniform and the
@@ -653,17 +655,17 @@ impl<'a> Lowerer<'a> {
             self.host_slots.push((c, slot));
             let a0 = DISPATCH_ARG0;
             let first = DISPATCH_ARG0 + self.arity as u32;
-            let (h, ptr, rem, n, ret) = (first, first + 1, first + 2, first + 3, first + 4);
             let code = match c {
                 HostCapability::Stdout => {
+                    let (h, ret, ptr, rem, n) = (first, first + 1, first + 2, first + 3, first + 4);
                     let write = self.host_imports["[method]output-stream.blocking-write-and-flush"];
                     vec![
                         I::Call(self.host_imports["get-stdout"]),
-                        I::I64ExtendI32U,
                         I::LocalSet(h),
                         I::LocalGet(a0),
-                        I::I64Const(layout::STR_HEADER_BYTES_I64),
-                        I::I64Add,
+                        I::I32WrapI64,
+                        I::I32Const(layout::STR_HEADER_BYTES as i32),
+                        I::I32Add,
                         I::LocalSet(ptr),
                         I::LocalGet(a0),
                         I::I32WrapI64,
@@ -671,6 +673,7 @@ impl<'a> Lowerer<'a> {
                         I::LocalSet(rem),
                         I::I64Const(STREAM_RESULT_BYTES),
                         I::Call(self.alloc),
+                        I::I32WrapI64,
                         I::LocalSet(ret),
                         I::Block(BlockType::Empty),
                         I::Loop(BlockType::Empty),
@@ -686,16 +689,12 @@ impl<'a> Lowerer<'a> {
                         I::Select,
                         I::LocalSet(n),
                         I::LocalGet(h),
-                        I::I32WrapI64,
                         I::LocalGet(ptr),
-                        I::I32WrapI64,
                         I::LocalGet(n),
                         I::I32WrapI64,
                         I::LocalGet(ret),
-                        I::I32WrapI64,
                         I::Call(write),
                         I::LocalGet(ret),
-                        I::I32WrapI64,
                         I::I32Load8U(MemArg {
                             offset: 0,
                             align: 0,
@@ -706,7 +705,8 @@ impl<'a> Lowerer<'a> {
                         I::End,
                         I::LocalGet(ptr),
                         I::LocalGet(n),
-                        I::I64Add,
+                        I::I32WrapI64,
+                        I::I32Add,
                         I::LocalSet(ptr),
                         I::LocalGet(rem),
                         I::LocalGet(n),
@@ -716,7 +716,6 @@ impl<'a> Lowerer<'a> {
                         I::End,
                         I::End,
                         I::LocalGet(h),
-                        I::I32WrapI64,
                         I::Call(self.host_imports["[resource-drop]output-stream"]),
                         I::I64Const(0),
                         I::End,
@@ -724,6 +723,7 @@ impl<'a> Lowerer<'a> {
                 }
                 HostCapability::Clock => vec![I::Call(self.host_imports["now"]), I::End],
                 HostCapability::Trace => {
+                    let ret = first + 4;
                     let (a1, a2) = (3u32, 4u32);
                     let (out, ctx, tag, payload) = (first + 1, first + 2, first + 3, first + 4);
                     let mem_u8 = |offset| MemArg {
@@ -975,7 +975,14 @@ impl<'a> Lowerer<'a> {
                     code
                 }
             };
-            let mut f = Function::new([(HOST_DISPATCH_LOCALS, ValType::I64)]);
+            let mut f = match c {
+                HostCapability::Stdout => Function::new([
+                    (STDOUT_I32_LOCALS, ValType::I32),
+                    (HOST_DISPATCH_LOCALS - STDOUT_I32_LOCALS, ValType::I64),
+                ]),
+                HostCapability::Clock => Function::new([]),
+                HostCapability::Trace => Function::new([(HOST_DISPATCH_LOCALS, ValType::I64)]),
+            };
             for ins in &code {
                 f.instruction(ins);
             }

@@ -35,7 +35,9 @@
 // `cabi_realloc` took from the heap.
 
 use @vesper/check-data::util::{add, inc};
-use self::enc::{ABI_MEMORY, Code, HEAP_MEMORY, ValTy, code_for, code_new, function_bytes, vt};
+use self::enc::{
+    ABI_MEMORY, OP_I32_ADD, Code, HEAP_MEMORY, ValTy, code_for, code_new, function_bytes, vt
+};
 use self::err::{WErr, werr};
 use self::module::{Builder};
 use self::vcl_host::{vcl_imports};
@@ -94,6 +96,8 @@ pub const STDOUT_INTERFACE: Str = "wasi:cli/stdout@0.2.0";
 pub const CLOCK_INTERFACE: Str = "wasi:clocks/monotonic-clock@0.2.0";
 const DISPATCH_HEAD: u64 = 2;
 const DISPATCH_LOCALS: u32 = 5;
+// Stream handle, result area and current byte address on a Wasm32 heap.
+const STDOUT_I32_LOCALS: u32 = 3;
 const STDOUT_CHUNK_BYTES: i64 = 4096;
 const STREAM_RESULT_BYTES: i64 = 16;
 // The canonical ABI's return area: the largest result a WASI call here
@@ -800,14 +804,16 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
         // A wide heap's host calls take locals of their own (`A::icall`,
         // `A::stage_arg`).
         let mut stdout_counts = ChunkSeq::new[u32]();
-        stdout_counts.push(
-            if locals > DISPATCH_LOCALS {
-                locals
-            } else {
-                DISPATCH_LOCALS
-            }
-        );
-        builder.define(function, in function_bytes(in stdout_counts, in results, in code));
+        let narrow = if abi_wide(in host) {
+            1
+        } else {
+            STDOUT_I32_LOCALS
+        };
+        stdout_counts.push(narrow);
+        stdout_counts.push(wrapping_sub(locals, narrow));
+        let mut types = i32s(1);
+        types.push(vt(VT_I64));
+        builder.define(function, in function_bytes(in stdout_counts, in types, in code));
     }
     if host.i_clock != NONE32 {
         let function = builder.declare(in params, in results);
@@ -815,7 +821,8 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
         let mut code = code_new();
         code.call(host.i_clock);
         code.op(OP_END);
-        builder.define(function, in function_bytes(in counts, in results, in code));
+        let empty = ChunkSeq::new[u32]();
+        builder.define(function, in function_bytes(in empty, in results, in code));
     }
     if host.trace.current_ctx != NONE32 {
         let function = builder.declare(in params, in results);
@@ -827,30 +834,32 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
 
 // The dispatcher's code and how many locals it uses past its parameters.
 fn stdout_dispatch(in host: Host, first: u64, alloc: u32) -> (Code, u32) {
-    let mut a = asm(first, abi_wide(in host));
+    let wide = abi_wide(in host);
+    let addr_add = if wide { OP_I64_ADD } else { OP_I32_ADD };
+    let mut a = asm(first, wide);
     let handle_id = a.loc();
+    let result = a.loc();
     let address = a.loc();
     let remaining = a.loc();
     let count = a.loc();
-    let result = a.loc();
     let argument = wrapping_u32(DISPATCH_HEAD);
     a.abi_reset(in host);
     a.icall(in host, host.i_stdout);
-    a.op(OP_I64_EXTEND_I32_U);
     a.set(handle_id);
-    a.get(argument);
-    a.k(STR_HEADER_BYTES);
-    a.op(OP_I64_ADD);
+    a.waddr(argument);
+    a.code.addr_const(wrapping_u64(STR_HEADER_BYTES));
+    a.op(addr_add);
     a.set(address);
     a.waddr(argument);
     a.code.mem(OP_I64_LOAD, ALIGN_I64, 0);
     a.set(remaining);
-    if abi_wide(in host) {
+    if wide {
         // The stream result goes to the window's return area.
         a.ku(host.ret_area);
     } else {
         a.k(STREAM_RESULT_BYTES);
         a.call(alloc);
+        a.op(OP_I32_WRAP_I64);
     }
     a.set(result);
     a.open(OP_BLOCK);
@@ -866,22 +875,27 @@ fn stdout_dispatch(in host: Host, first: u64, alloc: u32) -> (Code, u32) {
     a.op(OP_SELECT);
     a.set(count);
     a.get(handle_id);
-    a.op(OP_I32_WRAP_I64);
-    a.stage_arg(in host, address, count);
+    if wide {
+        a.stage_arg(in host, address, count);
+    } else {
+        a.get(address);
+    }
     a.get(count);
     a.op(OP_I32_WRAP_I64);
     a.get(result);
-    a.op(OP_I32_WRAP_I64);
+    if wide {
+        a.op(OP_I32_WRAP_I64);
+    }
     a.icall(in host, host.i_write_stream);
     a.abi_reset(in host);
-    a.waddr(result);
+    a.get(result);
     a.code.mem(OP_I32_LOAD8_U, 0, 0);
     a.open(OP_IF);
     a.op(OP_UNREACHABLE);
     a.end();
     a.get(address);
-    a.get(count);
-    a.op(OP_I64_ADD);
+    a.waddr(count);
+    a.op(addr_add);
     a.set(address);
     a.get(remaining);
     a.get(count);
@@ -891,7 +905,6 @@ fn stdout_dispatch(in host: Host, first: u64, alloc: u32) -> (Code, u32) {
     a.end();
     a.end();
     a.get(handle_id);
-    a.op(OP_I32_WRAP_I64);
     a.icall(in host, host.i_drop_out_stream);
     a.k(0);
     a.end();

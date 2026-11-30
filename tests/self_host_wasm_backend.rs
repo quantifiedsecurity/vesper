@@ -326,8 +326,6 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
     check_unused_wide_literal(&f);
     check_handlers(&f);
-    check_clock(&f);
-    check_stdout(&f);
     check_trace(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
@@ -557,7 +555,10 @@ fn check_clock(port: &Entry) {
     assert_eq!(run_main(&ours.component, false), "[U64(31)]");
 }
 
-fn check_stdout(port: &Entry) {
+#[test]
+fn wasi_stream_and_clock_artifacts_match_rust() {
+    let port = package().entry("wasm_backend_compile", true);
+    check_clock(&port);
     let source = r#"
         linear effect Stdout { fn write(s: String); }
         linear effect Clock { fn now_ns() -> u64; }
