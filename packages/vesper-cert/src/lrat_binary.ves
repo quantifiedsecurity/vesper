@@ -1,7 +1,7 @@
-// Binary LRAT RUP-addition decoder (CaDiCaL-compatible `a` records).
+// Binary LRAT decoders for CaDiCaL-compatible `a` and `d` records.
 // Signed integers use little-endian base-128 varints of 2*abs(n)+(n<0),
-// and zero terminates the literal and hint lists. Deletions are tracked;
-// negative RAT hints are rejected. The caller supplies the original CNF.
+// and zero terminates the literal and hint lists. The fast RUP path rejects
+// negative RAT hints; the mixed path replays them against live clauses.
 use self::check_lrat_rup;
 
 const MAX_BYTES: u64 = 16777216;
@@ -10,6 +10,15 @@ const RECORD_ADD: u8 = 97;
 const RECORD_DELETE: u8 = 100;
 const VARINT_RADIX: u64 = 128;
 const MAX_VARINT_BYTES: u64 = 10;
+const DECIMAL_RADIX: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_ONE: u8 = 49;
+const ASCII_MINUS: u8 = 45;
+const ASCII_SPACE: u8 = 32;
+const ASCII_DELETE: u8 = 100;
+const MAX_TEXT_BYTES: u64 = 16777216;
+const MAX_DECIMAL_TOKEN_BYTES: u64 = 22;
+const ADD_RECORD_LISTS: u64 = 2;
 
 struct Decoded {
     value: u64,
@@ -70,7 +79,7 @@ fn find(in ids: ChunkSeq[u64], target: u64) -> u64 {
     }
 }
 
-pub fn check(
+pub fn check_rup(
     in input_literals: ChunkSeq[u64],
     in input_offsets: ChunkSeq[u64],
     in input: Slice[u8]
@@ -185,7 +194,193 @@ pub fn check(
     )
 }
 
+// Use the fast RUP path when possible and the mixed checker for RAT records.
+pub fn check(
+    in input_literals: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in input: Slice[u8]
+) -> bool {
+    check_rup(in input_literals, in input_offsets, in input)
+        || check_mixed(in input_literals, in input_offsets, in input)
+}
+
+// Convert one binary signed integer to a bounded decimal token. This keeps
+// the mixed RAT checker shared with the textual decoder; it never invokes an
+// external tool. A negative zero is not a valid LRAT number.
+fn decimal(inout out: ChunkSeq[u8], encoded: u64) -> bool {
+    if out.len() > wrapping_sub(MAX_TEXT_BYTES, MAX_DECIMAL_TOKEN_BYTES) {
+        return false;
+    }
+    let negative = encoded % 2 == 1;
+    let mut value = encoded / 2;
+    if negative && value == 0 {
+        return false;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    loop {
+        digits.push(wrapping_add(ASCII_ZERO, wrapping_u8(value % DECIMAL_RADIX)));
+        value = value / DECIMAL_RADIX;
+        if value == 0 {
+            break;
+        }
+    }
+    if negative {
+        out.push(ASCII_MINUS);
+    }
+    for i in 0..digits.len() {
+        out.push(
+            digits.try_get(wrapping_sub(wrapping_sub(digits.len(), 1), i)).unwrap_or(ASCII_ZERO)
+        );
+    }
+    out.push(ASCII_SPACE);
+    true
+}
+
+// Decode `a` and `d` records to the same checked mixed replay as text LRAT.
+// Nonempty additions without target markers may be pure-pivot RAT steps.
+pub fn check_mixed(
+    in input_literals: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in input: Slice[u8]
+) -> bool {
+    if input.len() > MAX_BYTES {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    let mut pos: u64 = 0;
+    let mut steps: u64 = 0;
+    while pos < input.len() {
+        if steps >= MAX_STEPS
+            || text.len() > wrapping_sub(MAX_TEXT_BYTES, MAX_DECIMAL_TOKEN_BYTES)
+        {
+            return false;
+        }
+        steps = wrapping_add(steps, 1);
+        let record = byte(in input, pos);
+        pos = wrapping_add(pos, 1);
+        if record == RECORD_DELETE {
+            text.push(ASCII_ONE);
+            text.push(ASCII_SPACE);
+            text.push(ASCII_DELETE);
+            text.push(ASCII_SPACE);
+        } else if record == RECORD_ADD {
+            let id = match read_varint(in input, pos) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if id.value == 0 || id.value % 2 != 0 || !decimal(inout text, id.value) {
+                return false;
+            }
+            pos = id.next;
+        } else {
+            return false;
+        }
+        let lists = if record == RECORD_ADD {
+            ADD_RECORD_LISTS
+        } else {
+            1
+        };
+        for list in 0..lists {
+            loop {
+                let item = match read_varint(in input, pos) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                pos = item.next;
+                if !decimal(inout text, item.value) {
+                    return false;
+                }
+                if item.value == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    self::lrat_text::check_mixed(in input_literals, in input_offsets, in text.as_slice())
+}
+
 test {
+    fn test_mixed_binary_pure_rat_after_deletion() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(4);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        let mut bytes = ChunkSeq::new[u8]();
+        // Delete clause 1; add p with no RAT targets; refute q, !q.
+        bytes.push(100);
+        bytes.push(2);
+        bytes.push(0);
+        bytes.push(97);
+        bytes.push(8);
+        bytes.push(2);
+        bytes.push(0);
+        bytes.push(0);
+        bytes.push(97);
+        bytes.push(10);
+        bytes.push(0);
+        bytes.push(4);
+        bytes.push(6);
+        bytes.push(0);
+        if !check(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(1, 4);
+        !check(in input, in offsets, in bytes.as_slice())
+    }
+
+    fn test_mixed_binary_rat_and_deletion() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(4);
+        input.push(4);
+        input.push(6);
+        input.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(3);
+        offsets.push(4);
+        offsets.push(5);
+        // Add p by RAT against clause 1, delete clause 1, refute r and !r.
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(97);
+        bytes.push(10);
+        bytes.push(2);
+        bytes.push(0);
+        bytes.push(3);
+        bytes.push(4);
+        bytes.push(0);
+        bytes.push(100);
+        bytes.push(2);
+        bytes.push(0);
+        bytes.push(97);
+        bytes.push(12);
+        bytes.push(0);
+        bytes.push(6);
+        bytes.push(8);
+        bytes.push(0);
+        if !check(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(8, 6);
+        if check_mixed(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(8, 2);
+        let ok = bytes.try_set(4, 5);
+        if check_mixed(in input, in offsets, in bytes.as_slice()) {
+            return false;
+        }
+        let ok = bytes.try_set(4, 3);
+        let ok = bytes.try_set(15, 1);
+        !check_mixed(in input, in offsets, in bytes.as_slice())
+    }
+
     fn test_rejects_malformed_records() -> bool {
         let mut literals = ChunkSeq::new[u64]();
         literals.push(2);
