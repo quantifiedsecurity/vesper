@@ -203,7 +203,9 @@ The cycle-budget parser regression selected the maximum among four complete sing
 
 `aspect ci verify-anvil-service-gate` extracts the Vesper service gate used by the runner and checks four theorems with Lean 4.35.0. They cover service readiness, missing services in CI under either local policy, and the two developer outcomes. The hosted Anvil workflow checks the gate before its OCI regression. The capability-projection and host lease correspondence proofs remain open. This Chapter 26 validation update is flagged for manuscript owner review.
 
-`aspect ci verify-anvil-capability-bytes` checks the extracted comparator that Anvil uses to match published capability names. The Lean model accepts only identical byte arrays and accepts identical arrays with sufficient fuel, for lengths that fit in 64 bits. The Vesper comparator splits ranges to bound native recursion depth. The hosted Anvil workflow checks both theorems. The proof covers byte equality. The published capability projection and the full set check still need correspondence proofs. This Chapter 26 validation update is flagged for manuscript owner review.
+`aspect ci verify-anvil-capability-bytes` checks the extracted comparator that Anvil uses to match published capability names. The Lean model accepts only identical byte arrays and accepts identical arrays with sufficient fuel, for lengths that fit in 64 bits. The Vesper comparator splits ranges to bound native recursion depth. The hosted Anvil workflow checks both theorems.
+
+The same task also extracts Anvil's subset check. Lean proves that each published capability in an accepted set occurs byte-for-byte in the supplied ceiling. The runner applies the same check to declared consumer capabilities. A passing result in the model requires the computation to complete within its fuel. The Vesper subset check still returns the index of the first missing capability. The proof of how Loom derives the production ceiling and published projection from manifests remains open. This Chapter 26 validation update is flagged for manuscript owner review.
 
 ## Tempest insertion: 28 November 2026
 
