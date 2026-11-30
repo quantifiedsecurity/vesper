@@ -160,6 +160,7 @@ pub struct FreshEntry {
     pub stack_limit: Option[u64],
     pub resolve_stack_symbol: bool,
     pub zero_alloc: bool,
+    pub max_cycles: u64,
 }
 
 pub struct FreshPlan {
@@ -317,6 +318,7 @@ fn row_entry(in source: Slice[u8], in name: Slice[u8], row: Label) -> Option[Fre
                 stack_limit: Option::None,
                 resolve_stack_symbol: false,
                 zero_alloc: false,
+                max_cycles: 0,
             }),
         Option::None => Option::None,
     }
@@ -391,13 +393,14 @@ fn marker_options(
     in source: Slice[u8],
     in tokens: ChunkSeq[FreshToken],
     index: u64
-) -> Option[(u64, u64, Option[u64], bool)] {
+) -> Option[(u64, u64, Option[u64], bool, u64)] {
     if at(in tokens, index).kind != k_l_paren() {
-        return Option::Some((index, SUITE_TIMEOUT_MS, Option::None, false));
+        return Option::Some((index, SUITE_TIMEOUT_MS, Option::None, false, 0));
     }
     let mut timeout: Option[u64] = Option::None;
     let mut stack: Option[u64] = Option::None;
     let mut allocation: Option[bool] = Option::None;
+    let mut cycles: u64 = 0;
     let mut cursor = wrapping_add(index, 1);
     loop {
         let key = at(in tokens, cursor);
@@ -407,7 +410,7 @@ fn marker_options(
                 Option::None => SUITE_TIMEOUT_MS,
             };
             return Option::Some(
-                (wrapping_add(cursor, 1), deadline, stack, allocation == Option::Some(true))
+                (wrapping_add(cursor, 1), deadline, stack, allocation == Option::Some(true), cycles)
             );
         }
         let value = at(in tokens, wrapping_add(cursor, 2));
@@ -442,6 +445,8 @@ fn marker_options(
                 && limit <= MAX_STACK_BYTES
             {
                 stack = Option::Some(limit);
+            } else if option.eq(in "max_cycles".as_bytes()) && cycles == 0 {
+                cycles = limit;
             } else {
                 return Option::None;
             }
@@ -487,6 +492,7 @@ fn discover(in source: Slice[u8], kind: SourceKind) -> Option[ChunkSeq[FreshEntr
     let mut timeout_ms = SUITE_TIMEOUT_MS;
     let mut stack_limit: Option[u64] = Option::None;
     let mut zero_alloc = false;
+    let mut max_cycles: u64 = 0;
     let mut labels = ChunkSeq::new[Label]();
     let mut skip_until: u64 = 0;
     for index in 0..tokens.len() {
@@ -531,9 +537,10 @@ fn discover(in source: Slice[u8], kind: SourceKind) -> Option[ChunkSeq[FreshEntr
                 return Option::None;
             }
             match marker_options(in source, in tokens, wrapping_add(index, 2)) {
-                Option::Some((after_marker, requested_ms, stack, allocation)) => {
-                    if (stack.is_some() || allocation) && depth != 0
-                        || allocation && kind != SourceKind::Loose
+                Option::Some((after_marker, requested_ms, stack, allocation, cycles)) => {
+                    let benchmark = allocation || cycles != 0;
+                    if (stack.is_some() || benchmark) && depth != 0
+                        || benchmark && kind != SourceKind::Loose
                     {
                         return Option::None;
                     }
@@ -541,6 +548,7 @@ fn discover(in source: Slice[u8], kind: SourceKind) -> Option[ChunkSeq[FreshEntr
                     timeout_ms = requested_ms;
                     stack_limit = stack;
                     zero_alloc = allocation;
+                    max_cycles = cycles;
                 },
                 Option::None => {
                     return Option::None;
@@ -638,6 +646,7 @@ fn discover(in source: Slice[u8], kind: SourceKind) -> Option[ChunkSeq[FreshEntr
                             resolve_stack_symbol: stack_limit.is_some()
                                 && kind == SourceKind::PackageModule,
                             zero_alloc: zero_alloc,
+                            max_cycles: max_cycles,
                         }),
                     Option::None => {
                         return Option::None;
@@ -647,6 +656,7 @@ fn discover(in source: Slice[u8], kind: SourceKind) -> Option[ChunkSeq[FreshEntr
                 timeout_ms = SUITE_TIMEOUT_MS;
                 stack_limit = Option::None;
                 zero_alloc = false;
+                max_cycles = 0;
             }
         }
         if token.kind == k_l_brace() {

@@ -1,0 +1,341 @@
+use @vesper/lsp-proof-run::json::{
+    ARRAY, BOOL, Doc, STRING, failed, is_true, item, items, kind, parse, put_str_of, root, str_is,
+    u64_value, unique_field
+};
+use @vesper-std/env::{var};
+use @vesper-std/fmt::{parse_u64};
+use @vesper-std/fs::{IoError, read_nofollow_limit, write_stderr, write_stdout};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/process::{
+    arg, capture, capture_limit, command, env, release, spawn, stdio, stdout, stdout_stream,
+    success, truncated, wait
+};
+use @vesper-test/blackbox::{absolute_path};
+use @vesper-std/toml::{put_u64};
+use self::fresh_package::{LOOSE_SOURCE};
+
+const BENCH_BINDING: Str = "ANVIL_ARTIFACT_vesper_bench";
+const FACTS_COMPILER_ENV: Str = "VESPER_COMPILER";
+const BENCH_SCHEMA: Str = "vesper.bench/1";
+const ZERO: Str = "0";
+const MEASURED_WINDOWS: u64 = 4;
+const MAX_SOURCE_BYTES: u64 = 262144;
+const MAX_REPORT_BYTES: u64 = 1048576;
+const CYCLES: Str = "cycles";
+const GROUP_PROVIDER: Str = "linux.perf_event_open.group_read";
+
+pub copy struct BenchLimits {
+    pub zero_alloc: bool,
+    pub max_cycles: u64,
+}
+
+fn text_field(in doc: Doc, node: u64, in key: Str, in text: Str) -> bool {
+    str_is(in doc, unique_field(in doc, node, in key), in text.as_bytes())
+}
+
+fn target(in doc: Doc, arm: u64, in entry: Str, in digest: Str) -> bool {
+    str_is(in doc, unique_field(in doc, arm, in "entry"), in entry.as_bytes())
+        && str_is(in doc, unique_field(in doc, arm, in "source_blake3"), in digest.as_bytes())
+}
+
+fn matching_report(in doc: Doc, in entry: Str, in digest: Str) -> bool {
+    let top = root(in doc);
+    let config = unique_field(in doc, top, in "config");
+    text_field(in doc, top, in "schema", in BENCH_SCHEMA)
+        && text_field(in doc, top, in "status", in "measured")
+        && target(in doc, unique_field(in doc, top, in "candidate"), in entry, in digest)
+        && target(in doc, unique_field(in doc, top, in "baseline"), in entry, in digest)
+        && u64_value(in doc, unique_field(in doc, config, in "epochs")) == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, config, in "warmup_epochs")) == Option::Some(0)
+        && u64_value(in doc, unique_field(in doc, config, in "operations_per_window"))
+            == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, top, in "body_calls"))
+            == Option::Some(MEASURED_WINDOWS)
+}
+
+fn zero_evidence(in doc: Doc) -> bool {
+    let allocation = unique_field(in doc, root(in doc), in "allocation");
+    text_field(in doc, allocation, in "status", in "zero")
+        && u64_value(in doc, unique_field(in doc, allocation, in "measured_windows"))
+            == Option::Some(MEASURED_WINDOWS)
+        && u64_value(in doc, unique_field(in doc, allocation, in "allocating_windows"))
+            == Option::Some(0)
+        && text_field(in doc, allocation, in "allocations", in ZERO)
+        && text_field(in doc, allocation, in "reallocations", in ZERO)
+}
+
+fn counter(in doc: Doc, window: u64, in key: Str) -> Option[u64] {
+    let field = unique_field(in doc, window, in key);
+    if kind(in doc, field) != STRING {
+        return Option::None;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    put_str_of(inout digits, in doc, field);
+    match parse_u64(in digits.as_slice()) {
+        Result::Ok(n) => if n != 0 {
+            Option::Some(n)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn invocation(in doc: Doc, node: u64, index: u64) -> bool {
+    let arm = if index == 0 || index == wrapping_sub(MEASURED_WINDOWS, 1) {
+        "baseline"
+    } else {
+        "candidate"
+    };
+    let warmup = unique_field(in doc, node, in "warmup");
+    text_field(in doc, node, in "arm", in arm)
+        && kind(in doc, warmup) == BOOL
+        && !is_true(in doc, warmup)
+        && u64_value(in doc, unique_field(in doc, node, in "epoch")) == Option::Some(0)
+        && u64_value(in doc, unique_field(in doc, node, in "operation")) == Option::Some(0)
+        && u64_value(in doc, unique_field(in doc, node, in "window")) == Option::Some(index)
+}
+
+fn completed_window(in doc: Doc, window: u64, index: u64) -> bool {
+    let completion = unique_field(in doc, window, in "completion");
+    invocation(in doc, unique_field(in doc, window, in "invocation"), index)
+        && invocation(in doc, unique_field(in doc, completion, in "invocation"), index)
+        && text_field(in doc, completion, in "body", in "Completed")
+        && u64_value(in doc, unique_field(in doc, completion, in "planned_operations"))
+            == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, completion, in "attempted_operations"))
+            == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, completion, in "successful_operations"))
+            == Option::Some(1)
+}
+
+fn cycle_peak(in doc: Doc) -> Option[u64] {
+    let top = root(in doc);
+    let pmu = unique_field(in doc, top, in "pmu");
+    let windows = unique_field(in doc, pmu, in "windows");
+    if !text_field(in doc, top, in "metric", in CYCLES)
+        || !text_field(in doc, top, in "unit", in CYCLES)
+        || !text_field(in doc, pmu, in "status", in "measured")
+        || !text_field(in doc, pmu, in "provider", in GROUP_PROVIDER)
+        || !text_field(in doc, pmu, in "cycles_unit", in CYCLES)
+        || kind(in doc, windows) != ARRAY
+        || items(in doc, windows) != MEASURED_WINDOWS
+    {
+        return Option::None;
+    }
+    let mut peak: u64 = 0;
+    for index in 0..MEASURED_WINDOWS {
+        let window = item(in doc, windows, index);
+        let enabled = counter(in doc, window, in "enabled_ns");
+        if !completed_window(in doc, window, index)
+            || enabled.is_none()
+            || enabled != counter(in doc, window, in "running_ns")
+            || counter(in doc, window, in "instructions").is_none()
+        {
+            return Option::None;
+        }
+        match counter(in doc, window, in CYCLES) {
+            Option::Some(value) => if value > peak {
+                peak = value;
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(peak)
+}
+
+fn evidence(
+    in report: Slice[u8],
+    in entry: Str,
+    in digest: Str,
+    options: BenchLimits
+) -> Option[u64] {
+    let doc = parse(in report);
+    if failed(in doc)
+        || !matching_report(in doc, in entry, in digest)
+        || options.zero_alloc && !zero_evidence(in doc)
+    {
+        return Option::None;
+    }
+    if options.max_cycles == 0 {
+        Option::Some(0)
+    } else {
+        cycle_peak(in doc)
+    }
+}
+
+pub fn verify(
+    in compiler: Str,
+    in package: Str,
+    in entry: Str,
+    in scratch: Str,
+    options: BenchLimits
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let bench = match var(in BENCH_BINDING) {
+        Option::Some(bench) => bench,
+        Option::None => {
+            write_stderr(
+                in "Anvil benchmark gate requires a vesper_bench test artifact\n".as_bytes()
+            );
+            return false;
+        },
+    };
+    if !absolute_path(in bench.as_bytes()) {
+        return false;
+    }
+    let mut source = String::new();
+    source.push_str(in package);
+    source.push_str(in "/");
+    source.push_str(in LOOSE_SOURCE);
+    let opened = read_nofollow_limit(in source.as_bytes(), wrapping_add(MAX_SOURCE_BYTES, 1));
+    if !opened.id.regular
+        || opened.id.size > MAX_SOURCE_BYTES
+        || opened.bytes.len() > MAX_SOURCE_BYTES
+    {
+        return false;
+    }
+    let mut digest = String::new();
+    digest_hex(blake3(in opened.bytes.as_slice()), inout digest);
+    let mut cmd = command(in bench.as_str());
+    env(inout cmd, in FACTS_COMPILER_ENV, in compiler);
+    env(inout cmd, in "TMPDIR", in scratch);
+    env(inout cmd, in "TMP", in scratch);
+    env(inout cmd, in "TEMP", in scratch);
+    arg(inout cmd, in source.as_str());
+    arg(inout cmd, in "--entry");
+    arg(inout cmd, in entry);
+    for flag in ["--samples", "1", "--warmup", "0", "--iterations", "1", "--json"] {
+        arg(inout cmd, in flag);
+    }
+    if options.zero_alloc {
+        arg(inout cmd, in "--expect-zero-alloc");
+    }
+    if options.max_cycles != 0 {
+        for flag in ["--metric", "cycles", "--pmu-provider", "group"] {
+            arg(inout cmd, in flag);
+        }
+    }
+    stdio(inout cmd, stdout_stream(), capture());
+    capture_limit(inout cmd, MAX_REPORT_BYTES);
+    let mut child = match spawn(sink cmd) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let status = wait(inout child);
+    let complete = !truncated(in child);
+    let report = stdout(in child);
+    release(sink child);
+    let observed = match status {
+        Result::Ok(status) => if success(status) && complete {
+            evidence(in report.as_slice(), in entry, in digest.as_str(), options)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    };
+    let peak = match observed {
+        Option::Some(peak) => peak,
+        Option::None => {
+            let diagnostic = if options.max_cycles != 0 {
+                "Anvil did not obtain required PMU benchmark evidence for the selected test\n"
+            } else {
+                "Anvil did not obtain zero-allocation evidence for the selected test\n"
+            };
+            write_stderr(in diagnostic.as_bytes());
+            write_stderr(in report.as_slice());
+            return false;
+        },
+    };
+    if options.max_cycles != 0 {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "Anvil observed a peak of ".as_bytes());
+        put_u64(inout message, peak);
+        message.extend(in " hardware cycles with a limit of ".as_bytes());
+        put_u64(inout message, options.max_cycles);
+        message.extend(in "\n".as_bytes());
+        if peak > options.max_cycles {
+            write_stderr(in message.as_slice());
+            return false;
+        }
+        write_stdout(in message.as_slice());
+    }
+    if options.zero_alloc {
+        write_stdout(in "Anvil zero allocation verified in all measured windows\n".as_bytes());
+    }
+    true
+}
+
+test {
+    fn synthetic_pmu(in last_running_ns: Str, windows: u64) -> ChunkSeq[u8] {
+        let mut out = ChunkSeq::new[u8]();
+        out.extend(
+            in "{\"schema\":\"vesper.bench/1\",\"status\":\"measured\",\"candidate\":{\"entry\":\"checked\",\"source_blake3\":\"fixture-digest\"},\"baseline\":{\"entry\":\"checked\",\"source_blake3\":\"fixture-digest\"},\"config\":{\"epochs\":1,\"warmup_epochs\":0,\"operations_per_window\":1},\"body_calls\":4,"
+                .as_bytes()
+        );
+        out.extend(
+            in "\"metric\":\"cycles\",\"unit\":\"cycles\",\"pmu\":{\"status\":\"measured\",\"provider\":\"linux.perf_event_open.group_read\",\"cycles_unit\":\"cycles\",\"windows\":["
+                .as_bytes()
+        );
+        for index in 0..windows {
+            if index != 0 {
+                out.extend(in ",".as_bytes());
+            }
+            let arm = if index == 0 || index == 3 {
+                "baseline"
+            } else {
+                "candidate"
+            };
+            let mut call = ChunkSeq::new[u8]();
+            call.extend(in "{\"arm\":\"".as_bytes());
+            call.extend(in arm.as_bytes());
+            call.extend(
+                in "\",\"warmup\":false,\"epoch\":0,\"operation\":0,\"window\":".as_bytes()
+            );
+            put_u64(inout call, index);
+            call.extend(in "}".as_bytes());
+            out.extend(in "{\"invocation\":".as_bytes());
+            out.extend(in call.as_slice());
+            out.extend(
+                in ",\"completion\":{\"body\":\"Completed\",\"planned_operations\":1,\"attempted_operations\":1,\"successful_operations\":1,\"invocation\":"
+                    .as_bytes()
+            );
+            out.extend(in call.as_slice());
+            out.extend(in "},\"instructions\":\"33\",\"cycles\":\"".as_bytes());
+            put_u64(inout out, if index == 2 { 70 } else { 11 });
+            out.extend(in "\",\"enabled_ns\":\"80\",\"running_ns\":\"".as_bytes());
+            if index == 3 {
+                out.extend(in last_running_ns.as_bytes());
+            } else {
+                out.extend(in "80".as_bytes());
+            }
+            out.extend(in "\"}".as_bytes());
+        }
+        out.extend(in "]}}".as_bytes());
+        out
+    }
+
+    fn test_cycle_windows_require_complete_unmultiplexed_samples() -> bool {
+        let complete = synthetic_pmu(in "80", 4);
+        let multiplexed = synthetic_pmu(in "40", 4);
+        let missing = synthetic_pmu(in "80", 3);
+        let cycles = BenchLimits { zero_alloc: false, max_cycles: 75 };
+        evidence(in complete.as_slice(), in "checked", in "fixture-digest", cycles)
+            == Option::Some(70)
+            && evidence(in multiplexed.as_slice(), in "checked", in "fixture-digest", cycles)
+                == Option::None
+            && evidence(in missing.as_slice(), in "checked", in "fixture-digest", cycles)
+                == Option::None
+    }
+
+    fn test_cycle_evidence_requires_identity_and_requested_allocation_observation() -> bool {
+        let measured = synthetic_pmu(in "80", 4);
+        let cycles = BenchLimits { zero_alloc: false, max_cycles: 75 };
+        let both = BenchLimits { zero_alloc: true, max_cycles: 75 };
+        evidence(in measured.as_slice(), in "another_fn", in "fixture-digest", cycles)
+            == Option::None
+            && evidence(in measured.as_slice(), in "checked", in "another-digest", cycles)
+                == Option::None
+            && evidence(in measured.as_slice(), in "checked", in "fixture-digest", both)
+                == Option::None
+    }
+}
