@@ -1,0 +1,104 @@
+// A pin admits one exact erased declaration. The audit records the original
+// range so callers can display which axioms the proof depended on.
+use @vesper-std/hash::blake3::{Digest, blake3};
+use @vesper-std/bytes::push_u64_le;
+
+const TRUST_PIN_FORMAT: Str = "vesper-trusted-boolean-lemma-v1";
+const HEX_DIGEST_BYTES: u64 = 64;
+const HEX_RADIX: u8 = 16;
+const HEX_PAIR_BYTES: u64 = 2;
+const DIGEST_WORD_BYTES: u64 = 8;
+const SECOND_WORD: u64 = DIGEST_WORD_BYTES;
+const THIRD_WORD: u64 = SECOND_WORD + DIGEST_WORD_BYTES;
+const FOURTH_WORD: u64 = THIRD_WORD + DIGEST_WORD_BYTES;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const FIRST_HEX_LETTER: u8 = 10;
+
+pub copy struct TrustedDeclaration {
+    pub digest: Digest,
+    pub start: u64,
+    pub end: u64
+}
+
+pub struct TrustPolicy {
+    pub pins: ChunkSeq[Digest],
+    pub admitted: ChunkSeq[TrustedDeclaration],
+    pub denied: Option[TrustedDeclaration]
+}
+
+pub fn empty() -> TrustPolicy {
+    TrustPolicy {
+        pins: ChunkSeq::new[Digest](),
+        admitted: ChunkSeq::new[TrustedDeclaration](),
+        denied: Option::None
+    }
+}
+
+fn hex_value(byte: u8) -> Option[u8] {
+    if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+        Option::Some(byte -% DIGIT_ZERO)
+    } else if byte >= LOWER_A && byte <= LOWER_F {
+        Option::Some((byte -% LOWER_A) +% FIRST_HEX_LETTER)
+    } else {
+        Option::None
+    }
+}
+
+pub fn parse_pin(in hex: Slice[u8]) -> Option[Digest] {
+    if hex.len() != HEX_DIGEST_BYTES {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..(HEX_DIGEST_BYTES / HEX_PAIR_BYTES) {
+        let at = wrapping_mul(i, HEX_PAIR_BYTES);
+        let high = match hex_value(hex.try_get(at).unwrap_or(0)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let low = match hex_value(hex.try_get(wrapping_add(at, 1)).unwrap_or(0)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        bytes.push((high *% HEX_RADIX) +% low);
+    }
+    let decoded = bytes.as_slice();
+    Option::Some(Digest {
+        w0: decoded.try_read_u64_le(0).unwrap_or(0),
+        w1: decoded.try_read_u64_le(SECOND_WORD).unwrap_or(0),
+        w2: decoded.try_read_u64_le(THIRD_WORD).unwrap_or(0),
+        w3: decoded.try_read_u64_le(FOURTH_WORD).unwrap_or(0)
+    })
+}
+
+pub fn admit(
+    inout policy: TrustPolicy,
+    in source: Slice[u8],
+    start: u64,
+    end: u64,
+    arity: u64,
+    precondition: u64,
+    claim: u64
+) -> Option[Digest] {
+    if start >= end || end > source.len() {
+        return Option::None;
+    }
+    let mut material = ChunkSeq::new[u8]();
+    material.extend(in TRUST_PIN_FORMAT.as_bytes());
+    push_u64_le(inout material, arity);
+    push_u64_le(inout material, precondition);
+    push_u64_le(inout material, claim);
+    material.extend(in source[start..end]);
+    let digest = blake3(in material.as_slice());
+    let declaration = TrustedDeclaration { digest: digest, start: start, end: end };
+    for pin in policy.pins {
+        if pin == digest {
+            policy.admitted.push(declaration);
+            return Option::Some(digest);
+        }
+    }
+    policy.denied = Option::Some(declaration);
+    Option::None
+}

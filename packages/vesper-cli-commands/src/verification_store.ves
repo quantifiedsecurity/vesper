@@ -8,8 +8,9 @@ use @vesper-std/fs::{IoError, create_dir_all_path, replace_path, read_nofollow_l
 use @vesper-std/hash::blake3::{blake3, Digest, digest_hex, digest_bytes};
 use @vesper/coma::receipt_stream::{Receipts, begin, file_key, MAX_RECEIPT_BYTES};
 use @vesper/verify-source::boolean_contract::{
-    Report, file_report_with_batch, file_report_with_replay
+    Report, file_report_with_batch, file_report_with_trust
 };
+use @vesper/verify-source::trusted::{TrustPolicy, empty as empty_trust};
 use @vesper/coma::contract::VERIFIED;
 use super::join;
 
@@ -76,7 +77,16 @@ pub fn verify_in_store(
     inout hits: u64
 ) -> Report eff [Ffi[StdFs]] {
     let mut capture = Capture::Disabled;
-    verify_store_capture(in source, budget, in store, windows, inout hits, inout capture)
+    let mut policy = empty_trust();
+    verify_store_capture(
+        in source,
+        budget,
+        in store,
+        windows,
+        inout hits,
+        inout capture,
+        inout policy
+    )
 }
 fn verify_store_capture(
     in source: Str,
@@ -84,7 +94,8 @@ fn verify_store_capture(
     in store: Slice[u8],
     windows: bool,
     inout hits: u64,
-    inout capture: Capture
+    inout capture: Capture,
+    inout policy: TrustPolicy
 ) -> Report eff [Ffi[StdFs]] {
     let root = join(in store, in RECEIPT_DIRECTORY.as_bytes(), windows);
     let indexes = join(in root.as_slice(), in "inputs".as_bytes(), windows);
@@ -115,7 +126,9 @@ fn verify_store_capture(
         };
         load_component(inout batch, i, sink input);
     }
+    swap(inout batch.trust_policy, inout policy);
     let outcome = file_report_with_batch(in source, budget, inout tape, inout capture, inout batch);
+    swap(inout batch.trust_policy, inout policy);
     hits = tape.hits;
     if outcome.status != VERIFIED {
         return outcome;
@@ -197,15 +210,38 @@ pub fn verify_source_capture(
     budget: u64,
     inout capture: Capture
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut policy = empty_trust();
+    verify_source_with_trust(in source, budget, inout capture, inout policy)
+}
+pub fn verify_source_with_trust(
+    in source: Str,
+    budget: u64,
+    inout capture: Capture,
+    inout policy: TrustPolicy
+) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut tape = disabled();
     let windows = os() == os_windows();
     let store = match default_store(windows) {
         Option::Some(v) => v,
         Option::None =>
-            return file_report_with_replay(in source, budget, inout tape, inout capture),
+            return file_report_with_trust(
+                in source,
+                budget,
+                inout tape,
+                inout capture,
+                inout policy
+            ),
     };
     let mut hits: u64 = 0;
-    verify_store_capture(in source, budget, in store.as_slice(), windows, inout hits, inout capture)
+    verify_store_capture(
+        in source,
+        budget,
+        in store.as_slice(),
+        windows,
+        inout hits,
+        inout capture,
+        inout policy
+    )
 }
 pub fn default_store(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     let name = if windows { "USERPROFILE" } else { "HOME" };

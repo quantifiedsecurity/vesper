@@ -1,0 +1,102 @@
+use @vesper/verify-source::trusted::{TrustPolicy, TrustedDeclaration};
+use @vesper-std/hash::blake3::digest_hex;
+use @vesper/proof-audit::json::put_string;
+use super::push_decimal;
+
+copy struct AuditRow {
+    declaration: TrustedDeclaration,
+    path_start: u64,
+    path_end: u64,
+    admitted: bool
+}
+
+pub struct TrustAudit {
+    paths: ChunkSeq[u8],
+    rows: ChunkSeq[AuditRow]
+}
+
+pub fn empty_trust_audit() -> TrustAudit {
+    TrustAudit { paths: ChunkSeq::new[u8](), rows: ChunkSeq::new[AuditRow]() }
+}
+
+pub fn add_audit(inout audit: TrustAudit, in policy: TrustPolicy, in path: Slice[u8]) {
+    if policy.admitted.len() == 0 && policy.denied == Option::None {
+        return;
+    }
+    let start = audit.paths.len();
+    audit.paths.extend(in path);
+    let end = audit.paths.len();
+    for declaration in policy.admitted {
+        audit.rows.push(AuditRow {
+            declaration: declaration,
+            path_start: start,
+            path_end: end,
+            admitted: true
+        });
+    }
+    match policy.denied {
+        Option::Some(declaration) =>
+            audit.rows.push(AuditRow {
+                declaration: declaration,
+                path_start: start,
+                path_end: end,
+                admitted: false
+            }),
+        Option::None => {},
+    }
+}
+
+pub fn print_audit(in audit: TrustAudit, json: bool, inout output: ChunkSeq[u8]) {
+    if audit.rows.len() == 0 {
+        return;
+    }
+    if json {
+        output.extend(in ",\"trusted_axioms\":[".as_bytes());
+    }
+    let mut first = true;
+    for row in audit.rows {
+        let mut pin = String::new();
+        digest_hex(row.declaration.digest, inout pin);
+        let path = audit.paths.as_slice();
+        let file = path[row.path_start..row.path_end];
+        if json {
+            if !first {
+                output.extend(in ",".as_bytes());
+            }
+            output.extend(in "{\"digest\":".as_bytes());
+            put_string(inout output, in pin.as_bytes());
+            output.extend(in ",\"admitted\":".as_bytes());
+            let admitted = if row.admitted { "true" } else { "false" };
+            output.extend(in admitted.as_bytes());
+            if file.len() != 0 {
+                output.extend(in ",\"path\":".as_bytes());
+                put_string(inout output, in file);
+            }
+            output.extend(in ",\"start\":".as_bytes());
+            push_decimal(inout output, row.declaration.start);
+            output.extend(in ",\"end\":".as_bytes());
+            push_decimal(inout output, row.declaration.end);
+            output.extend(in "}".as_bytes());
+        } else {
+            let label = if row.admitted {
+                "\nAdmitted trusted axiom "
+            } else {
+                "\nUnapproved trusted axiom "
+            };
+            output.extend(in label.as_bytes());
+            output.extend(in pin.as_bytes());
+            if file.len() != 0 {
+                output.extend(in " in ".as_bytes());
+                output.extend(in file);
+            }
+            output.extend(in " at bytes ".as_bytes());
+            push_decimal(inout output, row.declaration.start);
+            output.extend(in "..".as_bytes());
+            push_decimal(inout output, row.declaration.end);
+        }
+        first = false;
+    }
+    if json {
+        output.extend(in "]".as_bytes());
+    }
+}

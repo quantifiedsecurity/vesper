@@ -58,6 +58,10 @@ pub copy struct Logic {
     arity: u64,
     table: u64
 }
+pub copy struct TrustedLemma {
+    precondition: Logic,
+    claim: u64
+}
 
 pub struct Parser {
     tokens: Tokens,
@@ -86,6 +90,7 @@ pub struct Parser {
     binder_budget: u64,
     logic: ChunkSeq[Logic],
     lemmas: ChunkSeq[Logic],
+    trusted_lemmas: ChunkSeq[TrustedLemma],
     locals: ChunkSeq[Local],
     rows: u64,
     domain: u64,
@@ -463,13 +468,28 @@ fn apply_with_receiver(
     def: Logic,
     receiver: Option[u64]
 ) -> Option[u64] {
+    let args = match read_argument_tables(inout p, in src, post, depth, def.arity, receiver) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some(apply_arguments(in p, in args, def.table))
+}
+
+pub fn read_argument_tables(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    arity: u64,
+    receiver: Option[u64]
+) -> Option[ChunkSeq[u64]] {
     let mut args = ChunkSeq::new[u64]();
     match receiver {
         Option::Some(v) => args.push(v),
         Option::None => {},
     }
     let first = args.len();
-    for i in first..def.arity {
+    for i in first..arity {
         if i > first && !take(inout p, k_comma()) {
             return Option::None;
         }
@@ -481,6 +501,10 @@ fn apply_with_receiver(
     if !take(inout p, k_r_paren()) {
         return Option::None;
     }
+    Option::Some(args)
+}
+
+pub fn apply_arguments(in p: Parser, in args: ChunkSeq[u64], truth_table: u64) -> u64 {
     let mut table: u64 = 0;
     for row in 0..wrapping_mul(p.rows, 2) {
         let bit = shl(1, row);
@@ -490,11 +514,11 @@ fn apply_with_receiver(
                 arg_index = arg_index | shl(1, i);
             }
         }
-        if (def.table & shl(1, arg_index)) != 0 {
+        if (truth_table & shl(1, arg_index)) != 0 {
             table = table | bit;
         }
     }
-    Option::Some(table)
+    table
 }
 
 pub copy struct Report {
@@ -1318,6 +1342,7 @@ fn check_executable_file(
         binder_budget: MAX_BINDER_EVALUATIONS,
         logic: ChunkSeq::new[Logic](),
         lemmas: ChunkSeq::new[Logic](),
+        trusted_lemmas: ChunkSeq::new[TrustedLemma](),
         locals: ChunkSeq::new[Local](),
         rows: 1,
         domain: 1
@@ -1401,7 +1426,45 @@ fn check_executable_file(
             continue;
         }
         if take_word(inout p, in src, in "@") {
-            if take_word(inout p, in src, in "proof") {
+            if take_word(inout p, in src, in "trusted") {
+                let lemma = match parse_contract(inout p, in src, true, false) {
+                    Option::Some(v) => v,
+                    Option::None => return unlocated(INVALID),
+                };
+                let end = p.last_end;
+                if lemma.ghost.start != w32(in p.tokens.start, lemma.body_start) {
+                    return Report { status: INVALID, start: start, end: end };
+                }
+                if lemma.pre == 0 {
+                    return Report { status: VACUOUS, start: start, end: end };
+                }
+                let mut claim = p.domain;
+                for goal in lemma.posts {
+                    claim = claim & goal.table;
+                }
+                let digest = match self::trusted::admit(
+                    inout batch.trust_policy,
+                    in src,
+                    start,
+                    end,
+                    lemma.arity,
+                    lemma.pre,
+                    claim
+                ) {
+                    Option::Some(v) => v,
+                    Option::None => return Report { status: INVALID, start: start, end: end },
+                };
+                @vesper/coma::receipt_stream::bind_trusted_declaration(inout receipts, digest);
+                let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
+                p.trusted_lemmas.push(TrustedLemma {
+                    precondition: Logic { symbol: symbol, arity: lemma.arity, table: lemma.pre },
+                    claim: claim
+                });
+                p.ghost_names.push(symbol);
+                if all || same_name(in lemma.name.as_str(), in name) {
+                    proved = true;
+                }
+            } else if take_word(inout p, in src, in "proof") {
                 let width = self::word_contract::signature_width(in p, in src);
                 let lemma_name = if width != 0 {
                     let (name, outcome) = self::word_contract::check(
@@ -1440,7 +1503,7 @@ fn check_executable_file(
                             Option::Some(goal) => {
                                 let status = check_boolean_lemma_with_receipts(
                                     lemma.arity,
-                                    lemma.pre,
+                                    lemma.pre & lemma.ghost.ambient,
                                     goal.table,
                                     budget,
                                     inout receipts
@@ -1807,6 +1870,25 @@ pub fn file_report_with_replay(
     let mut batch = self::component_cache::empty();
     file_report_with_batch(in source, budget, inout receipts, inout capture, inout batch)
 }
+pub fn file_report_with_trust(
+    in source: Str,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout policy: self::trusted::TrustPolicy
+) -> Report {
+    let mut batch = self::component_cache::empty();
+    swap(inout batch.trust_policy, inout policy);
+    let report = file_report_with_batch(
+        in source,
+        budget,
+        inout receipts,
+        inout capture,
+        inout batch
+    );
+    swap(inout batch.trust_policy, inout policy);
+    report
+}
 pub fn file_report_with_batch(
     in source: Str,
     budget: u64,
@@ -1814,6 +1896,8 @@ pub fn file_report_with_batch(
     inout capture: Capture,
     inout batch: self::component_cache::Batch
 ) -> Report {
+    batch.trust_policy.admitted.clear();
+    batch.trust_policy.denied = Option::None;
     match capture {
         Capture::Recorded(_) => capture = Capture::Requested,
         _ => {},
