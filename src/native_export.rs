@@ -1268,6 +1268,17 @@ pub fn object(
     target: Option<&str>,
     optimize: bool,
 ) -> Result<Vec<u8>, String> {
+    object_with_imports(world, interface, target, optimize, &BTreeMap::new())
+}
+
+/// Compile exports against checked scalar declarations from other package objects.
+pub fn object_with_imports(
+    world: &World,
+    interface: &LibraryInterface,
+    target: Option<&str>,
+    optimize: bool,
+    imports: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
     let exports = interface
         .functions
         .iter()
@@ -1276,12 +1287,12 @@ pub fn object(
     let isa = object_isa_optimized(world, target, optimize)?;
     if windows::is_windows(isa.triple()) {
         return windows::emit_with(isa, "vesper", |m| {
-            compile_exports(m, world, interface, &exports, optimize)
+            compile_exports(m, world, interface, &exports, imports, optimize)
         })
         .map(|(bytes, _)| bytes);
     }
     let mut m = elf::ObjectModule::for_emission(isa, elf::MODULE_NAME, true)?;
-    compile_exports(&mut m, world, interface, &exports, optimize)?;
+    compile_exports(&mut m, world, interface, &exports, imports, optimize)?;
     m.emit().map_err(|e| e.to_string())
 }
 
@@ -1298,6 +1309,7 @@ fn compile_exports<M: Module>(
     world: &World,
     interface: &LibraryInterface,
     exports: &BTreeMap<String, String>,
+    imports: &BTreeMap<String, String>,
     optimize: bool,
 ) -> Result<String, String> {
     // One encode-once swap input per compilation (SH4 lane 2, #1276).
@@ -1305,7 +1317,7 @@ fn compile_exports<M: Module>(
     let roots: Vec<&str> = exports.keys().map(String::as_str).collect();
     // The `export_plans` swap hook (#1509 part 5) answers, from the first
     // lowering, the instances, their entry blocks and their conventions.
-    let (all, mut program, plans) = match crate::codegen_swap::installed().export_plans {
+    let (mut all, mut program, plans) = match crate::codegen_swap::installed().export_plans {
         Some(hook) => {
             let program = crate::ir_swap::lower(world);
             let plans = hook(world, &program, &roots, optimize);
@@ -1336,13 +1348,18 @@ fn compile_exports<M: Module>(
                 .abi
                 .iter()
                 .filter(|(key, abi)| {
-                    optimize && !exports.contains_key(*key) && **abi != FnAbi::default()
+                    optimize
+                        && !exports.contains_key(*key)
+                        && !imports.contains_key(*key)
+                        && **abi != FnAbi::default()
                 })
                 .map(|(key, abi)| (key.clone(), *abi))
                 .collect(),
             optimize,
         },
-        _ => NativeAbi::plan(world, &all, optimize, |key| exports.contains_key(key))?,
+        _ => NativeAbi::plan(world, &all, optimize, |key| {
+            exports.contains_key(key) || imports.contains_key(key)
+        })?,
     };
     let mut ids = BTreeMap::new();
     // Exports with a by-value 128-bit parameter or result: the function is
@@ -1356,6 +1373,7 @@ fn compile_exports<M: Module>(
             .filter(|e| needs_wide_entry(e));
         let (symbol, linkage) = match exports.get(key) {
             Some(symbol) if wide.is_none() => (symbol.clone(), Linkage::Export),
+            _ if imports.contains_key(key) => (imports[key].clone(), Linkage::Import),
             _ => (local_symbol(i, key), Linkage::Local),
         };
         let sig = signature_with_abi(m, world, &f, false, abi.of(key))?;
@@ -1370,6 +1388,9 @@ fn compile_exports<M: Module>(
     if interface.is_v2() {
         super::seq_native::aot_runtime::enable_live_counter(m)?;
         crate::fip::aot_runtime::enable_live_counter(m)?;
+    }
+    if !imports.is_empty() {
+        all.retain(|key, _| !imports.contains_key(key));
     }
     let clif = define_instances_observed_with_trace(
         m,

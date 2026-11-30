@@ -213,6 +213,65 @@ fn main() -> i64 { value(10) }
 }
 
 #[test]
+fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit() {
+    let scratch = Scratch::new();
+    let write_package = |name: &str, dependency: Option<&str>, source: &str| {
+        let path = scratch.0.join(name);
+        fs::create_dir_all(path.join("src")).unwrap();
+        let mut manifest =
+            format!("[package]\nname = '@test/{name}'\nversion = '1.0.0'\nedition = '2026'\n");
+        if let Some(dep) = dependency {
+            manifest.push_str(&format!(
+                "[dependencies.'@test/{dep}']\nversion = '1'\npath = '../{dep}'\n"
+            ));
+        }
+        fs::write(path.join("Loom.toml"), manifest).unwrap();
+        let entry = if name == "app" { "main.ves" } else { "lib.ves" };
+        fs::write(path.join("src").join(entry), source).unwrap();
+    };
+    write_package("leaf", None, "pub fn value(x: i64) -> i64 { x +% 1 }");
+    write_package(
+        "middle",
+        Some("leaf"),
+        "use @test/leaf::value;\npub fn compute(x: i64) -> i64 { value(x) +% 2 }",
+    );
+    write_package(
+        "app",
+        Some("middle"),
+        "use @test/middle::compute;\nfn main() -> i64 { compute(3) }",
+    );
+    let cache = scratch.0.join("package-cache");
+    let output = scratch
+        .0
+        .join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let build = |value| {
+        assert_code(
+            scratch
+                .vesper()
+                .env("VESPER_NATIVE_CODE_CACHE", &cache)
+                .arg("build")
+                .arg(scratch.0.join("app"))
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_code(Command::new(&output).output().unwrap(), value);
+    };
+    build(6);
+    let store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 3);
+    write_package("leaf", None, "pub fn value(x: i64) -> i64 { x +% 4 }");
+    build(9);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+    // A public header change invalidates the importing library and caller.
+    write_package("leaf", None, "pub fn value(next: i64) -> i64 { next +% 4 }");
+    build(9);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
+}
+
+#[test]
 fn a_private_edit_rebuilds_only_its_own_native_library() {
     let scratch = Scratch::new();
     for name in ["left", "right"] {

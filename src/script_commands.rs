@@ -713,7 +713,8 @@ impl ArtifactCache {
         // as well, including any additional requirements of the linked program.
         let isa = vesper::native::object_isa_optimized(context, None, true)?;
         let modules: Vec<_> = modules.iter().collect();
-        vesper::native::compile_packages(&modules, |&(name, module)| {
+        vesper::native::compile_packages(&modules, |&(name, unit)| {
+            let module = &unit.module;
             let mut module_bytes = Vec::new();
             ciborium::into_writer(module, &mut module_bytes).map_err(|e| e.to_string())?;
             let header = &interfaces[name];
@@ -730,12 +731,19 @@ impl ArtifactCache {
             for flag in isa.flags().iter().chain(isa.isa_flags()) {
                 inputs = inputs.with_option(flag.name, flag.value_string());
             }
+            for dependency in &unit.dependencies {
+                let header = self
+                    .cas
+                    .put_blob(Domain::Interface, &interfaces[dependency])
+                    .map_err(|e| e.to_string())?;
+                inputs = inputs.with_input(dependency, header.id);
+            }
             let mut prefix = LIBRARY_MAGIC.to_vec();
             prefix.extend_from_slice(&(header.len() as u64).to_le_bytes());
             prefix.extend_from_slice(header);
             prefix.resize(prefix.len().next_multiple_of(align_of::<u64>()), 0);
             let cached = self.artifact(&inputs, LIBRARY_SUFFIX, |_| {
-                let checked = vesper::check::check(module);
+                let checked = unit.check();
                 if !checked.diagnostics.is_empty() {
                     return Err("cannot check the native leaf independently".into());
                 }
@@ -752,7 +760,13 @@ impl ArtifactCache {
                 if expected != library {
                     return Err("independent native ABI differs from the linked program".into());
                 }
-                let object = export::object(&checked.world, &library, None, true)?;
+                let object = export::object_with_imports(
+                    &checked.world,
+                    &library,
+                    None,
+                    true,
+                    &unit.imports,
+                )?;
                 let mut bundle = Vec::with_capacity(prefix.len() + object.len());
                 bundle.extend_from_slice(&prefix);
                 bundle.extend_from_slice(&object);
