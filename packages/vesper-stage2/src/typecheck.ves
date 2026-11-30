@@ -25,7 +25,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
     substitute_row, vars_new, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_OK_ARG,
-    RESULT_ERROR_ARG
+    RESULT_ERROR_ARG, RESULT_OK_CTOR, RESULT_ERROR_CTOR, RESULT_OK_VARIANT, RESULT_ERROR_VARIANT
 };
 use @vesper/check-data::util::{copy_seq, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::world::{
@@ -3645,6 +3645,55 @@ fn provides_failure(in tc: Tc, row_id: u32, name: u32, error: u32) -> bool {
     false
 }
 
+// Only infer a contextual error type for constructor branches whose
+// error literals fit it. Existing Result values and written types keep
+// their own error type when a different Fail instance is in scope.
+fn try_error_fits(in tc: Tc, in a: Ast, id: u64, ty: u32, payload: bool) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let e = a.ex(id);
+    if e.kind == X_BLOCK {
+        return try_error_fits(in tc, in a, e.b, ty, payload);
+    }
+    if e.kind == X_IF {
+        return try_error_fits(in tc, in a, e.b, ty, payload)
+            && try_error_fits(in tc, in a, e.c, ty, payload);
+    }
+    if e.kind == X_MATCH {
+        for i in 0..e.n {
+            if a.first_match_row(e, i) {
+                let arm = a.match_body(e, i);
+                let body = if a.guarded_arm(arm) { a.ex(arm).b } else { arm };
+                if !try_error_fits(in tc, in a, body, ty, payload) {
+                    return false;
+                }
+            }
+        }
+        return e.n != 0;
+    }
+    if payload {
+        return literal_fits(in tc, in a, id, ty);
+    }
+    if e.kind != X_CALL || e.n != 1 || e.m != 0 {
+        return false;
+    }
+    let name = lookup_ctor_callee(in tc, in a, e);
+    if name == NONE32 || a.fn_index(name) != NONE64 {
+        return false;
+    }
+    let result = tc.names.lookup(in RESULT_NAME.as_bytes());
+    let variant = constructor(in tc.world, result, name);
+    let unqualified = result != NONE32
+        && variant != NONE64
+        && variant == constructor(in tc.world, NONE32, name);
+    let ok = tc.names.spells(name, in RESULT_OK_CTOR.as_bytes())
+        || (unqualified && tc.names.spells(name, in RESULT_OK_VARIANT.as_bytes()));
+    let err = tc.names.spells(name, in RESULT_ERROR_CTOR.as_bytes())
+        || (unqualified && tc.names.spells(name, in RESULT_ERROR_VARIANT.as_bytes()));
+    ok || (err && try_error_fits(in tc, in a, call_arg_expr(in a, e, 0), ty, true))
+}
+
 fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let result = tc.names.intern(in RESULT_NAME.as_bytes());
     let ret = tc.ret_ty;
@@ -3654,20 +3703,29 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         NONE32
     };
     let fail = tc.names.intern(in FAIL_NAME.as_bytes());
-    let early_error = if ret_error != NONE32
-        && !provides_failure(in tc, tc.sugar_handler_row, fail, tc.infer_ty)
-        && !provides_failure(in tc, tc.sugar_ambient_row, fail, tc.infer_ty)
-    {
-        ret_error
-    } else {
-        tc.infer_ty
+    let error_context = match contextual_effect(in tc, fail) {
+        Option::Some(effect) if effect.n == 1 => {
+            let handled = u32_at(in tc.types.items, w(effect.a));
+            if try_error_fits(in tc, in a, e.a, handled, false) {
+                handled
+            } else if ret_error != NONE32 && try_error_fits(in tc, in a, e.a, ret_error, false) {
+                ret_error
+            } else {
+                tc.infer_ty
+            }
+        },
+        _ => if ret_error != NONE32 {
+            ret_error
+        } else {
+            tc.infer_ty
+        },
     };
-    let target = if expected == tc.infer_ty && early_error == tc.infer_ty {
+    let target = if expected == tc.infer_ty && error_context == tc.infer_ty {
         tc.infer_ty
     } else {
         let mut args = ChunkSeq::new[u32]();
         args.push(expected);
-        args.push(early_error);
+        args.push(error_context);
         tc.types.named(result, in args)
     };
     let operand = check_owned_expr(inout tc, in a, e.a, target);
