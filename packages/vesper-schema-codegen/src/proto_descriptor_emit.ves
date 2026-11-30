@@ -1,7 +1,10 @@
 use self::proto_descriptor_graph::{
     DescriptorGraph, DescriptorLimits, DescriptorTypeCode, DescriptorCardinality
 };
-use self::proto_descriptor_layout::{RecordFieldLayout, MessageStorage, plan_descriptor_records};
+use self::proto_descriptor_layout::{
+    DescriptorRecordLayout, RecordFieldLayout, MessageStorage, plan_descriptor_records
+};
+use self::proto_emit::{emit_decimal};
 
 const DOT: u8 = 46;
 const UNDERSCORE: u8 = 95;
@@ -94,6 +97,14 @@ pub fn emit_descriptor_records(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    records_for_layout(in descriptors, in layout, max_output_bytes)
+}
+
+fn records_for_layout(
+    in descriptors: Slice[u8],
+    in layout: DescriptorRecordLayout,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
     let mut source = ChunkSeq::new[u8]();
     let mut field_index: u64 = 0;
     for ordinal in 0..layout.graph.messages.len() {
@@ -132,7 +143,250 @@ pub fn emit_descriptor_records(
     Option::Some(source)
 }
 
+fn scalar_arguments(kind: u64) -> Str {
+    match kind {
+        DescriptorTypeCode::Bool => "ScalarKind::Bool, if value { 1 } else { 0 }",
+        DescriptorTypeCode::Int32 => "ScalarKind::I32, widen_u64(wrapping_u32(value))",
+        DescriptorTypeCode::Int64 => "ScalarKind::I64, wrapping_u64(value)",
+        DescriptorTypeCode::Sint32 => "ScalarKind::S32, widen_u64(wrapping_u32(value))",
+        DescriptorTypeCode::Sint64 => "ScalarKind::S64, wrapping_u64(value)",
+        DescriptorTypeCode::Sfixed32 => "ScalarKind::SFixed32, widen_u64(wrapping_u32(value))",
+        DescriptorTypeCode::Sfixed64 => "ScalarKind::SFixed64, wrapping_u64(value)",
+        DescriptorTypeCode::Uint32 => "ScalarKind::U32, widen_u64(value)",
+        DescriptorTypeCode::Uint64 => "ScalarKind::U64, value",
+        DescriptorTypeCode::Fixed32 => "ScalarKind::Fixed32, widen_u64(value)",
+        DescriptorTypeCode::Fixed64 => "ScalarKind::Fixed64, value",
+        DescriptorTypeCode::Float => "ScalarKind::Fixed32, widen_u64(to_bits_f32(value))",
+        DescriptorTypeCode::Double => "ScalarKind::Fixed64, to_bits_f64(value)",
+        _ => "",
+    }
+}
+
+fn append_field_encoder(
+    inout source: ChunkSeq[u8],
+    in descriptors: Slice[u8],
+    in graph: DescriptorGraph,
+    field: RecordFieldLayout,
+    limit: u64
+) -> bool {
+    let name = field.field.name;
+    let mut number = ChunkSeq::new[u8]();
+    emit_decimal(inout number, field.field.number);
+    if !append(inout source, in "    match record.field_".as_bytes(), limit)
+        || !append(inout source, in descriptors[name.start..name.end], limit)
+        || !append(
+            inout source,
+            in " {\n        Option::None => (),\n        Option::Some(value) => {\n".as_bytes(),
+            limit
+        )
+    {
+        return false;
+    }
+    match field.message {
+        Option::Some(child) => {
+            if !append(
+                inout source,
+                in "            let remaining = wrapping_sub(max_bytes, output.len());\n            let nested = match encode_payload_"
+                    .as_bytes(),
+                limit
+            )
+                || !append_name(inout source, in graph, child.target, limit)
+                || !append(
+                    inout source,
+                    in "(in value, remaining, wrapping_sub(depth_left, 1)) { Option::Some(value) => value, Option::None => return Option::None };\n            let field = match write_field("
+                        .as_bytes(),
+                    limit
+                )
+                || !append(inout source, in number.as_slice(), limit)
+                || !append(
+                    inout source,
+                    in ", in nested.as_slice(), remaining, false) { Option::Some(value) => value, Option::None => return Option::None };\n            output.extend(in field.as_slice());\n"
+                        .as_bytes(),
+                    limit
+                )
+            {
+                return false;
+            }
+        },
+        Option::None => {
+            let args = scalar_arguments(field.field.kind);
+            if args.len() == 0
+                || !append(
+                    inout source,
+                    in "            if !append_scalar_field(inout output, ".as_bytes(),
+                    limit
+                )
+                || !append(inout source, in number.as_slice(), limit)
+                || !append(inout source, in ", ".as_bytes(), limit)
+                || !append(inout source, in args.as_bytes(), limit)
+                || !append(
+                    inout source,
+                    in ", max_bytes) { return Option::None; }\n".as_bytes(),
+                    limit
+                )
+            {
+                return false;
+            }
+        },
+    }
+    append(inout source, in "        },\n    }\n".as_bytes(), limit)
+}
+
+// Emit the declarations and bounded canonical encoders for the same
+// singular subset. Ordering comparisons have a separate generation budget.
+pub fn emit_descriptor_encoders(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_fields: u64,
+    max_cycle_work: u64,
+    max_order_work: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let layout = match plan_descriptor_records(
+        in descriptors,
+        descriptor_limits,
+        max_fields,
+        max_cycle_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let records = match records_for_layout(in descriptors, in layout, max_output_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut source = ChunkSeq::new[u8]();
+    if !append(
+        inout source,
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind, append_scalar_field};\nuse @vesper-codegen/core::proto_bytes::{write_field};\nuse @vesper-codegen/core::proto_descriptor_graph::{HARD_DEPTH};\n\n"
+            .as_bytes(),
+        max_output_bytes
+    )
+        || !append(inout source, in records.as_slice(), max_output_bytes)
+    {
+        return Option::None;
+    }
+    let mut work = max_order_work;
+    let mut first: u64 = 0;
+    for ordinal in 0..layout.graph.messages.len() {
+        let id = wrapping_u32(ordinal);
+        if !append(inout source, in "\npub fn encode_".as_bytes(), max_output_bytes)
+            || !append_name(inout source, in layout.graph, id, max_output_bytes)
+            || !append(inout source, in "(in record: ".as_bytes(), max_output_bytes)
+            || !append_name(inout source, in layout.graph, id, max_output_bytes)
+            || !append(
+                inout source,
+                in ", max_bytes: u64) -> Option[ChunkSeq[u8]] {\n    encode_payload_".as_bytes(),
+                max_output_bytes
+            )
+            || !append_name(inout source, in layout.graph, id, max_output_bytes)
+            || !append(
+                inout source,
+                in "(in record, max_bytes, HARD_DEPTH)\n}\n\nfn encode_payload_".as_bytes(),
+                max_output_bytes
+            )
+            || !append_name(inout source, in layout.graph, id, max_output_bytes)
+            || !append(inout source, in "(in record: ".as_bytes(), max_output_bytes)
+            || !append_name(inout source, in layout.graph, id, max_output_bytes)
+            || !append(
+                inout source,
+                in ", max_bytes: u64, depth_left: u64) -> Option[ChunkSeq[u8]] {\n    if depth_left == 0 { return Option::None; }\n    let mut output = ChunkSeq::new[u8]();\n"
+                    .as_bytes(),
+                max_output_bytes
+            )
+        {
+            return Option::None;
+        }
+        let mut end = first;
+        while end < layout.fields.len() {
+            let field = match layout.fields.try_get(end) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if field.field.parent != id {
+                break;
+            }
+            end = wrapping_add(end, 1);
+        }
+        let mut previous: u64 = 0;
+        for _ in first..end {
+            let mut next: Option[RecordFieldLayout] = Option::None;
+            for index in first..end {
+                if work == 0 {
+                    return Option::None;
+                }
+                work = wrapping_sub(work, 1);
+                let field = match layout.fields.try_get(index) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if field.field.number > previous {
+                    match next {
+                        Option::Some(value) => if field.field.number < value.field.number {
+                            next = Option::Some(field);
+                        },
+                        Option::None => next = Option::Some(field),
+                    }
+                }
+            }
+            let field = match next {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if !append_field_encoder(
+                inout source,
+                in descriptors,
+                in layout.graph,
+                field,
+                max_output_bytes
+            ) {
+                return Option::None;
+            }
+            previous = field.field.number;
+        }
+        first = end;
+        if !append(inout source, in "    Option::Some(output)\n}\n".as_bytes(), max_output_bytes) {
+            return Option::None;
+        }
+    }
+    Option::Some(source)
+}
+
 test {
+    fn position(in source: Slice[u8], in needle: Slice[u8]) -> Option[u64] {
+        if needle.len() > source.len() {
+            return Option::None;
+        }
+        for index in 0..wrapping_add(wrapping_sub(source.len(), needle.len()), 1) {
+            if source[index..wrapping_add(index, needle.len())].eq(in needle) {
+                return Option::Some(index);
+            }
+        }
+        Option::None
+    }
+
+    fn test_emits_typed_encoders_in_wire_order() -> bool {
+        let descriptor = "\x0a\x46\x22\x2c\x0a\x04\x52\x6f\x6f\x74\x12\x0d\x0a\x05\x63\x6f\x75\x6e\x74\x18\x02\x20\x01\x28\x0d\x12\x15\x0a\x05\x63\x68\x69\x6c\x64\x18\x01\x20\x01\x28\x0b\x32\x06\x2e\x43\x68\x69\x6c\x64\x22\x16\x0a\x05\x43\x68\x69\x6c\x64\x12\x0d\x0a\x05\x76\x61\x6c\x69\x64\x18\x01\x20\x01\x28\x08";
+        let bytes = descriptor.as_bytes();
+        let source = match emit_descriptor_encoders(in bytes, limits(), 3, 16, 5, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let child = match position(in source.as_slice(), in "match record.field_child".as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let count = match position(in source.as_slice(), in "match record.field_count".as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        child < count
+            && emit_descriptor_encoders(in bytes, limits(), 3, 16, 4, 4096) == Option::None
+            && emit_descriptor_encoders(in bytes, limits(), 3, 16, 5, source.len()) != Option::None
+            && emit_descriptor_encoders(in bytes, limits(), 3, 16, 5, wrapping_sub(source.len(), 1))
+                == Option::None
+    }
+
     fn limits() -> DescriptorLimits {
         DescriptorLimits {
             max_bytes: 256,
