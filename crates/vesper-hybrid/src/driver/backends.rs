@@ -20,9 +20,11 @@ impl Session {
         let o = &self.o;
         match step {
             Step::WasmBuild => {
-                if self.wasm_input {
-                    crate::vesper_hybrid::DRIVER_WASM_FALLBACKS.fetch_add(1, Relaxed);
+                if !self.wasm_input {
+                    // A decline before encoding still reached the Rust pass.
+                    crate::vesper_hybrid::DRIVER_WASM_INPUTS.fetch_add(1, Relaxed);
                 }
+                crate::vesper_hybrid::DRIVER_WASM_FALLBACKS.fetch_add(1, Relaxed);
                 let world = &self.checked()?.world;
                 vesper::dyn_trait::refuse(world, "WebAssembly backend")
                     .map_err(|d| format!("{}: {}", d.code, d.message))?;

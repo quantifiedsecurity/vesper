@@ -794,6 +794,40 @@ struct WasmRun {
     out: PathBuf,
 }
 
+const WASM_STATS_PREFIX: &str = "vesper-hybrid: driver built ";
+const WASM_STATS_COMPONENTS: &str = " wasm components ";
+const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
+
+#[test]
+fn wasm_driver_counts_fallback_before_input_encoding() {
+    let scratch = std::env::temp_dir().join(format!("vesper-wasm-fallback-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
+    let run = wasm_run(
+        &hybrid(),
+        &scratch,
+        "out.wasm",
+        &input,
+        false,
+        &[
+            ("VESPER_HYBRID_DRIVER_WASM", "0"),
+            ("VESPER_HYBRID_STATS", "1"),
+        ],
+    );
+    std::fs::remove_dir_all(scratch).unwrap();
+    assert!(run.output.status.success() && run.written.is_some());
+    let stats = String::from_utf8_lossy(&run.output.stderr);
+    assert!(
+        stats.lines().any(|line| line
+            == concat!(
+                "vesper-hybrid: driver built ",
+                "0 wasm components in Vesper (1 fell back to Rust)"
+            )),
+        "{stats}"
+    );
+}
+
 fn wasm_run(
     compiler: &Path,
     scratch: &Path,
@@ -1033,28 +1067,24 @@ fn wasm_build_matches_the_rust_pass() {
                 let v = driver("v.wasm");
                 (rust_pass("r.wasm"), v)
             };
-            if matches!(
-                relative.as_str(),
-                "tests/fixtures/integer_widths/kinds.ves"
-                    | "tests/fixtures/lockstep/accept_continuation_alias.ves"
-                    | "tests/fixtures/self_host_check/empty_constructor.ves"
-            ) {
+            if v.output.status.success()
+                || matches!(
+                    relative.as_str(),
+                    "tests/fixtures/integer_widths/kinds.ves"
+                        | "tests/fixtures/lockstep/accept_continuation_alias.ves"
+                        | "tests/fixtures/self_host_check/empty_constructor.ves"
+                )
+            {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
                 assert!(
-                    stats.lines().any(|line| {
-                        line.starts_with("vesper-hybrid: driver built ")
-                            && line.ends_with("wasm components in Vesper (0 fell back to Rust)")
-                    }),
-                    "{tag}: Wasm refusal fell back to Rust: {stats}"
+                    stats.lines().any(|line| line.starts_with(WASM_STATS_PREFIX)
+                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                    "{tag}: Wasm driver used the Rust fallback: {stats}"
                 );
             }
             rust_time += r.time;
             vesper_time += v.time;
-            let (n, stderr) = stat(
-                &v.output.stderr,
-                "vesper-hybrid: driver built ",
-                " wasm components ",
-            );
+            let (n, stderr) = stat(&v.output.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
             in_vesper += n;
             built += u64::from(v.written.is_some());
             let v = WasmRun {
