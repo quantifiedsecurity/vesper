@@ -13,8 +13,10 @@ use @vesper/check-lower-input::{emit_ir_input_words, optimizer_types, post_check
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::words::{put_ast_words};
+use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
+use @vesper/driver::{package_diagnostics_json};
 use super::{read_args, value};
+use self::check::{CH_LF, report_text};
 use self::front::{report_of};
 
 // A pass the Rust-free vesper does not run yet.
@@ -31,6 +33,7 @@ const FRONT_IN_DRIVER: u32 = 1;
 const STEP_LOAD: u32 = 2;
 const STEP_PACKAGE_VSYS: u32 = 7;
 const STEP_LOAD_BEGIN: u32 = 71;
+const STEP_GRAPH: u32 = 75;
 const STEP_CHECK_UNTYPED: u32 = 28;
 const STEP_CHECK_TENSOR: u32 = 29;
 const STEP_CHECK_FRONTEND: u32 = 30;
@@ -43,8 +46,9 @@ const STEP_HIR_INPUT: u32 = 82;
 const STEP_WORLD_BEGIN: u32 = 81;
 // `LoadBegin`: the driver reads a package graph itself (`DRIVER_READS` of
 // load.ves) instead of handing the read to the Rust loader. The read's own
-// manifest and I/O errors are reported in Vesper; a graph it reads
-// whole waits for `Graph` and `dh_assembled`, which still decline.
+// manifest and I/O errors are reported in Vesper; a graph it reads whole
+// is kept at `Graph` and assembled by the driver, whose stream
+// `dh_assembled` reads.
 const LOAD_IN_DRIVER: i64 = 1;
 // `WorldBegin`: the driver collects a standalone source's declarations
 // itself (@vesper/check-collect).
@@ -56,12 +60,16 @@ const WORLD_IN_DRIVER: i64 = 1;
 const EMIT_IR_LOWER_INPUT: i64 = 2;
 const INPUT_PRODUCED: u64 = 1;
 
-// The session: a pass's text, the source the load read, the parse's
-// words and sugar expansion, the check's diagnostics (their count and
-// `push_diag_fields` bytes), and the options the command was run with.
+// The session: a pass's text, the source the load read, the package graph
+// the load read (the `Graph` step's argument) and whether it is the
+// session's input, the parse's words and sugar expansion, the check's
+// diagnostics (their count and `push_diag_fields` bytes), and the options
+// the command was run with.
 pub struct HostSession {
     text: ChunkSeq[u8],
     source: ChunkSeq[u8],
+    graph: ChunkSeq[u8],
+    packaged: bool,
     words: ChunkSeq[u64],
     expansion: ChunkSeq[u64],
     count: u64,
@@ -77,6 +85,8 @@ pub fn host_session_new() -> HostSession {
     HostSession {
         text: ChunkSeq::new[u8](),
         source: ChunkSeq::new[u8](),
+        graph: ChunkSeq::new[u8](),
+        packaged: false,
         words: ChunkSeq::new[u64](),
         expansion: ChunkSeq::new[u64](),
         count: 0,
@@ -145,7 +155,7 @@ fn not_yet(inout s: HostSession) -> i64 {
 // the source, when the parse was a sugar expansion, or with the test
 // blocks included.
 fn check_frontend(inout s: HostSession) -> i64 {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.packaged || s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
@@ -179,6 +189,9 @@ fn check_frontend(inout s: HostSession) -> i64 {
 // `CheckReport`: the diagnostics' report as the session's text, and their
 // count.
 fn check_report(inout s: HostSession) -> i64 {
+    if s.packaged {
+        return not_yet(inout s);
+    }
     if s.count == 0 {
         return PASS_DONE;
     }
@@ -254,7 +267,7 @@ fn push_word_bytes(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64], from: u64
 // module's `let` bindings carry types, so a `let` without one is `NOT_YET`,
 // as are a sugar expansion and the test blocks.
 fn hir_input(inout s: HostSession) -> i64 {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.packaged || s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
@@ -294,7 +307,7 @@ fn hir_input(inout s: HostSession) -> i64 {
 // pass does not, so it answers only under `--no-ast-opt` (or `--no-opt`);
 // `NOT_YET` for the rest, a sugar expansion and the test blocks.
 fn emit_ir_input(inout s: HostSession) -> i64 {
-    if s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
+    if s.packaged || s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
@@ -343,7 +356,14 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 {
         return emit_ir_input(inout s);
     }
     if which == STEP_LOAD_BEGIN {
+        s.graph.clear();
+        s.packaged = false;
         return LOAD_IN_DRIVER;
+    }
+    if which == STEP_GRAPH {
+        s.graph.clear();
+        s.graph.extend(in arg);
+        return PASS_DONE;
     }
     if which == STEP_WORLD_BEGIN {
         return WORLD_IN_DRIVER;
@@ -381,9 +401,301 @@ pub fn dh_parsed_sugar(
     PASS_DONE
 }
 
-// A package graph: not yet.
-pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 {
-    not_yet(inout s)
+// ---- package graphs ----
+//
+// `dh_assembled` reads the stream of assemble.ves (the assembly of the
+// package graph the driver read) and reports the assembly's diagnostics as
+// `package_diagnostics` of src/main.rs does. The files' names and texts
+// are the `Graph` step's argument, which the session kept.
+
+// The layout version of the assembled stream (`assembled_format` of
+// assemble.ves), and the tag of a stream that holds the assembly (a graph
+// the Rust loader loads again has the other).
+const ASSEMBLED_FORMAT: u64 = 2;
+const ASSEMBLED_HERE: u64 = 0;
+// `dh_print`'s stream for stderr.
+const STREAM_STDERR: u32 = 2;
+// A text's words are padded to this many bytes.
+const WORD_ROUND: u64 = 7;
+const WORD_SHIFT: u32 = 3;
+// The words of an assembled diagnostic's help tag: present.
+const HELP_PRESENT: u64 = 1;
+// A diagnostic code's text: `E` and its number in this many digits
+// (`E{:04}`).
+const CODE_LETTER: u8 = 69;
+const CODE_DIGITS: u64 = 4;
+const DIGIT_ZERO: u64 = 48;
+const DECIMAL: u64 = 10;
+// The fields of one diagnostic in `push_diag_fields`' layout carry no
+// related labels and a help tag of 0 (absent) or 1.
+const NO_RELATED: u64 = 0;
+const HELP_ABSENT: u64 = 0;
+const ONE_DIAGNOSTIC: u64 = 1;
+
+// `words` as little-endian bytes.
+fn word_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..words.len() {
+        let v = match words.try_get(i) {
+            Option::Some(w) => w,
+            Option::None => 0,
+        };
+        put_u64(inout bytes, v);
+    }
+    bytes
+}
+
+// `v` as eight little-endian bytes.
+fn put_u64(inout bytes: ChunkSeq[u8], v: u64) {
+    for b in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(
+            wrapping_shr_u64(v, wrapping_mul(wrapping_u32(b), BYTE_BITS)) & BYTE_MASK
+        ));
+    }
+}
+
+// `text`'s length, then its bytes.
+fn put_len_bytes(inout bytes: ChunkSeq[u8], in text: Slice[u8]) {
+    put_u64(inout bytes, text.len());
+    bytes.extend(in text);
+}
+
+// A diagnostic code's text: `E` and its number in `CODE_DIGITS` digits.
+fn code_text(number: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.push(CODE_LETTER);
+    let mut scale: u64 = 1;
+    for _ in 1..CODE_DIGITS {
+        scale = wrapping_mul(scale, DECIMAL);
+    }
+    for _ in 0..CODE_DIGITS {
+        let digit = (number / scale) % DECIMAL;
+        text.push(wrapping_u8(wrapping_add(DIGIT_ZERO, digit)));
+        scale = scale / DECIMAL;
+    }
+    text
+}
+
+// The next little-endian word of `b` at `at`.
+fn read_word(in b: Slice[u8], inout at: u64) -> u64 {
+    let v = match b.try_read_u64_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    at = wrapping_add(at, WORD_BYTES);
+    v
+}
+
+// The range of the text at `at` (its length, then its bytes padded to a
+// whole word), with `at` past it.
+fn read_range(in b: Slice[u8], inout at: u64) -> (u64, u64) {
+    let len = read_word(in b, inout at);
+    let start = at;
+    at = wrapping_add(
+        at,
+        wrapping_shl_u64(wrapping_shr_u64(wrapping_add(len, WORD_ROUND), WORD_SHIFT), WORD_SHIFT)
+    );
+    (start, wrapping_add(start, len))
+}
+
+// The text the assembled stream holds at its reader (`put_text` of
+// assemble.ves: its length, then its bytes eight to a word).
+fn assembled_text(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[u8] {
+    let len = r.word(in b);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let words = wrapping_shr_u64(wrapping_add(len, WORD_ROUND), WORD_SHIFT);
+    for _ in 0..words {
+        put_u64(inout text, r.word(in b));
+    }
+    text.truncate(len);
+    text
+}
+
+// A file of the package graph: its display name and its text.
+struct GraphFile {
+    found: bool,
+    display: ChunkSeq[u8],
+    text: ChunkSeq[u8]
+}
+
+// File `file` of the graph the session kept (the `Graph` step's argument:
+// the assembler's input, then the rest), from the input's file and module
+// tables (`assembly_envelope` of load.ves). A file's text is the text of
+// its module.
+fn graph_file(in graph: Slice[u8], file: u64) -> GraphFile {
+    let mut found = GraphFile {
+        found: false,
+        display: ChunkSeq::new[u8](),
+        text: ChunkSeq::new[u8]()
+    };
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    let input = graph[at..wrapping_add(at, input_len)];
+    at = 0;
+    let packages = read_word(in input, inout at);
+    for _ in 0..packages {
+        let _ = read_range(in input, inout at);
+        let deps = read_word(in input, inout at);
+        for _ in 0..deps {
+            let _ = read_range(in input, inout at);
+            let _ = read_word(in input, inout at);
+        }
+        let optional = read_word(in input, inout at);
+        for _ in 0..optional {
+            let _ = read_range(in input, inout at);
+        }
+    }
+    let files = read_word(in input, inout at);
+    let mut has_display = false;
+    for f in 0..files {
+        let (start, end) = read_range(in input, inout at);
+        let _ = read_word(in input, inout at);
+        if f == file {
+            found.display.extend(in input[start..end]);
+            has_display = true;
+        }
+    }
+    let modules = read_word(in input, inout at);
+    let mut has_text = false;
+    for _ in 0..modules {
+        let _ = read_word(in input, inout at);
+        let segments = read_word(in input, inout at);
+        for _ in 0..segments {
+            let _ = read_range(in input, inout at);
+        }
+        let module_file = read_word(in input, inout at);
+        let (start, end) = read_range(in input, inout at);
+        if module_file == file && !has_text {
+            found.text.extend(in input[start..end]);
+            has_text = true;
+        }
+    }
+    found.found = has_display && has_text;
+    found
+}
+
+// One diagnostic of the assembly, as `check_report`'s fields (a count of
+// one, then the diagnostic).
+fn diagnostic_fields(
+    in code: Slice[u8],
+    in message: Slice[u8],
+    start: u64,
+    end: u64,
+    has_help: bool,
+    in help: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout fields, ONE_DIAGNOSTIC);
+    put_len_bytes(inout fields, in code);
+    put_len_bytes(inout fields, in message);
+    put_u64(inout fields, start);
+    put_u64(inout fields, end);
+    put_u64(inout fields, NO_RELATED);
+    if has_help {
+        put_u64(inout fields, HELP_PRESENT);
+        put_len_bytes(inout fields, in help);
+    } else {
+        put_u64(inout fields, HELP_ABSENT);
+    }
+    fields
+}
+
+// The assembled stream of the package graph the driver read: the
+// diagnostics of the assembly (and the parse errors of its modules) are
+// printed as `package_diagnostics` prints them, their count answers; a
+// graph without any is the session's input, which the passes after the
+// load do not run in Vesper yet. A stream with sugar regions, or one the
+// reader does not know, is `NOT_YET`.
+pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[StdFs]] {
+    let bytes_seq = word_bytes(in words);
+    let bytes = bytes_seq.as_slice();
+    let mut r = word_reader();
+    if r.word(in bytes) != ASSEMBLED_FORMAT || r.word(in bytes) != ASSEMBLED_HERE {
+        return not_yet(inout s);
+    }
+    let modules = r.word(in bytes);
+    for _ in 0..modules {
+        let _ = r.word(in bytes);
+        let _ = read_ast_words(inout r, in bytes);
+    }
+    if r.word(in bytes) != NO_SUGAR_ORIGINS {
+        return not_yet(inout s);
+    }
+    let public = r.word(in bytes);
+    for _ in 0..public {
+        let _ = assembled_text(inout r, in bytes);
+    }
+    let qualified = r.word(in bytes);
+    for _ in 0..qualified {
+        let _ = assembled_text(inout r, in bytes);
+        let _ = assembled_text(inout r, in bytes);
+    }
+    let count = r.word(in bytes);
+    if count == 0 {
+        s.packaged = true;
+        return PASS_DONE;
+    }
+    // `package_diagnostics_json`'s stream, and the terminal report.
+    let mut stream: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout stream, count);
+    let mut terminal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..count {
+        let file = r.word(in bytes);
+        let code = code_text(r.word(in bytes));
+        let start = r.word(in bytes);
+        let end = r.word(in bytes);
+        let message = assembled_text(inout r, in bytes);
+        let has_help = r.word(in bytes) == HELP_PRESENT;
+        let help = if has_help {
+            assembled_text(inout r, in bytes)
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        let located = graph_file(in s.graph.as_slice(), file);
+        if !located.found {
+            return not_yet(inout s);
+        }
+        let fields = diagnostic_fields(
+            in code.as_slice(),
+            in message.as_slice(),
+            start,
+            end,
+            has_help,
+            in help.as_slice()
+        );
+        if s.json {
+            put_len_bytes(inout stream, in located.display.as_slice());
+            put_len_bytes(inout stream, in code.as_slice());
+            put_len_bytes(inout stream, in message.as_slice());
+            put_u64(inout stream, start);
+            put_u64(inout stream, end);
+            put_u64(inout stream, NO_RELATED);
+            put_u64(inout stream, if has_help { HELP_PRESENT } else { HELP_ABSENT });
+            if has_help {
+                put_len_bytes(inout stream, in help.as_slice());
+            }
+        } else {
+            let text = match String::from_utf8(in located.text.as_slice()) {
+                Option::Some(t) => t,
+                Option::None => return not_yet(inout s),
+            };
+            let report = report_of(
+                in text.as_str(),
+                in located.display.as_slice(),
+                in fields,
+                false
+            );
+            terminal.extend(in report_text(in report.as_slice()).as_slice());
+        }
+    }
+    if s.json {
+        let mut json = package_diagnostics_json(in stream.as_slice());
+        json.push(CH_LF);
+        dh_print(STREAM_STDOUT, in json.as_slice());
+    } else {
+        dh_print(STREAM_STDERR, in terminal.as_slice());
+    }
+    wrapping_i64(count)
 }
 
 // The driver parses a standalone source itself.
