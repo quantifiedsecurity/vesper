@@ -1,5 +1,6 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 use crate::ast::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     LazyLock,
@@ -321,9 +322,9 @@ impl World {
         world_mode::cached(self)
     }
     pub fn field(&self, ty: &Type, path: &[String]) -> Option<Type> {
-        let mut ty = ty.clone();
+        let mut ty = Cow::Borrowed(ty);
         for name in path {
-            ty = match &ty {
+            ty = Cow::Owned(match ty.as_ref() {
                 // An interval loan `s[a..b]` of a sequence or slice place.
                 Type::Named(n, args)
                     if crate::seq::is_segment(name)
@@ -374,9 +375,9 @@ impl World {
                 }
                 Type::Tuple(ts) => ts.get(name.parse::<usize>().ok()?)?.clone(),
                 _ => return None,
-            };
+            });
         }
-        Some(ty)
+        Some(ty.into_owned())
     }
 
     /// Forks this checked [`World`], registers or replaces `func` in the clone,
@@ -1678,23 +1679,21 @@ impl Checker<'_> {
     /// The type at `path` inside a value of type `ty`: fields, and the
     /// elements of sequences (`[..]` segments, [`Place::element`]).
     fn place_type(&self, ty: &Type, path: &[String]) -> Option<Type> {
-        let mut ty = ty.clone();
-        let mut fields: Vec<String> = vec![];
-        for segment in path {
+        let mut ty = Cow::Borrowed(ty);
+        let mut fields_start = 0;
+        for (index, segment) in path.iter().enumerate() {
             if is_element_segment(segment) {
-                if !fields.is_empty() {
-                    ty = self.world.field(&ty, &fields)?;
-                    fields.clear();
+                if fields_start < index {
+                    ty = Cow::Owned(self.world.field(ty.as_ref(), &path[fields_start..index])?);
                 }
-                ty = crate::seq::elem(&ty)?.clone();
-            } else {
-                fields.push(segment.clone());
+                ty = Cow::Owned(crate::seq::elem(ty.as_ref())?.clone());
+                fields_start = index + 1;
             }
         }
-        if fields.is_empty() {
-            Some(ty)
+        if fields_start == path.len() {
+            Some(ty.into_owned())
         } else {
-            self.world.field(&ty, &fields)
+            self.world.field(ty.as_ref(), &path[fields_start..])
         }
     }
     fn place(&mut self, p: &Place, env: &mut Env, usage: Usage, span: Span) -> Type {
