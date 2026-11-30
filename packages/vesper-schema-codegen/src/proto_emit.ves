@@ -1,4 +1,5 @@
 use self::proto_message::{parse_message};
+use self::proto_presence::{resolve_scalar_presence, FieldPresence};
 use self::proto_compile::{compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema};
 use self::proto_dynamic::{Kind as DynamicKind};
 use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode};
@@ -441,7 +442,13 @@ fn emit_typed_codec(
         Option::None => return Option::None,
     };
     output.extend(in "\n".as_bytes());
-    let declaration = match emit_record_origins(in source, max_source_bytes, max_fields, mixed) {
+    let declaration = match emit_record_origins(
+        in source,
+        max_source_bytes,
+        max_fields,
+        mixed,
+        false
+    ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -705,7 +712,7 @@ pub fn emit_with_origins(
     max_source_bytes: u64,
     max_fields: u64
 ) -> Option[EmittedMessage] {
-    emit_record_origins(in source, max_source_bytes, max_fields, false)
+    emit_record_origins(in source, max_source_bytes, max_fields, false, false)
 }
 
 pub fn emit_mixed_with_origins(
@@ -713,14 +720,25 @@ pub fn emit_mixed_with_origins(
     max_source_bytes: u64,
     max_fields: u64
 ) -> Option[EmittedMessage] {
-    emit_record_origins(in source, max_source_bytes, max_fields, true)
+    emit_record_origins(in source, max_source_bytes, max_fields, true, false)
+}
+
+// Editions declarations apply proto3's implicit presence default to
+// unlabelled scalars; proto3 optional and Editions scalars remain explicit.
+pub fn emit_editions_origins(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[EmittedMessage] {
+    emit_record_origins(in source, max_source_bytes, max_fields, false, true)
 }
 
 fn emit_record_origins(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    mixed: bool
+    mixed: bool,
+    editions: bool
 ) -> Option[EmittedMessage] {
     if source.len() > max_source_bytes {
         return Option::None;
@@ -774,19 +792,48 @@ fn emit_record_origins(
             output.len(),
             field.number
         ));
-        if field.repeated {
+        let implicit = if editions {
+            match resolve_scalar_presence(
+                message.syntax,
+                field.optional,
+                Option::None,
+                Option::None,
+                Option::None
+            ) {
+                Option::Some(value) => value == FieldPresence::ImplicitPresence,
+                Option::None => return Option::None,
+            }
+        } else {
+            false
+        };
+        if implicit {
+            output.extend(in ": ".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in ",\n".as_bytes());
+        } else if field.repeated {
             output.extend(in ": ChunkSeq[".as_bytes());
         } else {
             output.extend(in ": Option[".as_bytes());
         }
-        output.extend(in ty.as_bytes());
-        output.extend(in "],\n".as_bytes());
+        if !implicit {
+            output.extend(in ty.as_bytes());
+            output.extend(in "],\n".as_bytes());
+        }
     }
     output.extend(in "}\n".as_bytes());
     Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
 test {
+    fn test_editions_declaration_uses_proto3_presence_defaults() -> bool {
+        let schema = "syntax = \"proto3\"; message M { uint64 plain = 1; optional uint64 opt = 2; }";
+        let expected = "pub copy struct ProtoM {\n    pub pb_plain: u64,\n    pub pb_opt: Option[u64],\n}\n";
+        match emit_editions_origins(in schema.as_bytes(), 128, 2) {
+            Option::Some(value) =>
+                value.source.as_slice().eq(in expected.as_bytes()) && value.origins.len() == 3,
+            Option::None => false,
+        }
+    }
     fn test_bounded_emitters_reject_oversized_input() -> bool {
         let schema = "message M { bool flag = 1; }";
         emit_typed_scalar_codec(in schema.as_bytes(), 1, 1, 8192) == Option::None

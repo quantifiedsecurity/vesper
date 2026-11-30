@@ -1,4 +1,4 @@
-use self::proto_map::{emit_mapped_framed_codec, emit_mapped_repeated_codec};
+use self::proto_map::{emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec};
 use self::proto_interop_repeated::{normalized_source};
 use self::proto_message::{parse_message, Syntax};
 
@@ -88,16 +88,30 @@ pub fn compile_editions_wire(
         Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => {},
         _ => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
     }
-    let generated = match emit_mapped_repeated_codec(
+    let repeated = emit_mapped_repeated_codec(
         in schema,
         in guest_path,
         in package,
         limits.max_schema_bytes,
         limits.max_map_bytes,
         limits.max_source_bytes
-    ) {
+    );
+    let generated = match repeated {
         Option::Some(value) => value,
-        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        Option::None =>
+            match emit_mapped_u64_codec(
+                in schema,
+                in guest_path,
+                in package,
+                limits.max_schema_bytes,
+                limits.max_fields,
+                limits.max_map_bytes,
+                limits.max_source_bytes
+            )
+        {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        },
     };
     if generated.source.len() > limits.max_total_output_bytes
         || generated.map.len() > wrapping_sub(limits.max_total_output_bytes, generated.source.len())
@@ -134,6 +148,24 @@ test {
         };
         match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 2) {
             Option::Some(value) => value.entries.len() == 2,
+            Option::None => false,
+        }
+    }
+
+    fn test_compiles_editions_singular_fields_with_map() -> bool {
+        let schema = "syntax = \"proto3\"; package acme; message M { uint64 b = 3; optional uint64 a = 1; }";
+        let output = match compile_editions_wire(
+            in "editions-wire/1".as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            limits()
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 3) {
+            Option::Some(value) => value.entries.len() == 3,
             Option::None => false,
         }
     }
