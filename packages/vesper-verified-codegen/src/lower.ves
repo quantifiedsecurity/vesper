@@ -4718,6 +4718,7 @@ copy struct SlotLifetime {
     last: u64,
     region: u64,
     crosses_region: bool,
+    loop_live: bool,
     pinned: bool,
     home: u64
 }
@@ -4728,6 +4729,7 @@ fn empty_slot_lifetime() -> SlotLifetime {
         last: NONE,
         region: 0,
         crosses_region: false,
+        loop_live: false,
         pinned: false,
         home: 0
     }
@@ -4760,12 +4762,17 @@ fn record_slot(
 fn release_slot(
     inout lives: ChunkSeq[SlotLifetime],
     inout free: ChunkSeq[u64],
+    inout pending: ChunkSeq[u64],
     slot: u64,
     index: u64
 ) {
     let mut life = slot_lifetime(in lives, slot);
     if !life.pinned && life.last == index {
-        free.push(life.home);
+        if life.loop_live {
+            pending.push(life.home);
+        } else {
+            free.push(life.home);
+        }
         life.last = NONE;
         let _ = lives.try_set(slot, life);
     }
@@ -4857,10 +4864,14 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
     let mut next: u64 = 0;
     for slot in 0..slots {
         let mut life = slot_lifetime(in lives, slot);
-        if life.pinned
-            || (life.crosses_region
-                && (local_handler || u64_at(in backedges, life.last) > life.first))
+        if !life.pinned
+            && life.crosses_region
+            && !local_handler
+            && u64_at(in backedges, life.last) > life.first
         {
+            life.loop_live = true;
+            let _ = lives.try_set(slot, life);
+        } else if life.pinned || (life.crosses_region && local_handler) {
             life.pinned = true;
             life.home = next;
             next = inc(next);
@@ -4868,6 +4879,8 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
         }
     }
     let mut free = ChunkSeq::new[u64]();
+    let mut free_loop = ChunkSeq::new[u64]();
+    let mut pending = ChunkSeq::new[u64]();
     for i in 0..rows.len() {
         let r = match rows.try_get(i) {
             Option::Some(r) => r,
@@ -4877,7 +4890,12 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
         if writes != 0 {
             let mut life = slot_lifetime(in lives, r.f1);
             if !life.pinned && life.first == i {
-                match free.pop() {
+                let home = if life.loop_live {
+                    free_loop.pop()
+                } else {
+                    free.pop()
+                };
+                match home {
                     Option::Some(home) => life.home = home,
                     Option::None => {
                         life.home = next;
@@ -4888,16 +4906,20 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             }
         }
         if reads & SLOT_F1 != 0 {
-            release_slot(inout lives, inout free, r.f1, i);
+            release_slot(inout lives, inout free, inout pending, r.f1, i);
         }
         if reads & SLOT_F2 != 0 {
-            release_slot(inout lives, inout free, r.f2, i);
+            release_slot(inout lives, inout free, inout pending, r.f2, i);
         }
         if reads & SLOT_F3 != 0 {
-            release_slot(inout lives, inout free, r.f3, i);
+            release_slot(inout lives, inout free, inout pending, r.f3, i);
         }
         if writes != 0 {
-            release_slot(inout lives, inout free, r.f1, i);
+            release_slot(inout lives, inout free, inout pending, r.f1, i);
+        }
+        if pending.len() > 0 && u64_at(in backedges, i) <= inc(i) {
+            free_loop.extend(in pending.as_slice());
+            pending.truncate(0);
         }
     }
     if next < slots {

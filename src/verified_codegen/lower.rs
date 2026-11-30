@@ -2787,6 +2787,7 @@ struct SlotLifetime {
     last: Option<usize>,
     region: usize,
     crosses_region: bool,
+    loop_live: bool,
     pinned: bool,
     home: Slot,
 }
@@ -2859,29 +2860,38 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
     } else {
         Some(Vec::new())
     };
-    // Fixed homes handle multiple definitions, read-before-write and values
-    // that could stay live around a backedge. Local intervals cannot be
-    // entered after their definition, since every jump target is a boundary.
+    // Local handlers can re-enter the frame through implicit edges.
     let mut next = 0;
     for life in &mut lives {
         if !life.pinned && life.crosses_region {
             let first = life.first.expect("cross-block definition");
             let last = life.last.expect("cross-block use");
-            life.pinned = backedges
-                .as_ref()
-                .is_none_or(|ends| ends.get(last).is_some_and(|&end| end > first));
+            match &backedges {
+                None => life.pinned = true,
+                Some(ends) => life.loop_live = ends.get(last).is_some_and(|&end| end > first),
+            }
         }
         if life.pinned {
             life.home = next;
             next += 1;
         }
     }
+    // A loop home can be reused once every backward transfer across the
+    // last use has ended. Keep these homes separate from block temporaries
+    // that can be overwritten on each iteration.
+    let mut free_loop = Vec::new();
+    let mut pending = Vec::new();
     let mut free = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
         visit_slots(row, |slot, _| {
             let life = &mut lives[*slot as usize];
             if !life.pinned && life.first == Some(index) {
-                life.home = free.pop().unwrap_or_else(|| {
+                let homes = if life.loop_live {
+                    &mut free_loop
+                } else {
+                    &mut free
+                };
+                life.home = homes.pop().unwrap_or_else(|| {
                     let home = next;
                     next += 1;
                     home
@@ -2893,10 +2903,22 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
         visit_slots(row, |slot, _| {
             let life = &mut lives[*slot as usize];
             if !life.pinned && life.last == Some(index) {
-                free.push(life.home);
+                if life.loop_live {
+                    pending.push(life.home);
+                } else {
+                    free.push(life.home);
+                }
                 life.last = None;
             }
         });
+        if !pending.is_empty()
+            && backedges
+                .as_ref()
+                .and_then(|ends| ends.get(index))
+                .is_some_and(|&end| end <= index + 1)
+        {
+            free_loop.append(&mut pending);
+        }
     }
     if next < slots {
         for row in rows {
@@ -2944,6 +2966,35 @@ mod frame_tests {
     }
 
     #[test]
+    fn sequential_loops_share_a_carried_condition() {
+        let first = FIRST_FREE_LABEL;
+        let second = first + 1;
+        let mut rows = [
+            Lir::Const { dst: 0, word: 1 },
+            Lir::Label(first),
+            Lir::BranchZero {
+                cond: 0,
+                target: first,
+            },
+            Lir::Const { dst: 1, word: 2 },
+            Lir::Label(second),
+            Lir::BranchZero {
+                cond: 1,
+                target: second,
+            },
+            Lir::Return,
+        ];
+        assert_eq!(compact_frame(&mut rows, 2), 1);
+        assert_eq!(
+            rows[5],
+            Lir::BranchZero {
+                cond: 0,
+                target: second
+            }
+        );
+    }
+
+    #[test]
     fn shares_disjoint_cross_block_lifetimes_around_a_loop() {
         let before = FIRST_FREE_LABEL;
         let loop_head = before + 1;
@@ -2966,8 +3017,8 @@ mod frame_tests {
             Lir::Return,
         ];
         assert_eq!(compact_frame(&mut rows, 3), 2);
-        assert_eq!(rows[3], Lir::StoreIn { src: 1, index: 0 });
-        assert_eq!(rows[10], Lir::StoreIn { src: 1, index: 1 });
+        assert_eq!(rows[3], Lir::StoreIn { src: 0, index: 0 });
+        assert_eq!(rows[10], Lir::StoreIn { src: 0, index: 1 });
     }
 }
 
