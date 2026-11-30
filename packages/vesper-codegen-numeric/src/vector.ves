@@ -21,9 +21,28 @@ use @vesper/cranelift::codes::{
     TyCode,
     Un,
 };
+
+// Result indices within the instruction batch for one guarded byte load.
+const BYTE_TAIL_OFFSET: u32 = 1;
+const BYTE_TAIL_ADDRESS: u32 = 2;
+const BYTE_TAIL_SAFE_ADDRESS: u32 = 3;
+const BYTE_TAIL_LOAD: u32 = 4;
+const BYTE_TAIL_BYTE: u32 = 5;
+const BYTE_TAIL_NARROW: u32 = 6;
+const BYTE_TAIL_INSTRUCTIONS: u32 = 8;
+
 use @vesper/cranelift::{
     Ty,
     Value,
+    batch_binary,
+    batch_binary_imm,
+    batch_convert,
+    batch_icmp_imm,
+    batch_ref,
+    batch_select,
+    batch_store,
+    batch_uload8,
+    batch_value,
     call_arg,
     call_arg_count,
     call_builder,
@@ -34,6 +53,7 @@ use @vesper/cranelift::{
     call_return_module,
     create_block,
     create_stack_slot,
+    emit,
     ins_binary,
     ins_binary_imm,
     ins_bitselect,
@@ -51,7 +71,6 @@ use @vesper/cranelift::{
     ins_shuffle,
     ins_stack_addr,
     ins_store,
-    ins_uload8,
     ins_unary,
     ins_vconst,
     module_pointer_type,
@@ -612,18 +631,31 @@ fn vx_load_masked(
     ins_jump0(inout builder, join);
     switch_to_block(inout builder, slow);
     let zero = ins_iconst(inout builder, vx_i64(), 0);
+    let mut batch = ChunkSeq::new[u64]();
     for i in 0..widen_u64(lanes) {
-        let valid = ins_icmp_imm(inout builder, IntCc::Ugt, available, wrapping_i64(i));
-        let at = ins_binary_imm(inout builder, BinImm::IaddImm, offset, wrapping_i64(i));
+        let start = wrapping_mul(wrapping_u32(i), BYTE_TAIL_INSTRUCTIONS);
+        let valid = batch_ref(start);
+        let at = batch_ref(wrapping_add(start, BYTE_TAIL_OFFSET));
+        let address = batch_ref(wrapping_add(start, BYTE_TAIL_ADDRESS));
+        let safe_address = batch_ref(wrapping_add(start, BYTE_TAIL_SAFE_ADDRESS));
+        let loaded = batch_ref(wrapping_add(start, BYTE_TAIL_LOAD));
+        let byte = batch_ref(wrapping_add(start, BYTE_TAIL_BYTE));
+        let narrowed = batch_ref(wrapping_add(start, BYTE_TAIL_NARROW));
+
+        batch_icmp_imm(inout batch, IntCc::Ugt, batch_value(available), wrapping_i64(i));
+        batch_binary_imm(inout batch, BinImm::IaddImm, batch_value(offset), wrapping_i64(i));
         // A lane past the end reads the (zeroed) result buffer instead: the
         // data of an empty string is null.
-        let address = ins_binary(inout builder, Bin::Iadd, base, at);
-        let address = ins_select(inout builder, valid, address, result);
-        let byte = ins_uload8(inout builder, vx_i64(), MF_PLAIN, address, 0);
-        let byte = ins_select(inout builder, valid, byte, zero);
-        let byte = ins_convert(inout builder, Cv::Ireduce, vty(TyCode::I8), byte);
-        ins_store(inout builder, MF_PLAIN, byte, result, wrapping_i32(i));
+        batch_binary(inout batch, Bin::Iadd, batch_value(base), at);
+        batch_select(inout batch, valid, address, batch_value(result));
+        batch_uload8(inout batch, vx_i64(), MF_PLAIN, safe_address, 0);
+        batch_select(inout batch, valid, loaded, batch_value(zero));
+        batch_convert(inout batch, Cv::Ireduce, vty(TyCode::I8), byte);
+        batch_store(inout batch, MF_PLAIN, narrowed, batch_value(result), wrapping_i32(i));
     }
+    let mut results = ChunkSeq::new[u32]();
+    results.resize(wrapping_mul(widen_u64(lanes), widen_u64(BYTE_TAIL_INSTRUCTIONS)), 0);
+    let emitted = emit(inout builder, in batch.as_slice(), inout results[..]);
     ins_jump0(inout builder, join);
     switch_to_block(inout builder, join);
     result
