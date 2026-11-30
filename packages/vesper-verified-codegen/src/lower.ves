@@ -42,6 +42,7 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{InstRow, Program, read_program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper-std/collections::sets::{flat_set_new};
 
 const NONE32: u32 = 4294967295;
 pub const NONE: u64 = 18446744073709551615;
@@ -4716,12 +4717,20 @@ copy struct SlotLifetime {
     first: u64,
     last: u64,
     region: u64,
+    crosses_region: bool,
     pinned: bool,
     home: u64
 }
 
 fn empty_slot_lifetime() -> SlotLifetime {
-    SlotLifetime { first: NONE, last: NONE, region: 0, pinned: false, home: 0 }
+    SlotLifetime {
+        first: NONE,
+        last: NONE,
+        region: 0,
+        crosses_region: false,
+        pinned: false,
+        home: 0
+    }
 }
 
 fn slot_lifetime(in lives: ChunkSeq[SlotLifetime], slot: u64) -> SlotLifetime {
@@ -4740,8 +4749,9 @@ fn record_slot(
         life.first = index;
         life.region = region;
         life.pinned = !write;
-    } else if life.region != region || write {
-        life.pinned = true;
+    } else {
+        life.crosses_region = life.crosses_region || life.region != region;
+        life.pinned = life.pinned || write;
     }
     life.last = index;
     let _ = lives.try_set(slot, life);
@@ -4759,6 +4769,29 @@ fn release_slot(
         life.last = NONE;
         let _ = lives.try_set(slot, life);
     }
+}
+
+// Calls preserve the current frame. Other transfers must go forward or
+// leave the function for lexical slot intervals to be sufficient.
+fn has_forward_frame_flow(in rows: ChunkSeq[Lir]) -> bool {
+    let mut seen = flat_set_new[u64]();
+    for i in 0..rows.len() {
+        let r = match rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if r.tag == LIR_LABEL {
+            let _ = seen.insert(r.f1);
+        } else if r.tag == LIR_JUMP && seen.contains(r.f1) {
+            return false;
+        } else if r.tag == LIR_BRANCH_ZERO && seen.contains(r.f2) {
+            return false;
+        } else if r.tag == LIR_SCOPE && (r.f1 >= FIRST_FREE_LABEL || r.f2 >= FIRST_FREE_LABEL) {
+            // An implicit failure could jump back to its local handler.
+            return false;
+        }
+    }
+    true
 }
 
 fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
@@ -4796,10 +4829,19 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             region = inc(region);
         }
     }
+    let mut forward = false;
+    for slot in 0..slots {
+        let life = slot_lifetime(in lives, slot);
+        if !life.pinned && life.crosses_region {
+            forward = has_forward_frame_flow(in rows);
+            break;
+        }
+    }
     let mut next: u64 = 0;
     for slot in 0..slots {
         let mut life = slot_lifetime(in lives, slot);
-        if life.pinned {
+        if life.pinned || (life.crosses_region && !forward) {
+            life.pinned = true;
             life.home = next;
             next = inc(next);
             let _ = lives.try_set(slot, life);

@@ -2786,8 +2786,31 @@ struct SlotLifetime {
     first: Option<usize>,
     last: Option<usize>,
     region: usize,
+    crosses_region: bool,
     pinned: bool,
     home: Slot,
+}
+
+/// Calls preserve the current frame. The other transfers must go forward
+/// or leave the function for lexical slot intervals to be sufficient.
+fn has_forward_frame_flow(rows: &[Lir]) -> bool {
+    let mut seen_labels = BTreeSet::new();
+    for row in rows {
+        match *row {
+            Lir::Label(label) => {
+                seen_labels.insert(label);
+            }
+            Lir::Jump(target) | Lir::BranchZero { target, .. } if seen_labels.contains(&target) => {
+                return false;
+            }
+            // An implicit failure could jump back to its local handler.
+            Lir::Scope { ovf, div0 } if ovf >= FIRST_FREE_LABEL || div0 >= FIRST_FREE_LABEL => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
@@ -2804,8 +2827,9 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
                 life.first = Some(index);
                 life.region = region;
                 life.pinned = access == Read;
-            } else if life.region != region || access == Write {
-                life.pinned = true;
+            } else {
+                life.crosses_region |= life.region != region;
+                life.pinned |= access == Write;
             }
             life.last = Some(index);
         });
@@ -2816,11 +2840,14 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
             region += 1;
         }
     }
+    let has_cross_region_value = lives.iter().any(|life| !life.pinned && life.crosses_region);
+    let forward = has_cross_region_value && has_forward_frame_flow(rows);
     // Fixed homes handle multiple definitions, read-before-write and values
-    // that cross a branch. Local intervals cannot be entered after their
-    // definition, since every jump target is a region boundary.
+    // that could stay live around a backedge. Local intervals cannot be
+    // entered after their definition, since every jump target is a boundary.
     let mut next = 0;
     for life in &mut lives {
+        life.pinned |= life.crosses_region && !forward;
         if life.pinned {
             life.home = next;
             next += 1;
@@ -2854,6 +2881,44 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
         }
     }
     next
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{FIRST_FREE_LABEL, Lir, TrapKind, compact_frame};
+
+    #[test]
+    fn reuses_forward_intervals_without_reusing_values_across_backedges() {
+        let entry = FIRST_FREE_LABEL;
+        let first_use = entry + 1;
+        let second_use = first_use + 1;
+        let rows = [
+            Lir::Label(entry),
+            Lir::Const { dst: 0, word: 11 },
+            Lir::Jump(first_use),
+            Lir::Label(first_use),
+            Lir::StoreIn { src: 0, index: 0 },
+            Lir::Const { dst: 1, word: 22 },
+            Lir::Jump(second_use),
+            Lir::Label(second_use),
+            Lir::StoreIn { src: 1, index: 1 },
+            Lir::Return,
+        ];
+        let mut forward = rows.clone();
+        assert_eq!(compact_frame(&mut forward, 2), 1);
+        assert_eq!(forward[8], Lir::StoreIn { src: 0, index: 1 });
+
+        let mut loop_rows = rows.clone();
+        loop_rows[9] = Lir::Jump(first_use);
+        assert_eq!(compact_frame(&mut loop_rows, 2), 2);
+
+        let mut handler_rows = rows;
+        handler_rows[2] = Lir::Scope {
+            ovf: first_use,
+            div0: TrapKind::DivisionByZero.label(),
+        };
+        assert_eq!(compact_frame(&mut handler_rows, 2), 2);
+    }
 }
 
 /// Lower one planned function to slot IR.
