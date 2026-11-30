@@ -298,6 +298,8 @@ impl Session {
     /// `build --lib` (and any library option): the export path, as in
     /// `cli()`.
     fn lib_build(&mut self) -> Result<(), String> {
+        // The driver's preliminary check is complete. Export builds its own world.
+        self.checked = None;
         let o = &self.o;
         let parsed = self.parsed.take().ok_or("driver: no parse yet")?;
         let loaded = &self.loaded;
