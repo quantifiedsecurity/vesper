@@ -806,6 +806,31 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+
+        let sequence = r#"
+affine struct Payload { value: u64 }
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[Payload]();
+    let item = Payload { value: 15 };
+    values.push(sink item);
+    values.push(Payload { value: 25 });
+    let mut copies = ChunkSeq::new[u64]();
+    let number = 40u64;
+    copies.push(number);
+    values.len() +% (copies[?0] ?? 0)
+}
+"#;
+        let missing = sequence.replace("values.push(sink item)", "values.push(item)");
+        let error = build(&compiler, &dir, "push-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 move from a non-copy place needs sink"),
+            "{error}"
+        );
+        let component = build(&compiler, &dir, "sequence-markers", sequence).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
