@@ -44,15 +44,18 @@ const STATUS_LOCAL: u8 = 8;
 const RESULT_LOCAL: u8 = 9;
 const REQUIRED_ARGS: u8 = 2;
 const MAX_ARGS: u8 = 3;
+const MAX_ARGS_WITH_MODE: u8 = MAX_ARGS + 1;
 const SOURCE_ARG_OFFSET: u8 = 0;
 const PROFILE_ARG_OFFSET: u8 = 8;
 const POLICY_ARG_OFFSET: u8 = 16;
+const MODE_ARG_OFFSET: u8 = 24;
 const STRING_LENGTH_OFFSET: u8 = 4;
 const I32_ALIGNMENT: u8 = 4;
 const I32_ALIGN_EXPONENT: u8 = 2;
 // A result discriminant, padding, and four empty pointer/length pairs.
 const RESULT_BYTES: u8 = 36;
 const FLAT_STEP_PARAMS: u64 = 8;
+const FLAT_GUEST_MODE_PARAMS: u64 = 10;
 const REALLOC_PARAMS: u64 = 4;
 const TYPE_COUNT: u8 = 3;
 const IMPORT_COUNT: u8 = 3;
@@ -64,6 +67,7 @@ const MIN_MEMORY_PAGES: u8 = 1;
 const T_FLAT_ENTRY: u8 = 0;
 const T_REALLOC: u8 = 1;
 const T_PROTOCOL: u8 = 2;
+const T_GUEST_MODE: u8 = 3;
 const F_GUEST_ENTRY: u8 = 0;
 const F_REALLOC: u8 = 1;
 const F_PROTOCOL: u8 = 2;
@@ -110,7 +114,31 @@ fn load_arg(inout code: ChunkSeq[u8], offset: u8) {
     code.push(offset);
 }
 
-fn run_body() -> ChunkSeq[u8] {
+fn reject_empty_arg(inout code: ChunkSeq[u8], arg_count: u8, offset: u8, skip_when: u8) {
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, arg_count);
+    code.push(skip_when);
+    op(inout code, OP_IF, CODE_I32);
+    op(inout code, OP_I32_CONST, 0);
+    code.push(OP_ELSE);
+    load_arg(inout code, wrapping_add(offset, STRING_LENGTH_OFFSET));
+    code.push(OP_EQZ);
+    code.push(OP_END);
+    code.push(OP_OR);
+}
+
+fn load_optional(inout code: ChunkSeq[u8], preceding_args: u8, operand: u8, present_when: u8) {
+    op(inout code, OP_GET, ARGS_LEN);
+    op(inout code, OP_I32_CONST, preceding_args);
+    code.push(present_when);
+    op(inout code, OP_IF, CODE_I32);
+    load_arg(inout code, operand);
+    code.push(OP_ELSE);
+    op(inout code, OP_I32_CONST, 0);
+    code.push(OP_END);
+}
+
+fn run_body(with_mode: bool) -> ChunkSeq[u8] {
     let mut code = ChunkSeq::new[u8]();
     // Local declaration vector: one group of two i32 locals.
     code.push(1);
@@ -128,19 +156,19 @@ fn run_body() -> ChunkSeq[u8] {
     code.push(OP_LT_U);
     code.push(OP_OR);
     op(inout code, OP_GET, ARGS_LEN);
-    op(inout code, OP_I32_CONST, MAX_ARGS);
+    let max_args = if with_mode {
+        MAX_ARGS_WITH_MODE
+    } else {
+        MAX_ARGS
+    };
+    op(inout code, OP_I32_CONST, max_args);
     code.push(OP_GT_U);
     code.push(OP_OR);
-    op(inout code, OP_GET, ARGS_LEN);
-    op(inout code, OP_I32_CONST, MAX_ARGS);
-    code.push(OP_NE);
-    op(inout code, OP_IF, CODE_I32);
-    op(inout code, OP_I32_CONST, 0);
-    code.push(OP_ELSE);
-    load_arg(inout code, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET);
-    code.push(OP_EQZ);
-    code.push(OP_END);
-    code.push(OP_OR);
+    let skip_policy = if with_mode { OP_LT_U } else { OP_NE };
+    reject_empty_arg(inout code, MAX_ARGS, POLICY_ARG_OFFSET, skip_policy);
+    if with_mode {
+        reject_empty_arg(inout code, MAX_ARGS_WITH_MODE, MODE_ARG_OFFSET, OP_NE);
+    }
     op(inout code, OP_IF, CODE_I32);
     op(inout code, OP_I32_CONST, INVALID_INVOCATION);
     code.push(OP_ELSE);
@@ -150,22 +178,12 @@ fn run_body() -> ChunkSeq[u8] {
     load_arg(inout code, SOURCE_ARG_OFFSET + STRING_LENGTH_OFFSET);
     load_arg(inout code, PROFILE_ARG_OFFSET);
     load_arg(inout code, PROFILE_ARG_OFFSET + STRING_LENGTH_OFFSET);
-    op(inout code, OP_GET, ARGS_LEN);
-    op(inout code, OP_I32_CONST, REQUIRED_ARGS);
-    code.push(OP_NE);
-    op(inout code, OP_IF, CODE_I32);
-    load_arg(inout code, POLICY_ARG_OFFSET);
-    code.push(OP_ELSE);
-    op(inout code, OP_I32_CONST, 0);
-    code.push(OP_END);
-    op(inout code, OP_GET, ARGS_LEN);
-    op(inout code, OP_I32_CONST, REQUIRED_ARGS);
-    code.push(OP_NE);
-    op(inout code, OP_IF, CODE_I32);
-    load_arg(inout code, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET);
-    code.push(OP_ELSE);
-    op(inout code, OP_I32_CONST, 0);
-    code.push(OP_END);
+    load_optional(inout code, REQUIRED_ARGS, POLICY_ARG_OFFSET, OP_NE);
+    load_optional(inout code, REQUIRED_ARGS, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET, OP_NE);
+    if with_mode {
+        load_optional(inout code, MAX_ARGS, MODE_ARG_OFFSET, OP_GT_U);
+        load_optional(inout code, MAX_ARGS, MODE_ARG_OFFSET + STRING_LENGTH_OFFSET, OP_GT_U);
+    }
     op(inout code, OP_CALL, F_GUEST_ENTRY);
     code.push(OP_END);
     op(inout code, OP_SET, STATUS_LOCAL);
@@ -192,22 +210,37 @@ fn run_body() -> ChunkSeq[u8] {
     code
 }
 
-// Bridge the canonical step ABI to the command entry's four string
-// arguments and u32 status. Both modules share the guest's linear memory.
-pub fn sandbox_adapter_module() -> ChunkSeq[u8] {
+// Bridge the canonical step ABI to a guest command with an optional mode
+// string after the former arguments. Both modules share the guest's memory.
+pub fn sandbox_adapter_module(with_mode: bool) -> ChunkSeq[u8] {
     let mut output = ChunkSeq::new[u8]();
     module_head(inout output);
     let mut body = ChunkSeq::new[u8]();
-    body.push(TYPE_COUNT);
+    body.push(
+        if with_mode {
+            TYPE_COUNT + 1
+        } else {
+            TYPE_COUNT
+        }
+    );
     signature(inout body, FLAT_STEP_PARAMS);
     signature(inout body, REALLOC_PARAMS);
     signature(inout body, 0);
+    if with_mode {
+        signature(inout body, FLAT_GUEST_MODE_PARAMS);
+    }
     section(inout output, S_TYPE, in body.as_slice());
 
     body.clear();
     body.push(IMPORT_COUNT);
     guest_import(inout body, in GUEST_ENTRY.as_bytes(), KIND_FUNC);
-    body.push(T_FLAT_ENTRY);
+    body.push(
+        if with_mode {
+            T_GUEST_MODE
+        } else {
+            T_FLAT_ENTRY
+        }
+    );
     guest_import(inout body, in REALLOC_NAME.as_bytes(), KIND_FUNC);
     body.push(T_REALLOC);
     guest_import(inout body, in MEMORY_NAME.as_bytes(), KIND_MEMORY);
@@ -234,7 +267,7 @@ pub fn sandbox_adapter_module() -> ChunkSeq[u8] {
     op(inout protocol, OP_I32_CONST, PROTOCOL_VERSION);
     protocol.push(OP_END);
     put_bytes(inout body, in protocol.as_slice());
-    let run = run_body();
+    let run = run_body(with_mode);
     put_bytes(inout body, in run.as_slice());
     section(inout output, S_CODE, in body.as_slice());
     output

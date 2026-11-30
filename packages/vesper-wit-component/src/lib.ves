@@ -12,7 +12,9 @@ use self::wit::{
     Wit, parse, ty_at, func_at, field_at, command_name_collision, write_command_name_collision,
     EXPORT_ENTRY, T_PRIM, P_STRING, P_U32, NONE32
 };
-use self::comp::{encode, encode_with_names, encode_sandbox_adapter};
+use self::comp::{
+    encode, encode_with_names, encode_sandbox_adapter, encode_sandbox_adapter_with_mode
+};
 use @vesper/check-data::pack_text;
 
 // The world kinds of `WasmWorld`.
@@ -25,6 +27,7 @@ const D_INPUT: u64 = 1;
 const D_WORLD: u64 = 2;
 const D_GUEST_ABI: u64 = 3;
 const SANDBOX_COMMAND_ARG_COUNT: u64 = 4;
+const SANDBOX_COMMAND_MODE_ARG_COUNT: u64 = SANDBOX_COMMAND_ARG_COUNT + 1;
 // WIT reasons (wit.ves `E_*`) are answered as 16 + reason.
 const D_WIT: u64 = 16;
 // Kept in sync with WIT_NAME_COLLISION in the legacy Rust component hook.
@@ -88,31 +91,34 @@ pub fn wit_component_sandbox_adapter(
     wrap_interface(in parsed, in core, inout r#out, keep_names, true, true)
 }
 
-fn sandbox_command_abi(in command: Wit) -> bool {
+fn sandbox_command_arity(in command: Wit) -> Option[u64] {
     if command.plugin
         || command.sandbox
         || command.exports.len() != 1
         || command.exports.try_get(0) != Option::Some(EXPORT_ENTRY)
         || command.funcs.len() != wrapping_add(command.entry_start, 1)
     {
-        return false;
+        return Option::None;
     }
     let entry = func_at(in command, command.entry_start);
-    if entry.param_count != SANDBOX_COMMAND_ARG_COUNT || entry.result == NONE32 {
-        return false;
+    if (entry.param_count != SANDBOX_COMMAND_ARG_COUNT
+        && entry.param_count != SANDBOX_COMMAND_MODE_ARG_COUNT)
+        || entry.result == NONE32
+    {
+        return Option::None;
     }
     let result = ty_at(in command, entry.result);
     if result.kind != T_PRIM || result.data != widen_u64(P_U32) {
-        return false;
+        return Option::None;
     }
     for index in 0..entry.param_count {
         let field = field_at(in command, wrapping_add(entry.param_start, index));
         let param = ty_at(in command, field.ty);
         if param.kind != T_PRIM || param.data != widen_u64(P_STRING) {
-            return false;
+            return Option::None;
         }
     }
-    true
+    Option::Some(entry.param_count)
 }
 
 // Wrap a compiler-produced command with the Loom transport. The command's
@@ -127,9 +133,10 @@ pub fn wit_component_sandbox_command(
     if command.err != 0 {
         return wrapping_add(D_WIT, command.err);
     }
-    if !sandbox_command_abi(in command) {
-        return D_GUEST_ABI;
-    }
+    let arity = match sandbox_command_arity(in command) {
+        Option::Some(value) => value,
+        Option::None => return D_GUEST_ABI,
+    };
     let mut sandbox = parse(in sandbox_wit);
     if sandbox.err != 0 {
         return wrapping_add(D_WIT, sandbox.err);
@@ -138,7 +145,11 @@ pub fn wit_component_sandbox_command(
         return D_WORLD;
     }
     sandbox.imports = command.imports;
-    let reason = encode_sandbox_adapter(in core, in sandbox, inout output, true);
+    let reason = if arity == SANDBOX_COMMAND_MODE_ARG_COUNT {
+        encode_sandbox_adapter_with_mode(in core, in sandbox, inout output, true)
+    } else {
+        encode_sandbox_adapter(in core, in sandbox, inout output, true)
+    };
     if reason != 0 {
         return wrapping_add(D_ENCODE, reason);
     }
@@ -225,14 +236,19 @@ pub fn wit_component_wrap_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 test {
-    fn test_sandbox_command_requires_four_strings_and_u32_status() -> bool {
+    fn test_sandbox_command_requires_four_or_five_strings_and_u32_status() -> bool {
         let good = "package vesper:program@0.1.0; interface entry { main: func(a: string, b: string, c: string, d: string) -> u32; } world program { export entry; }";
+        let mode = "package vesper:program@0.1.0; interface entry { main: func(a: string, b: string, c: string, d: string, e: string) -> u32; } world program { export entry; }";
         let wrong = "package vesper:program@0.1.0; interface entry { main: func(a: string, b: string, c: string, d: u32) -> u32; } world program { export entry; }";
         let valid_command = parse(in good.as_bytes());
+        let mode_command = parse(in mode.as_bytes());
         let invalid_command = parse(in wrong.as_bytes());
         valid_command.err == 0
+            && mode_command.err == 0
             && invalid_command.err == 0
-            && sandbox_command_abi(in valid_command)
-            && !sandbox_command_abi(in invalid_command)
+            && sandbox_command_arity(in valid_command) == Option::Some(SANDBOX_COMMAND_ARG_COUNT)
+            && sandbox_command_arity(in mode_command)
+                == Option::Some(SANDBOX_COMMAND_MODE_ARG_COUNT)
+            && sandbox_command_arity(in invalid_command) == Option::None
     }
 }
