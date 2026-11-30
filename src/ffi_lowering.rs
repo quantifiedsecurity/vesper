@@ -1024,7 +1024,7 @@ pub fn check_module(module: &Module, imports: &Imports) -> Result<ForeignChecked
     // The release functions of affine handles with drop imports, called
     // like source code so both passes record their foreign calls.
     let mut module = module.clone();
-    let mut base = drops::span_base(&module);
+    let mut base = drops::span_base(&mut module);
     for (name, import) in &imports.libraries {
         let (items, next) = drops::generated(name, &import.descriptor, base);
         module.items.extend(items);

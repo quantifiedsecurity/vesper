@@ -91,8 +91,7 @@ impl SpanMap {
 
     /// Moves `x` into a fresh range; `base` is where its spans came from
     /// (`None`: builtin source).
-    fn relocate_value<T: VisitSpans + Clone>(&self, value: &T, builtin: bool) -> T {
-        let mut out = value.clone();
+    fn relocate_value<T: VisitSpans>(&self, mut out: T, builtin: bool) -> T {
         let extent = extent(&mut out);
         let lo = extent.start;
         let start = *self.next.borrow();
@@ -125,7 +124,7 @@ impl SpanMap {
         owners: &[Option<Span>],
     ) -> Module {
         let mut out = module.clone();
-        let mut items = self.relocate_value(&items, true);
+        let mut items = self.relocate_value(items, true);
         for (item, owner) in items.iter_mut().zip(owners) {
             if let (Item::Conformance(c), Some(span)) = (item, owner) {
                 c.span = span.clone();
@@ -557,16 +556,15 @@ impl Elaborator {
         for key in keys {
             let t = &self.fe.traits[key].decl;
             for m in &t.methods {
-                let mut probe = m.clone();
+                let mut f = m.clone();
                 let mut projection = false;
-                walk_function(&mut probe, &mut |t| projection |= contains_projection(t));
+                walk_function(&mut f, &mut |t| projection |= contains_projection(t));
                 if projection || !m.generics.is_empty() {
                     continue;
                 }
                 let name = name_of(key, &m.name);
                 let vars: BTreeMap<String, Type> =
                     [("Self".to_owned(), Type::named("$Self"))].into();
-                let mut f = m.clone();
                 f.name = name.clone();
                 f.generics = std::iter::once(Generic {
                     name: "$Self".into(),
@@ -584,7 +582,7 @@ impl Elaborator {
                 // A declaration only: the checker types calls by the
                 // signature, and stubs never reach a World.
                 f.body = None;
-                let f = self.spans.relocate_value(&f, true);
+                let f = self.spans.relocate_value(f, true);
                 self.spans
                     .stubs
                     .borrow_mut()
@@ -930,7 +928,7 @@ impl Elaborator {
         for (origin, f) in std::mem::take(&mut m.clones) {
             instances.insert(f.name.clone(), origin);
             items.push(Item::Function(Box::new(
-                self.spans.relocate_value(&f, false),
+                self.spans.relocate_value(f, false),
             )));
         }
         drop(instances);
@@ -1075,7 +1073,7 @@ impl Elaborator {
             span: call,
         });
         f.span = 0..next;
-        thunks.push(self.spans.relocate_value(&f, true));
+        thunks.push(self.spans.relocate_value(f, true));
         name
     }
 

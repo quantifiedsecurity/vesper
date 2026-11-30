@@ -55,11 +55,20 @@ visit_fields!(AssocTypeBinding, span);
 visit_fields!(TraitRef, span);
 visit_fields!(WhereClause, span, trait_ref);
 visit_fields!(Conformance, span, trait_ref, where_clauses, assoc, methods);
+visit_fields!(TypeAlias, span);
 visit_fields!(UseDecl, span, names);
 visit_fields!(UseName, span);
 visit_fields!(ModelUse, span, scope);
 visit_fields!(TraitBoundSyntax, span, trait_ref);
-visit_fields!(Module, items, sugar_origins, model_uses, trait_bounds, uses);
+visit_fields!(
+    Module,
+    items,
+    type_aliases,
+    sugar_origins,
+    model_uses,
+    trait_bounds,
+    uses
+);
 visit_fields!(Arg, expr);
 visit_fields!(Clause, pats, body);
 

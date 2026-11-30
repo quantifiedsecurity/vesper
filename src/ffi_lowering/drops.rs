@@ -46,23 +46,9 @@ pub fn drop_function(ty: &Type) -> Option<String> {
 /// One past the largest source span end in `module`: generated functions
 /// are parsed at offsets beyond it, so their expression spans (the keys of
 /// the checker's type table) never meet a source expression's.
-pub(super) fn span_base(module: &Module) -> usize {
-    fn visit(v: &serde_json::Value, max: &mut usize) {
-        match v {
-            serde_json::Value::Object(m) => {
-                if let Some(e) = m.get("end").and_then(serde_json::Value::as_u64) {
-                    *max = (*max).max(e as usize);
-                }
-                m.values().for_each(|v| visit(v, max));
-            }
-            serde_json::Value::Array(a) => a.iter().for_each(|v| visit(v, max)),
-            _ => {}
-        }
-    }
+pub(super) fn span_base(module: &mut Module) -> usize {
     let mut max = 0;
-    if let Ok(v) = serde_json::to_value(module) {
-        visit(&v, &mut max);
-    }
+    module.visit_spans(&mut |span| max = max.max(span.end));
     max + 1
 }
 
@@ -610,5 +596,19 @@ impl DropCallees {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_drops_start_after_trailing_type_alias() {
+        let source = "fn main() -> u64 { 0 }\ntype Word = u64;";
+        let mut parsed = crate::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let expected = parsed.module.type_aliases[0].span.end + 1;
+        assert_eq!(span_base(&mut parsed.module), expected);
     }
 }
