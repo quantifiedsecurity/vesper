@@ -212,7 +212,7 @@ impl Enc {
                 PatternKind::Constructor { fields, .. } => {
                     fields.iter().for_each(|(_, p)| names(p, out));
                 }
-                PatternKind::Wild | PatternKind::Literal(_) => {}
+                PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
             }
         }
         // A whole-value binding (`let x = v`), else 0.

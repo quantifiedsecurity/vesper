@@ -161,6 +161,11 @@ impl Dump {
             PatternKind::Wild => self.line(d, &format!("P _{s}")),
             PatternKind::Bind(n) => self.line(d, &format!("P bind {}{s}", q(n))),
             PatternKind::Literal(l) => self.line(d, &format!("P lit {}{s}", lit(l))),
+            PatternKind::Range { first, last } => {
+                self.line(d, &format!("P range{s}"));
+                self.pat(first, d + 1);
+                self.pat(last, d + 1);
+            }
             PatternKind::Tuple(ps) => {
                 self.line(d, &format!("P tuple{s}"));
                 for p in ps {

@@ -155,7 +155,7 @@ impl<'a> Walk<'a> {
                     self.bind(p, t);
                 }
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
     }
     /// The type of field `field` (position `i`) of constructor `name` of a

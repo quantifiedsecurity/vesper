@@ -5014,6 +5014,9 @@ impl Checker<'_> {
                 };
                 self.expect_type(ty, &lt, p.span.clone());
             }
+            PatternKind::Range { first, last } => {
+                self.check_pattern_range(first, last, ty, p.span.clone());
+            }
             PatternKind::Tuple(ps) => {
                 if let Type::Tuple(ts) = ty {
                     if ps.len() != ts.len() {
@@ -5094,6 +5097,41 @@ impl Checker<'_> {
             }
         }
     }
+    fn check_pattern_range(&mut self, first: &Pattern, last: &Pattern, ty: &Type, span: Span) {
+        use crate::numeric::{IntegerKind, default_type, wide::compare};
+        let Some(kind) = IntegerKind::from_type(&default_type(ty)) else {
+            if *ty != Type::Infer {
+                self.error("E0211", "range patterns require an integer value", span);
+            }
+            return;
+        };
+        let bound = |this: &mut Self, pattern: &Pattern| {
+            let value = pattern.integer_value();
+            if value.is_none() {
+                this.error(
+                    "E0211",
+                    "range bound must be an integer literal or folded constant",
+                    pattern.span.clone(),
+                );
+            } else if value.is_some_and(|v| !v.fits(kind))
+                || pattern.integer_kind.is_some_and(|k| k != kind)
+            {
+                this.error(
+                    "E0211",
+                    format!("range bound must fit {}", kind.name()),
+                    pattern.span.clone(),
+                );
+                return None;
+            }
+            value
+        };
+        if let (Some(a), Some(b)) = (bound(self, first), bound(self, last))
+            && compare(kind, a.pattern, b.pattern).is_gt()
+        {
+            self.error("E0211", "range start exceeds its end", span);
+        }
+    }
+
     fn irrefutable(&self, p: &Pattern, t: &Type) -> bool {
         matrix_covered(self.world, &[vec![p.clone()]], std::slice::from_ref(t), 0)
     }

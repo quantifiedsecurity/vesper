@@ -167,6 +167,11 @@ impl Dump {
                     .unwrap_or_default();
                 self.line(d, &format!("P lit {}{ty}{s}", lit(l)))
             }
+            PatternKind::Range { first, last } => {
+                self.line(d, &format!("P range{s}"));
+                self.pat(first, d + 1);
+                self.pat(last, d + 1);
+            }
             PatternKind::Tuple(ps) => {
                 self.line(d, &format!("P tuple{s}"));
                 for p in ps {

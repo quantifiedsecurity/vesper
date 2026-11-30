@@ -750,7 +750,7 @@ fn pattern_binds(p: &Pattern, out: &mut BTreeSet<String>) {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().for_each(|(_, p)| pattern_binds(p, out))
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 
@@ -1177,7 +1177,7 @@ impl Rename<'_> {
             PatternKind::Constructor { fields, .. } => {
                 fields.iter_mut().for_each(|(_, p)| self.pattern(p))
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
     }
     fn args(&self, args: &mut [Argument]) {

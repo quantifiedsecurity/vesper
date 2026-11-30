@@ -736,6 +736,16 @@ pub struct Pattern {
     pub float_kind: Option<crate::numeric::FloatKind>,
 }
 impl Pattern {
+    /// The exact integer value of a literal pattern.
+    pub fn integer_value(&self) -> Option<crate::numeric::wide::Exact> {
+        use crate::numeric::{IntegerKind, wide::Exact};
+        match &self.kind {
+            PatternKind::Literal(Literal::Int(n)) => Some(Exact::from_i128(*n)),
+            PatternKind::Literal(Literal::WideInt(n)) => Some(Exact::of(IntegerKind::U128, *n)),
+            _ => None,
+        }
+    }
+
     pub fn literal_kind_name(&self) -> Option<&'static str> {
         self.integer_kind
             .map(crate::numeric::IntegerKind::name)
@@ -752,6 +762,10 @@ pub enum PatternKind {
         name: String,
         fields: Vec<(String, Pattern)>,
         named: bool,
+    },
+    Range {
+        first: Box<Pattern>,
+        last: Box<Pattern>,
     },
 }
 

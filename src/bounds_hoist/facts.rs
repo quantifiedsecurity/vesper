@@ -967,7 +967,7 @@ fn single_bindings(f: &FunctionIr) -> BTreeSet<String> {
             PatternKind::Constructor { fields, .. } => {
                 fields.iter().for_each(|(_, p)| names(p, out));
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
     }
     let mut count: BTreeMap<String, usize> = BTreeMap::new();

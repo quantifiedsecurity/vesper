@@ -2919,6 +2919,17 @@ fn bind_pattern(p: &Pattern, value: &Value, env: &mut Env) -> bool {
             (Literal::String(a), Value::String(b)) => a == b,
             _ => false,
         },
+        PatternKind::Range { first, last } => {
+            if let (Some(a), Some(b), Some((kind, v))) =
+                (first.integer_value(), last.integer_value(), exact_of(value))
+            {
+                use crate::numeric::wide::compare;
+                !compare(kind, v.pattern, a.pattern).is_lt()
+                    && !compare(kind, v.pattern, b.pattern).is_gt()
+            } else {
+                false
+            }
+        }
         PatternKind::Tuple(ps) => {
             if let Value::Tuple(vs) = value {
                 ps.len() == vs.len() && ps.iter().zip(vs).all(|(p, v)| bind_pattern(p, v, env))

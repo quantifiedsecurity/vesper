@@ -1131,7 +1131,7 @@ impl Walker<'_> {
                 }
                 Ok(())
             }
-            PatternKind::Wild | PatternKind::Literal(_) => Ok(()),
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
     fn args(&mut self, args: &[Arg], params: &[Param], default: Pass) -> Result<(), Unavailable> {

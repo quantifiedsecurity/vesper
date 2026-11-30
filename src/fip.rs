@@ -263,7 +263,10 @@ fn pattern_mentions_box(p: &Pattern) -> bool {
             matches!(name.as_str(), "Box" | "Box::Box")
                 || fields.iter().any(|(_, sub)| pattern_mentions_box(sub))
         }
-        PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => false,
+        PatternKind::Wild
+        | PatternKind::Bind(_)
+        | PatternKind::Literal(_)
+        | PatternKind::Range { .. } => false,
     }
 }
 
@@ -453,7 +456,10 @@ pub fn pattern_box_slots(world: &World, pat: &Pattern, ty: &Type) -> Vec<(Vec<St
                     }
                 }
             }
-            PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => {}
+            PatternKind::Wild
+            | PatternKind::Bind(_)
+            | PatternKind::Literal(_)
+            | PatternKind::Range { .. } => {}
         }
     }
     let mut out = vec![];
@@ -708,7 +714,10 @@ fn pattern_has_box_pattern(world: &World, p: &Pattern) -> bool {
         PatternKind::Constructor { fields, .. } => fields
             .iter()
             .any(|(_, sub)| pattern_has_box_pattern(world, sub)),
-        PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => false,
+        PatternKind::Wild
+        | PatternKind::Bind(_)
+        | PatternKind::Literal(_)
+        | PatternKind::Range { .. } => false,
     }
 }
 
@@ -1013,7 +1022,7 @@ impl<'a> FipChecker<'a> {
                     }
                 }
             }
-            PatternKind::Literal(_) => {}
+            PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
     }
 
@@ -1686,7 +1695,7 @@ fn pattern_bound_names(p: &Pattern, out: &mut BTreeSet<String>) {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().for_each(|(_, p)| pattern_bound_names(p, out));
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 
@@ -1739,7 +1748,7 @@ fn bind_drop_slots(
                 }
             }
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 
@@ -2949,7 +2958,7 @@ pub fn seq_drop_plan(world: &World, f: &crate::ir::FunctionIr) -> BTreeMap<Strin
             PatternKind::Constructor { fields, .. } => {
                 fields.iter().for_each(|(_, p)| pattern_names(p, out));
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
     }
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
@@ -3362,7 +3371,7 @@ pub fn replace_drops(
                     PatternKind::Constructor { fields, .. } => {
                         fields.iter().for_each(|(_, p)| collect(p, out));
                     }
-                    PatternKind::Wild | PatternKind::Literal(_) => {}
+                    PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
                 }
             }
             collect(pattern, &mut names);

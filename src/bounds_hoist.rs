@@ -662,7 +662,7 @@ fn binds(pattern: &crate::ast::Pattern, name: &str) -> bool {
         PatternKind::Bind(n) => n == name,
         PatternKind::Tuple(ps) => ps.iter().any(|p| binds(p, name)),
         PatternKind::Constructor { fields, .. } => fields.iter().any(|(_, p)| binds(p, name)),
-        PatternKind::Wild | PatternKind::Literal(_) => false,
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => false,
     }
 }
 

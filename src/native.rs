@@ -674,7 +674,7 @@ fn bound_names(p: &Pattern, out: &mut BTreeSet<String>) {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().for_each(|(_, p)| bound_names(p, out))
         }
-        PatternKind::Wild | PatternKind::Literal(_) => {}
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
     }
 }
 fn fail_only(world: &World, f: &Function) -> bool {
@@ -4324,7 +4324,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 Ok(())
             }
-            PatternKind::Literal(_) => Ok(()),
+            PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
@@ -6747,7 +6747,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 Ok(())
             }
-            PatternKind::Literal(_) => Ok(()),
+            PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
             PatternKind::Tuple(ps) => {
                 if ps.is_empty() {
                     return Ok(());
@@ -6876,6 +6876,39 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 Literal::ByteString(_) => return Err("byte string pattern".into()),
             },
+            PatternKind::Range { first, last } => {
+                use crate::numeric::{IntegerKind, default_type};
+                let kind = IntegerKind::from_type(&default_type(ty))
+                    .ok_or("range pattern needs an integer type")?;
+                let low = first.integer_value().ok_or("invalid range start")?;
+                let high = last.integer_value().ok_or("invalid range end")?;
+                let (ge, le) = if kind.signed() {
+                    (
+                        IntCC::SignedGreaterThanOrEqual,
+                        IntCC::SignedLessThanOrEqual,
+                    )
+                } else {
+                    (
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        IntCC::UnsignedLessThanOrEqual,
+                    )
+                };
+                let vt = self.b.func.dfg.value_type(value);
+                let (low, high) = if vt == types::I128 {
+                    (
+                        self.wide_const(low.pattern as i128),
+                        self.wide_const(high.pattern as i128),
+                    )
+                } else {
+                    (
+                        self.b.ins().iconst(vt, low.pattern as i64),
+                        self.b.ins().iconst(vt, high.pattern as i64),
+                    )
+                };
+                let floor = self.b.ins().icmp(ge, value, low);
+                let ceiling = self.b.ins().icmp(le, value, high);
+                self.pattern_and(floor, ceiling)
+            }
             PatternKind::Tuple(ps) => {
                 let layout = Layout::of(self.world, ty)?;
                 let LayoutKind::Product(fs) = layout.kind else {

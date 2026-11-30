@@ -212,7 +212,7 @@ impl<'a> Collector<'a> {
     ) {
         match &p.kind {
             PatternKind::Bind(name) => self.bind(name, &p.span, ty, bounds, bindings),
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
             PatternKind::Tuple(ps) => {
                 for (i, q) in ps.iter().enumerate() {
                     let t = match ty {

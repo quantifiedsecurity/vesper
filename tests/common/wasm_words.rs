@@ -135,6 +135,12 @@ impl Sec<'_> {
                 self.out.extend([2, a, b]);
                 self.literal(l);
             }
+            PatternKind::Range { first, last } => {
+                const RANGE: u64 = 5;
+                self.out.extend([RANGE, a, b]);
+                self.pattern(first);
+                self.pattern(last);
+            }
             PatternKind::Tuple(ps) => {
                 self.out.extend([3, a, b, ps.len() as u64]);
                 for c in ps {

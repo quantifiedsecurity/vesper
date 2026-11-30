@@ -1895,7 +1895,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
         Ok(())
     }
@@ -3067,6 +3067,26 @@ impl<'l, 'a> Emit<'l, 'a> {
                     }
                 }
             }
+            PatternKind::Range { first, last } => {
+                layout::shape(self.l.world, ty)?;
+                let kind = IntegerKind::from_type(&crate::numeric::default_type(ty))
+                    .ok_or_else(|| WasmError::Invalid(format!("range pattern on {ty}")))?;
+                let first = first
+                    .integer_value()
+                    .ok_or_else(|| WasmError::Invalid("invalid range start".into()))?;
+                let last = last
+                    .integer_value()
+                    .ok_or_else(|| WasmError::Invalid("invalid range end".into()))?;
+                self.code.extend([
+                    I::LocalGet(v),
+                    I::I64Const(first.pattern as i64),
+                    if kind.signed() { I::I64GeS } else { I::I64GeU },
+                    I::LocalGet(v),
+                    I::I64Const(last.pattern as i64),
+                    if kind.signed() { I::I64LeS } else { I::I64LeU },
+                    I::I32And,
+                ]);
+            }
             PatternKind::Tuple(ps) => {
                 let Type::Tuple(ts) = crate::numeric::default_type(ty) else {
                     return Err(WasmError::Invalid(format!("tuple pattern on {ty}")));
@@ -3142,7 +3162,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                     self.bind(p, x, &t)?;
                 }
             }
-            PatternKind::Wild | PatternKind::Literal(_) => {}
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
         }
         Ok(())
     }

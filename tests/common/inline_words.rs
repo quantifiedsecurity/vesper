@@ -387,6 +387,12 @@ impl<'w> Enc<'w> {
                     self.pattern(p);
                 }
             }
+            PatternKind::Range { first, last } => {
+                const RANGE: u64 = 5;
+                self.put(RANGE);
+                self.pattern(first);
+                self.pattern(last);
+            }
             PatternKind::Literal(l) => {
                 self.put(4);
                 self.literal(l);
@@ -1081,6 +1087,10 @@ impl Reader<'_> {
                     named,
                 }
             }
+            5 => PatternKind::Range {
+                first: Box::new(self.pattern()),
+                last: Box::new(self.pattern()),
+            },
             _ => {
                 self.at += 3;
                 let o = self.next();
@@ -1349,6 +1359,11 @@ fn dump_pattern(o: &mut String, t: &Tables, p: &Pattern) {
                 o.push(',');
             }
             o.push('}');
+        }
+        PatternKind::Range { first, last } => {
+            dump_pattern(o, t, first);
+            o.push_str("..=");
+            dump_pattern(o, t, last);
         }
         PatternKind::Literal(l) => {
             write!(o, "#{}", t.opaque_of(&format!("lit {l:?}"))).unwrap();

@@ -315,7 +315,8 @@ fn encode_pattern(e: &mut Enc, p: &Pattern, out: &mut Vec<u64>) {
         PatternKind::Bind(_) => out.push(1),
         PatternKind::Literal(Literal::Bool(true)) => out.push(2),
         PatternKind::Literal(Literal::Bool(false)) => out.push(3),
-        PatternKind::Literal(_) => out.push(4),
+        // Coverage treats every integer interval as refutable.
+        PatternKind::Literal(_) | PatternKind::Range { .. } => out.push(4),
         PatternKind::Tuple(ps) => {
             out.extend([5, ps.len() as u64]);
             for p in ps {

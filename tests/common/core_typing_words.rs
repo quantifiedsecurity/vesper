@@ -177,6 +177,12 @@ fn encode_pattern(e: &mut Enc, p: &Pattern, out: &mut Vec<u64>) {
                 out.extend(wide_words(neg, magnitude));
             }
         }
+        PatternKind::Range { first, last } => {
+            const RANGE: u64 = 7;
+            out.extend([RANGE, s, t]);
+            encode_pattern(e, first, out);
+            encode_pattern(e, last, out);
+        }
         PatternKind::Tuple(ps) => {
             out.extend([5, s, t, ps.len() as u64]);
             for p in ps {

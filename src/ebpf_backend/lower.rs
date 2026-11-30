@@ -1128,7 +1128,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
         span: &Span,
     ) -> Result<(), EbpfBackendError> {
         match &pattern.kind {
-            PatternKind::Wild | PatternKind::Literal(_) => Ok(()),
+            PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
             PatternKind::Bind(name) => {
                 let Some(&(slot, r)) = self.locals.get(name) else {
                     return Err(self.err(
@@ -1222,6 +1222,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             let some = name.rsplit("::").next() == Some("Some");
                             let lit = match fields.first().map(|(_, p)| &p.kind) {
                                 Some(PatternKind::Literal(l)) => Some(literal(l)),
+                                Some(PatternKind::Range { .. }) => {
+                                    return Err(self.err(
+                                        rules::OPERATION,
+                                        Some(&pat.span),
+                                        "nested integer range pattern",
+                                    ));
+                                }
                                 _ => None,
                             };
                             match (some, lit) {
@@ -1251,6 +1258,28 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             })?;
                             self.mov_imm(Reg::R2, tag);
                             self.asm.jmp(JmpOp::Eq, Reg::R1, Reg::R2, target);
+                        }
+                        (PatternKind::Range { first, last }, Repr::Scalar(_)) => {
+                            let end = |p: &Pattern| {
+                                p.integer_value()
+                                    .map(|value| value.pattern as i64)
+                                    .ok_or_else(|| {
+                                        self.err(
+                                            rules::OPERATION,
+                                            Some(&p.span),
+                                            "integer range endpoint",
+                                        )
+                                    })
+                            };
+                            let (low, high) = (end(first)?, end(last)?);
+                            let next = self.asm.label();
+                            self.mov_imm(Reg::R2, low);
+                            self.asm
+                                .jmp(compare("<", r).unwrap(), Reg::R1, Reg::R2, next);
+                            self.mov_imm(Reg::R2, high);
+                            self.asm
+                                .jmp(compare("<=", r).unwrap(), Reg::R1, Reg::R2, target);
+                            self.bind_label(next)?;
                         }
                         (PatternKind::Literal(l), Repr::Scalar(_)) => {
                             self.mov_imm(Reg::R2, literal(l));

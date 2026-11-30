@@ -711,7 +711,7 @@ fn pattern_binds(p: &Pattern) -> Vec<String> {
         PatternKind::Constructor { fields, .. } => {
             fields.iter().flat_map(|(_, p)| pattern_binds(p)).collect()
         }
-        PatternKind::Wild | PatternKind::Literal(_) => vec![],
+        PatternKind::Wild | PatternKind::Literal(_) | PatternKind::Range { .. } => vec![],
     }
 }
 

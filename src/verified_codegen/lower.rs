@@ -1119,9 +1119,9 @@ impl FnLower<'_> {
                 }
                 self.copy(dst, src, words)
             }
-            PatternKind::Literal(_) if tested => Ok(()),
-            PatternKind::Literal(_) => {
-                Err(self.err(Unsupported::Match, "refutable literal pattern in a binding"))
+            PatternKind::Literal(_) | PatternKind::Range { .. } if tested => Ok(()),
+            PatternKind::Literal(_) | PatternKind::Range { .. } => {
+                Err(self.err(Unsupported::Match, "refutable pattern in a binding"))
             }
             PatternKind::Tuple(_) | PatternKind::Constructor { .. } => {
                 if let PatternKind::Constructor { name, .. } = &p.kind
@@ -1153,21 +1153,22 @@ impl FnLower<'_> {
         ty: &Type,
         fail: Label,
     ) -> Result<(), VerifiedError> {
-        let check = |this: &mut Self, kind: Kind, word: u64| -> Result<(), VerifiedError> {
-            let tmp = this.alloc(2)?;
-            this.push(Lir::Const { dst: tmp, word })?;
-            this.push(Lir::Compare {
-                cond: Cond::Eq,
-                kind,
-                dst: tmp + 1,
-                a: src,
-                b: tmp,
-            })?;
-            this.push(Lir::BranchZero {
-                cond: tmp + 1,
-                target: fail,
-            })
-        };
+        let check =
+            |this: &mut Self, kind: Kind, cond: Cond, word: u64| -> Result<(), VerifiedError> {
+                let tmp = this.alloc(2)?;
+                this.push(Lir::Const { dst: tmp, word })?;
+                this.push(Lir::Compare {
+                    cond,
+                    kind,
+                    dst: tmp + 1,
+                    a: src,
+                    b: tmp,
+                })?;
+                this.push(Lir::BranchZero {
+                    cond: tmp + 1,
+                    target: fail,
+                })
+            };
         match &p.kind {
             PatternKind::Wild | PatternKind::Bind(_) => Ok(()),
             PatternKind::Literal(Literal::Int(n)) => {
@@ -1179,9 +1180,9 @@ impl FnLower<'_> {
                     // A literal outside the type never matches.
                     return self.push(Lir::Jump(fail));
                 }
-                check(self, kind, *n as u64)
+                check(self, kind, Cond::Eq, *n as u64)
             }
-            PatternKind::Literal(Literal::Bool(b)) => check(self, Kind::Bool, *b as u64),
+            PatternKind::Literal(Literal::Bool(b)) => check(self, Kind::Bool, Cond::Eq, *b as u64),
             PatternKind::Literal(Literal::Float(_)) => {
                 Err(self.err(Unsupported::Float, "float pattern"))
             }
@@ -1190,10 +1191,22 @@ impl FnLower<'_> {
             }
             #[allow(unreachable_patterns)]
             PatternKind::Literal(_) => Err(self.err(Unsupported::Match, "literal pattern")),
+            PatternKind::Range { first, last } => {
+                let s = shape(self.world, ty, &self.f.name)?;
+                let kind = kind_of(&s, &self.f.name, "integer range pattern")?;
+                let low = first
+                    .integer_value()
+                    .ok_or_else(|| VerifiedError::Invalid("range start".into()))?;
+                let high = last
+                    .integer_value()
+                    .ok_or_else(|| VerifiedError::Invalid("range end".into()))?;
+                check(self, kind, Cond::Ge, low.pattern as u64)?;
+                check(self, kind, Cond::Le, high.pattern as u64)
+            }
             PatternKind::Tuple(_) | PatternKind::Constructor { .. } => {
                 let (tag, parts) = self.parts(p, ty)?;
                 if let Some(tag) = tag {
-                    check(self, Kind::U64, tag)?;
+                    check(self, Kind::U64, Cond::Eq, tag)?;
                 }
                 for (p, offset, t) in parts {
                     self.test(p, src + offset, &t, fail)?;

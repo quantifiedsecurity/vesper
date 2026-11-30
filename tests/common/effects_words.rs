@@ -51,7 +51,7 @@ impl Ast {
         let (kind, a, b, c) = match &p.kind {
             PatternKind::Wild => (1, 0, 0, 0),
             PatternKind::Bind(n) => (2, enc.name(n), 0, 0),
-            PatternKind::Literal(_) => (3, 0, 0, 0),
+            PatternKind::Literal(_) | PatternKind::Range { .. } => (3, 0, 0, 0),
             PatternKind::Tuple(ps) => {
                 let ids: Vec<u64> = ps.iter().map(|p| self.pat(enc, p)).collect();
                 let n = ids.len() as u64;
