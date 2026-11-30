@@ -20,6 +20,7 @@ const MESSAGE_FIELD: u64 = 2;
 const MESSAGE_NESTED: u64 = 3;
 const MESSAGE_EXTENSION: u64 = 6;
 const MESSAGE_ONEOF: u64 = 8;
+const ONEOF_NAME: u64 = 1;
 const FIELD_NAME: u64 = 1;
 const FIELD_NUMBER: u64 = 3;
 const FIELD_LABEL: u64 = 4;
@@ -76,6 +77,15 @@ pub copy struct DescriptorField {
     pub descriptor: ByteRange,
     pub oneof_index: Option[u64],
     pub proto3_optional: bool,
+}
+
+pub copy struct DescriptorOneof {
+    pub parent: u32,
+    pub index: u64,
+    // Absolute byte range of the oneof name in the descriptor set.
+    pub name: ByteRange,
+    pub member_count: u64,
+    pub synthetic: bool,
 }
 
 pub copy struct DescriptorLimits {
@@ -681,7 +691,144 @@ pub fn read_descriptor_fields(
     Option::Some(result)
 }
 
-fn rpc_text(
+// Read named oneof groups and validate synthetic optional membership. The
+// message graph must come from the same descriptor bytes.
+pub fn read_descriptor_oneofs(
+    in data: Slice[u8],
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_fields: u64,
+    max_oneofs: u64
+) -> Option[ChunkSeq[DescriptorOneof]] {
+    let members = match read_descriptor_fields(in data, in graph, limits, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut result = ChunkSeq::new[DescriptorOneof]();
+    let mut parent: u32 = 0;
+    let mut member_index: u64 = 0;
+    let mut work = limits.max_name_lookups;
+    for message in graph.messages.as_slice() {
+        let first = result.len();
+        if !append_oneof_declarations(
+            in data,
+            message.descriptor,
+            parent,
+            limits,
+            max_oneofs,
+            inout result,
+            inout work
+        ) {
+            return Option::None;
+        }
+        while member_index < members.len() {
+            let member = match members.try_get(member_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if member.parent != parent {
+                break;
+            }
+            member_index = wrapping_add(member_index, 1);
+            match member.oneof_index {
+                Option::Some(index) => {
+                    let slot = wrapping_add(first, index);
+                    let mut group = match result.try_get(slot) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    group.member_count = wrapping_add(group.member_count, 1);
+                    group.synthetic = group.synthetic || member.proto3_optional;
+                    if !result.try_set(slot, group) {
+                        return Option::None;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        let mut synthetic_seen = false;
+        for index in first..result.len() {
+            let group = match result.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if group.synthetic {
+                if group.member_count != 1 {
+                    return Option::None;
+                }
+                synthetic_seen = true;
+            } else if synthetic_seen {
+                return Option::None;
+            }
+        }
+        parent = wrapping_add(parent, 1);
+    }
+    Option::Some(result)
+}
+
+fn append_oneof_declarations(
+    in data: Slice[u8],
+    message: ByteRange,
+    parent: u32,
+    limits: DescriptorLimits,
+    max_oneofs: u64,
+    inout result: ChunkSeq[DescriptorOneof],
+    inout work: u64
+) -> bool {
+    let bytes = data[message.start..message.end];
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let first = result.len();
+    for item in record.as_slice() {
+        if item.number != MESSAGE_ONEOF {
+            continue;
+        }
+        if result.len() >= max_oneofs {
+            return false;
+        }
+        let range = match payload(in bytes, item, message.start) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let group = match fields(in data[range.start..range.end], limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let name = match descriptor_text(in data, in group.as_slice(), range, ONEOF_NAME) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !valid_name(in data[name.start..name.end], false) {
+            return false;
+        }
+        for index in first..result.len() {
+            if work == 0 {
+                return false;
+            }
+            work = wrapping_sub(work, 1);
+            let prior = match result.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if data[prior.name.start..prior.name.end].eq(in data[name.start..name.end]) {
+                return false;
+            }
+        }
+        let index = wrapping_sub(result.len(), first);
+        result.push(DescriptorOneof {
+            parent: parent,
+            index: index,
+            name: name,
+            member_count: 0,
+            synthetic: false
+        });
+    }
+    true
+}
+
+fn descriptor_text(
     in data: Slice[u8],
     in record: Slice[RawField],
     descriptor: ByteRange,
@@ -733,18 +880,18 @@ fn rpc_method(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let name = match rpc_text(in data, in record.as_slice(), descriptor, METHOD_NAME) {
+    let name = match descriptor_text(in data, in record.as_slice(), descriptor, METHOD_NAME) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
     if !valid_name(in data[name.start..name.end], false) {
         return Option::None;
     }
-    let input = match rpc_text(in data, in record.as_slice(), descriptor, METHOD_INPUT) {
+    let input = match descriptor_text(in data, in record.as_slice(), descriptor, METHOD_INPUT) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let output = match rpc_text(in data, in record.as_slice(), descriptor, METHOD_OUTPUT) {
+    let output = match descriptor_text(in data, in record.as_slice(), descriptor, METHOD_OUTPUT) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -792,7 +939,7 @@ fn rpc_service(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let name = match rpc_text(in data, in record.as_slice(), descriptor, SERVICE_NAME) {
+    let name = match descriptor_text(in data, in record.as_slice(), descriptor, SERVICE_NAME) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -905,6 +1052,89 @@ pub fn read_descriptor_services(
 
 test {
     use self::proto_bytes::{write_field};
+
+    fn valid_oneofs() -> ChunkSeq[u8] {
+        let mut result = ChunkSeq::new[u8]();
+        result.extend(
+            in "\x0a\x32\x22\x30\x0a\x01\x4d\x12\x0b\x0a\x01\x61\x18\x01\x20\x01\x28\x05\x48\x00\x12\x0e\x0a\x01\x62\x18\x02\x20\x01\x28\x05\x48\x01"
+                .as_bytes()
+        );
+        result.push(136);
+        result.extend(
+            in "\x01\x01\x42\x08\x0a\x06\x73\x65\x6c\x65\x63\x74\x42\x04\x0a\x02\x5f\x62".as_bytes()
+        );
+        result
+    }
+
+    fn unordered_oneofs() -> ChunkSeq[u8] {
+        let mut result = ChunkSeq::new[u8]();
+        result.extend(
+            in "\x0a\x32\x22\x30\x0a\x01\x4d\x12\x0b\x0a\x01\x61\x18\x01\x20\x01\x28\x05\x48\x01\x12\x0e\x0a\x01\x62\x18\x02\x20\x01\x28\x05\x48\x00"
+                .as_bytes()
+        );
+        result.push(136);
+        result.extend(
+            in "\x01\x01\x42\x04\x0a\x02\x5f\x62\x42\x08\x0a\x06\x73\x65\x6c\x65\x63\x74".as_bytes()
+        );
+        result
+    }
+
+    fn shared_optional_oneof() -> ChunkSeq[u8] {
+        let mut result = ChunkSeq::new[u8]();
+        result.extend(
+            in "\x0a\x32\x22\x30\x0a\x01\x4d\x12\x0b\x0a\x01\x61\x18\x01\x20\x01\x28\x05\x48\x01\x12\x0e\x0a\x01\x62\x18\x02\x20\x01\x28\x05\x48\x01"
+                .as_bytes()
+        );
+        result.push(136);
+        result.extend(
+            in "\x01\x01\x42\x08\x0a\x06\x73\x65\x6c\x65\x63\x74\x42\x04\x0a\x02\x5f\x62".as_bytes()
+        );
+        result
+    }
+
+    fn oneofs(in data: Slice[u8], total: u64) -> Option[ChunkSeq[DescriptorOneof]] {
+        let graph = match read_descriptor_graph(in data, budget()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        read_descriptor_oneofs(in data, in graph, budget(), 2, total)
+    }
+
+    fn test_distinguishes_real_and_synthetic_oneofs() -> bool {
+        let fixture = valid_oneofs();
+        let input = fixture.as_slice();
+        let groups = match oneofs(in input, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first = match groups.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let second = match groups.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        groups.len() == 2
+            && first.parent == 0
+            && second.parent == 0
+            && first.index == 0
+            && second.index == 1
+            && !first.synthetic
+            && second.synthetic
+            && first.member_count == 1
+            && second.member_count == 1
+            && input[first.name.start..first.name.end].eq(in "select".as_bytes())
+            && input[second.name.start..second.name.end].eq(in "_b".as_bytes())
+            && oneofs(in input, 1) == Option::None
+    }
+
+    fn test_rejects_malformed_synthetic_oneofs() -> bool {
+        let unordered = unordered_oneofs();
+        let shared = shared_optional_oneof();
+        oneofs(in unordered.as_slice(), 2) == Option::None
+            && oneofs(in shared.as_slice(), 2) == Option::None
+    }
 
     fn budget() -> DescriptorLimits {
         DescriptorLimits {
