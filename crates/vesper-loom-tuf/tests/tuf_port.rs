@@ -1337,3 +1337,319 @@ fn abba_canonical_json() {
 fn abba_canonical_json_unicode() {
     canonical_abba("canonical_json_unicode", true);
 }
+
+// ---------------------------------------------------------------------------
+// Key decoding: `decode_key` against `tough`'s `Key` and `Key::key_id`.
+
+const KEY_CASES: usize = 20000;
+const KEY_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const PEM_LINE_COLS: usize = 64;
+const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const DER_SEQUENCE: u8 = 0x30;
+const DER_OID: u8 = 0x06;
+const DER_NULL: u8 = 0x05;
+const DER_BIT_STRING: u8 = 0x03;
+const DER_SHORT_MAX: usize = 127;
+const DER_LEN_BYTE_MASK: usize = 0xff;
+const DER_LEN_BYTE_BITS: usize = 8;
+const DER_LONG_1: u8 = 0x81;
+const DER_LONG_2: u8 = 0x82;
+
+fn der_len(n: usize, style: u8) -> Vec<u8> {
+    match style {
+        // Non-minimal one-byte long form, then a two-byte form.
+        1 if n <= DER_LEN_BYTE_MASK => vec![DER_LONG_1, n as u8],
+        2 => vec![
+            DER_LONG_2,
+            (n >> DER_LEN_BYTE_BITS) as u8,
+            (n & DER_LEN_BYTE_MASK) as u8,
+        ],
+        _ if n <= DER_SHORT_MAX => vec![n as u8],
+        _ if n <= DER_LEN_BYTE_MASK => vec![DER_LONG_1, n as u8],
+        _ => vec![
+            DER_LONG_2,
+            (n >> DER_LEN_BYTE_BITS) as u8,
+            (n & DER_LEN_BYTE_MASK) as u8,
+        ],
+    }
+}
+
+fn der_tlv(tag: u8, body: &[u8], style: u8) -> Vec<u8> {
+    let mut v = vec![tag];
+    v.extend(der_len(body.len(), style));
+    v.extend_from_slice(body);
+    v
+}
+
+fn spki(alg_oid: &[u8], param_oid: Option<&[u8]>, key: &[u8], style: u8) -> Vec<u8> {
+    let mut alg = der_tlv(DER_OID, alg_oid, 0);
+    alg.extend(match param_oid {
+        Some(oid) => der_tlv(DER_OID, oid, 0),
+        None => der_tlv(DER_NULL, &[], 0),
+    });
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(key);
+    let mut body = der_tlv(DER_SEQUENCE, &alg, 0);
+    body.extend(der_tlv(DER_BIT_STRING, &bits, style));
+    der_tlv(DER_SEQUENCE, &body, style)
+}
+
+fn base64_std(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, b)| a | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                s.push(TABLE[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+fn pem(label: &str, der: &[u8], eol: &str, wrap: bool) -> String {
+    let b64 = base64_std(der);
+    let mut s = format!("-----BEGIN {label}-----{eol}");
+    if wrap {
+        for line in b64.as_bytes().chunks(PEM_LINE_COLS) {
+            s.push_str(std::str::from_utf8(line).unwrap());
+            s.push_str(eol);
+        }
+    } else {
+        s.push_str(&b64);
+        s.push_str(eol);
+    }
+    s.push_str(&format!("-----END {label}-----"));
+    s
+}
+
+fn json_escape(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
+fn key_doc(keytype: &str, scheme: &str, public: &str) -> String {
+    format!(
+        "{{\"keytype\":{},\"scheme\":{},\"keyval\":{{\"public\":{}}}}}",
+        json_escape(keytype),
+        json_escape(scheme),
+        json_escape(public)
+    )
+}
+
+fn mutate_der(rng: &mut Xorshift, der: &mut Vec<u8>) {
+    match rng.below(6) {
+        0 if !der.is_empty() => {
+            let i = rng.below(der.len() as u64) as usize;
+            der[i] ^= 1 << rng.below(8);
+        }
+        1 if !der.is_empty() => {
+            let n = rng.below(der.len() as u64) as usize;
+            der.truncate(n);
+        }
+        2 => der.push(rng.below(256) as u8),
+        3 if der.len() > 1 => {
+            der.remove(rng.below(der.len() as u64) as usize);
+        }
+        _ => {}
+    }
+}
+
+fn key_case(rng: &mut Xorshift, rsa_der: &[u8], ec_point: &[u8], ed_public: &[u8]) -> Vec<u8> {
+    let style = rng.below(5) as u8 % 3;
+    let wrap = rng.below(3) != 0;
+    let eol = ["\n", "\r\n", " "][rng.below(3) as usize];
+    let label = ["PUBLIC KEY", "PUBLIC KEY", "RSA PUBLIC KEY", ""][rng.below(4) as usize];
+    let mut ed = hex::encode(ed_public);
+    if rng.below(4) == 0 {
+        ed = ed.to_uppercase();
+    }
+    if rng.below(8) == 0 {
+        ed.pop();
+    }
+    let mut spki_rsa = spki(OID_RSA_ENCRYPTION, None, rsa_der, style);
+    let mut spki_ec = spki(OID_EC_PUBLIC_KEY, Some(OID_SECP256R1), ec_point, style);
+    if rng.below(3) == 0 {
+        mutate_der(rng, &mut spki_rsa);
+        mutate_der(rng, &mut spki_ec);
+    }
+    if rng.below(10) == 0 {
+        spki_ec = spki(OID_RSA_ENCRYPTION, None, ec_point, style);
+        spki_rsa = spki(OID_EC_PUBLIC_KEY, Some(OID_SECP256R1), rsa_der, style);
+    }
+    let rsa_pem = pem(label, &spki_rsa, eol, wrap);
+    let ec_pem = pem(label, &spki_ec, eol, wrap);
+    let (keytype, scheme, public) = match rng.below(7) {
+        0 => ("ed25519", "ed25519", ed),
+        1 => ("ecdsa", "ecdsa-sha2-nistp256", ec_pem),
+        2 => ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", ec_pem),
+        3 => ("ecdsa", "ecdsa-sha2-nistp256", hex::encode(ec_point)),
+        4 => ("rsa", "rsassa-pss-sha256", rsa_pem),
+        5 => (
+            "rsa",
+            "rsassa-pss-sha256",
+            format!("\u{a0}{rsa_pem}\u{2003}"),
+        ),
+        _ => ("ed25519", "rsassa-pss-sha256", ed),
+    };
+    let mut doc = key_doc(keytype, scheme, &public);
+    match rng.below(14) {
+        0 => doc = doc.replacen("keytype", "keytypx", 1),
+        1 => doc = doc.replacen("\"scheme\"", "\"schema\"", 1),
+        2 => doc = doc.replacen("public", "publik", 1),
+        3 => doc = doc.replacen("keyval", "keyvaI", 1),
+        4 => doc.insert_str(1, "\"extra\":{\"a\":[1,2,{\"b\":null}]},"),
+        5 => doc.insert_str(1, "\"x\":1.5,"),
+        6 => doc = doc.replacen("\"public\"", "\"public\":\"00\",\"public\"", 1),
+        7 => doc = doc.replacen("\"keyval\":{", "\"keyval\":{\"\u{e9}\":2,", 1),
+        8 => {
+            let mut bytes = doc.into_bytes();
+            let i = rng.below(bytes.len() as u64) as usize;
+            bytes[i] = MUTATION_BYTES[rng.below(MUTATION_BYTES.len() as u64) as usize];
+            return bytes;
+        }
+        9 => doc = format!(" {doc} "),
+        10 => doc = doc.replacen("\\n", "\\n\\n", 1),
+        _ => {}
+    }
+    doc.into_bytes()
+}
+
+mod key_reference {
+    use super::*;
+    use tough::schema::key::Key;
+
+    pub fn decode(doc: &[u8]) -> Option<(RoleKeyKind, [u8; KEYID_LEN], Vec<u8>)> {
+        let key: Key = serde_json::from_slice(doc).ok()?;
+        let id: [u8; KEYID_LEN] = key.key_id().ok()?.to_vec().try_into().ok()?;
+        let (kind, public) = match &key {
+            Key::Ed25519 { keyval, .. } => (RoleKeyKind::Ed25519, keyval.public.to_vec()),
+            Key::Ecdsa { keyval, .. } | Key::EcdsaOld { keyval, .. } => {
+                (RoleKeyKind::EcdsaP256, keyval.public.to_vec())
+            }
+            Key::Rsa { keyval, .. } => (RoleKeyKind::RsaPssSha256, keyval.public.to_vec()),
+        };
+        Some((kind, id, public))
+    }
+}
+
+#[test]
+fn decode_key_matches_tough() {
+    let rsa = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let rsa_der = rsa.public_key().as_ref().to_vec();
+    let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let ec_point = ec.public_key().as_ref().to_vec();
+    let ed = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let ed_public = ed.public_key().as_ref().to_vec();
+    let mut rng = Xorshift(KEY_SEED);
+    let (mut accepted, mut diffs) = (0usize, 0usize);
+    for case in 0..KEY_CASES {
+        let doc = key_case(&mut rng, &rsa_der, &ec_point, &ed_public);
+        let expected = key_reference::decode(&doc);
+        let got = vesper_loom_tuf::decode_key(&doc).map(|k| (k.kind, k.id, k.public));
+        if expected.is_some() {
+            accepted += 1;
+        }
+        if expected != got {
+            diffs += 1;
+            if diffs <= 5 {
+                eprintln!(
+                    "case {case}: {}\n  tough {:?}\n  port  {:?}",
+                    String::from_utf8_lossy(&doc),
+                    expected.as_ref().map(|e| (e.0, e.2.len())),
+                    got.as_ref().map(|e| (e.0, e.2.len()))
+                );
+            }
+        }
+    }
+    println!("decode_key cases {KEY_CASES} accepted {accepted} diffs {diffs}");
+    assert_eq!(diffs, 0);
+    assert!(
+        accepted > KEY_CASES / 5,
+        "too few accepted keys: {accepted}"
+    );
+}
+
+const ABBA_KEY_OPS: usize = 8;
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_decode_key() {
+    let rsa = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let ed = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let docs = [
+        key_doc(
+            "rsa",
+            "rsassa-pss-sha256",
+            &pem(
+                "PUBLIC KEY",
+                &spki(OID_RSA_ENCRYPTION, None, rsa.public_key().as_ref(), 0),
+                "\n",
+                true,
+            ),
+        ),
+        key_doc(
+            "ecdsa",
+            "ecdsa-sha2-nistp256",
+            &pem(
+                "PUBLIC KEY",
+                &spki(
+                    OID_EC_PUBLIC_KEY,
+                    Some(OID_SECP256R1),
+                    ec.public_key().as_ref(),
+                    0,
+                ),
+                "\n",
+                true,
+            ),
+        ),
+        key_doc("ed25519", "ed25519", &hex::encode(ed.public_key().as_ref())),
+    ];
+    let run_rust = || {
+        for _ in 0..ABBA_KEY_OPS {
+            for doc in &docs {
+                assert!(black_box(key_reference::decode(black_box(doc.as_bytes()))).is_some());
+            }
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_KEY_OPS {
+            for doc in &docs {
+                assert!(
+                    black_box(vesper_loom_tuf::decode_key(black_box(doc.as_bytes()))).is_some()
+                );
+            }
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs decode_key {}", pairs.join(" "));
+}

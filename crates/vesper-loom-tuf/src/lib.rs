@@ -538,6 +538,39 @@ pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
     }
 }
 
+/// A decoded `keys` entry of root or delegation metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedKey {
+    /// The key id: SHA-256 of the key's canonical JSON.
+    pub id: [u8; KEYID_LEN],
+    pub kind: RoleKeyKind,
+    /// Raw Ed25519 key, uncompressed P-256 point or DER `RSAPublicKey`.
+    pub public: Vec<u8>,
+}
+
+const KEY_DECODE_INVALID: u64 = 0;
+
+/// Decodes one key object (`keytype`, `scheme`, `keyval.public`) with
+/// `@vesper/loom-tuf`: its typed public key and key id, as `tough` reads a
+/// `Key` and computes `Key::key_id`. `None` when `tough` would refuse the
+/// key or could not compute its id.
+pub fn decode_key(key_json: &[u8]) -> Option<DecodedKey> {
+    let mut public = Vec::new();
+    let mut id = Vec::new();
+    let kind = match binding::tuf_decode_key(key_json, &mut public, &mut id) {
+        KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
+        KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
+        KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
+        KEY_DECODE_INVALID => return None,
+        _ => return None,
+    };
+    Some(DecodedKey {
+        id: id.try_into().ok()?,
+        kind,
+        public,
+    })
+}
+
 /// Validates JSON depth, node count, and collection bounds without building a DOM.
 pub fn validate_json_bounds(bytes: &[u8], limits: &Limits) -> Result<(), TufError> {
     bound_json_bytes(bytes, limits, "invalid metadata JSON")

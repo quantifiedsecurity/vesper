@@ -2300,3 +2300,705 @@ pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> 
     }
     CANON_OK
 }
+
+// ---------------------------------------------------------------------------
+// Key decoding: a `keys` entry of root or delegation metadata to its typed
+// verification key and key id, as `tough::schema::key::Key` and `Key::key_id`.
+// The key id is the SHA-256 of the key's canonical JSON; the public key is
+// read from the canonical form (sorted keys, no whitespace), where a member
+// is found by a plain scan. Known gap: U+212A (KELVIN SIGN) inside `public`
+// is NFC-normalized to `K` before the field is read, which `serde_json` does
+// not do; PEM header lines (a blank line inside the PEM body) are refused
+// where `pem` would parse them.
+
+const KEY_DECODE_INVALID: u64 = 0;
+const KD_NONE: u64 = 18446744073709551615;
+const KD_KEYID_BYTES: u64 = 32;
+const KD_ALG_RSA: u64 = 1;
+const KD_ALG_EC: u64 = 2;
+
+const BYTE_EQUALS: u8 = 61;
+const BYTE_UPPER_B: u8 = 66;
+
+const DER_TAG_SEQUENCE: u8 = 48;
+const DER_TAG_OID: u8 = 6;
+const DER_TAG_NULL: u8 = 5;
+const DER_TAG_BIT_STRING: u8 = 3;
+const DER_LONG_LEN_1: u8 = 129;
+const DER_LONG_LEN_2: u8 = 130;
+const DER_LONG_FORM_BIT: u8 = 128;
+const DER_MIN_LONG_1: u64 = 128;
+const DER_MIN_LONG_2: u64 = 256;
+const DER_BYTE_BITS: u64 = 8;
+
+const B64_GROUP_CHARS: u64 = 4;
+const B64_GROUP_BYTES: u64 = 3;
+const B64_BAD: u64 = 64;
+const B64_INDEX_62: u64 = 62;
+const B64_INDEX_63: u64 = 63;
+const B64_LOWER_BASE: u64 = 26;
+const B64_DIGIT_BASE: u64 = 52;
+const B64_BITS: u64 = 6;
+const B64_MAX_PAD: u64 = 2;
+const B64_PAD2_LOW_BITS: u64 = 15;
+const B64_PAD1_LOW_BITS: u64 = 3;
+const BYTE_MASK: u64 = 255;
+const BYTE_SHIFT: u64 = 8;
+
+// Unicode White_Space beyond ASCII, as `char::is_whitespace`.
+const WS_NEL: u64 = 133;
+const WS_NBSP: u64 = 160;
+const WS_OGHAM: u64 = 5760;
+const WS_EN_QUAD: u64 = 8192;
+const WS_HAIR: u64 = 8202;
+const WS_LINE_SEP: u64 = 8232;
+const WS_PARA_SEP: u64 = 8233;
+const WS_NNBSP: u64 = 8239;
+const WS_MMSP: u64 = 8287;
+const WS_IDEOGRAPHIC: u64 = 12288;
+const BYTE_VT: u8 = 11;
+const BYTE_FF: u8 = 12;
+
+fn kd_skip_string(in c: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = c.len();
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= n {
+            return n;
+        }
+        let b = at_u8(in c, i);
+        if b == BYTE_BACKSLASH {
+            i = wrapping_add(i, 2);
+            continue;
+        }
+        if b == BYTE_QUOTE {
+            return wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The end of the canonical value at `pos`.
+fn kd_skip_value(in c: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = c.len();
+    let first = at_u8(in c, pos);
+    if first == BYTE_QUOTE {
+        return kd_skip_string(in c, pos);
+    }
+    let mut i = pos;
+    if first == BYTE_LBRACE || first == BYTE_LBRACKET {
+        let mut depth: u64 = 0;
+        loop {
+            if i >= n {
+                return n;
+            }
+            let b = at_u8(in c, i);
+            if b == BYTE_QUOTE {
+                i = kd_skip_string(in c, i);
+                continue;
+            }
+            if b == BYTE_LBRACE || b == BYTE_LBRACKET {
+                depth = wrapping_add(depth, 1);
+            }
+            if b == BYTE_RBRACE || b == BYTE_RBRACKET {
+                depth = wrapping_sub(depth, 1);
+                i = wrapping_add(i, 1);
+                if depth == 0 {
+                    return i;
+                }
+                continue;
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    loop {
+        if i >= n {
+            return n;
+        }
+        let b = at_u8(in c, i);
+        if b == BYTE_COMMA || b == BYTE_RBRACE || b == BYTE_RBRACKET {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_lit_eq(in c: ChunkSeq[u8], from: u64, to: u64, in lit: Str) -> bool {
+    if to < from || wrapping_sub(to, from) != lit.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= lit.len() {
+            return true;
+        }
+        if at_u8(in c, wrapping_add(from, i)) != str_byte(in lit, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The position of member `name`'s value in the canonical object at `obj`,
+// or `KD_NONE`.
+fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
+    if at_u8(in c, obj) != BYTE_LBRACE {
+        return KD_NONE;
+    }
+    let n = c.len();
+    let mut i = wrapping_add(obj, 1);
+    loop {
+        if i >= n || at_u8(in c, i) != BYTE_QUOTE {
+            return KD_NONE;
+        }
+        let key_end = kd_skip_string(in c, i);
+        let hit = kd_lit_eq(in c, wrapping_add(i, 1), wrapping_sub(key_end, 1), in name);
+        let value = wrapping_add(key_end, 1);
+        if hit {
+            return value;
+        }
+        i = kd_skip_value(in c, value);
+        if at_u8(in c, i) != BYTE_COMMA {
+            return KD_NONE;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether the canonical string at `pos` equals `lit` (escape-free).
+fn kd_string_is(in c: ChunkSeq[u8], pos: u64, in lit: Str) -> bool {
+    if pos == KD_NONE || at_u8(in c, pos) != BYTE_QUOTE {
+        return false;
+    }
+    let end = kd_skip_string(in c, pos);
+    kd_lit_eq(in c, wrapping_add(pos, 1), wrapping_sub(end, 1), in lit)
+}
+
+// Appends the decoded text of the canonical string at `pos`.
+fn kd_unescape(in c: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) {
+    let end = wrapping_sub(kd_skip_string(in c, pos), 1);
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= end {
+            return;
+        }
+        let b = at_u8(in c, i);
+        if b == BYTE_BACKSLASH {
+            i = wrapping_add(i, 1);
+        }
+        text.push(at_u8(in c, i));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_hex_decode(in text: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> bool {
+    let n = text.len();
+    if (n & 1) != 0 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return true;
+        }
+        let hi = canon_hex_value(at_u8(in text, i));
+        let lo = canon_hex_value(at_u8(in text, wrapping_add(i, 1)));
+        if hi == HEX_BAD || lo == HEX_BAD {
+            return false;
+        }
+        public.push(wrapping_u8((hi << HEX_SHIFT_BITS) | lo));
+        i = wrapping_add(i, 2);
+    }
+}
+
+// `pem`'s `read_until`, quirks included: a mismatch restarts the marker
+// without re-testing the current byte. The index after the marker, or
+// `KD_NONE`.
+fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> u64 {
+    let n = s.len();
+    let m = marker.len();
+    let mut index = from;
+    let mut found: u64 = 0;
+    loop {
+        if wrapping_sub(n, index) < wrapping_sub(m, found) {
+            return KD_NONE;
+        }
+        if at_u8(in s, index) == str_byte(in marker, found) {
+            found = wrapping_add(found, 1);
+        } else {
+            found = 0;
+        }
+        index = wrapping_add(index, 1);
+        if found == m {
+            return index;
+        }
+    }
+}
+
+fn kd_skip_ascii_ws(in s: ChunkSeq[u8], from: u64) -> u64 {
+    let mut i = from;
+    loop {
+        let b = at_u8(in s, i);
+        if i >= s.len() || (b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_LF && b != BYTE_CR) {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_b64_value(b: u8) -> u64 {
+    if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+        return widen_u64(wrapping_sub(b, BYTE_UPPER_A));
+    }
+    if b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z {
+        return wrapping_add(B64_LOWER_BASE, widen_u64(wrapping_sub(b, BYTE_LOWER_A)));
+    }
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        return wrapping_add(B64_DIGIT_BASE, widen_u64(wrapping_sub(b, BYTE_ZERO)));
+    }
+    if b == BYTE_PLUS {
+        return B64_INDEX_62;
+    }
+    if b == BYTE_SLASH {
+        return B64_INDEX_63;
+    }
+    B64_BAD
+}
+
+fn kd_is_unicode_ws(cp: u64) -> bool {
+    cp == WS_NEL
+        || cp == WS_NBSP
+        || cp == WS_OGHAM
+        || (cp >= WS_EN_QUAD && cp <= WS_HAIR)
+        || cp == WS_LINE_SEP
+        || cp == WS_PARA_SEP
+        || cp == WS_NNBSP
+        || cp == WS_MMSP
+        || cp == WS_IDEOGRAPHIC
+}
+
+// Base64 (standard alphabet, canonical padding and trailing bits) of
+// `s[from..to]` with Unicode whitespace dropped, as `pem::decode_data`.
+fn kd_base64_decode(in s: ChunkSeq[u8], from: u64, to: u64, inout der: ChunkSeq[u8]) -> bool {
+    let mut vals: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut pads: u64 = 0;
+    let mut i = from;
+    loop {
+        if i >= to {
+            break;
+        }
+        let b = at_u8(in s, i);
+        if b >= ASCII_LIMIT {
+            let d = decode_at(in s.as_slice(), i);
+            if code_point(d) >= INVALID_BASE {
+                return false;
+            }
+            if !kd_is_unicode_ws(code_point(d)) {
+                return false;
+            }
+            i = wrapping_add(i, byte_len(d));
+            continue;
+        }
+        if b == BYTE_SPACE
+            || b == BYTE_TAB
+            || b == BYTE_LF
+            || b == BYTE_CR
+            || b == BYTE_VT
+            || b == BYTE_FF
+        {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        i = wrapping_add(i, 1);
+        if b == BYTE_EQUALS {
+            pads = wrapping_add(pads, 1);
+            continue;
+        }
+        if pads != 0 {
+            return false;
+        }
+        let v = kd_b64_value(b);
+        if v == B64_BAD {
+            return false;
+        }
+        vals.push(wrapping_u8(v));
+    }
+    if pads > B64_MAX_PAD || (wrapping_add(vals.len(), pads) % B64_GROUP_CHARS) != 0 {
+        return false;
+    }
+    let n = vals.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= n {
+            return true;
+        }
+        let left = wrapping_sub(n, k);
+        let a = widen_u64(at_u8(in vals, k));
+        let b = widen_u64(at_u8(in vals, wrapping_add(k, 1)));
+        if left == 2 {
+            if (b & B64_PAD2_LOW_BITS) != 0 {
+                return false;
+            }
+            der.push(wrapping_u8((a << 2) | (b >> 4)));
+            return true;
+        }
+        let c = widen_u64(at_u8(in vals, wrapping_add(k, 2)));
+        if left == B64_GROUP_BYTES {
+            if (c & B64_PAD1_LOW_BITS) != 0 {
+                return false;
+            }
+            der.push(wrapping_u8((a << 2) | (b >> 4)));
+            der.push(wrapping_u8((b << 4) | (c >> 2)));
+            return true;
+        }
+        let d = widen_u64(at_u8(in vals, wrapping_add(k, 3)));
+        der.push(wrapping_u8((a << 2) | (b >> 4)));
+        der.push(wrapping_u8((b << 4) | (c >> 2)));
+        der.push(wrapping_u8((c << 6) | d));
+        k = wrapping_add(k, B64_GROUP_CHARS);
+    }
+}
+
+// The first PEM block of `text` as `pem::parse` reads it: decoded contents
+// into `der`.
+fn kd_pem_der(in text: ChunkSeq[u8], inout der: ChunkSeq[u8]) -> bool {
+    let after_begin = kd_read_until(in text, 0, in "-----BEGIN ");
+    if after_begin == KD_NONE {
+        return false;
+    }
+    let after_tag = kd_read_until(in text, after_begin, in "-----");
+    if after_tag == KD_NONE {
+        return false;
+    }
+    let tag_end = wrapping_sub(after_tag, 5);
+    let payload_from = kd_skip_ascii_ws(in text, after_tag);
+    let after_payload = kd_read_until(in text, payload_from, in "-----END ");
+    if after_payload == KD_NONE {
+        return false;
+    }
+    let payload_to = wrapping_sub(after_payload, 9);
+    let after_end_tag = kd_read_until(in text, after_payload, in "-----");
+    if after_end_tag == KD_NONE {
+        return false;
+    }
+    let end_from = after_payload;
+    let end_to = wrapping_sub(after_end_tag, 5);
+    if tag_end == after_begin || end_to == end_from {
+        return false;
+    }
+    if wrapping_sub(tag_end, after_begin) != wrapping_sub(end_to, end_from)
+        || !bytes_eq_at(in text, after_begin, in text, end_from, wrapping_sub(tag_end, after_begin))
+    {
+        return false;
+    }
+    // A header block would make `pem` read headers; none is accepted here.
+    let blank_lf = kd_read_until(in text, payload_from, in "\n\n");
+    if blank_lf != KD_NONE && blank_lf <= payload_to {
+        return false;
+    }
+    let blank_crlf = kd_read_until(in text, payload_from, in "\r\n\r\n");
+    if blank_crlf != KD_NONE && blank_crlf <= payload_to {
+        return false;
+    }
+    kd_base64_decode(in text, payload_from, payload_to, inout der)
+}
+
+// The end of the DER element with `tag` at `pos` (bounded by `limit`), its
+// value in `[vs, ve)`; `KD_NONE` when absent or not minimally encoded.
+fn kd_tlv(
+    in der: ChunkSeq[u8],
+    pos: u64,
+    limit: u64,
+    tag: u8,
+    inout vs: u64,
+    inout ve: u64
+) -> u64 {
+    if wrapping_add(pos, 1) >= limit || at_u8(in der, pos) != tag {
+        return KD_NONE;
+    }
+    let l0 = at_u8(in der, wrapping_add(pos, 1));
+    let mut header: u64 = 2;
+    let mut len: u64 = 0;
+    if (l0 & DER_LONG_FORM_BIT) == 0 {
+        len = widen_u64(l0);
+    } else if l0 == DER_LONG_LEN_1 {
+        if wrapping_add(pos, 2) >= limit {
+            return KD_NONE;
+        }
+        len = widen_u64(at_u8(in der, wrapping_add(pos, 2)));
+        if len < DER_MIN_LONG_1 {
+            return KD_NONE;
+        }
+        header = 3;
+    } else if l0 == DER_LONG_LEN_2 {
+        if wrapping_add(pos, 3) >= limit {
+            return KD_NONE;
+        }
+        len = (widen_u64(at_u8(in der, wrapping_add(pos, 2))) << DER_BYTE_BITS)
+            | widen_u64(at_u8(in der, wrapping_add(pos, 3)));
+        if len < DER_MIN_LONG_2 {
+            return KD_NONE;
+        }
+        header = 4;
+    } else {
+        return KD_NONE;
+    }
+    let start = wrapping_add(pos, header);
+    if start > limit || len > wrapping_sub(limit, start) {
+        return KD_NONE;
+    }
+    vs = start;
+    ve = wrapping_add(start, len);
+    ve
+}
+
+fn kd_oid_rsa() -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(42);
+    v.push(134);
+    v.push(72);
+    v.push(134);
+    v.push(247);
+    v.push(13);
+    v.push(1);
+    v.push(1);
+    v.push(1);
+    v
+}
+
+fn kd_oid_ec_public_key() -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(42);
+    v.push(134);
+    v.push(72);
+    v.push(206);
+    v.push(61);
+    v.push(2);
+    v.push(1);
+    v
+}
+
+fn kd_oid_secp256r1() -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(42);
+    v.push(134);
+    v.push(72);
+    v.push(206);
+    v.push(61);
+    v.push(3);
+    v.push(1);
+    v.push(7);
+    v
+}
+
+fn kd_span_eq(in der: ChunkSeq[u8], from: u64, to: u64, in oid: ChunkSeq[u8]) -> bool {
+    wrapping_sub(to, from) == oid.len() && bytes_eq_at(in der, from, in oid, 0, oid.len())
+}
+
+// The BIT STRING key of a SubjectPublicKeyInfo whose algorithm is RSA
+// (`NULL` parameters) or id-ecPublicKey over secp256r1, as `tough`'s `spki`.
+fn kd_spki(in der: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
+    let n = der.len();
+    let mut body_s: u64 = 0;
+    let mut body_e: u64 = 0;
+    if kd_tlv(in der, 0, n, DER_TAG_SEQUENCE, inout body_s, inout body_e) != n {
+        return false;
+    }
+    let mut id_s: u64 = 0;
+    let mut id_e: u64 = 0;
+    let after_id = kd_tlv(in der, body_s, body_e, DER_TAG_SEQUENCE, inout id_s, inout id_e);
+    if after_id == KD_NONE {
+        return false;
+    }
+    let mut oid_s: u64 = 0;
+    let mut oid_e: u64 = 0;
+    let after_oid = kd_tlv(in der, id_s, id_e, DER_TAG_OID, inout oid_s, inout oid_e);
+    if after_oid == KD_NONE {
+        return false;
+    }
+    let mut param_s: u64 = 0;
+    let mut param_e: u64 = 0;
+    let mut after_param: u64 = KD_NONE;
+    if alg == KD_ALG_EC {
+        if !kd_span_eq(in der, oid_s, oid_e, in kd_oid_ec_public_key()) {
+            return false;
+        }
+        after_param = kd_tlv(in der, after_oid, id_e, DER_TAG_OID, inout param_s, inout param_e);
+        if !kd_span_eq(in der, param_s, param_e, in kd_oid_secp256r1()) {
+            return false;
+        }
+    } else {
+        if !kd_span_eq(in der, oid_s, oid_e, in kd_oid_rsa()) {
+            return false;
+        }
+        after_param = kd_tlv(in der, after_oid, id_e, DER_TAG_NULL, inout param_s, inout param_e);
+    }
+    if after_param != id_e {
+        return false;
+    }
+    let mut bit_s: u64 = 0;
+    let mut bit_e: u64 = 0;
+    if kd_tlv(in der, after_id, body_e, DER_TAG_BIT_STRING, inout bit_s, inout bit_e) != body_e {
+        return false;
+    }
+    if bit_e <= bit_s || at_u8(in der, bit_s) != 0 {
+        return false;
+    }
+    let mut i = wrapping_add(bit_s, 1);
+    loop {
+        if i >= bit_e {
+            return true;
+        }
+        public.push(at_u8(in der, i));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_starts_with_pem(in text: ChunkSeq[u8]) -> bool {
+    kd_lit_eq(in text, 0, wrapping_add(0, 11), in "-----BEGIN ")
+}
+
+fn kd_pem_key(in text: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
+    let mut der: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !kd_pem_der(in text, inout der) {
+        return false;
+    }
+    kd_spki(in der, alg, inout public)
+}
+
+// The key kind of the canonical key object, its public key bytes in
+// `public`; `KEY_DECODE_INVALID` when `tough` would not parse it.
+fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
+    let keytype = kd_member(in c, 0, in "keytype");
+    let scheme = kd_member(in c, 0, in "scheme");
+    let keyval = kd_member(in c, 0, in "keyval");
+    if keytype == KD_NONE || scheme == KD_NONE || keyval == KD_NONE {
+        return KEY_DECODE_INVALID;
+    }
+    let public_at = kd_member(in c, keyval, in "public");
+    if public_at == KD_NONE || at_u8(in c, public_at) != BYTE_QUOTE {
+        return KEY_DECODE_INVALID;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kd_unescape(in c, public_at, inout text);
+    if kd_string_is(in c, keytype, in "ed25519") {
+        if !kd_string_is(in c, scheme, in "ed25519") || !kd_hex_decode(in text, inout public) {
+            return KEY_DECODE_INVALID;
+        }
+        return KEY_KIND_ED25519;
+    }
+    if kd_string_is(in c, keytype, in "ecdsa")
+        || kd_string_is(in c, keytype, in "ecdsa-sha2-nistp256")
+    {
+        if !kd_string_is(in c, scheme, in "ecdsa-sha2-nistp256") {
+            return KEY_DECODE_INVALID;
+        }
+        let ok = if kd_starts_with_pem(in text) {
+            kd_pem_key(in text, KD_ALG_EC, inout public)
+        } else {
+            kd_hex_decode(in text, inout public)
+        };
+        if !ok {
+            return KEY_DECODE_INVALID;
+        }
+        return KEY_KIND_ECDSA_P256;
+    }
+    if kd_string_is(in c, keytype, in "rsa") {
+        if !kd_string_is(in c, scheme, in "rsassa-pss-sha256")
+            || !kd_pem_key(in text, KD_ALG_RSA, inout public)
+        {
+            return KEY_DECODE_INVALID;
+        }
+        return KEY_KIND_RSA_PSS_SHA256;
+    }
+    KEY_DECODE_INVALID
+}
+
+// The first value position of member `name` in the raw JSON object at `obj`
+// (whitespace allowed, keys decoded), with the number of members of that
+// name in `count`. `serde` refuses a repeated field of a typed struct, where
+// the canonical form keeps one.
+fn kd_raw_member(in src: ChunkSeq[u8], obj: u64, in name: Str, inout count: u64) -> u64 {
+    count = 0;
+    if at_u8(in src, obj) != BYTE_LBRACE {
+        return KD_NONE;
+    }
+    let mut first = KD_NONE;
+    let mut i = canon_skip_ws(in src, wrapping_add(obj, 1));
+    if at_u8(in src, i) == BYTE_RBRACE {
+        return KD_NONE;
+    }
+    loop {
+        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut err: u64 = CANON_OK;
+        let key_end = canon_decode_string(in src, i, inout key, inout err);
+        let value = canon_skip_ws(in src, wrapping_add(canon_skip_ws(in src, key_end), 1));
+        if kd_lit_eq(in key, 0, key.len(), in name) {
+            count = wrapping_add(count, 1);
+            if first == KD_NONE {
+                first = value;
+            }
+        }
+        i = canon_skip_ws(in src, kd_skip_value(in src, value));
+        if at_u8(in src, i) != BYTE_COMMA {
+            return first;
+        }
+        i = canon_skip_ws(in src, wrapping_add(i, 1));
+    }
+}
+
+// Whether the key object repeats `keytype`, `scheme`, `keyval` or
+// `keyval.public`.
+fn kd_has_repeated_field(in src: ChunkSeq[u8]) -> bool {
+    let root = canon_skip_ws(in src, 0);
+    let mut count: u64 = 0;
+    let _t = kd_raw_member(in src, root, in "keytype", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _s = kd_raw_member(in src, root, in "scheme", inout count);
+    if count > 1 {
+        return true;
+    }
+    let keyval = kd_raw_member(in src, root, in "keyval", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _p = kd_raw_member(in src, keyval, in "public", inout count);
+    count > 1
+}
+
+// Decodes one key object. On success returns its `KEY_KIND_*`, with the
+// public key bytes appended to `public` and the 32-byte key id to `keyid`;
+// otherwise `KEY_DECODE_INVALID` (not a key `tough` parses, or a canonical
+// form that does not exist because of a float).
+pub fn tuf_decode_key(
+    in key_json: ChunkSeq[u8],
+    inout public: ChunkSeq[u8],
+    inout keyid: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    let mut canon: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in key_json, inout canon) != CANON_OK {
+        return KEY_DECODE_INVALID;
+    }
+    if kd_has_repeated_field(in key_json) {
+        return KEY_DECODE_INVALID;
+    }
+    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let kind = kd_classify(in canon, inout decoded);
+    if kind == KEY_DECODE_INVALID {
+        return KEY_DECODE_INVALID;
+    }
+    let digest = handle Fail[CryptoError] in {
+        hash(HashAlg::Sha256, in canon.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if digest.len() != KD_KEYID_BYTES {
+        return KEY_DECODE_INVALID;
+    }
+    public.extend(in decoded.as_slice());
+    keyid.extend(in digest.as_slice());
+    kind
+}
