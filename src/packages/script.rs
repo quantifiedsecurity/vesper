@@ -269,7 +269,6 @@ fn separate_signature(f: &Function) -> bool {
                 || crate::numeric::is_integer_name(name) && !crate::numeric::is_wide_name(name)))
     }
     f.body.is_some()
-        && !f.fip
         && f.generics.is_empty()
         && f.effects.instances.is_empty()
         && f.effects.tail.is_none()

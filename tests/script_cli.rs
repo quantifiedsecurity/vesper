@@ -206,10 +206,27 @@ fn main() -> i64 { value(10) }
     let scalar_headers = headers();
     assert_eq!(scalar_headers.len(), 3);
 
-    // FIP requires body verification. It leaves scalar separate compilation.
+    // The independently checked body supplies the scalar FIP contract.
     fs::write(&dependency, "pub @fip fn value(in x: i64) -> i64 { x }\n").unwrap();
     assert_code(invoke(), 10);
-    assert_eq!(headers(), scalar_headers);
+    let changed = headers();
+    let new_headers: Vec<_> = changed
+        .iter()
+        .filter(|h| !scalar_headers.contains(h))
+        .collect();
+    assert_eq!(new_headers.len(), 1);
+    let header: serde_json::Value =
+        ciborium::from_reader(new_headers[0].strip_prefix(b"VESI\x01").unwrap()).unwrap();
+    assert_eq!(header["functions"]["test__leaf__value"]["fip"], true);
+    fs::write(
+        &dependency,
+        "pub @fip fn value(in x: i64) -> i64 { let Box(v) = Box::new(x); v }\n",
+    )
+    .unwrap();
+    let rejected = invoke();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("E0804"));
+    assert_eq!(headers(), changed);
 }
 
 #[test]
