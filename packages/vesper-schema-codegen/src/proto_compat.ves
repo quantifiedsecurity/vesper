@@ -3,11 +3,28 @@ use self::proto_lexer::{tokenize};
 use self::proto_presence::{
     parse_presence, resolve_scalar_presence, FieldPresence, ResolvedPresence
 };
+use self::proto_interop_repeated::{compile_schema as compile_repeated_schema, normalized_source};
 
 // Conservative compatibility check for the currently supported single flat
 // message subset. It is not a complete descriptor or source SemVer audit:
 // nested declarations, services and other Editions features still require
 // resolution by a complete schema compiler.
+
+// Only strip repeated encoding options after the repeated codec's semantic
+// validator accepts the complete schema. The normalized bytes retain offsets.
+fn repeated_or_original(in source: Slice[u8], max_source_bytes: u64) -> ChunkSeq[u8] {
+    if parse_message(in source) == Option::None
+        && compile_repeated_schema(in source, max_source_bytes) != Option::None
+    {
+        match normalized_source(in source) {
+            Option::Some(value) => return value,
+            Option::None => {},
+        }
+    }
+    let mut original = ChunkSeq::new[u8]();
+    original.extend(in source);
+    original
+}
 
 fn effective_presence(
     in fields: Slice[ResolvedPresence],
@@ -125,7 +142,7 @@ pub fn compatible(
             old_normalized.extend(in value.normalized.as_slice());
             old_presence.extend(in value.fields.as_slice());
         },
-        Option::None => old_normalized.extend(in old_source),
+        Option::None => old_normalized = repeated_or_original(in old_source, max_source_bytes),
     }
     let mut new_normalized = ChunkSeq::new[u8]();
     let mut new_presence = ChunkSeq::new[ResolvedPresence]();
@@ -134,7 +151,7 @@ pub fn compatible(
             new_normalized.extend(in value.normalized.as_slice());
             new_presence.extend(in value.fields.as_slice());
         },
-        Option::None => new_normalized.extend(in new_source),
+        Option::None => new_normalized = repeated_or_original(in new_source, max_source_bytes),
     }
     let old = match parse_message(in old_normalized.as_slice()) {
         Option::Some(value) => value,
@@ -205,6 +222,22 @@ pub fn compatible(
 }
 
 test {
+    fn test_repeated_uint64_encoding_changes_remain_wire_compatible() -> bool {
+        let packed = "syntax = \"proto3\"; message M { repeated uint64 a = 1 [packed = true]; }";
+        let expanded = "syntax = \"proto3\"; message M { repeated uint64 a = 1 [packed = false]; }";
+        let changed = "syntax = \"proto3\"; message M { repeated uint32 a = 1 [packed = false]; }";
+        compatible(in packed.as_bytes(), in expanded.as_bytes(), 256, 1)
+            && compatible(in expanded.as_bytes(), in packed.as_bytes(), 256, 1)
+            && !compatible(in packed.as_bytes(), in changed.as_bytes(), 256, 1)
+    }
+
+    fn test_editions_repeated_encoding_and_invalid_options() -> bool {
+        let packed = "edition = \"2024\"; option features.repeated_field_encoding = PACKED; message M { repeated uint64 a = 1; }";
+        let expanded = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let invalid = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.repeated_field_encoding = INVALID]; }";
+        compatible(in packed.as_bytes(), in expanded.as_bytes(), 256, 1)
+            && !compatible(in packed.as_bytes(), in invalid.as_bytes(), 256, 1)
+    }
     fn test_editions_presence_compatibility() -> bool {
         let explicit = "edition = \"2024\"; message M { uint64 a = 1; }";
         let implicit = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { uint64 a = 1; }";
