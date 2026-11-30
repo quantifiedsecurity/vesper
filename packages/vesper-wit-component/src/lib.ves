@@ -9,7 +9,8 @@
 // is declined, and the caller wraps the module with Rust's wit-component.
 
 use self::wit::{
-    Wit, parse, ty_at, func_at, field_at, EXPORT_ENTRY, T_PRIM, P_STRING, P_U32, NONE32
+    Wit, parse, ty_at, func_at, field_at, command_name_collision, write_command_name_collision,
+    EXPORT_ENTRY, T_PRIM, P_STRING, P_U32, NONE32
 };
 use self::comp::{encode, encode_with_names, encode_sandbox_adapter};
 use @vesper/check-data::pack_text;
@@ -26,6 +27,8 @@ const D_GUEST_ABI: u64 = 3;
 const SANDBOX_COMMAND_ARG_COUNT: u64 = 4;
 // WIT reasons (wit.ves `E_*`) are answered as 16 + reason.
 const D_WIT: u64 = 16;
+// Kept in sync with WIT_NAME_COLLISION in the legacy Rust component hook.
+const D_WIT_NAME_COLLISION: u64 = 21;
 // comp.ves `encode`'s reasons (`X_*`) as 32 + reason.
 const D_ENCODE: u64 = 32;
 
@@ -50,9 +53,17 @@ pub fn wit_component_command(
     in wit: Slice[u8],
     in core: Slice[u8],
     inout r#out: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8],
     keep_names: bool
 ) -> u64 {
-    wrap_interface(in wit, in core, inout r#out, keep_names, false, false)
+    let parsed = parse(in wit);
+    if parsed.err == 0 && !parsed.plugin && !parsed.sandbox {
+        if let Option::Some(collision) = command_name_collision(in parsed) {
+            write_command_name_collision(in parsed, collision, inout diagnostic);
+            return D_WIT_NAME_COLLISION;
+        }
+    }
+    wrap_interface(in parsed, in core, inout r#out, keep_names, false, false)
 }
 
 pub fn wit_component_sandbox(
@@ -61,7 +72,8 @@ pub fn wit_component_sandbox(
     inout r#out: ChunkSeq[u8],
     keep_names: bool
 ) -> u64 {
-    wrap_interface(in wit, in core, inout r#out, keep_names, true, false)
+    let parsed = parse(in wit);
+    wrap_interface(in parsed, in core, inout r#out, keep_names, true, false)
 }
 
 // Wrap a Stage 2 command core whose entry takes four strings (entry, source,
@@ -72,7 +84,8 @@ pub fn wit_component_sandbox_adapter(
     inout r#out: ChunkSeq[u8],
     keep_names: bool
 ) -> u64 {
-    wrap_interface(in wit, in core, inout r#out, keep_names, true, true)
+    let parsed = parse(in wit);
+    wrap_interface(in parsed, in core, inout r#out, keep_names, true, true)
 }
 
 fn sandbox_command_abi(in command: Wit) -> bool {
@@ -133,14 +146,13 @@ pub fn wit_component_sandbox_command(
 }
 
 fn wrap_interface(
-    in wit: Slice[u8],
+    in parsed: Wit,
     in core: Slice[u8],
     inout r#out: ChunkSeq[u8],
     keep_names: bool,
     sandbox: bool,
     adapt_sandbox: bool
 ) -> u64 {
-    let parsed = parse(in wit);
     if parsed.err != 0 {
         return wrapping_add(D_WIT, parsed.err);
     }
@@ -194,6 +206,11 @@ pub fn wit_component_wrap_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     }
     if wit.sandbox || wit.plugin != (kind == W_PLUGIN) {
         return declined(D_WORLD);
+    }
+    if kind == W_COMMAND {
+        if let Option::Some(_) = command_name_collision(in wit) {
+            return declined(D_WIT_NAME_COLLISION);
+        }
     }
     let mut component = ChunkSeq::new[u8]();
     let reason = encode(in input[wit_end..n], in wit, inout component);
