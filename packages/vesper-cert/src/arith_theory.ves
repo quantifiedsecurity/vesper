@@ -96,7 +96,117 @@ pub fn check_integer(
     replay(in input, in input_offsets, in lemma.clause, in proof)
 }
 
+// Each integer lemma is checked against the original atom mapping before
+// its clause is appended. Refutation hints address that exact clause order.
+pub fn check_integer_many(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    in lemmas: ChunkSeq[IntegerLemma],
+    in proof: Refutation
+) -> bool {
+    if input_offsets.len() == 0 || input_offsets.try_get(0).unwrap_or(1) != 0 {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..input_offsets.len() {
+        let end = input_offsets.try_get(i).unwrap_or(0);
+        if end < previous || end > input.len() {
+            return false;
+        }
+        previous = end;
+    }
+    if previous != input.len() {
+        return false;
+    }
+    let mut extended = ChunkSeq::new[u64]();
+    extended.extend(in input.as_slice());
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.extend(in input_offsets.as_slice());
+    for i in 0..lemmas.len() {
+        match lemmas.try_get(i) {
+            Option::Some(lemma) => {
+                if !check_rounded_lemma(
+                    atoms.columns,
+                    in atoms.coefficients,
+                    in atoms.bounds,
+                    in lemma.clause,
+                    in lemma.divisors,
+                    in lemma.multipliers
+                ) {
+                    return false;
+                }
+                extended.extend(in lemma.clause.as_slice());
+                offsets.push(extended.len());
+            },
+            Option::None => return false,
+        }
+    }
+    check_refutation(
+        in extended,
+        in offsets,
+        in proof.literals,
+        in proof.offsets,
+        in proof.hints,
+        in proof.hint_offsets
+    )
+}
+
 test {
+    fn unit_integer_lemma(lit: u64) -> IntegerLemma {
+        let mut clause = ChunkSeq::new[u64]();
+        clause.push(lit);
+        let mut divisors = ChunkSeq::new[i64]();
+        divisors.push(1);
+        let mut multipliers = ChunkSeq::new[i64]();
+        multipliers.push(1);
+        IntegerLemma { clause: clause, divisors: divisors, multipliers: multipliers }
+    }
+
+    fn test_multiple_integer_lemmas_are_checked_and_bound() -> bool {
+        // Both inequalities are 0*x <= 0, but the CNF requires one false.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(3);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(0);
+        atoms.bounds.push(0);
+        atoms.bounds.push(0);
+        let mut lemmas = ChunkSeq::new[IntegerLemma]();
+        lemmas.push(unit_integer_lemma(2));
+        lemmas.push(unit_integer_lemma(4));
+        let mut proof = Refutation {
+            literals: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            hints: ChunkSeq::new[u64](),
+            hint_offsets: ChunkSeq::new[u64]()
+        };
+        proof.offsets.push(0);
+        proof.offsets.push(0);
+        proof.hints.push(1);
+        proof.hints.push(2);
+        proof.hints.push(0);
+        proof.hint_offsets.push(0);
+        proof.hint_offsets.push(3);
+        if !check_integer_many(in input, in offsets, in atoms, in lemmas, in proof) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, -1);
+        if check_integer_many(in input, in offsets, in atoms, in lemmas, in proof) {
+            return false;
+        }
+        let ok = atoms.bounds.try_set(1, 0);
+        lemmas.truncate(1);
+        !check_integer_many(in input, in offsets, in atoms, in lemmas, in proof)
+    }
     fn test_integer_rounding_refutation() -> bool {
         let mut input = ChunkSeq::new[u64]();
         input.push(2);
