@@ -32,10 +32,13 @@ use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
-    Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT, call_arg_is_receiver, call_arg_mode_explicit
+    Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT, X_CALL, X_FIELD, call_arg_is_receiver,
+    call_arg_mode_explicit
 };
 use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled, seq_element_pass};
-use @vesper/ast::{EXPLICIT_PASS_BASE};
+use self::passing_modes::{
+    PassingFault, check_primitive_receiver_modes, receiver_mode_matches, write_passing_mode_fault
+};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
@@ -59,13 +62,11 @@ const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
 const X_STRUCT: u8 = 4;
-const X_FIELD: u8 = 5;
 const X_INDEX: u8 = 6;
 const X_UNARY: u8 = 7;
 const X_BINARY: u8 = 8;
 const X_ASSIGN: u8 = 9;
 const X_BLOCK: u8 = 10;
-const X_CALL: u8 = 11;
 const X_TRY: u8 = 12;
 const X_IF: u8 = 13;
 const X_MATCH: u8 = 14;
@@ -1729,14 +1730,16 @@ fn check_sugar_effect_operation(
         }
     }
     for i in 0..e.n {
-        let param = if i < op.param_count {
-            a.param(wrapping_add(op.param_start, i)).ty
+        let argument = call_arg_expr(in a, e, i);
+        if i < op.param_count {
+            let param = a.param(wrapping_add(op.param_start, i));
+            let wanted = substitute(inout tc.types, param.ty, in inferred);
+            let actual = check_expr(inout tc, in a, argument, wanted);
+            check_argument_mode(inout tc, in a, e, i, param.pass, actual);
+            infer(inout tc.types, tc.world.k, param.ty, actual, in generics, inout inferred);
         } else {
-            tc.infer_ty
-        };
-        let wanted = substitute(inout tc.types, param, in inferred);
-        let actual = check_expr(inout tc, in a, call_arg_expr(in a, e, i), wanted);
-        infer(inout tc.types, tc.world.k, param, actual, in generics, inout inferred);
+            let _ = check_expr(inout tc, in a, argument, tc.infer_ty);
+        }
     }
     if tc.sugar.policies.regions.len() != 0 {
         let mut args = ChunkSeq::new[u32]();
@@ -2035,10 +2038,12 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
     for ai in 0..e.n {
         let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
         let mut pt = tc.infer_ty;
+        let mut pass = TyPass::In;
         if ai < op.param_count {
             match a.pms.try_get(wrapping_add(op.param_start, ai)) {
                 Option::Some(pm) => {
                     pt = pm.ty;
+                    pass = pm.pass;
                 },
                 Option::None => {},
             }
@@ -2046,7 +2051,10 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
         if tc.types.kind(pt) == TyKind::Named && tc.types.name(pt) == open {
             pt = tc.infer_ty;
         }
-        let _at = check_expr(inout tc, in a, av, pt);
+        let actual = check_expr(inout tc, in a, av, pt);
+        if ai < op.param_count {
+            check_argument_mode(inout tc, in a, e, ai, pass, actual);
+        }
         constrain_literals(inout tc, in a, av, pt);
     }
     record_span(inout tc, ce.s0, ce.s1, op.result);
@@ -2841,70 +2849,12 @@ fn check_fn_call(
     rty
 }
 
-fn receiver_mode_matches(expr: Ex, pass: u8) -> bool {
-    expr.c == 0 || expr.c == wrapping_add(widen_u64(EXPLICIT_PASS_BASE), widen_u64(pass))
-}
-
 fn check_receiver_mode(inout tc: Tc, ce: Ex, expected: u8) {
     if !receiver_mode_matches(ce, expected) && tc.passing_mode_fault.is_none() {
         tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver));
     }
 }
 
-const RECEIVER_DIAGNOSTIC_NEWLINE: u8 = b'\n';
-
-enum PassingFault: _ {
-    Receiver = 0,
-    Argument = 1,
-    MissingInout = 2,
-    MissingSink = 3,
-}
-
-fn write_passing_mode_fault(fault: Ex, kind: u8, inout output: ChunkSeq[u8]) {
-    let message = match kind {
-        PassingFault::Receiver => "E0308 receiver mode does not match the method parameter at ",
-        PassingFault::MissingInout => "E0314 mutating argument needs inout at ",
-        PassingFault::MissingSink => "E0314 move from a non-copy place needs sink at ",
-        _ => "E0308 argument mode does not match the parameter at ",
-    };
-    output.extend(message.as_bytes());
-    push_decimal(inout output, fault.s0);
-    output.extend(in "..".as_bytes());
-    push_decimal(inout output, fault.s1);
-    output.push(RECEIVER_DIAGNOSTIC_NEWLINE);
-}
-
-fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: ChunkSeq[u8]) {
-    for i in 0..a.exs.len() {
-        let call = a.ex(i);
-        if call.kind != X_CALL {
-            continue;
-        }
-        let callee = a.ex(call.a);
-        if callee.kind != X_FIELD || callee.c == 0 {
-            continue;
-        }
-        let primitive = resolve_seq_call(inout context, in a, call, callee, false);
-        let method = n32(callee.b);
-        if primitive.matched && primitive.has_receiver {
-            let pass = if context.names.spells(method, in "try_get_mut".as_bytes())
-                || context.names.spells(method, in "as_slice_mut".as_bytes())
-            {
-                TyPass::Inout
-            } else {
-                primitive.receiver_pass
-            };
-            if !receiver_mode_matches(callee, pass) {
-                write_passing_mode_fault(callee, PassingFault::Receiver, inout output);
-            }
-        } else {
-            let tiled = resolve_tiled(inout context, in a, call, method, callee.a);
-            if tiled.matched && !receiver_mode_matches(callee, tiled.receiver_pass) {
-                write_passing_mode_fault(callee, PassingFault::Receiver, inout output);
-            }
-        }
-    }
-}
 const CALL_ARG_STRIDE: u64 = 2;
 
 fn call_arg_expr(in a: Ast, e: Ex, ai: u64) -> u64 {
@@ -4802,7 +4752,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     Option::None => {},
                                 }
                             }
-                            if authored && lookup_var(in tc, cname) == NONE32 {
+                            if local == NONE32 {
                                 match find_eop(in a, inout tc.names, cname) {
                                     Option::Some((ef, op)) => {
                                         certify_sugar_call(inout tc, eid);
@@ -4810,6 +4760,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     },
                                     Option::None => {},
                                 }
+                            }
+                            if authored && local == NONE32 {
                                 match check_sugar_named_sequence(inout tc, in a, e, ce) {
                                     Option::Some(result) => {
                                         certify_sugar_call(inout tc, eid);

@@ -831,6 +831,37 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+
+        let effect = r#"
+affine struct Payload { value: u64 }
+linear effect Publish {
+    fn send(sink payload: Payload) -> u64;
+}
+fn main() -> u64 {
+    handle Publish in {
+        let payload = Payload { value: 42 };
+        Publish::send(sink payload)
+    } with {
+        send(payload, resume) => resume(payload.value),
+    }
+}
+"#;
+        let labeled = effect
+            .replace("handle Publish in", "handle publisher: Publish in")
+            .replace("Publish::send", "publisher.send");
+        for (label, source) in [("effect", effect), ("labeled-effect", labeled.as_str())] {
+            let missing = source.replace("send(sink payload)", "send(payload)");
+            let error = build(&compiler, &dir, &format!("{label}-missing"), &missing).unwrap_err();
+            assert!(
+                error.contains("E0314 move from a non-copy place needs sink"),
+                "{error}"
+            );
+            let component = build(&compiler, &dir, label, source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
     });
 }
 
