@@ -181,7 +181,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         let exe = std::path::absolute(&exe).unwrap();
         let repo = repo();
         let dir = fresh("cli-front");
-        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
