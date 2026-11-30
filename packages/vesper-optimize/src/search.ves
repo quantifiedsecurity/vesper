@@ -72,6 +72,17 @@ const OP_ADD: u8 = 0;
 const OP_SUB: u8 = 1;
 const OP_MUL: u8 = 2;
 
+// Same packed signatures and scratch charges as certificate.rs.
+const CONGRUENCE_ID_BITS: u64 = 16;
+const CONGRUENCE_ID_COUNT: u64 = 1 << CONGRUENCE_ID_BITS;
+const CONGRUENCE_ID_MASK: u64 = 0xffff;
+const CONGRUENCE_OPERATOR_SHIFT: u64 = 2 * CONGRUENCE_ID_BITS;
+const CONGRUENCE_OPERATORS_PER_MODE: u64 = 3;
+const CONGRUENCE_LOAD_DENOMINATOR: u64 = 2;
+const CONGRUENCE_HASH_MULTIPLIER: u64 = 0x9e3779b97f4a7c15;
+const CONGRUENCE_HASH_SHIFT: u64 = 32;
+const S_CONGRUENCE_ENTRY: u64 = 8;
+
 // `src/optimize.rs`'s `Math` language (`@vesper/egraph`'s lib.ves).
 const M_NUM: u32 = 0;
 const M_INPUT: u32 = 7;
@@ -160,10 +171,6 @@ fn same_term(x: TermRow, y: TermRow) -> bool {
     } else {
         x.op == y.op && x.a == y.a && x.b == y.b
     }
-}
-
-fn same_operator(x: TermRow, y: TermRow) -> bool {
-    is_binary(x) && x.tag == y.tag && x.op == y.op
 }
 
 fn proof_row(from: u32, to: u32, tag: u8, p0: u32, p1: u32) -> ProofRow {
@@ -647,14 +654,27 @@ fn guard(
 
 fn congruence(inout builder: Builder, inout budget: Budget, inout any: bool) -> u8 {
     any = false;
+    let count = builder.terms.len();
+    if count == 0 {
+        return 0;
+    }
+    if count > CONGRUENCE_ID_COUNT {
+        return E_LIMIT;
+    }
+    let minimum = wrapping_mul(count, CONGRUENCE_LOAD_DENOMINATOR);
+    let mut capacity: u64 = 1;
+    while capacity < minimum {
+        capacity = wrapping_mul(capacity, CONGRUENCE_LOAD_DENOMINATOR);
+    }
+    let mask = wrapping_sub(capacity, 1);
+    let e = initialized(inout budget, capacity, S_CONGRUENCE_ENTRY);
+    if e != 0 {
+        return e;
+    }
+    let mut entries = ChunkSeq::with_capacity[u64](capacity);
+    entries.resize(capacity, 0);
     loop {
-        let count = builder.terms.len();
-        let mut pair_count: u64 = 0;
-        let e = mul_or(count, count, inout pair_count);
-        if e != 0 {
-            return e;
-        }
-        let e = work(inout budget, pair_count);
+        let e = work(inout budget, count);
         if e != 0 {
             return e;
         }
@@ -664,86 +684,104 @@ fn congruence(inout builder: Builder, inout budget: Budget, inout any: bool) -> 
             if !is_binary(term) {
                 continue;
             }
-            for other in 0..index {
-                let other_term = term_get(in builder.terms, wrapping_u32(other));
-                if !same_operator(term, other_term) {
-                    continue;
+            let operator = wrapping_add(
+                wrapping_add(widen_u64(term.op), 1),
+                if term.tag == T_WRAPPING {
+                    CONGRUENCE_OPERATORS_PER_MODE
+                } else {
+                    0
                 }
-                let mut term_root: u32 = 0;
-                let e = root(in builder, wrapping_u32(index), inout budget, inout term_root);
+            );
+            let mut left: u32 = 0;
+            let e = root(in builder, term.a, inout budget, inout left);
+            if e != 0 {
+                return e;
+            }
+            let mut right: u32 = 0;
+            let e = root(in builder, term.b, inout budget, inout right);
+            if e != 0 {
+                return e;
+            }
+            let signature = (operator <<% CONGRUENCE_OPERATOR_SHIFT)
+                | (widen_u64(left) <<% CONGRUENCE_ID_BITS)
+                | widen_u64(right);
+            let hash = wrapping_mul(signature, CONGRUENCE_HASH_MULTIPLIER);
+            let mut slot = (hash >>% CONGRUENCE_HASH_SHIFT) & mask;
+            let mut other = NONE;
+            loop {
+                let e = work(inout budget, 1);
                 if e != 0 {
                     return e;
                 }
-                let mut other_root: u32 = 0;
-                let e = root(in builder, wrapping_u32(other), inout budget, inout other_root);
-                if e != 0 {
-                    return e;
+                let entry = entries.try_get(slot).unwrap_or(0);
+                if entry == 0 {
+                    let _ = entries.try_set(slot, (signature <<% CONGRUENCE_ID_BITS) | index);
+                    break;
                 }
-                if term_root == other_root {
-                    continue;
+                if entry >>% CONGRUENCE_ID_BITS == signature {
+                    other = wrapping_u32(entry & CONGRUENCE_ID_MASK);
+                    break;
                 }
-                let e = root(in builder, term.a, inout budget, inout term_root);
-                if e != 0 {
-                    return e;
-                }
-                let e = root(in builder, other_term.a, inout budget, inout other_root);
-                if e != 0 {
-                    return e;
-                }
-                if term_root != other_root {
-                    continue;
-                }
-                let e = root(in builder, term.b, inout budget, inout term_root);
-                if e != 0 {
-                    return e;
-                }
-                let e = root(in builder, other_term.b, inout budget, inout other_root);
-                if e != 0 {
-                    return e;
-                }
-                if term_root != other_root {
-                    continue;
-                }
-                let mut first: u32 = 0;
-                let e = equality(inout builder, term.a, other_term.a, inout budget, inout first);
-                if e != 0 {
-                    return e;
-                }
-                let mut second: u32 = 0;
-                let e = equality(inout builder, term.b, other_term.b, inout budget, inout second);
-                if e != 0 {
-                    return e;
-                }
-                let mut proof_id: u32 = 0;
-                let e = proof(
-                    inout builder,
-                    proof_row(
-                        wrapping_u32(index),
-                        wrapping_u32(other),
-                        P_CONGRUENCE,
-                        first,
-                        second
-                    ),
-                    inout budget,
-                    inout proof_id
-                );
-                if e != 0 {
-                    return e;
-                }
-                let mut joined = false;
-                let e = join(inout builder, proof_id, inout budget, inout joined);
-                if e != 0 {
-                    return e;
-                }
-                if joined {
-                    changed = true;
-                }
+                slot = wrapping_add(slot, 1) & mask;
+            }
+            if other == NONE {
+                continue;
+            }
+            let mut term_root: u32 = 0;
+            let e = root(in builder, wrapping_u32(index), inout budget, inout term_root);
+            if e != 0 {
+                return e;
+            }
+            let mut other_root: u32 = 0;
+            let e = root(in builder, other, inout budget, inout other_root);
+            if e != 0 {
+                return e;
+            }
+            if term_root == other_root {
+                continue;
+            }
+            let other_term = term_get(in builder.terms, other);
+            let mut first: u32 = 0;
+            let e = equality(inout builder, term.a, other_term.a, inout budget, inout first);
+            if e != 0 {
+                return e;
+            }
+            let mut second: u32 = 0;
+            let e = equality(inout builder, term.b, other_term.b, inout budget, inout second);
+            if e != 0 {
+                return e;
+            }
+            let mut proof_id: u32 = 0;
+            let e = proof(
+                inout builder,
+                proof_row(wrapping_u32(index), other, P_CONGRUENCE, first, second),
+                inout budget,
+                inout proof_id
+            );
+            if e != 0 {
+                return e;
+            }
+            let mut joined = false;
+            let e = join(inout builder, proof_id, inout budget, inout joined);
+            if e != 0 {
+                return e;
+            }
+            if joined {
+                changed = true;
             }
         }
         if changed {
             any = true;
         } else {
             return 0;
+        }
+        // Rebuild keys after any union can change their child roots.
+        let e = work(inout budget, capacity);
+        if e != 0 {
+            return e;
+        }
+        for slot in 0..capacity {
+            let _ = entries.try_set(slot, 0);
         }
     }
 }
