@@ -1670,8 +1670,12 @@ impl Loader<'_> {
                         if f.result == Type::Infer {
                             untyped.insert(name.clone());
                         }
-                        scopes.insert(name.clone(), (p, m));
-                        constants.insert(name, f.as_ref());
+                        if let Some(definition) =
+                            crate::parser::ConstantDefinition::from_function(f)
+                        {
+                            scopes.insert(name.clone(), (p, m));
+                            constants.insert(name, definition);
+                        }
                     }
                 }
             }

@@ -425,6 +425,39 @@ pub const N: u64 = seed +% 1;
 }
 
 #[test]
+fn signed_constant_arithmetic_supplies_patterns() {
+    differential(
+        "signed-constants",
+        "const START: i8 = -4;
+const LOW: i8 = START - 2;
+const WRAPPED: i8 = 127 +% 1;
+const SIGN: i8 = WRAPPED >> 2;
+const MASK: i8 = ~SIGN;
+fn main() -> u64 {
+    let observed: (i8, i8, i8) = (-6, -128, 31);
+    match observed { (LOW, WRAPPED, MASK) => 42, _ => 0 }
+}",
+        42,
+    );
+    rejects(
+        "const OVERFLOW: i8 = 127 + 1; fn main() -> u64 { 42 }",
+        "E0401",
+    );
+}
+
+#[test]
+fn boolean_constant_dependencies_supply_patterns() {
+    differential(
+        "boolean_constant_dependencies",
+        "const ENABLED: bool = !DISABLED && VERIFIED;
+const VERIFIED: bool = true != false;
+const DISABLED: bool = false;
+fn main() -> u64 { match true { ENABLED => 42, _ => 0 } }",
+        42,
+    );
+}
+
+#[test]
 fn constant_initializers_resolve_sugar_names_at_the_definition_site() {
     let temp = Temp::new();
     let dir = &temp.0;

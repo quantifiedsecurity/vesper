@@ -31,7 +31,7 @@ mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
 mod constant_values;
-pub use constant_values::{constant_values, local_constant_values};
+pub use constant_values::{ConstantDefinition, constant_values, local_constant_values};
 mod recovery_driver;
 mod scope;
 mod sugar_decl;
@@ -5092,6 +5092,61 @@ fn fold_nonnegative_integer(
     (value <= maximum).then_some(value)
 }
 
+fn fold_signed_integer(
+    expr: &Expr,
+    kind: vesper_core::numeric::IntegerKind,
+    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
+) -> Option<i128> {
+    use vesper_core::numeric::{Conversion, conversion};
+
+    let reference = |name: &str| match lookup(name, &expr.span)? {
+        Literal::Int(value) => kind.fits(value).then_some(value),
+        _ => None,
+    };
+    let fold = |operand: &Expr| fold_signed_integer(operand, kind, lookup);
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(value)) => kind.fits(*value).then_some(*value),
+        ExprKind::Name(name) => reference(name),
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            reference(name)
+        }
+        ExprKind::Block {
+            statements,
+            tail: Some(tail),
+        } if statements.is_empty() => fold(tail),
+        ExprKind::Unary(op, operand) => match op.as_str() {
+            "-" => kind.checked_neg(fold(operand)?),
+            "~" => Some(kind.not(fold(operand)?)),
+            _ if operand.span.is_empty() && conversion(op) == Some((Conversion::Widen, kind)) => {
+                fold(operand)
+            }
+            _ => None,
+        },
+        ExprKind::Binary(op, left, right) => {
+            let left = fold(left)?;
+            let right = fold(right)?;
+            match op.as_str() {
+                "+" | "-" | "*" | "/" | "%" => kind.checked(op, left, right).ok(),
+                "+%" | "-%" | "*%" => Some(kind.wrapping(&op[..1], left, right)),
+                "+|" | "-|" | "*|" => kind.saturating(&op[..1], left, right),
+                "&" | "|" | "^" => kind.bit(op, left, right),
+                "<<" | ">>" | "<<%" | ">>%" => kind.shift(op, left, right).ok(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The integer a constant initializer spells: a literal or a negated one.
 fn int_value(e: &Expr) -> Option<i128> {
     match &e.kind {
@@ -5119,30 +5174,42 @@ fn int_value(e: &Expr) -> Option<i128> {
 /// The literal value of a module constant's function, for use in patterns.
 /// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
-    const_literal_with(f, &|_, _| None)
+    const_literal_with(&f.result, f.body.as_ref()?, &|_, _| None)
 }
 
 fn const_literal_with(
-    f: &Function,
-    lookup: &impl Fn(&str, &Span) -> Option<u64>,
+    declared_type: &Type,
+    body: &Expr,
+    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
 ) -> Option<Literal> {
-    let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
     }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(declared_type)
+        && kind.signed()
+    {
+        return fold_signed_integer(body, kind, lookup).map(Literal::Int);
+    }
     // Untyped enum expressions use the early enum fold's nonnegative
     // 64-bit arithmetic. Wrapping requires a declared representation.
-    let bounds = if f.result == Type::Infer {
+    let bounds = if *declared_type == Type::Infer {
         Some((u64::MAX, u64::BITS, false))
     } else {
-        vesper_core::numeric::IntegerKind::from_type(&f.result)
+        vesper_core::numeric::IntegerKind::from_type(declared_type)
             .filter(|kind| !kind.wide())
             .and_then(|kind| Some((u64::try_from(kind.max()).ok()?, kind.bits(), true)))
     };
+    let lookup_int = |name: &str, span: &Span| match lookup(name, span)? {
+        Literal::Int(n) => u64::try_from(n).ok(),
+        _ => None,
+    };
     if let Some((maximum, width, wrapping)) = bounds
-        && let Some(n) = fold_nonnegative_integer(body, maximum, width, wrapping, lookup)
+        && let Some(n) = fold_nonnegative_integer(body, maximum, width, wrapping, &lookup_int)
     {
         return Some(Literal::Int(i128::from(n)));
+    }
+    if declared_type.name() == "bool" {
+        return constant_boolean(body, lookup).map(Literal::Bool);
     }
     match &body.kind {
         ExprKind::Block {
@@ -5152,6 +5219,49 @@ fn const_literal_with(
             ExprKind::Literal(l @ (Literal::Bool(_) | Literal::WideInt(_))) => Some(l.clone()),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+fn constant_boolean(expr: &Expr, lookup: &impl Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Bool(value)) => Some(*value),
+        ExprKind::Name(name) => match lookup(name, &expr.span) {
+            Some(Literal::Bool(value)) => Some(value),
+            _ => None,
+        },
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind =>
+        {
+            match lookup(name, &expr.span) {
+                Some(Literal::Bool(value)) => Some(value),
+                _ => None,
+            }
+        }
+        ExprKind::Unary(op, value) if op == "!" => Some(!constant_boolean(value, lookup)?),
+        ExprKind::Binary(op, left, right) => {
+            // Fold only valid constant operands, even if the result is known
+            // from the left operand.
+            let left = constant_boolean(left, lookup)?;
+            let right = constant_boolean(right, lookup)?;
+            match op.as_str() {
+                "&&" => Some(left && right),
+                "||" => Some(left || right),
+                "==" => Some(left == right),
+                "!=" => Some(left != right),
+                _ => None,
+            }
+        }
+        ExprKind::Block {
+            statements,
+            tail: Some(tail),
+        } if statements.is_empty() => constant_boolean(tail, lookup),
         _ => None,
     }
 }
@@ -5338,6 +5448,7 @@ pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
 fn computed_constant(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Binary(..) => true,
+        ExprKind::Unary(operator, _) if matches!(operator.as_str(), "!" | "-" | "~") => true,
         ExprKind::Block {
             statements,
             tail: Some(tail),
