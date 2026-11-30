@@ -46,7 +46,7 @@ use self::ffi::{
     foreign_read, rename_foreign_calls
 };
 use self::loader::{
-    PackageGraph, discover_package_graph, encode_discovered_graph,
+    PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph,
     encode_discovered_graph_generated, encode_library_export_graph, load_package_graph_bytes_full
 };
 pub use self::loader::{GeneratedModule};
@@ -382,7 +382,7 @@ pub fn load_library_export_graph(
     in native_os: Slice[u8],
     inout share: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    if !share || stage2_heap_mark() == 0 {
+    if stage2_heap_mark() == 0 {
         return encode_library_export_graph(in graph, in native_os, inout share);
     }
     let mut hole = ChunkSeq::new[u8]();
@@ -406,6 +406,41 @@ fn keep_encoded_graph(sink encoded: ChunkSeq[u8], scratch: u64) -> Option[ChunkS
         return Option::Some(encoded);
     }
     // Nothing past the copy is live: the rest of the hole is reused.
+    stage2_heap_reset(keep_after);
+    Option::Some(copied)
+}
+
+// `discover_package_graph` with discovery's scratch freed, as
+// `load_graph_compact_with` does for the encoded graph: the graph is copied
+// into a hole reserved below the scratch and the heap is reset to the
+// copy's end. Without Stage 2's heap, or when the graph does not fit the
+// hole, the graph stays where discovery left it.
+pub fn discover_graph_compact(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
+    if stage2_heap_mark() == 0 {
+        return discover_package_graph(in root_dir);
+    }
+    let mut hole = ChunkSeq::new[u8]();
+    hole.reserve(LOAD_KEEP_BYTES);
+    let scratch = stage2_heap_mark();
+    let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
+    let graph = match discover_package_graph(in root_dir) {
+        Option::Some(g) => g,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    // Copied to the top of the heap first, which measures the copy, so that
+    // a copy that would not fit the hole never writes past `scratch`.
+    let top = stage2_heap_mark();
+    let measured = copy_package_graph(in graph);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if wrapping_add(need, LOAD_KEEP_SLACK) > LOAD_KEEP_BYTES {
+        return Option::Some(measured);
+    }
+    let s_load = stage2_heap_swap(keep);
+    let copied = copy_package_graph(in graph);
+    let keep_after = stage2_heap_mark();
+    let _ = stage2_heap_swap(s_load);
     stage2_heap_reset(keep_after);
     Option::Some(copied)
 }
