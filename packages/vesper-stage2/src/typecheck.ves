@@ -13,7 +13,9 @@ use @vesper/check-regions-seqs::regions::{
 };
 use @vesper/check-core-typing::relations::{compatible, infer, refine_annotation};
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{Names, function_region_name, names_new, region_identity};
+use @vesper/check-data::names::{
+    Names, STRUCT_BASE, function_region_name, names_new, region_identity
+};
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
     substitute_row, vars_new
@@ -95,6 +97,18 @@ copy struct ConstantTypeFault {
     end: u64
 }
 
+enum UpdateError: _ {
+    Invalid = 0,
+    Type = 1,
+    Linear = 2,
+}
+
+copy struct UpdateFault {
+    kind: u64,
+    start: u64,
+    end: u64
+}
+
 struct Tc {
     names: Names,
     types: Types,
@@ -129,6 +143,7 @@ struct Tc {
     range_fault: Option[RangeFault],
     sequence_view_fault: Option[SequenceViewFault],
     constant_type_fault: Option[ConstantTypeFault],
+    update_fault: Option[UpdateFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -203,6 +218,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         range_fault: Option::None,
         sequence_view_fault: Option::None,
         constant_type_fault: Option::None,
+        update_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -3045,6 +3061,74 @@ fn borrowed_match_place(in tc: Tc, in a: Ast, id: u64) -> bool {
     false
 }
 
+fn update_fail(inout tc: Tc, kind: u64, expr: Ex) {
+    if tc.update_fault.is_none() {
+        tc.update_fault = Option::Some(UpdateFault { kind: kind, start: expr.s0, end: expr.s1 });
+    }
+}
+
+fn write_update_fault(problem: UpdateFault, inout output: ChunkSeq[u8]) {
+    let message = if problem.kind == UpdateError::Linear {
+        "E0302 struct update cannot discard a linear field at "
+    } else if problem.kind == UpdateError::Type {
+        "E0200 struct update operand has the wrong type at "
+    } else {
+        "E0204 struct update requires a named struct and unique declared fields at "
+    };
+    output.extend(in message.as_bytes());
+    push_decimal(inout output, w(n32(problem.start)));
+    output.extend(in "..".as_bytes());
+    push_decimal(inout output, w(n32(problem.end)));
+    output.push(10);
+}
+
+fn update_field_type(inout tc: Tc, owner: u32, field: u32, goal: u32) -> u32 {
+    let (adt, variant, vars) = ctor_info(inout tc, owner, goal);
+    if adt == NONE32 {
+        return tc.infer_ty;
+    }
+    let variant = tc.world.variant(variant);
+    let index = tc.world.find_field(variant, field);
+    if index == NONE32 {
+        return tc.infer_ty;
+    }
+    substitute(inout tc.types, tc.world.field(w(index)).ty, in vars)
+}
+
+fn check_update_replacements(inout tc: Tc, in a: Ast, e: Ex, owner: u32, ty: u32) {
+    let (adt, vi, vars) = ctor_info(inout tc, owner, ty);
+    if adt == NONE32 {
+        update_fail(inout tc, UpdateError::Invalid, e);
+        return;
+    }
+    let variant = tc.world.variant(vi);
+    let mut bounds = bounds_new();
+    for i in 0..tc.sugar_generic_count {
+        let g = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        if !g.is_row {
+            bounds.set(g.name, g.bound);
+        }
+    }
+    for i in 0..wrapping_sub(e.n, 1) {
+        let offset = wrapping_add(e.x, wrapping_mul(i, PATTERN_FIELD_WORDS));
+        let name = n32(a.x(offset));
+        let index = tc.world.find_field(variant, name);
+        if index == NONE32 {
+            update_fail(inout tc, UpdateError::Invalid, e);
+            return;
+        }
+        let field = tc.world.field(w(index));
+        let field_type = substitute(inout tc.types, field.ty, in vars);
+        if field.modality > TyMode::Linear
+            || mode_of(inout tc.types, in tc.names, in tc.world, field_type, in bounds)
+                == TyMode::Linear
+        {
+            update_fail(inout tc, UpdateError::Linear, a.ex(a.x(wrapping_add(offset, 1))));
+            return;
+        }
+    }
+}
+
 fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     if eid == NONE64 {
         return tc.unit_ty;
@@ -3155,6 +3239,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         for i in 0..e.n {
             let fnm = n32(u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(i, 2))));
             let sub = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(i, 2), 1)));
+            if tc.names.spells(fnm, in STRUCT_BASE.as_bytes()) {
+                update_fail(inout tc, UpdateError::Invalid, e);
+            }
             let mut fty = tc.infer_ty;
             if adt != NONE32 {
                 let v = tc.world.variant(vi);
@@ -3329,6 +3416,35 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.unit_ty
     } else if e.kind == X_BLOCK {
         push_scope(inout tc);
+        let update = e.c != 0;
+        let owner = if update {
+            n32(wrapping_sub(e.c, 1))
+        } else {
+            NONE32
+        };
+        // The base supplies the field types. Check it once here, before
+        // using those types, and keep its original position in the block.
+        let update_goal = if update
+            && tc.types.kind(expected) == TyKind::Named
+            && tc.types.name(expected) == owner
+        {
+            expected
+        } else {
+            tc.infer_ty
+        };
+        let base_ty = if update {
+            check_owned_expr(inout tc, in a, e.m, update_goal)
+        } else {
+            tc.infer_ty
+        };
+        let mut update_ty = if update
+            && tc.types.kind(base_ty) == TyKind::Named
+            && tc.types.name(base_ty) == owner
+        {
+            base_ty
+        } else {
+            update_goal
+        };
         // Rust's block: once an expression statement has type `Never`, the
         // rest of the block goes unchecked and the block is `Never`.
         let mut diverged = false;
@@ -3339,7 +3455,15 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             let is_let = u64_at(in a.xs, wrapping_add(e.a, wrapping_mul(i, 3)));
             let pt = u64_at(in a.xs, wrapping_add(e.a, wrapping_add(wrapping_mul(i, 3), 1)));
             let val = u64_at(in a.xs, wrapping_add(e.a, wrapping_add(wrapping_mul(i, 3), 2)));
-            let mut exp = tc.infer_ty;
+            let base = update && wrapping_add(i, 1) == e.n;
+            let mut exp = if base {
+                update_goal
+            } else if update {
+                let field = n32(a.x(wrapping_add(e.x, wrapping_mul(i, PATTERN_FIELD_WORDS))));
+                update_field_type(inout tc, owner, field, update_ty)
+            } else {
+                tc.infer_ty
+            };
             let mut plain = false;
             if is_let != 0 {
                 match a.pts.try_get(pt) {
@@ -3366,7 +3490,27 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             if hint != NONE32 {
                 exp = hint;
             }
-            let mut vt = check_owned_expr(inout tc, in a, val, exp);
+            let mut vt = if base {
+                base_ty
+            } else {
+                check_owned_expr(inout tc, in a, val, exp)
+            };
+            if base && vt != tc.never_ty {
+                if tc.types.kind(vt) != TyKind::Named
+                    || tc.types.name(vt) != owner
+                    || (exp != tc.infer_ty && !compatible(in tc.types, tc.world.k, exp, vt))
+                {
+                    update_fail(inout tc, UpdateError::Type, a.ex(val));
+                } else {
+                    update_ty = vt;
+                    check_update_replacements(inout tc, in a, e, owner, vt);
+                }
+            } else if update
+                && exp != tc.infer_ty
+                && !compatible(in tc.types, tc.world.k, exp, vt)
+            {
+                update_fail(inout tc, UpdateError::Type, a.ex(val));
+            }
             // Checked first: a diverging branch of `val` joins as `Never`.
             let open = may_open && is_int_lit_expr(in tc, in a, val);
             // A literal handler (`IntLiteral`) bound with a kind takes it
@@ -3411,7 +3555,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         } else if e.b == NONE64 {
             tc.unit_ty
         } else {
-            check_owned_expr(inout tc, in a, e.b, expected)
+            let goal = if update { update_ty } else { expected };
+            check_owned_expr(inout tc, in a, e.b, goal)
         };
         pop_scope(inout tc);
         tail_ty
@@ -4493,6 +4638,7 @@ fn check_fn_with_literal_typing(
     let range_fault = tc.range_fault;
     let sequence_view_fault = tc.sequence_view_fault;
     let constant_type_fault = tc.constant_type_fault;
+    let update_fault = tc.update_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4513,6 +4659,7 @@ fn check_fn_with_literal_typing(
         tc.range_fault = range_fault;
         tc.sequence_view_fault = sequence_view_fault;
         tc.constant_type_fault = constant_type_fault;
+        tc.update_fault = update_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4526,6 +4673,7 @@ fn check_fn_with_literal_typing(
     tc.range_fault = range_fault;
     tc.sequence_view_fault = sequence_view_fault;
     tc.constant_type_fault = constant_type_fault;
+    tc.update_fault = update_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4568,6 +4716,7 @@ fn dummy_tc(k: Known) -> Tc {
         range_fault: Option::None,
         sequence_view_fault: Option::None,
         constant_type_fault: Option::None,
+        update_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4631,6 +4780,7 @@ fn rebuild_tc(
         range_fault: tc_range_fault,
         sequence_view_fault: tc_sequence_view_fault,
         constant_type_fault: tc_constant_type_fault,
+        update_fault: tc_update_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4737,6 +4887,7 @@ fn rebuild_tc(
         range_fault: tc_range_fault,
         sequence_view_fault: tc_sequence_view_fault,
         constant_type_fault: tc_constant_type_fault,
+        update_fault: tc_update_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4863,6 +5014,7 @@ pub fn typecheck_ast_traits(
             || tc.sequence_view_fault.is_some()
             || tc.range_fault.is_some()
             || tc.constant_type_fault.is_some()
+            || tc.update_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
@@ -4982,31 +5134,41 @@ pub fn typecheck_ast_traits(
         },
         Option::None => {},
     }
-    let violation = match tc.region_fault {
-        Option::Some(problem) => {
-            write_region_fault(
-                in context.types,
-                in context.names,
-                context.world.k,
-                problem,
-                inout region_errors
-            );
-            Option::None
-        },
-        Option::None => match tc.sequence_view_fault {
+    let violation = if let Option::Some(problem) = tc.update_fault {
+        write_update_fault(problem, inout region_errors);
+        Option::None
+    } else {
+        match tc.region_fault {
             Option::Some(problem) => {
-                write_sequence_view_fault(problem, inout region_errors);
+                write_region_fault(
+                    in context.types,
+                    in context.names,
+                    context.world.k,
+                    problem,
+                    inout region_errors
+                );
                 Option::None
             },
-            Option::None => {
-                let fault = if tc.sugar_violation != POLICY_OK {
-                    tc.sugar_violation
-                } else {
-                    primitive_failure(inout context, in a, in tc.sugar, in tc.sugar_checked_calls)
-                };
-                diagnose_policy_fault(in tc.sugar, fault)
+            Option::None => match tc.sequence_view_fault {
+                Option::Some(problem) => {
+                    write_sequence_view_fault(problem, inout region_errors);
+                    Option::None
+                },
+                Option::None => {
+                    let fault = if tc.sugar_violation != POLICY_OK {
+                        tc.sugar_violation
+                    } else {
+                        primitive_failure(
+                            inout context,
+                            in a,
+                            in tc.sugar,
+                            in tc.sugar_checked_calls
+                        )
+                    };
+                    diagnose_policy_fault(in tc.sugar, fault)
+                },
             },
-        },
+        }
     };
     (
         context.names,

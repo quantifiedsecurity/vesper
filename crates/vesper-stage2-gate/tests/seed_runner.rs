@@ -825,6 +825,68 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_updates_structs_in_source_order() {
+    with_large_stack(|| {
+        let dir = fresh("struct-updates");
+        let compiler = stage_a(&dir);
+        let order = r#"
+copy struct Cell[T: copy] { first: T, second: T }
+fn take_next(inout tick: u8) -> u8 {
+    tick = tick +% 1;
+    tick
+}
+fn make(inout tick: u8) -> Cell[u8] {
+    let second = take_next(inout tick);
+    Cell { first: 0, second }
+}
+fn main() -> u64 {
+    let mut tick = 39u8;
+    let result = Cell { first: take_next(inout tick), ..make(inout tick) };
+    if result.first == 40 && result.second == 41 && tick == 41 { 42 } else { 0 }
+}
+"#;
+        let arbitrary_bases = r#"
+copy struct Cell[T: copy] { first: T, second: T }
+copy struct Holder { cell: Cell[u8] }
+fn main() -> u64 {
+    let base = Holder { cell: Cell { first: 0u8, second: 2 } };
+    let from_field = Cell { first: 20, ..base.cell };
+    let from_block = Cell {
+        first: 40,
+        ..{ let saved: Cell[u8] = from_field; saved },
+    };
+    if from_block.first == 40 && from_block.second == 2 { 42 } else { 0 }
+}
+"#;
+        let linear = r#"
+linear struct Ticket { value: u64 }
+linear struct Bundle { ticket: Ticket, extra: u64 }
+fn consume(sink ticket: Ticket) -> u64 {
+    let Ticket { value } = ticket;
+    value
+}
+fn main() -> u64 {
+    let base = Bundle { ticket: Ticket { value: 20 }, extra: 0 };
+    let updated = Bundle { extra: 22, ..base };
+    let Bundle { ticket, extra } = updated;
+    consume(sink ticket) +% extra
+}
+"#;
+        for (label, source) in [
+            ("struct-update-order", order),
+            ("struct-update-arbitrary-bases", arbitrary_bases),
+            ("struct-update-linear", linear),
+        ] {
+            let wasm = build(&compiler, &dir, label, source).unwrap();
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
+        let replaced = linear.replace("extra: 22, ..base", "ticket: Ticket { value: 22 }, ..base");
+        let error = build(&compiler, &dir, "replace-linear-field", &replaced).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");

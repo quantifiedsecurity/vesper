@@ -18,6 +18,9 @@ mod integer_widths_rules;
 #[path = "tiled/check.rs"]
 mod tiled_rules;
 
+#[path = "check/struct_updates.rs"]
+mod struct_updates;
+
 #[path = "arrays/check.rs"]
 mod array_rules;
 #[path = "check/call_facts.rs"]
@@ -461,6 +464,7 @@ impl World {
                 script_pipes: None,
                 os_view_params: None,
                 view_args: BTreeMap::new(),
+                struct_updates: false,
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -868,6 +872,7 @@ pub(crate) fn check_core(
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
     let mut script_pipes;
     let mut view_args;
+    let mut struct_updates;
     loop {
         iteration += 1;
         let mut c = Checker {
@@ -917,6 +922,7 @@ pub(crate) fn check_core(
             script_pipes: Some(BTreeMap::new()),
             os_view_params: views.as_ref().map(|(_, sites)| sites),
             view_args: BTreeMap::new(),
+            struct_updates: false,
         };
         c.declarations();
         for f in world.functions.values() {
@@ -939,10 +945,12 @@ pub(crate) fn check_core(
             for_sequences: plans,
             script_pipes: pipes,
             view_args: borrowed,
+            struct_updates: updates,
             ..
         } = c;
         script_pipes = pipes;
         view_args = borrowed;
+        struct_updates = updates;
         early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
@@ -1029,6 +1037,17 @@ pub(crate) fn check_core(
         .max()
         .unwrap_or(0)
         + 1;
+    if struct_updates && diagnostics.is_empty() {
+        match struct_updates::desugar(module, &world, after) {
+            Ok(Some(rewritten)) => return check_core(&rewritten, traits),
+            Ok(None) => diagnostics.push(Diagnostic::new(
+                "E0204",
+                "struct update could not be lowered",
+                0..0,
+            )),
+            Err(error) => diagnostics.push(error),
+        }
+    }
     if let Some(rewritten) = crate::seq::element_paths::desugar(module, &world, &world.types, after)
     {
         return check_core(&rewritten, traits);
@@ -1078,6 +1097,7 @@ struct Checker<'a> {
     sugar: &'a sugar::Ceilings<'a>,
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
+    struct_updates: bool,
     types: layered::Layered<Type>,
     calls: layered::Layered<BTreeMap<String, Type>>,
     moves: BTreeMap<(usize, usize), Vec<Place>>,
@@ -2853,7 +2873,7 @@ impl Checker<'_> {
     fn construct(
         &mut self,
         name: &str,
-        fields: Vec<(String, &Expr)>,
+        mut fields: Vec<(String, &Expr)>,
         env: &mut Env,
         span: Span,
         expected: &Type,
@@ -2869,6 +2889,20 @@ impl Checker<'_> {
                 span.clone(),
             );
         }
+        let base = fields
+            .last()
+            .is_some_and(|(field, _)| field == STRUCT_BASE)
+            .then(|| fields.pop().expect("base field").1);
+        if let Some(base) = base {
+            self.struct_updates = true;
+            if a.is_enum || !v.named {
+                self.error(
+                    "E0204",
+                    "struct update requires a named struct",
+                    base.span.clone(),
+                );
+            }
+        }
         let mut vars = BTreeMap::new();
         if *expected != Type::Infer {
             self.valid_type(expected, &self.generics.clone(), span.clone());
@@ -2883,8 +2917,16 @@ impl Checker<'_> {
                     .map(|(g, t)| (g.name.clone(), t.clone())),
             );
         }
+        if let Some(base) = base
+            && let Type::Named(owner, args) = self.peek_type(base, env)
+            && owner == a.name
+        {
+            for (generic, ty) in a.generics.iter().zip(args) {
+                vars.entry(generic.name.clone()).or_insert(ty);
+            }
+        }
         let mut seen = BTreeSet::new();
-        for (n, e) in fields {
+        for (n, e) in &fields {
             let mut context_vars = vars.clone();
             for g in &a.generics {
                 context_vars.entry(g.name.clone()).or_insert(Type::Infer);
@@ -2892,21 +2934,52 @@ impl Checker<'_> {
             let target = v
                 .fields
                 .iter()
-                .find(|f| f.name == n)
+                .find(|f| f.name == *n)
                 .map(|f| substitute(&f.ty, &context_vars))
                 .unwrap_or(Type::Infer);
             let t = self.expr_expected(e, env, Usage::Own, &target);
             if !seen.insert(n.clone()) {
                 self.error("E0204", "duplicate constructor field", e.span.clone());
             }
-            if let Some(f) = v.fields.iter().find(|f| f.name == n) {
+            if let Some(f) = v.fields.iter().find(|f| f.name == *n) {
                 infer(&f.ty, &t, &a.generics, &mut vars);
                 self.expect_type(&substitute(&f.ty, &vars), &t, e.span.clone());
             } else {
                 self.error("E0202", format!("unknown field '{n}'"), e.span.clone());
             }
         }
-        if seen.len() != v.fields.len() {
+        if let Some(base) = base {
+            let applied = Type::Named(
+                a.name.clone(),
+                a.generics
+                    .iter()
+                    .map(|p| vars.get(&p.name).cloned().unwrap_or(Type::Infer))
+                    .collect(),
+            );
+            let base_ty = self.expr_expected(base, env, Usage::Own, &applied);
+            if let Type::Named(owner, arguments) = base_ty
+                && owner == a.name
+            {
+                for (generic, ty) in a.generics.iter().zip(arguments) {
+                    vars.insert(generic.name.clone(), ty);
+                }
+            }
+            for (name, expr) in &fields {
+                if let Some(field) = v.fields.iter().find(|field| field.name == *name) {
+                    let ty = substitute(&field.ty, &vars);
+                    if field.modality == Some(Mode::Linear) || self.mode(&ty) == Mode::Linear {
+                        self.error(
+                            "E0302",
+                            "struct update cannot discard a linear field",
+                            expr.span.clone(),
+                        );
+                    }
+                    self.constrain_literals(expr, &ty);
+                    let actual = self.peek_type(expr, env);
+                    self.expect_type(&ty, &actual, expr.span.clone());
+                }
+            }
+        } else if seen.len() != v.fields.len() {
             self.error(
                 "E0204",
                 format!("constructor '{name}' requires {} fields", v.fields.len()),
