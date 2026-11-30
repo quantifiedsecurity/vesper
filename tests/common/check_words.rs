@@ -768,17 +768,26 @@ const FLAG_VIEW_INOUT: u64 = 64;
 fn program_encodable(w: &World, p: &vesper::ir::Program) -> bool {
     // Element view matches (#1173) travel as instruction flags
     // ([`FLAG_VIEW_IN`], [`FLAG_VIEW_INOUT`]).
-    w.adts.values().all(|a| {
-        a.variants
-            .iter()
-            .all(|v| v.fields.iter().all(|f| encodable(&f.ty)))
-    }) && p.functions.values().all(|f| {
-        f.params.iter().all(|p| encodable(&p.ty))
-            && f.values.values().all(encodable)
-            && f.blocks
+    // Projected loans with per-leaf modes need a mode for each encoded path.
+    // The installed swap falls back to Rust while this transport has one.
+    w.functions
+        .values()
+        .flat_map(|f| &f.params)
+        .all(|p| p.projection_passes.is_empty())
+        && w.adts.values().all(|a| {
+            a.variants
                 .iter()
-                .all(|b| b.instructions.iter().all(|i| encodable(&i.ty)))
-    })
+                .all(|v| v.fields.iter().all(|f| encodable(&f.ty)))
+        })
+        && p.functions.values().all(|f| {
+            f.params
+                .iter()
+                .all(|p| p.projection_passes.is_empty() && encodable(&p.ty))
+                && f.values.values().all(encodable)
+                && f.blocks
+                    .iter()
+                    .all(|b| b.instructions.iter().all(|i| encodable(&i.ty)))
+        })
 }
 
 /// The input of `ir_check_words`: the world, then the census's IR encoding

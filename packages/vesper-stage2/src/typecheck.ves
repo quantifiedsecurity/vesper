@@ -1899,12 +1899,17 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
     let signature = tc.types.node(callable);
     let _ct = check_expr(inout tc, in a, e.a, callable);
     for i in 0..e.n {
+        let arg = call_arg_expr(in a, e, i);
         let want = if i < w(signature.n) {
             tc.types.arg(callable, i)
         } else {
             tc.infer_ty
         };
-        let _actual = check_expr(inout tc, in a, call_arg_expr(in a, e, i), want);
+        let actual = check_expr(inout tc, in a, arg, want);
+        if i < w(signature.n) {
+            let pass = tc.types.param_pass(callable, i);
+            check_projected_value_argument(inout tc, in a, arg, pass, actual);
+        }
     }
     record_span(inout tc, e.s0, e.s1, signature.r);
     signature.r
@@ -1927,7 +1932,11 @@ fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex)
         } else {
             tc.infer_ty
         };
-        let _actual = check_expr(inout tc, in a, arg, want);
+        let actual = check_expr(inout tc, in a, arg, want);
+        if i < w(signature.n) {
+            let pass = tc.types.param_pass(callable, i);
+            check_projected_value_argument(inout tc, in a, arg, pass, actual);
+        }
     }
     record_span(inout tc, ce.s0, ce.s1, callable);
     record_span(inout tc, e.s0, e.s1, signature.r);
@@ -2330,7 +2339,41 @@ fn projection_loan_overlap(
     true
 }
 
-fn check_projected_call(inout tc: Tc, in a: Ast, f: FnR, receiver: u64, call: Ex) {
+// A sink argument needs ownership only when its actual type cannot be copied.
+fn projected_argument_pass(inout tc: Tc, in a: Ast, pass: u8, ty: u32) -> u8 {
+    if pass != TyPass::Sink || tc.types.kind(ty) == TyKind::Infer {
+        return pass;
+    }
+    let mut bounds = bounds_new();
+    for i in 0..tc.sugar_generic_count {
+        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    if mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Copy {
+        TyPass::In
+    } else {
+        pass
+    }
+}
+
+fn check_projected_value_argument(inout tc: Tc, in a: Ast, id: u64, pass: u8, ty: u32) {
+    if a.projs.len() != 0 && tc.projection_fault.is_none() {
+        let access = projected_argument_pass(inout tc, in a, pass, ty);
+        check_projection_access(inout tc, in a, id, access);
+    }
+}
+
+fn check_projected_call(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    receiver: u64,
+    receiver_ty: u32,
+    call: Ex,
+    in arg_types: ChunkSeq[u32]
+) {
     if a.projs.len() == 0 || tc.projection_fault.is_some() {
         return;
     }
@@ -2364,16 +2407,25 @@ fn check_projected_call(inout tc: Tc, in a: Ast, f: FnR, receiver: u64, call: Ex
             continue;
         }
         let width = if pm.proj_count == 0 { 1 } else { pm.proj_count };
-        let type_name = tc.types.name(pm.ty);
+        let actual = if i < offset {
+            receiver_ty
+        } else {
+            u32_at(in arg_types, wrapping_sub(i, offset))
+        };
+        let ty = if tc.types.kind(actual) == TyKind::Infer {
+            pm.ty
+        } else {
+            actual
+        };
+        let type_name = tc.types.name(ty);
         let copied = pm.proj_count == 0
             && pm.pass != TyPass::Inout
-            && (tc.world.k.is_integer(type_name)
-                || pm.ty == tc.bool_ty
-                || is_float_type(in tc, pm.ty));
+            && (tc.world.k.is_integer(type_name) || ty == tc.bool_ty || is_float_type(in tc, ty));
+        let whole_pass = projected_argument_pass(inout tc, in a, pm.pass, ty);
         for j in 0..width {
             let mut fields = copy_seq[u32](in base);
-            let mode = if pm.proj_count == 0 {
-                pm.pass
+            let pass = if pm.proj_count == 0 {
+                whole_pass
             } else {
                 let branch = wrapping_add(pm.proj_start, j);
                 let path = a.path(a.proj(branch));
@@ -2382,7 +2434,6 @@ fn check_projected_call(inout tc: Tc, in a: Ast, f: FnR, receiver: u64, call: Ex
                 }
                 a.projection_pass(branch, pm.pass)
             };
-            let pass = if copied { TyPass::In } else { mode };
             check_projection_fields(inout tc, in a, root, in fields, pass, span);
             if !split {
                 continue;
@@ -2520,7 +2571,6 @@ fn check_fn_call(
         }
     }
     check_region_call_row(inout tc, f.effects, e);
-    check_projected_call(inout tc, in a, f, receiver, e);
     check_sugar_call_access(
         inout tc,
         in a,
@@ -2530,6 +2580,8 @@ fn check_fn_call(
         e,
         ce
     );
+    let check_projections = a.projs.len() != 0;
+    let mut arg_types = ChunkSeq::new[u32]();
     if f.generic_count == 0 {
         check_sugar_call_row(inout tc, e, f.effects);
         let p_off: u64 = if receiver_ty != NONE32 { 1 } else { 0 };
@@ -2539,6 +2591,9 @@ fn check_fn_call(
             if pi < f.param_count {
                 let pm = a.param(wrapping_add(f.param_start, pi));
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
+                if check_projections {
+                    arg_types.push(at);
+                }
                 check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, pm.ty, at);
                 check_region_call_argument(inout tc, pm.ty, at, a.ex(av));
                 constrain_literals(inout tc, in a, av, pm.ty);
@@ -2546,6 +2601,7 @@ fn check_fn_call(
                 let _at = check_expr(inout tc, in a, av, tc.infer_ty);
             }
         }
+        check_projected_call(inout tc, in a, f, receiver, receiver_ty, e, in arg_types);
         record_span(inout tc, ce.s0, ce.s1, f.result);
         record_span(inout tc, e.s0, e.s1, f.result);
         return f.result;
@@ -2589,6 +2645,9 @@ fn check_fn_call(
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    if check_projections {
+                        arg_types.push(at);
+                    }
                     if f.generic_count > 0 && e.m == 0 {
                         let inferred = if is_sequence_view(in tc, pt, at) {
                             let name = tc.world.k.slice;
@@ -2612,6 +2671,7 @@ fn check_fn_call(
             let _at = check_expr(inout tc, in a, av, pt);
         }
     }
+    check_projected_call(inout tc, in a, f, receiver, receiver_ty, e, in arg_types);
     if f.generic_count > 0 {
         let v0 = tc.pairs.len();
         let mut vn: u64 = 0;

@@ -74,6 +74,26 @@ fn step(default: usize) -> usize {
 // ------------------------------------------------------------------ scopes
 
 #[test]
+fn hybrid_ir_transport_defers_per_leaf_loans_to_rust() {
+    let source = "copy struct Budget { work: u64, cap: u64 }
+fn step(p.{inout work, cap}: Budget) -> u64 { p.work = p.work +% 1; p.cap }
+fn main() -> u64 { let mut p = Budget { work: 0, cap: 42 }; step(inout p) }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    let program = vesper::ir::lower_world(world);
+    assert!(vesper::ir_check::rust_validate(world, &program).is_empty());
+    assert!(check_words::ir_input(world, &program).is_none());
+    let mut log = WorldLog::new(world);
+    assert!(
+        log.ir_part(world, &mut Cursor::default(), &program)
+            .is_none()
+    );
+}
+
+#[test]
 fn scopes_hold_one_slot_per_world_and_type() {
     let a = World::default();
     let b = World::default();

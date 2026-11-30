@@ -540,9 +540,15 @@ fn stage2_checks_independent_projection_modes() {
         let source = r#"
 copy struct Limit { maximum: u64 }
 copy struct Budget { work: u64, cap: Limit }
+fn take(sink cap: Limit) -> u64 { cap.maximum }
+fn observe[T: copy](sink value: T) -> T { value }
+fn read(budget.cap: Budget) -> u64 {
+    let _ = observe(budget.cap.maximum);
+    take(budget.cap)
+}
 fn advance(budget.{inout work, cap}: Budget, same_cap: Limit) -> u64 {
     budget.work = budget.work +% 1;
-    budget.work +% budget.cap.maximum +% same_cap.maximum
+    budget.work +% read(budget) +% observe(same_cap.maximum)
 }
 fn main() -> u64 {
     let mut budget = Budget { work: 1, cap: Limit { maximum: 20 } };
@@ -564,10 +570,30 @@ fn main() -> u64 {
     illegal(inout p);
     p.work
 }"#;
+        let indirect = r#"copy struct Budget { work: u64, cap: u64 }
+fn illegal(p.{inout work, cap}: Budget, callback: fn(inout u64)) {
+    callback(inout p.cap);
+}
+fn bump(inout n: u64) { n = n +% 1; }
+fn main() -> u64 {
+    let mut p = Budget { work: 40, cap: 41 };
+    illegal(inout p, bump);
+    p.cap
+}"#;
+        let erased = r#"struct Holder[T] { work: u64, cap: u64, value: T }
+fn illegal(p.{inout work, cap}: Holder[fn() -> u64]) { p.cap = 0; }
+fn answer() -> u64 { 42 }
+fn main() -> u64 {
+    let mut p = Holder { work: 40, cap: 41, value: answer };
+    illegal(inout p);
+    p.cap
+}"#;
         for (name, invalid, code) in [
             ("shared-write", write.as_str(), "E0307"),
             ("exclusive-overlap", overlap.as_str(), "E0301"),
             ("shared-method", method, "E0307"),
+            ("shared-indirect", indirect, "E0307"),
+            ("shared-erased-param", erased, "E0307"),
         ] {
             let error = build(&compiler, &dir, name, invalid).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");
