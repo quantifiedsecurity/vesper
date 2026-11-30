@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::Read,
@@ -521,7 +522,7 @@ fn budget_gate_names(plan: &HarnessPlan) -> String {
 
 fn test_fingerprint(fn_hash: &str, test: &DiscoveredTest, fuel: u64) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"vesper-anvil-test-fingerprint-v1\0");
+    hasher.update(b"vesper-anvil-test-fingerprint-v2\0");
     hasher.update(fn_hash.as_bytes());
     hasher.update(b"\0");
     hasher.update(format!("{:?}", test.plan).as_bytes());
@@ -1256,19 +1257,24 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
                 &opts.link_search,
             )?);
         }
-        let fn_graph = FunctionGraph::from_module(&program.module);
-        let combined = program.sources.as_ref().map(SourceMap::combined);
-        let package_hash = combined.as_ref().map(|text| blake3::hash(text.as_bytes()));
+        let combined = OnceCell::new();
+        let verdicts = verdict_cache
+            .as_ref()
+            .filter(|_| program.imports.is_none())
+            .map(|cache| VerdictInputs {
+                cache,
+                module: &program.module,
+                graph: OnceCell::new(),
+                source_hash: OnceCell::new(),
+            });
         let execution = TestExecution {
             opts,
             world: checked.world(),
             foreign: checked.foreign(host.as_ref()),
             bridge_module: program.imports.as_ref().map(|imports| (&*module, imports)),
-            fn_graph: &fn_graph,
-            combined: combined.as_deref(),
-            package_hash,
-            // Host I/O is external to the source fingerprint and can change between runs.
-            verdict_cache: verdict_cache.as_ref().filter(|_| program.imports.is_none()),
+            sources: program.sources.as_ref(),
+            combined: &combined,
+            verdicts: verdicts.as_ref(),
         };
         for file in program.files {
             if let Some(result) = execution.run_file(file) {
@@ -1290,15 +1296,74 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
     Ok((all_passed, results, host))
 }
 
+struct VerdictInputs<'a> {
+    cache: &'a VerdictCache,
+    module: &'a Module,
+    graph: OnceCell<(FunctionGraph, bool)>,
+    source_hash: OnceCell<blake3::Hash>,
+}
+
+impl VerdictInputs<'_> {
+    fn key<'s>(
+        &self,
+        test: &DiscoveredTest,
+        source: impl FnOnce() -> &'s str,
+        fuel: u64,
+    ) -> Option<VerdictKey> {
+        if !matches!(
+            test.plan.primary_mode,
+            TestMode::Property | TestMode::ExpectError
+        ) || !is_cacheable(&test.plan)
+        {
+            return None;
+        }
+        let (graph, only_functions) = self.graph.get_or_init(|| {
+            (
+                FunctionGraph::from_module(self.module),
+                only_function_definitions(self.module),
+            )
+        });
+        let mut digest = graph.transitive_fn_blake3(&test.func.name)?;
+        // Diagnostic text can depend on source spelling. Types, models and effect
+        // declarations can change execution without appearing in a syntactic call graph.
+        if test.plan.primary_mode == TestMode::ExpectError || !only_functions {
+            digest.push_str(
+                &self
+                    .source_hash
+                    .get_or_init(|| blake3::hash(source().as_bytes()))
+                    .to_hex(),
+            );
+        }
+        Some(VerdictKey {
+            fn_blake3: test_fingerprint(&digest, test, fuel),
+            sim_seed: test.plan.seed,
+            target_isa: host_target_isa(),
+            harness_version: vesper_test::HARNESS_VERSION,
+        })
+    }
+}
+
+fn only_function_definitions(module: &Module) -> bool {
+    module.type_aliases.is_empty()
+        && !module.symbolic_array_lengths
+        && module.sugar_origins.is_empty()
+        && module.trait_bounds.is_empty()
+        && module.model_uses.is_empty()
+        && module.uses.is_empty()
+        && module
+            .items
+            .iter()
+            .all(|item| matches!(item, Item::Function(_)))
+}
+
 struct TestExecution<'a> {
     opts: &'a Options,
     world: &'a World,
     foreign: Option<(&'a ForeignChecked, &'a EvalHost)>,
     bridge_module: Option<(&'a Module, &'a Imports)>,
-    fn_graph: &'a FunctionGraph,
-    combined: Option<&'a str>,
-    package_hash: Option<blake3::Hash>,
-    verdict_cache: Option<&'a VerdictCache>,
+    sources: Option<&'a SourceMap>,
+    combined: &'a OnceCell<String>,
+    verdicts: Option<&'a VerdictInputs<'a>>,
 }
 
 impl TestExecution<'_> {
@@ -1308,10 +1373,9 @@ impl TestExecution<'_> {
             world,
             foreign,
             bridge_module,
-            fn_graph,
+            sources,
             combined,
-            package_hash,
-            verdict_cache,
+            verdicts,
         } = *self;
         let TestSource {
             display,
@@ -1332,7 +1396,11 @@ impl TestExecution<'_> {
         if selected_tests.is_empty() {
             return None;
         }
-        let diagnostic_source = combined.unwrap_or(&source);
+        let diagnostic_source = || {
+            sources.map_or(source.as_str(), |map| {
+                combined.get_or_init(|| map.combined()).as_str()
+            })
+        };
 
         let mut case_reports: BTreeMap<String, UnitTestCaseReport> = BTreeMap::new();
         let mut unit_batch_selected = Vec::new();
@@ -1341,26 +1409,11 @@ impl TestExecution<'_> {
 
         for test in &selected_tests {
             let (line, column) = location(&source, test.span.start);
-            let mut fn_hash = fn_graph
-                .transitive_fn_blake3(&test.func.name)
-                .unwrap_or_default();
-            if let Some(hash) = package_hash {
-                fn_hash.push_str(&hash.to_hex());
-            }
-            let cache_key = VerdictKey {
-                fn_blake3: test_fingerprint(&fn_hash, test, opts.fuel),
-                sim_seed: test.plan.seed,
-                target_isa: host_target_isa(),
-                harness_version: vesper_test::HARNESS_VERSION,
-            };
-
-            // Check CAS verdict cache for deterministic non-unit Anvil modes
-            // (unit mode preserves exact JIT/Evaluator engine reporting for existing CLI callers).
-            let use_cache = verdict_cache.is_some()
-                && is_cacheable(&test.plan)
-                && !matches!(test.plan.primary_mode, TestMode::Unit);
-            if use_cache
-                && let Some(cache) = verdict_cache
+            let cached_test = verdicts.and_then(|v| {
+                v.key(test, diagnostic_source, opts.fuel)
+                    .map(|key| (v.cache, key))
+            });
+            if let Some((cache, cache_key)) = &cached_test
                 && let Some(bytes) = cache.get(&cache_key.cache_key_hex())
                 && let Ok(record) = VerdictRecord::from_json(&String::from_utf8_lossy(&bytes))
             {
@@ -1392,6 +1445,7 @@ impl TestExecution<'_> {
                     unit_plans.insert(test.name.clone(), test.plan.clone());
                 }
                 TestMode::ExpectError => {
+                    let diagnostic_source = diagnostic_source();
                     let diags = if let Some((module, imports)) = bridge_module {
                         let mut module = module.clone();
                         module
@@ -1437,9 +1491,7 @@ impl TestExecution<'_> {
                         other => (false, format!("{other:?}")),
                     };
 
-                    if let Some(cache) = verdict_cache
-                        && is_cacheable(&test.plan)
-                    {
+                    if let Some((cache, cache_key)) = cached_test {
                         let rec = VerdictRecord {
                             key: cache_key,
                             test_name: test.name.clone(),
@@ -1543,9 +1595,7 @@ impl TestExecution<'_> {
                                 format!("{message}; counterexample=({})", rendered.join(", "));
                         }
                     }
-                    if let Some(cache) = verdict_cache
-                        && is_cacheable(&test.plan)
-                    {
+                    if let Some((cache, cache_key)) = cached_test {
                         let rec = VerdictRecord {
                             key: cache_key,
                             test_name: test.name.clone(),
@@ -1686,7 +1736,7 @@ impl TestExecution<'_> {
                             &unit_batch_selected,
                             world,
                             foreign,
-                            combined.is_none().then_some(source.as_str()),
+                            sources.is_none().then_some(source.as_str()),
                             opts.fuel,
                         );
                     }

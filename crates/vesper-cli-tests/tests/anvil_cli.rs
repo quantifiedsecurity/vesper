@@ -137,6 +137,72 @@ fn anvil_unifies_unit_property_simpulse_and_expect_error_via_cli() {
 }
 
 #[test]
+fn property_cache_tracks_reachable_functions_in_packages() {
+    let manifest = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    let source = r#"
+fn unused() -> bool { true }
+fn helper() -> bool { true }
+test {
+    @test(cases = 4)
+    fn prop_cache(x: i64) -> bool { helper() }
+}
+"#;
+    let temp = TempDir::new(&[("Loom.toml", manifest), ("src/lib.ves", source)]);
+    let run = || {
+        let output = support::vesper()
+            .env("HOME", &temp.0)
+            .current_dir(&temp.0)
+            .args(["test", ".", "--json"])
+            .output()
+            .unwrap();
+        let report = parse_json(&output);
+        report["files"][0]["tests"][0].clone()
+    };
+    assert_eq!(run()["engine"], "crucible");
+    let edited = source.replace("unused() -> bool { true", "unused() -> bool { false");
+    fs::write(temp.path("src/lib.ves"), &edited).unwrap();
+    assert_eq!(run()["engine"], "cache");
+    fs::write(
+        temp.path("src/lib.ves"),
+        edited.replace("helper() -> bool { true", "helper() -> bool { false"),
+    )
+    .unwrap();
+    let changed = run();
+    assert_eq!(changed["engine"], "crucible");
+    assert_eq!(changed["passed"], false);
+}
+
+#[test]
+fn standalone_negative_cache_tracks_type_declarations() {
+    let temp = TempDir::new(&[("suite.ves", ANVIL_SUITE)]);
+    let run = || {
+        let output = support::vesper()
+            .env("HOME", &temp.0)
+            .current_dir(&temp.0)
+            .args([
+                "test",
+                "suite.ves",
+                "--filter",
+                "anvil_negative_linear_leak",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        parse_json(&output)["files"][0]["tests"][0].clone()
+    };
+    assert_eq!(run()["passed"], true);
+    assert_eq!(run()["engine"], "cache");
+    fs::write(
+        temp.path("suite.ves"),
+        ANVIL_SUITE.replace("linear struct", "copy struct"),
+    )
+    .unwrap();
+    let changed = run();
+    assert_eq!(changed["engine"], "checker");
+    assert_eq!(changed["passed"], false);
+}
+
+#[test]
 fn anvil_property_failure_emits_shrunk_pin_and_vchrono_capsule() {
     let src = r#"
 @test(cases = 64)
