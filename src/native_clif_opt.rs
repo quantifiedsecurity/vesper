@@ -626,7 +626,7 @@ pub fn merge_congruent_params(func: &mut ir::Function) {
                 let mut parts: BTreeMap<Vec<Option<(bool, usize)>>, Vec<Value>> = BTreeMap::new();
                 for &p in &members {
                     let i = params.iter().position(|&q| q == p).unwrap_or(0);
-                    let signature = edges[&block]
+                    let mut signature = edges[&block]
                         .iter()
                         .map(|&(inst, k)| {
                             let call = func.dfg.insts[inst].branch_destination(
@@ -636,6 +636,11 @@ pub fn merge_congruent_params(func: &mut ir::Function) {
                             key_of(func, &class, call.args(&func.dfg.value_lists).nth(i))
                         })
                         .collect::<Vec<_>>();
+                    // A try_call result or exception argument is not a
+                    // value another parameter can share: keep it apart.
+                    if signature.iter().any(Option::is_none) {
+                        signature.push(Some((false, usize::MAX - p.as_u32() as usize)));
+                    }
                     parts.entry(signature).or_default().push(p);
                 }
                 if parts.len() > 1 {
