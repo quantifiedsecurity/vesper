@@ -1,4 +1,5 @@
-use self::proto_emit::{emit_with_origins, emit_mixed_with_origins, emit_framed_typed_codec};
+use self::proto_emit::{emit_with_origins, emit_mixed_with_origins, emit_framed_typed_codec, Origin};
+use self::proto_interop_repeated::{emit_codec_origins, normalized_source};
 use self::proto_message::{parse_message, normalized_package};
 use self::proto_wire::{write_varint, read_varint};
 use self::{valid_proto_field_number};
@@ -337,10 +338,6 @@ fn emit_mapped(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let message = match emitted.origins.try_get(0) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
     let mut source = ChunkSeq::new[u8]();
     let mut base: u64 = 0;
     if framed {
@@ -360,15 +357,41 @@ fn emit_mapped(
     } else {
         source.extend(in emitted.source.as_slice());
     }
+    let map = match serialize_origins(
+        in schema,
+        in guest_path,
+        in package,
+        in emitted.origins.as_slice(),
+        base,
+        max_map_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    Option::Some(MappedDeclaration { source: source, map: map })
+}
+
+fn serialize_origins(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    in origins: Slice[Origin],
+    base: u64,
+    max_map_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let message = match origins.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
     let mut map = ChunkSeq::new[u8]();
     if !append(inout map, in FORMAT_MAGIC.as_bytes(), max_map_bytes)
         || !append_integer(inout map, guest_path.len(), max_map_bytes)
         || !append(inout map, in guest_path, max_map_bytes)
-        || !append_integer(inout map, emitted.origins.len(), max_map_bytes)
+        || !append_integer(inout map, origins.len(), max_map_bytes)
     {
         return Option::None;
     }
-    for entry in emitted.origins.as_slice() {
+    for entry in origins {
         let mut pointer = ChunkSeq::new[u8]();
         if package.len() > 0 {
             if !append(inout pointer, in package, max_map_bytes) {
@@ -414,7 +437,85 @@ fn emit_mapped(
             return Option::None;
         }
     }
-    Option::Some(MappedDeclaration { source: source, map: map })
+    Option::Some(map)
+}
+
+// Emit the bounded repeated-field codec and its VSMP provenance sidecar.
+pub fn emit_mapped_repeated_codec(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    max_schema_bytes: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64
+) -> Option[MappedDeclaration] {
+    if schema.len() > max_schema_bytes
+        || !valid_guest_path(in guest_path)
+        || !valid_package(in package)
+    {
+        return Option::None;
+    }
+    let normalized = match normalized_source(in schema) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let parsed = match parse_message(in normalized.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let actual_package = match normalized_package(in normalized.as_slice(), in parsed) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    if !actual_package.as_slice().eq(in package) {
+        return Option::None;
+    }
+    let emitted = match emit_codec_origins(in schema, max_schema_bytes, max_output_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let map = match serialize_origins(
+        in schema,
+        in guest_path,
+        in package,
+        in emitted.origins.as_slice(),
+        0,
+        max_map_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    Option::Some(MappedDeclaration { source: emitted.source, map: map })
+}
+
+// Bind both artifacts to the supplied schema and guest path by recomputing
+// this supported generator. The caller remains responsible for trusting the
+// schema and path themselves.
+pub fn matches_mapped_repeated_codec(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    in generated: Slice[u8],
+    in map: Slice[u8],
+    max_schema_bytes: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64
+) -> bool {
+    if map.len() > max_map_bytes || generated.len() > max_output_bytes {
+        return false;
+    }
+    let expected = match emit_mapped_repeated_codec(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_map_bytes,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    expected.source.as_slice().eq(in generated) && expected.map.as_slice().eq(in map)
 }
 
 // Recompute the supported declaration and sidecar from the trusted schema and
@@ -477,6 +578,90 @@ pub fn matches_mapped_framed_codec(
 }
 
 test {
+    fn test_repeated_map_binding_rejects_changes() -> bool {
+        let schema = "syntax = \"proto3\"; package acme; message M { repeated uint64 n = 1; }";
+        let output = match emit_mapped_repeated_codec(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            512,
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !matches_mapped_repeated_codec(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            in output.source.as_slice(),
+            in output.map.as_slice(),
+            128,
+            512,
+            4096
+        ) {
+            return false;
+        }
+        ! matches_mapped_repeated_codec(
+            in schema.as_bytes(),
+            in "/in/other.proto".as_bytes(),
+            in "acme".as_bytes(),
+            in output.source.as_slice(),
+            in output.map.as_slice(),
+            128,
+            512,
+            4096
+        )
+            && !matches_mapped_repeated_codec(
+                in schema.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "acme".as_bytes(),
+                in "changed".as_bytes(),
+                in output.map.as_slice(),
+                128,
+                512,
+                4096
+            )
+    }
+    fn field_pointer_matches(in bytes: Slice[u8], field: MapEntry) -> bool {
+        bytes[field.pointer_start..field.pointer_end].eq(in "acme.v1.Reading.samples".as_bytes())
+    }
+    fn test_repeated_codec_map_tracks_original_schema() -> bool {
+        let schema = "edition = \"2024\";\noption features.repeated_field_encoding = EXPANDED;\npackage acme.v1;\nmessage Reading { repeated uint64 samples = 12 [features.repeated_field_encoding = PACKED]; }";
+        let mapped = match emit_mapped_repeated_codec(
+            in schema.as_bytes(),
+            in "/in/reading.proto".as_bytes(),
+            in "acme.v1".as_bytes(),
+            256,
+            512,
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let map = match decode_map(in mapped.map.as_slice(), mapped.source.len(), 512, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match map.entries.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        field.field_number == 12
+            && field.source_line == 4
+            && field_pointer_matches(in mapped.map.as_slice(), field)
+            && find_generated(in map, field.generated_start) == Option::Some(field)
+            && emit_mapped_repeated_codec(
+                in schema.as_bytes(),
+                in "/in/reading.proto".as_bytes(),
+                in "wrong".as_bytes(),
+                256,
+                512,
+                4096
+            )
+                == Option::None
+    }
     fn test_package_trivia_normalizes_in_maps() -> bool {
         let schema = "package acme /* note */ . v1;\nmessage M { bool flag = 1; }";
         let result = emit_mapped_framed_codec(

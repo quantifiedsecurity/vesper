@@ -1,0 +1,939 @@
+use self::{valid_proto_field_number};
+use self::proto_interop::{scan, read_varint};
+use self::proto_wire::{write_varint};
+use self::proto_message::{parse_message, Syntax};
+use self::proto_lexer::{tokenize};
+use self::proto_emit::{emit_decimal, Origin, EmittedMessage};
+
+const WIRE_VARINT: u64 = 0;
+const WIRE_LENGTH: u64 = 2;
+const FIELD_KEY_SHIFT: u32 = 3;
+const PACKED_KEY_OFFSET: u64 = 1;
+const PACKED_EQUALS_OFFSET: u64 = 2;
+const PACKED_VALUE_OFFSET: u64 = 3;
+const PACKED_CLOSE_OFFSET: u64 = 4;
+const PACKED_NEXT_OFFSET: u64 = 5;
+const FEATURE_EXTRA_TOKENS: u64 = 2;
+const OPTION_FEATURE_OFFSET: u64 = 1;
+const OPTION_DOT_OFFSET: u64 = 2;
+const OPTION_NAME_OFFSET: u64 = 3;
+const OPTION_EQUALS_OFFSET: u64 = 4;
+const OPTION_VALUE_OFFSET: u64 = 5;
+const OPTION_END_OFFSET: u64 = 6;
+const OPTION_TOKEN_COUNT: u64 = 7;
+const MESSAGE_SCOPE: u64 = 1;
+const EDITION_HEADER_TOKENS: u64 = 4;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+
+pub copy enum RepeatedEncoding {
+    PackedValues,
+    UnpackedValues
+}
+
+pub copy struct RepeatedU64Schema {
+    pub number: u64,
+    pub encoding: RepeatedEncoding,
+    pub name_start: u64,
+    pub name_end: u64,
+    pub message_start: u64,
+    pub message_end: u64,
+}
+
+struct NormalizedSchema {
+    source: ChunkSeq[u8],
+    packed: Option[bool],
+    feature: bool,
+    file_feature: Option[bool],
+    message_feature: Option[bool],
+}
+
+// Replace supported option bytes with spaces before the message parser runs.
+// Keeping the source length unchanged preserves all later field-name offsets.
+// Require it immediately after a field number and before its semicolon;
+// every other bracketed option remains rejected.
+fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
+    let tokens = match tokenize(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let mut result = ChunkSeq::new[u8]();
+    let mut packed: Option[bool] = Option::None;
+    let mut feature = false;
+    let mut file_feature: Option[bool] = Option::None;
+    let mut message_feature: Option[bool] = Option::None;
+    let mut depth: u64 = 0;
+    let mut start: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if index >= tokens.len() {
+            break;
+        }
+        let token = match tokens.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None
+        };
+        let prior_boundary = if index == 0 {
+            false
+        } else {
+            match tokens.try_get(wrapping_sub(index, 1)) {
+                Option::Some(value) =>
+                    source[value.start..value.end].eq(in ";".as_bytes())
+                        || source[value.start..value.end].eq(in "{".as_bytes()),
+                Option::None => false,
+            }
+        };
+        if prior_boundary && source[token.start..token.end].eq(in "option".as_bytes()) {
+            if depth > MESSAGE_SCOPE {
+                return Option::None;
+            }
+            if depth == 0 {
+                let first = match tokens.try_get(0) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if index < EDITION_HEADER_TOKENS
+                    || !source[first.start..first.end].eq(in "edition".as_bytes())
+                {
+                    return Option::None;
+                }
+            }
+            let name = match tokens.try_get(wrapping_add(index, OPTION_FEATURE_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let dot = match tokens.try_get(wrapping_add(index, OPTION_DOT_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let member = match tokens.try_get(wrapping_add(index, OPTION_NAME_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let equals = match tokens.try_get(wrapping_add(index, OPTION_EQUALS_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let value = match tokens.try_get(wrapping_add(index, OPTION_VALUE_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let end = match tokens.try_get(wrapping_add(index, OPTION_END_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if !source[name.start..name.end].eq(in "features".as_bytes())
+                || !source[dot.start..dot.end].eq(in ".".as_bytes())
+                || !source[member.start..member.end].eq(in "repeated_field_encoding".as_bytes())
+                || !source[equals.start..equals.end].eq(in "=".as_bytes())
+                || !source[end.start..end.end].eq(in ";".as_bytes())
+            {
+                return Option::None;
+            }
+            let setting = if source[value.start..value.end].eq(in "PACKED".as_bytes()) {
+                true
+            } else if source[value.start..value.end].eq(in "EXPANDED".as_bytes()) {
+                false
+            } else {
+                return Option::None;
+            };
+            if depth == 0 {
+                if file_feature != Option::None {
+                    return Option::None;
+                }
+                file_feature = Option::Some(setting);
+            } else {
+                if message_feature != Option::None {
+                    return Option::None;
+                }
+                message_feature = Option::Some(setting);
+            }
+            result.extend(in source[start..token.start]);
+            for _ in token.start..end.end {
+                result.push(SPACE);
+            }
+            start = end.end;
+            index = wrapping_add(index, OPTION_TOKEN_COUNT);
+        } else if source[token.start..token.end].eq(in "[".as_bytes()) {
+            if packed != Option::None || index < PACKED_EQUALS_OFFSET {
+                return Option::None;
+            }
+            let previous = match tokens.try_get(wrapping_sub(index, 1)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let equals_before = match tokens.try_get(wrapping_sub(index, PACKED_EQUALS_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let key = match tokens.try_get(wrapping_add(index, PACKED_KEY_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            feature = source[key.start..key.end].eq(in "features".as_bytes());
+            let extra = if feature { FEATURE_EXTRA_TOKENS } else { 0 };
+            if feature {
+                let dot = match tokens.try_get(wrapping_add(index, PACKED_EQUALS_OFFSET)) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                let name = match tokens.try_get(wrapping_add(index, PACKED_VALUE_OFFSET)) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if !source[dot.start..dot.end].eq(in ".".as_bytes())
+                    || !source[name.start..name.end].eq(in "repeated_field_encoding".as_bytes())
+                {
+                    return Option::None;
+                }
+            } else if !source[key.start..key.end].eq(in "packed".as_bytes()) {
+                return Option::None;
+            }
+            let equals = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_EQUALS_OFFSET), extra))
+            {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let value = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_VALUE_OFFSET), extra))
+            {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let close = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_CLOSE_OFFSET), extra))
+            {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let next = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra))
+            {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if !source[equals_before.start..equals_before.end].eq(in "=".as_bytes())
+                || previous.start == previous.end
+                || !source[equals.start..equals.end].eq(in "=".as_bytes())
+                || !source[close.start..close.end].eq(in "]".as_bytes())
+                || !source[next.start..next.end].eq(in ";".as_bytes())
+            {
+                return Option::None;
+            }
+            packed = if (!feature && source[value.start..value.end].eq(in "true".as_bytes()))
+                || (feature && source[value.start..value.end].eq(in "PACKED".as_bytes()))
+            {
+                Option::Some(true)
+            } else if (!feature && source[value.start..value.end].eq(in "false".as_bytes()))
+                || (feature && source[value.start..value.end].eq(in "EXPANDED".as_bytes()))
+            {
+                Option::Some(false)
+            } else {
+                return Option::None;
+            };
+            result.extend(in source[start..token.start]);
+            for _ in token.start..close.end {
+                result.push(SPACE);
+            }
+            start = close.end;
+            index = wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra);
+        } else {
+            if source[token.start..token.end].eq(in "{".as_bytes()) {
+                depth = wrapping_add(depth, 1);
+            } else if source[token.start..token.end].eq(in "}".as_bytes()) {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = wrapping_sub(depth, 1);
+            }
+            index = wrapping_add(index, 1);
+        }
+    }
+    result.extend(in source[start..source.len()]);
+    Option::Some(NormalizedSchema {
+        source: result,
+        packed: packed,
+        feature: feature,
+        file_feature: file_feature,
+        message_feature: message_feature
+    })
+}
+
+fn is_uint64(in source: Slice[u8], start: u64, end: u64) -> bool {
+    source[start..end].eq(in "uint64".as_bytes())
+}
+
+// Preserve byte offsets while removing supported feature options for the
+// narrow shared message parser used by source-map metadata.
+pub fn normalized_source(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    match normalize_packed(in source) {
+        Option::Some(value) => Option::Some(value.source),
+        Option::None => Option::None,
+    }
+}
+
+// Derive the default wire encoding only for a complete, single-field schema.
+// Accept the standard packed option in proto2/proto3 and the Editions
+// repeated_field_encoding field feature; fragments remain unsupported.
+pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[RepeatedU64Schema] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let normalized = match normalize_packed(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let message = match parse_message(in normalized.source.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if message.fields.len() != 1 {
+        return Option::None;
+    }
+    let field = match message.fields.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !field.repeated
+        || !is_uint64(in normalized.source.as_slice(), field.type_start, field.type_end)
+    {
+        return Option::None;
+    }
+    let encoding = match message.syntax {
+        Syntax::Proto2 => RepeatedEncoding::UnpackedValues,
+        Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => RepeatedEncoding::PackedValues,
+        Syntax::Fragment => return Option::None,
+    };
+    if (normalized.file_feature != Option::None || normalized.message_feature != Option::None)
+        && message.syntax != Syntax::Editions
+        && message.syntax != Syntax::Editions2024
+    {
+        return Option::None;
+    }
+    let encoding = match normalized.file_feature {
+        Option::Some(value) => if value {
+            RepeatedEncoding::PackedValues
+        } else {
+            RepeatedEncoding::UnpackedValues
+        },
+        Option::None => encoding,
+    };
+    let encoding = match normalized.message_feature {
+        Option::Some(value) => if value {
+            RepeatedEncoding::PackedValues
+        } else {
+            RepeatedEncoding::UnpackedValues
+        },
+        Option::None => encoding,
+    };
+    let encoding = match normalized.packed {
+        Option::Some(value) => {
+            if (normalized.feature
+                && message.syntax != Syntax::Editions
+                && message.syntax != Syntax::Editions2024)
+                || (!normalized.feature
+                    && message.syntax != Syntax::Proto2
+                    && message.syntax != Syntax::Proto3)
+            {
+                return Option::None;
+            }
+            if value {
+                RepeatedEncoding::PackedValues
+            } else {
+                RepeatedEncoding::UnpackedValues
+            }
+        },
+        Option::None => encoding,
+    };
+    Option::Some(RepeatedU64Schema {
+        number: field.number,
+        encoding: encoding,
+        name_start: field.name_start,
+        name_end: field.name_end,
+        message_start: message.name_start,
+        message_end: message.name_end
+    })
+}
+
+// Generate callable Vesper codec entry points for the supported schema
+// subset. The result embeds the resolved field number and encoding choice.
+pub fn emit_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    match emit_codec_origins(in source, max_source_bytes, max_output_bytes) {
+        Option::Some(value) => Option::Some(value.source),
+        Option::None => Option::None,
+    }
+}
+
+fn origin(
+    in source: Slice[u8],
+    start: u64,
+    end: u64,
+    generated_start: u64,
+    generated_end: u64,
+    number: u64
+) -> Origin {
+    let mut line: u64 = 1;
+    let mut column: u64 = 1;
+    for byte in source[0..start] {
+        if byte == NEWLINE {
+            line = wrapping_add(line, 1);
+            column = 1;
+        } else {
+            column = wrapping_add(column, 1);
+        }
+    }
+    Origin {
+        generated_start: generated_start,
+        generated_end: generated_end,
+        source_start: start,
+        source_end: end,
+        source_line: line,
+        source_byte_column: column,
+        field_number: number
+    }
+}
+
+pub fn emit_codec_origins(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
+    let schema = match compile_schema(in source, max_source_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_interop_repeated::{decode_u64, encode_u64, RepeatedU64, RepeatedEncoding};\n\npub const PROTO_"
+            .as_bytes()
+    );
+    let message_start = output.len();
+    output.extend(in source[schema.message_start..schema.message_end]);
+    let message_end = output.len();
+    output.extend(in "_".as_bytes());
+    let field_start = output.len();
+    output.extend(in source[schema.name_start..schema.name_end]);
+    let field_end = output.len();
+    output.extend(in "_FIELD_NUMBER: u64 = ".as_bytes());
+    emit_decimal(inout output, schema.number);
+    output.extend(in ";\n\npub fn proto_".as_bytes());
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(
+        in "_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_values: u64, max_unknown_bytes: u64) -> Option[RepeatedU64] {\n    decode_u64(in bytes, PROTO_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(in "_".as_bytes());
+    output.extend(in source[schema.name_start..schema.name_end]);
+    output.extend(
+        in "_FIELD_NUMBER, max_bytes, max_fields, max_values, max_unknown_bytes)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(
+        in "_encode(in values: Slice[u64], in unknown: Slice[u8], max_bytes: u64, max_fields: u64, max_values: u64) -> Option[ChunkSeq[u8]] {\n    encode_u64(in values, PROTO_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(in "_".as_bytes());
+    output.extend(in source[schema.name_start..schema.name_end]);
+    output.extend(in "_FIELD_NUMBER, RepeatedEncoding::".as_bytes());
+    match schema.encoding {
+        RepeatedEncoding::PackedValues => output.extend(in "PackedValues".as_bytes()),
+        RepeatedEncoding::UnpackedValues => output.extend(in "UnpackedValues".as_bytes()),
+    }
+    output.extend(in ", in unknown, max_bytes, max_fields, max_values)\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    let mut origins = ChunkSeq::new[Origin]();
+    origins.push(origin(
+        in source,
+        schema.message_start,
+        schema.message_end,
+        message_start,
+        message_end,
+        0
+    ));
+    origins.push(origin(
+        in source,
+        schema.name_start,
+        schema.name_end,
+        field_start,
+        field_end,
+        schema.number
+    ));
+    Option::Some(EmittedMessage { source: output, origins: origins })
+}
+
+// Decode a single repeated uint64 field, accepting both unpacked occurrences
+// and any number of packed segments in their original order. Unknown fields
+// and incompatible wire types are returned unchanged for forwarding.
+pub struct RepeatedU64 {
+    pub values: ChunkSeq[u64],
+    pub unknown: ChunkSeq[u8],
+}
+
+pub fn decode_u64(
+    in bytes: Slice[u8],
+    number: u64,
+    max_bytes: u64,
+    max_fields: u64,
+    max_values: u64,
+    max_unknown_bytes: u64
+) -> Option[RepeatedU64] {
+    if !valid_proto_field_number(number) {
+        return Option::None;
+    }
+    let mut descriptor = ChunkSeq::new[u64]();
+    descriptor.push(number);
+    let fields = match scan(in bytes, in descriptor.as_slice(), max_bytes, max_fields, 1) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut values = ChunkSeq::new[u64]();
+    let mut unknown = ChunkSeq::new[u8]();
+    for field in fields.as_slice() {
+        if field.known && (field.wire_type == WIRE_VARINT || field.wire_type == WIRE_LENGTH) {
+            let key = match read_varint(in bytes, field.start) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if field.wire_type == WIRE_VARINT {
+                if values.len() >= max_values {
+                    return Option::None;
+                }
+                let value = match read_varint(in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if value.next != field.end {
+                    return Option::None;
+                }
+                values.push(value.value);
+            } else {
+                let length = match read_varint(in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                let mut pos = length.next;
+                if pos > field.end || length.value != wrapping_sub(field.end, pos) {
+                    return Option::None;
+                }
+                loop {
+                    if pos == field.end {
+                        break;
+                    }
+                    if pos > field.end || values.len() >= max_values {
+                        return Option::None;
+                    }
+                    let value = match read_varint(in bytes, pos) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    if value.next > field.end {
+                        return Option::None;
+                    }
+                    values.push(value.value);
+                    pos = value.next;
+                }
+            }
+        } else {
+            let size = wrapping_sub(field.end, field.start);
+            if unknown.len() > max_unknown_bytes
+                || size > wrapping_sub(max_unknown_bytes, unknown.len())
+            {
+                return Option::None;
+            }
+            unknown.extend(in bytes[field.start..field.end]);
+        }
+    }
+    Option::Some(RepeatedU64 { values: values, unknown: unknown })
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], max_bytes: u64) -> bool {
+    if output.len() > max_bytes || bytes.len() > wrapping_sub(max_bytes, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+// Encode packed or unpacked occurrences and append validated unknown bytes.
+// Unknown occurrences using either recognized wire type for this field are
+// rejected because they would silently add values when decoded again.
+pub fn encode_u64(
+    in values: Slice[u64],
+    number: u64,
+    encoding: RepeatedEncoding,
+    in unknown: Slice[u8],
+    max_bytes: u64,
+    max_fields: u64,
+    max_values: u64
+) -> Option[ChunkSeq[u8]] {
+    if !valid_proto_field_number(number) || values.len() > max_values {
+        return Option::None;
+    }
+    let mut payload = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    let unpacked_key = write_varint(wrapping_shl_u64(number, FIELD_KEY_SHIFT));
+    for value in values {
+        match encoding {
+            RepeatedEncoding::UnpackedValues => {
+                if count >= max_fields
+                    || !append(inout payload, in unpacked_key.as_slice(), max_bytes)
+                {
+                    return Option::None;
+                }
+                count = wrapping_add(count, 1);
+            },
+            RepeatedEncoding::PackedValues => {},
+        }
+        let item = write_varint(value);
+        if !append(inout payload, in item.as_slice(), max_bytes) {
+            return Option::None;
+        }
+    }
+    let mut output = ChunkSeq::new[u8]();
+    match encoding {
+        RepeatedEncoding::PackedValues => if values.len() > 0 {
+            if max_fields == 0 {
+                return Option::None;
+            }
+            count = 1;
+            let key = write_varint(wrapping_shl_u64(number, FIELD_KEY_SHIFT) | WIRE_LENGTH);
+            let length = write_varint(payload.len());
+            if !append(inout output, in key.as_slice(), max_bytes)
+                || !append(inout output, in length.as_slice(), max_bytes)
+            {
+                return Option::None;
+            }
+        },
+        RepeatedEncoding::UnpackedValues => {},
+    }
+    if !append(inout output, in payload.as_slice(), max_bytes) {
+        return Option::None;
+    }
+    let mut descriptor = ChunkSeq::new[u64]();
+    descriptor.push(number);
+    let extra = match scan(
+        in unknown,
+        in descriptor.as_slice(),
+        max_bytes,
+        wrapping_sub(max_fields, count),
+        1
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in extra.as_slice() {
+        if field.known && (field.wire_type == WIRE_VARINT || field.wire_type == WIRE_LENGTH) {
+            return Option::None;
+        }
+    }
+    if !append(inout output, in unknown, max_bytes) {
+        return Option::None;
+    }
+    // Re-scan the complete output to enforce the scanner's total wire limit.
+    if scan(in output.as_slice(), in descriptor.as_slice(), max_bytes, max_fields, 1)
+        == Option::None
+    {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn test_emitted_origin_spans_track_original_schema() -> bool {
+        let input = "edition = \"2024\";\noption features.repeated_field_encoding = EXPANDED;\nmessage M {\n repeated uint64 readings = 8 [features.repeated_field_encoding = PACKED];\n}";
+        let emitted = match emit_codec_origins(in input.as_bytes(), 256, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let message = match emitted.origins.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let field = match emitted.origins.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        emitted.origins.len() == 2
+            && message.source_line == 3
+            && message.field_number == 0
+            && field.source_line == 4
+            && field.field_number == 8
+            && input.as_bytes().len() >= field.source_end
+            && emitted.source.len() >= field.generated_end
+            && wrapping_sub(field.source_end, field.source_start) == 8
+            && wrapping_sub(field.generated_end, field.generated_start) == 8
+    }
+    fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        if part.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), part.len()), 1) {
+            if text[index..wrapping_add(index, part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emit_codec_reflects_schema() -> bool {
+        let source = "syntax = \"proto2\"; message Reading { repeated uint64 values = 12 [packed = true]; }";
+        let output = match emit_codec(in source.as_bytes(), 128, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        contains(
+            in output.as_slice(),
+            in "pub const PROTO_Reading_values_FIELD_NUMBER: u64 = 12;".as_bytes()
+        )
+            && contains(in output.as_slice(), in "pub fn proto_Reading_decode".as_bytes())
+            && contains(in output.as_slice(), in "pub fn proto_Reading_encode".as_bytes())
+            && contains(in output.as_slice(), in "RepeatedEncoding::PackedValues".as_bytes())
+            && emit_codec(in source.as_bytes(), 128, 1) == Option::None
+    }
+    fn has_readings_name(in source: Slice[u8], schema: RepeatedU64Schema) -> bool {
+        source[schema.name_start..schema.name_end].eq(in "readings".as_bytes())
+    }
+    fn test_schema_field_name_offsets_survive_feature_options() -> bool {
+        let input = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 readings = 8 [features.repeated_field_encoding = EXPANDED]; }";
+        let schema = match compile_schema(in input.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        has_readings_name(in input.as_bytes(), schema)
+            && schema.number == 8
+            && schema.encoding == RepeatedEncoding::UnpackedValues
+    }
+    fn test_editions_feature_scopes_and_precedence() -> bool {
+        let inherited = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
+        let message = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1; }";
+        let field = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let wrong = "syntax = \"proto3\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
+        let a = match compile_schema(in inherited.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in message.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let c = match compile_schema(in field.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.encoding == RepeatedEncoding::UnpackedValues
+            && b.encoding == RepeatedEncoding::PackedValues
+            && c.encoding == RepeatedEncoding::UnpackedValues
+            && compile_schema(in wrong.as_bytes(), 256) == Option::None
+    }
+    fn test_editions_repeated_encoding_feature() -> bool {
+        let expanded = "edition = \"2024\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let packed = "edition = \"2023\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = PACKED]; }";
+        let wrong = "syntax = \"proto3\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let invalid = "edition = \"2024\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = OTHER]; }";
+        let a = match compile_schema(in expanded.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in packed.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.encoding == RepeatedEncoding::UnpackedValues
+            && b.encoding == RepeatedEncoding::PackedValues
+            && compile_schema(in wrong.as_bytes(), 256) == Option::None
+            && compile_schema(in invalid.as_bytes(), 256) == Option::None
+    }
+    fn test_packed_option_overrides_dialect_default() -> bool {
+        let p2 = "syntax = \"proto2\"; message M { repeated uint64 values = 3 [packed = true]; }";
+        let p3 = "syntax = \"proto3\"; message M { repeated uint64 values = 3 [packed = false]; }";
+        let bad = "syntax = \"proto3\"; message M { repeated uint64 values = 3 [packed = maybe]; }";
+        let edition = "edition = \"2024\"; message M { repeated uint64 values = 3 [packed = false]; }";
+        let a = match compile_schema(in p2.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in p3.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.encoding == RepeatedEncoding::PackedValues
+            && b.encoding == RepeatedEncoding::UnpackedValues
+            && compile_schema(in bad.as_bytes(), 128) == Option::None
+            && compile_schema(in edition.as_bytes(), 128) == Option::None
+    }
+    fn test_compile_schema_uses_dialect_defaults() -> bool {
+        let proto2 = "syntax = \"proto2\"; message M { repeated uint64 values = 3; }";
+        let proto3 = "syntax = \"proto3\"; message M { repeated uint64 values = 3; }";
+        let edition = "edition = \"2024\"; message M { repeated uint64 values = 3; }";
+        let fragment = "message M { repeated uint64 values = 3; }";
+        let unsupported = "syntax = \"proto3\"; message M { repeated uint32 values = 3; }";
+        let a = match compile_schema(in proto2.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in proto3.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let c = match compile_schema(in edition.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.number == 3
+            && a.encoding == RepeatedEncoding::UnpackedValues
+            && b.number == 3
+            && b.encoding == RepeatedEncoding::PackedValues
+            && c.encoding == RepeatedEncoding::PackedValues
+            && compile_schema(in fragment.as_bytes(), 128) == Option::None
+            && compile_schema(in unsupported.as_bytes(), 128) == Option::None
+            && compile_schema(in proto2.as_bytes(), 1) == Option::None
+    }
+    fn test_encode_both_modes_and_preserve_unknown() -> bool {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(0);
+        values.push(150);
+        let mut unknown = ChunkSeq::new[u8]();
+        unknown.push(16);
+        unknown.push(1);
+        let packed = match encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::PackedValues,
+            in unknown.as_slice(),
+            16,
+            2,
+            2
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let unpacked = match encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::UnpackedValues,
+            in unknown.as_slice(),
+            16,
+            3,
+            2
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let a = match decode_u64(in packed.as_slice(), 1, 16, 2, 2, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match decode_u64(in unpacked.as_slice(), 1, 16, 3, 2, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.values.len() == 2
+            && a.values.try_get(0) == Option::Some(0)
+            && a.values.try_get(1) == Option::Some(150)
+            && b.values.len() == 2
+            && b.values.try_get(0) == Option::Some(0)
+            && b.values.try_get(1) == Option::Some(150)
+            && a.unknown.as_slice().eq(in unknown.as_slice())
+            && b.unknown.as_slice().eq(in unknown.as_slice())
+    }
+
+    fn test_encode_rejects_smuggled_values_and_limits() -> bool {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(1);
+        let mut unknown = ChunkSeq::new[u8]();
+        unknown.push(8);
+        unknown.push(2);
+        if encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::PackedValues,
+            in unknown.as_slice(),
+            8,
+            2,
+            1
+        )
+            != Option::None
+        {
+            return false;
+        }
+        unknown.clear();
+        encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::PackedValues,
+            in unknown.as_slice(),
+            2,
+            1,
+            1
+        )
+            == Option::None
+            && encode_u64(
+                in values.as_slice(),
+                1,
+                RepeatedEncoding::UnpackedValues,
+                in unknown.as_slice(),
+                8,
+                0,
+                1
+            )
+                == Option::None
+    }
+    fn test_mixed_unpacked_and_packed_segments() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(8);
+        input
+            .push(1); // unpacked field 1
+        input.push(10);
+        input.push(3);
+        input.push(130);
+        input.push(0);
+        input
+            .push(3); // packed 2, 3
+        input.push(16);
+        input
+            .push(7); // unknown field 2
+        input.push(10);
+        input
+            .push(0); // empty packed segment
+        input.push(8);
+        input.push(4);
+        let result = match decode_u64(in input.as_slice(), 1, 32, 5, 4, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        result.values.try_get(0) == Option::Some(1)
+            && result.values.try_get(1) == Option::Some(2)
+            && result.values.try_get(2) == Option::Some(3)
+            && result.values.try_get(3) == Option::Some(4)
+            && result.unknown.try_get(0) == Option::Some(16)
+            && result.unknown.try_get(1) == Option::Some(7)
+    }
+
+    fn test_rejects_packed_overrun_and_value_limit() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(10);
+        input.push(1);
+        input.push(128);
+        input.push(8);
+        input.push(1);
+        if decode_u64(in input.as_slice(), 1, 8, 2, 4, 0) != Option::None {
+            return false;
+        }
+        input.clear();
+        input.push(10);
+        input.push(2);
+        input.push(1);
+        input.push(2);
+        decode_u64(in input.as_slice(), 1, 4, 1, 1, 0) == Option::None
+    }
+}

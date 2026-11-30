@@ -5,7 +5,11 @@ use self::tree::{Entry, source_tree_digest};
 use self::tree_proof::{Level, verify_file};
 use self::keys::{source_blob_digest};
 use @vesper-codegen/core::proto_message::{parse_message, normalized_package};
-use @vesper-codegen/core::proto_plugin::{compile_explicit_presence, CompileLimits, CompileOutput};
+use @vesper-codegen/core::proto_plugin::{
+    compile_explicit_presence, compile_editions_wire, EDITIONS_WIRE_PROFILE, CompileLimits,
+    CompileOutput
+};
+use @vesper-codegen/core::proto_interop_repeated::{normalized_source};
 
 const PLUGIN: Str = "@vesper-codegen/protobuf";
 const ENTRY: Str = "compile-proto";
@@ -391,11 +395,22 @@ pub fn compile_one(
     {
         return Result::Err(PlanCompileError::InvalidPlan);
     }
-    let parsed = match parse_message(in schema) {
+    let editions = plan.text[option.value.start..option.value.end]
+        .eq(in EDITIONS_WIRE_PROFILE.as_bytes());
+    let mut parse_input = ChunkSeq::new[u8]();
+    if editions {
+        parse_input = match normalized_source(in schema) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(PlanCompileError::CompileFailed),
+        };
+    } else {
+        parse_input.extend(in schema);
+    }
+    let parsed = match parse_message(in parse_input.as_slice()) {
         Option::Some(value) => value,
         Option::None => return Result::Err(PlanCompileError::CompileFailed),
     };
-    let package = match normalized_package(in schema, in parsed) {
+    let package = match normalized_package(in parse_input.as_slice(), in parsed) {
         Option::Some(value) => value,
         Option::None => return Result::Err(PlanCompileError::CompileFailed),
     };
@@ -403,13 +418,24 @@ pub fn compile_one(
     if step.max_output_bytes < bounded.max_total_output_bytes {
         bounded.max_total_output_bytes = step.max_output_bytes;
     }
-    match compile_explicit_presence(
-        in plan.text[option.value.start..option.value.end],
-        in schema,
-        in plan.text[source.start..source.end],
-        in package.as_slice(),
-        bounded
-    ) {
+    let result = if editions {
+        compile_editions_wire(
+            in plan.text[option.value.start..option.value.end],
+            in schema,
+            in plan.text[source.start..source.end],
+            in package.as_slice(),
+            bounded
+        )
+    } else {
+        compile_explicit_presence(
+            in plan.text[option.value.start..option.value.end],
+            in schema,
+            in plan.text[source.start..source.end],
+            in package.as_slice(),
+            bounded
+        )
+    };
+    match result {
         Result::Ok(value) => Result::Ok(value),
         Result::Err(_) => Result::Err(PlanCompileError::CompileFailed),
     }
@@ -560,6 +586,26 @@ test {
         let schema = "package acme /* note */ . v1; message M { repeated uint32 n = 1; }";
         let limits = CompileLimits {
             max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        match compile_one(in plan, 0, in schema.as_bytes(), limits) {
+            Result::Ok(value) => value.source.len() > 0 && value.source_map.len() > 0,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_plan_compiles_editions_schema() -> bool {
+        let text = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"editions-wire/1\"}\n";
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = "edition = \"2024\"; package acme; message M { repeated uint64 n = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 256,
             max_fields: 1,
             max_map_bytes: 512,
             max_source_bytes: 8192,

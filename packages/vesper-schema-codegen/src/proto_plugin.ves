@@ -1,6 +1,9 @@
-use self::proto_map::{emit_mapped_framed_codec};
+use self::proto_map::{emit_mapped_framed_codec, emit_mapped_repeated_codec};
+use self::proto_interop_repeated::{normalized_source};
+use self::proto_message::{parse_message, Syntax};
 
 pub const EXPLICIT_PRESENCE_PROFILE: Str = "explicit-presence/1";
+pub const EDITIONS_WIRE_PROFILE: Str = "editions-wire/1";
 pub const SOURCE_OUTPUT_PATH: Str = "mod.ves";
 pub const MAP_OUTPUT_PATH: Str = "mod.ves.map";
 
@@ -57,6 +60,53 @@ pub fn compile_explicit_presence(
     Result::Ok(CompileOutput { source: generated.source, source_map: generated.map })
 }
 
+// In-memory Editions plugin subset for a single repeated uint64 field.
+// The caller still supplies verified input and persists the returned files;
+// this is not itself a WASI component or the full Editions compiler.
+pub fn compile_editions_wire(
+    in profile: Slice[u8],
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, CompileError] {
+    if !profile.eq(in EDITIONS_WIRE_PROFILE.as_bytes()) {
+        return Result::Err(CompileError::UnsupportedProfile);
+    }
+    if schema.len() > limits.max_schema_bytes || limits.max_fields == 0 {
+        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
+    }
+    let normalized = match normalized_source(in schema) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    };
+    let parsed = match parse_message(in normalized.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    };
+    match parsed.syntax {
+        Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => {},
+        _ => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    }
+    let generated = match emit_mapped_repeated_codec(
+        in schema,
+        in guest_path,
+        in package,
+        limits.max_schema_bytes,
+        limits.max_map_bytes,
+        limits.max_source_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    };
+    if generated.source.len() > limits.max_total_output_bytes
+        || generated.map.len() > wrapping_sub(limits.max_total_output_bytes, generated.source.len())
+    {
+        return Result::Err(CompileError::OutputLimit);
+    }
+    Result::Ok(CompileOutput { source: generated.source, source_map: generated.map })
+}
+
 test {
     use self::proto_map::{decode_map};
 
@@ -68,6 +118,55 @@ test {
             max_source_bytes: 8192,
             max_total_output_bytes: 8704
         }
+    }
+
+    fn test_compiles_editions_repeated_source_and_map() -> bool {
+        let schema = "edition = \"2024\"; package acme; message M { repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let output = match compile_editions_wire(
+            in "editions-wire/1".as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            limits()
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 2) {
+            Option::Some(value) => value.entries.len() == 2,
+            Option::None => false,
+        }
+    }
+
+    fn test_editions_profile_and_limits_fail_closed() -> bool {
+        let schema = "syntax = \"proto3\"; message M { repeated uint64 x = 1; }";
+        let legacy = "syntax = \"proto2\"; message M { repeated uint64 x = 1; }";
+        let mut bounded = limits();
+        bounded.max_total_output_bytes = 1;
+        compile_editions_wire(
+            in "explicit-presence/1".as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "".as_bytes(),
+            limits()
+        )
+            == Result::Err(CompileError::UnsupportedProfile)
+            && compile_editions_wire(
+                in "editions-wire/1".as_bytes(),
+                in legacy.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "".as_bytes(),
+                limits()
+            )
+                == Result::Err(CompileError::InvalidSchemaPathOrLimit)
+            && compile_editions_wire(
+                in "editions-wire/1".as_bytes(),
+                in schema.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "".as_bytes(),
+                bounded
+            )
+                == Result::Err(CompileError::OutputLimit)
     }
 
     fn test_compiles_matching_source_and_map() -> bool {
