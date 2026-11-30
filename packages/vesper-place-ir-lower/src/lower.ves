@@ -1310,15 +1310,18 @@ fn match_group_dispatch(
     }
     let ops = l.operands.len();
     put(inout l, w(value), Tag::Value);
-    put(inout l, inc(wrapping_sub(end, start)), Tag::Raw);
+    let rows = wrapping_sub(end, start);
+    put(inout l, if fallback == NONE64 { rows } else { inc(rows) }, Tag::Raw);
     for i in start..end {
         pattern(inout l, l.ast.match_pattern(ex, i), 0, false);
         put(inout l, add(first, wrapping_sub(i, start)), Tag::Block);
     }
-    put(inout l, w(Pat::Wild), Tag::Raw);
-    put(inout l, ex.s0, Tag::Raw);
-    put(inout l, ex.s1, Tag::Raw);
-    put(inout l, fallback, Tag::Block);
+    if fallback != NONE64 {
+        put(inout l, w(Pat::Wild), Tag::Raw);
+        put(inout l, ex.s0, Tag::Raw);
+        put(inout l, ex.s1, Tag::Raw);
+        put(inout l, fallback, Tag::Block);
+    }
     set_term(inout l, l.cur_block, Term::Match, ops);
     first
 }
@@ -1335,10 +1338,12 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         NONE32
     } else {
         let id = fresh(inout l);
-        let slot = slot_name(inout l, "$match", id, NONE32, "");
+        let name = slot_name(inout l, "$match", id, NONE32, "");
+        let binding = fresh(inout l);
+        let slot = slot_name(inout l, "$slot", binding, name, "");
         set_local(inout l, slot, value_ty);
         let unit_ty = l.ctx.types.unit;
-        bind_slot(inout l, slot, value, source.s0, unit_ty);
+        bind_slot(inout l, slot, value, source.s0, source.s1, unit_ty);
         slot
     };
     let join = new_block(inout l);
@@ -1355,10 +1360,20 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         while end < ex.n && l.ast.match_body(ex, end) == body {
             end = inc(end);
         }
-        let next_group = new_block(inout l);
+        let guarded = l.ast.guarded_arm(body);
+        // A final unconditional wildcard already covers the dispatch.
+        let last_wildcard = end == ex.n
+            && end == inc(start)
+            && !guarded
+            && l.ast.pt(l.ast.match_pattern(ex, start)).kind == Pat::Wild;
+        let next_group = if last_wildcard {
+            NONE64
+        } else {
+            new_block(inout l)
+        };
         let probe = guard_match_read(inout l, slot, value, TyPass::In, source);
         let mut first_arm = match_group_dispatch(inout l, ex, start, end, probe, next_group);
-        let body = if l.ast.guarded_arm(body) {
+        let body = if guarded {
             let guard = new_block(inout l);
             let arm = l.ast.ex(body);
             for i in start..end {
@@ -1404,7 +1419,9 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         l.cur_block = body_block;
         let output = expr(inout l, body);
         jump(inout l, l.cur_block, join, output);
-        l.cur_block = next_group;
+        if next_group != NONE64 {
+            l.cur_block = next_group;
+        }
         restore(inout l, mark);
         start = end;
     }
@@ -2044,9 +2061,9 @@ fn lower_for(inout l: L, ex: Ex) -> u32 {
     let bound_id = fresh(inout l);
     let bound = slot_name(inout l, "$loop", bound_id, NONE32, "_bound");
     set_local(inout l, index, elem_ty);
-    bind_slot(inout l, index, lo, start_pos, unit_ty);
+    bind_slot(inout l, index, lo, start_pos, start_pos, unit_ty);
     set_local(inout l, bound, elem_ty);
-    bind_slot(inout l, bound, hi, start_pos, unit_ty);
+    bind_slot(inout l, bound, hi, start_pos, start_pos, unit_ty);
     let header = new_block(inout l);
     let body_block = new_block(inout l);
     let exit = new_block(inout l);
@@ -2129,7 +2146,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         let seq_id = fresh(inout l);
         let slot = slot_name(inout l, "$loop", seq_id, NONE32, "_seq");
         set_local(inout l, slot, iter_ty);
-        bind_slot(inout l, slot, value, pos, unit_ty);
+        bind_slot(inout l, slot, value, pos, pos, unit_ty);
         slot
     };
     let bound_value = if source == ForSource::Array {
@@ -2154,9 +2171,9 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     put_literal(inout l, Lit::Int, 0, 0);
     let zero = emit_at(inout l, Op::Const, zero_start, pos, pos, index_ty);
     set_local(inout l, index, index_ty);
-    bind_slot(inout l, index, zero, pos, unit_ty);
+    bind_slot(inout l, index, zero, pos, pos, unit_ty);
     set_local(inout l, bound, index_ty);
-    bind_slot(inout l, bound, bound_value, pos, unit_ty);
+    bind_slot(inout l, bound, bound_value, pos, pos, unit_ty);
     let header = new_block(inout l);
     let body_block = new_block(inout l);
     let exit = new_block(inout l);
@@ -2229,14 +2246,14 @@ fn seq_at(inout l: L, label: u32, in args: ChunkSeq[Arg], pos: u64, ty: u32) -> 
     emit_at(inout l, Op::Seq, ops_start, pos, pos, ty)
 }
 
-fn bind_slot(inout l: L, slot: u32, value: u32, pos: u64, unit_ty: u32) {
+fn bind_slot(inout l: L, slot: u32, value: u32, start: u64, end: u64, unit_ty: u32) {
     let ops_start = l.operands.len();
     put(inout l, w(value), Tag::Value);
     put(inout l, widen_u64(Pat::Bind), Tag::Raw);
-    put(inout l, pos, Tag::Raw);
-    put(inout l, pos, Tag::Raw);
+    put(inout l, start, Tag::Raw);
+    put(inout l, end, Tag::Raw);
     put(inout l, w(slot), Tag::Name);
-    let bind_inst = emit_at(inout l, Op::Bind, ops_start, pos, pos, unit_ty);
+    let bind_inst = emit_at(inout l, Op::Bind, ops_start, start, end, unit_ty);
 }
 
 fn binary_at(inout l: L, op: u32, lhs: u32, rhs: u32, pos: u64, ty: u32) -> u32 {
