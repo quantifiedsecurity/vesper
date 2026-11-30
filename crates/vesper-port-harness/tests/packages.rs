@@ -74,6 +74,12 @@ fn edits_apply_to_a_copy_with_the_same_layout() {
     // An edit must hit exactly one place in the root package; the
     // dependency's `{ 2 }` does not count, but two root-package hits do.
     assert!(prepare_source(&app, &root.join("scratch"), &edit("{ 2 }", "{ 4 }")).is_ok());
+    // With no root-package hit, the edit falls back to the dependencies.
+    let copy = prepare_source(&app, &root.join("scratch"), &edit("pub fn h", "pub fn k")).unwrap();
+    assert_eq!(
+        read(copy.join("../../libs/math/src/lib.ves")),
+        "pub fn k() -> i64 { 2 }\n"
+    );
     let err = prepare_source(&app, &root.join("scratch"), &edit("pub fn", "fn")).unwrap_err();
     assert!(err.contains("exactly once"), "{err}");
     let err = prepare_source(&app, &root.join("scratch"), &edit("missing", "x")).unwrap_err();

@@ -647,7 +647,8 @@ pub fn inputs(source: &Path) -> Result<Vec<PathBuf>, String> {
 /// unchanged. With edits, `source` (a file, or a package and its path
 /// dependencies with their relative layout) is copied under `scratch`,
 /// each edit is applied where it occurs exactly once (in the file, or
-/// across the root package's `.ves` files), and the copy is returned.
+/// across the root package's `.ves` files, or when none of those holds it,
+/// across its path dependencies' `.ves` files), and the copy is returned.
 pub fn prepare_source(
     source: &Path,
     scratch: &Path,
@@ -676,16 +677,11 @@ pub fn prepare_source(
         write(&copy, &text)?;
         return Ok(copy);
     }
-    let (root, root_files) = copy_closure(source, scratch)?;
+    let (root, root_files, dependency_files) = copy_closure(source, scratch)?;
     for (from, to) in edits {
-        let mut hits = Vec::new();
-        for file in &root_files {
-            let text =
-                std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let n = text.matches(from.as_str()).count();
-            if n > 0 {
-                hits.push((file.clone(), text, n));
-            }
+        let mut hits = edit_hits(&root_files, from)?;
+        if hits.is_empty() {
+            hits = edit_hits(&dependency_files, from)?;
         }
         match hits.as_slice() {
             [(file, text, 1)] => write(file, &text.replacen(from.as_str(), to, 1))?,
@@ -700,6 +696,21 @@ pub fn prepare_source(
     Ok(root)
 }
 
+/// The files of `files` that contain `from`, each with its text and the
+/// number of occurrences.
+fn edit_hits(files: &[PathBuf], from: &str) -> Result<Vec<(PathBuf, String, usize)>, String> {
+    let mut hits = Vec::new();
+    for file in files {
+        let text =
+            std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let n = text.matches(from).count();
+        if n > 0 {
+            hits.push((file.clone(), text, n));
+        }
+    }
+    Ok(hits)
+}
+
 /// A copy of the package at `source` and its path dependencies, with their
 /// relative layout, under `scratch`, made of regular files (symlinks
 /// followed): the copy's root package, and its `.ves` files. The Stage 2
@@ -712,10 +723,13 @@ pub fn copy_package(source: &Path, scratch: &Path) -> Result<PathBuf, String> {
     Ok(copy_closure(source, scratch)?.0)
 }
 
-fn copy_closure(source: &Path, scratch: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+type ClosureCopy = (PathBuf, Vec<PathBuf>, Vec<PathBuf>);
+
+fn copy_closure(source: &Path, scratch: &Path) -> Result<ClosureCopy, String> {
     let closure = package_closure(source)?;
     let base = common_ancestor(&closure);
     let mut root_files = Vec::new();
+    let mut dependency_files = Vec::new();
     for (i, package) in closure.iter().enumerate() {
         let rel = package.strip_prefix(&base).unwrap_or(package);
         let copy = scratch.join(rel);
@@ -752,13 +766,17 @@ fn copy_closure(source: &Path, scratch: &Path) -> Result<(PathBuf, Vec<PathBuf>)
         for file in files {
             let target = copy.join(file.strip_prefix(package).unwrap_or(&file));
             copy_file(&file, &target)?;
-            if i == 0 && file.extension().is_some_and(|e| e == "ves") {
-                root_files.push(target);
+            if file.extension().is_some_and(|e| e == "ves") {
+                if i == 0 {
+                    root_files.push(target);
+                } else {
+                    dependency_files.push(target);
+                }
             }
         }
     }
     let root = closure[0].strip_prefix(&base).unwrap_or(&closure[0]);
-    Ok((scratch.join(root), root_files))
+    Ok((scratch.join(root), root_files, dependency_files))
 }
 
 /// The directories of `package` besides `src/` that `include_str` may read:
