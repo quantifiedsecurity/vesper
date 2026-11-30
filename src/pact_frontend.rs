@@ -877,10 +877,10 @@ type TraitKey = (PackageIdentity, String);
 
 struct Frontend {
     identity: PackageIdentity,
-    module: Module,
+    module: Arc<Module>,
     /// Ordinary items (frontend items removed).
     base: Module,
-    base_world: World,
+    base_world: Arc<World>,
     traits: BTreeMap<TraitKey, TraitInfo>,
     confs: Vec<ConfInfo>,
     /// Dependency source packages and their bindings.
@@ -1004,9 +1004,9 @@ impl Frontend {
     ) -> Result<Self, Vec<Diagnostic>> {
         let mut fe = Frontend {
             identity: identity.clone(),
-            module: module.clone(),
+            module: Arc::new(module.clone()),
             base,
-            base_world,
+            base_world: Arc::new(base_world),
             traits: BTreeMap::new(),
             confs: vec![],
             deps: vec![],
@@ -1037,9 +1037,9 @@ impl Frontend {
     ) -> Self {
         let mut fe = Frontend {
             identity: identity.clone(),
-            module: module.clone(),
+            module: Arc::new(module.clone()),
             base,
-            base_world,
+            base_world: Arc::new(base_world),
             traits: BTreeMap::new(),
             confs: vec![],
             deps: vec![],
@@ -2122,13 +2122,9 @@ impl Frontend {
     }
 
     fn build_session(&mut self) -> Result<CoherentSession, Vec<Diagnostic>> {
-        let source = SourcePackage::new(
-            self.identity.clone(),
-            Arc::new(self.base_world.clone()),
-            &self.base,
-        )
-        .map_err(|e| bridge_diagnostics(&e, &self.spans))?
-        .with_fingerprint(declaration_fingerprint(&self.module));
+        let source = SourcePackage::new(self.identity.clone(), self.base_world.clone(), &self.base)
+            .map_err(|e| bridge_diagnostics(&e, &self.spans))?
+            .with_fingerprint(declaration_fingerprint(&self.module));
         let mut builder = SessionBuilder::new(Arc::new(prelude_world()));
         for (p, b) in &self.deps {
             builder = builder.package(p.clone(), b.clone());

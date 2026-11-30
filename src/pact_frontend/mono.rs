@@ -445,8 +445,8 @@ pub struct MonoFuncInput {
 
 #[doc(hidden)]
 pub struct MonoCheckOutcome {
-    pub module: Module,
-    pub base_world: World,
+    pub module: Arc<Module>,
+    pub base_world: Arc<World>,
     pub adts: Vec<MonoAdtInput>,
     pub type_bounds: Vec<MonoTypeBoundInput>,
     pub funcs: Vec<MonoFuncInput>,
