@@ -1,0 +1,267 @@
+// Find exact difference rows for shared integer terms. Exchanging all three
+// clauses of an equality arrangement allows either arithmetic or congruence
+// to constrain the other theory through the incremental Boolean search.
+use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
+use @vesper/cert::arrangement::{Link, shared_columns, difference_row, extend, check_shared};
+use @vesper/cert::theory::Terms;
+use @vesper/cert::arith_theory::Atoms;
+use self::combined_search::{Witness as Mixed, refute as refute_mixed};
+use self::lia::{MAX_ROWS, MAX_COLUMNS};
+
+pub struct Witness {
+    pub links: ChunkSeq[Link],
+    pub mixed: Mixed
+}
+
+pub fn refute(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in term_columns: ChunkSeq[Option[u64]],
+    link_budget: u64,
+    lemma_limit: u64,
+    theory_budget: u64,
+    search_budget: u64
+) -> Option[Witness] {
+    if kinds.len() > MAX_ROWS
+        || atoms.columns > MAX_COLUMNS
+        || atoms.bounds.len() != kinds.len()
+        || atoms.coefficients.len() != wrapping_mul(atoms.columns, kinds.len())
+    {
+        return Option::None;
+    }
+    let mut links = ChunkSeq::new[Link]();
+    let mut remaining = link_budget;
+    for atom in 0..kinds.len() {
+        if kinds.try_get(atom) != Option::Some(EUF_ATOM) {
+            continue;
+        }
+        let (left, right) = match shared_columns(in terms, in term_columns, atom) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let mut forward = kinds.len();
+        let mut reverse = kinds.len();
+        for row in 0..kinds.len() {
+            if kinds.try_get(row) != Option::Some(INTEGER_ATOM) {
+                continue;
+            }
+            if remaining == 0 {
+                return Option::None;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            if forward == kinds.len() && difference_row(in atoms, row, left, right) {
+                forward = row;
+            }
+            if reverse == kinds.len() && difference_row(in atoms, row, right, left) {
+                reverse = row;
+            }
+            if forward < kinds.len() && reverse < kinds.len() {
+                links.push(Link { equality: atom, forward: forward, reverse: reverse });
+                break;
+            }
+        }
+    }
+    let extended = match extend(
+        in input,
+        in offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        in term_columns,
+        in links
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mixed = match refute_mixed(
+        in extended.literals,
+        in extended.offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        lemma_limit,
+        theory_budget,
+        search_budget
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if !check_shared(
+        in input,
+        in offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        in term_columns,
+        in links,
+        in mixed.euf,
+        in mixed.integer,
+        in mixed.order_kinds,
+        in mixed.order_indices,
+        in mixed.refutation
+    ) {
+        return Option::None;
+    }
+    Option::Some(Witness { links: links, mixed: mixed })
+}
+
+test {
+    fn problem() -> (Terms, ChunkSeq[Option[u64]], ChunkSeq[u64], Atoms) {
+        let mut t = Terms {
+            symbols: ChunkSeq::new[u64](),
+            offsets: ChunkSeq::new[u64](),
+            children: ChunkSeq::new[u64](),
+            atom_left: ChunkSeq::new[u64](),
+            atom_right: ChunkSeq::new[u64]()
+        };
+        t.symbols.push(10);
+        t.symbols.push(11);
+        t.symbols.push(12);
+        t.symbols.push(12);
+        t.offsets.push(0);
+        t.offsets.push(0);
+        t.offsets.push(0);
+        t.offsets.push(1);
+        t.offsets.push(2);
+        t.children.push(0);
+        t.children.push(1);
+        t.atom_left.push(0);
+        t.atom_right.push(1);
+        t.atom_left.push(0);
+        t.atom_right.push(0);
+        t.atom_left.push(0);
+        t.atom_right.push(0);
+        t.atom_left.push(2);
+        t.atom_right.push(3);
+        let mut columns = ChunkSeq::new[Option[u64]]();
+        columns.push(Option::Some(0));
+        columns.push(Option::Some(1));
+        columns.push(Option::None);
+        columns.push(Option::None);
+        let mut kinds = ChunkSeq::new[u64]();
+        kinds.push(EUF_ATOM);
+        kinds.push(INTEGER_ATOM);
+        kinds.push(INTEGER_ATOM);
+        kinds.push(EUF_ATOM);
+        let mut atoms = Atoms {
+            columns: 2,
+            coefficients: ChunkSeq::new[i64](),
+            bounds: ChunkSeq::new[i64]()
+        };
+        atoms.bounds.resize(4, 0);
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(-1);
+        atoms.coefficients.push(-1);
+        atoms.coefficients.push(1);
+        atoms.coefficients.push(0);
+        atoms.coefficients.push(0);
+        (t, columns, kinds, atoms)
+    }
+
+    fn test_congruence_propagates_to_integer_order() -> bool {
+        // a=b and !(f(a)<=f(b)). Here the shared columns denote the
+        // applications, so EUF congruence forces the arithmetic premise.
+        let (t, initial, kinds, atoms) = problem();
+        let mut columns = initial;
+        let ok = columns.try_set(0, Option::None);
+        let ok = columns.try_set(1, Option::None);
+        let ok = columns.try_set(2, Option::Some(0));
+        let ok = columns.try_set(3, Option::Some(1));
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let witness = match refute(
+            in input,
+            in offsets,
+            in kinds,
+            in t,
+            in atoms,
+            in columns,
+            8,
+            8,
+            256,
+            1024
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if witness.links.len() != 1 || witness.mixed.euf.len() == 0 {
+            return false;
+        }
+        let ok = columns.try_set(3, Option::None);
+        !check_shared(
+            in input,
+            in offsets,
+            in kinds,
+            in t,
+            in atoms,
+            in columns,
+            in witness.links,
+            in witness.mixed.euf,
+            in witness.mixed.integer,
+            in witness.mixed.order_kinds,
+            in witness.mixed.order_indices,
+            in witness.mixed.refutation
+        )
+    }
+
+    fn test_arithmetic_equal_terms_propagate_through_congruence() -> bool {
+        // a<=b, b<=a and f(a)!=f(b). Congruence needs the shared a=b.
+        let (t, columns, kinds, initial) = problem();
+        let mut atoms = initial;
+        let mut input = ChunkSeq::new[u64]();
+        input.push(4);
+        input.push(6);
+        input.push(9);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        offsets.push(3);
+        let result = match refute(
+            in input,
+            in offsets,
+            in kinds,
+            in t,
+            in atoms,
+            in columns,
+            8,
+            8,
+            256,
+            1024
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if result.links.len() != 1 || result.mixed.euf.len() == 0 {
+            return false;
+        }
+        // a-b <= 1 permits a=b+1 and invalidates the forward link.
+        let changed = atoms.bounds.try_set(1, 1);
+        !check_shared(
+            in input,
+            in offsets,
+            in kinds,
+            in t,
+            in atoms,
+            in columns,
+            in result.links,
+            in result.mixed.euf,
+            in result.mixed.integer,
+            in result.mixed.order_kinds,
+            in result.mixed.order_indices,
+            in result.mixed.refutation
+        )
+            && refute(in input, in offsets, in kinds, in t, in atoms, in columns, 8, 8, 256, 1024)
+                == Option::None
+    }
+}

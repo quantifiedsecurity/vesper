@@ -1,0 +1,185 @@
+// Shared integer equality across linear arithmetic and ground EUF. The VC
+// supplies term_columns: a present entry ties that EUF term to that integer
+// variable. A proposed link must use the exact two difference rows.
+use self::valid_offsets;
+use self::euf::valid_term_dag;
+use self::arith_theory::Atoms;
+use self::combined_theory::{EUF_ATOM, INTEGER_ATOM, check};
+use self::theory::{Terms, Lemma as EufLemma, Refutation};
+use self::arith_theory::IntegerLemma;
+
+pub copy struct Link {
+    pub equality: u64,
+    pub forward: u64,
+    pub reverse: u64
+}
+
+pub struct Clauses {
+    pub literals: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64]
+}
+
+const RADIX: u64 = 2;
+fn at(in xs: ChunkSeq[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+fn positive(atom: u64) -> u64 {
+    wrapping_mul(wrapping_add(atom, 1), RADIX)
+}
+
+pub fn difference_row(in atoms: Atoms, row: u64, left: u64, right: u64) -> bool {
+    if left >= atoms.columns
+        || right >= atoms.columns
+        || row >= atoms.bounds.len()
+        || atoms.bounds.try_get(row).unwrap_or(1) != 0
+    {
+        return false;
+    }
+    let base = match checked_mul_u64(row, atoms.columns) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for i in 0..atoms.columns {
+        let expected: i64 = if left == right {
+            0
+        } else if i == left {
+            1
+        } else if i == right {
+            -1
+        } else {
+            0
+        };
+        let index = match checked_add_u64(base, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        match atoms.coefficients.try_get(index) {
+            Option::Some(v) => if v != expected {
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+pub fn shared_columns(
+    in terms: Terms,
+    in term_columns: ChunkSeq[Option[u64]],
+    atom: u64
+) -> Option[(u64, u64)] {
+    if atom >= terms.atom_left.len()
+        || atom >= terms.atom_right.len()
+        || term_columns.len() != terms.symbols.len()
+    {
+        return Option::None;
+    }
+    let a = match term_columns.try_get(at(in terms.atom_left, atom)) {
+        Option::Some(Option::Some(v)) => v,
+        _ => return Option::None,
+    };
+    let b = match term_columns.try_get(at(in terms.atom_right, atom)) {
+        Option::Some(Option::Some(v)) => v,
+        _ => return Option::None,
+    };
+    Option::Some((a, b))
+}
+
+pub fn extend(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in term_columns: ChunkSeq[Option[u64]],
+    in links: ChunkSeq[Link]
+) -> Option[Clauses] {
+    if !valid_offsets(in offsets, input.len())
+        || !valid_term_dag(terms.symbols.len(), in terms.offsets, in terms.children)
+        || terms.atom_left.len() != kinds.len()
+        || terms.atom_right.len() != kinds.len()
+        || atoms.bounds.len() != kinds.len()
+        || term_columns.len() != terms.symbols.len()
+    {
+        return Option::None;
+    }
+    let mut out = Clauses { literals: ChunkSeq::new[u64](), offsets: ChunkSeq::new[u64]() };
+    out.literals.extend(in input.as_slice());
+    out.offsets.extend(in offsets.as_slice());
+    for i in 0..links.len() {
+        let link = match links.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if kinds.try_get(link.equality) != Option::Some(EUF_ATOM)
+            || kinds.try_get(link.forward) != Option::Some(INTEGER_ATOM)
+            || kinds.try_get(link.reverse) != Option::Some(INTEGER_ATOM)
+        {
+            return Option::None;
+        }
+        let (left, right) = match shared_columns(in terms, in term_columns, link.equality) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !difference_row(in atoms, link.forward, left, right)
+            || !difference_row(in atoms, link.reverse, right, left)
+        {
+            return Option::None;
+        }
+        let eq = positive(link.equality);
+        let f = positive(link.forward);
+        let r = positive(link.reverse);
+        // eq iff (x-y <= 0 and y-x <= 0).
+        out.literals.push(wrapping_add(eq, 1));
+        out.literals.push(f);
+        out.offsets.push(out.literals.len());
+        out.literals.push(wrapping_add(eq, 1));
+        out.literals.push(r);
+        out.offsets.push(out.literals.len());
+        out.literals.push(eq);
+        out.literals.push(wrapping_add(f, 1));
+        out.literals.push(wrapping_add(r, 1));
+        out.offsets.push(out.literals.len());
+    }
+    Option::Some(out)
+}
+
+pub fn check_shared(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in kinds: ChunkSeq[u64],
+    in terms: Terms,
+    in atoms: Atoms,
+    in term_columns: ChunkSeq[Option[u64]],
+    in links: ChunkSeq[Link],
+    in euf: ChunkSeq[EufLemma],
+    in integer: ChunkSeq[IntegerLemma],
+    in order_kinds: ChunkSeq[u64],
+    in order_indices: ChunkSeq[u64],
+    in proof: Refutation
+) -> bool {
+    let extended = match extend(
+        in input,
+        in offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        in term_columns,
+        in links
+    ) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    check(
+        in extended.literals,
+        in extended.offsets,
+        in kinds,
+        in terms,
+        in atoms,
+        in euf,
+        in integer,
+        in order_kinds,
+        in order_indices,
+        in proof
+    )
+}
