@@ -1,10 +1,9 @@
 use self::proto_map::{
     emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec,
-    emit_mapped_fixed_codec, emit_mapped_bytes_codec, emit_mapped_mixed_singular_codec
+    emit_mapped_fixed_codec, emit_mapped_bytes_codec, emit_mapped_planned_codec
 };
-use self::proto_interop_repeated::{normalized_source};
+use self::proto_interop_repeated::{compile_repeated_layout, normalized_editions_source};
 use self::proto_message::{parse_message, Syntax};
-use self::proto_presence::{parse_presence};
 
 pub const EXPLICIT_PRESENCE_PROFILE: Str = "explicit-presence/1";
 pub const EDITIONS_WIRE_PROFILE: Str = "editions-wire/1";
@@ -80,14 +79,13 @@ pub fn compile_editions_wire(
     if schema.len() > limits.max_schema_bytes || limits.max_fields == 0 {
         return Result::Err(CompileError::InvalidSchemaPathOrLimit);
     }
-    let normalized = match normalized_source(in schema) {
+    let normalized = match normalized_editions_source(
+        in schema,
+        limits.max_schema_bytes,
+        limits.max_fields
+    ) {
         Option::Some(value) => value,
-        Option::None =>
-            match parse_presence(in schema, limits.max_schema_bytes, limits.max_fields)
-        {
-            Option::Some(value) => value.normalized,
-            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
-        },
+        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
     };
     let parsed = match parse_message(in normalized.as_slice()) {
         Option::Some(value) => value,
@@ -97,28 +95,39 @@ pub fn compile_editions_wire(
         Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => {},
         _ => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
     }
-    let repeated = emit_mapped_repeated_codec(
-        in schema,
-        in guest_path,
-        in package,
-        limits.max_schema_bytes,
-        limits.max_map_bytes,
-        limits.max_source_bytes
-    );
-    let generated = match repeated {
-        Option::Some(value) => value,
-        Option::None =>
-            match emit_mapped_u64_codec(
+    if parsed.fields.len() > limits.max_fields {
+        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
+    }
+    let mut has_repeated = false;
+    for field in parsed.fields.as_slice() {
+        if field.repeated {
+            has_repeated = true;
+        }
+    }
+    let specialized = if has_repeated {
+        if parsed.fields.len() == 1 {
+            emit_mapped_repeated_codec(
                 in schema,
                 in guest_path,
                 in package,
                 limits.max_schema_bytes,
-                limits.max_fields,
                 limits.max_map_bytes,
                 limits.max_source_bytes
             )
-        {
-            Option::Some(value) => value,
+        } else {
+            Option::None
+        }
+    } else {
+        match emit_mapped_u64_codec(
+            in schema,
+            in guest_path,
+            in package,
+            limits.max_schema_bytes,
+            limits.max_fields,
+            limits.max_map_bytes,
+            limits.max_source_bytes
+        ) {
+            Option::Some(value) => Option::Some(value),
             Option::None =>
                 match emit_mapped_fixed_codec(
                     in schema,
@@ -130,9 +139,9 @@ pub fn compile_editions_wire(
                     limits.max_source_bytes
                 )
             {
-                Option::Some(value) => value,
+                Option::Some(value) => Option::Some(value),
                 Option::None =>
-                    match emit_mapped_bytes_codec(
+                    emit_mapped_bytes_codec(
                         in schema,
                         in guest_path,
                         in package,
@@ -140,25 +149,33 @@ pub fn compile_editions_wire(
                         limits.max_fields,
                         limits.max_map_bytes,
                         limits.max_source_bytes
-                    )
-                {
-                    Option::Some(value) => value,
-                    Option::None =>
-                        match emit_mapped_mixed_singular_codec(
-                            in schema,
-                            in guest_path,
-                            in package,
-                            limits.max_schema_bytes,
-                            limits.max_fields,
-                            limits.max_map_bytes,
-                            limits.max_source_bytes
-                        )
-                    {
-                        Option::Some(value) => value,
-                        Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
-                    },
-                },
+                    ),
             },
+        }
+    };
+    let generated = match specialized {
+        Option::Some(value) => value,
+        Option::None => {
+            let layout = match compile_repeated_layout(
+                in schema,
+                limits.max_schema_bytes,
+                limits.max_fields
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+            };
+            match emit_mapped_planned_codec(
+                in schema,
+                in guest_path,
+                in package,
+                in layout,
+                in parsed,
+                limits.max_map_bytes,
+                limits.max_source_bytes
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+            }
         },
     };
     if generated.source.len() > limits.max_total_output_bytes
@@ -170,6 +187,43 @@ pub fn compile_editions_wire(
 }
 
 test {
+    fn test_compiles_repeated_fields_with_presence_and_packing() -> bool {
+        let schema = "edition = \"2024\";\npackage acme;\nmessage M {\nrepeated string title = 9;\nrepeated sint32 delta = 2 [features.repeated_field_encoding = EXPANDED];\nfixed32 id = 1 [features.field_presence = IMPLICIT];\n}";
+        let mut budget = limits();
+        budget.max_fields = 3;
+        budget.max_schema_bytes = schema.len();
+        let output = match compile_editions_wire(
+            in EDITIONS_WIRE_PROFILE.as_bytes(),
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            budget
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let map = match decode_map(in output.source_map.as_slice(), output.source.len(), 512, 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match map.entries.try_get(2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        field.field_number == 2
+            && field.source_line == 5
+            && output
+                .source[field.generated_start..field.generated_end]
+                .eq(in "pb_delta".as_bytes())
+            && contains(
+                in output.source.as_slice(),
+                in "pub pb_title: ChunkSeq[ByteRange]".as_bytes()
+            )
+            && contains(in output.source.as_slice(), in "pub pb_delta: ChunkSeq[i32]".as_bytes())
+            && contains(in output.source.as_slice(), in "pub pb_id: u32".as_bytes())
+            && !contains(in output.source.as_slice(), in "packed.push(true)".as_bytes())
+    }
+
     fn test_compiles_mixed_singular_codec_with_sorted_slots_and_map() -> bool {
         let schema = "edition = \"2024\";\npackage acme;\nmessage M {\nstring title = 9;\nfixed32 id = 2 [features.field_presence = IMPLICIT];\n}";
         let output = match compile_editions_wire(

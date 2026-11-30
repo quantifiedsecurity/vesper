@@ -4,9 +4,9 @@ use self::proto_wire::{write_varint};
 use self::proto_message::{parse_message, Syntax};
 use self::proto_lexer::{tokenize, ProtoToken};
 use self::proto_numbers::{parse_field_number};
-use self::proto_compile::{compile_dynamic_schema};
+use self::proto_compile::{compile_dynamic_fields};
 use self::proto_dynamic::{Field as DynamicField, Kind as DynamicKind};
-use self::proto_presence::{parse_presence_fields, ResolvedPresence};
+use self::proto_presence::{parse_presence, parse_presence_fields, ResolvedPresence};
 use self::proto_emit::{emit_decimal, Origin, EmittedMessage};
 
 const WIRE_VARINT: u64 = 0;
@@ -346,6 +346,26 @@ pub fn normalized_source(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
     }
 }
 
+pub fn normalized_editions_source(
+    in source: Slice[u8],
+    max_bytes: u64,
+    max_fields: u64
+) -> Option[ChunkSeq[u8]] {
+    if source.len() > max_bytes {
+        return Option::None;
+    }
+    match normalized_source(in source) {
+        Option::Some(value) => Option::Some(value),
+        Option::None => match parse_presence(in source, max_bytes, max_fields) {
+            Option::Some(value) => Option::Some(value.normalized),
+            Option::None => match compile_repeated_layout(in source, max_bytes, max_fields) {
+                Option::Some(value) => Option::Some(value.normalized),
+                Option::None => Option::None,
+            },
+        },
+    }
+}
+
 pub struct PackingLayout {
     pub normalized: ChunkSeq[u8],
     pub fields: ChunkSeq[DynamicField],
@@ -359,19 +379,10 @@ pub fn compile_repeated_layout(
     max_source_bytes: u64,
     max_fields: u64
 ) -> Option[PackingLayout] {
-    compile_packing(in source, max_source_bytes, max_fields, true)
-}
-
-fn compile_packing(
-    in source: Slice[u8],
-    max_source_bytes: u64,
-    max_fields: u64,
-    allow_presence: bool
-) -> Option[PackingLayout] {
     if source.len() > max_source_bytes {
         return Option::None;
     }
-    let options = match normalize_packed(in source, allow_presence) {
+    let options = match normalize_packed(in source, true) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -397,26 +408,15 @@ fn compile_packing(
         Option::None => return Option::None,
     };
     let editions = message.syntax == Syntax::Editions || message.syntax == Syntax::Editions2024;
-    if message.syntax == Syntax::Fragment
-        || (!editions
-            && (options.file_feature != Option::None || options.message_feature != Option::None))
-    {
-        return Option::None;
-    }
-    let mut default_packed = message.syntax != Syntax::Proto2;
-    match options.file_feature {
-        Option::Some(value) => default_packed = value,
-        Option::None => {}
-    }
-    match options.message_feature {
-        Option::Some(value) => default_packed = value,
-        Option::None => {}
-    }
-    let fields = match compile_dynamic_schema(
-        in normalized.as_slice(),
-        max_source_bytes,
-        max_fields
+    let default_packed = match default_packing(
+        message.syntax,
+        options.file_feature,
+        options.message_feature
     ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let fields = match compile_dynamic_fields(in normalized.as_slice(), in message, max_fields) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -451,26 +451,63 @@ fn compile_packing(
     })
 }
 
+fn default_packing(syntax: Syntax, file: Option[bool], message: Option[bool]) -> Option[bool] {
+    let editions = syntax == Syntax::Editions || syntax == Syntax::Editions2024;
+    if syntax == Syntax::Fragment
+        || (!editions && (file != Option::None || message != Option::None))
+    {
+        return Option::None;
+    }
+    match message {
+        Option::Some(value) => Option::Some(value),
+        Option::None => match file {
+            Option::Some(value) => Option::Some(value),
+            Option::None => Option::Some(syntax != Syntax::Proto2),
+        },
+    }
+}
+
 // Derive the encoding for the existing single-field uint64 emitter.
 pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[RepeatedU64Schema] {
-    let layout = match compile_packing(in source, max_source_bytes, 1, false) {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let options = match normalize_packed(in source, false) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let message = match parse_message(in layout.normalized.as_slice()) {
+    let message = match parse_message(in options.source.as_slice()) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    if message.fields.len() != 1 {
+        return Option::None;
+    }
     let field = match message.fields.try_get(0) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
     if !field.repeated
-        || !is_uint64(in layout.normalized.as_slice(), field.type_start, field.type_end)
+        || !is_uint64(in options.source.as_slice(), field.type_start, field.type_end)
     {
         return Option::None;
     }
-    let encoding = if layout.packed.try_get(0) == Option::Some(true) {
+    let editions = message.syntax == Syntax::Editions || message.syntax == Syntax::Editions2024;
+    let mut packed = match default_packing(
+        message.syntax,
+        options.file_feature,
+        options.message_feature
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for setting in options.overrides.as_slice() {
+        if setting.number != field.number || setting.feature != editions {
+            return Option::None;
+        }
+        packed = setting.packed;
+    }
+    let encoding = if packed {
         RepeatedEncoding::PackedValues
     } else {
         RepeatedEncoding::UnpackedValues

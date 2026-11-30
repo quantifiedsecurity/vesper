@@ -2,7 +2,9 @@ use self::proto_message::{parse_message, Message};
 use self::proto_presence::{
     resolve_scalar_presence, field_presence, FieldPresence, ResolvedPresence
 };
-use self::proto_compile::{compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema};
+use self::proto_compile::{
+    compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema, compile_dynamic_fields
+};
 use self::proto_dynamic::{Kind as DynamicKind};
 use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode, wire_type};
 
@@ -378,6 +380,7 @@ struct MixedRecordField {
     number: u64,
     slot: u64,
     implicit: bool,
+    repeated: bool,
     shape: TypedSlot,
 }
 
@@ -388,13 +391,18 @@ fn emit_mixed_record(
     in message: Message,
     in schema: Slice[self::proto_dynamic::Field],
     in presences: Slice[ResolvedPresence],
+    collections: bool,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[Origin]] {
     let name = normalized[message.name_start..message.name_end];
     let mut origins = ChunkSeq::new[Origin]();
     let mut position = start_position();
     let mut record = ChunkSeq::new[MixedRecordField]();
-    output.extend(in "\npub copy struct ".as_bytes());
+    if collections {
+        output.extend(in "\npub struct ".as_bytes());
+    } else {
+        output.extend(in "\npub copy struct ".as_bytes());
+    }
     let start = output.len();
     output.extend(in "Proto".as_bytes());
     output.extend(in name);
@@ -420,7 +428,9 @@ fn emit_mixed_record(
             Option::Some(value) => value,
             Option::None => return Option::None
         };
-        let presence = if presences.len() > 0 {
+        let presence = if field.repeated {
+            Option::Some(FieldPresence::ExplicitPresence)
+        } else if presences.len() > 0 {
             field_presence(in presences, field.number)
         } else {
             resolve_scalar_presence(
@@ -450,7 +460,9 @@ fn emit_mixed_record(
             field.number
         ));
         output.extend(in ": ".as_bytes());
-        if !implicit {
+        if field.repeated {
+            output.extend(in "ChunkSeq[".as_bytes());
+        } else if !implicit {
             output.extend(in "Option[".as_bytes());
         }
         output.extend(in shape.ty.as_bytes());
@@ -464,6 +476,7 @@ fn emit_mixed_record(
             number: field.number,
             slot: slot,
             implicit: implicit,
+            repeated: field.repeated,
             shape: shape
         });
         if output.len() > max_output_bytes {
@@ -476,23 +489,43 @@ fn emit_mixed_record(
     output.extend(in name);
     output.extend(in ", pub unknown: ChunkSeq[u8] }\n\npub fn proto_".as_bytes());
     output.extend(in name);
-    output.extend(
-        in "_mixed_decode_typed(in bytes: Slice[u8], limits: MixedLimits) -> Option[Proto"
-            .as_bytes()
-    );
+    output.extend(in "_mixed_decode_typed(in bytes: Slice[u8], limits: MixedLimits".as_bytes());
+    if collections {
+        output.extend(in ", max_items: u64".as_bytes());
+    }
+    output.extend(in ") -> Option[Proto".as_bytes());
     output.extend(in name);
     output.extend(in "MixedDecoded] {\n    let decoded = match proto_".as_bytes());
     output.extend(in name);
+    output.extend(in "_mixed_decode(in bytes, limits".as_bytes());
+    if collections {
+        output.extend(in ", max_items".as_bytes());
+    }
     output.extend(
-        in "_mixed_decode(in bytes, limits) { Option::Some(value) => value, Option::None => return Option::None };\n    let message = Proto"
-            .as_bytes()
+        in ") { Option::Some(value) => value, Option::None => return Option::None };\n".as_bytes()
     );
+    if collections
+        && !emit_mixed_collection_reads(inout output, in normalized, in record, max_output_bytes)
+    {
+        return Option::None;
+    }
+    output.extend(in "    let message = Proto".as_bytes());
     output.extend(in name);
     output.extend(in " {\n".as_bytes());
     for field in record {
         output.extend(in "        pb_".as_bytes());
         output.extend(in normalized[field.start..field.end]);
-        output.extend(in ": match decoded.values.try_get(".as_bytes());
+        if field.repeated {
+            output.extend(in ": items_".as_bytes());
+            output.extend(in normalized[field.start..field.end]);
+            output.extend(in ",\n".as_bytes());
+            continue;
+        }
+        if collections {
+            output.extend(in ": match decoded.singular.values.try_get(".as_bytes());
+        } else {
+            output.extend(in ": match decoded.values.try_get(".as_bytes());
+        }
         emit_decimal(inout output, field.slot);
         output.extend(in ") { Option::Some(Option::Some(item)) => ".as_bytes());
         if !field.implicit {
@@ -515,19 +548,27 @@ fn emit_mixed_record(
     }
     output.extend(in "    };\n    Option::Some(Proto".as_bytes());
     output.extend(in name);
-    output.extend(
-        in "MixedDecoded { message: message, unknown: decoded.unknown })\n}\n\npub fn proto_"
-            .as_bytes()
-    );
+    output.extend(in "MixedDecoded { message: message, unknown: decoded.".as_bytes());
+    if collections {
+        output.extend(in "singular.".as_bytes());
+    }
+    output.extend(in "unknown })\n}\n\npub fn proto_".as_bytes());
     output.extend(in name);
     output.extend(in "_mixed_encode_typed(in message: Proto".as_bytes());
     output.extend(in name);
+    output.extend(in ", in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits".as_bytes());
+    if collections {
+        output.extend(in ", max_items: u64".as_bytes());
+    }
     output.extend(
-        in ", in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[Option[Value]]();\n    values.resize("
+        in ") -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[Option[Value]]();\n    values.resize("
             .as_bytes()
     );
     emit_decimal(inout output, schema.len());
     output.extend(in ", Option::None);\n".as_bytes());
+    if collections {
+        output.extend(in "    let mut repeated = ChunkSeq::new[Value]();\n".as_bytes());
+    }
     for field in record {
         emit_mixed_slot_assignment(inout output, in normalized, in field);
         if output.len() > max_output_bytes {
@@ -536,13 +577,59 @@ fn emit_mixed_record(
     }
     output.extend(in "    proto_".as_bytes());
     output.extend(in name);
-    output.extend(
-        in "_mixed_encode(in values.as_slice(), in data, in unknown, limits)\n}\n".as_bytes()
-    );
+    if collections {
+        output.extend(
+            in "_mixed_encode(in values.as_slice(), in repeated.as_slice(), in data, in unknown, limits, max_items)\n}\n"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in "_mixed_encode(in values.as_slice(), in data, in unknown, limits)\n}\n".as_bytes()
+        );
+    }
     if output.len() > max_output_bytes {
         return Option::None;
     }
     Option::Some(origins)
+}
+
+fn emit_mixed_collection_reads(
+    inout output: ChunkSeq[u8],
+    in source: Slice[u8],
+    in record: ChunkSeq[MixedRecordField],
+    max_output_bytes: u64
+) -> bool {
+    for field in record {
+        if field.repeated {
+            output.extend(in "    let mut items_".as_bytes());
+            output.extend(in source[field.start..field.end]);
+            output.extend(in " = ChunkSeq::new[".as_bytes());
+            output.extend(in field.shape.ty.as_bytes());
+            output.extend(in "]();\n".as_bytes());
+            if output.len() > max_output_bytes {
+                return false;
+            }
+        }
+    }
+    output.extend(
+        in "    for item in decoded.repeated.as_slice() {\n        match item.number {\n".as_bytes()
+    );
+    for field in record {
+        if field.repeated {
+            output.extend(in "            ".as_bytes());
+            emit_decimal(inout output, field.number);
+            output.extend(in " => items_".as_bytes());
+            output.extend(in source[field.start..field.end]);
+            output.extend(in ".push(".as_bytes());
+            output.extend(in field.shape.read.as_bytes());
+            output.extend(in "),\n".as_bytes());
+            if output.len() > max_output_bytes {
+                return false;
+            }
+        }
+    }
+    output.extend(in "            _ => return Option::None,\n        }\n    }\n".as_bytes());
+    true
 }
 
 fn emit_mixed_slot_assignment(
@@ -550,13 +637,20 @@ fn emit_mixed_slot_assignment(
     in source: Slice[u8],
     in field: MixedRecordField
 ) {
-    if field.implicit {
+    if field.repeated {
+        output.extend(in "    for value in message.pb_".as_bytes());
+    } else if field.implicit {
         output.extend(in "    { let value = message.pb_".as_bytes());
     } else {
         output.extend(in "    match message.pb_".as_bytes());
     }
     output.extend(in source[field.start..field.end]);
-    if field.implicit {
+    if field.repeated {
+        output.extend(
+            in ".as_slice() {\n        if repeated.len() >= max_items { return Option::None; }\n"
+                .as_bytes()
+        );
+    } else if field.implicit {
         output.extend(in ";\n".as_bytes());
     } else {
         output.extend(in " { Option::Some(value) => {\n".as_bytes());
@@ -577,25 +671,32 @@ fn emit_mixed_slot_assignment(
             output.extend(in "        if bits != 0 {\n".as_bytes());
         }
     }
-    output.extend(in "        values.try_set(".as_bytes());
-    emit_decimal(inout output, field.slot);
-    output.extend(in ", Option::Some(Value { number: ".as_bytes());
+    if field.repeated {
+        output.extend(in "        repeated.push(Value { number: ".as_bytes());
+    } else {
+        output.extend(in "        values.try_set(".as_bytes());
+        emit_decimal(inout output, field.slot);
+        output.extend(in ", Option::Some(Value { number: ".as_bytes());
+    }
     emit_decimal(inout output, field.number);
     if field.shape.bytes {
         output.extend(
-            in ", scalar: 0, start: value.start, end: value.end, is_bytes: true }));\n".as_bytes()
+            in ", scalar: 0, start: value.start, end: value.end, is_bytes: true }".as_bytes()
         );
     } else {
-        output.extend(in ", scalar: bits, start: 0, end: 0, is_bytes: false }));\n".as_bytes());
+        output.extend(in ", scalar: bits, start: 0, end: 0, is_bytes: false }".as_bytes());
     }
-    if field.implicit {
+    if field.repeated {
+        output.extend(in ");\n    }\n".as_bytes());
+    } else if field.implicit {
+        output.extend(in "));\n".as_bytes());
         output.extend(in "        }\n    };\n".as_bytes());
     } else {
+        output.extend(in "));\n".as_bytes());
         output.extend(in "    }, Option::None => {} };\n".as_bytes());
     }
 }
 
-// Emit both raw slots and typed records for mixed singular Editions fields.
 pub fn emit_editions_mixed_origins(
     in source: Slice[u8],
     in normalized: Slice[u8],
@@ -604,38 +705,73 @@ pub fn emit_editions_mixed_origins(
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[EmittedMessage] {
-    if source.len() != normalized.len() {
+    if source.len() != normalized.len() || source.len() > max_source_bytes {
         return Option::None;
     }
-    let schema = match compile_dynamic_schema(in normalized, max_source_bytes, max_fields) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
     let message = match parse_message(in normalized) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    let schema = match compile_dynamic_fields(in normalized, in message, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let packed = ChunkSeq::new[bool]();
+    emit_planned_editions_codec(
+        in source,
+        in normalized,
+        in message,
+        in schema.as_slice(),
+        in presences,
+        in packed.as_slice(),
+        max_output_bytes
+    )
+}
+
+// Emit a codec from a layout derived from the supplied schema.
+pub fn emit_planned_editions_codec(
+    in source: Slice[u8],
+    in normalized: Slice[u8],
+    in message: Message,
+    in schema: Slice[self::proto_dynamic::Field],
+    in presences: Slice[ResolvedPresence],
+    in packed: Slice[bool],
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
     let first_family = match schema.try_get(0) {
         Option::Some(value) => editions_family(value.kind),
         Option::None => return Option::None,
     };
     let mut mixed = false;
-    for field in schema.as_slice() {
+    let mut collections = false;
+    for field in schema {
         if field.repeated {
-            return Option::None;
+            collections = true;
         }
         if editions_family(field.kind) != first_family {
             mixed = true;
         }
     }
-    if !mixed {
+    if (!mixed && !collections) || (collections && packed.len() != schema.len()) {
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();
     output.extend(
-        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_dynamic::{Field, Kind, Value};\nuse @vesper-codegen/core::proto_interop_mixed::{DecodedMixed, MixedLimits, decode, encode};\nuse @vesper-codegen/core::proto_bytes::{ByteRange};\n\npub fn "
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_dynamic::{Field, Kind, Value};\n"
             .as_bytes()
     );
+    if collections {
+        output.extend(
+            in "use @vesper-codegen/core::proto_interop_mixed::{DecodedCollections, MixedLimits, decode_collections, encode_collections};\n"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in "use @vesper-codegen/core::proto_interop_mixed::{DecodedMixed, MixedLimits, decode, encode};\n"
+                .as_bytes()
+        );
+    }
+    output.extend(in "use @vesper-codegen/core::proto_bytes::{ByteRange};\n\npub fn ".as_bytes());
     let name = normalized[message.name_start..message.name_end];
     output.extend(in "proto_".as_bytes());
     output.extend(in name);
@@ -643,12 +779,16 @@ pub fn emit_editions_mixed_origins(
     output.extend(
         in "() -> ChunkSeq[Field] {\n    let mut fields = ChunkSeq::new[Field]();\n".as_bytes()
     );
-    for field in schema.as_slice() {
+    for field in schema {
         output.extend(in "    fields.push(Field { number: ".as_bytes());
         emit_decimal(inout output, field.number);
         output.extend(in ", kind: ".as_bytes());
         emit_dynamic_kind(inout output, field.kind);
-        output.extend(in ", repeated: false });\n".as_bytes());
+        if field.repeated {
+            output.extend(in ", repeated: true });\n".as_bytes());
+        } else {
+            output.extend(in ", repeated: false });\n".as_bytes());
+        }
         if output.len() > max_output_bytes {
             return Option::None;
         }
@@ -656,7 +796,7 @@ pub fn emit_editions_mixed_origins(
     output.extend(in "    fields\n}\n".as_bytes());
     for field in message.fields.as_slice() {
         let mut slot: u64 = 0;
-        for item in schema.as_slice() {
+        for item in schema {
             if item.number == field.number {
                 break;
             }
@@ -674,40 +814,81 @@ pub fn emit_editions_mixed_origins(
             return Option::None;
         }
     }
-    output.extend(in "\npub fn proto_".as_bytes());
-    output.extend(in name);
-    output.extend(
-        in "_mixed_decode(in bytes: Slice[u8], limits: MixedLimits) -> Option[DecodedMixed] {\n    let fields = proto_"
-            .as_bytes()
-    );
-    output.extend(in name);
-    output.extend(
-        in "_mixed_schema();\n    decode(in fields.as_slice(), in bytes, limits)\n}\n\npub fn proto_"
-            .as_bytes()
-    );
-    output.extend(in name);
-    output.extend(
-        in "_mixed_encode(in values: Slice[Option[Value]], in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
-            .as_bytes()
-    );
-    output.extend(in name);
-    output.extend(
-        in "_mixed_schema();\n    encode(in fields.as_slice(), in values, in data, in unknown, limits)\n}\n"
-            .as_bytes()
-    );
+    if collections {
+        emit_mixed_collection_wrappers(inout output, in name, in packed);
+    } else {
+        output.extend(in "\npub fn proto_".as_bytes());
+        output.extend(in name);
+        output.extend(
+            in "_mixed_decode(in bytes: Slice[u8], limits: MixedLimits) -> Option[DecodedMixed] {\n    let fields = proto_"
+                .as_bytes()
+        );
+        output.extend(in name);
+        output.extend(
+            in "_mixed_schema();\n    decode(in fields.as_slice(), in bytes, limits)\n}\n\npub fn proto_"
+                .as_bytes()
+        );
+        output.extend(in name);
+        output.extend(
+            in "_mixed_encode(in values: Slice[Option[Value]], in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
+                .as_bytes()
+        );
+        output.extend(in name);
+        output.extend(
+            in "_mixed_schema();\n    encode(in fields.as_slice(), in values, in data, in unknown, limits)\n}\n"
+                .as_bytes()
+        );
+    }
     let origins = match emit_mixed_record(
         inout output,
         in source,
         in normalized,
         in message,
-        in schema.as_slice(),
+        in schema,
         in presences,
+        collections,
         max_output_bytes
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
     Option::Some(EmittedMessage { source: output, origins: origins })
+}
+
+fn emit_mixed_collection_wrappers(
+    inout output: ChunkSeq[u8],
+    in name: Slice[u8],
+    in packed: Slice[bool]
+) {
+    output.extend(in "\npub fn proto_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "_mixed_decode(in bytes: Slice[u8], limits: MixedLimits, max_items: u64) -> Option[DecodedCollections] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(
+        in "_mixed_schema();\n    decode_collections(in fields.as_slice(), in bytes, limits, max_items)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(
+        in "_mixed_encode(in values: Slice[Option[Value]], in repeated: Slice[Value], in data: Slice[u8], in unknown: Slice[u8], limits: MixedLimits, max_items: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(in "_mixed_schema();\n    let mut packed = ChunkSeq::new[bool]();\n".as_bytes());
+    for flag in packed {
+        if flag {
+            output.extend(in "    packed.push(true);\n".as_bytes());
+        } else {
+            output.extend(in "    packed.push(false);\n".as_bytes());
+        }
+    }
+    output.extend(
+        in "    encode_collections(in fields.as_slice(), in values, in repeated, in packed.as_slice(), in data, in unknown, limits, max_items)\n}\n"
+            .as_bytes()
+    );
 }
 
 // Generated framed values retain absolute ranges into the original input.
