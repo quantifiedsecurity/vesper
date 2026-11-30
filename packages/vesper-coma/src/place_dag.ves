@@ -133,15 +133,57 @@ pub fn check_with_receipts(
     budget: u64,
     inout receipts: Receipts
 ) -> u64 {
-    if function >= p.fn_count()
-        || precondition >= formula.tags.len()
-        || expected >= formula.tags.len()
-    {
+    if precondition >= formula.tags.len() {
         return self::contract::INVALID;
+    }
+    let goals = match return_goal(
+        in p,
+        function,
+        in names,
+        inout formula,
+        in root_names,
+        in root_nodes,
+        Option::Some(expected)
+    ) {
+        Option::Some(v) => v,
+        Option::None => return self::contract::INVALID,
+    };
+    self::contract::check_with_receipts(
+        in formula.tags,
+        in formula.a,
+        in formula.b,
+        precondition,
+        goals,
+        budget,
+        inout receipts
+    )
+}
+
+// With an expected value the goal states equality on every return. Without
+// one it is the function's Boolean result, suitable for a transparent call.
+pub fn return_goal(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in root_names: ChunkSeq[u64],
+    in root_nodes: ChunkSeq[u64],
+    expected: Option[u64]
+) -> Option[u64] {
+    if function >= p.fn_count() {
+        return Option::None;
+    }
+    match expected {
+        Option::Some(id) => {
+            if id >= formula.tags.len() {
+                return Option::None;
+            }
+        },
+        Option::None => {},
     }
     let graph = match analyse(in p, function) {
         Option::Some(value) => value,
-        Option::None => return self::contract::INVALID,
+        Option::None => return Option::None,
     };
     let f = p.function(function);
     let mut work = Formula {
@@ -152,6 +194,7 @@ pub fn check_with_receipts(
     let fresh = append(inout work, ATOM, 0, 0);
     let truth = append(inout work, IMPLIES, fresh, fresh);
     let falsity = append(inout work, NOT, truth, 0);
+    let expected = expected.unwrap_or(truth);
     let mut goals = truth;
     let mut returns: u64 = 0;
     let mut guards = ChunkSeq::new[u64]();
@@ -193,7 +236,7 @@ pub fn check_with_receipts(
         for parameter in 0..param_count {
             let id = p.op(wrapping_add(wrapping_add(suffix, HEADER_PREFIX), parameter));
             if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
-                return self::contract::INVALID;
+                return Option::None;
             }
             let mut phi = falsity;
             let mut first = true;
@@ -204,7 +247,7 @@ pub fn check_with_receipts(
                 let pred_id = at(in graph.from, edge);
                 let pred = p.block(wrapping_add(f.b0, pred_id));
                 if pred.term != Term::Jump {
-                    return self::contract::INVALID;
+                    return Option::None;
                 }
                 let value = p.op(wrapping_add(wrapping_add(pred.ta, JUMP_HEADER_WORDS), parameter));
                 let start = at(in exit_start, pred_id);
@@ -217,7 +260,7 @@ pub fn check_with_receipts(
                     }
                 }
                 if found == exit_values.len() {
-                    return self::contract::INVALID;
+                    return Option::None;
                 }
                 if first {
                     phi = at(in exit_nodes, found);
@@ -232,7 +275,7 @@ pub fn check_with_receipts(
                         falsity
                     ) {
                         Option::Some(value) => value,
-                        Option::None => return self::contract::INVALID,
+                        Option::None => return Option::None,
                     };
                 }
             }
@@ -261,7 +304,7 @@ pub fn check_with_receipts(
             in root_nodes
         ) {
             Option::Some(value) => value,
-            Option::None => return self::contract::INVALID,
+            Option::None => return Option::None,
         };
         for i in 0..evaluated.nodes.len() {
             let node = constant(in evaluated.formula, at(in evaluated.nodes, i), truth, falsity);
@@ -270,7 +313,7 @@ pub fn check_with_receipts(
         for i in seed_count..evaluated.values.len() {
             let id = at(in evaluated.values, i);
             if find(in all_values, id) != all_values.len() || all_values.len() >= MAX_VALUES {
-                return self::contract::INVALID;
+                return Option::None;
             }
             all_values.push(id);
             all_nodes.push(at(in evaluated.nodes, i));
@@ -285,7 +328,7 @@ pub fn check_with_receipts(
         if block.term == Term::Return {
             let index = find(in evaluated.values, p.op(block.ta));
             if index == evaluated.values.len() {
-                return self::contract::INVALID;
+                return Option::None;
             }
             let actual = at(in evaluated.nodes, index);
             let equal = if actual == expected {
@@ -311,7 +354,7 @@ pub fn check_with_receipts(
         if block.term == Term::Branch {
             let index = find(in evaluated.values, p.op(block.ta));
             if index == evaluated.values.len() {
-                return self::contract::INVALID;
+                return Option::None;
             }
             condition = at(in evaluated.nodes, index);
         }
@@ -339,21 +382,12 @@ pub fn check_with_receipts(
         }
     }
     if returns == 0 {
-        return self::contract::INVALID;
+        return Option::None;
     }
-    let status = self::contract::check_with_receipts(
-        in work.tags,
-        in work.a,
-        in work.b,
-        precondition,
-        goals,
-        budget,
-        inout receipts
-    );
     formula.tags = work.tags;
     formula.a = work.a;
     formula.b = work.b;
-    status
+    Option::Some(goals)
 }
 
 test {

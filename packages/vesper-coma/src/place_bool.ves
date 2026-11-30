@@ -3,7 +3,7 @@
 // the caller must establish their types and correspondence to function inputs.
 // Unsupported operations, effects, control flow and malformed input fail
 // closed. A returned node is a value, not a proof of a source contract.
-use @vesper/place-ir::{Program, Op, Lit, Tag, Term};
+use @vesper/place-ir::{Program, InstRow, Op, Lit, Tag, Term};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::TyPass;
 use self::{ATOM, NOT, AND, OR, IMPLIES};
@@ -154,117 +154,149 @@ pub fn block_with_roots(
     for position in block.i0..inst_end {
         let inst = p.inst(position);
         let dest = widen_u64(inst.dest);
-        let operand_end = match checked_add_u64(inst.a, inst.n) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
-        };
-        if find(in keys, dest) != keys.len()
-            || (inst.has_token != 0
-                && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
-            || inst.fallible != 0
-            || operand_end > p.ops.len()
-            || operand_end > p.tags.len()
-        {
+        if find(in keys, dest) != keys.len() {
             return Option::None;
         }
-        let value = if inst.op == Op::Const {
-            if inst.n != LITERAL_WORDS
-                || p.op(inst.a) != Lit::Bool
-                || p.tag(inst.a) != Tag::Raw
-                || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Raw
-                || p.tag(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != Tag::Raw
-                || p.op(wrapping_add(inst.a, INPUT_OFFSET)) > 1
-                || p.op(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != 0
-            {
-                return Option::None;
-            }
-            let fresh = append(inout work, ATOM, 0, 0);
-            let truth = append(inout work, IMPLIES, fresh, fresh);
-            if p.op(wrapping_add(inst.a, INPUT_OFFSET)) == 1 {
-                truth
-            } else {
-                append(inout work, NOT, truth, 0)
-            }
-        } else if inst.op == Op::Read {
-            if inst.n != READ_WORDS
-                || p.tag(inst.a) != Tag::Name
-                || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Path
-                || p.tag(wrapping_add(inst.a, READ_PASS_OFFSET)) != Tag::Raw
-                || p.tag(wrapping_add(inst.a, READ_PROJECTIONS_OFFSET)) != Tag::Raw
-                || (p.op(wrapping_add(inst.a, READ_PASS_OFFSET)) != TyPass::In
-                    && p.op(wrapping_add(inst.a, READ_PASS_OFFSET)) != TyPass::Sink)
-                || p.op(wrapping_add(inst.a, READ_PROJECTIONS_OFFSET)) != 0
-            {
-                return Option::None;
-            }
-            let path = p.op(wrapping_add(inst.a, INPUT_OFFSET));
-            if path >= p.path_count() || p.path(path).n != 0 {
-                return Option::None;
-            }
-            let root = find(in root_names, p.op(inst.a));
-            if root == root_names.len() {
-                return Option::None;
-            }
-            at(in root_nodes, root)
-        } else if inst.op == Op::Unary || inst.op == Op::Binary {
-            let expected = if inst.op == Op::Unary {
-                UNARY_WORDS
-            } else {
-                BINARY_WORDS
-            };
-            if inst.n != expected
-                || p.tag(inst.a) != Tag::Name
-                || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Value
-                || p.op(inst.a) >= names.len()
-            {
-                return Option::None;
-            }
-            let sym = wrapping_u32(p.op(inst.a));
-            let first = find(in keys, p.op(wrapping_add(inst.a, INPUT_OFFSET)));
-            if first == keys.len() {
-                return Option::None;
-            }
-            let a = at(in nodes, first);
-            if inst.op == Op::Unary {
-                if !names.spells(sym, in "!".as_bytes()) {
-                    return Option::None;
-                }
-                append(inout work, NOT, a, 0)
-            } else {
-                if p.tag(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != Tag::Value {
-                    return Option::None;
-                }
-                let second = find(in keys, p.op(wrapping_add(inst.a, SECOND_INPUT_OFFSET)));
-                if second == keys.len() {
-                    return Option::None;
-                }
-                let b = at(in nodes, second);
-                if names.spells(sym, in "&&".as_bytes()) {
-                    append(inout work, AND, a, b)
-                } else if names.spells(sym, in "||".as_bytes()) {
-                    append(inout work, OR, a, b)
-                } else if names.spells(sym, in "==".as_bytes())
-                    || names.spells(sym, in "!=".as_bytes())
-                {
-                    let ab = append(inout work, IMPLIES, a, b);
-                    let ba = append(inout work, IMPLIES, b, a);
-                    let equal = append(inout work, AND, ab, ba);
-                    if names.spells(sym, in "!=".as_bytes()) {
-                        append(inout work, NOT, equal, 0)
-                    } else {
-                        equal
-                    }
-                } else {
-                    return Option::None;
-                }
-            }
-        } else {
-            return Option::None;
+        let value = match scalar_instruction(
+            in p,
+            inst,
+            in names,
+            inout work,
+            in keys,
+            in nodes,
+            in root_names,
+            in root_nodes
+        ) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
         };
         keys.push(dest);
         nodes.push(value);
     }
     Option::Some(Entry { formula: work, values: keys, nodes: nodes })
+}
+
+// Translate a Boolean instruction in a caller-supplied SSA environment.
+pub fn scalar_instruction(
+    in p: Program,
+    inst: InstRow,
+    in names: Names,
+    inout work: Formula,
+    in keys: ChunkSeq[u64],
+    in nodes: ChunkSeq[u64],
+    in root_names: ChunkSeq[u64],
+    in root_nodes: ChunkSeq[u64]
+) -> Option[u64] {
+    if keys.len() != nodes.len() || root_names.len() != root_nodes.len() {
+        return Option::None;
+    }
+    let operand_end = match checked_add_u64(inst.a, inst.n) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if (inst.has_token != 0
+        && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
+        || inst.fallible != 0
+        || operand_end > p.ops.len()
+        || operand_end > p.tags.len()
+    {
+        return Option::None;
+    }
+    let value = if inst.op == Op::Const {
+        if inst.n != LITERAL_WORDS
+            || p.op(inst.a) != Lit::Bool
+            || p.tag(inst.a) != Tag::Raw
+            || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Raw
+            || p.tag(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != Tag::Raw
+            || p.op(wrapping_add(inst.a, INPUT_OFFSET)) > 1
+            || p.op(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != 0
+        {
+            return Option::None;
+        }
+        let fresh = append(inout work, ATOM, 0, 0);
+        let truth = append(inout work, IMPLIES, fresh, fresh);
+        if p.op(wrapping_add(inst.a, INPUT_OFFSET)) == 1 {
+            truth
+        } else {
+            append(inout work, NOT, truth, 0)
+        }
+    } else if inst.op == Op::Read {
+        if inst.n != READ_WORDS
+            || p.tag(inst.a) != Tag::Name
+            || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Path
+            || p.tag(wrapping_add(inst.a, READ_PASS_OFFSET)) != Tag::Raw
+            || p.tag(wrapping_add(inst.a, READ_PROJECTIONS_OFFSET)) != Tag::Raw
+            || (p.op(wrapping_add(inst.a, READ_PASS_OFFSET)) != TyPass::In
+                && p.op(wrapping_add(inst.a, READ_PASS_OFFSET)) != TyPass::Sink)
+            || p.op(wrapping_add(inst.a, READ_PROJECTIONS_OFFSET)) != 0
+        {
+            return Option::None;
+        }
+        let path = p.op(wrapping_add(inst.a, INPUT_OFFSET));
+        if path >= p.path_count() || p.path(path).n != 0 {
+            return Option::None;
+        }
+        let root = find(in root_names, p.op(inst.a));
+        if root == root_names.len() {
+            return Option::None;
+        }
+        at(in root_nodes, root)
+    } else if inst.op == Op::Unary || inst.op == Op::Binary {
+        let expected = if inst.op == Op::Unary {
+            UNARY_WORDS
+        } else {
+            BINARY_WORDS
+        };
+        if inst.n != expected
+            || p.tag(inst.a) != Tag::Name
+            || p.tag(wrapping_add(inst.a, INPUT_OFFSET)) != Tag::Value
+            || p.op(inst.a) >= names.len()
+        {
+            return Option::None;
+        }
+        let sym = wrapping_u32(p.op(inst.a));
+        let first = find(in keys, p.op(wrapping_add(inst.a, INPUT_OFFSET)));
+        if first == keys.len() {
+            return Option::None;
+        }
+        let a = at(in nodes, first);
+        if inst.op == Op::Unary {
+            if !names.spells(sym, in "!".as_bytes()) {
+                return Option::None;
+            }
+            append(inout work, NOT, a, 0)
+        } else {
+            if p.tag(wrapping_add(inst.a, SECOND_INPUT_OFFSET)) != Tag::Value {
+                return Option::None;
+            }
+            let second = find(in keys, p.op(wrapping_add(inst.a, SECOND_INPUT_OFFSET)));
+            if second == keys.len() {
+                return Option::None;
+            }
+            let b = at(in nodes, second);
+            if names.spells(sym, in "&&".as_bytes()) {
+                append(inout work, AND, a, b)
+            } else if names.spells(sym, in "||".as_bytes()) {
+                append(inout work, OR, a, b)
+            } else if names.spells(sym, in "==".as_bytes())
+                || names.spells(sym, in "!=".as_bytes())
+            {
+                let ab = append(inout work, IMPLIES, a, b);
+                let ba = append(inout work, IMPLIES, b, a);
+                let equal = append(inout work, AND, ab, ba);
+                if names.spells(sym, in "!=".as_bytes()) {
+                    append(inout work, NOT, equal, 0)
+                } else {
+                    equal
+                }
+            } else {
+                return Option::None;
+            }
+        }
+    } else {
+        return Option::None;
+    };
+    Option::Some(value)
 }
 
 // Entry-specific metadata validation for callers that lower an entire CFG.

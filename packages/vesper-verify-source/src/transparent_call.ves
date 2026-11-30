@@ -1,0 +1,784 @@
+// Instantiate a transparent callee's Boolean recipe in its caller's formula.
+// A lent function argument carries the lowered closure body and a snapshot
+// of its immutable captures. Each invocation receives a fresh SSA environment.
+use @vesper/place-ir::{Op, Tag, Term, InstRow, Pat};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir-lower::ast::{X_CLOSURE, FnR};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/coma::recipe::{Formula, branch, formula_new, atom};
+use @vesper/coma::place_bool::scalar_instruction;
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/coma::contract::{VERIFIED, INVALID, UNKNOWN, check_with_receipts};
+use @vesper/coma::{NOT, IMPLIES};
+use self::boolean_contract::{Report, unlocated};
+use self::{table_formula, boolean_constants};
+use @vesper/coma::place_dag::return_goal;
+use self::{PARAMETER_WORDS, PARAM_TYPE_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_PASS_OFFSET};
+const CALL_DEPTH: u64 = 64;
+const BIND_WORDS: u64 = 5;
+const BIND_NAME: u64 = 4;
+const ARG_WORDS: u64 = 4;
+const ARG_VALUE: u64 = 1;
+const ARG_PATH: u64 = 3;
+const CALL_PREFIX: u64 = 2;
+const DIRECT_TRAILER: u64 = 2;
+const PAIR_WORDS: u64 = 2;
+const ALIASES_START: u64 = 2;
+const CLOSURE_PREFIX: u64 = 3;
+const READ_WORDS: u64 = 4;
+const READ_PASS: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
+use @vesper/coma::cfg::{
+    HEADER_WORDS as ENTRY_HEADER, INCOMING_WORDS, JUMP_HEADER_WORDS as JUMP_PREFIX, BRANCH_NO
+};
+const BRANCH_WORDS: u64 = 3;
+const UNIT: u64 = 18446744073709551615;
+const RETURN_OWNER_WORDS: u64 = 2;
+const CLOSURE_NAME: Str = "$closure_";
+struct Bindings {
+    units: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    nodes: ChunkSeq[u64],
+    lent_keys: ChunkSeq[u64],
+    lent_values: ChunkSeq[u64]
+}
+fn bindings() -> Bindings {
+    Bindings {
+        units: ChunkSeq::new[u64](),
+        keys: ChunkSeq::new[u64](),
+        nodes: ChunkSeq::new[u64](),
+        lent_keys: ChunkSeq::new[u64](),
+        lent_values: ChunkSeq::new[u64]()
+    }
+}
+copy struct Actual {
+    value: u64,
+    lent: bool
+}
+struct Closure {
+    target: u64,
+    captures: ChunkSeq[u64]
+}
+pub copy struct Requirement {
+    name: u32,
+    arity: u64,
+    pre: u64
+}
+copy struct Obligation {
+    goal: u64,
+    start: u64,
+    end: u64
+}
+struct Work {
+    requirements: ChunkSeq[Requirement],
+    guards: ChunkSeq[u64],
+    obligations: ChunkSeq[Obligation],
+    closures: ChunkSeq[Closure],
+    active: ChunkSeq[u64],
+    remaining: u64,
+    exhausted: bool
+}
+fn lookup(in keys: ChunkSeq[u64], in values: ChunkSeq[u64], key: u64) -> Option[u64] {
+    for i in 0..keys.len() {
+        if keys.try_get(i) == Option::Some(key) {
+            return values.try_get(i);
+        }
+    }
+    Option::None
+}
+fn read(in env: Bindings, key: u64) -> Option[Actual] {
+    for id in env.units {
+        if id == key {
+            return Option::Some(Actual { value: UNIT, lent: false });
+        }
+    }
+    match lookup(in env.keys, in env.nodes, key) {
+        Option::Some(v) => return Option::Some(Actual { value: v, lent: false }),
+        Option::None => {},
+    }
+    match lookup(in env.lent_keys, in env.lent_values, key) {
+        Option::Some(v) => Option::Some(Actual { value: v, lent: true }),
+        Option::None => Option::None,
+    }
+}
+fn bind(inout env: Bindings, key: u64, v: Actual) {
+    if !v.lent && v.value == UNIT {
+        env.units.push(key);
+    } else if v.lent {
+        env.lent_keys.push(key);
+        env.lent_values.push(v.value);
+    } else {
+        env.keys.push(key);
+        env.nodes.push(v.value);
+    }
+}
+fn boolean(in l: L, ty: u32) -> bool {
+    let n = l.ctx.types.node(ty);
+    n.kind == TyKind::Named && n.n == 0 && l.ctx.names.spells(n.name, in "bool".as_bytes())
+}
+pub fn named(in l: L, in name: Str) -> u32 {
+    l.ctx.names.lookup(in name.as_bytes())
+}
+fn target(in l: L, name: u32) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    for i in 0..l.program.fn_count() {
+        if l.program.function(i).name == name {
+            if found != Option::None {
+                return Option::None;
+            }
+            found = Option::Some(i);
+        }
+    }
+    found
+}
+fn closure_body(in l: L, inst: InstRow) -> Option[(FnR, u64)] {
+    let pool = l.program.op(inst.a);
+    for e in l.ast.exs {
+        if e.kind != X_CLOSURE || e.a != pool || e.s0 != inst.s0 || e.s1 != inst.s1 {
+            continue;
+        }
+        for f in l.ast.fns {
+            if !f.has_body
+                || f.body != e.c
+                || !l.ctx.names.has_prefix(f.name, in CLOSURE_NAME.as_bytes())
+            {
+                continue;
+            }
+            return Option::Some((f, e.n));
+        }
+    }
+    Option::None
+}
+fn closure(in l: L, inst: InstRow, in env: Bindings, inout w: Work) -> Option[Actual] {
+    let a = inst.a;
+    if inst.n < CLOSURE_PREFIX || l.program.tag(a) != Tag::Pool {
+        return Option::None;
+    }
+    let aliases = l.program.op(wrapping_add(a, 1));
+    if aliases > (wrapping_sub(inst.n, CLOSURE_PREFIX)) / PAIR_WORDS
+        || inst.n != wrapping_add(CLOSURE_PREFIX, wrapping_mul(aliases, PAIR_WORDS))
+        || l.program.op(wrapping_sub(wrapping_add(a, inst.n), 1)) != 0
+    {
+        return Option::None;
+    }
+    let (f, arity) = match closure_body(in l, inst) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let fi = match target(in l, f.name) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if f.param_count < arity {
+        return Option::None;
+    }
+    let mut captures = ChunkSeq::new[u64]();
+    for j in 0..wrapping_sub(f.param_count, arity) {
+        let param = l.ast.param(wrapping_add(f.param_start, j));
+        if param.pass != TyPass::Sink || !boolean(in l, param.ty) {
+            return Option::None;
+        }
+        let mut slot: Option[u64] = Option::None;
+        for k in 0..aliases {
+            let at = wrapping_add(wrapping_add(a, ALIASES_START), wrapping_mul(k, PAIR_WORDS));
+            if l.program.op(at) == widen_u64(param.name) {
+                slot = Option::Some(l.program.op(wrapping_add(at, 1)));
+            }
+        }
+        let key = match slot {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        match lookup(in env.keys, in env.nodes, key) {
+            Option::Some(v) => captures.push(v),
+            Option::None => return Option::None,
+        }
+    }
+    let id = w.closures.len();
+    w.closures.push(Closure { target: fi, captures: captures });
+    Option::Some(Actual { value: id, lent: true })
+}
+fn call(
+    in l: L,
+    inst: InstRow,
+    in regs: Bindings,
+    inout w: Work,
+    inout formula: Formula
+) -> Option[Actual] {
+    let a = inst.a;
+    let direct = inst.op == Op::Call;
+    let overhead = if direct {
+        wrapping_add(CALL_PREFIX, DIRECT_TRAILER)
+    } else {
+        CALL_PREFIX
+    };
+    if inst.n < overhead {
+        return Option::None;
+    }
+    let count = l.program.op(wrapping_add(a, 1));
+    if count != (wrapping_sub(inst.n, overhead)) / ARG_WORDS
+        || (wrapping_sub(inst.n, overhead)) % ARG_WORDS != 0
+    {
+        return Option::None;
+    }
+    let mut args = ChunkSeq::new[Actual]();
+    let fi = if direct {
+        let end = wrapping_add(a, inst.n);
+        if l.program.tag(a) != Tag::Name
+            || l.program.op(wrapping_sub(end, DIRECT_TRAILER)) != 0
+            || l.program.op(wrapping_sub(end, 1)) != 0
+        {
+            return Option::None;
+        }
+        match target(in l, wrapping_u32(l.program.op(a))) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        }
+    } else {
+        if l.program.tag(a) != Tag::Value {
+            return Option::None;
+        }
+        let id = match lookup(in regs.lent_keys, in regs.lent_values, l.program.op(a)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        match w.closures.try_get(id) {
+            Option::Some(c) => {
+                for v in c.captures {
+                    args.push(Actual { value: v, lent: false });
+                }
+                c.target
+            },
+            Option::None => return Option::None,
+        }
+    };
+    for i in 0..count {
+        let at = wrapping_add(wrapping_add(a, CALL_PREFIX), wrapping_mul(i, ARG_WORDS));
+        let path = l.program.op(wrapping_add(at, ARG_PATH));
+        if l.program.op(at) != TyPass::In
+            || l.program.tag(wrapping_add(at, ARG_VALUE)) != Tag::Value
+            || path >= l.program.path_count()
+            || l.program.path(path).n != 0
+        {
+            return Option::None;
+        }
+        match read(in regs, l.program.op(wrapping_add(at, ARG_VALUE))) {
+            Option::Some(v) => args.push(v),
+            Option::None => return Option::None,
+        }
+    }
+    for required in w.requirements {
+        if l.program.function(fi).name != required.name {
+            continue;
+        }
+        if args.len() != required.arity {
+            return Option::None;
+        }
+        let mut nodes = ChunkSeq::new[u64]();
+        for arg in args {
+            if arg.lent || arg.value == UNIT {
+                return Option::None;
+            }
+            nodes.push(arg.value);
+        }
+        let (truth, falsity) = boolean_constants(inout formula);
+        let mut goal = match table_formula(inout formula, in nodes, required.pre, truth, falsity) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        for guard in w.guards {
+            let id = formula.tags.len();
+            formula.tags.push(IMPLIES);
+            formula.a.push(guard);
+            formula.b.push(goal);
+            goal = id;
+        }
+        w.obligations.push(Obligation { goal: goal, start: inst.s0, end: inst.s1 });
+    }
+    match instantiate(in l, fi, in args, inout w, inout formula) {
+        Option::Some(v) => Option::Some(Actual { value: v, lent: false }),
+        Option::None => Option::None,
+    }
+}
+fn instantiate(
+    in l: L,
+    fi: u64,
+    in args: ChunkSeq[Actual],
+    inout w: Work,
+    inout formula: Formula
+) -> Option[u64] {
+    for active in w.active {
+        if active == fi {
+            return Option::None;
+        }
+    }
+    if w.active.len() >= CALL_DEPTH || w.remaining == 0 {
+        w.exhausted = true;
+        return Option::None;
+    }
+    let f = l.program.function(fi);
+    if f.bc == 0 || !l.program.trailer_plain(f) || l.program.op(f.ha) != args.len() {
+        return Option::None;
+    }
+    let end = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(args.len(), PARAMETER_WORDS));
+    if wrapping_add(end, 1) >= wrapping_add(f.ha, f.hn)
+        || !boolean(in l, wrapping_u32(l.program.op(end)))
+    {
+        return Option::None;
+    }
+    let effect = l.ctx.types.node(wrapping_u32(l.program.op(wrapping_add(end, 1))));
+    if effect.kind != TyKind::Row || widen_u64(effect.r2) >= l.ctx.types.rows.len() {
+        return Option::None;
+    }
+    let row = l.ctx.types.row(effect.r2);
+    if row.n != 0 || row.tail != 0 {
+        return Option::None;
+    }
+    let mut env = bindings();
+    for i in 0..args.len() {
+        let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
+        let pass = l.program.op(wrapping_add(at, PARAM_PASS_OFFSET));
+        if (pass != TyPass::In
+            && !(pass == TyPass::Sink
+                && l.ctx.names.has_prefix(f.name, in CLOSURE_NAME.as_bytes())))
+            || l.program.op(wrapping_add(at, PARAM_PROJECTIONS_OFFSET)) != 0
+        {
+            return Option::None;
+        }
+        let ty = wrapping_u32(l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET)));
+        let arg = match args.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if (arg.lent && l.ctx.types.kind(ty) != TyKind::Fn) || (!arg.lent && !boolean(in l, ty)) {
+            return Option::None;
+        }
+        bind(inout env, l.program.op(at), arg);
+    }
+    if f.bc > 1 && env.lent_keys.len() == 0 {
+        for bi in 0..f.bc {
+            let cost = wrapping_add(1, l.program.block(wrapping_add(f.b0, bi)).ic);
+            if cost > w.remaining {
+                w.exhausted = true;
+                return Option::None;
+            }
+            w.remaining = wrapping_sub(w.remaining, cost);
+        }
+        match return_goal(
+            in l.program,
+            fi,
+            in l.ctx.names,
+            inout formula,
+            in env.keys,
+            in env.nodes,
+            Option::None
+        ) {
+            Option::Some(v) => return Option::Some(v),
+            Option::None => {},
+        }
+    }
+    w.active.push(fi);
+    let mut regs = bindings();
+    let incoming = ChunkSeq::new[Actual]();
+    let trail = ChunkSeq::new[u64]();
+    let value = block(
+        in l,
+        fi,
+        0,
+        inout env,
+        inout regs,
+        in incoming,
+        in trail,
+        inout w,
+        inout formula
+    );
+    w.active.truncate(wrapping_sub(w.active.len(), 1));
+    value
+}
+fn duplicate(in source: Bindings) -> Bindings {
+    let mut result = bindings();
+    result.units.extend(in source.units.as_slice());
+    result.keys.extend(in source.keys.as_slice());
+    result.nodes.extend(in source.nodes.as_slice());
+    result.lent_keys.extend(in source.lent_keys.as_slice());
+    result.lent_values.extend(in source.lent_values.as_slice());
+    result
+}
+fn block(
+    in l: L,
+    fi: u64,
+    pc: u64,
+    inout env: Bindings,
+    inout regs: Bindings,
+    in incoming: ChunkSeq[Actual],
+    in trail: ChunkSeq[u64],
+    inout w: Work,
+    inout formula: Formula
+) -> Option[u64] {
+    let f = l.program.function(fi);
+    if pc >= f.bc || trail.len() >= CALL_DEPTH {
+        return Option::None;
+    }
+    for seen in trail {
+        if seen == pc {
+            return Option::None;
+        }
+    }
+    let mut visited = ChunkSeq::new[u64]();
+    visited.extend(in trail.as_slice());
+    visited.push(pc);
+    let b = l.program.block(wrapping_add(f.b0, pc));
+    if b.hn < ENTRY_HEADER {
+        return Option::None;
+    }
+    let preds = l.program.op(wrapping_add(b.ha, 1));
+    if preds > f.bc {
+        return Option::None;
+    }
+    let header = wrapping_add(ENTRY_HEADER, wrapping_mul(preds, INCOMING_WORDS));
+    if b.hn != wrapping_add(header, incoming.len())
+        || l.program.op(wrapping_add(b.ha, wrapping_sub(header, 1))) != incoming.len()
+    {
+        return Option::None;
+    }
+    for j in 0..incoming.len() {
+        let id = l.program.op(wrapping_add(wrapping_add(b.ha, header), j));
+        match incoming.try_get(j) {
+            Option::Some(v) => bind(inout regs, id, v),
+            Option::None => return Option::None,
+        }
+    }
+    if w.remaining <= b.ic {
+        w.exhausted = true;
+        return Option::None;
+    }
+    w.remaining = wrapping_sub(wrapping_sub(w.remaining, 1), b.ic);
+    for i in 0..b.ic {
+        let inst = l.program.inst(wrapping_add(b.i0, i));
+        if inst.fallible != 0 {
+            return Option::None;
+        }
+        if inst.op == Op::Exit {
+            if inst.n != RETURN_OWNER_WORDS
+                || l.program.op(wrapping_add(inst.a, 1)) != widen_u64(f.name)
+                || wrapping_add(i, 1) != b.ic
+                || b.term != Term::Unreachable
+            {
+                return Option::None;
+            }
+            return lookup(in regs.keys, in regs.nodes, l.program.op(inst.a));
+        }
+        if inst.op == Op::Unit && inst.n == 0 {
+            regs.units.push(widen_u64(inst.dest));
+            continue;
+        }
+        if inst.op == Op::Bind
+            && inst.n == BIND_WORDS
+            && l.program.tag(inst.a) == Tag::Value
+            && l.program.op(wrapping_add(inst.a, 1)) == Pat::Bind
+        {
+            let slot = l.program.op(wrapping_add(inst.a, BIND_NAME));
+            match read(in env, slot) {
+                Option::Some(_) => return Option::None,
+                Option::None => {},
+            }
+            let binding = match read(in regs, l.program.op(inst.a)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if binding.lent {
+                return Option::None;
+            }
+            bind(inout env, slot, binding);
+            regs.units.push(widen_u64(inst.dest));
+            continue;
+        }
+        let value = if inst.op == Op::Closure {
+            closure(in l, inst, in env, inout w)
+        } else if inst.op == Op::Call || inst.op == Op::Indirect {
+            call(in l, inst, in regs, inout w, inout formula)
+        } else if inst.op == Op::Read && l.ctx.types.kind(inst.ty) == TyKind::Fn {
+            let a = inst.a;
+            let path = l.program.op(wrapping_add(a, 1));
+            let pass = l.program.op(wrapping_add(a, READ_PASS));
+            if inst.n != READ_WORDS
+                || path >= l.program.path_count()
+                || l.program.path(path).n != 0
+                || l.program.op(wrapping_add(a, READ_PROJECTIONS)) != 0
+                || (pass != TyPass::In && pass != TyPass::Sink)
+            {
+                return Option::None;
+            }
+            read(in env, l.program.op(a))
+        } else {
+            if !boolean(in l, inst.ty) {
+                return Option::None;
+            }
+            match scalar_instruction(
+                in l.program,
+                inst,
+                in l.ctx.names,
+                inout formula,
+                in regs.keys,
+                in regs.nodes,
+                in env.keys,
+                in env.nodes
+            ) {
+                Option::Some(v) => Option::Some(Actual { value: v, lent: false }),
+                Option::None => Option::None,
+            }
+        };
+        match value {
+            Option::Some(v) => bind(inout regs, widen_u64(inst.dest), v),
+            Option::None => return Option::None,
+        }
+    }
+    if b.term == Term::Return && b.tn == 1 && l.program.tag(b.ta) == Tag::Value {
+        return lookup(in regs.keys, in regs.nodes, l.program.op(b.ta));
+    }
+    let mut args = ChunkSeq::new[Actual]();
+    if b.term == Term::Jump && b.tn >= JUMP_PREFIX {
+        let count = l.program.op(wrapping_add(b.ta, 1));
+        if count != wrapping_sub(b.tn, JUMP_PREFIX) {
+            return Option::None;
+        }
+        for i in 0..count {
+            match read(in regs, l.program.op(wrapping_add(wrapping_add(b.ta, JUMP_PREFIX), i))) {
+                Option::Some(v) => args.push(v),
+                Option::None => return Option::None,
+            }
+        }
+        return block(
+            in l,
+            fi,
+            l.program.op(b.ta),
+            inout env,
+            inout regs,
+            in args,
+            in visited,
+            inout w,
+            inout formula
+        );
+    }
+    if b.term != Term::Branch || b.tn != BRANCH_WORDS {
+        return Option::None;
+    }
+    let guard = match lookup(in regs.keys, in regs.nodes, l.program.op(b.ta)) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let mut yes_env = duplicate(in env);
+    let mut yes_regs = duplicate(in regs);
+    let guard_base = w.guards.len();
+    if w.requirements.len() != 0 {
+        w.guards.push(guard);
+    }
+    let yes = match block(
+        in l,
+        fi,
+        l.program.op(wrapping_add(b.ta, 1)),
+        inout yes_env,
+        inout yes_regs,
+        in args,
+        in visited,
+        inout w,
+        inout formula
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    w.guards.truncate(guard_base);
+    if w.requirements.len() != 0 {
+        let inverse = formula.tags.len();
+        formula.tags.push(NOT);
+        formula.a.push(guard);
+        formula.b.push(0);
+        w.guards.push(inverse);
+    }
+    let no = match block(
+        in l,
+        fi,
+        l.program.op(wrapping_add(b.ta, BRANCH_NO)),
+        inout env,
+        inout regs,
+        in args,
+        in visited,
+        inout w,
+        inout formula
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    w.guards.truncate(guard_base);
+    branch(inout formula, guard, yes, no)
+}
+
+pub fn check(
+    in l: L,
+    function: u64,
+    in nodes: ChunkSeq[u64],
+    inout formula: Formula,
+    pre: u64,
+    expected: u64,
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let mut args = ChunkSeq::new[Actual]();
+    for n in nodes {
+        args.push(Actual { value: n, lent: false });
+    }
+    let mut w = work(budget);
+    let value = match instantiate(in l, function, in args, inout w, inout formula) {
+        Option::Some(v) => v,
+        Option::None => return if w.exhausted { UNKNOWN } else { INVALID },
+    };
+    let inverse = formula.tags.len();
+    formula.tags.push(NOT);
+    formula.a.push(expected);
+    formula.b.push(0);
+    let relation = match branch(inout formula, value, expected, inverse) {
+        Option::Some(v) => v,
+        Option::None => return INVALID,
+    };
+    check_with_receipts(
+        in formula.tags,
+        in formula.a,
+        in formula.b,
+        pre,
+        relation,
+        budget,
+        inout receipts
+    )
+}
+
+fn work(budget: u64) -> Work {
+    Work {
+        requirements: ChunkSeq::new[Requirement](),
+        guards: ChunkSeq::new[u64](),
+        obligations: ChunkSeq::new[Obligation](),
+        closures: ChunkSeq::new[Closure](),
+        active: ChunkSeq::new[u64](),
+        remaining: budget,
+        exhausted: false
+    }
+}
+
+// Mark callers transitively, including calls inside a lowered closure. This
+// leaves unrelated functions on their ordinary verification path.
+pub fn affected(in l: L, in requirements: ChunkSeq[Requirement]) -> ChunkSeq[bool] {
+    let mut affected = ChunkSeq::new[bool]();
+    affected.resize(l.program.fn_count(), false);
+    if requirements.len() == 0 {
+        return affected;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for fi in 0..l.program.fn_count() {
+            if affected.try_get(fi) == Option::Some(true) {
+                continue;
+            }
+            let f = l.program.function(fi);
+            let mut reaches = false;
+            for bi in 0..f.bc {
+                let b = l.program.block(wrapping_add(f.b0, bi));
+                for k in 0..b.ic {
+                    let inst = l.program.inst(wrapping_add(b.i0, k));
+                    if inst.op == Op::Call {
+                        let name = wrapping_u32(l.program.op(inst.a));
+                        for r in requirements {
+                            if r.name == name {
+                                reaches = true;
+                            }
+                        }
+                        match target(in l, name) {
+                            Option::Some(index) => {
+                                if affected.try_get(index) == Option::Some(true) {
+                                    reaches = true;
+                                }
+                            },
+                            Option::None => {},
+                        }
+                    } else if inst.op == Op::Closure {
+                        match closure_body(in l, inst) {
+                            Option::Some((nested, _)) => match target(in l, nested.name) {
+                                Option::Some(index) =>
+                                    reaches = affected.try_get(index) == Option::Some(true),
+                                Option::None => {},
+                            },
+                            Option::None => {},
+                        }
+                    }
+                    if reaches {
+                        break;
+                    }
+                }
+                if reaches {
+                    break;
+                }
+            }
+            if reaches {
+                let ok = affected.try_set(fi, true);
+                changed = true;
+            }
+        }
+    }
+    affected
+}
+pub fn check_requirements(
+    in l: L,
+    in name: Str,
+    arity: u64,
+    pre: u64,
+    in marked: ChunkSeq[bool],
+    in requirements: ChunkSeq[Requirement],
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    if requirements.len() == 0 {
+        return unlocated(VERIFIED);
+    }
+    let fi = match target(in l, named(in l, in name)) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    if marked.try_get(fi) != Option::Some(true) {
+        return unlocated(VERIFIED);
+    }
+    let mut w = work(budget);
+    w.requirements.extend(in requirements.as_slice());
+    let mut formula = formula_new();
+    let mut nodes = ChunkSeq::new[u64]();
+    let mut args = ChunkSeq::new[Actual]();
+    for i in 0..arity {
+        let n = match atom(inout formula) {
+            Option::Some(v) => v,
+            Option::None => return unlocated(INVALID),
+        };
+        nodes.push(n);
+        args.push(Actual { value: n, lent: false });
+    }
+    let (truth, falsity) = boolean_constants(inout formula);
+    let admitted = match table_formula(inout formula, in nodes, pre, truth, falsity) {
+        Option::Some(v) => v,
+        Option::None => return unlocated(INVALID),
+    };
+    if instantiate(in l, fi, in args, inout w, inout formula) == Option::None {
+        return unlocated(if w.exhausted { UNKNOWN } else { INVALID });
+    }
+    for ob in w.obligations {
+        let status = check_with_receipts(
+            in formula.tags,
+            in formula.a,
+            in formula.b,
+            admitted,
+            ob.goal,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return Report { status: status, start: ob.start, end: ob.end };
+        }
+    }
+    unlocated(VERIFIED)
+}
