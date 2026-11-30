@@ -16,6 +16,7 @@ const WIRE_FIXED32: u64 = 5;
 const FIXED64_BYTES: u64 = 8;
 const FIXED32_BYTES: u64 = 4;
 const MAX_WIRE_BYTES: u64 = 2147483647;
+const BISECTION_DIVISOR: u64 = 2;
 
 // Offsets include the original key, length prefix, and value. Keeping the
 // exact bytes lets callers preserve unknown fields without canonicalizing them.
@@ -89,6 +90,31 @@ fn field_end(in bytes: Slice[u8], wire_type: u64, start: u64) -> Option[u64] {
     Option::Some(wrapping_add(payload_start, size))
 }
 
+// The descriptor is validated as strictly sorted before scanning, allowing
+// each occurrence to be classified without traversing the entire descriptor.
+fn is_known(in numbers: Slice[u64], target: u64) -> bool {
+    let mut low: u64 = 0;
+    let mut high = numbers.len();
+    loop {
+        if low >= high {
+            return false;
+        }
+        let middle = wrapping_add(low, wrapping_sub(high, low) / BISECTION_DIVISOR);
+        let number = match numbers.try_get(middle) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if number == target {
+            return true;
+        }
+        if number < target {
+            low = wrapping_add(middle, 1);
+        } else {
+            high = middle;
+        }
+    }
+}
+
 // This scans wire occurrences, including out-of-order and repeated tags, and
 // classifies them by number. It does not yet implement typed field decoding,
 // feature resolution, legacy groups, or the complete Editions profile.
@@ -131,13 +157,7 @@ pub fn scan(
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
-        let mut known = false;
-        for expected in known_numbers {
-            if expected == number {
-                known = true;
-                break;
-            }
-        }
+        let known = is_known(in known_numbers, number);
         fields.push(RawField {
             number: number,
             wire_type: wire_type,
@@ -235,6 +255,23 @@ pub fn append_unknown(
 }
 
 test {
+    fn test_known_lookup_boundaries_and_gaps() -> bool {
+        let mut known = ChunkSeq::new[u64]();
+        if is_known(in known.as_slice(), 1) {
+            return false;
+        }
+        known.push(2);
+        known.push(5);
+        known.push(9);
+        known.push(13);
+        is_known(in known.as_slice(), 2)
+            && is_known(in known.as_slice(), 5)
+            && is_known(in known.as_slice(), 9)
+            && is_known(in known.as_slice(), 13)
+            && !is_known(in known.as_slice(), 1)
+            && !is_known(in known.as_slice(), 6)
+            && !is_known(in known.as_slice(), 14)
+    }
     fn test_unknown_fields_survive_known_field_update() -> bool {
         let mut input = ChunkSeq::new[u8]();
         input.push(16);
