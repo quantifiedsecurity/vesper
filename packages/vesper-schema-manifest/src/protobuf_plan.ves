@@ -14,6 +14,9 @@ use @vesper-codegen/core::proto_interop_repeated::{normalized_source};
 const PLUGIN: Str = "@vesper-codegen/protobuf";
 const ENTRY: Str = "compile-proto";
 const PROFILE_OPTION: Str = "profile";
+const UNKNOWN_POLICY_OPTION: Str = "unknown_policy";
+const PRESERVE_UNKNOWN_POLICY: Str = "preserve";
+const MAX_PROTO_OPTIONS: u64 = 2;
 const OBJECT_ID_BYTES: u64 = 34;
 const OBJECT_ID_HEADER_BYTES: u64 = 2;
 const PREPARED_PREFIX_BYTES: u64 = 68;
@@ -372,7 +375,7 @@ pub fn compile_one(
         || wrapping_sub(step.sources_end, step.sources_start) != 1
         || step.options_start > step.options_end
         || step.options_end > plan.options.len()
-        || wrapping_sub(step.options_end, step.options_start) != 1
+        || wrapping_sub(step.options_end, step.options_start) > MAX_PROTO_OPTIONS
         || schema.len() > limits.max_schema_bytes
     {
         return Result::Err(PlanCompileError::InvalidPlan);
@@ -381,22 +384,56 @@ pub fn compile_one(
         Option::Some(value) => value,
         Option::None => return Result::Err(PlanCompileError::InvalidPlan),
     };
-    let option = match plan.options.try_get(step.options_start) {
-        Option::Some(value) => value,
-        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
-    };
-    if source.start > source.end
-        || source.end > plan.text.len()
-        || option.name.start > option.name.end
-        || option.name.end > plan.text.len()
-        || option.value.start > option.value.end
-        || option.value.end > plan.text.len()
-        || !plan.text[option.name.start..option.name.end].eq(in PROFILE_OPTION.as_bytes())
-    {
+    if source.start > source.end || source.end > plan.text.len() {
         return Result::Err(PlanCompileError::InvalidPlan);
     }
+    let mut profile_index: Option[u64] = Option::None;
+    let mut preserve = false;
+    for index in step.options_start..step.options_end {
+        let item = match plan.options.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(PlanCompileError::InvalidPlan)
+        };
+        if item.name.start > item.name.end
+            || item.name.end > plan.text.len()
+            || item.value.start > item.value.end
+            || item.value.end > plan.text.len()
+        {
+            return Result::Err(PlanCompileError::InvalidPlan);
+        }
+        if plan.text[item.name.start..item.name.end].eq(in PROFILE_OPTION.as_bytes()) {
+            if profile_index != Option::None {
+                return Result::Err(PlanCompileError::InvalidPlan);
+            }
+            profile_index = Option::Some(index);
+        } else if plan.text[item.name.start..item.name.end]
+            .eq(in UNKNOWN_POLICY_OPTION.as_bytes())
+        {
+            if preserve
+                || !plan
+                    .text[item.value.start..item.value.end]
+                    .eq(in PRESERVE_UNKNOWN_POLICY.as_bytes())
+            {
+                return Result::Err(PlanCompileError::InvalidPlan);
+            }
+            preserve = true;
+        } else {
+            return Result::Err(PlanCompileError::InvalidPlan);
+        }
+    }
+    let index = match profile_index {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan)
+    };
+    let option = match plan.options.try_get(index) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan)
+    };
     let editions = plan.text[option.value.start..option.value.end]
         .eq(in EDITIONS_WIRE_PROFILE.as_bytes());
+    if preserve && !editions {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
     let mut parse_input = ChunkSeq::new[u8]();
     if editions {
         parse_input = match normalized_source(in schema) {
@@ -598,7 +635,7 @@ test {
     }
 
     fn test_plan_compiles_editions_schema() -> bool {
-        let text = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"editions-wire/1\"}\n";
+        let text = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={unknown_policy=\"preserve\",profile=\"editions-wire/1\"}\n";
         let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -615,6 +652,24 @@ test {
             Result::Ok(value) => value.source.len() > 0 && value.source_map.len() > 0,
             Result::Err(_) => false,
         }
+    }
+
+    fn test_plan_rejects_unsupported_unknown_policy() -> bool {
+        let text = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"editions-wire/1\",unknown_policy=\"discard\"}\n";
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let schema = "syntax = \"proto3\"; message M { repeated uint64 n = 1; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        compile_one(in plan, 0, in schema.as_bytes(), limits)
+            == Result::Err(PlanCompileError::InvalidPlan)
     }
 
     fn test_plan_enforces_step_output_limit() -> bool {
