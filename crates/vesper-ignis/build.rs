@@ -76,8 +76,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // multi_backend: COPY maps to the Metal dispatch stage, not blit.
     (
         "multi_backend",
-        "out = out | blit;",
-        "out = out | dispatch;",
+        "r#out = r#out | blit;",
+        "r#out = r#out | dispatch;",
     ),
     // lifecycle: a completion at the observed value is not stale.
     (

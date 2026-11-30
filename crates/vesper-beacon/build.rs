@@ -27,8 +27,8 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // exponential.rs: the window keeps only half the buckets it may.
     (
-        "if (hi >> shift) - (lo >> shift) + 1 <= EXP_BUCKETS {",
-        "if (hi >> shift) - (lo >> shift) + 1 <= 80 {",
+        "if span <= EXP_BUCKETS {",
+        "if span <= 80 {",
     ),
     // traceparent.rs: uppercase hex letters are accepted.
     (
