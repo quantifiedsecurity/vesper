@@ -2,7 +2,9 @@
 // its index, but cannot introduce its own multiplication or operand bounds.
 use self::big_arith_theory::Atoms;
 use self::big_farkas::{MAX_ROWS, MAX_COLUMNS, MAX_INPUT_LIMBS, check_conflict};
-use @vesper-std/verify::{Int, zero, from_i64, to_i64, add, multiply, copy_int, limb_count};
+use @vesper-std/verify::{
+    Int, zero, from_i64, to_i64, add, multiply, copy_int, limb_count, compare, subtract
+};
 
 pub copy struct Product {
     pub x: u64,
@@ -211,4 +213,199 @@ pub fn replay_squares(
         Option::None => return false,
     };
     check_conflict(work.columns, in work.coefficients, in work.bounds, in weights, budget)
+}
+
+// Opposite unit rows imply a single exact operand value. Only original
+// premises are inspected, so no nonlinear reduction can justify itself.
+fn fixed_value(in input: Atoms, column: u64, inout remaining: u64) -> Option[Int] {
+    let mut upper: Option[u64] = Option::None;
+    let mut lower: Option[u64] = Option::None;
+    for i in 0..input.bounds.len() {
+        if remaining < input.columns {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, input.columns);
+        let sign = unit_sign(in input, i, column);
+        if sign == 0 {
+            continue;
+        }
+        let previous = if sign > 0 { upper } else { lower };
+        let row = match previous {
+            Option::Some(prior) => match input.bounds.try_get(i) {
+                Option::Some(candidate) => match input.bounds.try_get(prior) {
+                    Option::Some(bound) => if compare(in candidate, in bound) < 0 {
+                        i
+                    } else {
+                        prior
+                    },
+                    Option::None => return Option::None,
+                },
+                Option::None => return Option::None,
+            },
+            Option::None => i,
+        };
+        if sign > 0 {
+            upper = Option::Some(row);
+        } else {
+            lower = Option::Some(row);
+        }
+    }
+    match (upper, lower) {
+        (Option::Some(hi), Option::Some(lo)) => match input.bounds.try_get(hi) {
+            Option::Some(positive) => match input.bounds.try_get(lo) {
+                Option::Some(negative) => {
+                    let sum = add(in positive, in negative);
+                    if compare(in sum, in zero()) == 0 {
+                        Option::Some(copy_int(in positive))
+                    } else {
+                        Option::None
+                    }
+                },
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn fixed_product_relaxation(
+    in input: Atoms,
+    in products: ChunkSeq[Product],
+    budget: u64
+) -> Option[Atoms] {
+    if products.len() == 0 || products.len() > budget {
+        return Option::None;
+    }
+    let mut remaining = budget;
+    let mut work = match linear_context(in input) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    for p in products {
+        if p.x >= input.columns || p.y >= input.columns || p.z >= input.columns {
+            return Option::None;
+        }
+        let mut variable = p.y;
+        let factor = match fixed_value(in input, p.x, inout remaining) {
+            Option::Some(v) => v,
+            Option::None => {
+                variable = p.x;
+                match fixed_value(in input, p.y, inout remaining) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                }
+            },
+        };
+        let cost = wrapping_mul(input.columns, wrapping_add(limb_count(in factor), 1));
+        if cost > remaining || work.bounds.len() > wrapping_sub(MAX_ROWS, 2) {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, cost);
+        // Append z - factor*variable <= 0 and its reverse. Accumulate
+        // both coefficients if the product column aliases the operand.
+        let negative = subtract(in zero(), in factor);
+        for direction in 0..2 {
+            for j in 0..work.columns {
+                let mut term = zero();
+                if j == variable {
+                    term = copy_int(in negative);
+                }
+                if j == p.z {
+                    term = add(in term, in from_i64(1));
+                }
+                if direction != 0 {
+                    term = subtract(in zero(), in term);
+                }
+                work.coefficients.push(sink term);
+            }
+            work.bounds.push(zero());
+        }
+    }
+    if work.bounds.len() == input.bounds.len() {
+        Option::None
+    } else {
+        Option::Some(work)
+    }
+}
+pub fn replay_fixed_products(
+    in input: Atoms,
+    in products: ChunkSeq[Product],
+    in weights: ChunkSeq[Int],
+    budget: u64
+) -> bool {
+    match fixed_product_relaxation(in input, in products, budget) {
+        Option::Some(work) =>
+            check_conflict(work.columns, in work.coefficients, in work.bounds, in weights, budget),
+        Option::None => false,
+    }
+}
+
+test {
+    fn test_fixed_factor_replay_rejects_weakened_input() -> bool {
+        let mut input = Atoms {
+            columns: 3,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        // x <= 1, -x <= -1, and y - z <= -1.
+        for i in [1, 0, 0, -1, 0, 0, 0, 1, -1] {
+            input.coefficients.push(from_i64(i));
+        }
+        for i in [1, -1, -1] {
+            input.bounds.push(from_i64(i));
+        }
+        let mut products = ChunkSeq::new[Product]();
+        products.push(Product { x: 0, y: 1, z: 2 });
+        let mut weights = ChunkSeq::new[Int]();
+        for i in [0, 0, 1, 1, 0] {
+            weights.push(from_i64(i));
+        }
+        if !replay_fixed_products(in input, in products, in weights, 1024) {
+            return false;
+        }
+        if replay_fixed_products(in input, in products, in weights, 0) {
+            return false;
+        }
+        let ok = input.bounds.try_set(0, from_i64(2));
+        !replay_fixed_products(in input, in products, in weights, 1024)
+    }
+    fn test_fixed_wide_factor_keeps_exact_signed_coefficients() -> bool {
+        let mut input = Atoms {
+            columns: 3,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        for i in [1, 0, 0, -1, 0, 0] {
+            input.coefficients.push(from_i64(i));
+        }
+        let wide = match @vesper-std/verify::from_decimal(
+            in "1000000000000000000000000000000000000000".as_bytes()
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let factor = subtract(in zero(), in wide);
+        input.bounds.push(copy_int(in factor));
+        input.bounds.push(copy_int(in wide));
+        let mut products = ChunkSeq::new[Product]();
+        products.push(Product { x: 0, y: 1, z: 2 });
+        let work = match fixed_product_relaxation(in input, in products, 1024) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if work.bounds.len() != 4 {
+            return false;
+        }
+        match work.coefficients.try_get(7) {
+            Option::Some(v) => if compare(in v, in wide) != 0 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        match work.coefficients.try_get(10) {
+            Option::Some(v) => compare(in v, in factor) == 0,
+            Option::None => false,
+        }
+    }
 }
