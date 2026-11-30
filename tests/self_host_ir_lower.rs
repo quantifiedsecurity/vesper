@@ -174,6 +174,29 @@ fn floating_bit_method_lowering_matches_rust() {
 }
 
 #[test]
+fn loop_and_match_predecessor_tokens_match_rust() {
+    let parsed = vesper::parser::parse(
+        "fn edges(n: u64) -> u64 {
+            let mut i: u64 = 0;
+            loop {
+                if i == n { break; };
+                i = wrapping_add(i, 1);
+            };
+            match i { 0 => 7, 1 => 9, _ => i }
+        }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let rust = vesper::ir::lower_world(&checked.world);
+    let entry = package().entry("ir_lower_words", false);
+    let (port, _, _) = vesper_lower(&entry, &checked.world, &rust).expect("lower loop and match");
+    let expected = format!("{:#?}", rust.functions["edges"]);
+    let actual = format!("{:#?}", port.functions["edges"]);
+    assert_eq!(first_difference(&expected, &actual), None);
+}
+
+#[test]
 fn vesper_lowering_matches_rust() {
     let entry = package().entry("ir_lower_words", true);
     let (mut bad, mut worlds, mut skipped_worlds) = (0, 0, 0);
