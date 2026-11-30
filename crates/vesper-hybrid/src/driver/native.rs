@@ -244,7 +244,7 @@ impl Session {
                     &policy,
                     options,
                 )?;
-                let rendered = nv::render(&report, o.input(), &self.source);
+                let rendered = nv::render(&report, o.input(), self.source());
                 let names: Vec<_> = report.verifiers.iter().map(|v| v.name()).collect();
                 let mut record = vec![];
                 let mut put = |b: &[u8]| {

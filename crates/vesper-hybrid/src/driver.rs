@@ -290,6 +290,7 @@ impl Reader<'_> {
 pub struct Session {
     o: Options,
     loaded: Option<packages::Assembled>,
+    package_source: std::cell::OnceCell<String>,
     /// The package graph `LoadPackage` read for the Vesper driver to
     /// assemble (`hd_assembled`, #1986).
     loading: Option<packages::Loading<'static>>,
@@ -438,23 +439,34 @@ impl Session {
             .ok_or_else(|| "driver: no check yet".into())
     }
 
+    fn package_source(&self) -> Option<&str> {
+        self.loaded.as_ref().map(|p| {
+            self.package_source
+                .get_or_init(|| p.sources.combined())
+                .as_str()
+        })
+    }
+
+    fn source(&self) -> &str {
+        self.package_source().unwrap_or(&self.source)
+    }
+
     fn package_vsys(&self) -> &[packages::PackageVsys] {
         self.loaded.as_ref().map_or(&[][..], |p| &p.vsys[..])
     }
 
     /// The end of `LoadPackage`: reports an assembled package's errors
     /// (their count), or keeps it (0).
-    fn package_loaded(&mut self, assembled: packages::Assembled) -> i64 {
+    fn package_loaded(&mut self, mut assembled: packages::Assembled) -> i64 {
         if !assembled.ok() {
             crate::package_diagnostics(&assembled, &assembled.diagnostics, self.o.json);
             return count(assembled.diagnostics.len() + assembled.manifest_errors.len());
         }
-        self.original = assembled.sources.combined();
+        self.package_source.take();
         // The assembled module is the session's parse: the Vesper driver
         // runs no `Parse` for a package (#1893).
-        self.source = self.original.clone();
         self.parsed = Some(parser::Parse {
-            module: assembled.module.clone(),
+            module: std::mem::take(&mut assembled.module),
             green: parser::parse("").green,
             diagnostics: vec![],
         });
@@ -655,6 +667,7 @@ pub mod host {
         let s = Box::new(Session {
             o,
             loaded: None,
+            package_source: Default::default(),
             loading: None,
             graph: None,
             reading: false,

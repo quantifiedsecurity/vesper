@@ -107,7 +107,11 @@ impl Session {
             Step::EbpfInput => {
                 // The Vesper driver compiles, verifies and writes the
                 // object itself from the encoded checked world.
-                match crate::vesper_hybrid::ebpf_build_input(o.input(), &self.original, o.entry()) {
+                match crate::vesper_hybrid::ebpf_build_input(
+                    o.input(),
+                    self.package_source().unwrap_or(&self.original),
+                    o.entry(),
+                ) {
                     Ok(Some(input)) => {
                         self.text = input;
                         crate::vesper_hybrid::DRIVER_EBPF_INPUTS.fetch_add(1, Relaxed);
