@@ -28,7 +28,9 @@ use @vesper-std/process::{
     ProcCommand, command_path, arg_bytes as proc_arg, spawn, wait, release, success, stdio,
     stdout_stream as process_stdout, stderr_stream as process_stderr, null as process_null
 };
-use @vesper-std/fs::{IoError, write_path, replace_path, replace_compiler_output, remove_file};
+use @vesper-std/fs::{
+    IoError, write_path, replace_path, replace_compiler_output, remove_file, process_id
+};
 // `vesper build --target wasm32-wasip2` in Vesper (#1895).
 use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
 use @vesper/wit-component::{wit_component_command};
@@ -524,6 +526,31 @@ fn wasm_invalid_host_capability(
     error(in message.as_slice())
 }
 
+// Rust puts the command's first staged file beside the output. Use the
+// existing component scanner to drop separators and final dots from the
+// parent, retaining a Unix root's leading slash.
+fn wasm_unix_temporary(in path: Slice[u8], file_start: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let slash: u8 = 47;
+    let parent = file_name(in path[0..file_start], false);
+    let mut prefix = ChunkSeq::new[u8]();
+    if parent.end != 0 {
+        prefix.extend(in path[0..parent.end]);
+        prefix.extend(in "/".as_bytes());
+    } else if path.try_get(0) == Option::Some(slash) {
+        prefix.extend(in "/".as_bytes());
+    } else {
+        prefix.extend(in "./".as_bytes());
+    }
+    let pid = widen_u64(process_id());
+    fmt{
+        new;
+        write_bytes(in prefix.as_slice()),
+        write_str(in ".vesper-tmp-"),
+        write_u64(pid),
+        write_str(in "-0")
+    }
+}
+
 fn wasm_build(
     inout s: HostSession,
     in o: Options
@@ -585,25 +612,38 @@ fn wasm_build(
     if !has(in o, slot_output()) {
         path.extend(in "a.wasm".as_bytes());
     }
-    if !file_name(in path.as_slice(), os() == os_windows()).found {
+    let host = os();
+    let leaf = file_name(in path.as_slice(), host == os_windows());
+    if !leaf.found {
         return error(in "output path must name a file".as_bytes());
     }
+    let temporary = if host == os_linux() || host == os_macos() {
+        wasm_unix_temporary(in path.as_slice(), leaf.start)
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let mut staged = false;
     let failed = handle Fail[IoError] in {
-        replace_compiler_output(in path.as_slice(), in component.as_slice(), inout staged);
+        replace_compiler_output(
+            in path.as_slice(),
+            in component.as_slice(),
+            in temporary.as_slice(),
+            inout staged
+        );
         0
     } with {
         return v => v,
         raise(e, _) => error_word(e),
     };
     if failed != 0 {
-        if !staged {
+        if !staged && temporary.len() == 0 {
             return pass(inout s, step_wasm_build());
         }
+        let failed_path = if staged { path } else { temporary };
         let detail = io_error_text(wrapping_sub(failed, 2));
         let message = fmt{
             new;
-            write_bytes(in path.as_slice()),
+            write_bytes(in failed_path.as_slice()),
             write_str(in ": "),
             write_bytes(in detail.as_slice())
         };

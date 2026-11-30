@@ -843,6 +843,60 @@ fn wasm_driver_reports_output_path_and_rename_errors() {
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn wasm_driver_reports_unix_temporary_open_errors() {
+    use std::process::Stdio;
+
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wasm-no-parent-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
+    let run = |compiler: &Path, stats| {
+        let child = Command::new(compiler)
+            .current_dir(&scratch)
+            .env_remove("VESPER_HYBRID_DRIVER_WASM")
+            .env("VESPER_HYBRID_STATS", stats)
+            .args([
+                "build",
+                "--target",
+                "wasm32-wasip2",
+                "-o",
+                "missing//./out.wasm",
+            ])
+            .arg(&input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let name = format!(".vesper-tmp-{}-0", child.id());
+        (child.wait_with_output().unwrap(), name)
+    };
+    let (rust, rust_temp) = run(&default_compiler(), "0");
+    let (vesper, vesper_temp) = run(&hybrid(), "1");
+    let report = String::from_utf8_lossy(&vesper.stderr);
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                && line.ends_with(WASM_STATS_NO_FALLBACK)),
+        "{report}"
+    );
+    let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
+    let expected = String::from_utf8_lossy(&rust.stderr);
+    assert!(expected.contains(&format!("missing/{rust_temp}")));
+    assert!(!rust.status.success());
+    assert_eq!(vesper.status.code(), rust.status.code());
+    assert_eq!(vesper.stdout, rust.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&stderr).replace(&vesper_temp, "{temp}"),
+        expected.replace(&rust_temp, "{temp}")
+    );
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
 #[test]
 fn wasm_driver_counts_fallback_before_input_encoding() {
     let scratch = std::env::temp_dir().join(format!("vesper-wasm-fallback-{}", std::process::id()));
