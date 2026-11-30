@@ -1,0 +1,100 @@
+use self::proto_cycles::{MessageReference, box_recursive_fields};
+use self::proto_descriptor_graph::{DescriptorGraph, DescriptorLimits, read_descriptor_graph};
+
+pub copy enum MessageStorage {
+    InlineMessage,
+    BoxedMessage,
+    RepeatedMessage,
+}
+
+pub struct DescriptorLayout {
+    pub graph: DescriptorGraph,
+    // Storage decisions are indexed by graph.references in descriptor order.
+    pub storage: ChunkSeq[MessageStorage],
+}
+
+// Repeated fields already store their elements indirectly, so only singular
+// message fields participate in the inline value recursion graph.
+pub fn plan_descriptor_layout(
+    in descriptors: Slice[u8],
+    descriptor_limits: DescriptorLimits,
+    max_cycle_work: u64
+) -> Option[DescriptorLayout] {
+    let graph = match read_descriptor_graph(in descriptors, descriptor_limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut singular = ChunkSeq::new[MessageReference]();
+    let mut original_indices = ChunkSeq::new[u64]();
+    let mut storage = ChunkSeq::new[MessageStorage]();
+    let mut index: u64 = 0;
+    for reference in graph.references.as_slice() {
+        if reference.repeated {
+            storage.push(MessageStorage::RepeatedMessage);
+        } else {
+            singular.push(MessageReference { parent: reference.parent, child: reference.child });
+            original_indices.push(index);
+            storage.push(MessageStorage::InlineMessage);
+        }
+        index = wrapping_add(index, 1);
+    }
+    let boxed = match box_recursive_fields(
+        wrapping_u32(graph.messages.len()),
+        in singular.as_slice(),
+        max_cycle_work
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for slot in boxed.as_slice() {
+        let original = match original_indices.try_get(slot) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !storage.try_set(original, MessageStorage::BoxedMessage) {
+            return Option::None;
+        }
+    }
+    Option::Some(DescriptorLayout { graph: graph, storage: storage })
+}
+
+test {
+    fn limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 128,
+            max_fields_per_record: 8,
+            max_messages: 2,
+            max_message_depth: 2,
+            max_references: 3,
+            max_name_bytes: 64,
+            max_name_lookups: 8,
+        }
+    }
+
+    fn test_layout_boxes_nested_cycle_in_descriptor_order() -> bool {
+        let fixture = "\x0a\x59\x12\x03\x70\x6b\x67\x22\x52\x0a\x05\x4f\x75\x74\x65\x72\x12\x12\x18\x09\x20\x03\x28\x0b\x32\x0a\x2e\x70\x6b\x67\x2e\x4f\x75\x74\x65\x72\x12\x18\x18\x07\x20\x01\x28\x0b\x32\x10\x2e\x70\x6b\x67\x2e\x4f\x75\x74\x65\x72\x2e\x49\x6e\x6e\x65\x72\x1a\x1b\x0a\x05\x49\x6e\x6e\x65\x72\x12\x12\x18\x02\x20\x01\x28\x0b\x32\x0a\x2e\x70\x6b\x67\x2e\x4f\x75\x74\x65\x72";
+        let plan = match plan_descriptor_layout(in fixture.as_bytes(), limits(), 5) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let back_edge = match plan.graph.references.try_get(2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        back_edge.field_number == 2
+            && plan.storage.try_get(0) == Option::Some(MessageStorage::RepeatedMessage)
+            && plan.storage.try_get(1) == Option::Some(MessageStorage::InlineMessage)
+            && plan.storage.try_get(2) == Option::Some(MessageStorage::BoxedMessage)
+            && plan_descriptor_layout(in fixture.as_bytes(), limits(), 4) == Option::None
+    }
+
+    fn test_repeated_reference_already_breaks_cycle() -> bool {
+        let fixture = "\x0a\x45\x12\x03\x70\x6b\x67\x22\x3e\x0a\x05\x4f\x75\x74\x65\x72\x12\x18\x18\x07\x20\x03\x28\x0b\x32\x10\x2e\x70\x6b\x67\x2e\x4f\x75\x74\x65\x72\x2e\x49\x6e\x6e\x65\x72\x1a\x1b\x0a\x05\x49\x6e\x6e\x65\x72\x12\x12\x18\x02\x20\x01\x28\x0b\x32\x0a\x2e\x70\x6b\x67\x2e\x4f\x75\x74\x65\x72";
+        match plan_descriptor_layout(in fixture.as_bytes(), limits(), 3) {
+            Option::Some(plan) =>
+                plan.storage.try_get(0) == Option::Some(MessageStorage::RepeatedMessage)
+                    && plan.storage.try_get(1) == Option::Some(MessageStorage::InlineMessage),
+            Option::None => false,
+        }
+    }
+}
