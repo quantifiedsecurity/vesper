@@ -260,6 +260,7 @@ fn separate_signature(f: &Function) -> bool {
     fn scalar(ty: &Type) -> bool {
         matches!(ty, Type::Named(name, args) if args.is_empty()
             && (name == "bool"
+                || crate::numeric::is_float_name(name)
                 || crate::numeric::is_integer_name(name) && !crate::numeric::is_wide_name(name)))
     }
     f.body.is_some()

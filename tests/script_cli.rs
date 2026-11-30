@@ -285,11 +285,20 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
         let entry = if name == "app" { "main.ves" } else { "lib.ves" };
         fs::write(path.join("src").join(entry), source).unwrap();
     };
-    write_package("leaf", None, "pub fn value(x: i64) -> i64 { x +% 1 }");
+    let write_leaf = |value: &str| {
+        write_package(
+            "leaf",
+            None,
+            &format!(
+                "{value}\npub fn scale(x: f32) -> f32 {{ x * 2.0 }}\npub fn shift(x: f64) -> f64 {{ x - 0.5 }}"
+            ),
+        );
+    };
+    write_leaf("pub fn value(x: i64) -> i64 { x +% 1 }");
     write_package(
         "middle",
         Some("leaf"),
-        "use @test/leaf::value;\npub fn compute(x: i64) -> i64 { value(x) +% 2 }",
+        "use @test/leaf::{value, scale, shift};\npub fn compute(x: i64) -> i64 { if scale(1.25) == 2.5 && shift(4.5) == 4.0 { value(x) +% 2 } else { 0 } }",
     );
     write_package(
         "app",
@@ -318,11 +327,11 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     build(6);
     let store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
     assert_eq!(store.verify_all().unwrap().verified_derivations, 3);
-    write_package("leaf", None, "pub fn value(x: i64) -> i64 { x +% 4 }");
+    write_leaf("pub fn value(x: i64) -> i64 { x +% 4 }");
     build(9);
     assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
     // A public header change invalidates the importing library and caller.
-    write_package("leaf", None, "pub fn value(next: i64) -> i64 { next +% 4 }");
+    write_leaf("pub fn value(next: i64) -> i64 { next +% 4 }");
     build(9);
     assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
 }
