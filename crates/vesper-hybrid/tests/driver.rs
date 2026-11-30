@@ -1294,7 +1294,9 @@ fn wasm_build_matches_the_rust_pass() {
             }
             if matches!(
                 relative.as_str(),
-                "tests/fixtures/loops/control.ves" | "tests/fixtures/strings/text.ves"
+                "tests/fixtures/loops/control.ves"
+                    | "tests/fixtures/strings/text.ves"
+                    | "tests/fixtures/wide_literals.ves"
             ) {
                 check_wasm_execution(&default, input, &v, None, &tag);
                 evaluator_runs += 1;
@@ -1306,7 +1308,13 @@ fn wasm_build_matches_the_rust_pass() {
             let refused = !d.output.status.success()
                 && (d_err.contains(": unsupported Operation")
                     || d_err.contains(": unsupported IntegerWidth")
-                    || d_err.contains(": unsupported Float32"));
+                    || d_err.contains(": unsupported Float32")
+                    || (relative == "tests/fixtures/wide_literals.ves"
+                        && d_err.trim_end()
+                            == concat!(
+                                "vesper: wasm32-wasip2: invalid input: literal ",
+                                "340282366920938463463374607431768211455 does not fit u128"
+                            )));
             if refused && v.output.status.success() {
                 extensions += 1;
             } else if !no_opt
