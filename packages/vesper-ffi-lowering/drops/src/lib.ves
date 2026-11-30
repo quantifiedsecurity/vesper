@@ -10,6 +10,7 @@ use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_a
 use @vesper/check-data::world::{Adt, World, constructor, field_step};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, put_program, read_program};
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
+use @vesper/place-ir::tokens::{thread_tokens};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -1170,139 +1171,6 @@ fn apply_plan(
     true
 }
 
-// ----- thread_tokens ----------------------------------------------------------
-
-fn is_state_action(in ctx: Ctx, in program: Program, in inst: InstRow) -> bool {
-    if inst.fallible != 0 {
-        return true;
-    }
-    if inst.op == Op::Bind
-        || inst.op == Op::Write
-        || inst.op == Op::Call
-        || inst.op == Op::Indirect
-        || inst.op == Op::Try
-        || inst.op == Op::Handle
-        || inst.op == Op::Closure
-        || inst.op == Op::Index
-        || inst.op == Op::Tiled
-        || inst.op == Op::Seq
-        || inst.op == Op::Fip
-        || inst.op == Op::Exit
-    {
-        return true;
-    }
-    if inst.op == Op::Binary {
-        let op_sym = n32(program.op(inst.a));
-        return sym_eq_str(in ctx.names, op_sym, in "/")
-            || sym_eq_str(in ctx.names, op_sym, in "%")
-            || sym_eq_str(in ctx.names, op_sym, in "<<")
-            || sym_eq_str(in ctx.names, op_sym, in ">>");
-    }
-    false
-}
-
-fn thread_tokens(in ctx: Ctx, inout program: Program) {
-    for fi in 0..program.fn_count() {
-        let func = program.function(fi);
-        let mut next = func.bc;
-        for b_rel in 0..func.bc {
-            let block_index = add(func.b0, b_rel);
-            let block = program.block(block_index);
-            let entry = b_rel;
-            let mut cur = entry;
-            for ii in block.i0..add(block.i0, block.ic) {
-                let mut inst = program.inst(ii);
-                let observes = inst.op == Op::Read;
-                let acts = is_state_action(in ctx, in program, in inst);
-                if acts {
-                    let out_tok = next;
-                    next = inc(next);
-                    inst.has_token = 1;
-                    inst.tin = cur;
-                    inst.tout = out_tok;
-                    cur = out_tok;
-                } else if observes {
-                    inst.has_token = 1;
-                    inst.tin = cur;
-                    inst.tout = cur;
-                } else {
-                    inst.has_token = 0;
-                    inst.tin = 0;
-                    inst.tout = 0;
-                }
-                let _ = program.insts.try_set(ii, inst);
-            }
-            // Write outgoing token temporarily into header word; rebuild headers after collecting edges.
-            let incoming_count = program.op(inc(block.ha));
-            let _ = program.ops.try_set(block.ha, entry);
-            let _ = program
-                .ops
-                .try_set(add(block.ha, add(2, wrapping_mul(incoming_count, 2))), cur);
-        }
-        let mut edge_src = ChunkSeq::new[u64]();
-        let mut edge_dst = ChunkSeq::new[u64]();
-        let mut edge_tok = ChunkSeq::new[u64]();
-        for b_rel in 0..func.bc {
-            let block = program.block(add(func.b0, b_rel));
-            let incoming_count = program.op(inc(block.ha));
-            let out_tok = program.op(add(block.ha, add(2, wrapping_mul(incoming_count, 2))));
-            if block.term == Term::Jump {
-                edge_src.push(b_rel);
-                edge_dst.push(program.op(block.ta));
-                edge_tok.push(out_tok);
-            } else if block.term == Term::Branch {
-                edge_src.push(b_rel);
-                edge_dst.push(program.op(inc(block.ta)));
-                edge_tok.push(out_tok);
-                edge_src.push(b_rel);
-                edge_dst.push(program.op(add(block.ta, 2)));
-                edge_tok.push(out_tok);
-            } else if block.term == Term::Match {
-                let arm_count = program.op(inc(block.ta));
-                let mut pos = add(block.ta, 2);
-                for i in 0..arm_count {
-                    pos = skip_pattern(in program, pos);
-                    edge_src.push(b_rel);
-                    edge_dst.push(program.op(pos));
-                    edge_tok.push(out_tok);
-                    pos = inc(pos);
-                }
-            }
-        }
-        for b_rel in 0..func.bc {
-            let block_index = add(func.b0, b_rel);
-            let mut block = program.block(block_index);
-            let old_ni = program.op(inc(block.ha));
-            let out_tok = program.op(add(block.ha, add(2, wrapping_mul(old_ni, 2))));
-            let param_pos = add(block.ha, add(3, wrapping_mul(old_ni, 2)));
-            let param_count = program.op(param_pos);
-            let mut new_ni: u64 = 0;
-            for ei in 0..edge_dst.len() {
-                if u64_at(in edge_dst, ei) == b_rel {
-                    new_ni = inc(new_ni);
-                }
-            }
-            let new_header = program.ops.len();
-            program.put(b_rel, Tag::Raw);
-            program.put(new_ni, Tag::Raw);
-            for ei in 0..edge_dst.len() {
-                if u64_at(in edge_dst, ei) == b_rel {
-                    program.put(u64_at(in edge_src, ei), Tag::Block);
-                    program.put(u64_at(in edge_tok, ei), Tag::Raw);
-                }
-            }
-            program.put(out_tok, Tag::Raw);
-            program.put(param_count, Tag::Raw);
-            for k in 0..param_count {
-                program.put(program.op(add(inc(param_pos), k)), Tag::Value);
-            }
-            block.ha = new_header;
-            block.hn = wrapping_sub(program.ops.len(), new_header);
-            let _ = program.blocks.try_set(block_index, block);
-        }
-    }
-}
-
 // ----- check_rows -------------------------------------------------------------
 
 fn check_rows(
@@ -1755,7 +1623,7 @@ pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
                 has_err = true;
             }
         }
-        thread_tokens(in ctx, inout program);
+        thread_tokens(inout program, in ctx.names);
     }
     if has_err {
         let mut out = ChunkSeq::new[u8]();
