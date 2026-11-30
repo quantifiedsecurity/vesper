@@ -1,11 +1,12 @@
-// Discover direct or proportional exact-integer conflicts among positive unit inequality
-// atoms, then replay both the arithmetic lemma and the propositional proof.
+// Discover direct or proportional exact-integer conflicts among unit or
+// model-selected inequality atoms, then replay both certificates.
 // This is a bounded subset; failure is inconclusive.
 use @vesper-std/verify::{Int, zero, from_i64, subtract, copy_int, limb_count};
 use @vesper/cert::big_arith_theory::{Atoms, Lemma, IntegerLemma, check, check_integer};
 use @vesper/cert::theory::Refutation;
 use self::big_lia::{find_conflict, find_proportional, find_integer_conflict};
 use self::refute::prove;
+use self::dpll::LITERAL_RADIX;
 
 const MAX_COLUMNS: u64 = 64;
 const MAX_ATOMS: u64 = 256;
@@ -209,6 +210,28 @@ pub fn refute_integer_units(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    refute_integer_selected(
+        in input,
+        in offsets,
+        in atoms,
+        selected,
+        normalization_budget,
+        pair_budget,
+        kernel_budget,
+        search_budget
+    )
+}
+
+fn refute_integer_selected(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    sink selected: Selected,
+    normalization_budget: u64,
+    pair_budget: u64,
+    kernel_budget: u64,
+    search_budget: u64
+) -> Option[IntegerWitness] {
     let arithmetic = match find_integer_conflict(
         atoms.columns,
         in selected.coefficients,
@@ -240,8 +263,145 @@ pub fn refute_integer_units(
     Option::Some(IntegerWitness { lemma: lemma, refutation: refutation })
 }
 
+// Select signed integer atoms from a checked Boolean model. The helper
+// returns a witness only after replaying the exact-integer lemma and full
+// propositional refutation against the original input and atom mapping.
+pub fn refute_integer_model(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in atoms: Atoms,
+    normalization_budget: u64,
+    pair_budget: u64,
+    kernel_budget: u64,
+    search_budget: u64
+) -> Option[IntegerWitness] {
+    if atoms.columns > MAX_COLUMNS
+        || atoms.bounds.len() > MAX_ATOMS
+        || atoms.coefficients.len() != wrapping_mul(atoms.columns, atoms.bounds.len())
+    {
+        return Option::None;
+    }
+    let mut variables: u64 = 0;
+    for i in 0..input.len() {
+        let variable = input.try_get(i).unwrap_or(0) / LITERAL_RADIX;
+        if variable > variables {
+            variables = variable;
+        }
+    }
+    let model = self::cdcl::search(in input, in offsets, variables, search_budget);
+    if model.status != self::cdcl::SAT {
+        return Option::None;
+    }
+    let mut units = ChunkSeq::new[u64]();
+    let mut unit_offsets = ChunkSeq::new[u64]();
+    unit_offsets.push(0);
+    for atom in 0..atoms.bounds.len() {
+        match model.model.try_get(atom) {
+            Option::Some(v) => {
+                let positive = wrapping_mul(wrapping_add(atom, 1), LITERAL_RADIX);
+                units.push(
+                    if v == 1 {
+                        positive
+                    } else {
+                        wrapping_add(positive, 1)
+                    }
+                );
+                unit_offsets.push(units.len());
+            },
+            Option::None => {},
+        }
+    }
+    let selected = match select_units(in units, in unit_offsets, in atoms, true) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    refute_integer_selected(
+        in input,
+        in offsets,
+        in atoms,
+        selected,
+        normalization_budget,
+        pair_budget,
+        kernel_budget,
+        search_budget
+    )
+}
+
 test {
     use @vesper-std/verify::{add, from_decimal};
+
+    fn test_model_rejects_consistent_big_constraints() -> bool {
+        // x<=0 and not (x<=-1) permit x=0.
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(5);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(2);
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        atoms.coefficients.push(from_i64(1));
+        atoms.coefficients.push(from_i64(1));
+        atoms.bounds.push(zero());
+        atoms.bounds.push(from_i64(-1));
+        refute_integer_model(in input, in offsets, in atoms, 256, 16, 4096, 128) == Option::None
+    }
+
+    fn test_model_finds_big_nonunit_conflict() -> bool {
+        let mut input = ChunkSeq::new[u64]();
+        input.push(2);
+        input.push(6);
+        input.push(2);
+        input.push(7);
+        input.push(5);
+        input.push(6);
+        input.push(5);
+        input.push(7);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(2);
+        offsets.push(4);
+        offsets.push(6);
+        offsets.push(8);
+        let big = match from_decimal(in "18446744073709551616".as_bytes()) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut atoms = Atoms {
+            columns: 1,
+            coefficients: ChunkSeq::new[Int](),
+            bounds: ChunkSeq::new[Int]()
+        };
+        atoms.coefficients.push(copy_int(in big));
+        atoms.coefficients.push(copy_int(in big));
+        atoms.bounds.push(zero());
+        atoms.bounds.push(zero());
+        let witness = match refute_integer_model(
+            in input,
+            in offsets,
+            in atoms,
+            10000,
+            10000,
+            100000,
+            2048
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let ok = atoms.bounds.try_set(1, from_i64(-1));
+        !check_integer(
+            in input,
+            in offsets,
+            in atoms,
+            in witness.lemma,
+            in witness.refutation,
+            100000
+        )
+    }
     fn test_big_negated_unit() -> bool {
         let mut input = ChunkSeq::new[u64]();
         input.push(2);
