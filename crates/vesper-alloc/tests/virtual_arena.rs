@@ -169,35 +169,58 @@ fn zero_sized_vectors_are_rejected() {
     );
 }
 
-/// Resident set size in pages, from `/proc/self/statm`.
+/// Resident bytes inside `a`'s reservation via `mincore(2)`, isolated from
+/// concurrent allocations and unmaps on other test threads.
 #[cfg(all(target_os = "linux", not(miri)))]
-fn rss_bytes() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    pages * 4096
+fn resident_bytes(a: &VirtualArena) -> usize {
+    const MINCORE_IN_CORE: u8 = 1;
+    unsafe extern "C" {
+        fn getpagesize() -> std::ffi::c_int;
+        fn mincore(addr: *mut std::ffi::c_void, length: usize, vec: *mut u8) -> std::ffi::c_int;
+    }
+    // SAFETY: `getpagesize` has no preconditions and returns a positive OS page size.
+    let page_size = usize::try_from(unsafe { getpagesize() }).unwrap();
+    let len = a.reserved_bytes();
+    let pages = len.div_ceil(page_size);
+    let mut vec = vec![0u8; pages];
+    // SAFETY: `[base_addr, base_addr + reserved_bytes)` is a live OS-page-aligned
+    // `mmap` owned by `a`, and `vec` holds `div_ceil(len, page_size)` bytes.
+    let rc = unsafe {
+        mincore(
+            std::ptr::without_provenance_mut(a.base_addr()),
+            len,
+            vec.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc, 0, "mincore failed: {}", std::io::Error::last_os_error());
+    let resident_pages = vec.iter().filter(|&&b| b & MINCORE_IN_CORE != 0).count();
+    resident_pages * page_size
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
 #[test]
 fn a_large_reservation_is_lazily_backed() {
+    const MIB: usize = 1 << 20;
     const GIB: usize = 1 << 30;
-    let before = rss_bytes();
-    let mut a = arena(4 * GIB);
+    const RESERVED_BYTES: usize = 4 * GIB;
+    const MAX_IDLE_RESIDENT_BYTES: usize = 64 * MIB;
+    const TOUCHED_BYTES: usize = 8 * MIB;
+    const MIN_RESIDENT_BYTES: usize = 4 * MIB;
+    const MAX_RESIDENT_BYTES: usize = 256 * MIB;
+
+    let mut a = arena(RESERVED_BYTES);
     assert_eq!(a.backing_kind(), vesper_alloc::VirtualBackingKind::Mmap);
     assert!(
-        rss_bytes() < before + 64 * 1024 * 1024,
+        resident_bytes(&a) < MAX_IDLE_RESIDENT_BYTES,
         "reserve must not commit 4 GiB"
     );
     let mut v = a.vec_with_capacity::<u8>(0).unwrap();
-    for _ in 0..8 * 1024 * 1024 {
+    for _ in 0..TOUCHED_BYTES {
         a.vec_push(&mut v, 1).unwrap();
     }
-    let after = rss_bytes();
-    assert!(
-        after >= before + 4 * 1024 * 1024,
-        "touched pages are resident"
-    );
-    assert!(after < before + 256 * 1024 * 1024);
+    let after = resident_bytes(&a);
+    assert!(after >= MIN_RESIDENT_BYTES, "touched pages are resident");
+    assert!(after < MAX_RESIDENT_BYTES);
     a.reset();
 }
 
