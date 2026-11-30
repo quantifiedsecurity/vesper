@@ -4,6 +4,7 @@
 // each return value to the corresponding instantiated postcondition. This is
 // not a source-to-VC verifier or a type checker.
 use @vesper/place-ir::{Program, Term, Tag};
+use @vesper/check-data::names::Names;
 use self::recipe::{Formula, branch};
 
 const MAX_BLOCKS: u64 = 4096;
@@ -50,14 +51,15 @@ fn bindings_valid(in keys: ChunkSeq[u64], in nodes: ChunkSeq[u64], limit: u64) -
 
 // Return None for malformed or unsupported IR. All validation precedes
 // mutation of the formula. Block indices are local to the selected function.
-pub fn lower(
+fn lower_control(
     in p: Program,
     function: u64,
     inout formula: Formula,
     in conditions: ChunkSeq[u64],
     in condition_nodes: ChunkSeq[u64],
     in results: ChunkSeq[u64],
-    in result_posts: ChunkSeq[u64]
+    in result_posts: ChunkSeq[u64],
+    entry_checked: bool
 ) -> Option[u64] {
     if function >= p.fn_count()
         || formula.tags.len() != formula.a.len()
@@ -94,7 +96,7 @@ pub fn lower(
             Option::Some(end) => end,
             Option::None => return Option::None,
         };
-        if bk.ic != 0
+        if (bk.ic != 0 && !(entry_checked && i == 0))
             || bk.hn < BLOCK_HEADER_WORDS
             || header_end > p.ops.len()
             || header_end > p.tags.len()
@@ -191,6 +193,168 @@ pub fn lower(
     roots.try_get(0)
 }
 
+pub fn lower(
+    in p: Program,
+    function: u64,
+    inout formula: Formula,
+    in conditions: ChunkSeq[u64],
+    in condition_nodes: ChunkSeq[u64],
+    in results: ChunkSeq[u64],
+    in result_posts: ChunkSeq[u64]
+) -> Option[u64] {
+    lower_control(
+        in p,
+        function,
+        inout formula,
+        in conditions,
+        in condition_nodes,
+        in results,
+        in result_posts,
+        false
+    )
+}
+
+// Compute Boolean SSA values in the entry block before lowering forward
+// control flow. Branches may use those values; caller-supplied postconditions
+// must already be instantiated against the same inputs and result values.
+// Instructions outside the entry block remain unsupported.
+pub fn lower_with_entry(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64],
+    in results: ChunkSeq[u64],
+    in result_posts: ChunkSeq[u64]
+) -> Option[u64] {
+    let mut entry = match self::place_bool::entry(
+        in p,
+        function,
+        in names,
+        in formula,
+        in input_values,
+        in input_nodes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let root = match lower_control(
+        in p,
+        function,
+        inout entry.formula,
+        in entry.values,
+        in entry.nodes,
+        in results,
+        in result_posts,
+        true
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    formula.tags = entry.formula.tags;
+    formula.a = entry.formula.a;
+    formula.b = entry.formula.b;
+    Option::Some(root)
+}
+
+// Check that every reachable Boolean return equals `expected`. Entry-block
+// instructions and branch conditions are translated from IR; input bindings
+// still have to be tied to typed function inputs by the caller.
+pub fn check_boolean_result(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64],
+    precondition: u64,
+    expected: u64,
+    budget: u64
+) -> u64 {
+    if precondition >= formula.tags.len() || expected >= formula.tags.len() {
+        return self::contract::INVALID;
+    }
+    let mut entry = match self::place_bool::entry(
+        in p,
+        function,
+        in names,
+        in formula,
+        in input_values,
+        in input_nodes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let f = p.function(function);
+    if f.bc > MAX_BLOCKS {
+        return self::contract::INVALID;
+    }
+    let mut results = ChunkSeq::new[u64]();
+    let mut posts = ChunkSeq::new[u64]();
+    for i in 0..f.bc {
+        let bk = p.block(wrapping_add(f.b0, i));
+        if bk.term != Term::Return {
+            continue;
+        }
+        if bk.tn != RETURN_WORDS
+            || bk.ta >= p.ops.len()
+            || bk.ta >= p.tags.len()
+            || p.tag(bk.ta) != Tag::Value
+        {
+            return self::contract::INVALID;
+        }
+        let value = p.op(bk.ta);
+        match lookup(in results, in posts, value) {
+            Option::Some(existing) => continue,
+            Option::None => {}
+        }
+        let node = match lookup(in entry.values, in entry.nodes, value) {
+            Option::Some(found) => found,
+            Option::None => return self::contract::INVALID,
+        };
+        let forward = entry.formula.tags.len();
+        entry.formula.tags.push(self::IMPLIES);
+        entry.formula.a.push(node);
+        entry.formula.b.push(expected);
+        let backward = entry.formula.tags.len();
+        entry.formula.tags.push(self::IMPLIES);
+        entry.formula.a.push(expected);
+        entry.formula.b.push(node);
+        let post = entry.formula.tags.len();
+        entry.formula.tags.push(self::AND);
+        entry.formula.a.push(forward);
+        entry.formula.b.push(backward);
+        results.push(value);
+        posts.push(post);
+    }
+    let root = match lower_control(
+        in p,
+        function,
+        inout entry.formula,
+        in entry.values,
+        in entry.nodes,
+        in results,
+        in posts,
+        true
+    ) {
+        Option::Some(value) => value,
+        Option::None => return self::contract::INVALID,
+    };
+    let status = self::contract::check(
+        in entry.formula.tags,
+        in entry.formula.a,
+        in entry.formula.b,
+        precondition,
+        root,
+        budget
+    );
+    formula.tags = entry.formula.tags;
+    formula.a = entry.formula.a;
+    formula.b = entry.formula.b;
+    status
+}
+
 // Discharge this restricted control-flow obligation, including contract
 // admission. The caller's value and postcondition bindings remain trusted.
 pub fn check(
@@ -223,11 +387,183 @@ pub fn check(
 }
 
 test {
-    use @vesper/place-ir::{program_new, BlockRow, FnRow};
+    use @vesper/place-ir::{program_new, BlockRow, FnRow, InstRow, Op};
+    use @vesper/check-data::names::names_new;
     use self::{NOT};
     use self::recipe::{formula_new, atom};
     use self::discharge::{discharge, PROVED};
     use self::contract::{VERIFIED, REFUTED};
+
+    fn automatic_boolean_return_case(wrong: bool, other_branch: bool) -> bool {
+        let mut p = diamond();
+        let mut names = names_new();
+        let operator = names.intern(in "!".as_bytes());
+        let operands = p.ops.len();
+        p.put(widen_u64(operator), Tag::Name);
+        p.put(1, Tag::Value);
+        p.insts.push(InstRow {
+            dest: 7,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 0,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Unary,
+            a: operands,
+            n: 2
+        });
+        let mut first = p.block(0);
+        first.ic = 1;
+        let ok = p.blocks.try_set(0, first);
+        let yes = p.block(1);
+        let no = p.block(2);
+        let ok = p.ops.try_set(yes.ta, 1);
+        let ok = p.ops.try_set(no.ta, 1);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let pre = if other_branch {
+            let node = formula.tags.len();
+            formula.tags.push(NOT);
+            formula.a.push(x);
+            formula.b.push(0);
+            node
+        } else {
+            x
+        };
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        inputs.push(1);
+        nodes.push(x);
+        if wrong {
+            let ok = p.ops.try_set(no.ta, 7);
+        }
+        let actual = check_boolean_result(
+            in p,
+            0,
+            in names,
+            inout formula,
+            in inputs,
+            in nodes,
+            pre,
+            x,
+            256
+        );
+        actual == if wrong { REFUTED } else { VERIFIED }
+    }
+
+    fn test_automatic_boolean_return_verifies() -> bool {
+        automatic_boolean_return_case(false, false)
+    }
+
+    fn test_automatic_boolean_return_other_branch() -> bool {
+        automatic_boolean_return_case(false, true)
+    }
+
+    fn test_automatic_boolean_return_refutes() -> bool {
+        automatic_boolean_return_case(true, false)
+    }
+
+    fn test_entry_computation_controls_branch() -> bool {
+        let mut p = diamond();
+        let mut names = names_new();
+        let operator = names.intern(in "!".as_bytes());
+        let operands = p.ops.len();
+        p.put(widen_u64(operator), Tag::Name);
+        p.put(1, Tag::Value);
+        p.insts.push(InstRow {
+            dest: 7,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            has_token: 0,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Unary,
+            a: operands,
+            n: 2
+        });
+        let mut first = p.block(0);
+        first.ic = 1;
+        let ok = p.blocks.try_set(0, first);
+        let mut formula = formula_new();
+        let x = match atom(inout formula) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let not_x = formula.tags.len();
+        formula.tags.push(NOT);
+        formula.a.push(x);
+        formula.b.push(0);
+        let mut inputs = ChunkSeq::new[u64]();
+        let mut nodes = ChunkSeq::new[u64]();
+        inputs.push(1);
+        nodes.push(x);
+        let mut results = ChunkSeq::new[u64]();
+        let mut posts = ChunkSeq::new[u64]();
+        results.push(8);
+        posts.push(not_x);
+        results.push(9);
+        posts.push(x);
+        let root = match lower_with_entry(
+            in p,
+            0,
+            in names,
+            inout formula,
+            in inputs,
+            in nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if discharge(in formula.tags, in formula.a, in formula.b, root, 128).status != PROVED {
+            return false;
+        }
+        let mut unsupported = p.inst(0);
+        unsupported.op = Op::Write;
+        let ok = p.insts.try_set(0, unsupported);
+        let before = formula.tags.len();
+        match lower_with_entry(
+            in p,
+            0,
+            in names,
+            inout formula,
+            in inputs,
+            in nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => return false,
+            Option::None => if formula.tags.len() != before {
+                return false;
+            },
+        }
+        unsupported.op = Op::Unary;
+        let ok = p.insts.try_set(0, unsupported);
+        let mut later = p.block(1);
+        later.ic = 1;
+        let ok = p.blocks.try_set(1, later);
+        match lower_with_entry(
+            in p,
+            0,
+            in names,
+            inout formula,
+            in inputs,
+            in nodes,
+            in results,
+            in posts
+        ) {
+            Option::Some(value) => false,
+            Option::None => formula.tags.len() == before,
+        }
+    }
 
     fn block(inout p: Program, term: u8, x: u64, y: u64, z: u64) {
         let ha = p.ops.len();

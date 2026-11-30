@@ -67,17 +67,23 @@ fn valid_formula(in f: Formula) -> bool {
     true
 }
 
-// The graph is updated only on success. Every destination must be fresh,
-// operands must already be defined, and the single terminator must return a
-// known Boolean value. Non-Boolean initial bindings are outside this API.
-pub fn lower(
+pub struct Entry {
+    pub formula: Formula,
+    pub values: ChunkSeq[u64],
+    pub nodes: ChunkSeq[u64],
+}
+
+// Evaluate the entry block without mutating the caller's formula. This is a
+// building block for CFG lowering; callers must validate the terminator and
+// the rest of the function before treating the result as a program meaning.
+pub fn entry(
     in p: Program,
     function: u64,
     in names: Names,
-    inout formula: Formula,
+    in formula: Formula,
     in input_values: ChunkSeq[u64],
     in input_nodes: ChunkSeq[u64]
-) -> Option[u64] {
+) -> Option[Entry] {
     if function >= p.fn_count()
         || !valid_formula(in formula)
         || input_values.len() != input_nodes.len()
@@ -105,7 +111,7 @@ pub fn lower(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if f.bc != 1 || end > p.blocks.len() || trailer_end > p.ops.len() || !p.trailer_plain(f) {
+    if f.bc == 0 || end > p.blocks.len() || trailer_end > p.ops.len() || !p.trailer_plain(f) {
         return Option::None;
     }
     let block = p.block(f.b0);
@@ -124,11 +130,6 @@ pub fn lower(
         || p.op(wrapping_add(block.ha, PARAM_COUNT_OFFSET)) != 0
         || block.ic > MAX_INSTRUCTIONS
         || inst_end > p.insts.len()
-        || block.term != Term::Return
-        || block.tn != 1
-        || block.ta >= p.ops.len()
-        || block.ta >= p.tags.len()
-        || p.tag(block.ta) != Tag::Value
     {
         return Option::None;
     }
@@ -233,14 +234,55 @@ pub fn lower(
         keys.push(dest);
         nodes.push(value);
     }
-    let result = find(in keys, p.op(block.ta));
-    if result == keys.len() {
+    Option::Some(Entry { formula: work, values: keys, nodes: nodes })
+}
+
+// The graph is updated only on success. Every destination must be fresh,
+// operands must already be defined, and the single terminator must return a
+// known Boolean value. Non-Boolean initial bindings are outside this API.
+pub fn lower(
+    in p: Program,
+    function: u64,
+    in names: Names,
+    inout formula: Formula,
+    in input_values: ChunkSeq[u64],
+    in input_nodes: ChunkSeq[u64]
+) -> Option[u64] {
+    if function >= p.fn_count() {
         return Option::None;
     }
-    let root = at(in nodes, result);
-    formula.tags = work.tags;
-    formula.a = work.a;
-    formula.b = work.b;
+    let f = p.function(function);
+    if f.bc != 1 || f.b0 >= p.blocks.len() {
+        return Option::None;
+    }
+    let block = p.block(f.b0);
+    if block.term != Term::Return
+        || block.tn != 1
+        || block.ta >= p.ops.len()
+        || block.ta >= p.tags.len()
+        || p.tag(block.ta) != Tag::Value
+    {
+        return Option::None;
+    }
+    let result = match entry(
+        in p,
+        function,
+        in names,
+        in formula,
+        in input_values,
+        in input_nodes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let index = find(in result.values, p.op(block.ta));
+    if index == result.values.len() {
+        return Option::None;
+    }
+    let root = at(in result.nodes, index);
+    formula.tags = result.formula.tags;
+    formula.a = result.formula.a;
+    formula.b = result.formula.b;
     Option::Some(root)
 }
 
