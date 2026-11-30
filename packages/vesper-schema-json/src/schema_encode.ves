@@ -1,0 +1,218 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, parsed, lookup_checked};
+use self::schema_emit::{emit_record};
+use self::schema_decode::{decode_boolean_record};
+
+const ROOT: u64 = 0;
+const VALIDATION_RECORD_NAME: Str = "Validation";
+
+// Values correspond to properties in schema order. Null and absent are
+// separate states; null values must not carry a boolean value.
+pub copy struct BooleanValue {
+    pub present: bool,
+    pub is_null: bool,
+    pub value: bool,
+}
+
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+// Encode known properties in schema order, preserving their validated JSON
+// key spelling. The final decode checks requiredness, nullability, const/enum,
+// and object cardinality before any bytes are returned. Unknown properties
+// cannot be emitted by this subset. This is not an arena or SIMD encoder.
+pub fn encode_boolean_record(
+    in schema_input: Slice[u8],
+    schema: SourceRange,
+    in values: Slice[BooleanValue],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_declaration_bytes: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if values.len() > max_fields || schema.start > schema.end || schema.end > schema_input.len() {
+        return Option::None;
+    }
+    if emit_record(
+        in schema_input,
+        schema,
+        in VALIDATION_RECORD_NAME.as_bytes(),
+        budget,
+        max_fields,
+        max_declaration_bytes
+    )
+        == Option::None
+    {
+        return Option::None;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in schema_input[schema.start..schema.end], limits) {
+        return Option::None;
+    }
+    let (checked, properties) = lookup_checked(
+        in doc,
+        in schema_input[schema.start..schema.end],
+        ROOT,
+        in "properties".as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    let properties = match properties {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let object = tok(in doc.tokens, properties);
+    match object.kind {
+        Kind::Object => {},
+        _ => return Option::None
+    };
+    let limit = if max_output_bytes < budget.max_input_bytes {
+        max_output_bytes
+    } else {
+        budget.max_input_bytes
+    };
+    let mut output = ChunkSeq::new[u8]();
+    if !append(inout output, in "{".as_bytes(), limit) {
+        return Option::None;
+    }
+    let mut index = wrapping_add(properties, 1);
+    let mut ordinal: u64 = 0;
+    let mut first = true;
+    loop {
+        if index >= object.next {
+            break;
+        }
+        let value = match values.try_get(ordinal) {
+            Option::Some(item) => item,
+            Option::None => return Option::None
+        };
+        if (!value.present && value.is_null) || (value.is_null && value.value) {
+            return Option::None;
+        }
+        if value.present {
+            if !first && !append(inout output, in ",".as_bytes(), limit) {
+                return Option::None;
+            }
+            first = false;
+            let name = tok(in doc.tokens, index);
+            let start = wrapping_add(schema.start, name.start);
+            let end = wrapping_add(schema.start, name.end);
+            if !append(inout output, in schema_input[start..end], limit)
+                || !append(inout output, in ":".as_bytes(), limit)
+            {
+                return Option::None;
+            }
+            let literal = if value.is_null {
+                "null"
+            } else if value.value {
+                "true"
+            } else {
+                "false"
+            };
+            if !append(inout output, in literal.as_bytes(), limit) {
+                return Option::None;
+            }
+        }
+        ordinal = wrapping_add(ordinal, 1);
+        index = tok(in doc.tokens, wrapping_add(index, 1)).next;
+    }
+    if ordinal != values.len() || !append(inout output, in "}".as_bytes(), limit) {
+        return Option::None;
+    }
+    if decode_boolean_record(
+        in schema_input,
+        schema,
+        in output.as_slice(),
+        budget,
+        max_fields,
+        max_declaration_bytes
+    )
+        == Option::None
+    {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn test_encode_nullable_and_required_values() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"},\"note\":{\"type\":[\"boolean\",\"null\"]}},\"required\":[\"active\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let mut values = ChunkSeq::new[BooleanValue]();
+        values.push(BooleanValue { present: true, is_null: false, value: false });
+        values.push(BooleanValue { present: true, is_null: true, value: false });
+        match encode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in values.as_slice(),
+            budget(),
+            2,
+            512,
+            128
+        ) {
+            Option::Some(output) =>
+                output.as_slice().eq(in "{\"active\":false,\"note\":null}".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_encoder_rejects_violations_and_limits() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\",\"const\":true}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let mut values = ChunkSeq::new[BooleanValue]();
+        values.push(BooleanValue { present: true, is_null: false, value: false });
+        if encode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in values.as_slice(),
+            budget(),
+            1,
+            512,
+            128
+        )
+            != Option::None
+        {
+            return false;
+        }
+        values.try_set(0, BooleanValue { present: true, is_null: false, value: true });
+        encode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in values.as_slice(),
+            budget(),
+            1,
+            512,
+            2
+        )
+            == Option::None
+    }
+}
