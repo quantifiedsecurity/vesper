@@ -6,15 +6,15 @@
 // `FUNC` it names.
 //
 // A relocation whose root type has no candidate in vmlinux is resolved
-// against the kernel modules' split BTF in Rust. While the host has module
-// BTF, such a program is `declined` and loads through the Rust hook.
+// against the kernel modules' split BTF (`host_modules`), as the Rust loader
+// does.
 
 use @vesper/ebpf::btf::{BtfKind, name_span, parse_btf};
 use @vesper/ebpf::core::{
     CoreReloc, combine, filter_candidates, local_value, patch_insn, tf, tkind, values_over
 };
 use @vesper/ebpf::insn::{BpfClass, PseudoCall, RawInsn};
-use @vesper/ebpf-check::btf::{BtfTable, btf_error, btf_table, core_relocations};
+use @vesper/ebpf-check::btf::{BtfTable, btf_error, btf_table, btf_table_split, core_relocations};
 use @vesper/ebpf-check::prog::{Prog, word};
 use @vesper/ebpf-check::text::{put, put_bytes, put_u64, byte_at};
 use @vesper-std/fs::{IoError, error_text, read_path};
@@ -23,7 +23,6 @@ use @vesper-std/fs::walk::{Entries, entry_count, entry_start, entry_end, list_di
 // What `prepare` did.
 pub const PREPARED: u64 = 0;
 pub const PREPARE_INVALID: u64 = 1;
-pub const PREPARE_DECLINED: u64 = 2;
 
 const VMLINUX_PATH: Str = "/sys/kernel/btf/vmlinux";
 const HOST_BTF_DIR: Str = "/sys/kernel/btf";
@@ -93,13 +92,14 @@ const PATCH_OFFSET: u64 = 3;
 const CALL: u8 = 133;
 const CLASS_MASK: u8 = 7;
 const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_SLASH: u8 = 47;
 const FLAVOR_MARK_LEN: u64 = 3;
 const U16_MAX: u64 = 65535;
 const U32_MAX: u64 = 4294967295;
 const I32_MAX: u64 = 2147483647;
 
 // The prepared instructions (`status` PREPARED), or the `LoadError::Invalid`
-// message, or a decline.
+// message.
 pub struct Prepared {
     pub status: u64,
     pub message: ChunkSeq[u8],
@@ -121,9 +121,30 @@ fn read_host(in path: Slice[u8]) -> HostRead eff [Ffi[StdFs]] {
     }
 }
 
-// Whether the host exposes module BTF next to vmlinux (an unreadable
-// directory has none, as `host_modules(..).unwrap_or_default()`).
-fn host_has_modules() -> bool eff [Ffi[StdFs]] {
+// The kernel modules' split BTF, each module's blob and what `parse_btf`
+// made of it back to back, with where each one ends.
+struct HostModules {
+    blobs: ChunkSeq[u8],
+    blob_ends: ChunkSeq[u64],
+    words: ChunkSeq[u64],
+    word_ends: ChunkSeq[u64],
+}
+
+fn no_modules() -> HostModules {
+    HostModules {
+        blobs: ChunkSeq::new[u8](),
+        blob_ends: ChunkSeq::new[u64](),
+        words: ChunkSeq::new[u64](),
+        word_ends: ChunkSeq::new[u64]()
+    }
+}
+
+// `host_modules`: the running kernel's module BTF (`/sys/kernel/btf/<name>`,
+// split on top of vmlinux `base`), sorted by name. Empty when the directory
+// is unreadable, and when any module cannot be read or parsed (the Rust
+// loader's `unwrap_or_default`).
+fn host_modules(in base: BtfTable) -> HostModules eff [Ffi[StdFs]] {
+    let mut modules = no_modules();
     let listed = handle Fail[IoError] in {
         list_dir_path(in HOST_BTF_DIR.as_bytes())
     } with {
@@ -139,10 +160,30 @@ fn host_has_modules() -> bool eff [Ffi[StdFs]] {
         let s = entry_start(in listed, i);
         let e = entry_end(in listed, i);
         if !same_bytes(in listed.bytes[s..e], in VMLINUX_NAME.as_bytes()) {
-            return true;
+            let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout path, HOST_BTF_DIR);
+            path.push(ASCII_SLASH);
+            path.extend(in listed.bytes[s..e]);
+            let read = read_host(in path.as_slice());
+            if !read.ok {
+                return no_modules();
+            }
+            let words = parse_btf(
+                in read.bytes.as_slice(),
+                true,
+                wrapping_add(base.count, 1),
+                in base.strs.as_slice()
+            );
+            if words.try_get(PARSE_STATUS).unwrap_or(PARSE_FAILED) == PARSE_FAILED {
+                return no_modules();
+            }
+            modules.blobs.extend(in read.bytes.as_slice());
+            modules.blob_ends.push(modules.blobs.len());
+            modules.words.extend(in words.as_slice());
+            modules.word_ends.push(modules.words.len());
         }
     }
-    false
+    modules
 }
 
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -167,10 +208,11 @@ fn name_is(in strs: Slice[u8], off: u64, in want: Slice[u8]) -> bool {
     n == want.len() && same_bytes(in strs[s..wrapping_add(s, n)], in want)
 }
 
-// `Btf::by_name(name)`: the ids of the types named `name`, ascending.
-fn named(in t: BtfTable, in name: Slice[u8]) -> ChunkSeq[u64] {
+// `Btf::by_name(name)`: the ids of the types named `name`, ascending, from
+// id `from` on (1 is every type).
+fn named(in t: BtfTable, in name: Slice[u8], from: u64) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for id in 1..wrapping_add(t.count, 1) {
+    for id in from..wrapping_add(t.count, 1) {
         if name_is(
             in t.strs.as_slice(),
             tf(in t.tab.as_slice(), in t.idx.as_slice(), id, NODE_NAME),
@@ -464,7 +506,7 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
     let strs = prog.core_strs.as_slice();
     let relos = core_relocations(in prog.core);
     let mut modules_known = false;
-    let mut modules = false;
+    let mut modules = no_modules();
     for i in 0..relos.len() {
         let at = word(in relos, i);
         let slot = word_of(in core, wrapping_add(at, RELO_SLOT));
@@ -507,7 +549,8 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
         if kind == CoreReloc::TypeIdLocal {
             value = local;
         } else {
-            let ids = named(in t, in r.root[0..essential_len(in r.root.as_slice())]);
+            let root_name = r.root[0..essential_len(in r.root.as_slice())];
+            let ids = named(in t, in root_name, 1);
             let cands = filter_candidates(
                 in lt.as_slice(),
                 in t.tab.as_slice(),
@@ -515,38 +558,89 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
                 in ids.as_slice(),
                 0
             );
-            if cands.len() == 0 {
-                if !modules_known {
-                    modules = host_has_modules();
-                    modules_known = true;
+            if cands.len() == 0 && !modules_known {
+                modules = host_modules(in t);
+                modules_known = true;
+            }
+            // the values found: in vmlinux's candidates, or when it has
+            // none and the host has module BTF, in each module's own types
+            let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if cands.len() == 0 && modules.blob_ends.len() != 0 {
+                for m in 0..modules.blob_ends.len() {
+                    let blob_start = if m == 0 {
+                        0
+                    } else {
+                        word(in modules.blob_ends, wrapping_sub(m, 1))
+                    };
+                    let word_start = if m == 0 {
+                        0
+                    } else {
+                        word(in modules.word_ends, wrapping_sub(m, 1))
+                    };
+                    let mut own: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    own.extend(in modules.words[word_start..word(in modules.word_ends, m)]);
+                    let mt = btf_table_split(
+                        in modules.blobs[blob_start..word(in modules.blob_ends, m)],
+                        in own,
+                        in t
+                    );
+                    let first_own = wrapping_add(t.count, 1);
+                    let mids = named(in mt, in root_name, first_own);
+                    let mcands = filter_candidates(
+                        in lt.as_slice(),
+                        in mt.tab.as_slice(),
+                        in mt.idx.as_slice(),
+                        in mids.as_slice(),
+                        first_own
+                    );
+                    let mw = values_over(
+                        kind,
+                        in lt.as_slice(),
+                        in strs,
+                        in r.access.as_slice(),
+                        in mt.tab.as_slice(),
+                        in mt.idx.as_slice(),
+                        in mt.strs.as_slice(),
+                        in mcands.as_slice()
+                    );
+                    if mw.try_get(RESULT_STATUS).unwrap_or(VALUES_FAILED) == VALUES_FAILED {
+                        fail(
+                            inout p,
+                            core_error(
+                                in r,
+                                mw.try_get(VALUES_CODE).unwrap_or(0),
+                                mw.try_get(VALUES_DETAIL).unwrap_or(0)
+                            )
+                        );
+                        return;
+                    }
+                    found.extend(in mw[1..mw.len()]);
                 }
-                if modules {
-                    p.status = PREPARE_DECLINED;
+            } else {
+                let w = values_over(
+                    kind,
+                    in lt.as_slice(),
+                    in strs,
+                    in r.access.as_slice(),
+                    in t.tab.as_slice(),
+                    in t.idx.as_slice(),
+                    in t.strs.as_slice(),
+                    in cands.as_slice()
+                );
+                if w.try_get(RESULT_STATUS).unwrap_or(VALUES_FAILED) == VALUES_FAILED {
+                    fail(
+                        inout p,
+                        core_error(
+                            in r,
+                            w.try_get(VALUES_CODE).unwrap_or(0),
+                            w.try_get(VALUES_DETAIL).unwrap_or(0)
+                        )
+                    );
                     return;
                 }
+                found.extend(in w[1..w.len()]);
             }
-            let w = values_over(
-                kind,
-                in lt.as_slice(),
-                in strs,
-                in r.access.as_slice(),
-                in t.tab.as_slice(),
-                in t.idx.as_slice(),
-                in t.strs.as_slice(),
-                in cands.as_slice()
-            );
-            if w.try_get(RESULT_STATUS).unwrap_or(VALUES_FAILED) == VALUES_FAILED {
-                fail(
-                    inout p,
-                    core_error(
-                        in r,
-                        w.try_get(VALUES_CODE).unwrap_or(0),
-                        w.try_get(VALUES_DETAIL).unwrap_or(0)
-                    )
-                );
-                return;
-            }
-            let ccode = combine(kind, in w[1..w.len()], inout value);
+            let ccode = combine(kind, in found.as_slice(), inout value);
             if ccode != CORE_OK {
                 fail(inout p, core_error(in r, ccode, 0));
                 return;
@@ -567,7 +661,7 @@ fn resolve_kfuncs(in prog: Prog, in t: BtfTable, inout p: Prepared) {
     for k in 0..prog.kfunc_count() {
         let slot = prog.kfunc_word(k, 0);
         let name = prog.pool[prog.kfunc_word(k, 1)..prog.kfunc_word(k, 2)];
-        let ids = named(in t, in name);
+        let ids = named(in t, in name, 1);
         let mut found = false;
         let mut id: u64 = 0;
         for j in 0..ids.len() {

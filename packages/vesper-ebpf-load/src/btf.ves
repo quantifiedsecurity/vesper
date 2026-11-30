@@ -1,0 +1,464 @@
+// The program BTF `kernel::load_inner` (crates/vesper-ebpf/src/kernel.rs)
+// sends with a program that passes callbacks (`bpf_loop`): `.BTF` of
+// `btf_ext::build` for a program `prepare` left without kfuncs or CO-RE
+// relocations (the `__uint()` map types, one `FUNC` per subprogram), the
+// func-info records and the line-info records. Only what the kernel gets is
+// built: no `.BTF.ext` bytes.
+
+use @vesper/ebpf::program::{MapKind, map_kernel_type};
+use @vesper/ebpf-check::prog::{Prog, word};
+use @vesper/ebpf-check::text::{put, put_u64, put_bytes, same};
+
+// `BTF_MAGIC`, `BTF_VERSION`, the header length and the type header's
+// kind shift and vlen mask (src/btf.rs).
+const BTF_MAGIC: u64 = 60319;
+const BTF_VERSION: u8 = 1;
+const BTF_HDR_LEN: u64 = 24;
+const INFO_KIND_SHIFT: u64 = 24;
+const INFO_VLEN_MASK: u64 = 65535;
+const KIND_INT: u64 = 1;
+const KIND_PTR: u64 = 2;
+const KIND_ARRAY: u64 = 3;
+const KIND_STRUCT: u64 = 4;
+const KIND_FUNC: u64 = 12;
+const KIND_FUNC_PROTO: u64 = 13;
+const KIND_VAR: u64 = 14;
+const KIND_DATASEC: u64 = 15;
+const INT_SIGNED_ENCODING: u64 = 16777216;
+const FUNC_STATIC: u64 = 0;
+const FUNC_GLOBAL: u64 = 1;
+const VAR_GLOBAL_ALLOCATED: u64 = 1;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const U32_BYTES: u64 = 4;
+const U32_MASK: u64 = 4294967295;
+const MAP_MEMBER_BITS: u64 = 64;
+const MAP_MEMBER_BYTES: u64 = 8;
+
+// A `.BTF.ext` line record, `line << 10 | col` (`LINE_COL_SHIFT`), its
+// limits, and the word counts of `parse_ext`'s line records (slot, file,
+// text, line, col) and function records (name, slot).
+const LINE_COL_SHIFT: u64 = 10;
+const LINE_COL_MASK: u64 = 1023;
+const LINE_LIMIT: u64 = 4194304;
+const LINE_WORDS: u64 = 5;
+const FUNC_WORDS: u64 = 2;
+// The section name `load_inner` passes to `build`.
+const SECTION: Str = "prog";
+
+// `LD_IMM64`, `JMP | CALL`, and the `src` of a local call and of a
+// function load (`insn::pseudo`).
+const LD_IMM64: u8 = 24;
+const JMP_CALL: u8 = 133;
+const PSEUDO_CALL: u8 = 1;
+const PSEUDO_FUNC: u8 = 4;
+
+// `int`'s and `unsigned long long`'s sizes, and the names `add_func_types`
+// gives its parameters and unnamed subprograms.
+const INT_SIZE: u64 = 4;
+const U64_SIZE: u64 = 8;
+const SUB_PREFIX: Str = "sub_";
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UNDERSCORE: u8 = 95;
+// The UTF-8 continuation bytes: they start no new character.
+const UTF8_CONTINUATION_START: u8 = 128;
+const UTF8_CONTINUATION_END: u8 = 191;
+
+// What `program_btf` built: the blob, the func-info records (slot, type
+// id) and the line-info records (slot, file, text, line << 10 | col) as
+// little-endian words, or a non-empty `error` (the `BtfError`).
+pub struct ProgBtf {
+    pub btf: ChunkSeq[u8],
+    pub func_info: ChunkSeq[u8],
+    pub line_info: ChunkSeq[u8],
+    pub line_count: u64,
+    pub error: ChunkSeq[u8],
+}
+
+// `BtfBuilder`: types, strings (each added once, in order) and the number
+// of types.
+struct Btf {
+    types: ChunkSeq[u8],
+    strings: ChunkSeq[u8],
+    str_offsets: ChunkSeq[u64],
+    count: u64,
+}
+
+fn btf_new() -> Btf {
+    let mut btf = Btf {
+        types: ChunkSeq::new[u8](),
+        strings: ChunkSeq::new[u8](),
+        str_offsets: ChunkSeq::new[u64](),
+        count: 0
+    };
+    btf.strings.push(0);
+    btf
+}
+
+fn push32(inout r#out: ChunkSeq[u8], v: u64) {
+    for i in 0..U32_BYTES {
+        r#out.push(wrapping_u8(
+            wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, BYTE_BITS))) & BYTE_MASK
+        ));
+    }
+}
+
+// The end of the NUL-ended string at `offset` of the string section.
+fn string_end(in strings: Slice[u8], offset: u64) -> u64 {
+    let mut end = offset;
+    loop {
+        if end >= strings.len() || strings.try_get(end).unwrap_or(0) == 0 {
+            break;
+        }
+        end = wrapping_add(end, 1);
+    }
+    end
+}
+
+// `str`: the offset of `bytes`, added once; the empty string is 0.
+fn btf_str(inout btf: Btf, in bytes: Slice[u8]) -> u64 {
+    if bytes.len() == 0 {
+        return 0;
+    }
+    for k in 0..btf.str_offsets.len() {
+        let offset = word(in btf.str_offsets, k);
+        let end = string_end(in btf.strings.as_slice(), offset);
+        if same(in btf.strings[offset..end], in bytes) {
+            return offset;
+        }
+    }
+    let offset = btf.strings.len();
+    btf.strings.extend(in bytes);
+    btf.strings.push(0);
+    btf.str_offsets.push(offset);
+    offset
+}
+
+fn btf_word(inout btf: Btf, v: u64) {
+    push32(inout btf.types, v);
+}
+
+// `header`: a type header; the new type's id.
+fn btf_header(inout btf: Btf, name: u64, kind: u64, vlen: u64, size_or_type: u64) -> u64 {
+    btf_word(inout btf, name);
+    btf_word(
+        inout btf,
+        wrapping_shl_u64(kind, wrapping_u32(INFO_KIND_SHIFT)) | (vlen & INFO_VLEN_MASK)
+    );
+    btf_word(inout btf, size_or_type);
+    btf.count = wrapping_add(btf.count, 1);
+    btf.count
+}
+
+fn btf_int(inout btf: Btf, in name: Str, size: u64, signed: bool) -> u64 {
+    let name_off = btf_str(inout btf, in name.as_bytes());
+    let id = btf_header(inout btf, name_off, KIND_INT, 0, size);
+    let encoding = if signed { INT_SIGNED_ENCODING } else { 0 };
+    btf_word(inout btf, encoding | wrapping_mul(size, BYTE_BITS));
+    id
+}
+
+fn btf_finish(in btf: Btf) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(wrapping_u8(BTF_MAGIC & BYTE_MASK));
+    r#out.push(wrapping_u8(wrapping_shr_u64(BTF_MAGIC, 8) & BYTE_MASK));
+    r#out.push(BTF_VERSION);
+    r#out.push(0);
+    push32(inout r#out, BTF_HDR_LEN);
+    push32(inout r#out, 0);
+    push32(inout r#out, btf.types.len());
+    push32(inout r#out, btf.types.len());
+    push32(inout r#out, btf.strings.len());
+    r#out.extend(in btf.types.as_slice());
+    r#out.extend(in btf.strings.as_slice());
+    r#out
+}
+
+// `map_fields`: the `__uint()` members of map `m`, as (name, value)
+// pairs: `type`, `key_size`, `value_size` (not for a ring buffer),
+// `max_entries` and a non-zero `map_flags`.
+fn field_count(in prog: Prog, m: u64, ring: bool) -> u64 {
+    let mut n = 2;
+    if !ring {
+        n = wrapping_add(n, 2);
+    }
+    if prog.map_word(m, 6) != 0 {
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+fn field_name(k: u64, ring: bool) -> Str {
+    // the names in `map_fields` order, with `key_size` and `value_size`
+    // skipped for a ring buffer
+    let at = if ring && k >= 1 {
+        wrapping_add(k, 2)
+    } else {
+        k
+    };
+    if at == 0 {
+        "type"
+    } else if at == 1 {
+        "key_size"
+    } else if at == 2 {
+        "value_size"
+    } else if at == 3 {
+        "max_entries"
+    } else {
+        "map_flags"
+    }
+}
+
+fn field_value(in prog: Prog, m: u64, k: u64, ring: bool) -> u64 {
+    let at = if ring && k >= 1 {
+        wrapping_add(k, 2)
+    } else {
+        k
+    };
+    // the words after the name span: kernel type, key, value, max, flags
+    prog.map_word(m, wrapping_add(at, 2)) & U32_MASK
+}
+
+// The start of `build`: the `.maps` types.
+fn maps_types(inout btf: Btf, in prog: Prog) {
+    let int_ty = btf_int(inout btf, in "int", INT_SIZE, true);
+    let ring_type = widen_u64(map_kernel_type(MapKind::RingBuf));
+    let mut ptr_value: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ptr_type: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    for m in 0..prog.map_count() {
+        let ring = prog.map_word(m, 2) == ring_type;
+        let n = field_count(in prog, m, ring);
+        let mut member_types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..n {
+            let value = field_value(in prog, m, k, ring);
+            let mut ptr_ty: u64 = 0;
+            let mut found = false;
+            for j in 0..ptr_value.len() {
+                if !found && word(in ptr_value, j) == value {
+                    ptr_ty = word(in ptr_type, j);
+                    found = true;
+                }
+            }
+            if !found {
+                let array_ty = btf_header(inout btf, 0, KIND_ARRAY, 0, 0);
+                btf_word(inout btf, int_ty);
+                btf_word(inout btf, int_ty);
+                btf_word(inout btf, value);
+                ptr_ty = btf_header(inout btf, 0, KIND_PTR, 0, array_ty);
+                ptr_value.push(value);
+                ptr_type.push(ptr_ty);
+            }
+            member_types.push(ptr_ty);
+        }
+        let size = wrapping_mul(MAP_MEMBER_BYTES, n);
+        let mut member_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in 0..n {
+            member_names.push(btf_str(inout btf, in field_name(k, ring).as_bytes()));
+        }
+        let struct_ty = btf_header(inout btf, 0, KIND_STRUCT, n, size);
+        for k in 0..n {
+            btf_word(inout btf, word(in member_names, k));
+            btf_word(inout btf, word(in member_types, k));
+            btf_word(inout btf, wrapping_mul(k, MAP_MEMBER_BITS));
+        }
+        let name = prog.pool[prog.map_word(m, 0)..prog.map_word(m, 1)];
+        let var_name = btf_str(inout btf, in name);
+        let var_ty = btf_header(inout btf, var_name, KIND_VAR, 0, struct_ty);
+        btf_word(inout btf, VAR_GLOBAL_ALLOCATED);
+        vars.push(var_ty);
+        vars.push(at);
+        vars.push(size);
+        at = wrapping_add(at, size);
+    }
+    let var_count = vars.len() / 3;
+    if var_count > 0 {
+        let sec_name = btf_str(inout btf, in ".maps".as_bytes());
+        let datasec = btf_header(inout btf, sec_name, KIND_DATASEC, var_count, at);
+        for i in 0..vars.len() {
+            btf_word(inout btf, word(in vars, i));
+        }
+    }
+}
+
+// `subprog_starts`: 0 and the targets of local calls and `BPF_PSEUDO_FUNC`
+// loads, sorted, each once.
+fn subprog_starts(in prog: Prog) -> ChunkSeq[u64] {
+    let n = prog.insns.len();
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    starts.push(0);
+    for pc in 0..n {
+        let insn = match prog.insns.try_get(pc) {
+            Option::Some(x) => x,
+            Option::None => return starts,
+        };
+        let local_call = insn.code == JMP_CALL && insn.src == PSEUDO_CALL;
+        let func_load = insn.code == LD_IMM64 && insn.src == PSEUDO_FUNC;
+        if local_call || func_load {
+            let target = wrapping_add(wrapping_add(wrapping_i64(pc), 1), widen_i64(insn.imm));
+            if target >= 0 && target < wrapping_i64(n) {
+                insert_sorted(inout starts, wrapping_u64(target));
+            }
+        }
+    }
+    starts
+}
+
+fn insert_sorted(inout seq: ChunkSeq[u64], value: u64) {
+    let n = seq.len();
+    let mut at = n;
+    for k in 0..n {
+        let item = word(in seq, k);
+        if item == value {
+            return;
+        }
+        if at == n && item > value {
+            at = k;
+        }
+    }
+    seq.push(0);
+    let mut k = n;
+    loop {
+        if k <= at {
+            break;
+        }
+        let prev = word(in seq, wrapping_sub(k, 1));
+        let _ok = seq.try_set(k, prev);
+        k = wrapping_sub(k, 1);
+    }
+    let _ok = seq.try_set(at, value);
+}
+
+// `c_identifier`: each non-ASCII character becomes one underscore, and a
+// name that is empty or starts with a digit gets a leading one.
+fn c_identifier(in name: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let first = name.try_get(0).unwrap_or(0);
+    if name.len() == 0 || (first >= ASCII_ZERO && first <= ASCII_NINE) {
+        r#out.push(ASCII_UNDERSCORE);
+    }
+    for i in 0..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        let plain = (c >= ASCII_ZERO && c <= ASCII_NINE)
+            || (c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z)
+            || (c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z)
+            || c == ASCII_UNDERSCORE;
+        if plain {
+            r#out.push(c);
+        } else if c < UTF8_CONTINUATION_START || c > UTF8_CONTINUATION_END {
+            r#out.push(ASCII_UNDERSCORE);
+        }
+    }
+}
+
+// `add_func_types`: the `FUNC` of every subprogram; each (slot, type id)
+// is appended to `infos`.
+fn func_types(inout btf: Btf, in prog: Prog, inout infos: ChunkSeq[u64]) {
+    let int_ty = btf_int(inout btf, in "int", INT_SIZE, true);
+    let u64_ty = btf_int(inout btf, in "unsigned long long", U64_SIZE, false);
+    let void_ptr = btf_header(inout btf, 0, KIND_PTR, 0, 0);
+    let ctx_name = btf_str(inout btf, in "ctx".as_bytes());
+    let main_proto = btf_header(inout btf, 0, KIND_FUNC_PROTO, 1, int_ty);
+    btf_word(inout btf, ctx_name);
+    btf_word(inout btf, void_ptr);
+    let a1_name = btf_str(inout btf, in "a1".as_bytes());
+    let a2_name = btf_str(inout btf, in "a2".as_bytes());
+    let sub_proto = btf_header(inout btf, 0, KIND_FUNC_PROTO, 2, int_ty);
+    btf_word(inout btf, a1_name);
+    btf_word(inout btf, u64_ty);
+    btf_word(inout btf, a2_name);
+    btf_word(inout btf, void_ptr);
+    let starts = subprog_starts(in prog);
+    for k in 0..starts.len() {
+        let start = word(in starts, k);
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut named = false;
+        for f in 0..prog.fn_count() {
+            if !named && prog.fn_word(f, 2) == start {
+                name.extend(in prog.pool[prog.fn_word(f, 0)..prog.fn_word(f, 1)]);
+                named = true;
+            }
+        }
+        if !named {
+            if start == 0 {
+                name.extend(in prog.name.as_slice());
+            } else {
+                put(inout name, SUB_PREFIX);
+                put_u64(inout name, start);
+            }
+        }
+        let mut id_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        c_identifier(in name.as_slice(), inout id_bytes);
+        let name_off = btf_str(inout btf, in id_bytes.as_slice());
+        let proto = if start == 0 { main_proto } else { sub_proto };
+        let linkage = if start == 0 { FUNC_GLOBAL } else { FUNC_STATIC };
+        let id = btf_header(inout btf, name_off, KIND_FUNC, linkage, proto);
+        infos.push(start);
+        infos.push(id);
+    }
+}
+
+// The line records of the program's `.BTF.ext`: `parse_ext`'s words after
+// the function records are the count and (slot, file, text, line, col)
+// each, the strings offsets into `core_strs`.
+fn line_words_at(in prog: Prog) -> u64 {
+    let funcs = word(in prog.core, 1);
+    wrapping_add(2, wrapping_mul(funcs, FUNC_WORDS))
+}
+
+pub fn program_btf(in prog: Prog) -> ProgBtf {
+    let mut r#out = ProgBtf {
+        btf: ChunkSeq::new[u8](),
+        func_info: ChunkSeq::new[u8](),
+        line_info: ChunkSeq::new[u8](),
+        line_count: 0,
+        error: ChunkSeq::new[u8]()
+    };
+    let mut btf = btf_new();
+    maps_types(inout btf, in prog);
+    let mut infos: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    func_types(inout btf, in prog, inout infos);
+    let mut lines: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if prog.core.len() > 1 {
+        let first = line_words_at(in prog);
+        let count = word(in prog.core, first);
+        for i in 0..count {
+            let at = wrapping_add(wrapping_add(first, 1), wrapping_mul(i, LINE_WORDS));
+            let slot = word(in prog.core, at);
+            let line = word(in prog.core, wrapping_add(at, 3));
+            let col = word(in prog.core, wrapping_add(at, 4));
+            if col > LINE_COL_MASK || line >= LINE_LIMIT {
+                put(inout r#out.error, "BTF: line info ");
+                put_u64(inout r#out.error, line);
+                put(inout r#out.error, ":");
+                put_u64(inout r#out.error, col);
+                put(inout r#out.error, " out of range");
+                return r#out;
+            }
+            let file_at = word(in prog.core, wrapping_add(at, 1));
+            let text_at = word(in prog.core, wrapping_add(at, 2));
+            let file_end = string_end(in prog.core_strs.as_slice(), file_at);
+            let text_end = string_end(in prog.core_strs.as_slice(), text_at);
+            lines.push(slot);
+            lines.push(btf_str(inout btf, in prog.core_strs[file_at..file_end]));
+            lines.push(btf_str(inout btf, in prog.core_strs[text_at..text_end]));
+            lines.push(wrapping_shl_u64(line, wrapping_u32(LINE_COL_SHIFT)) | col);
+        }
+    }
+    // `build` adds the section's name after the lines
+    let _section = btf_str(inout btf, in SECTION.as_bytes());
+    for k in 0..infos.len() {
+        push32(inout r#out.func_info, word(in infos, k));
+    }
+    for k in 0..lines.len() {
+        push32(inout r#out.line_info, word(in lines, k));
+    }
+    r#out.line_count = lines.len() / 4;
+    r#out.btf = btf_finish(in btf);
+    r#out
+}

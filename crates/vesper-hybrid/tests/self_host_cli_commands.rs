@@ -1015,6 +1015,58 @@ fn seed_ebpf_tree(dir: &Path) {
         vesper_ebpf::elf::write_object(&ebpf_type_ids()).unwrap(),
     )
     .unwrap();
+    // `bpf_loop` callbacks: program BTF with func info (and, for loop.o,
+    // maps of each shape and line info).
+    std::fs::write(
+        dir.join("loop.o"),
+        vesper_ebpf::elf::write_object(&ebpf_loop(true)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("loop_plain.o"),
+        vesper_ebpf::elf::write_object(&ebpf_loop(false)).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A program that passes a named callback to `bpf_loop`. With `rich` it
+/// also has a hash map with flags, a ring buffer and line info.
+fn ebpf_loop(rich: bool) -> vesper_ebpf::Program {
+    use vesper_ebpf::insn::{AluOp, Reg, Size};
+    use vesper_ebpf::{Asm, MapDef, MapKind};
+    let mut a = Asm::new();
+    let cb = a.label();
+    if rich {
+        let mut counts = MapDef::new("counts", MapKind::Hash, 4, 8, 64);
+        counts.flags = 1;
+        a.map(counts).unwrap();
+        a.map(MapDef::ringbuf("events", 4096)).unwrap();
+        a.line("loop.ves", 3, 5, "counter = 0;");
+    }
+    a.st(Size::DW, Reg::R10, -8, 0);
+    a.mov64(Reg::R1, 16);
+    if rich {
+        a.line("loop.ves", 4, 9, "bpf_loop(16, tick, &counter, 0);");
+    }
+    a.ld_func(Reg::R2, cb);
+    a.mov64(Reg::R3, Reg::R10);
+    a.add64(Reg::R3, -8);
+    a.mov64(Reg::R4, 0);
+    a.call(vesper_ebpf::helpers::LOOP);
+    a.mov64(Reg::R0, 2);
+    a.exit();
+    a.bind(cb).unwrap();
+    if rich {
+        a.line("loop.ves", 8, 3, "*counter += 1;");
+    }
+    a.st(Size::DW, Reg::R2, 0, 1);
+    a.mov64(Reg::R0, Reg::R1);
+    a.alu64(AluOp::And, Reg::R0, 1);
+    a.exit();
+    if rich {
+        a.function("tick", cb);
+    }
+    a.finish("loops", vesper_ebpf::ProgramType::Xdp).unwrap()
 }
 
 /// Where `cut.o` ends: inside the mitigator's section headers.
@@ -1122,6 +1174,9 @@ fn ebpf_matches_the_default_compiler() {
         &["ebpf", "check", "ids.o", "--disassemble"],
         &["ebpf", "check", "core.o", "--load"],
         &["ebpf", "check", "ids.o", "--load"],
+        &["ebpf", "check", "loop.o", "--disassemble"],
+        &["ebpf", "check", "loop.o", "--load"],
+        &["ebpf", "check", "loop_plain.o", "--load"],
     ];
     let mut diffs = vec![];
     for argv in cases {
