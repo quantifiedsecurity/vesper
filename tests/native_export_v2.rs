@@ -151,12 +151,14 @@ fn kit_objects_build_for_every_hosted_target() {
             .to_string()
             .contains(".vsys libraries have no target for x86_64-apple-darwin")
     );
-    for (target, symbol) in [
-        ("x86_64-unknown-linux-gnu", "vesper_kit_Tree_drop"),
-        ("aarch64-unknown-linux-gnu", "vesper_kit_Tree_drop"),
-        ("aarch64-apple-darwin", "_vesper_kit_Tree_drop"),
-        ("x86_64-pc-windows-msvc", "vesper_kit_Tree_drop"),
+    for (target, symbol, unwind) in [
+        ("x86_64-unknown-linux-gnu", "vesper_kit_Tree_drop", false),
+        ("aarch64-unknown-linux-gnu", "vesper_kit_Tree_drop", false),
+        ("aarch64-apple-darwin", "_vesper_kit_Tree_drop", false),
+        ("x86_64-pc-windows-msvc", "vesper_kit_Tree_drop", true),
     ] {
+        let isa = vesper::native::object_isa(Some(target)).unwrap();
+        assert_eq!(isa.flags().unwind_info(), unwind, "{target}");
         let a = compile_source("kit.ves", KIT, &options("kit", Some(target)))
             .unwrap_or_else(|e| panic!("{target}: {e}"));
         let b = compile_source("kit.ves", KIT, &options("kit", Some(target))).unwrap();

@@ -2771,6 +2771,18 @@ fn isa_with_flags(
     } else {
         cranelift_native::builder().map_err(str::to_string)?
     };
+    if matches!(
+        builder.triple().operating_system,
+        target_lexicon::OperatingSystem::Linux
+            | target_lexicon::OperatingSystem::Darwin(_)
+            | target_lexicon::OperatingSystem::MacOSX(_)
+    ) {
+        // The hosted Unix object writers do not publish Cranelift's
+        // per-function unwind records. Windows publishes them in .pdata/.xdata.
+        flags
+            .set("unwind_info", "false")
+            .map_err(|e| e.to_string())?;
+    }
     let isa = builder
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
