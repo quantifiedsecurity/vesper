@@ -157,6 +157,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-verified-codegen",
     "packages/vesper-verify",
     "packages/vesper-verify-source",
+    "packages/vesper-verify-source/chrono",
     "packages/vesper-verify-source/integration",
     "packages/vesper-vsys",
     "packages/vesper-wasm-backend",

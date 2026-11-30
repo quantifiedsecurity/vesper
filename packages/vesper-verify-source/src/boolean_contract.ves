@@ -1,3 +1,4 @@
+use self::replay::Capture;
 use self::ghost_statements::{Steps, Local, lookup_local, read_steps, check_statements};
 use @vesper/coma::receipt_stream::{Receipts, disabled, bind_program};
 use @vesper/place-ir::dump_program;
@@ -62,6 +63,7 @@ pub struct Parser {
     tokens: Tokens,
     pos: u64,
     last_end: u64,
+    signature_name_start: u64,
     params: ChunkSeq[u32],
     mutable_params: u64,
     unit_result: bool,
@@ -457,6 +459,7 @@ struct Contract {
     mutable_params: u64,
     unit_result: bool,
     name: String,
+    name_start: u64,
     arity: u64,
     rows: u64,
     pre: u64,
@@ -512,6 +515,7 @@ pub fn typed_signature(
         }
     }
     p.declared.push(symbol);
+    p.signature_name_start = w32(in p.tokens.start, p.pos);
     let mut bytes = ChunkSeq::new[u8]();
     for i in w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos) {
         bytes.push(byte(in src, i));
@@ -722,6 +726,7 @@ fn parse_contract(
         mutable_params: p.mutable_params,
         unit_result: p.unit_result,
         name: name,
+        name_start: p.signature_name_start,
         arity: p.params.len(),
         rows: p.rows,
         pre: pre,
@@ -872,6 +877,7 @@ fn check_file(
     emit: bool,
     inout output: ChunkSeq[u8],
     inout receipts: Receipts,
+    inout capture: Capture,
     inout evidence: self::premise_core::Premises
 ) -> Report {
     let src = source.as_bytes();
@@ -890,6 +896,7 @@ fn check_file(
         tokens: tokens,
         pos: 0,
         last_end: 0,
+        signature_name_start: 0,
         params: ChunkSeq::new[u32](),
         mutable_params: 0,
         unit_result: false,
@@ -1127,6 +1134,33 @@ fn check_file(
                                     inout receipts
                                 );
                                 if status != VERIFIED {
+                                    if status == REFUTED {
+                                        match capture {
+                                            Capture::Requested => {
+                                                match self::replay::find(
+                                                    in lowered,
+                                                    in contract.name.as_str(),
+                                                    contract.arity,
+                                                    contract.pre,
+                                                    post.table,
+                                                    budget
+                                                ) {
+                                                    Option::Some(w) => {
+                                                        let mut witness = w;
+                                                        witness.name_start = contract.name_start;
+                                                        witness
+                                                            .name_end = wrapping_add(
+                                                                contract.name_start,
+                                                                contract.name.len()
+                                                            );
+                                                        capture = Capture::Recorded(witness);
+                                                    },
+                                                    Option::None => {},
+                                                }
+                                            },
+                                            _ => {},
+                                        }
+                                    }
                                     match failure {
                                         Option::Some(v) =>
                                             return Report {
@@ -1176,6 +1210,7 @@ fn check_file(
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
+    let mut capture = Capture::Disabled;
     let mut evidence = self::premise_core::premises(false);
     check_file(
         in source,
@@ -1185,6 +1220,7 @@ pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
         false,
         inout r#out,
         inout receipts,
+        inout capture,
         inout evidence
     )
         .status
@@ -1199,9 +1235,32 @@ pub fn file_report(in source: Str, budget: u64) -> Report {
     file_report_with_receipts(in source, budget, inout receipts)
 }
 pub fn file_report_with_receipts(in source: Str, budget: u64, inout receipts: Receipts) -> Report {
+    let mut capture = Capture::Disabled;
+    file_report_with_replay(in source, budget, inout receipts, inout capture)
+}
+pub fn file_report_with_replay(
+    in source: Str,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Report {
+    match capture {
+        Capture::Recorded(_) => capture = Capture::Requested,
+        _ => {},
+    }
     let mut r#out = ChunkSeq::new[u8]();
     let mut evidence = self::premise_core::premises(false);
-    check_file(in source, in "", true, budget, false, inout r#out, inout receipts, inout evidence)
+    check_file(
+        in source,
+        in "",
+        true,
+        budget,
+        false,
+        inout r#out,
+        inout receipts,
+        inout capture,
+        inout evidence
+    )
 }
 pub fn file_premises(
     in source: Str,
@@ -1212,6 +1271,7 @@ pub fn file_premises(
     evidence.vacuous = false;
     let mut output = ChunkSeq::new[u8]();
     let mut receipts = disabled();
+    let mut capture = Capture::Disabled;
     let report = check_file(
         in source,
         in "",
@@ -1220,6 +1280,7 @@ pub fn file_premises(
         false,
         inout output,
         inout receipts,
+        inout capture,
         inout evidence
     );
     if report.status != VERIFIED && !(report.status == VACUOUS && evidence.vacuous) {
@@ -1232,8 +1293,19 @@ pub fn file_premises(
 pub fn erase_checked(in source: Str, budget: u64) -> Option[String] {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
+    let mut capture = Capture::Disabled;
     let mut evidence = self::premise_core::premises(false);
-    if check_file(in source, in "", true, budget, true, inout r#out, inout receipts, inout evidence)
+    if check_file(
+        in source,
+        in "",
+        true,
+        budget,
+        true,
+        inout r#out,
+        inout receipts,
+        inout capture,
+        inout evidence
+    )
         .status
         != VERIFIED
     {

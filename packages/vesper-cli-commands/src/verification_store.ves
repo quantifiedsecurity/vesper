@@ -1,10 +1,12 @@
+use @vesper/verify-source::replay::Capture;
+use @vesper/coma::receipt_stream::disabled;
 // Native verification's content-addressed objects and source lookup records.
 // The index is a hint. Both the object digest and every proof are checked.
 use @vesper-std/env::{var_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, create_dir_all_path, replace_path, read_nofollow_limit};
 use @vesper-std/hash::blake3::{blake3, Digest, digest_hex, digest_bytes};
 use @vesper/coma::receipt_stream::{begin, file_key, MAX_RECEIPT_BYTES};
-use @vesper/verify-source::boolean_contract::{Report, file_report, file_report_with_receipts};
+use @vesper/verify-source::boolean_contract::{Report, file_report_with_replay};
 use @vesper/coma::contract::VERIFIED;
 use super::join;
 
@@ -59,13 +61,24 @@ pub fn verify_in_store(
     windows: bool,
     inout hits: u64
 ) -> Report eff [Ffi[StdFs]] {
+    let mut capture = Capture::Disabled;
+    verify_store_capture(in source, budget, in store, windows, inout hits, inout capture)
+}
+fn verify_store_capture(
+    in source: Str,
+    budget: u64,
+    in store: Slice[u8],
+    windows: bool,
+    inout hits: u64,
+    inout capture: Capture
+) -> Report eff [Ffi[StdFs]] {
     let root = join(in store, in RECEIPT_DIRECTORY.as_bytes(), windows);
     let indexes = join(in root.as_slice(), in "inputs".as_bytes(), windows);
     let objects = join(in root.as_slice(), in "objects".as_bytes(), windows);
     let index = named(in indexes.as_slice(), file_key(in source.as_bytes(), budget), windows);
     let cached = load(in objects.as_slice(), in index.as_slice(), windows);
     let mut tape = begin(in source.as_bytes(), sink cached);
-    let outcome = file_report_with_receipts(in source, budget, inout tape);
+    let outcome = file_report_with_replay(in source, budget, inout tape, inout capture);
     hits = tape.hits;
     if outcome.status == VERIFIED
         && tape.complete
@@ -89,17 +102,33 @@ pub fn verify_in_store(
     outcome
 }
 pub fn verify_source(in source: Str, budget: u64) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut capture = Capture::Disabled;
+    verify_source_capture(in source, budget, inout capture)
+}
+pub fn verify_source_capture(
+    in source: Str,
+    budget: u64,
+    inout capture: Capture
+) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut tape = disabled();
     let windows = os() == os_windows();
+    let store = match default_store(windows) {
+        Option::Some(v) => v,
+        Option::None =>
+            return file_report_with_replay(in source, budget, inout tape, inout capture),
+    };
+    let mut hits: u64 = 0;
+    verify_store_capture(in source, budget, in store.as_slice(), windows, inout hits, inout capture)
+}
+pub fn default_store(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     let name = if windows { "USERPROFILE" } else { "HOME" };
     let home = match var_bytes(in name) {
         Option::Some(v) => v,
-        Option::None => return file_report(in source, budget),
+        Option::None => return Option::None,
     };
     if home.len() == 0 {
-        return file_report(in source, budget);
+        return Option::None;
     }
     let root = join(in home.as_slice(), in ".vesper".as_bytes(), windows);
-    let store = join(in root.as_slice(), in "store".as_bytes(), windows);
-    let mut hits: u64 = 0;
-    verify_in_store(in source, budget, in store.as_slice(), windows, inout hits)
+    Option::Some(join(in root.as_slice(), in "store".as_bytes(), windows))
 }

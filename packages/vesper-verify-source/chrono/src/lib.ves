@@ -1,0 +1,211 @@
+use @vesper/chrono-bundle::ring::{small_config, new_recorder, record_effect};
+use @vesper/chrono-bundle::redact::new_policy;
+use @vesper/chrono-bundle::bundle::export_bundle;
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/hash::blake3::{blake3, digest_hex, digest_bytes};
+use @vesper/verify-source::replay::{Witness, bit};
+use @vesper/verify-source::boolean_contract::Report;
+use @vesper/front::util::push_decimal;
+
+const SCHEMA: Str = "vesper.verify-replay/1";
+const EFFECT_VERIFY: u16 = 1793;
+const OP_CHOICES: u16 = 1;
+const OP_RETURN: u16 = 2;
+const FIRST_TICK: u64 = 1;
+const FINAL_TICK: u64 = 2;
+const MAIN_FIBER: u64 = 0;
+pub struct Artifact {
+    pub bundle: ChunkSeq[u8],
+    pub key: String,
+    pub pin: ChunkSeq[u8]
+}
+fn boolean(inout text: ChunkSeq[u8], b: bool) {
+    if b {
+        text.extend(in "true".as_bytes());
+    } else {
+        text.extend(in "false".as_bytes());
+    }
+}
+fn args(inout text: ChunkSeq[u8], arity: u64, typed: bool) {
+    for i in 0..arity {
+        if i != 0 {
+            text.extend(in ", ".as_bytes());
+        }
+        text.extend(in "arg".as_bytes());
+        push_decimal(inout text, i);
+        if typed {
+            text.extend(in ":bool".as_bytes());
+        }
+    }
+}
+fn append_name(inout text: ChunkSeq[u8], in bytes: Slice[u8], witness: Witness) {
+    text.extend(in bytes[witness.name_start..witness.name_end]);
+}
+pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Artifact] {
+    if witness.name_start >= witness.name_end
+        || witness.name_end > source.len()
+        || report.end > source.len()
+    {
+        return Option::None;
+    }
+    let mut tape = ChunkSeq::new[u8]();
+    let mut pin = ChunkSeq::new[u8]();
+    pin.extend(in "test {\n    @test_case(".as_bytes());
+    for i in 0..witness.arity {
+        if i != 0 {
+            pin.extend(in ", ".as_bytes());
+        }
+        let b = bit(witness.bits, i);
+        boolean(inout pin, b);
+        push_u64_le(inout tape, if b { 1 } else { 0 });
+    }
+    let mut metadata = ChunkSeq::new[u8]();
+    metadata.extend(in SCHEMA.as_bytes());
+    metadata.extend(in "\n".as_bytes());
+    let mut hash_text = String::new();
+    digest_hex(blake3(in source.as_bytes()), inout hash_text);
+    metadata.extend(in hash_text.as_bytes());
+    metadata.extend(in "\n".as_bytes());
+    append_name(inout metadata, in source.as_bytes(), witness);
+    metadata.extend(in "\n".as_bytes());
+    push_decimal(inout metadata, report.start);
+    metadata.extend(in "..".as_bytes());
+    push_decimal(inout metadata, report.end);
+    let key_digest = blake3(in metadata.as_slice());
+    let mut key = String::new();
+    digest_hex(key_digest, inout key);
+    pin.extend(in ")\n    fn test_verify_".as_bytes());
+    pin.extend(in key.as_bytes());
+    pin.extend(in "(".as_bytes());
+    args(inout pin, witness.arity, true);
+    pin.extend(in ")->bool {\n".as_bytes());
+    // Crucible also generates inputs beyond the pinned example. The saved
+    // expected result is justified only for the reproduced argument tuple.
+    for i in 0..witness.arity {
+        pin.extend(in "        if arg".as_bytes());
+        push_decimal(inout pin, i);
+        pin.extend(in " != ".as_bytes());
+        boolean(inout pin, bit(witness.bits, i));
+        pin.extend(in " { return true; }\n".as_bytes());
+    }
+    pin.extend(in "        let observed = ".as_bytes());
+    append_name(inout pin, in source.as_bytes(), witness);
+    pin.extend(in "(".as_bytes());
+    args(inout pin, witness.arity, false);
+    pin.extend(in ");\n        ".as_bytes());
+    if witness.alternative_allowed {
+        pin.extend(in "observed == ".as_bytes());
+        boolean(inout pin, !witness.result);
+    } else {
+        pin.extend(in "false".as_bytes());
+    }
+    pin.extend(in "\n    }\n}\n".as_bytes());
+    let mut recorder = match new_recorder(small_config()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    match record_effect(
+        inout recorder,
+        MAIN_FIBER,
+        FIRST_TICK,
+        EFFECT_VERIFY,
+        OP_CHOICES,
+        in tape.as_slice()
+    ) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return Option::None,
+    }
+    let mut returned = ChunkSeq::new[u8]();
+    push_u64_le(inout returned, witness.return_block);
+    push_u64_le(inout returned, if witness.result { 1 } else { 0 });
+    match record_effect(
+        inout recorder,
+        MAIN_FIBER,
+        FINAL_TICK,
+        EFFECT_VERIFY,
+        OP_RETURN,
+        in returned.as_slice()
+    ) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return Option::None,
+    }
+    let mut key_bytes = ChunkSeq::new[u8]();
+    digest_bytes(key_digest, inout key_bytes);
+    match export_bundle(
+        in recorder,
+        in new_policy(),
+        in metadata.as_slice(),
+        in key_bytes.as_slice()
+    ) {
+        Result::Ok(v) => Option::Some(Artifact { bundle: v, key: key, pin: pin }),
+        Result::Err(_) => Option::None,
+    }
+}
+test {
+    use @vesper/chrono-bundle::bundle::{open_bundle, default_limits};
+    use @vesper-std/bytes::views::find;
+    use @vesper/coma::contract::REFUTED;
+    fn test_sealed_replay_tape_and_regression_pin() -> bool {
+        let src = "fn bad(x:bool)->bool ensures result!=x {x}";
+        let report = Report { status: REFUTED, start: 21, end: 38 };
+        let w = Witness {
+            arity: 1,
+            bits: 0,
+            result: false,
+            return_block: 0,
+            alternative_allowed: true,
+            name_start: 3,
+            name_end: 6
+        };
+        let artifact = match encode(in src, in report, w) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let again = match encode(in src, in report, w) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !artifact.bundle.as_slice().eq(in again.bundle.as_slice())
+            || find(in artifact.pin.as_slice(), in "@test_case(false)".as_bytes()) == Option::None
+            || find(in artifact.pin.as_slice(), in "if arg0 != false { return true; }".as_bytes())
+                == Option::None
+            || find(in artifact.pin.as_slice(), in "bad(arg0);".as_bytes()) == Option::None
+            || find(in artifact.pin.as_slice(), in "observed == true".as_bytes()) == Option::None
+        {
+            return false;
+        }
+        let mut key = ChunkSeq::new[u8]();
+        let mut hash_text = String::new();
+        digest_hex(blake3(in src.as_bytes()), inout hash_text);
+        let mut metadata = ChunkSeq::new[u8]();
+        metadata.extend(in "vesper.verify-replay/1\n".as_bytes());
+        metadata.extend(in hash_text.as_bytes());
+        metadata.extend(in "\nbad\n21..38".as_bytes());
+        digest_bytes(blake3(in metadata.as_slice()), inout key);
+        let opened = match open_bundle(
+            in artifact.bundle.as_slice(),
+            in key.as_slice(),
+            default_limits()
+        ) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        if opened.records.len() != 2 || !opened.metadata.as_slice().eq(in metadata.as_slice()) {
+            return false;
+        }
+        let choices = match opened.records.try_get(0) {
+            Option::Some(v) =>
+                v.op_tag == OP_CHOICES
+                    && v.payload.as_slice().try_read_u64_le(0) == Option::Some(0),
+            Option::None => false,
+        };
+        match opened.records.try_get(1) {
+            Option::Some(v) =>
+                choices
+                    && v.op_tag == OP_RETURN
+                    && v.payload.as_slice().try_read_u64_le(0) == Option::Some(0)
+                    && v.payload.as_slice().try_read_u64_le(8) == Option::Some(0),
+            Option::None => false,
+        }
+    }
+}

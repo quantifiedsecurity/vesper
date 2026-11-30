@@ -97,6 +97,14 @@ LOOM_CRATES = {
         struct(
             name = "package",
             directory = "",
+            deps = [
+                "//crates/vesper-chrono/vesper:bundle_package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
+            name = "bundle_package",
+            directory = "bundle",
             deps = ["//packages/vesper-std/hash:package"],
         ),
     ],

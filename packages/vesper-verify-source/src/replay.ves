@@ -1,0 +1,289 @@
+// Replay concrete Boolean inputs through the actual Place IR control flow.
+// Only a completed return violating the original source truth table is evidence.
+use @vesper/place-ir::{Program, Term};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/check-data::names::Names;
+use @vesper/coma::cfg::{
+    analyse, Graph, HEADER_WORDS, INCOMING_WORDS, JUMP_HEADER_WORDS, BRANCH_YES, BRANCH_NO
+};
+use @vesper/coma::recipe::{Formula, formula_new};
+use @vesper/coma::place_bool::block_with_roots;
+use @vesper/coma::{ATOM, IMPLIES, NOT, AND, OR};
+use @vesper/crucible::{Outcome, shrinker_new, shrinker_next, shrinker_candidate, shrinker_record};
+use self::{MAX_BOOLEAN_PARAMETERS, PARAMETER_WORDS};
+use @vesper/front::util::shl;
+
+const PREDECESSOR_COUNT: u64 = 1;
+const MAX_SHRINK_RUNS: u64 = 32;
+pub copy struct Witness {
+    pub arity: u64,
+    pub bits: u64,
+    pub result: bool,
+    pub return_block: u64,
+    pub alternative_allowed: bool,
+    pub name_start: u64,
+    pub name_end: u64
+}
+fn at(in words: ChunkSeq[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+pub fn bit(word: u64, index: u64) -> bool {
+    (wrapping_shr_u64(word, wrapping_u32(index)) & 1) != 0
+}
+fn lookup(in keys: ChunkSeq[u64], in nodes: ChunkSeq[u64], key: u64) -> Option[u64] {
+    for i in 0..keys.len() {
+        if at(in keys, i) == key {
+            return nodes.try_get(i);
+        }
+    }
+    Option::None
+}
+// The two input nodes below denote false and true. Additional atoms introduced
+// by block_with_roots only occur inside the tautology used for IR literals.
+fn evaluate(in formula: Formula) -> Option[ChunkSeq[u64]] {
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..formula.tags.len() {
+        let tag = at(in formula.tags, i);
+        let a = at(in values, at(in formula.a, i)) != 0;
+        let b = at(in values, at(in formula.b, i)) != 0;
+        let v = if tag == ATOM {
+            false
+        } else if tag == NOT {
+            !a
+        } else if tag == AND {
+            a && b
+        } else if tag == OR {
+            a || b
+        } else if tag == IMPLIES {
+            !a || b
+        } else {
+            return Option::None;
+        };
+        values.push(if v { 1 } else { 0 });
+    }
+    Option::Some(values)
+}
+fn execute(
+    in program: Program,
+    function: u64,
+    in graph: Graph,
+    in names: Names,
+    in roots: ChunkSeq[u64],
+    in tape: ChunkSeq[u64]
+) -> Option[Witness] {
+    if roots.len() != tape.len() {
+        return Option::None;
+    }
+    let mut bits: u64 = 0;
+    for i in 0..tape.len() {
+        let v = at(in tape, i);
+        if v > 1 {
+            return Option::None;
+        }
+        bits = bits | shl(v, wrapping_u32(i));
+    }
+    let mut constants = formula_new();
+    constants.tags.push(ATOM);
+    constants.a.push(0);
+    constants.b.push(0);
+    constants.tags.push(IMPLIES);
+    constants.a.push(0);
+    constants.b.push(0);
+    let f = program.function(function);
+    let mut keys = ChunkSeq::new[u64]();
+    let mut nodes = ChunkSeq::new[u64]();
+    let mut block_id: u64 = 0;
+    for step in 0..graph.blocks {
+        let bk = program.block(wrapping_add(f.b0, block_id));
+        let evaluated = match block_with_roots(
+            in program,
+            function,
+            block_id,
+            in names,
+            in constants,
+            in keys,
+            in nodes,
+            in roots,
+            in tape
+        ) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let values = match evaluate(in evaluated.formula) {
+            Option::Some(v) => v,
+            Option::None => return Option::None
+        };
+        keys = evaluated.values;
+        nodes.truncate(0);
+        for index in evaluated.nodes {
+            match values.try_get(index) {
+                Option::Some(v) => nodes.push(v),
+                Option::None => return Option::None
+            }
+        }
+        if bk.term == Term::Jump {
+            block_id = program.op(bk.ta);
+            let dest = program.block(wrapping_add(f.b0, block_id));
+            let predecessors = program.op(wrapping_add(dest.ha, PREDECESSOR_COUNT));
+            let params = wrapping_add(
+                wrapping_add(dest.ha, HEADER_WORDS),
+                wrapping_mul(predecessors, INCOMING_WORDS)
+            );
+            let count = program.op(wrapping_add(bk.ta, 1));
+            let mut incoming = ChunkSeq::new[u64]();
+            for i in 0..count {
+                let arg = program.op(wrapping_add(wrapping_add(bk.ta, JUMP_HEADER_WORDS), i));
+                match lookup(in keys, in nodes, arg) {
+                    Option::Some(v) => incoming.push(v),
+                    Option::None => return Option::None
+                }
+            }
+            for i in 0..count {
+                keys.push(program.op(wrapping_add(params, i)));
+                nodes.push(at(in incoming, i));
+            }
+        } else {
+            let value = match lookup(in keys, in nodes, program.op(bk.ta)) {
+                Option::Some(v) => v != 0,
+                Option::None => return Option::None
+            };
+            if bk.term == Term::Return {
+                return Option::Some(Witness {
+                    arity: roots.len(),
+                    bits: bits,
+                    result: value,
+                    return_block: block_id,
+                    alternative_allowed: false,
+                    name_start: 0,
+                    name_end: 0
+                });
+            }
+            if bk.term != Term::Branch {
+                return Option::None;
+            }
+            block_id = program.op(wrapping_add(bk.ta, if value { BRANCH_YES } else { BRANCH_NO }));
+        }
+    }
+    Option::None
+}
+fn violates(w: Witness, pre: u64, post: u64) -> bool {
+    let rows = shl(1, wrapping_u32(w.arity));
+    let row = if w.result {
+        wrapping_add(rows, w.bits)
+    } else {
+        w.bits
+    };
+    bit(pre, w.bits) && !bit(post, row)
+}
+pub fn find(
+    in lowered: L,
+    in name: Str,
+    arity: u64,
+    pre: u64,
+    post: u64,
+    budget: u64
+) -> Option[Witness] {
+    if arity > MAX_BOOLEAN_PARAMETERS || budget == 0 {
+        return Option::None;
+    }
+    let p = lowered.program.fn_count();
+    let mut function = p;
+    for i in 0..p {
+        if lowered.ctx.names.spells(lowered.program.function(i).name, in name.as_bytes()) {
+            if function != p {
+                return Option::None;
+            }
+            function = i;
+        }
+    }
+    let graph = match analyse(in lowered.program, function) {
+        Option::Some(v) => v,
+        Option::None => return Option::None
+    };
+    let f = lowered.program.function(function);
+    if lowered.program.op(f.ha) != arity {
+        return Option::None;
+    }
+    let mut roots = ChunkSeq::new[u64]();
+    for i in 0..arity {
+        roots.push(
+            lowered
+                .program
+                .op(wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS)))
+        );
+    }
+    let rows = shl(1, wrapping_u32(arity));
+    let mut runs: u64 = 0;
+    for i in 0..rows {
+        let row = wrapping_sub(wrapping_sub(rows, 1), i);
+        if !bit(pre, row) {
+            continue;
+        }
+        if runs >= budget {
+            return Option::None;
+        }
+        runs = wrapping_add(runs, 1);
+        let mut tape = ChunkSeq::new[u64]();
+        for j in 0..arity {
+            tape.push(if bit(row, j) { 1 } else { 0 });
+        }
+        match execute(
+            in lowered.program,
+            function,
+            in graph,
+            in lowered.ctx.names,
+            in roots,
+            in tape
+        ) {
+            Option::Some(w) => if violates(w, pre, post) {
+                let remaining = wrapping_sub(budget, runs);
+                let limit = if remaining < MAX_SHRINK_RUNS {
+                    remaining
+                } else {
+                    MAX_SHRINK_RUNS
+                };
+                let mut shrink = shrinker_new(sink tape, limit);
+                let mut best = w;
+                while shrinker_next(inout shrink) {
+                    let candidate = shrinker_candidate(in shrink);
+                    let result = execute(
+                        in lowered.program,
+                        function,
+                        in graph,
+                        in lowered.ctx.names,
+                        in roots,
+                        in candidate
+                    );
+                    let outcome = match result {
+                        Option::Some(v) => if violates(v, pre, post) {
+                            Outcome::FailedSameKind
+                        } else {
+                            Outcome::Other
+                        },
+                        Option::None => Outcome::Invalid
+                    };
+                    if shrinker_record(inout shrink, outcome, in candidate.as_slice()) {
+                        match result {
+                            Option::Some(v) => best = v,
+                            Option::None => return Option::None
+                        }
+                    }
+                }
+                let alternative = if best.result {
+                    best.bits
+                } else {
+                    wrapping_add(rows, best.bits)
+                };
+                best.alternative_allowed = bit(post, alternative);
+                return Option::Some(best);
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+pub copy enum Capture {
+    Disabled,
+    Requested,
+    Recorded(Witness)
+}

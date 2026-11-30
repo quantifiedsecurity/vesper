@@ -19,7 +19,9 @@ use @vesper/loom-calculus::loader::parse_manifest;
 use @vesper/verify-source::boolean_contract::{Report, has_contract, ordinary_module};
 use super::join;
 use super::fmt::ves_name;
-use super::verification_store::verify_source;
+use super::verification_store::verify_source_capture;
+use super::verification_capsule::{ReplayPaths, empty_paths};
+use @vesper/verify-source::replay::{Capture, Witness, bit};
 use @vesper/coma::contract::{
     VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID, UNSTABLE, refuted_status, diagnostic_code,
     diagnostic_message
@@ -212,7 +214,7 @@ fn package_error(
 ) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     if json {
         let invalid = Report { status: INVALID, start: 0, end: 0 };
-        return print_outcome(in invalid, in location, true);
+        return print_outcome(in invalid, in location, true, Capture::Disabled);
     }
     let mut report = ChunkSeq::new[u8]();
     report.extend(in location);
@@ -221,11 +223,15 @@ fn package_error(
     fail(in report.as_slice())
 }
 
-fn source_outcome(in text: Str, stable: bool) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn source_outcome(
+    in text: Str,
+    stable: bool,
+    inout capture: Capture
+) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
     if stable {
         check_stability(in text, DEFAULT_SEARCH_BUDGET)
     } else {
-        verify_source(in text, DEFAULT_SEARCH_BUDGET)
+        verify_source_capture(in text, DEFAULT_SEARCH_BUDGET, inout capture)
     }
 }
 fn package_check(
@@ -312,20 +318,27 @@ fn package_check(
         };
         if has_contract(in source.as_bytes()) {
             found = true;
-            let outcome = source_outcome(in source.as_str(), stable);
+            let mut capture = Capture::Requested;
+            let outcome = source_outcome(in source.as_str(), stable, inout capture);
             if outcome.status != VERIFIED {
-                return print_outcome(in outcome, in module.as_slice(), json);
+                return print_source_outcome(
+                    in source.as_str(),
+                    in outcome,
+                    in module.as_slice(),
+                    json,
+                    capture
+                );
             }
         } else if !ordinary_module(in source.as_str()) {
             let invalid = Report { status: INVALID, start: 0, end: 0 };
-            return print_outcome(in invalid, in module.as_slice(), json);
+            return print_outcome(in invalid, in module.as_slice(), json, Capture::Disabled);
         }
     }
     if !found {
         return package_error(in path, json, in "package has no source contracts");
     }
     let success = Report { status: VERIFIED, start: 0, end: 0 };
-    print_outcome(in success, in path, json)
+    print_outcome(in success, in path, json, Capture::Disabled)
 }
 
 fn run_native_check(
@@ -341,14 +354,52 @@ fn run_native_check(
         Option::None =>
             return fail(in "verification requires a bounded regular UTF-8 source file".as_bytes()),
     };
-    let outcome = source_outcome(in source.as_str(), stable);
-    print_outcome(in outcome, in "".as_bytes(), json)
+    let mut capture = Capture::Requested;
+    let outcome = source_outcome(in source.as_str(), stable, inout capture);
+    print_source_outcome(in source.as_str(), in outcome, in "".as_bytes(), json, capture)
+}
+fn print_source_outcome(
+    in source: Str,
+    in outcome: Report,
+    in location: Slice[u8],
+    json: bool,
+    capture: Capture
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+    let mut path = empty_paths();
+    match capture {
+        Capture::Recorded(w) => {
+            let windows = os() == os_windows();
+            match super::verification_store::default_store(windows) {
+                Option::Some(store) =>
+                    path = super::verification_capsule::publish(
+                        in store.as_slice(),
+                        windows,
+                        in source,
+                        in outcome,
+                        w
+                    ),
+                Option::None => {},
+            }
+        },
+        _ => {},
+    }
+    print_artifact_outcome(in outcome, in location, json, capture, in path)
 }
 
 fn print_outcome(
     in outcome: Report,
     in location: Slice[u8],
-    json: bool
+    json: bool,
+    capture: Capture
+) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    print_artifact_outcome(in outcome, in location, json, capture, in empty_paths())
+}
+fn print_artifact_outcome(
+    in outcome: Report,
+    in location: Slice[u8],
+    json: bool,
+    capture: Capture,
+    in paths: ReplayPaths
 ) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     let status = outcome.status;
     let label = if status == VERIFIED {
@@ -380,6 +431,18 @@ fn print_outcome(
             report.extend(in ",\"end\":".as_bytes());
             push_decimal(inout report, outcome.end);
         }
+        match capture {
+            Capture::Recorded(w) => append_witness(inout report, w, true),
+            _ => {},
+        }
+        if paths.capsule.len() != 0 {
+            report.extend(in ",\"replay_capsule\":".as_bytes());
+            put_string(inout report, in paths.capsule.as_slice());
+            report.extend(in ",\"replay_key\":".as_bytes());
+            put_string(inout report, in paths.key.as_slice());
+            report.extend(in ",\"regression_pin\":".as_bytes());
+            put_string(inout report, in paths.pin.as_slice());
+        }
         report.extend(in "}\n".as_bytes());
     } else {
         if location.len() != 0 {
@@ -396,6 +459,18 @@ fn print_outcome(
             push_decimal(inout report, outcome.end);
         } else {
             report.extend(in label.as_bytes());
+        }
+        match capture {
+            Capture::Recorded(w) => append_witness(inout report, w, false),
+            _ => {},
+        }
+        if paths.capsule.len() != 0 {
+            report.extend(in "\nReplay capsule ".as_bytes());
+            report.extend(in paths.capsule.as_slice());
+            report.extend(in "\nReplay key ".as_bytes());
+            report.extend(in paths.key.as_slice());
+            report.extend(in "\nRegression pin ".as_bytes());
+            report.extend(in paths.pin.as_slice());
         }
         report.push(Ascii::LineFeed);
     }
@@ -779,4 +854,36 @@ pub fn run_verify_with_alias(
         return run_format_check(in args, n);
     }
     delegate()
+}
+
+fn put_bool(inout text: ChunkSeq[u8], value: bool) {
+    if value {
+        text.extend(in "true".as_bytes());
+    } else {
+        text.extend(in "false".as_bytes());
+    }
+}
+fn append_witness(inout text: ChunkSeq[u8], w: Witness, json: bool) {
+    if json {
+        text.extend(in ",\"counterexample\":{\"arguments\":[".as_bytes());
+    } else {
+        text.extend(in "; arguments [".as_bytes());
+    }
+    for i in 0..w.arity {
+        if i != 0 {
+            text.extend(in ",".as_bytes());
+        }
+        put_bool(inout text, bit(w.bits, i));
+    }
+    if json {
+        text.extend(in "],\"result\":".as_bytes());
+    } else {
+        text.extend(in "] returned ".as_bytes());
+    }
+    put_bool(inout text, w.result);
+    if json {
+        text.extend(in ",\"return_block\":".as_bytes());
+        push_decimal(inout text, w.return_block);
+        text.extend(in "}".as_bytes());
+    }
 }
