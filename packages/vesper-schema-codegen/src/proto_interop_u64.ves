@@ -21,6 +21,8 @@ const UINT64_TYPE: Str = "uint64";
 const UINT32_TYPE: Str = "uint32";
 const SINT32_TYPE: Str = "sint32";
 const SINT64_TYPE: Str = "sint64";
+const INT32_TYPE: Str = "int32";
+const INT64_TYPE: Str = "int64";
 const BOOL_TYPE: Str = "bool";
 
 // Compile the supported flat singular varint scalar subset into the sorted
@@ -58,6 +60,8 @@ pub fn compile_schema(
                 && !source[field.type_start..field.type_end].eq(in UINT32_TYPE.as_bytes())
                 && !source[field.type_start..field.type_end].eq(in SINT32_TYPE.as_bytes())
                 && !source[field.type_start..field.type_end].eq(in SINT64_TYPE.as_bytes())
+                && !source[field.type_start..field.type_end].eq(in INT32_TYPE.as_bytes())
+                && !source[field.type_start..field.type_end].eq(in INT64_TYPE.as_bytes())
                 && !source[field.type_start..field.type_end].eq(in BOOL_TYPE.as_bytes()))
         {
             return Option::None;
@@ -145,6 +149,16 @@ pub fn emit_codec_origins(
         if spelling.eq(in SINT32_TYPE.as_bytes()) || spelling.eq(in SINT64_TYPE.as_bytes()) {
             output.extend(
                 in "use @vesper-codegen/core::proto_scalar_codec::{zigzag32_encode, zigzag32_decode, zigzag64_encode, zigzag64_decode};\n\n"
+                    .as_bytes()
+            );
+            break;
+        }
+    }
+    for field in message.fields.as_slice() {
+        let spelling = source[field.type_start..field.type_end];
+        if spelling.eq(in INT32_TYPE.as_bytes()) || spelling.eq(in INT64_TYPE.as_bytes()) {
+            output.extend(
+                in "use @vesper-codegen/core::proto_scalar_codec::{int32_wire_encode, int64_wire_encode};\n\n"
                     .as_bytes()
             );
             break;
@@ -258,6 +272,8 @@ pub fn emit_codec_origins(
         let uint32 = source[field.type_start..field.type_end].eq(in UINT32_TYPE.as_bytes());
         let signed32 = source[field.type_start..field.type_end].eq(in SINT32_TYPE.as_bytes());
         let signed64 = source[field.type_start..field.type_end].eq(in SINT64_TYPE.as_bytes());
+        let int32 = source[field.type_start..field.type_end].eq(in INT32_TYPE.as_bytes());
+        let int64 = source[field.type_start..field.type_end].eq(in INT64_TYPE.as_bytes());
         if boolean && presence == FieldPresence::ImplicitPresence {
             output.extend(
                 in "Option::Some(Option::Some(value)) => value != 0, Option::Some(Option::None) => false, Option::None => return Option::None },\n"
@@ -268,11 +284,15 @@ pub fn emit_codec_origins(
                 in "Option::Some(Option::Some(value)) => Option::Some(value != 0), Option::Some(Option::None) => Option::None, Option::None => return Option::None },\n"
                     .as_bytes()
             );
-        } else if signed32 || signed64 {
+        } else if signed32 || signed64 || int32 || int64 {
             let conversion = if signed32 {
                 "zigzag32_decode"
-            } else {
+            } else if signed64 {
                 "zigzag64_decode"
+            } else if int32 {
+                "wrapping_i32"
+            } else {
+                "wrapping_i64"
             };
             output.extend(in "Option::Some(Option::Some(value)) => ".as_bytes());
             if presence != FieldPresence::ImplicitPresence {
@@ -348,6 +368,8 @@ pub fn emit_codec_origins(
                     .eq(in SINT32_TYPE.as_bytes());
                 let signed64 = source[field.type_start..field.type_end]
                     .eq(in SINT64_TYPE.as_bytes());
+                let int32 = source[field.type_start..field.type_end].eq(in INT32_TYPE.as_bytes());
+                let int64 = source[field.type_start..field.type_end].eq(in INT64_TYPE.as_bytes());
                 if boolean && presence == FieldPresence::ImplicitPresence {
                     output.extend(in "if message.pb_".as_bytes());
                     output.extend(in source[field.name_start..field.name_end]);
@@ -359,11 +381,15 @@ pub fn emit_codec_origins(
                         in " { Option::Some(value) => Option::Some(if value { 1 } else { 0 }), Option::None => Option::None }"
                             .as_bytes()
                     );
-                } else if signed32 || signed64 {
+                } else if signed32 || signed64 || int32 || int64 {
                     let conversion = if signed32 {
                         "zigzag32_encode"
-                    } else {
+                    } else if signed64 {
                         "zigzag64_encode"
+                    } else if int32 {
+                        "int32_wire_encode"
+                    } else {
+                        "int64_wire_encode"
                     };
                     if presence == FieldPresence::ImplicitPresence {
                         output.extend(in "if message.pb_".as_bytes());
@@ -592,6 +618,20 @@ pub fn encode(
 }
 
 test {
+    fn test_generates_signed_integer_codecs() -> bool {
+        let schema = "syntax = \"proto3\"; message M { int32 a = 1; optional int64 b = 2; }";
+        let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in emitted.source.as_slice(), in "pub pb_a: i32".as_bytes())
+            && contains(in emitted.source.as_slice(), in "pub pb_b: Option[i64]".as_bytes())
+            && contains(in emitted.source.as_slice(), in "wrapping_i32(value)".as_bytes())
+            && contains(
+                in emitted.source.as_slice(),
+                in "Option::Some(int64_wire_encode(value))".as_bytes()
+            )
+    }
     fn test_generates_signed_zigzag_codecs() -> bool {
         let schema = "syntax = \"proto3\"; message M { sint32 a = 1; optional sint64 b = 2; }";
         let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 2, 8192) {
