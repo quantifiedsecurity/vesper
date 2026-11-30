@@ -1,0 +1,815 @@
+// The task section of @vesper/check-effects' input (`encode_task` of
+// tests/common/effects_words.rs), written from the collected world's
+// sources (@vesper/check-collect) and core typing's call instantiations
+// (`Ck::calls`) into a check-data context, as fip.ves writes the fip
+// section: names are the context's symbols and types its type ids, so the
+// context's tables written in symbol and type-id order (`put_names`,
+// `put_types`) are the stream's.
+//
+// The section is the expression and pattern tables as fixed rows (the
+// layout `read_prog` of @vesper/check-effects decodes, prog.ves), the pool
+// of list words, the functions of `world.functions` in key order, the
+// effect declarations and the call instantiations by span.
+
+use @vesper/ast::{
+    Ast, ExprNode, FnNode, expr_at, list_at, list_len, lit_at, none, pat_at, type_at, PAT_RANGE
+};
+use @vesper/check-collect::{
+    Collected, Entry, entry_at, key_text, name_is, name_text, shift_of, sorted_keys, word32
+};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{EffNode};
+use self::section::{
+    arg_node, clause_node, effect_decl_node, effect_node, flag, fn_node, generic_node, impl_node,
+    name, name_str, param_node, record_at, row_of, stmt_node, ty
+};
+
+const NONE_WORD: u64 = 4294967295;
+
+// Expression kinds (@vesper/ast's numbering).
+const E_LITERAL: u8 = 1;
+const E_NAME: u8 = 2;
+const E_TUPLE: u8 = 3;
+const E_STRUCT: u8 = 4;
+const E_BLOCK: u8 = 5;
+const E_CALL: u8 = 6;
+const E_FIELD: u8 = 7;
+const E_INDEX: u8 = 8;
+const E_TRY: u8 = 9;
+const E_UNARY: u8 = 10;
+const E_BINARY: u8 = 11;
+const E_ASSIGN: u8 = 12;
+const E_IF: u8 = 13;
+const E_MATCH: u8 = 14;
+const E_CLOSURE: u8 = 15;
+const E_HANDLE: u8 = 16;
+const E_LOOP: u8 = 17;
+const E_FOR: u8 = 18;
+const E_RANGE: u8 = 19;
+const E_BREAK: u8 = 20;
+const E_RETURN: u8 = 21;
+
+// Pattern kinds (@vesper/ast's numbering, and the section's: a range
+// pattern is a literal one).
+const P_WILD: u8 = 1;
+const P_BIND: u8 = 2;
+const P_LITERAL: u8 = 3;
+const P_TUPLE: u8 = 4;
+const P_CTOR: u8 = 5;
+
+// @vesper/ast literal kinds and the section's: an `Int` or a `WideInt` is
+// 1, a float 2, a bool 3, a string 4 and a byte string 5.
+const AST_LIT_INT: u8 = 1;
+const AST_LIT_FLOAT: u8 = 2;
+const AST_LIT_BOOL: u8 = 3;
+const AST_LIT_STRING: u8 = 4;
+const AST_LIT_WIDE_INT: u8 = 5;
+const LIT_INT: u64 = 1;
+const LIT_FLOAT: u64 = 2;
+const LIT_BOOL: u64 = 3;
+const LIT_STRING: u64 = 4;
+const LIT_BYTE_STRING: u64 = 5;
+
+// Statement kinds of the section: a `let` and an expression.
+const STMT_LET: u64 = 1;
+const STMT_EXPR: u64 = 2;
+const AST_LET: u8 = 1;
+
+// @vesper/ast lists of two-word records.
+const PAIR_WIDTH: u64 = 2;
+const PAIR_FIRST: u64 = 0;
+const PAIR_SECOND: u64 = 1;
+
+// The capabilities a float prelude function carries implicitly
+// (`float_math::carried_effects`).
+const DET_FLOAT: Str = "DetFloat";
+const REALTIME: Str = "Realtime";
+const SELF_NAME: Str = "self";
+const T_INFER: u8 = 5;
+
+// World table sources (`Entry.src` of check-collect).
+const SRC_BASE: u8 = 0;
+const SRC_MODULE: u8 = 1;
+const SRC_STRINGS: u8 = 2;
+const SRC_WIDTH: u8 = 4;
+const SRC_ATOMICS: u8 = 6;
+const SRC_FLOATS: u8 = 7;
+const SRC_SECRET: u8 = 8;
+const SRC_REGION: u8 = 9;
+
+struct Ew {
+    pool: ChunkSeq[u64],
+    exprs: ChunkSeq[u64],
+    expr_count: u64,
+    pats: ChunkSeq[u64],
+    pat_count: u64
+}
+
+fn ew_new() -> Ew {
+    Ew {
+        pool: ChunkSeq::new[u64](),
+        exprs: ChunkSeq::new[u64](),
+        expr_count: 0,
+        pats: ChunkSeq::new[u64](),
+        pat_count: 0
+    }
+}
+
+// Moves `items` to the pool: their start there.
+fn close(inout ew: Ew, in items: ChunkSeq[u64]) -> u64 {
+    let at = ew.pool.len();
+    ew.pool.extend(in items.as_slice());
+    at
+}
+
+fn push_fields(inout rows: ChunkSeq[u64], kind: u8, start: u64, end: u64) {
+    rows.push(widen_u64(kind));
+    rows.push(start);
+    rows.push(end);
+}
+
+fn expr_row(
+    inout ew: Ew,
+    kind: u8,
+    start: u64,
+    end: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64
+) -> u64 {
+    push_fields(inout ew.exprs, kind, start, end);
+    ew.exprs.push(a);
+    ew.exprs.push(b);
+    ew.exprs.push(c);
+    ew.exprs.push(d);
+    ew.exprs.push(e);
+    ew.expr_count = wrapping_add(ew.expr_count, 1);
+    wrapping_sub(ew.expr_count, 1)
+}
+
+fn pat_row(inout ew: Ew, kind: u8, start: u64, end: u64, a: u64, b: u64, c: u64) -> u64 {
+    push_fields(inout ew.pats, kind, start, end);
+    ew.pats.push(a);
+    ew.pats.push(b);
+    ew.pats.push(c);
+    ew.pat_count = wrapping_add(ew.pat_count, 1);
+    wrapping_sub(ew.pat_count, 1)
+}
+
+// ---------------------------------------------------------------- patterns
+
+fn pattern(inout ew: Ew, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) -> u64 {
+    let n = pat_at(in a, p);
+    let s = widen_u64(wrapping_add(n.start, shift));
+    let t = widen_u64(wrapping_add(n.end, shift));
+    if n.kind == P_BIND {
+        let sym = name(inout ctx, in a, n.a);
+        return pat_row(inout ew, P_BIND, s, t, sym, 0, 0);
+    }
+    if n.kind == P_TUPLE {
+        let k = list_len(in a, n.a);
+        let mut ids = ChunkSeq::new[u64]();
+        for i in 0..k {
+            ids.push(pattern(inout ew, inout ctx, in a, list_at(in a, n.a, i), shift));
+        }
+        let at = close(inout ew, in ids);
+        return pat_row(inout ew, P_TUPLE, s, t, at, k, 0);
+    }
+    if n.kind == P_CTOR {
+        let k = list_len(in a, n.b) / PAIR_WIDTH;
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let sub = pattern(
+                inout ew,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, PAIR_WIDTH, PAIR_SECOND),
+                shift
+            );
+            words.push(name(inout ctx, in a, record_at(in a, n.b, i, PAIR_WIDTH, PAIR_FIRST)));
+            words.push(sub);
+        }
+        let ctor = name(inout ctx, in a, n.a);
+        let at = close(inout ew, in words);
+        return pat_row(inout ew, P_CTOR, s, t, ctor, at, k);
+    }
+    if n.kind == P_WILD {
+        return pat_row(inout ew, P_WILD, s, t, 0, 0, 0);
+    }
+    // A literal or a range.
+    let kind = if n.kind == PAT_RANGE {
+        P_LITERAL
+    } else {
+        n.kind
+    };
+    pat_row(inout ew, kind, s, t, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------- expressions
+
+fn lit_kind(in a: Ast, i: u32) -> u64 {
+    let l = lit_at(in a, i);
+    if l.kind == AST_LIT_INT || l.kind == AST_LIT_WIDE_INT {
+        LIT_INT
+    } else if l.kind == AST_LIT_FLOAT {
+        LIT_FLOAT
+    } else if l.kind == AST_LIT_BOOL {
+        LIT_BOOL
+    } else if l.kind == AST_LIT_STRING {
+        LIT_STRING
+    } else {
+        LIT_BYTE_STRING
+    }
+}
+
+// An optional child, or `NONE_WORD`.
+fn opt_expr(inout ew: Ew, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
+    if x == none() {
+        NONE_WORD
+    } else {
+        expr(inout ew, inout ctx, in a, x, shift)
+    }
+}
+
+fn expr(inout ew: Ew, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
+    let n = expr_at(in a, x);
+    let s = widen_u64(wrapping_add(n.start, shift));
+    let t = widen_u64(wrapping_add(n.end, shift));
+    if n.kind == E_LITERAL {
+        return expr_row(inout ew, E_LITERAL, s, t, lit_kind(in a, n.a), 0, 0, 0, 0);
+    }
+    if n.kind == E_NAME {
+        let sym = name(inout ctx, in a, n.a);
+        return expr_row(inout ew, E_NAME, s, t, sym, 0, 0, 0, 0);
+    }
+    if n.kind == E_TUPLE {
+        let k = list_len(in a, n.a);
+        let mut ids = ChunkSeq::new[u64]();
+        for i in 0..k {
+            ids.push(expr(inout ew, inout ctx, in a, list_at(in a, n.a, i), shift));
+        }
+        let at = close(inout ew, in ids);
+        return expr_row(inout ew, E_TUPLE, s, t, at, k, 0, 0, 0);
+    }
+    if n.kind == E_STRUCT {
+        let k = list_len(in a, n.b) / PAIR_WIDTH;
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let v = expr(
+                inout ew,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, PAIR_WIDTH, PAIR_SECOND),
+                shift
+            );
+            words.push(name(inout ctx, in a, record_at(in a, n.b, i, PAIR_WIDTH, PAIR_FIRST)));
+            words.push(v);
+        }
+        let sym = name(inout ctx, in a, n.a);
+        let at = close(inout ew, in words);
+        return expr_row(inout ew, E_STRUCT, s, t, sym, at, k, 0, 0);
+    }
+    if n.kind == E_BLOCK {
+        let k = list_len(in a, n.a);
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let st = stmt_node(in a, list_at(in a, n.a, i));
+            let v = expr(inout ew, inout ctx, in a, st.value, shift);
+            if st.kind == AST_LET {
+                let p = pattern(inout ew, inout ctx, in a, st.pat, shift);
+                words.push(STMT_LET);
+                words.push(p);
+                words.push(widen_u64(ty(inout ctx, in a, st.ty)));
+            } else {
+                words.push(STMT_EXPR);
+                words.push(NONE_WORD);
+                words.push(NONE_WORD);
+            }
+            words.push(v);
+        }
+        let tail = opt_expr(inout ew, inout ctx, in a, n.b, shift);
+        let at = close(inout ew, in words);
+        return expr_row(inout ew, E_BLOCK, s, t, at, k, tail, 0, 0);
+    }
+    if n.kind == E_CALL {
+        let c = expr(inout ew, inout ctx, in a, n.a, shift);
+        let m = list_len(in a, n.c);
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..m {
+            let arg = arg_node(in a, list_at(in a, n.c, i));
+            let v = expr(inout ew, inout ctx, in a, arg.expr, shift);
+            words.push(widen_u64(arg.pass));
+            words.push(v);
+        }
+        let at = close(inout ew, in words);
+        return expr_row(inout ew, E_CALL, s, t, c, at, m, 0, 0);
+    }
+    if n.kind == E_FIELD {
+        let b = expr(inout ew, inout ctx, in a, n.a, shift);
+        let sym = name(inout ctx, in a, n.b);
+        return expr_row(inout ew, E_FIELD, s, t, b, sym, 0, 0, 0);
+    }
+    if n.kind == E_INDEX {
+        let b = expr(inout ew, inout ctx, in a, n.a, shift);
+        let i = expr(inout ew, inout ctx, in a, n.b, shift);
+        return expr_row(inout ew, E_INDEX, s, t, b, i, 0, 0, 0);
+    }
+    if n.kind == E_TRY {
+        let v = expr(inout ew, inout ctx, in a, n.a, shift);
+        return expr_row(inout ew, E_TRY, s, t, v, 0, 0, 0, 0);
+    }
+    if n.kind == E_UNARY {
+        let v = expr(inout ew, inout ctx, in a, n.b, shift);
+        let op = name(inout ctx, in a, n.a);
+        return expr_row(inout ew, E_UNARY, s, t, op, v, 0, 0, 0);
+    }
+    if n.kind == E_BINARY || n.kind == E_ASSIGN {
+        let l = expr(inout ew, inout ctx, in a, n.b, shift);
+        let r = expr(inout ew, inout ctx, in a, n.c, shift);
+        let op = name(inout ctx, in a, n.a);
+        return expr_row(inout ew, n.kind, s, t, op, l, r, 0, 0);
+    }
+    if n.kind == E_IF {
+        let c = expr(inout ew, inout ctx, in a, n.a, shift);
+        let th = expr(inout ew, inout ctx, in a, n.b, shift);
+        let o = opt_expr(inout ew, inout ctx, in a, n.c, shift);
+        return expr_row(inout ew, E_IF, s, t, c, th, o, 0, 0);
+    }
+    if n.kind == E_MATCH {
+        let v = expr(inout ew, inout ctx, in a, n.a, shift);
+        let k = list_len(in a, n.b) / PAIR_WIDTH;
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let p = pattern(
+                inout ew,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, PAIR_WIDTH, PAIR_FIRST),
+                shift
+            );
+            let b = expr(
+                inout ew,
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, PAIR_WIDTH, PAIR_SECOND),
+                shift
+            );
+            words.push(p);
+            words.push(b);
+        }
+        let at = close(inout ew, in words);
+        return expr_row(inout ew, E_MATCH, s, t, v, at, k, 0, 0);
+    }
+    if n.kind == E_CLOSURE {
+        let k = list_len(in a, n.a);
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..k {
+            let p = param_node(in a, list_at(in a, n.a, i));
+            words.push(name(inout ctx, in a, p.name));
+            words.push(widen_u64(p.pass));
+            words.push(widen_u64(ty(inout ctx, in a, p.ty)));
+        }
+        let at = close(inout ew, in words);
+        let result = widen_u64(ty(inout ctx, in a, n.c));
+        let effects_row = row_of(inout ctx, in a, n.d);
+        let row = widen_u64(ctx.types.row_type(effects_row));
+        let body = expr(inout ew, inout ctx, in a, n.e, shift);
+        return expr_row(inout ew, E_CLOSURE, s, t, at, k, result, row, body);
+    }
+    if n.kind == E_HANDLE {
+        return handle(inout ew, inout ctx, in a, n, s, t, shift);
+    }
+    if n.kind == E_LOOP {
+        let b = expr(inout ew, inout ctx, in a, n.a, shift);
+        return expr_row(inout ew, E_LOOP, s, t, b, 0, 0, 0, 0);
+    }
+    if n.kind == E_FOR {
+        let p = pattern(inout ew, inout ctx, in a, n.a, shift);
+        let i = expr(inout ew, inout ctx, in a, n.b, shift);
+        let b = expr(inout ew, inout ctx, in a, n.c, shift);
+        return expr_row(inout ew, E_FOR, s, t, p, i, b, 0, 0);
+    }
+    if n.kind == E_RANGE {
+        let l = expr(inout ew, inout ctx, in a, n.a, shift);
+        let r = expr(inout ew, inout ctx, in a, n.b, shift);
+        return expr_row(inout ew, E_RANGE, s, t, l, r, 0, 0, 0);
+    }
+    if n.kind == E_BREAK || n.kind == E_RETURN {
+        let v = opt_expr(inout ew, inout ctx, in a, n.a, shift);
+        return expr_row(inout ew, n.kind, s, t, v, 0, 0, 0, 0);
+    }
+    // `continue`.
+    expr_row(inout ew, n.kind, s, t, 0, 0, 0, 0, 0)
+}
+
+// A handler: the effect name, the state pattern and value (or none), the
+// body and the pool index of the clause count, then each clause (name,
+// pattern list, pattern count, body), the return clause first.
+fn handle(inout ew: Ew, inout ctx: Ctx, in a: Ast, n: ExprNode, s: u64, t: u64, shift: u32) -> u64 {
+    let mut state_pat: u64 = NONE_WORD;
+    let mut state_value: u64 = NONE_WORD;
+    if n.b != none() {
+        state_value = expr(inout ew, inout ctx, in a, n.c, shift);
+        state_pat = pattern(inout ew, inout ctx, in a, n.b, shift);
+    }
+    let body = expr(inout ew, inout ctx, in a, n.d, shift);
+    let clause_count = list_len(in a, n.e);
+    let mut words = ChunkSeq::new[u64]();
+    words.push(clause_count);
+    for i in 0..clause_count {
+        let c = clause_node(in a, list_at(in a, n.e, i));
+        let k = list_len(in a, c.pats);
+        let mut ids = ChunkSeq::new[u64]();
+        for j in 0..k {
+            ids.push(pattern(inout ew, inout ctx, in a, list_at(in a, c.pats, j), shift));
+        }
+        let first = close(inout ew, in ids);
+        let b = expr(inout ew, inout ctx, in a, c.body, shift);
+        words.push(name(inout ctx, in a, c.name));
+        words.push(first);
+        words.push(k);
+        words.push(b);
+    }
+    let list = close(inout ew, in words);
+    let effect = name(inout ctx, in a, effect_node(in a, n.a).name);
+    expr_row(inout ew, E_HANDLE, s, t, effect, state_pat, state_value, body, list)
+}
+
+// ---------------------------------------------------------------- functions
+
+// `row` with `DetFloat` and `Realtime` added when absent
+// (`float_math::carried_effects`).
+fn carried_row(inout ctx: Ctx, row: u32) -> u32 {
+    let node = ctx.types.row(row);
+    let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
+    let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(node.n) {
+        let e = ctx.types.effect_at(wrapping_add(widen_u64(node.a), i));
+        let start = wrapping_u32(args.len());
+        for j in 0..widen_u64(e.n) {
+            let arg = match ctx.types.items.try_get(wrapping_add(widen_u64(e.a), j)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            args.push(arg);
+        }
+        effs.push(EffNode { label: e.label, name: e.name, a: start, n: e.n });
+    }
+    for pass in 0..2 {
+        let cap_name = if pass == 0 { DET_FLOAT } else { REALTIME };
+        let cap = name_str(inout ctx, in cap_name);
+        let mut present = false;
+        for i in 0..effs.len() {
+            let e = match effs.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if e.name == cap {
+                present = true;
+            }
+        }
+        if !present {
+            effs.push(EffNode { label: 0, name: cap, a: wrapping_u32(args.len()), n: 0 });
+        }
+    }
+    ctx.types.mk_row(in effs, in args, node.tail)
+}
+
+// One function (a `Fun` row of prog.ves): key, name, span, result, row,
+// carried row, body (or none), parameters as (name, pass, type).
+fn fun_words(
+    inout ew: Ew,
+    inout ctx: Ctx,
+    in a: Ast,
+    f: FnNode,
+    in key: String,
+    imp: u32,
+    carried: bool,
+    shift: u32,
+    inout r#out: ChunkSeq[u64]
+) {
+    let sym = widen_u64(name_str(inout ctx, in key.as_str()));
+    r#out.push(sym);
+    r#out.push(sym);
+    r#out.push(widen_u64(wrapping_add(f.start, shift)));
+    r#out.push(widen_u64(wrapping_add(f.end, shift)));
+    r#out.push(widen_u64(ty(inout ctx, in a, f.result)));
+    let row = row_of(inout ctx, in a, f.effects);
+    r#out.push(widen_u64(ctx.types.row_type(row)));
+    let with_caps = if carried {
+        carried_row(inout ctx, row)
+    } else {
+        row
+    };
+    r#out.push(widen_u64(ctx.types.row_type(with_caps)));
+    if f.body == none() {
+        r#out.push(NONE_WORD);
+    } else {
+        r#out.push(expr(inout ew, inout ctx, in a, f.body, shift));
+    }
+    let k = list_len(in a, f.params);
+    r#out.push(k);
+    let mut self_ty = none();
+    if imp != none() {
+        self_ty = impl_node(in a, imp).ty;
+    }
+    for i in 0..k {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        r#out.push(name(inout ctx, in a, p.name));
+        r#out.push(widen_u64(p.pass));
+        let infer = p.ty == none() || type_at(in a, p.ty).kind == T_INFER;
+        if self_ty != none() && infer && name_is(in a, p.name, SELF_NAME) {
+            r#out.push(widen_u64(ty(inout ctx, in a, self_ty)));
+        } else {
+            r#out.push(widen_u64(ty(inout ctx, in a, p.ty)));
+        }
+    }
+}
+
+fn fn_entry(
+    inout ew: Ew,
+    inout ctx: Ctx,
+    in w: Collected,
+    x: Entry,
+    in key: String,
+    inout r#out: ChunkSeq[u64]
+) {
+    let sh = shift_of(in w.s, x.src);
+    let carried = x.src == SRC_FLOATS;
+    if x.src == SRC_BASE {
+        let f = fn_node(in w.s.base, x.node);
+        fun_words(inout ew, inout ctx, in w.s.base, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_MODULE {
+        let f = fn_node(in w.s.module, x.node);
+        fun_words(inout ew, inout ctx, in w.s.module, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        let f = fn_node(in w.s.strings, x.node);
+        fun_words(inout ew, inout ctx, in w.s.strings, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        let f = fn_node(in w.s.width, x.node);
+        fun_words(inout ew, inout ctx, in w.s.width, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        let f = fn_node(in w.s.atomics, x.node);
+        fun_words(inout ew, inout ctx, in w.s.atomics, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        let f = fn_node(in w.s.floats, x.node);
+        fun_words(inout ew, inout ctx, in w.s.floats, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_SECRET {
+        let f = fn_node(in w.s.secret, x.node);
+        fun_words(inout ew, inout ctx, in w.s.secret, f, in key, x.imp, carried, sh, inout r#out);
+    } else if x.src == SRC_REGION {
+        let f = fn_node(in w.s.region, x.node);
+        fun_words(inout ew, inout ctx, in w.s.region, f, in key, x.imp, carried, sh, inout r#out);
+    } else {
+        let f = fn_node(in w.s.option, x.node);
+        fun_words(inout ew, inout ctx, in w.s.option, f, in key, x.imp, carried, sh, inout r#out);
+    }
+}
+
+// One effect declaration: key, linear, span, generic names, then each
+// operation as a function named by its own name.
+fn effect_words(
+    inout ew: Ew,
+    inout ctx: Ctx,
+    in a: Ast,
+    x: u32,
+    in key: String,
+    shift: u32,
+    inout r#out: ChunkSeq[u64]
+) {
+    let n = effect_decl_node(in a, x);
+    r#out.push(widen_u64(name_str(inout ctx, in key.as_str())));
+    r#out.push(flag(n.linear));
+    r#out.push(widen_u64(wrapping_add(n.start, shift)));
+    r#out.push(widen_u64(wrapping_add(n.end, shift)));
+    let g = list_len(in a, n.generics);
+    r#out.push(g);
+    for i in 0..g {
+        r#out.push(name(inout ctx, in a, generic_node(in a, list_at(in a, n.generics, i)).name));
+    }
+    let k = list_len(in a, n.ops);
+    r#out.push(k);
+    for i in 0..k {
+        let op = fn_node(in a, list_at(in a, n.ops, i));
+        let op_name = name_text(in a, op.name);
+        fun_words(inout ew, inout ctx, in a, op, in op_name, none(), false, shift, inout r#out);
+    }
+}
+
+fn effect_entry(
+    inout ew: Ew,
+    inout ctx: Ctx,
+    in w: Collected,
+    x: Entry,
+    in key: String,
+    inout r#out: ChunkSeq[u64]
+) {
+    let sh = shift_of(in w.s, x.src);
+    if x.src == SRC_BASE {
+        effect_words(inout ew, inout ctx, in w.s.base, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_MODULE {
+        effect_words(inout ew, inout ctx, in w.s.module, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_STRINGS {
+        effect_words(inout ew, inout ctx, in w.s.strings, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_WIDTH {
+        effect_words(inout ew, inout ctx, in w.s.width, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_ATOMICS {
+        effect_words(inout ew, inout ctx, in w.s.atomics, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_FLOATS {
+        effect_words(inout ew, inout ctx, in w.s.floats, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_SECRET {
+        effect_words(inout ew, inout ctx, in w.s.secret, x.node, in key, sh, inout r#out);
+    } else if x.src == SRC_REGION {
+        effect_words(inout ew, inout ctx, in w.s.region, x.node, in key, sh, inout r#out);
+    } else {
+        effect_words(inout ew, inout ctx, in w.s.option, x.node, in key, sh, inout r#out);
+    }
+}
+
+// ---------------------------------------------------------------- calls
+
+// The call rows (`calls`: start, end, variable count; `vars`: name, type
+// pairs) as `world.calls` keeps them: sorted by span, the last row of a
+// span replacing the earlier ones. Row indices, merge sorted by span.
+fn call_key(in calls: ChunkSeq[u64], row: u64) -> u64 {
+    let at = wrapping_mul(row, CALL_ROW_WIDTH);
+    let start = match calls.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let end = match calls.try_get(wrapping_add(at, 1)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    wrapping_shl_u64(start, SPAN_HALF_BITS) | end
+}
+
+const CALL_ROW_WIDTH: u64 = 3;
+// Offset of the variable count within a call row, and words per (name, type) pair.
+const CALL_ROW_VAR_COUNT: u64 = 2;
+const CALL_VAR_WIDTH: u64 = 2;
+const MERGE_WIDTH_FACTOR: u64 = 2;
+const SPAN_HALF_BITS: u32 = 32;
+
+fn sorted_calls(in calls: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let n = calls.len() / CALL_ROW_WIDTH;
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= n {
+            break;
+        }
+        let mut next = ChunkSeq::new[u64]();
+        let mut lo: u64 = 0;
+        loop {
+            if lo >= n {
+                break;
+            }
+            let mid = if wrapping_add(lo, width) < n {
+                wrapping_add(lo, width)
+            } else {
+                n
+            };
+            let hi = if wrapping_add(mid, width) < n {
+                wrapping_add(mid, width)
+            } else {
+                n
+            };
+            let mut i = lo;
+            let mut j = mid;
+            loop {
+                if i >= mid && j >= hi {
+                    break;
+                }
+                let take_left = if i >= mid {
+                    false
+                } else if j >= hi {
+                    true
+                } else {
+                    // Stable: the earlier row first on a tie.
+                    call_key(in calls, word_or(in order, i))
+                        <= call_key(in calls, word_or(in order, j))
+                };
+                if take_left {
+                    next.push(word_or(in order, i));
+                    i = wrapping_add(i, 1);
+                } else {
+                    next.push(word_or(in order, j));
+                    j = wrapping_add(j, 1);
+                }
+            }
+            lo = hi;
+        }
+        order = next;
+        width = wrapping_mul(width, MERGE_WIDTH_FACTOR);
+    }
+    order
+}
+
+fn word_or(in s: ChunkSeq[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn u32_or(in s: ChunkSeq[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// The calls section: the count, then per span its start, end, variable
+// count and (name, type) pairs.
+fn calls_words(in calls: ChunkSeq[u64], in vars: ChunkSeq[u32]) -> ChunkSeq[u64] {
+    // The first variable word of each row.
+    let n = calls.len() / CALL_ROW_WIDTH;
+    let mut firsts = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    for i in 0..n {
+        firsts.push(at);
+        at = wrapping_add(
+            at,
+            wrapping_mul(
+                word_or(
+                    in calls,
+                    wrapping_add(wrapping_mul(i, CALL_ROW_WIDTH), CALL_ROW_VAR_COUNT)
+                ),
+                CALL_VAR_WIDTH
+            )
+        );
+    }
+    let order = sorted_calls(in calls);
+    let mut rows = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    for k in 0..order.len() {
+        let row = word_or(in order, k);
+        // A later row of the same span replaces this one.
+        let later = wrapping_add(k, 1);
+        if later < order.len() {
+            let next = word_or(in order, later);
+            if call_key(in calls, next) == call_key(in calls, row) {
+                continue;
+            }
+        }
+        let base = wrapping_mul(row, CALL_ROW_WIDTH);
+        let vc = word_or(in calls, wrapping_add(base, CALL_ROW_VAR_COUNT));
+        rows.push(word_or(in calls, base));
+        rows.push(word_or(in calls, wrapping_add(base, 1)));
+        rows.push(vc);
+        let first = word_or(in firsts, row);
+        for j in 0..wrapping_mul(vc, CALL_VAR_WIDTH) {
+            rows.push(widen_u64(u32_or(in vars, wrapping_add(first, j))));
+        }
+        count = wrapping_add(count, 1);
+    }
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(count);
+    r#out.extend(in rows.as_slice());
+    r#out
+}
+
+// The section's words for @vesper/check-effects: the AST tables, the
+// functions, the effect declarations and the call instantiations.
+pub fn effects_section(
+    inout ctx: Ctx,
+    in w: Collected,
+    in calls: ChunkSeq[u64],
+    in vars: ChunkSeq[u32]
+) -> ChunkSeq[u64] {
+    let mut ew = ew_new();
+    let functions = sorted_keys(in w.c.functions);
+    let mut fns = ChunkSeq::new[u64]();
+    fns.push(functions.len());
+    for i in 0..functions.len() {
+        let id = word32(in functions, i);
+        let key = key_text(in w.c.functions, id);
+        fn_entry(inout ew, inout ctx, in w, entry_at(in w.c.functions, id), in key, inout fns);
+    }
+    let effects = sorted_keys(in w.c.effects);
+    let mut effs = ChunkSeq::new[u64]();
+    effs.push(effects.len());
+    for i in 0..effects.len() {
+        let id = word32(in effects, i);
+        let key = key_text(in w.c.effects, id);
+        effect_entry(inout ew, inout ctx, in w, entry_at(in w.c.effects, id), in key, inout effs);
+    }
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(ew.expr_count);
+    r#out.extend(in ew.exprs.as_slice());
+    r#out.push(ew.pat_count);
+    r#out.extend(in ew.pats.as_slice());
+    r#out.push(ew.pool.len());
+    r#out.extend(in ew.pool.as_slice());
+    r#out.extend(in fns.as_slice());
+    r#out.extend(in effs.as_slice());
+    let call_section = calls_words(in calls, in vars);
+    r#out.extend(in call_section.as_slice());
+    r#out
+}

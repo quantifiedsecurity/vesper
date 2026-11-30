@@ -57,6 +57,7 @@ use @vesper/check-data::types::{Types, TyKind, default_type};
 use @vesper/check-data::util::{copy_seq, push_decimal};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
 use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes};
 use @vesper/check-regions-seqs::{post_world_bytes, regions_seqs_world_bytes};
@@ -68,6 +69,7 @@ use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use self::atomics::{
     atomics_as_written, atomics_cell, atomics_mutant_count, atomics_section, ir_section, preludes
 };
+use self::effects::{effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks};
 use self::regions::{
@@ -767,14 +769,42 @@ pub fn lower_check_words(in source: Str) -> ChunkSeq[u64] {
     lower_and_check(in source, true)
 }
 
+// @vesper/check-effects' input from a typed world (`encode_world` of
+// tests/common/effects_words.rs): `PRODUCED`, the context core typing ends
+// with, then the task section (effects.ves), or a decline code.
+fn effects_stream(inout t: Typed) -> ChunkSeq[u64] {
+    let section = effects_section(inout t.ck.ctx, in t.w, in t.ck.calls, in t.ck.call_vars);
+    if has_wide_literal(in t.ck.ctx.types) {
+        return status(DECLINED_WIDE_LITERAL);
+    }
+    let mut r#out = status(PRODUCED);
+    put_names(inout r#out, in t.ck.ctx.names);
+    put_types(inout r#out, in t.ck.ctx.types);
+    put_world(in t.ck.ctx.world, inout r#out);
+    r#out.extend(in section.as_slice());
+    r#out
+}
+
+// `capability_effects::check_world` of a typed world: `PRODUCED` then the
+// diagnostics as `check_effects_bytes` packs them (`pack_text` of
+// `write_bin`), or the stream's decline code.
+fn effects_check(inout t: Typed) -> ChunkSeq[u64] {
+    let input = effects_stream(inout t);
+    let first = word_at(in input, 0);
+    if first != PRODUCED {
+        return status(first);
+    }
+    let buf = le_bytes(in input, 1);
+    let diags = check_effects_bytes(in buf.as_slice());
+    let mut r#out = status(PRODUCED);
+    r#out.extend(in diags.as_slice());
+    r#out
+}
+
 // `post_checks_from_source`'s declines, after `REASON_DECLINED_CODE` for a
 // stream's decline code: a check it has no Vesper input for yet, which the
 // source may reach.
 const REASON_DECLINED_CODE: Str = "post-checks declined ";
-// `capability_effects::check_world` only reports on a capability effect,
-// the realtime bus or a secret type, which the source names.
-const REASON_CAPABILITY_EFFECTS: Str = "post-checks capability effects";
-const CAPABILITY_WORDS: Str = " ConstTime Realtime DetFloat ConstDenorm RtBus Secret SecU8 SecU32 SecU64 SecMask64 ";
 // `vector::check_world` only reports on a vector or mask type, an `Isa`
 // row or an ISA profile, which the source names.
 const REASON_VECTOR: Str = "post-checks vector isa";
@@ -824,9 +854,6 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
-    if mentions_any(in source, CAPABILITY_WORDS) {
-        return post_declined(REASON_CAPABILITY_EFFECTS);
-    }
     if mentions_any(in source, VECTOR_WORDS) {
         return post_declined(REASON_VECTOR);
     }
@@ -839,6 +866,13 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
         Option::None => return post_declined_code(code),
     };
     let mut post = post_new();
+    let effects = effects_check(inout t);
+    let effects_first = word_at(in effects, 0);
+    if effects_first != PRODUCED {
+        return post_declined_code(effects_first);
+    }
+    let effects_bytes = packed_bytes(in effects, 1);
+    post.add_bin(in effects_bytes.as_slice());
     let regions = regions_stream(inout t, regions_as_written());
     let first = word_at(in regions, 0);
     if first != PRODUCED {

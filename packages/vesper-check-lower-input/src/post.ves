@@ -141,6 +141,22 @@ fn put_u64_le(inout r#out: ChunkSeq[u8], value: u64) {
     }
 }
 
+// The help text of an effects diagnostic with none: one `-`.
+const NO_HELP_LEN: u64 = 1;
+const NO_HELP_BYTE: u8 = 45;
+const U32_BYTES: u64 = 4;
+
+// A u32 LE at `pos`.
+fn u32_le(in bytes: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..U32_BYTES {
+        let b = widen_u64(byte_at(in bytes, wrapping_add(pos, i)));
+        value = value | wrapping_shl_u64(b, wrapping_u32(wrapping_mul(i, BYTE_BITS)));
+    }
+    pos = wrapping_add(pos, U32_BYTES);
+    value
+}
+
 // Reads a decimal at `pos`, then skips the space after it.
 fn decimal(in bytes: Slice[u8], inout pos: u64) -> u64 {
     let mut value: u64 = 0;
@@ -272,6 +288,46 @@ impl Post {
         }
         pos = wrapping_add(pos, wrapping_add(n, WORD_BYTES - 1) / WORD_BYTES);
         (start, self.text.len())
+    }
+
+    // The diagnostics of `check_effects_bytes`' answer `bytes` (`write_bin`):
+    // a u32 LE count, then per diagnostic the u32 LE start, end, code,
+    // message and help lengths and their bytes. A help of `-` is none.
+    pub fn add_bin(inout self, in bytes: Slice[u8]) {
+        let mut pos: u64 = 0;
+        let count = u32_le(in bytes, inout pos);
+        for k in 0..count {
+            let start = u32_le(in bytes, inout pos);
+            let stop = u32_le(in bytes, inout pos);
+            let code_len = u32_le(in bytes, inout pos);
+            let msg_len = u32_le(in bytes, inout pos);
+            let help_len = u32_le(in bytes, inout pos);
+            let (code_a, code_b) = self.copy_range(in bytes, pos, wrapping_add(pos, code_len));
+            pos = wrapping_add(pos, code_len);
+            let (msg_a, msg_b) = self.copy_range(in bytes, pos, wrapping_add(pos, msg_len));
+            pos = wrapping_add(pos, msg_len);
+            let mut help_a = self.text.len();
+            let mut help_b = help_a;
+            let absent = help_len == NO_HELP_LEN && byte_at(in bytes, pos) == NO_HELP_BYTE;
+            if !absent {
+                let (a, b) = self.copy_range(in bytes, pos, wrapping_add(pos, help_len));
+                help_a = a;
+                help_b = b;
+            }
+            pos = wrapping_add(pos, help_len);
+            self.rows.push(PostRow {
+                code_a: code_a,
+                code_b: code_b,
+                msg_a: msg_a,
+                msg_b: msg_b,
+                start: start,
+                end: stop,
+                help_a: help_a,
+                help_b: help_b,
+                rel_a: self.rels.len(),
+                rel_n: 0
+            });
+        }
     }
 
     // The diagnostics of `ir_check_words`' answer at `words[from..]`.
