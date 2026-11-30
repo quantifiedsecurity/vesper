@@ -2442,8 +2442,6 @@ impl<'a> Lowerer<'a> {
 struct CpsState {
     record: u32,
     value: u32,
-    /// Set once the clause has resumed: a second resumption traps.
-    once: u32,
     op: usize,
     /// IR parameters are locals `0..first_hidden`.
     first_hidden: u32,
@@ -2560,7 +2558,6 @@ impl<'l, 'a> Emit<'l, 'a> {
                 e.cps = Some(CpsState {
                     record: index + 1,
                     value: index + 2,
-                    once: 0,
                     op,
                     first_hidden: index,
                     splits: e
@@ -2596,10 +2593,6 @@ impl<'l, 'a> Emit<'l, 'a> {
                 I::GlobalSet(e.l.tail_mark),
             ]);
             e.mark = Some(mark);
-        }
-        if e.cps.is_some() {
-            let once = e.local();
-            e.cps.as_mut().expect("cps").once = once;
         }
         for name in f.locals.keys() {
             if !e.names.contains_key(name) && Some(name) != e.resume.as_ref() {
@@ -2674,7 +2667,6 @@ impl<'l, 'a> Emit<'l, 'a> {
                 I::LocalSet(*x),
             ]);
         }
-        pro.extend([I::I64Const(1), I::LocalSet(c.once)]);
         for (point, dest, pos) in &c.points {
             pro.extend([
                 I::LocalGet(c.record),
@@ -4451,10 +4443,13 @@ impl<'l, 'a> Emit<'l, 'a> {
             )?;
             self.store(frame, F_STATE, s);
         }
-        if self.cps.is_some() {
-            let once = self.cps.as_ref().expect("cps").once;
-            self.code
-                .extend([I::LocalGet(once), I::I32WrapI64, I::If(BlockType::Empty)]);
+        if let Some(cps) = &self.cps {
+            self.code.extend([
+                I::LocalGet(cps.record),
+                I::I64Eqz,
+                I::I32Eqz,
+                I::If(BlockType::Empty),
+            ]);
             self.code.extend([I::Unreachable, I::End]);
             let d = self.dest(dest);
             let rec = self.local();

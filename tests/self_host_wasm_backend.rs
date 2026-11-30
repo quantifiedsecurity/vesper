@@ -620,7 +620,7 @@ fn check_trace(port: &Entry) {
             let span = Trace::start_span(0, "mixed");
             Stdout::write("hello");
             let now = Clock::now_ns();
-            Trace::emit_ok(span, now);
+            Trace::emit_ok(sink span, now);
             now
         }
     "#;
