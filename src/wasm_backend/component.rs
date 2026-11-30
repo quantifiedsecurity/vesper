@@ -654,22 +654,27 @@ fn lift(
 fn export_realloc(l: &mut Lowerer<'_>) {
     let idx =
         l.b.declare("cabi_realloc", &[ValType::I32; 4], &[ValType::I32]);
-    let p = 4u32;
-    let mut f = Function::new([(1, ValType::I64)]);
+    const OLD_PTR: u32 = 0;
+    const OLD_SIZE: u32 = 1;
+    const ALIGN: u32 = 2;
+    const NEW_SIZE: u32 = 3;
+    let mut f = Function::new([]);
     for ins in [
-        I::LocalGet(3),
+        I::LocalGet(NEW_SIZE),
         I::I64ExtendI32U,
         I::Call(l.alloc),
-        I::LocalSet(p),
-        I::LocalGet(0),
-        I::If(BlockType::Empty),
-        I::LocalGet(p),
         I::I32WrapI64,
-        I::LocalGet(0),
-        I::LocalGet(1),
-        I::LocalGet(3),
-        I::LocalGet(1),
-        I::LocalGet(3),
+        // Allocation is already aligned. Reuse the alignment parameter for
+        // the destination and keep the result below the optional copy.
+        I::LocalTee(ALIGN),
+        I::LocalGet(OLD_PTR),
+        I::If(BlockType::Empty),
+        I::LocalGet(ALIGN),
+        I::LocalGet(OLD_PTR),
+        I::LocalGet(OLD_SIZE),
+        I::LocalGet(NEW_SIZE),
+        I::LocalGet(OLD_SIZE),
+        I::LocalGet(NEW_SIZE),
         I::I32LtU,
         I::Select,
         I::MemoryCopy {
@@ -677,8 +682,6 @@ fn export_realloc(l: &mut Lowerer<'_>) {
             dst_mem: 0,
         },
         I::End,
-        I::LocalGet(p),
-        I::I32WrapI64,
         I::End,
     ] {
         f.instruction(&ins);

@@ -7,14 +7,14 @@
 
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, w};
-use self::enc::{ABI_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
+use self::enc::{ABI_MEMORY, HEAP_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
 use self::err::{
     WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_EMPTY_EXPORT_STRUCT, E_NARROW_EXPORT_INTEGER,
     E_FLOAT32_EXPORT, E_UNIT_EXPORT, E_NEVER_EXPORT, U_FLOAT32, U_INTEGER_WIDTH, werr, werr_syms
 };
 use self::handlers::{abort_pending};
-use self::lower::{L, body_each, body_n, get32};
-use self::host::{CLOCK_INTERFACE, Host, STDOUT_INTERFACE, abi_wide, active, wit_imports};
+use self::lower::{L, body_each, get32};
+use self::host::{CLOCK_INTERFACE, STDOUT_INTERFACE, abi_wide, active, wit_imports};
 use self::trace_host::{TRACE_INTERFACE};
 use self::plan::{Shape, SC_F32, SC_I8, SC_I16, SC_I32, SC_U16, prefixed_key};
 
@@ -1071,78 +1071,59 @@ fn export_realloc(inout lowerer: L) {
     let mut result_tys = ChunkSeq::new[ValTy]();
     result_tys.push(vt(VT_I32));
     let func = lowerer.builder.declare(in param_tys, in result_tys);
-    if abi_wide(in lowerer.host) {
-        let body = window_realloc(in lowerer.host);
-        lowerer.builder.define(func, in body_n(1, in body));
-        lowerer.builder.export_func(in "cabi_realloc".as_bytes(), func);
-        return;
-    }
+    let wide = abi_wide(in lowerer.host);
     let mut code = code_new();
-    code.get(3);
-    code.op(OP_I64_EXTEND_I32_U);
-    code.call(lowerer.alloc);
-    code.set(4);
-    code.get(0);
+    if wide {
+        // The window is memory32. Keep its bump and bounds check at full width.
+        code.global_get(lowerer.host.abi_top);
+        code.op(OP_I32_WRAP_I64);
+        code.tee(REALLOC_ALIGN_PARAM);
+        code.global_get(lowerer.host.abi_top);
+        code.get(REALLOC_NEW_SIZE);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.i64_const(REALLOC_ALIGN_MASK);
+        code.op(OP_I64_ADD);
+        code.i64_const(-REALLOC_ALIGN_BYTES);
+        code.op(OP_I64_AND);
+        code.op(OP_I64_ADD);
+        code.global_set(lowerer.host.abi_top);
+        code.global_get(lowerer.host.abi_top);
+        code.u64_const(lowerer.host.abi_end);
+        code.op(OP_I64_GT_U);
+        code.open(OP_IF);
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+    } else {
+        code.get(REALLOC_NEW_SIZE);
+        code.op(OP_I64_EXTEND_I32_U);
+        code.call(lowerer.alloc);
+        code.op(OP_I32_WRAP_I64);
+        code.tee(REALLOC_ALIGN_PARAM);
+    }
+    // The result stays below the optional copy on the operand stack.
+    code.get(REALLOC_OLD_PTR);
     code.open(OP_IF);
-    code.get(4);
-    code.op(OP_I32_WRAP_I64);
-    code.get(0);
-    code.get(1);
-    code.get(3);
-    code.get(1);
-    code.get(3);
+    code.get(REALLOC_ALIGN_PARAM);
+    code.get(REALLOC_OLD_PTR);
+    code.get(REALLOC_OLD_SIZE);
+    code.get(REALLOC_NEW_SIZE);
+    code.get(REALLOC_OLD_SIZE);
+    code.get(REALLOC_NEW_SIZE);
     code.op(OP_I32_LT_U);
     code.op(OP_SELECT);
-    code.memory_copy();
+    let memory = if wide { ABI_MEMORY } else { HEAP_MEMORY };
+    code.memory_copy_between(memory, memory);
     code.op(OP_END);
-    code.get(4);
-    code.op(OP_I32_WRAP_I64);
     code.op(OP_END);
-    lowerer.builder.define(func, in body_n(1, in code));
+    let no_locals = ChunkSeq::new[ValTy]();
+    lowerer.builder.define(func, in body_each(in no_locals, in code));
     lowerer.builder.export_func(in "cabi_realloc".as_bytes(), func);
 }
 
-// A wide heap's `cabi_realloc`: the host's lists go to the top of the
-// canonical ABI window in memory 1 (`host::abi_call` copies them over to
-// the heap's mirror), 8-byte aligned; trap when the window is full.
-fn window_realloc(in host: Host) -> Code {
-    let mut code = code_for(false);
-    code.global_get(host.abi_top);
-    code.set(4);
-    code.get(4);
-    code.get(3);
-    code.op(OP_I64_EXTEND_I32_U);
-    code.i64_const(REALLOC_ALIGN_MASK);
-    code.op(OP_I64_ADD);
-    code.i64_const(-REALLOC_ALIGN_BYTES);
-    code.op(OP_I64_AND);
-    code.op(OP_I64_ADD);
-    code.global_set(host.abi_top);
-    code.global_get(host.abi_top);
-    code.u64_const(host.abi_end);
-    code.op(OP_I64_GT_U);
-    code.open(OP_IF);
-    code.op(OP_UNREACHABLE);
-    code.op(OP_END);
-    code.get(0);
-    code.open(OP_IF);
-    code.get(4);
-    code.op(OP_I32_WRAP_I64);
-    code.get(0);
-    code.get(1);
-    code.get(3);
-    code.get(1);
-    code.get(3);
-    code.op(OP_I32_LT_U);
-    code.op(OP_SELECT);
-    code.memory_copy_between(ABI_MEMORY, ABI_MEMORY);
-    code.op(OP_END);
-    code.get(4);
-    code.op(OP_I32_WRAP_I64);
-    code.op(OP_END);
-    code
-}
-
+const REALLOC_OLD_PTR: u32 = 0;
+const REALLOC_OLD_SIZE: u32 = 1;
+const REALLOC_ALIGN_PARAM: u32 = 2;
+const REALLOC_NEW_SIZE: u32 = 3;
 const REALLOC_ALIGN_BYTES: i64 = 8;
 const REALLOC_ALIGN_MASK: i64 = 7;
 

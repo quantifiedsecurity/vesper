@@ -1110,6 +1110,31 @@ fn undeclared_or_mismatched_capabilities_are_rejected() {
     }
 }
 
+#[test]
+fn canonical_realloc_preserves_the_shorter_byte_range() {
+    let world = world("fn identity(sink value: String) -> String { value }");
+    let artifact = wasm_backend::compile(&world, "identity", &WasmOptions::default()).unwrap();
+    let engine = Engine::default();
+    let module = wasmtime::Module::new(&engine, artifact.core).unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    let realloc = instance
+        .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "cabi_realloc")
+        .unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let original = realloc.call(&mut store, (0, 0, 1, 4)).unwrap();
+    memory
+        .write(&mut store, original as usize, b"abcd")
+        .unwrap();
+    let grown = realloc.call(&mut store, (original, 4, 4, 8)).unwrap();
+    let mut bytes = [0; 4];
+    memory.read(&store, grown as usize, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"abcd");
+    let shrunk = realloc.call(&mut store, (grown, 8, 1, 2)).unwrap();
+    memory.read(&store, shrunk as usize, &mut bytes).unwrap();
+    assert_eq!(bytes, [b'a', b'b', 0, 0]);
+}
+
 /// `entry(args)` on Wasmtime agrees with the evaluator running
 /// `entry(<the same arguments as source literals>)`.
 fn entry_differential(decls: &str, entry: &str, cases: &[(&str, Vec<Val>)]) {

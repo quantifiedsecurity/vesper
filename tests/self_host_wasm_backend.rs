@@ -587,6 +587,23 @@ fn check_clock(port: &Entry) {
 }
 
 #[test]
+fn canonical_realloc_for_string_exports_matches_rust() {
+    let parsed = vesper::parser::parse("fn identity(sink value: String) -> String { value }");
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let port = package().entry("wasm_backend_compile", true);
+    let options = WasmOptions::default();
+    let rust = wasm_backend::compile(&checked.world, "identity", &options).unwrap();
+    let ours = compile_with(&checked.world, "identity", &options, |input| {
+        port.words(input)
+    })
+    .expect("Vesper compiles the String export");
+    assert_eq!(ours.core, rust.core);
+    assert_eq!(ours.component, rust.component);
+}
+
+#[test]
 fn wasi_stream_and_clock_artifacts_match_rust() {
     let port = package().entry("wasm_backend_compile", true);
     check_clock(&port);
