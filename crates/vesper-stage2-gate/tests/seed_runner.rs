@@ -463,6 +463,18 @@ fn main() -> u64 { answer(Option::Some(1)).unwrap_or(0) }
         );
         let error = build(&compiler, &dir, "live-linear-after-handler", &invalid).unwrap_err();
         assert!(error.contains("E0302"), "{error}");
+        let lexical_return = invalid.replace("Stop::stop();", "return Option::Some(42);");
+        let component = build(
+            &compiler,
+            &dir,
+            "lexical-return-stays-dead",
+            &lexical_return,
+        )
+        .unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -916,6 +928,19 @@ fn main() -> u64 {
         let invalid = indexed.replace("inout n, n", "inout n, { n = 42; n }");
         let error = build(&compiler, &dir, "indexed-overlapping-write", &invalid).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
+        let borrowed = r#"
+enum Item { Value(u64) }
+fn combine(in first: Item, second: u64) -> u64 { second }
+fn read(in item: Item) -> u64 {
+    combine(in item, match item { Item::Value(n) => n })
+}
+fn main() -> u64 { read(Item::Value(42)) }
+"#;
+        let program = build(&compiler, &dir, "borrowed-match-argument", borrowed).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
