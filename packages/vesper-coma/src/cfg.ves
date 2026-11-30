@@ -1,0 +1,369 @@
+// Bounded Place IR CFG validation and dominance for Boolean VC generation.
+// This does not assign meaning to instructions, contracts, or effects.
+use @vesper/place-ir::{Program, Tag, Term};
+
+const MAX_BLOCKS: u64 = 64;
+const MAX_PARAMETERS: u64 = 8;
+const HEADER_WORDS: u64 = 4;
+const INCOMING_WORDS: u64 = 2;
+const BRANCH_WORDS: u64 = 3;
+const JUMP_HEADER_WORDS: u64 = 2;
+const BRANCH_YES: u64 = 1;
+const BRANCH_NO: u64 = 2;
+
+pub struct Graph {
+    pub order: ChunkSeq[u64],
+    pub from: ChunkSeq[u64],
+    pub to: ChunkSeq[u64],
+    // Row-major [block, dominator].
+    pub dominators: ChunkSeq[bool],
+    pub blocks: u64,
+}
+
+fn at(in xs: ChunkSeq[u64], index: u64) -> u64 {
+    xs.try_get(index).unwrap_or(0)
+}
+
+fn range(start: u64, count: u64, limit: u64) -> bool {
+    match checked_add_u64(start, count) {
+        Option::Some(end) => end <= limit,
+        Option::None => false,
+    }
+}
+
+fn cell(blocks: u64, block: u64, dominator: u64) -> u64 {
+    wrapping_add(wrapping_mul(block, blocks), dominator)
+}
+
+pub fn dominates(in graph: Graph, dominator: u64, block: u64) -> bool {
+    if dominator >= graph.blocks || block >= graph.blocks {
+        return false;
+    }
+    graph.dominators.try_get(cell(graph.blocks, block, dominator)).unwrap_or(false)
+}
+
+// Edges carry no semantics here. All labels, block parameters and jump
+// arguments are shape-checked before the graph is returned. Block numbering
+// need not be topological; cycles and disconnected components are rejected.
+pub fn analyse(in p: Program, function: u64) -> Option[Graph] {
+    if function >= p.fn_count() {
+        return Option::None;
+    }
+    let f = p.function(function);
+    if f.bc == 0 || f.bc > MAX_BLOCKS || !range(f.b0, f.bc, p.blocks.len()) {
+        return Option::None;
+    }
+    let mut params = ChunkSeq::new[u64]();
+    let mut incoming = ChunkSeq::new[u64]();
+    let mut result = Graph {
+        order: ChunkSeq::new[u64](),
+        from: ChunkSeq::new[u64](),
+        to: ChunkSeq::new[u64](),
+        dominators: ChunkSeq::new[bool](),
+        blocks: f.bc
+    };
+    for block_id in 0..f.bc {
+        let block = p.block(wrapping_add(f.b0, block_id));
+        if block.hn < HEADER_WORDS
+            || !range(block.ha, block.hn, p.ops.len())
+            || !range(block.ha, block.hn, p.tags.len())
+            || p.tag(block.ha) != Tag::Raw
+            || p.tag(wrapping_add(block.ha, 1)) != Tag::Raw
+            || !range(block.ta, block.tn, p.ops.len())
+            || !range(block.ta, block.tn, p.tags.len())
+        {
+            return Option::None;
+        }
+        let pred_count = p.op(wrapping_add(block.ha, 1));
+        if pred_count > f.bc {
+            return Option::None;
+        }
+        let suffix = wrapping_add(
+            wrapping_add(block.ha, INCOMING_WORDS),
+            wrapping_mul(pred_count, INCOMING_WORDS)
+        );
+        if !range(suffix, INCOMING_WORDS, wrapping_add(block.ha, block.hn))
+            || p.tag(suffix) != Tag::Raw
+            || p.tag(wrapping_add(suffix, 1)) != Tag::Raw
+        {
+            return Option::None;
+        }
+        let n = p.op(wrapping_add(suffix, 1));
+        if n > MAX_PARAMETERS
+            || block.hn
+                != wrapping_add(
+                    wrapping_add(HEADER_WORDS, wrapping_mul(pred_count, INCOMING_WORDS)),
+                    n
+                )
+        {
+            return Option::None;
+        }
+        for i in 0..pred_count {
+            let pos = wrapping_add(
+                wrapping_add(block.ha, INCOMING_WORDS),
+                wrapping_mul(i, INCOMING_WORDS)
+            );
+            if p.tag(pos) != Tag::Block
+                || p.op(pos) >= f.bc
+                || p.tag(wrapping_add(pos, 1)) != Tag::Raw
+            {
+                return Option::None;
+            }
+            for j in 0..i {
+                let earlier = wrapping_add(
+                    wrapping_add(block.ha, INCOMING_WORDS),
+                    wrapping_mul(j, INCOMING_WORDS)
+                );
+                if p.op(earlier) == p.op(pos) {
+                    return Option::None;
+                }
+            }
+        }
+        for i in 0..n {
+            if p.tag(wrapping_add(wrapping_add(suffix, INCOMING_WORDS), i)) != Tag::Value {
+                return Option::None;
+            }
+        }
+        params.push(n);
+        incoming.push(pred_count);
+        if block.term == Term::Return {
+            if block.tn != 1 || p.tag(block.ta) != Tag::Value {
+                return Option::None;
+            }
+        } else if block.term == Term::Jump {
+            if block.tn < JUMP_HEADER_WORDS
+                || p.tag(block.ta) != Tag::Block
+                || p.tag(wrapping_add(block.ta, 1)) != Tag::Raw
+            {
+                return Option::None;
+            }
+            let target = p.op(block.ta);
+            let n_args = p.op(wrapping_add(block.ta, 1));
+            if target >= f.bc
+                || n_args > MAX_PARAMETERS
+                || block.tn != wrapping_add(JUMP_HEADER_WORDS, n_args)
+            {
+                return Option::None;
+            }
+            for i in 0..n_args {
+                if p.tag(wrapping_add(wrapping_add(block.ta, JUMP_HEADER_WORDS), i)) != Tag::Value {
+                    return Option::None;
+                }
+            }
+            result.from.push(block_id);
+            result.to.push(target);
+        } else if block.term == Term::Branch {
+            if block.tn != BRANCH_WORDS
+                || p.tag(block.ta) != Tag::Value
+                || p.tag(wrapping_add(block.ta, BRANCH_YES)) != Tag::Block
+                || p.tag(wrapping_add(block.ta, BRANCH_NO)) != Tag::Block
+            {
+                return Option::None;
+            }
+            let yes = p.op(wrapping_add(block.ta, BRANCH_YES));
+            let no = p.op(wrapping_add(block.ta, BRANCH_NO));
+            if yes >= f.bc || no >= f.bc || yes == no {
+                return Option::None;
+            }
+            result.from.push(block_id);
+            result.to.push(yes);
+            result.from.push(block_id);
+            result.to.push(no);
+        } else {
+            return Option::None;
+        }
+    }
+    let mut degree = ChunkSeq::new[u64]();
+    degree.resize(f.bc, 0);
+    for e in 0..result.from.len() {
+        let src = at(in result.from, e);
+        let dst = at(in result.to, e);
+        let block = p.block(wrapping_add(f.b0, src));
+        if (block.term == Term::Jump && p.op(wrapping_add(block.ta, 1)) != at(in params, dst))
+            || (block.term == Term::Branch && at(in params, dst) != 0)
+        {
+            return Option::None;
+        }
+        let ok = degree.try_set(dst, wrapping_add(at(in degree, dst), 1));
+    }
+    for b in 0..f.bc {
+        if (b == 0 && at(in params, b) != 0)
+            || at(in degree, b) != at(in incoming, b)
+            || (b == 0 && at(in degree, b) != 0)
+            || (b != 0 && at(in degree, b) == 0)
+        {
+            return Option::None;
+        }
+        let block = p.block(wrapping_add(f.b0, b));
+        for i in 0..at(in incoming, b) {
+            let pos = wrapping_add(
+                wrapping_add(block.ha, INCOMING_WORDS),
+                wrapping_mul(i, INCOMING_WORDS)
+            );
+            let predecessor = p.op(pos);
+            let mut found = false;
+            for e in 0..result.from.len() {
+                if at(in result.from, e) == predecessor && at(in result.to, e) == b {
+                    found = true;
+                }
+            }
+            if !found {
+                return Option::None;
+            }
+        }
+    }
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(f.bc, false);
+    for step in 0..f.bc {
+        let mut next = f.bc;
+        for b in 0..f.bc {
+            if !used.try_get(b).unwrap_or(true) && at(in degree, b) == 0 {
+                next = b;
+                break;
+            }
+        }
+        if next == f.bc {
+            return Option::None;
+        }
+        let ok = used.try_set(next, true);
+        result.order.push(next);
+        for e in 0..result.from.len() {
+            if at(in result.from, e) == next {
+                let dst = at(in result.to, e);
+                let ok = degree.try_set(dst, wrapping_sub(at(in degree, dst), 1));
+            }
+        }
+    }
+    result.dominators.resize(wrapping_mul(f.bc, f.bc), false);
+    for step in 0..f.bc {
+        let block = at(in result.order, step);
+        for candidate in 0..f.bc {
+            let mut common = block != 0;
+            for e in 0..result.from.len() {
+                if at(in result.to, e) == block {
+                    let pred = at(in result.from, e);
+                    if !result.dominators.try_get(cell(f.bc, pred, candidate)).unwrap_or(false) {
+                        common = false;
+                    }
+                }
+            }
+            let ok = result
+                .dominators
+                .try_set(cell(f.bc, block, candidate), candidate == block || common);
+        }
+    }
+    Option::Some(result)
+}
+
+test {
+    use @vesper/place-ir::{program_new, BlockRow, FnRow};
+
+    fn add_block(
+        inout p: Program,
+        in predecessors: ChunkSeq[u64],
+        parameter: bool,
+        term: u8,
+        a: u64,
+        b: u64
+    ) {
+        let ha = p.ops.len();
+        p.put(0, Tag::Raw);
+        p.put(predecessors.len(), Tag::Raw);
+        for i in 0..predecessors.len() {
+            p.put(at(in predecessors, i), Tag::Block);
+            p.put(0, Tag::Raw);
+        }
+        p.put(0, Tag::Raw);
+        p.put(if parameter { 1 } else { 0 }, Tag::Raw);
+        if parameter {
+            p.put(1, Tag::Value);
+        }
+        let header_end = p.ops.len();
+        let ta = p.ops.len();
+        if term == Term::Return {
+            p.put(1, Tag::Value);
+        } else if term == Term::Jump {
+            p.put(a, Tag::Block);
+            p.put(1, Tag::Raw);
+            p.put(b, Tag::Value);
+        } else {
+            p.put(0, Tag::Value);
+            p.put(a, Tag::Block);
+            p.put(b, Tag::Block);
+        }
+        p.blocks.push(BlockRow {
+            ha: ha,
+            hn: wrapping_sub(header_end, ha),
+            i0: 0,
+            ic: 0,
+            term: term,
+            ta: ta,
+            tn: wrapping_sub(p.ops.len(), ta)
+        });
+    }
+
+    fn nested() -> Program {
+        let mut p = program_new();
+        let mut preds = ChunkSeq::new[u64]();
+        add_block(inout p, in preds, false, Term::Branch, 1, 2);
+        preds.push(0);
+        add_block(inout p, in preds, false, Term::Branch, 4, 5);
+        add_block(inout p, in preds, false, Term::Jump, 3, 6);
+        preds.clear();
+        preds.push(2);
+        preds.push(6);
+        add_block(inout p, in preds, true, Term::Return, 0, 0);
+        preds.clear();
+        preds.push(1);
+        add_block(inout p, in preds, false, Term::Jump, 6, 4);
+        add_block(inout p, in preds, false, Term::Jump, 6, 5);
+        preds.clear();
+        preds.push(4);
+        preds.push(5);
+        add_block(inout p, in preds, true, Term::Jump, 3, 3);
+        p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 7, ta: 0, tn: 0 });
+        p
+    }
+
+    fn test_non_topological_blocks_and_dominance() -> bool {
+        let p = nested();
+        let graph = match analyse(in p, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut join_rank: u64 = 0;
+        let mut inner_rank: u64 = 0;
+        for i in 0..graph.order.len() {
+            if at(in graph.order, i) == 3 {
+                join_rank = i;
+            }
+            if at(in graph.order, i) == 6 {
+                inner_rank = i;
+            }
+        }
+        inner_rank < join_rank
+            && dominates(in graph, 0, 3)
+            && dominates(in graph, 1, 6)
+            && dominates(in graph, 1, 4)
+            && !dominates(in graph, 1, 3)
+            && !dominates(in graph, 4, 6)
+            && !dominates(in graph, 7, 6)
+    }
+
+    fn test_reject_bad_edges_and_cycles() -> bool {
+        let mut p = nested();
+        let branch = p.block(0);
+        let ok = p.ops.try_set(wrapping_add(branch.ta, BRANCH_NO), 1);
+        match analyse(in p, 0) {
+            Option::Some(value) => return false,
+            Option::None => {}
+        }
+        let ok = p.ops.try_set(wrapping_add(branch.ta, BRANCH_NO), 2);
+        let jump = p.block(6);
+        let ok = p.ops.try_set(jump.ta, 1);
+        match analyse(in p, 0) {
+            Option::Some(value) => false,
+            Option::None => true,
+        }
+    }
+}
