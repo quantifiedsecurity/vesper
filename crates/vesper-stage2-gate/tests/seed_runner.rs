@@ -953,6 +953,44 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_distinguishes_negation_and_integer_complement() {
+    with_large_stack(|| {
+        let dir = fresh("prefix-complement");
+        let compiler = stage_a(&dir);
+        let wasm = build(
+            &compiler,
+            &dir,
+            "typed-prefix-operators",
+            "fn main() -> u64 {
+                 let flag = false;
+                 let bits = ~213u8;
+                 if !flag && bits == 42u8 { 42 } else { 0 }
+             }",
+        )
+        .unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        for (label, source, expected) in [
+            (
+                "integer-negation",
+                "fn main() -> bool { !3u64 }",
+                "Boolean operand",
+            ),
+            (
+                "boolean-complement",
+                "fn main() -> bool { ~false }",
+                "integer operand",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(
+                error.contains("E0200") && error.contains(expected),
+                "{label}: {error}"
+            );
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");

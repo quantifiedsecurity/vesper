@@ -116,6 +116,12 @@ copy struct GuardFault {
     coverage: bool
 }
 
+copy struct UnaryFault {
+    start: u64,
+    end: u64,
+    require_bool: bool,
+}
+
 struct Tc {
     names: Names,
     types: Types,
@@ -152,6 +158,7 @@ struct Tc {
     constant_type_fault: Option[ConstantTypeFault],
     update_fault: Option[UpdateFault],
     guard_fault: Option[GuardFault],
+    unary_fault: Option[UnaryFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -228,6 +235,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         constant_type_fault: Option::None,
         update_fault: Option::None,
         guard_fault: Option::None,
+        unary_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -3138,6 +3146,30 @@ fn check_update_replacements(inout tc: Tc, in a: Ast, e: Ex, owner: u32, ty: u32
     }
 }
 
+fn check_complement(inout tc: Tc, in a: Ast, e: Ex, expected: u32, require_bool: bool) -> u32 {
+    let goal = if require_bool { tc.bool_ty } else { expected };
+    let operand_type = check_expr(inout tc, in a, e.b, goal);
+    let actual = default_type(inout tc.types, operand_type);
+    let valid = if require_bool {
+        actual == tc.bool_ty
+    } else {
+        is_int_ty(in tc, actual)
+    };
+    if !valid && actual != tc.never_ty && actual != tc.infer_ty && tc.unary_fault.is_none() {
+        let operand = a.ex(e.b);
+        tc.unary_fault = Option::Some(UnaryFault {
+            start: operand.s0,
+            end: operand.s1,
+            require_bool: require_bool
+        });
+    }
+    if require_bool {
+        tc.bool_ty
+    } else {
+        operand_type
+    }
+}
+
 fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     if eid == NONE64 {
         return tc.unit_ty;
@@ -3314,8 +3346,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         if is_op(in tc, op, in "*") {
             check_region_deref(inout tc, in a, e)
         } else if is_op(in tc, op, in "!") {
-            let _ty = check_expr(inout tc, in a, e.b, tc.bool_ty);
-            tc.bool_ty
+            check_complement(inout tc, in a, e, expected, true)
+        } else if is_op(in tc, op, in "~") {
+            check_complement(inout tc, in a, e, expected, false)
         } else {
             let conv_t = conv_target_type(inout tc, op);
             if conv_t != NONE32 {
@@ -4669,6 +4702,7 @@ fn check_fn_with_literal_typing(
     let constant_type_fault = tc.constant_type_fault;
     let update_fault = tc.update_fault;
     let guard_fault = tc.guard_fault;
+    let unary_fault = tc.unary_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4691,6 +4725,7 @@ fn check_fn_with_literal_typing(
         tc.constant_type_fault = constant_type_fault;
         tc.update_fault = update_fault;
         tc.guard_fault = guard_fault;
+        tc.unary_fault = unary_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4706,6 +4741,7 @@ fn check_fn_with_literal_typing(
     tc.constant_type_fault = constant_type_fault;
     tc.update_fault = update_fault;
     tc.guard_fault = guard_fault;
+    tc.unary_fault = unary_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4750,6 +4786,7 @@ fn dummy_tc(k: Known) -> Tc {
         constant_type_fault: Option::None,
         update_fault: Option::None,
         guard_fault: Option::None,
+        unary_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -4815,6 +4852,7 @@ fn rebuild_tc(
         constant_type_fault: tc_constant_type_fault,
         update_fault: tc_update_fault,
         guard_fault: tc_guard_fault,
+        unary_fault: tc_unary_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -4923,6 +4961,7 @@ fn rebuild_tc(
         constant_type_fault: tc_constant_type_fault,
         update_fault: tc_update_fault,
         guard_fault: tc_guard_fault,
+        unary_fault: tc_unary_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -5051,6 +5090,7 @@ pub fn typecheck_ast_traits(
             || tc.constant_type_fault.is_some()
             || tc.update_fault.is_some()
             || tc.guard_fault.is_some()
+            || tc.unary_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
@@ -5160,6 +5200,18 @@ pub fn typecheck_ast_traits(
             "E0212 guarded arms do not make a match exhaustive at "
         } else {
             "E0200 match guard requires bool at "
+        };
+        region_errors.extend(in message.as_bytes());
+        push_decimal(inout region_errors, fault.start);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.end);
+        region_errors.push(10);
+    }
+    if let Option::Some(fault) = tc.unary_fault {
+        let message = if fault.require_bool {
+            "E0200 prefix '!' requires a Boolean operand at "
+        } else {
+            "E0200 prefix '~' requires an integer operand at "
         };
         region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.start);
