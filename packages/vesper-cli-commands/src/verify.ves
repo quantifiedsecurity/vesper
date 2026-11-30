@@ -6,6 +6,7 @@
 // and @vesper/driver-commands runs it. (`vesper verify --refute` dispatches
 // to `vesper-refute` before this.)
 use @vesper/driver::{Args, args_count, eq};
+use @vesper/driver::verify_args::EXTRACT_OPTION;
 use @vesper/verify::{run_format};
 use @vesper/verify-source::{DEFAULT_SEARCH_BUDGET, max_contract_source_bytes};
 use @vesper-std/env::{os, os_windows, os_name};
@@ -63,7 +64,7 @@ fn print_json_rejection(
 fn print_verify_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
     print(
         stdout_stream(),
-        in "Usage: vesper verify SOURCE_OR_PACKAGE [--json]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks in-source contracts in a file or the active source directory of a Loom package. Every declaration must be supported and verified. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract: Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
+        in "Usage: vesper verify SOURCE_OR_PACKAGE [--json]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract-lean [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks in-source contracts in a file or the active source directory of a Loom package. Every declaration must be supported and verified. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract-lean (alias --extract): Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
             .as_bytes()
     );
 }
@@ -383,16 +384,30 @@ fn print_outcome(
 
 // `vesper verify`: everything but `--extract`'s run, which is `delegate()`
 // once its options are valid.
+const EXTRACT_LEAN_OPTION: Str = "--extract-lean";
+
 pub fn run_verify(
     in args: Args
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Fail[PrintFailed]] {
+    let mut alias: Option[u64] = Option::None;
+    run_verify_with_alias(in args, inout alias)
+}
+
+// The driver can translate the selected option for the legacy engine without
+// changing a path or option value containing the same bytes.
+pub fn run_verify_with_alias(
+    in args: Args,
+    inout alias: Option[u64]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Fail[PrintFailed]] {
+    alias = Option::None;
     let n = args_count(in args);
     if has_help_before_sep(in args, n) {
         print_verify_help();
         return 0;
     }
     let has_json = has_flag_before_sep(in args, n, in "--json");
-    let has_extract = has_flag_before_sep(in args, n, in "--extract");
+    let has_extract = has_flag_before_sep(in args, n, in EXTRACT_OPTION)
+        || has_flag_before_sep(in args, n, in EXTRACT_LEAN_OPTION);
     let arg_count = wrapping_sub(n, 1);
     let mut total_bytes: u64 = 0;
     for k in 1..n {
@@ -437,11 +452,15 @@ pub fn run_verify(
                 i = wrapping_add(i, 1);
                 continue;
             }
-            if eq(in arg_text, in "--extract") {
+            let explicit_lean = eq(in arg_text, in EXTRACT_LEAN_OPTION);
+            if explicit_lean || eq(in arg_text, in EXTRACT_OPTION) {
                 if extract {
                     return fail_verify(has_json, has_extract, in "duplicate --extract".as_bytes());
                 }
                 extract = true;
+                if explicit_lean {
+                    alias = Option::Some(i);
+                }
                 i = wrapping_add(i, 1);
                 continue;
             }
