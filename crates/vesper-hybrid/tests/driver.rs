@@ -1132,8 +1132,12 @@ fn wasm_build_matches_the_rust_pass() {
             "effect Ping { fn ping(); } fn main() eff [Ping] { Ping::ping(); }",
         ),
         (
-            "inout-effect-argument.ves",
+            "direct-inout-effect-argument.ves",
             "effect Inc { fn inc(inout x: i64); } fn main() -> i64 { let mut x = 40; handle Inc in { Inc::inc(inout x); x } with { return n => n, inc(n, k) => { n = 1; 7 }, } }",
+        ),
+        (
+            "generic-inout-effect-argument.ves",
+            "effect Inc { fn inc(inout x: i64); } fn work[T: copy](x: T) -> i64 { let mut n = 40; handle Inc in { Inc::inc(inout n); n } with { return v => v, inc(v, k) => { v = 1; 7 }, } } fn main() -> i64 { work(42i64) }",
         ),
         (
             "invalid-host-capability.ves",
@@ -1187,7 +1191,7 @@ fn wasm_build_matches_the_rust_pass() {
                 (rust_pass("r.wasm"), v)
             };
             if v.output.status.success()
-                || relative.ends_with("/inout-effect-argument.ves")
+                || relative.ends_with("-inout-effect-argument.ves")
                 || matches!(
                     relative.as_str(),
                     "tests/fixtures/integer_widths/kinds.ves"

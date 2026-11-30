@@ -27,7 +27,7 @@ use self::err::{
     WErr, E_OPEN_ENTRY_ROW, E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT,
     E_FOREIGN_ENTRY_EFFECT, E_NO_LOWERED_BODY, E_CONTINUATION_PROJECTION, E_CONTINUATION_ARGUMENT,
     E_CONTINUATION_CAPTURE, E_CONTINUATION_OPERAND, E_CONTINUATION_TERMINATOR, werr, werr_syms,
-    werr_inout_effect
+    E_INOUT_EFFECT_CLAUSE, U_INOUT_EFFECT_ARGUMENT
 };
 use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_new, pattern_end};
 
@@ -1412,7 +1412,7 @@ pub fn empty_plan() -> Plan {
     }
 }
 
-pub fn plan(inout ctx: Cx) -> Plan eff [Fail[WErr]] {
+pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]] {
     let entry = ctx.facts.entry;
     let mut p_insts = ChunkSeq::new[Inst]();
     let mut p_vkeys = ChunkSeq::new[u32]();
@@ -1687,6 +1687,7 @@ pub fn plan(inout ctx: Cx) -> Plan eff [Fail[WErr]] {
                     let scratch_at_handler = stage2_heap_swap(perm);
                     let handler_row = handler(
                         inout ctx,
+                        inout refusal,
                         inout p_clauses,
                         inout p_hw,
                         queued.key,
@@ -2194,6 +2195,7 @@ fn region_capacity(in ctx: Cx, pattern: u64) -> Option[u64] {
 // function `outer` under `vars`). Pushes its clauses and side words.
 fn handler(
     inout ctx: Cx,
+    inout refusal: ChunkSeq[u8],
     inout p_clauses: ChunkSeq[HClause],
     inout p_hw: ChunkSeq[u32],
     site: u32,
@@ -2349,8 +2351,18 @@ fn handler(
                 false
             };
             if mode != M_TAIL || !bound {
-                let function = if site == outer.name { site } else { 0 };
-                Fail::raise(werr_inout_effect(function, effect_name, clause_name));
+                // A specialized instance's name only exists in this planner.
+                refusal.extend(in "wasm32-wasip2: unsupported InoutEffectArgument in '".as_bytes());
+                ctx.names.write(site, inout refusal);
+                refusal.extend(in "': ".as_bytes());
+                ctx.names.write(effect_name, inout refusal);
+                refusal.extend(in "::".as_bytes());
+                ctx.names.write(clause_name, inout refusal);
+                refusal.extend(
+                    in " takes an inout argument; only a clause that binds it by name and resumes in tail position is supported"
+                        .as_bytes()
+                );
+                Fail::raise(werr(K_UNSUPPORTED, U_INOUT_EFFECT_ARGUMENT, E_INOUT_EFFECT_CLAUSE));
             }
         }
         if mode == M_STACK_SWITCHING {

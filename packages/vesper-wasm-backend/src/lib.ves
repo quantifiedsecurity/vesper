@@ -11,9 +11,7 @@ use self::err::{
 };
 use self::err::{E_NARROW_EXPORT_INTEGER, U_INTEGER_WIDTH};
 use self::err::{E_NO_LOWERED_BODY, E_UNRESOLVED_EXTERNAL_CALL, U_EXTERNAL_FUNCTION};
-use self::err::{
-    E_INOUT_EFFECT_CLAUSE, E_REGION_BOX_SCALAR, U_GENERIC_OPERATION, U_INOUT_EFFECT_ARGUMENT
-};
+use self::err::{E_REGION_BOX_SCALAR, U_GENERIC_OPERATION};
 use @vesper/check-data::util::{push_decimal, w};
 use @vesper/check-data::types::{display};
 use self::module::{Builder, builder_new};
@@ -39,14 +37,16 @@ const WIDE_MAX_PAGES: u64 = 262144;
 // `wasm_backend::compile` up to the core module: the core bytes and the
 // WIT text, or the error. Component encoding stays in Rust.
 fn compile(
-    in input: Slice[u8]
+    in input: Slice[u8],
+    inout refusal: ChunkSeq[u8]
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in input);
     let program = read_program(inout reader, in input, in ctx);
     let pool = program.pool.len();
     let facts = read_facts(inout reader, in input, in ctx, pool);
-    compile_with_facts(sink ctx, sink program, sink facts)
+    let mut no_syms = ChunkSeq::new[u8]();
+    compile_with_facts_core(sink ctx, sink program, sink facts, false, inout no_syms, inout refusal)
 }
 
 fn compile_diag(
@@ -98,7 +98,8 @@ fn compile_with_facts_core(
     sink program: Program,
     sink facts: Facts,
     want_syms: bool,
-    inout syms_out: ChunkSeq[u8]
+    inout syms_out: ChunkSeq[u8],
+    inout refusal: ChunkSeq[u8]
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
     if facts.max_pages == 0 || facts.max_pages > WIDE_MAX_PAGES {
         Fail::raise(werr(K_LIMIT, 0, 1));
@@ -116,7 +117,7 @@ fn compile_with_facts_core(
             context.facts.entry
         ));
     }
-    let lowering_plan = plan(inout context);
+    let lowering_plan = plan(inout context, inout refusal);
     let mut lowerer = lowerer_new(context, lowering_plan, max_instructions);
     lowerer.declare_all();
     let wit = exports(inout lowerer);
@@ -192,7 +193,15 @@ pub fn compile_with_facts(
     sink facts: Facts
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
     let mut dummy_syms = ChunkSeq::new[u8]();
-    compile_with_facts_core(sink ctx, sink program, sink facts, false, inout dummy_syms)
+    let mut refusal = ChunkSeq::new[u8]();
+    compile_with_facts_core(
+        sink ctx,
+        sink program,
+        sink facts,
+        false,
+        inout dummy_syms,
+        inout refusal
+    )
 }
 
 pub fn compile_with_facts_diag(
@@ -202,12 +211,14 @@ pub fn compile_with_facts_diag(
     want_syms: bool
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64], ChunkSeq[u8]) eff [Fail[WErr]] {
     let mut syms_out = ChunkSeq::new[u8]();
+    let mut refusal = ChunkSeq::new[u8]();
     let (core, wit, functions, handlers) = compile_with_facts_core(
         sink ctx,
         sink program,
         sink facts,
         want_syms,
-        inout syms_out
+        inout syms_out,
+        inout refusal
     );
     (core, wit, functions, handlers, syms_out)
 }
@@ -255,7 +266,8 @@ pub fn wasm_backend_compile(in input: Str) -> ChunkSeq[u64] {
 // The same over a byte slice (the hybrid module's entry, export ABI 4).
 pub fn wasm_backend_compile_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     handle Fail[WErr] in {
-        let (core, wit, functions, handlers) = compile(in input);
+        let mut refusal = ChunkSeq::new[u8]();
+        let (core, wit, functions, handlers) = compile(in input, inout refusal);
         let mut out = ChunkSeq::new[u64]();
         out.push(0);
         out.push(functions);
@@ -310,8 +322,9 @@ pub fn wasm_backend_module(
     inout wit: ChunkSeq[u8]
 ) -> WasmModuleResult {
     let no_error: u8 = 255;
+    let mut refusal = ChunkSeq::new[u8]();
     let e = handle Fail[WErr] in {
-        let (core_bytes, wit_bytes, functions, handlers) = compile(in input);
+        let (core_bytes, wit_bytes, functions, handlers) = compile(in input, inout refusal);
         core = core_bytes;
         wit = wit_bytes;
         werr(no_error, 0, 0)
@@ -321,6 +334,9 @@ pub fn wasm_backend_module(
     };
     if e.kind == no_error {
         return WasmModuleResult::WasmModule;
+    }
+    if refusal.len() != 0 {
+        return WasmModuleResult::WasmRefusal(refusal);
     }
     if e.kind == K_UNSUPPORTED {
         return backend_refusal(in input, e);
@@ -419,22 +435,6 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in name.as_slice());
         text.extend(in "': primitive operation on ".as_bytes());
         display(in ctx.types, in ctx.names, ty, inout text);
-    } else if e.construct == U_INOUT_EFFECT_ARGUMENT
-        && e.site == E_INOUT_EFFECT_CLAUSE
-        && e.fn_sym != 0
-    {
-        let mut reader = Reader { pos: 0 };
-        let ctx = read_ctx(inout reader, in input);
-        text.extend(in "wasm32-wasip2: unsupported InoutEffectArgument in '".as_bytes());
-        ctx.names.write(e.fn_sym, inout text);
-        text.extend(in "': ".as_bytes());
-        ctx.names.write(e.detail_sym, inout text);
-        text.extend(in "::".as_bytes());
-        ctx.names.write(e.operation_sym, inout text);
-        text.extend(
-            in " takes an inout argument; only a clause that binds it by name and resumes in tail position is supported"
-                .as_bytes()
-        );
     } else if e.construct == U_FIRST_CLASS_CONTINUATION
         && (e.site == E_CONTINUATION_PROJECTION
             || e.site == E_CONTINUATION_ARGUMENT
